@@ -1,0 +1,149 @@
+//! `prismadesk-serverd` — self-hosted PrismaDesk rendezvous server (no Tailscale required).
+//!
+//! ```text
+//! prismadesk-serverd \
+//!   --signaling-bind 0.0.0.0:21116 \
+//!   --stun-primary-bind 0.0.0.0:21117 \
+//!   --stun-secondary-bind 0.0.0.0:21118 \
+//!   --relay-udp-bind 0.0.0.0:21119 \
+//!   --relay-tcp-bind 0.0.0.0:8443 \
+//!   --public-relay-ip 203.0.113.10 \
+//!   --cluster-key my-private-key
+//! ```
+
+use std::net::{IpAddr, SocketAddr};
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use clap::Parser;
+use tracing::info;
+use tracing_subscriber::EnvFilter;
+
+use prismadesk_serverd::{ServerConfig, ServerDaemon};
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "prismadesk-serverd",
+    version,
+    about = "Self-hosted PrismaDesk Signaling + Dual-Port STUN + UDP/TCP-443 Relay server"
+)]
+struct Args {
+    /// TCP rendezvous / signaling bind address.
+    #[arg(
+        long,
+        env = "PRISMA_SIGNALING_BIND",
+        default_value = "0.0.0.0:21116",
+        value_name = "ADDR"
+    )]
+    signaling_bind: SocketAddr,
+
+    /// Primary STUN UDP bind address.
+    #[arg(
+        long,
+        env = "PRISMA_STUN_PRIMARY_BIND",
+        default_value = "0.0.0.0:21117",
+        value_name = "ADDR"
+    )]
+    stun_primary_bind: SocketAddr,
+
+    /// Secondary STUN UDP bind address (enables symmetric-NAT stride detection).
+    #[arg(
+        long,
+        env = "PRISMA_STUN_SECONDARY_BIND",
+        default_value = "0.0.0.0:21118",
+        value_name = "ADDR"
+    )]
+    stun_secondary_bind: SocketAddr,
+
+    /// High-throughput UDP relay bind address.
+    #[arg(
+        long,
+        env = "PRISMA_RELAY_UDP_BIND",
+        default_value = "0.0.0.0:21119",
+        value_name = "ADDR"
+    )]
+    relay_udp_bind: SocketAddr,
+
+    /// Optional TCP disguised fallback relay bind address (use `:443` or `:8443` behind a
+    /// port-mapping). Omit to disable the TCP fallback.
+    #[arg(long, env = "PRISMA_RELAY_TCP_BIND", value_name = "ADDR")]
+    relay_tcp_bind: Option<SocketAddr>,
+
+    /// Public IP advertised inside relay tickets (defaults to the locally bound address).
+    #[arg(long, env = "PRISMA_PUBLIC_IP", value_name = "IP")]
+    public_relay_ip: Option<IpAddr>,
+
+    /// Optional deployment access key required on every `Register`.
+    #[arg(long, env = "PRISMA_CLUSTER_KEY", value_name = "KEY")]
+    cluster_key: Option<String>,
+
+    /// Relay allocation lifetime in seconds.
+    #[arg(long, env = "PRISMA_RELAY_TTL_SECS", default_value_t = 120)]
+    relay_ttl_secs: u64,
+
+    /// Peers without a heartbeat for this many seconds are demoted to offline.
+    #[arg(long, env = "PRISMA_HEARTBEAT_TIMEOUT_SECS", default_value_t = 90)]
+    heartbeat_timeout_secs: u64,
+
+    /// `tracing` filter directive (e.g. `info`, `prismadesk_serverd=debug`).
+    #[arg(long, env = "RUST_LOG", default_value = "info")]
+    log: String,
+
+    /// Optional path for a periodically refreshed JSON status snapshot (Docker healthcheck /
+    /// external monitoring).
+    #[arg(long, env = "PRISMA_STATUS_FILE", value_name = "PATH")]
+    status_file: Option<std::path::PathBuf>,
+
+    /// Status file refresh interval in seconds.
+    #[arg(long, env = "PRISMA_STATUS_INTERVAL_SECS", default_value_t = 10)]
+    status_interval_secs: u64,
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let args = Args::parse();
+
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| EnvFilter::new(args.log.clone())),
+        )
+        .with_target(false)
+        .init();
+
+    let config = ServerConfig {
+        signaling_bind: args.signaling_bind,
+        stun_primary_bind: args.stun_primary_bind,
+        stun_secondary_bind: args.stun_secondary_bind,
+        relay_udp_bind: args.relay_udp_bind,
+        relay_tcp_bind: args.relay_tcp_bind,
+        public_relay_ip: args.public_relay_ip,
+        cluster_key: args.cluster_key,
+        relay_session_ttl: Duration::from_secs(args.relay_ttl_secs.max(5)),
+        relay_reap_interval: Duration::from_secs(5),
+        heartbeat_timeout: Duration::from_secs(args.heartbeat_timeout_secs.max(5)),
+        heartbeat_reap_interval: Duration::from_secs(15),
+    };
+
+    let daemon = ServerDaemon::start(config)
+        .await
+        .context("failed to start prismadesk-serverd")?;
+
+    info!(
+        signaling = %daemon.signaling_addr(),
+        stun_primary = %daemon.stun_primary_addr(),
+        stun_secondary = %daemon.stun_secondary_addr(),
+        relay_udp = %daemon.relay_udp_addr(),
+        relay_tcp = ?daemon.relay_tcp_addr(),
+        advertised_relay = %daemon.relay_public_udp_addr(),
+        "prismadesk-serverd ready (Ctrl+C to stop)"
+    );
+
+    if let Some(path) = args.status_file {
+        let interval = Duration::from_secs(args.status_interval_secs.max(1));
+        daemon.spawn_status_file_writer(path.clone(), interval);
+        info!(path = %path.display(), interval_secs = interval.as_secs(), "status file writer started");
+    }
+
+    daemon.run_until_ctrl_c().await
+}

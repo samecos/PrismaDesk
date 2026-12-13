@@ -1,0 +1,696 @@
+//! PrismaDesk Windows Host Engine:
+//! - Zero-copy DXGI Desktop Duplication & WGC Seamless Window Capture (`capture_dxgi_wgc`)
+//! - D3D11 HLSL Compute Shaders for BGRA -> BT.709 YUV 4:4:4 & Dual-NV12 chroma split (`gpu_shader`)
+//! - Dynamic `nvEncodeAPI64.dll` FFI encoder tailored for NVIDIA RTX 5070 Ti Blackwell & Dual-NV12 fallback (`encode_nvenc`)
+//! - Indirect Display Driver (IDD) virtual monitor & privacy screen controller (`virtual_display`)
+//! - Seamless RemoteApp scanner, sandbox launcher, and Win32 `HWND` window/popup tree tracker (`seamless_app`)
+//! - Low-latency 48kHz stereo WASAPI global & process-isolated audio capture (`audio_wasapi`)
+//! - Win32 `SendInput` high-precision input injector & Session 0 Power Manager (`input_power`)
+//! - Encrypted P2P / Relay hot-standby async session runtime (`session_runner`)
+
+pub mod audio_wasapi;
+pub mod capture_dxgi_wgc;
+pub mod encode_nvenc;
+pub mod gpu_shader;
+pub mod input_power;
+pub mod seamless_app;
+pub mod session_runner;
+pub mod virtual_display;
+
+pub use audio_wasapi::*;
+pub use capture_dxgi_wgc::*;
+pub use encode_nvenc::*;
+pub use gpu_shader::*;
+pub use input_power::*;
+pub use seamless_app::*;
+pub use session_runner::*;
+pub use virtual_display::*;
+
+#[cfg(test)]
+mod tests {
+    use prismadesk_proto::{
+        ChromaFormat, ColorBitDepth, ControlMessage, CursorPixelFormat, CursorShapePayload,
+        DisplayDescriptor, DisplayTopology, EncodeQualityMode, HostPowerCommand, InputEvent,
+        MouseButton, SeamlessClientCommand, SeamlessWindowEvent, SeamlessWindowKind,
+        SessionViewMode, VideoCodec, VideoFeedback, VirtualDisplayCommand, WindowBounds,
+    };
+
+    use super::*;
+
+    // ========================================================================
+    // 1. NVENC RTX 5070 Ti Blackwell Codec / Chroma / Lossless / Dual-NV12 Tests
+    // ========================================================================
+
+    #[test]
+    fn rtx_5070_ti_blackwell_negotiates_av1_444_hevc_444_lossless_and_dual_nv12() {
+        let rtx5070ti = GpuCapabilityProfile::rtx_5070_ti();
+        assert_eq!(rtx5070ti.vendor, GpuVendor::Nvidia);
+        assert_eq!(rtx5070ti.nvidia_arch, Some(NvidiaArchitecture::Blackwell));
+        assert!(rtx5070ti.supports_av1_444);
+        assert!(rtx5070ti.supports_hevc_444);
+        assert!(rtx5070ti.supports_hevc_lossless);
+
+        // Case A: Client supports AV1 4:4:4 HW decode -> Blackwell RTX 5070 Ti selects AV1 YUV 4:4:4!
+        let client_av1_444 = ClientCodecCaps {
+            supports_hevc_444_hw: true,
+            supports_av1_444_hw: true,
+            supports_dual_nv12_shader: true,
+            supports_hdr10: true,
+            max_refresh_hz: 120,
+        };
+        let cfg_av1 = NvencSessionConfig::negotiate(
+            &rtx5070ti,
+            &client_av1_444,
+            EncodeQualityMode::VisualLossless444,
+            3840,
+            2160,
+            120,
+            120_000,
+        );
+        assert_eq!(cfg_av1.codec, VideoCodec::Av1);
+        assert_eq!(cfg_av1.chroma, ChromaFormat::Yuv444Native);
+        assert_eq!(cfg_av1.chroma_format_idc, 3);
+        assert_eq!(cfg_av1.bit_depth, ColorBitDepth::Bit10Hdr);
+        assert_eq!(cfg_av1.tuning_info, NvEncTuningInfo::UltraLowLatency);
+        assert!(cfg_av1.zero_reorder_delay);
+        assert!(cfg_av1.intra_refresh);
+        assert!(!cfg_av1.dual_nv12_mode);
+
+        // Case B: Client supports HEVC 4:4:4 HW decode (e.g. Apple Silicon Mac) -> HEVC 4:4:4!
+        let client_hevc_444 = ClientCodecCaps {
+            supports_hevc_444_hw: true,
+            supports_av1_444_hw: false,
+            supports_dual_nv12_shader: true,
+            supports_hdr10: true,
+            max_refresh_hz: 120,
+        };
+        let cfg_hevc = NvencSessionConfig::negotiate(
+            &rtx5070ti,
+            &client_hevc_444,
+            EncodeQualityMode::VisualLossless444,
+            3840,
+            2160,
+            120,
+            150_000,
+        );
+        assert_eq!(cfg_hevc.codec, VideoCodec::Hevc);
+        assert_eq!(cfg_hevc.chroma, ChromaFormat::Yuv444Native);
+        assert_eq!(cfg_hevc.chroma_format_idc, 3);
+        assert!(!cfg_hevc.dual_nv12_mode);
+
+        // Case C: Hardware Lossless LAN mode -> HEVC 4:4:4 NV_ENC_TUNING_INFO_LOSSLESS + constQP = 0!
+        let cfg_lossless = NvencSessionConfig::negotiate(
+            &rtx5070ti,
+            &client_hevc_444,
+            EncodeQualityMode::HardwareLossless,
+            3840,
+            2160,
+            120,
+            300_000,
+        );
+        assert_eq!(cfg_lossless.codec, VideoCodec::Hevc);
+        assert_eq!(cfg_lossless.chroma, ChromaFormat::Yuv444Native);
+        assert_eq!(cfg_lossless.tuning_info, NvEncTuningInfo::Lossless);
+        assert_eq!(cfg_lossless.const_qp, Some(0));
+        assert_eq!(cfg_lossless.preset, NvEncPresetTier::P1);
+
+        // Case D: Client only decodes 4:2:0 HW (e.g. older iPad/Android) -> Dual-NV12 2-instance 4:4:4!
+        let client_420_only = ClientCodecCaps {
+            supports_hevc_444_hw: false,
+            supports_av1_444_hw: false,
+            supports_dual_nv12_shader: true,
+            supports_hdr10: false,
+            max_refresh_hz: 120,
+        };
+        let cfg_dual = NvencSessionConfig::negotiate(
+            &rtx5070ti,
+            &client_420_only,
+            EncodeQualityMode::VisualLossless444,
+            2732,
+            2048,
+            120,
+            80_000,
+        );
+        assert_eq!(cfg_dual.chroma, ChromaFormat::Yuv444DualNv12);
+        assert!(cfg_dual.dual_nv12_mode);
+        assert_eq!(cfg_dual.chroma_format_idc, 1);
+
+        // Case E: AMD Radeon Host GPU -> automatically falls back to Dual-NV12 for crisp 4:4:4!
+        let amd_gpu = GpuCapabilityProfile::detect_from_adapter_name("AMD Radeon RX 7900 XTX");
+        assert_eq!(amd_gpu.vendor, GpuVendor::Amd);
+        assert!(!amd_gpu.supports_hevc_444);
+        let cfg_amd_dual = NvencSessionConfig::negotiate(
+            &amd_gpu,
+            &client_hevc_444,
+            EncodeQualityMode::VisualLossless444,
+            2560,
+            1440,
+            120,
+            80_000,
+        );
+        assert_eq!(cfg_amd_dual.chroma, ChromaFormat::Yuv444DualNv12);
+        assert!(cfg_amd_dual.dual_nv12_mode);
+    }
+
+    // ========================================================================
+    // 2. BT.709 YUV 4:4:4 & Dual-NV12 Chroma Split / Reconstruction Accuracy
+    // ========================================================================
+
+    #[test]
+    fn bt709_yuv444_and_dual_nv12_preserve_1px_subpixel_chroma_accurately() {
+        // Verify embedded HLSL compute shaders contain production threadgroups & BT.709 matrices
+        assert!(BGRA_TO_YUV444_HLSL.contains("[numthreads(16, 16, 1)]"));
+        assert!(BGRA_TO_YUV444_HLSL.contains("0.21260000"));
+        assert!(BGRA_TO_DUAL_NV12_HLSL.contains("[numthreads(16, 16, 1)]"));
+        assert!(BGRA_TO_DUAL_NV12_HLSL.contains("Stream1Y"));
+
+        // Worst-case 1px alternating R/G/B/Yellow ClearType subpixel pattern (64x32)
+        let width = 64usize;
+        let height = 32usize;
+        let original_bgra = SyntheticTestCaptureBackend::generate_subpixel_bgra(
+            width as u32,
+            height as u32,
+            3,
+        );
+
+        // Native YUV 4:4:4 forward + inverse round-trip
+        let planes = convert_bgra_to_yuv444_cpu(&original_bgra, width, height).expect("yuv444");
+        let recon_444 = reconstruct_yuv444_to_bgra_cpu(&planes);
+        assert_eq!(recon_444.len(), original_bgra.len());
+
+        // Dual-NV12 chroma-split forward + inverse round-trip
+        let dual = convert_bgra_to_dual_nv12_cpu(&original_bgra, width, height).expect("dual nv12");
+        assert_eq!(dual.stream0.y.len(), width * height);
+        assert_eq!(dual.stream0.uv.len(), (width / 2) * (height / 2) * 2);
+        assert_eq!(dual.stream1.y.len(), width * height);
+        assert_eq!(dual.stream1.uv.len(), (width / 2) * (height / 2) * 2);
+        let recon_dual = reconstruct_dual_nv12_to_bgra_cpu(&dual);
+
+        // Dual-NV12 reconstruction must be BIT-EXACT identical to Native YUV 4:4:4 reconstruction!
+        assert_eq!(
+            recon_dual, recon_444,
+            "Dual-NV12 must reconstruct exact same 4:4:4 pixels as native planar YUV 4:4:4"
+        );
+
+        // Verify per-channel quantization error against original 8-bit BGRA is <= 2 LSB across all subpixels
+        let mut max_err = 0i32;
+        for (orig, rec) in original_bgra.iter().zip(recon_dual.iter()) {
+            let err = (*orig as i32 - *rec as i32).abs();
+            if err > max_err {
+                max_err = err;
+            }
+        }
+        assert!(
+            max_err <= 2,
+            "expected max 8-bit BT.709 round-trip quantization error <= 2, got {max_err}"
+        );
+    }
+
+    // ========================================================================
+    // 3. Seamless Window Tree Diffing (Main + #32768 Popup + Modal Dialog)
+    // ========================================================================
+
+    #[test]
+    fn seamless_window_tracker_diffs_main_popup_menu_combo_tooltip_and_modal_dialog() {
+        let mut tracker = SeamlessWindowTracker::new();
+        tracker.track_pid(4242);
+
+        let main_hwnd = 0x1001;
+        let popup_hwnd = 0x2002;
+        let dialog_hwnd = 0x3003;
+        let combo_hwnd = 0x4004;
+        let tooltip_hwnd = 0x5005;
+
+        // Tick 1: Main application window opens
+        let snap1 = vec![WindowSnapshot {
+            hwnd: main_hwnd,
+            owner_hwnd: 0,
+            process_id: 4242,
+            class_name: "Chrome_WidgetWin_1".into(),
+            title: "Visual Studio Code".into(),
+            bounds: WindowBounds {
+                x: 16384,
+                y: 0,
+                width: 1600,
+                height: 1000,
+            },
+            dpi_scale_percent: 150,
+            is_resizable: true,
+            is_focused: true,
+            z_order: 0,
+            is_tool_window: false,
+            has_caption: true,
+        }];
+        let ev1 = tracker.reconcile_snapshot(&snap1);
+        assert!(ev1.iter().any(|e| matches!(
+            e,
+            SeamlessWindowEvent::WindowCreated { meta }
+            if meta.window_id == main_hwnd && meta.kind == SeamlessWindowKind::MainWindow
+        )));
+        assert!(ev1.iter().any(|e| matches!(
+            e,
+            SeamlessWindowEvent::WindowFocusChanged {
+                focused_window_id: Some(id)
+            } if *id == main_hwnd
+        )));
+
+        // Tick 2: User opens right-click `#32768` popup menu, `ComboLBox`, tooltip, and `#32770` Save Dialog
+        let snap2 = vec![
+            WindowSnapshot {
+                title: "main.rs - Visual Studio Code".into(),
+                is_focused: false,
+                ..snap1[0].clone()
+            },
+            WindowSnapshot {
+                hwnd: popup_hwnd,
+                owner_hwnd: main_hwnd,
+                process_id: 4242,
+                class_name: "#32768".into(),
+                title: String::new(),
+                bounds: WindowBounds {
+                    x: 16600,
+                    y: 250,
+                    width: 240,
+                    height: 360,
+                },
+                dpi_scale_percent: 150,
+                is_resizable: false,
+                is_focused: false,
+                z_order: 1,
+                is_tool_window: true,
+                has_caption: false,
+            },
+            WindowSnapshot {
+                hwnd: dialog_hwnd,
+                owner_hwnd: main_hwnd,
+                process_id: 9999, // Owned cross-process COM file dialog still tracked via owner_hwnd!
+                class_name: "#32770".into(),
+                title: "Save As".into(),
+                bounds: WindowBounds {
+                    x: 16500,
+                    y: 120,
+                    width: 800,
+                    height: 600,
+                },
+                dpi_scale_percent: 150,
+                is_resizable: true,
+                is_focused: true,
+                z_order: 2,
+                is_tool_window: false,
+                has_caption: true,
+            },
+            WindowSnapshot {
+                hwnd: combo_hwnd,
+                owner_hwnd: dialog_hwnd,
+                process_id: 4242,
+                class_name: "ComboLBox".into(),
+                title: String::new(),
+                bounds: WindowBounds {
+                    x: 16600,
+                    y: 400,
+                    width: 300,
+                    height: 150,
+                },
+                dpi_scale_percent: 150,
+                is_resizable: false,
+                is_focused: false,
+                z_order: 3,
+                is_tool_window: true,
+                has_caption: false,
+            },
+            WindowSnapshot {
+                hwnd: tooltip_hwnd,
+                owner_hwnd: main_hwnd,
+                process_id: 4242,
+                class_name: "tooltips_class32".into(),
+                title: "Save file (Ctrl+S)".into(),
+                bounds: WindowBounds {
+                    x: 16420,
+                    y: 60,
+                    width: 140,
+                    height: 28,
+                },
+                dpi_scale_percent: 150,
+                is_resizable: false,
+                is_focused: false,
+                z_order: 4,
+                is_tool_window: true,
+                has_caption: false,
+            },
+        ];
+
+        let ev2 = tracker.reconcile_snapshot(&snap2);
+        assert!(ev2.iter().any(|e| matches!(
+            e,
+            SeamlessWindowEvent::WindowTitleChanged { window_id, title }
+            if *window_id == main_hwnd && title == "main.rs - Visual Studio Code"
+        )));
+        assert!(ev2.iter().any(|e| matches!(
+            e,
+            SeamlessWindowEvent::WindowCreated { meta }
+            if meta.window_id == popup_hwnd
+                && meta.owner_window_id == main_hwnd
+                && meta.kind == SeamlessWindowKind::PopupMenu
+        )));
+        assert!(ev2.iter().any(|e| matches!(
+            e,
+            SeamlessWindowEvent::WindowCreated { meta }
+            if meta.window_id == dialog_hwnd
+                && meta.owner_window_id == main_hwnd
+                && meta.kind == SeamlessWindowKind::Dialog
+        )));
+        assert!(ev2.iter().any(|e| matches!(
+            e,
+            SeamlessWindowEvent::WindowCreated { meta }
+            if meta.window_id == combo_hwnd && meta.kind == SeamlessWindowKind::ComboDropdown
+        )));
+        assert!(ev2.iter().any(|e| matches!(
+            e,
+            SeamlessWindowEvent::WindowCreated { meta }
+            if meta.window_id == tooltip_hwnd && meta.kind == SeamlessWindowKind::Tooltip
+        )));
+        assert!(ev2.iter().any(|e| matches!(
+            e,
+            SeamlessWindowEvent::WindowFocusChanged {
+                focused_window_id: Some(id)
+            } if *id == dialog_hwnd
+        )));
+
+        // Tick 3: Popup menu and dialog close; main window moves & regains focus
+        let mut moved_main = snap2[0].clone();
+        moved_main.bounds.x = 16450;
+        moved_main.bounds.width = 1800;
+        moved_main.is_focused = true;
+
+        let ev3 = tracker.reconcile_snapshot(&[moved_main]);
+        assert!(ev3.iter().any(|e| matches!(
+            e,
+            SeamlessWindowEvent::WindowGeometryChanged { window_id, bounds, .. }
+            if *window_id == main_hwnd && bounds.x == 16450 && bounds.width == 1800
+        )));
+        assert!(ev3.iter().any(|e| matches!(
+            e,
+            SeamlessWindowEvent::WindowClosed { window_id } if *window_id == popup_hwnd
+        )));
+        assert!(ev3.iter().any(|e| matches!(
+            e,
+            SeamlessWindowEvent::WindowClosed { window_id } if *window_id == dialog_hwnd
+        )));
+        assert!(ev3.iter().any(|e| matches!(
+            e,
+            SeamlessWindowEvent::WindowFocusChanged {
+                focused_window_id: Some(id)
+            } if *id == main_hwnd
+        )));
+    }
+
+    // ========================================================================
+    // 4. Virtual Display Topology & Privacy Screen State Transitions
+    // ========================================================================
+
+    #[test]
+    fn virtual_display_idd_lifecycle_and_privacy_screen_transitions() {
+        let initial = DisplayTopology {
+            displays: vec![DisplayDescriptor {
+                display_id: 0,
+                name: r"\\.\DISPLAY1".into(),
+                gpu_adapter_name: "NVIDIA GeForce RTX 5070 Ti".into(),
+                is_primary: true,
+                is_virtual_idd: false,
+                is_seamless_sandbox: false,
+                desktop_x: 0,
+                desktop_y: 0,
+                width: 3840,
+                height: 2160,
+                refresh_hz: 144,
+                dpi_scale_percent: 150,
+                hdr_enabled: true,
+            }],
+            privacy_blank_screen: false,
+        };
+
+        let mut vd = VirtualDisplayController::new(initial).with_dry_run(true);
+
+        // Create iPad Pro virtual monitor (2732x2048 @ 120Hz)
+        let topo1 = vd
+            .apply_command(VirtualDisplayCommand::CreateMonitor {
+                width: 2732,
+                height: 2048,
+                refresh_hz: 120,
+                dpi_scale_percent: 200,
+                hdr: true,
+                for_seamless_sandbox: false,
+            })
+            .expect("create iPad Pro virtual display");
+        assert_eq!(topo1.displays.len(), 2);
+        let ipad_disp = &topo1.displays[1];
+        assert!(ipad_disp.is_virtual_idd);
+        assert!(!ipad_disp.is_seamless_sandbox);
+        assert_eq!(ipad_disp.desktop_x, 3840);
+        assert_eq!(ipad_disp.width, 2732);
+        assert_eq!(ipad_disp.height, 2048);
+        assert_eq!(ipad_disp.refresh_hz, 120);
+        let ipad_id = ipad_disp.display_id;
+
+        // Allocate offscreen Seamless App sandbox display
+        let sandbox = vd
+            .ensure_seamless_sandbox(2560, 1600, 120, 200)
+            .expect("create sandbox display");
+        assert!(sandbox.is_virtual_idd);
+        assert!(sandbox.is_seamless_sandbox);
+        assert!(sandbox.desktop_x >= SEAMLESS_SANDBOX_BASE_X);
+        // Second call returns the same sandbox without duplicating
+        let sandbox2 = vd.ensure_seamless_sandbox(2560, 1600, 120, 200).unwrap();
+        assert_eq!(sandbox2.display_id, sandbox.display_id);
+
+        // Resize iPad Pro display to Mac Retina 3024x1964@120Hz
+        let topo2 = vd
+            .apply_command(VirtualDisplayCommand::ResizeMonitor {
+                display_id: ipad_id,
+                width: 3024,
+                height: 1964,
+                refresh_hz: 120,
+                dpi_scale_percent: 200,
+            })
+            .expect("resize virtual display");
+        assert_eq!(
+            topo2
+                .displays
+                .iter()
+                .find(|d| d.display_id == ipad_id)
+                .unwrap()
+                .width,
+            3024
+        );
+
+        // Attempting to remove physical display 0 must fail!
+        let err = vd
+            .apply_command(VirtualDisplayCommand::RemoveMonitor { display_id: 0 })
+            .unwrap_err();
+        assert!(matches!(err, VirtualDisplayError::NotVirtualDisplay(0)));
+
+        // Enable & disable physical monitor privacy screen blanking
+        let topo_priv = vd
+            .apply_command(VirtualDisplayCommand::SetPrivacyBlankPhysicalMonitors { enabled: true })
+            .expect("enable privacy screen");
+        assert!(topo_priv.privacy_blank_screen);
+
+        let topo_unpriv = vd
+            .apply_command(VirtualDisplayCommand::SetPrivacyBlankPhysicalMonitors {
+                enabled: false,
+            })
+            .expect("disable privacy screen");
+        assert!(!topo_unpriv.privacy_blank_screen);
+
+        // Remove virtual iPad Pro display cleanly
+        let topo_removed = vd
+            .apply_command(VirtualDisplayCommand::RemoveMonitor {
+                display_id: ipad_id,
+            })
+            .expect("remove virtual display");
+        assert!(topo_removed.displays.iter().all(|d| d.display_id != ipad_id));
+    }
+
+    // ========================================================================
+    // 5. NACK Shard Retransmission, Reference Frame Invalidation, Cursor Cache,
+    //    Auth, Seamless Launch, Input & Power Dry-Run End-to-End Wiring
+    // ========================================================================
+
+    #[test]
+    fn nack_retransmission_and_reference_frame_invalidation_wiring() {
+        let cfg = HostConfig {
+            access_password: Some("rtx-5070ti-secret".into()),
+            dry_run_power: true,
+            ..HostConfig::default()
+        };
+        let mut engine = HostSessionEngine::new_synthetic_rtx5070ti(cfg, 640, 360).expect("engine");
+
+        // 1. Authenticate with valid SHA-256 proof
+        let auth_replies = engine
+            .handle_control_message(ControlMessage::Authenticate {
+                device_id: "macbook-m4".into(),
+                password_proof_sha256: compute_password_proof_sha256("rtx-5070ti-secret"),
+                requested_mode: SessionViewMode::FullDesktop {
+                    active_display_ids: vec![0],
+                },
+            })
+            .expect("auth");
+        assert!(engine.is_authenticated());
+        assert!(auth_replies.iter().any(|a| matches!(
+            a,
+            SessionOutboundAction::Control(ControlMessage::AuthResult { accepted: true, host_gpu_name, .. })
+            if host_gpu_name.contains("RTX 5070 Ti")
+        )));
+
+        // 2. Client advertises 4:2:0-only HW decoder + Dual-NV12 shader -> host renegotiates Dual-NV12!
+        engine
+            .handle_control_message(ControlMessage::VideoFeedback(
+                VideoFeedback::ClientCodecCapabilities {
+                    supports_hevc_444_hw: false,
+                    supports_av1_444_hw: false,
+                    supports_dual_nv12_shader: true,
+                    supports_hdr10: false,
+                    max_refresh_hz: 120,
+                },
+            ))
+            .expect("negotiate dual nv12");
+        assert!(engine.encoder().config().dual_nv12_mode);
+        assert_eq!(engine.encoder().config().chroma, ChromaFormat::Yuv444DualNv12);
+
+        // 3. Produce tick 1 -> must emit cursor WITH bitmap + shards for BOTH substream 0 and substream 1!
+        let tick1 = engine.produce_media_tick().expect("tick 1");
+        assert!(tick1.cursor.as_ref().and_then(|c| c.shape.as_ref()).is_some());
+        assert!(tick1.video_shards.iter().any(|s| s.header.substream_id == 0));
+        assert!(tick1.video_shards.iter().any(|s| s.header.substream_id == 1));
+        assert!(tick1.audio.is_some());
+
+        let first_shard = &tick1.video_shards[0];
+        let target_track = first_shard.header.track_id;
+        let target_frame = first_shard.header.frame_id;
+        let target_shard_idx = first_shard.header.shard_index;
+
+        // 4. Produce tick 2 -> cursor shape did NOT change, so shape bitmap MUST be omitted (None)!
+        let tick2 = engine.produce_media_tick().expect("tick 2");
+        let c2 = tick2.cursor.as_ref().expect("cursor tick 2");
+        assert!(
+            c2.shape.is_none(),
+            "cursor shape cache must omit bitmap when shape hash matches"
+        );
+        assert_ne!(c2.shape_hash, 0);
+
+        // 5. SelectiveNack for lost shard -> must return exact cached shard(s) immediately!
+        let nack_actions = engine
+            .handle_control_message(ControlMessage::VideoFeedback(VideoFeedback::SelectiveNack {
+                track_id: target_track,
+                frame_id: target_frame,
+                missing_shards: vec![target_shard_idx],
+            }))
+            .expect("selective nack");
+        assert!(
+            !nack_actions.is_empty(),
+            "NACK retransmit cache must return missing shard(s)"
+        );
+        assert!(nack_actions.iter().all(|a| matches!(
+            a,
+            SessionOutboundAction::RetransmitShard(s)
+            if s.header.track_id == target_track
+                && s.header.frame_id == target_frame
+                && s.header.shard_index == target_shard_idx
+        )));
+
+        // 6. InvalidateReferenceFrame -> wired directly to NVENC `invalidate_reference_frames`!
+        engine
+            .handle_control_message(ControlMessage::VideoFeedback(
+                VideoFeedback::InvalidateReferenceFrame {
+                    track_id: target_track,
+                    damaged_frame_id: target_frame,
+                    last_good_frame_id: 0,
+                },
+            ))
+            .expect("invalidate ref frame");
+        assert_eq!(
+            engine.encoder().last_invalidation(),
+            Some(ReferenceInvalidationRecord {
+                damaged_frame_id: target_frame,
+                last_good_frame_id: 0,
+            })
+        );
+
+        // 7. Input batch + dry-run power command + seamless app catalog request
+        engine
+            .handle_control_message(ControlMessage::InputBatch(vec![
+                InputEvent::MouseMoveAbsolute {
+                    surface_id: 0,
+                    norm_x: 0.5,
+                    norm_y: 0.5,
+                },
+                InputEvent::MouseButton {
+                    surface_id: 0,
+                    button: MouseButton::Left,
+                    pressed: true,
+                },
+                InputEvent::UnicodeText {
+                    text: "你好 PrismaDesk".into(),
+                },
+            ]))
+            .expect("inject input batch");
+        assert_eq!(engine.input_injector().injected_count(), 3);
+
+        engine
+            .handle_control_message(ControlMessage::Power(HostPowerCommand::SendCtrlAltDel))
+            .expect("power dry run");
+        assert_eq!(
+            engine.power_manager().executed_commands(),
+            &[HostPowerCommand::SendCtrlAltDel]
+        );
+
+        let catalog_actions = engine
+            .handle_control_message(ControlMessage::SeamlessCommand(
+                SeamlessClientCommand::RequestAppCatalog,
+            ))
+            .expect("request app catalog");
+        assert!(catalog_actions.iter().any(|a| matches!(
+            a,
+            SessionOutboundAction::Control(ControlMessage::SeamlessEvent(
+                SeamlessWindowEvent::AppCatalogUpdated { apps }
+            )) if !apps.is_empty()
+        )));
+    }
+
+    #[test]
+    fn cursor_shape_cache_deduplicates_identical_bitmaps_and_sends_on_change() {
+        let mut cache = CursorShapeCache::new();
+        let arrow = CursorShapePayload {
+            format: CursorPixelFormat::Rgba8,
+            width: 2,
+            height: 2,
+            hotspot_x: 0,
+            hotspot_y: 0,
+            pixels: vec![255; 16],
+        };
+        let ibeam = CursorShapePayload {
+            format: CursorPixelFormat::MonochromeAndXor,
+            width: 2,
+            height: 4,
+            hotspot_x: 1,
+            hotspot_y: 2,
+            pixels: vec![0xAA; 16],
+        };
+
+        let u1 = cache.build_update(0, 10, 20, true, Some(arrow.clone()));
+        assert!(u1.shape.is_some());
+
+        let u2 = cache.build_update(0, 15, 25, true, Some(arrow.clone()));
+        assert!(u2.shape.is_none());
+        assert_eq!(u1.shape_hash, u2.shape_hash);
+
+        let u3 = cache.build_update(0, 20, 30, true, Some(ibeam));
+        assert!(u3.shape.is_some());
+        assert_ne!(u3.shape_hash, u1.shape_hash);
+
+        // Switching back to already-cached arrow cursor omits bitmap too!
+        let u4 = cache.build_update(0, 25, 35, true, Some(arrow));
+        assert!(u4.shape.is_none());
+        assert_eq!(u4.shape_hash, u1.shape_hash);
+    }
+}

@@ -1,0 +1,22 @@
+# Rust
+/target/
+**/*.rs.bk
+
+# Flutter / Dart
+client-flutter/.dart_tool/
+client-flutter/.flutter-plugins
+client-flutter/.flutter-plugins-dependencies
+client-flutter/build/
+client-flutter/ios/Pods/
+client-flutter/macos/Pods/
+client-flutter/.packages
+client-flutter/pubspec.lock
+
+# macOS / Windows / IDEs
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.log
+*.env

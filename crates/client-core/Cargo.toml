@@ -1,0 +1,30 @@
+[package]
+name = "prismadesk-client-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Cross-platform PrismaDesk client session engine and C-ABI FFI bridge for Flutter & native zero-copy GPU decoders"
+
+[lib]
+name = "prismadesk_client_core"
+crate-type = ["rlib", "staticlib", "cdylib"]
+
+[dependencies]
+prismadesk-proto.workspace = true
+prismadesk-net.workspace = true
+tokio.workspace = true
+bytes.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+parking_lot.workspace = true
+dashmap.workspace = true
+sha2.workspace = true
+rand.workspace = true
+
+[dev-dependencies]
+prismadesk-serverd = { path = "../serverd" }
+prismadesk-host = { path = "../host-win" }
+prismadesk-wake-buddy = { path = "../wake-buddy" }

@@ -1,0 +1,21 @@
+[Unit]
+Description=PrismaDesk Wake-Buddy (LAN Wake-on-LAN + Smart-Plug orchestrator)
+Documentation=https://example.invalid/prismadesk
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# 按实际部署路径修改（OpenWrt 上通常是 /usr/bin/prismadesk-wake-buddy）
+ExecStart=/usr/local/bin/prismadesk-wake-buddy daemon
+EnvironmentFile=-/etc/prismadesk/wake-buddy.env
+Restart=always
+RestartSec=5
+# 内存占用 < 5MB，无需额外限制；保留最小化的安全加固
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

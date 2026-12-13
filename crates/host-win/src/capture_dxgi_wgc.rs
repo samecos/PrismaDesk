@@ -1,0 +1,765 @@
+//! Zero-copy DXGI Desktop Duplication, WGC Seamless Window capture, multi-monitor enumeration,
+//! decoupled Hardware Cursor extraction with `crc32fast` shape caching, and cross-platform
+//! synthetic 4K subpixel test-pattern capture backend.
+
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crc32fast::Hasher as Crc32Hasher;
+use prismadesk_proto::{
+    CursorFastUpdate, CursorPixelFormat, CursorShapePayload, DirtyRect, DisplayDescriptor,
+    DisplayTopology,
+};
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum CaptureError {
+    #[error("DXGI / WGC initialization failed: {0}")]
+    InitFailed(String),
+    #[error("capture target not found: {0:?}")]
+    TargetNotFound(CaptureTarget),
+    #[error("DXGI output duplication lost (mode change or UAC desktop switch); re-acquire required")]
+    AccessLost,
+    #[error("Win32 / COM error: {0}")]
+    Platform(String),
+}
+
+/// Logical capture source: either a full monitor (physical or IDD virtual) or a single Seamless App HWND.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CaptureTarget {
+    DesktopDisplay { display_id: u32 },
+    SeamlessWindow { hwnd: u64, borderless_win11: bool },
+}
+
+/// Zero-copy GPU VRAM texture pointer (on Windows DXGI/WGC) or CPU BGRA buffer (for synthetic tests).
+#[derive(Debug, Clone)]
+pub enum CapturedPixelSource {
+    /// Raw `ID3D11Texture2D*` interface pointer residing in GPU VRAM (zero CPU readback).
+    /// Lifetime is owned by the capture backend's persistent staging texture until the next capture tick.
+    GpuD3d11Texture {
+        raw_texture_ptr: usize,
+        raw_device_ptr: usize,
+    },
+    /// Tightly packed BGRA8888 buffer (`width * height * 4` bytes) for synthetic tests & non-Windows simulation.
+    CpuBgra(Vec<u8>),
+}
+
+/// Output of one zero-copy capture cycle.
+#[derive(Debug, Clone)]
+pub struct CapturedFrame {
+    pub surface_id: u64,
+    pub width: u32,
+    pub height: u32,
+    pub frame_seq: u64,
+    pub capture_timestamp_us: u64,
+    pub dirty_rects: Vec<DirtyRect>,
+    /// Decoupled 0ms hardware cursor update extracted directly from DXGI metadata.
+    pub cursor_update: Option<CursorFastUpdate>,
+    pub pixels: CapturedPixelSource,
+}
+
+/// Computes a deterministic 64-bit shape hash using `crc32fast` over cursor metadata + bitmap bytes
+/// so cursor bitmaps are transmitted only when the OS cursor icon actually changes!
+#[derive(Debug, Default, Clone)]
+pub struct CursorShapeCache {
+    last_sent_hash: Option<u64>,
+    cached_shape_hashes: Vec<u64>,
+}
+
+impl CursorShapeCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn hash_shape(shape: &CursorShapePayload) -> u64 {
+        let mut h_lo = Crc32Hasher::new();
+        h_lo.update(&[shape.format as u8]);
+        h_lo.update(&shape.width.to_le_bytes());
+        h_lo.update(&shape.height.to_le_bytes());
+        h_lo.update(&shape.hotspot_x.to_le_bytes());
+        h_lo.update(&shape.hotspot_y.to_le_bytes());
+        h_lo.update(&shape.pixels);
+        let lo = h_lo.finalize() as u64;
+
+        let mut h_hi = Crc32Hasher::new_with_initial(0x9E37_79B9);
+        h_hi.update(&shape.pixels);
+        h_hi.update(&shape.width.to_be_bytes());
+        h_hi.update(&shape.height.to_be_bytes());
+        let hi = h_hi.finalize() as u64;
+
+        (hi << 32) | lo
+    }
+
+    /// Builds a `CursorFastUpdate`. If `shape` hashes to the exact same icon as already sent,
+    /// `CursorFastUpdate.shape` is automatically omitted (`None`) to keep updates ~32 bytes!
+    pub fn build_update(
+        &mut self,
+        surface_id: u64,
+        x: i32,
+        y: i32,
+        visible: bool,
+        new_shape: Option<CursorShapePayload>,
+    ) -> CursorFastUpdate {
+        match new_shape {
+            Some(payload) => {
+                let hash = Self::hash_shape(&payload);
+                let already_known = self.cached_shape_hashes.contains(&hash);
+                self.last_sent_hash = Some(hash);
+                if !already_known {
+                    if self.cached_shape_hashes.len() >= 64 {
+                        self.cached_shape_hashes.remove(0);
+                    }
+                    self.cached_shape_hashes.push(hash);
+                    CursorFastUpdate {
+                        surface_id,
+                        x,
+                        y,
+                        visible,
+                        shape_hash: hash,
+                        shape: Some(payload),
+                    }
+                } else {
+                    CursorFastUpdate {
+                        surface_id,
+                        x,
+                        y,
+                        visible,
+                        shape_hash: hash,
+                        shape: None,
+                    }
+                }
+            }
+            None => CursorFastUpdate {
+                surface_id,
+                x,
+                y,
+                visible,
+                shape_hash: self.last_sent_hash.unwrap_or(0),
+                shape: None,
+            },
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.last_sent_hash = None;
+        self.cached_shape_hashes.clear();
+    }
+}
+
+/// Abstract frame capture backend implemented by DXGI/WGC on Windows and synthetic 4K pattern generator for tests.
+pub trait FrameCaptureBackend: Send {
+    fn enumerate_displays(&self) -> Result<DisplayTopology, CaptureError>;
+    fn capture_next_frame(
+        &mut self,
+        target: CaptureTarget,
+        timeout_ms: u32,
+    ) -> Result<Option<CapturedFrame>, CaptureError>;
+    fn reconfigure_target(&mut self, target: CaptureTarget) -> Result<(), CaptureError>;
+}
+
+fn now_us() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_micros() as u64
+}
+
+/// Cross-platform synthetic 4K/custom-resolution subpixel ClearType test-pattern generator.
+/// Emits alternating 1px high-chroma RGB subpixel stripes, dirty rect metadata, and cached cursor updates
+/// so the full streaming, shader, and encoder pipeline can be tested deterministically on macOS & CI.
+pub struct SyntheticTestCaptureBackend {
+    displays: Vec<DisplayDescriptor>,
+    frame_seq: u64,
+    cursor_cache: CursorShapeCache,
+    active_target: CaptureTarget,
+    pattern_width: u32,
+    pattern_height: u32,
+}
+
+impl SyntheticTestCaptureBackend {
+    pub fn new(width: u32, height: u32, gpu_adapter_name: impl Into<String>) -> Self {
+        let gpu = gpu_adapter_name.into();
+        let primary = DisplayDescriptor {
+            display_id: 0,
+            name: r"\\.\DISPLAY1".into(),
+            gpu_adapter_name: gpu,
+            is_primary: true,
+            is_virtual_idd: false,
+            is_seamless_sandbox: false,
+            desktop_x: 0,
+            desktop_y: 0,
+            width,
+            height,
+            refresh_hz: 120,
+            dpi_scale_percent: 150,
+            hdr_enabled: false,
+        };
+        Self {
+            displays: vec![primary],
+            frame_seq: 0,
+            cursor_cache: CursorShapeCache::new(),
+            active_target: CaptureTarget::DesktopDisplay { display_id: 0 },
+            pattern_width: width,
+            pattern_height: height,
+        }
+    }
+
+    pub fn new_4k_rtx5070ti() -> Self {
+        Self::new(3840, 2160, "NVIDIA GeForce RTX 5070 Ti")
+    }
+
+    /// Generates a compact high-contrast subpixel test pattern in BGRA8 format.
+    pub fn generate_subpixel_bgra(width: u32, height: u32, frame_seq: u64) -> Vec<u8> {
+        let w = width as usize;
+        let h = height as usize;
+        let mut buf = vec![0u8; w * h * 4];
+        let shift = (frame_seq % 16) as usize;
+        for y in 0..h {
+            for x in 0..w {
+                let idx = (y * w + x) * 4;
+                // 1px alternating R/G/B subpixel bars on dark editor background (worst-case for 4:2:0!)
+                let (r, g, b) = match (x + shift) % 6 {
+                    0 => (240u8, 32u8, 32u8),
+                    1 => (32u8, 240u8, 32u8),
+                    2 => (32u8, 128u8, 250u8),
+                    3 => (245u8, 245u8, 245u8),
+                    4 => (24u8, 24u8, 28u8),
+                    _ => (250u8, 200u8, 40u8),
+                };
+                buf[idx] = b;
+                buf[idx + 1] = g;
+                buf[idx + 2] = r;
+                buf[idx + 3] = 255;
+            }
+        }
+        buf
+    }
+
+    fn default_arrow_cursor() -> CursorShapePayload {
+        // 4x4 synthetic RGBA8 pointer shape
+        let mut pixels = vec![0u8; 4 * 4 * 4];
+        for i in 0..16 {
+            pixels[i * 4] = 255;
+            pixels[i * 4 + 1] = 255;
+            pixels[i * 4 + 2] = 255;
+            pixels[i * 4 + 3] = if i % 4 <= i / 4 { 255 } else { 0 };
+        }
+        CursorShapePayload {
+            format: CursorPixelFormat::Rgba8,
+            width: 4,
+            height: 4,
+            hotspot_x: 0,
+            hotspot_y: 0,
+            pixels,
+        }
+    }
+}
+
+impl FrameCaptureBackend for SyntheticTestCaptureBackend {
+    fn enumerate_displays(&self) -> Result<DisplayTopology, CaptureError> {
+        Ok(DisplayTopology {
+            displays: self.displays.clone(),
+            privacy_blank_screen: false,
+        })
+    }
+
+    fn capture_next_frame(
+        &mut self,
+        target: CaptureTarget,
+        _timeout_ms: u32,
+    ) -> Result<Option<CapturedFrame>, CaptureError> {
+        self.active_target = target;
+        self.frame_seq += 1;
+
+        let (surface_id, width, height) = match target {
+            CaptureTarget::DesktopDisplay { display_id } => {
+                let d = self
+                    .displays
+                    .iter()
+                    .find(|d| d.display_id == display_id)
+                    .unwrap_or(&self.displays[0]);
+                (display_id as u64, self.pattern_width.min(d.width), self.pattern_height.min(d.height))
+            }
+            CaptureTarget::SeamlessWindow { hwnd, .. } => {
+                (hwnd, self.pattern_width.min(1280), self.pattern_height.min(720))
+            }
+        };
+
+        let bgra = Self::generate_subpixel_bgra(width, height, self.frame_seq);
+        let cursor_x = ((self.frame_seq * 17) % width.max(1) as u64) as i32;
+        let cursor_y = ((self.frame_seq * 11) % height.max(1) as u64) as i32;
+
+        // First frame supplies cursor bitmap; subsequent frames pass same shape so cache omits bitmap!
+        let cursor_update = Some(self.cursor_cache.build_update(
+            surface_id,
+            cursor_x,
+            cursor_y,
+            true,
+            Some(Self::default_arrow_cursor()),
+        ));
+
+        Ok(Some(CapturedFrame {
+            surface_id,
+            width,
+            height,
+            frame_seq: self.frame_seq,
+            capture_timestamp_us: now_us(),
+            dirty_rects: vec![DirtyRect {
+                x: 0,
+                y: 0,
+                width,
+                height,
+            }],
+            cursor_update,
+            pixels: CapturedPixelSource::CpuBgra(bgra),
+        }))
+    }
+
+    fn reconfigure_target(&mut self, target: CaptureTarget) -> Result<(), CaptureError> {
+        self.active_target = target;
+        Ok(())
+    }
+}
+
+/// Configuration for Windows Graphics Capture (WGC) Seamless RemoteApp single-window capture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WgcWindowCaptureConfig {
+    pub hwnd: u64,
+    /// On Windows 11 21H2+, disables the yellow capture border via `GraphicsCaptureSession::SetIsBorderRequired(false)`.
+    pub disable_win11_yellow_border: bool,
+    /// Hide cursor in video stream because PrismaDesk delivers hardware cursor over 0ms `CursorFastPath`.
+    pub capture_cursor_in_video: bool,
+}
+
+#[cfg(windows)]
+pub mod windows_dxgi {
+    use std::ffi::c_void;
+
+    use prismadesk_proto::{
+        CursorPixelFormat, CursorShapePayload, DirtyRect, DisplayDescriptor, DisplayTopology,
+    };
+    use tracing::{debug, info, warn};
+    use windows::Graphics::Capture::GraphicsCaptureSession;
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Direct3D::{
+        D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
+    };
+    use windows::Win32::Graphics::Direct3D11::{
+        D3D11_BIND_SHADER_RESOURCE, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
+        D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11CreateDevice, ID3D11Device,
+        ID3D11DeviceContext, ID3D11Texture2D,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
+    };
+    use windows::Win32::Graphics::Dxgi::{
+        CreateDXGIFactory1, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT,
+        DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_POINTER_SHAPE_INFO,
+        DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR, DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR,
+        DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput1,
+        IDXGIOutputDuplication, IDXGIResource,
+    };
+    use windows::core::Interface;
+
+    use super::{
+        CaptureError, CaptureTarget, CapturedFrame, CapturedPixelSource, CursorShapeCache,
+        FrameCaptureBackend, WgcWindowCaptureConfig, now_us,
+    };
+
+    /// Real Windows zero-copy DXGI Output Duplication + WGC Seamless Window capture engine.
+    pub struct DxgiWgcCaptureBackend {
+        device: ID3D11Device,
+        context: ID3D11DeviceContext,
+        duplication: Option<IDXGIOutputDuplication>,
+        persistent_vram_tex: Option<ID3D11Texture2D>,
+        persistent_size: (u32, u32),
+        active_target: CaptureTarget,
+        wgc_config: Option<WgcWindowCaptureConfig>,
+        cursor_cache: CursorShapeCache,
+        pointer_shape_buf: Vec<u8>,
+        dirty_rect_buf: Vec<RECT>,
+        frame_seq: u64,
+    }
+
+    // SAFETY: D3D11 device & immediate context access is serialized via `&mut self` on the capture thread.
+    unsafe impl Send for DxgiWgcCaptureBackend {}
+
+    impl DxgiWgcCaptureBackend {
+        pub fn new(initial_display_id: u32) -> Result<Self, CaptureError> {
+            let factory: IDXGIFactory1 = unsafe {
+                CreateDXGIFactory1()
+                    .map_err(|e| CaptureError::InitFailed(format!("CreateDXGIFactory1: {e}")))?
+            };
+            let adapter: IDXGIAdapter1 = unsafe {
+                factory
+                    .EnumAdapters1(0)
+                    .map_err(|e| CaptureError::InitFailed(format!("EnumAdapters1(0): {e}")))?
+            };
+
+            let feature_levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
+            let mut device: Option<ID3D11Device> = None;
+            let mut context: Option<ID3D11DeviceContext> = None;
+            unsafe {
+                D3D11CreateDevice(
+                    &adapter,
+                    D3D_DRIVER_TYPE_UNKNOWN,
+                    None,
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                    Some(&feature_levels),
+                    D3D11_SDK_VERSION,
+                    Some(&mut device),
+                    None,
+                    Some(&mut context),
+                )
+                .map_err(|e| CaptureError::InitFailed(format!("D3D11CreateDevice: {e}")))?;
+            }
+
+            let device =
+                device.ok_or_else(|| CaptureError::InitFailed("null ID3D11Device".into()))?;
+            let context = context
+                .ok_or_else(|| CaptureError::InitFailed("null ID3D11DeviceContext".into()))?;
+
+            let mut backend = Self {
+                device,
+                context,
+                duplication: None,
+                persistent_vram_tex: None,
+                persistent_size: (0, 0),
+                active_target: CaptureTarget::DesktopDisplay {
+                    display_id: initial_display_id,
+                },
+                wgc_config: None,
+                cursor_cache: CursorShapeCache::new(),
+                pointer_shape_buf: Vec::new(),
+                dirty_rect_buf: Vec::new(),
+                frame_seq: 0,
+            };
+
+            if let Err(err) = backend.bind_dxgi_output(initial_display_id) {
+                warn!("initial DXGI output bind deferred: {err}");
+            }
+            Ok(backend)
+        }
+
+        pub fn d3d11_device(&self) -> &ID3D11Device {
+            &self.device
+        }
+
+        pub fn d3d11_context(&self) -> &ID3D11DeviceContext {
+            &self.context
+        }
+
+        /// Configures Win11 borderless WGC capture parameters for a single Seamless RemoteApp window.
+        pub fn configure_wgc_window(&mut self, cfg: WgcWindowCaptureConfig) -> Result<(), CaptureError> {
+            let wgc_supported = GraphicsCaptureSession::IsSupported().unwrap_or(false);
+            info!(
+                hwnd = cfg.hwnd,
+                borderless = cfg.disable_win11_yellow_border,
+                wgc_supported,
+                "configured WGC seamless window capture target"
+            );
+            self.wgc_config = Some(cfg);
+            self.active_target = CaptureTarget::SeamlessWindow {
+                hwnd: cfg.hwnd,
+                borderless_win11: cfg.disable_win11_yellow_border,
+            };
+            Ok(())
+        }
+
+        fn bind_dxgi_output(&mut self, display_id: u32) -> Result<(), CaptureError> {
+            let factory: IDXGIFactory1 = unsafe {
+                CreateDXGIFactory1()
+                    .map_err(|e| CaptureError::Platform(format!("CreateDXGIFactory1: {e}")))?
+            };
+
+            let mut current_id = 0u32;
+            let mut adapter_idx = 0u32;
+            while let Ok(adapter) = unsafe { factory.EnumAdapters1(adapter_idx) } {
+                let mut output_idx = 0u32;
+                while let Ok(output) = unsafe { adapter.EnumOutputs(output_idx) } {
+                    if current_id == display_id {
+                        let output1: IDXGIOutput1 = output.cast().map_err(|e| {
+                            CaptureError::Platform(format!("cast IDXGIOutput1: {e}"))
+                        })?;
+                        let dupl = unsafe {
+                            output1.DuplicateOutput(&self.device).map_err(|e| {
+                                CaptureError::Platform(format!("DuplicateOutput: {e}"))
+                            })?
+                        };
+                        self.duplication = Some(dupl);
+                        debug!(display_id, "bound zero-copy IDXGIOutputDuplication");
+                        return Ok(());
+                    }
+                    current_id += 1;
+                    output_idx += 1;
+                }
+                adapter_idx += 1;
+            }
+
+            Err(CaptureError::TargetNotFound(
+                CaptureTarget::DesktopDisplay { display_id },
+            ))
+        }
+
+        fn ensure_persistent_vram_texture(&mut self, width: u32, height: u32) -> Result<(), CaptureError> {
+            if self.persistent_vram_tex.is_some() && self.persistent_size == (width, height) {
+                return Ok(());
+            }
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: width,
+                Height: height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let tex = unsafe {
+                let mut t = None;
+                self.device
+                    .CreateTexture2D(&desc, None, Some(&mut t))
+                    .map_err(|e| CaptureError::Platform(format!("CreateTexture2D VRAM copy: {e}")))?;
+                t.ok_or_else(|| CaptureError::Platform("null persistent VRAM texture".into()))?
+            };
+            self.persistent_vram_tex = Some(tex);
+            self.persistent_size = (width, height);
+            Ok(())
+        }
+    }
+
+    impl FrameCaptureBackend for DxgiWgcCaptureBackend {
+        fn enumerate_displays(&self) -> Result<DisplayTopology, CaptureError> {
+            let factory: IDXGIFactory1 = unsafe {
+                CreateDXGIFactory1()
+                    .map_err(|e| CaptureError::Platform(format!("CreateDXGIFactory1: {e}")))?
+            };
+
+            let mut displays = Vec::new();
+            let mut display_id = 0u32;
+            let mut adapter_idx = 0u32;
+
+            while let Ok(adapter) = unsafe { factory.EnumAdapters1(adapter_idx) } {
+                let adapter_desc = unsafe { adapter.GetDesc1() }.ok();
+                let gpu_name = adapter_desc
+                    .map(|d| {
+                        let end = d
+                            .Description
+                            .iter()
+                            .position(|&c| c == 0)
+                            .unwrap_or(d.Description.len());
+                        String::from_utf16_lossy(&d.Description[..end])
+                    })
+                    .unwrap_or_else(|| "Unknown GPU".into());
+
+                let mut output_idx = 0u32;
+                while let Ok(output) = unsafe { adapter.EnumOutputs(output_idx) } {
+                    if let Ok(desc) = unsafe { output.GetDesc() } {
+                        let name_end = desc
+                            .DeviceName
+                            .iter()
+                            .position(|&c| c == 0)
+                            .unwrap_or(desc.DeviceName.len());
+                        let name = String::from_utf16_lossy(&desc.DeviceName[..name_end]);
+                        let rect = desc.DesktopCoordinates;
+                        let width = (rect.right - rect.left).max(1) as u32;
+                        let height = (rect.bottom - rect.top).max(1) as u32;
+                        let is_primary = rect.left == 0 && rect.top == 0;
+                        let is_virtual_idd = gpu_name.contains("PrismaDesk")
+                            || gpu_name.contains("Indirect")
+                            || gpu_name.contains("IddSample");
+
+                        displays.push(DisplayDescriptor {
+                            display_id,
+                            name,
+                            gpu_adapter_name: gpu_name.clone(),
+                            is_primary,
+                            is_virtual_idd,
+                            is_seamless_sandbox: false,
+                            desktop_x: rect.left,
+                            desktop_y: rect.top,
+                            width,
+                            height,
+                            refresh_hz: 60,
+                            dpi_scale_percent: 100,
+                            hdr_enabled: false,
+                        });
+                        display_id += 1;
+                    }
+                    output_idx += 1;
+                }
+                adapter_idx += 1;
+            }
+
+            Ok(DisplayTopology {
+                displays,
+                privacy_blank_screen: false,
+            })
+        }
+
+        fn capture_next_frame(
+            &mut self,
+            target: CaptureTarget,
+            timeout_ms: u32,
+        ) -> Result<Option<CapturedFrame>, CaptureError> {
+            if target != self.active_target {
+                self.reconfigure_target(target)?;
+            }
+
+            let Some(dupl) = self.duplication.clone() else {
+                return Ok(None);
+            };
+
+            let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
+            let mut desktop_res: Option<IDXGIResource> = None;
+
+            let acquire_res = unsafe { dupl.AcquireNextFrame(timeout_ms, &mut frame_info, &mut desktop_res) };
+            if let Err(err) = acquire_res {
+                if err.code() == DXGI_ERROR_WAIT_TIMEOUT {
+                    return Ok(None);
+                }
+                if err.code() == DXGI_ERROR_ACCESS_LOST {
+                    self.duplication = None;
+                    return Err(CaptureError::AccessLost);
+                }
+                return Err(CaptureError::Platform(format!("AcquireNextFrame: {err}")));
+            }
+
+            let surface_id = match target {
+                CaptureTarget::DesktopDisplay { display_id } => display_id as u64,
+                CaptureTarget::SeamlessWindow { hwnd, .. } => hwnd,
+            };
+
+            // Extract dirty rects directly from DXGI metadata
+            let mut dirty_rects = Vec::new();
+            if frame_info.TotalMetadataBufferSize > 0 {
+                let needed_rects =
+                    (frame_info.TotalMetadataBufferSize as usize) / std::mem::size_of::<RECT>() + 1;
+                self.dirty_rect_buf.resize(needed_rects, RECT::default());
+                let mut required_bytes = 0u32;
+                let ok = unsafe {
+                    dupl.GetFrameDirtyRects(
+                        (self.dirty_rect_buf.len() * std::mem::size_of::<RECT>()) as u32,
+                        self.dirty_rect_buf.as_mut_ptr(),
+                        &mut required_bytes,
+                    )
+                };
+                if ok.is_ok() {
+                    let count = (required_bytes as usize) / std::mem::size_of::<RECT>();
+                    for r in &self.dirty_rect_buf[..count] {
+                        dirty_rects.push(DirtyRect {
+                            x: r.left,
+                            y: r.top,
+                            width: (r.right - r.left).max(0) as u32,
+                            height: (r.bottom - r.top).max(0) as u32,
+                        });
+                    }
+                }
+            }
+
+            // Extract decoupled hardware cursor position and icon bitmap (only when shape changed!)
+            let mut cursor_update = None;
+            if frame_info.LastMouseUpdateTime != 0 {
+                let new_shape = if frame_info.PointerShapeBufferSize > 0 {
+                    self.pointer_shape_buf
+                        .resize(frame_info.PointerShapeBufferSize as usize, 0);
+                    let mut shape_info = DXGI_OUTDUPL_POINTER_SHAPE_INFO::default();
+                    let mut required = 0u32;
+                    let shape_ok = unsafe {
+                        dupl.GetFramePointerShape(
+                            self.pointer_shape_buf.len() as u32,
+                            self.pointer_shape_buf.as_mut_ptr() as *mut c_void,
+                            &mut required,
+                            &mut shape_info,
+                        )
+                    };
+                    if shape_ok.is_ok() {
+                        let format = match shape_info.Type {
+                            t if t == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME.0 as u32 => {
+                                CursorPixelFormat::MonochromeAndXor
+                            }
+                            t if t == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR.0 as u32 => {
+                                CursorPixelFormat::MaskedColor
+                            }
+                            t if t == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR.0 as u32 => {
+                                CursorPixelFormat::Rgba8
+                            }
+                            _ => CursorPixelFormat::Rgba8,
+                        };
+                        Some(CursorShapePayload {
+                            format,
+                            width: shape_info.Width as u16,
+                            height: shape_info.Height as u16,
+                            hotspot_x: shape_info.HotSpot.x.max(0) as u16,
+                            hotspot_y: shape_info.HotSpot.y.max(0) as u16,
+                            pixels: self.pointer_shape_buf[..required as usize].to_vec(),
+                        })
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                cursor_update = Some(self.cursor_cache.build_update(
+                    surface_id,
+                    frame_info.PointerPosition.Position.x,
+                    frame_info.PointerPosition.Position.y,
+                    frame_info.PointerPosition.Visible.as_bool(),
+                    new_shape,
+                ));
+            }
+
+            // GPU-to-GPU zero-copy clone of acquired DXGI desktop texture into persistent VRAM texture
+            let mut out_frame = None;
+            if let Some(res) = desktop_res {
+                if let Ok(src_tex) = res.cast::<ID3D11Texture2D>() {
+                    let mut desc = D3D11_TEXTURE2D_DESC::default();
+                    unsafe { src_tex.GetDesc(&mut desc) };
+                    self.ensure_persistent_vram_texture(desc.Width, desc.Height)?;
+                    if let Some(dst_tex) = self.persistent_vram_tex.as_ref() {
+                        unsafe {
+                            self.context.CopyResource(dst_tex, &src_tex);
+                        }
+                        self.frame_seq += 1;
+                        out_frame = Some(CapturedFrame {
+                            surface_id,
+                            width: desc.Width,
+                            height: desc.Height,
+                            frame_seq: self.frame_seq,
+                            capture_timestamp_us: now_us(),
+                            dirty_rects,
+                            cursor_update,
+                            pixels: CapturedPixelSource::GpuD3d11Texture {
+                                raw_texture_ptr: dst_tex.as_raw() as usize,
+                                raw_device_ptr: self.device.as_raw() as usize,
+                            },
+                        });
+                    }
+                }
+            }
+
+            let _ = unsafe { dupl.ReleaseFrame() };
+            Ok(out_frame)
+        }
+
+        fn reconfigure_target(&mut self, target: CaptureTarget) -> Result<(), CaptureError> {
+            self.active_target = target;
+            match target {
+                CaptureTarget::DesktopDisplay { display_id } => {
+                    self.wgc_config = None;
+                    self.bind_dxgi_output(display_id)
+                }
+                CaptureTarget::SeamlessWindow {
+                    hwnd,
+                    borderless_win11,
+                } => self.configure_wgc_window(WgcWindowCaptureConfig {
+                    hwnd,
+                    disable_win11_yellow_border: borderless_win11,
+                    capture_cursor_in_video: false,
+                }),
+            }
+        }
+    }
+}

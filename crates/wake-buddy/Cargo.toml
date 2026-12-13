@@ -1,0 +1,21 @@
+[package]
+name = "prismadesk-wake-buddy"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Ultra-lightweight LAN Wake-on-LAN & Smart-Plug Webhook daemon for cold-booting powered-off PrismaDesk Windows hosts"
+
+[dependencies]
+prismadesk-proto.workspace = true
+prismadesk-net.workspace = true
+tokio.workspace = true
+bytes.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+bincode.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+clap.workspace = true
+socket2.workspace = true

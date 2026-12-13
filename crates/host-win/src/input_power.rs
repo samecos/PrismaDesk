@@ -1,0 +1,591 @@
+//! High-precision Win32 `SendInput` input injection (Virtual Desktop absolute/relative mouse,
+//! smooth scroll, hardware scancodes, and `KEYEVENTF_UNICODE` IME text) and Session 0 / Host
+//! Power Management (`Shutdown`, `Reboot`, `Sleep`, `Hibernate`, `LockWorkstation`, `SendCtrlAltDel`).
+
+use std::collections::BTreeMap;
+
+use prismadesk_proto::{
+    DisplayTopology, HostPowerCommand, InputEvent, MouseButton, SeamlessWindowMetadata,
+    TouchPhase, WindowBounds,
+};
+use thiserror::Error;
+use tracing::{debug, info};
+
+#[derive(Debug, Error)]
+pub enum InputPowerError {
+    #[error("Win32 SendInput failed: {0}")]
+    InputFailed(String),
+    #[error("power command '{command}' failed: {reason}")]
+    PowerCommandFailed { command: String, reason: String },
+}
+
+/// Virtual desktop bounding box spanning all active physical & virtual displays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VirtualDesktopBounds {
+    pub left: i32,
+    pub top: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl Default for VirtualDesktopBounds {
+    fn default() -> Self {
+        Self {
+            left: 0,
+            top: 0,
+            width: 3840,
+            height: 2160,
+        }
+    }
+}
+
+/// Maps normalized `[0.0, 1.0]` pointer coordinates on a display or seamless window surface
+/// into Win32 `0..=65535` `MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK` coordinates.
+#[derive(Debug, Default, Clone)]
+pub struct SurfaceCoordinateMapper {
+    pub virtual_desktop: VirtualDesktopBounds,
+    /// Map of `surface_id` (display_id as u64, or seamless HWND u64) -> desktop pixel bounds.
+    surfaces: BTreeMap<u64, WindowBounds>,
+}
+
+impl SurfaceCoordinateMapper {
+    pub fn update_from_topology(&mut self, topology: &DisplayTopology) {
+        if topology.displays.is_empty() {
+            return;
+        }
+        let mut min_x = i32::MAX;
+        let mut min_y = i32::MAX;
+        let mut max_x = i32::MIN;
+        let mut max_y = i32::MIN;
+
+        for d in &topology.displays {
+            min_x = min_x.min(d.desktop_x);
+            min_y = min_y.min(d.desktop_y);
+            max_x = max_x.max(d.desktop_x + d.width as i32);
+            max_y = max_y.max(d.desktop_y + d.height as i32);
+            self.surfaces.insert(
+                d.display_id as u64,
+                WindowBounds {
+                    x: d.desktop_x,
+                    y: d.desktop_y,
+                    width: d.width,
+                    height: d.height,
+                },
+            );
+        }
+
+        self.virtual_desktop = VirtualDesktopBounds {
+            left: min_x,
+            top: min_y,
+            width: (max_x - min_x).max(1) as u32,
+            height: (max_y - min_y).max(1) as u32,
+        };
+    }
+
+    pub fn register_seamless_window(&mut self, meta: &SeamlessWindowMetadata) {
+        self.surfaces.insert(meta.window_id, meta.bounds);
+    }
+
+    pub fn remove_surface(&mut self, surface_id: u64) {
+        self.surfaces.remove(&surface_id);
+    }
+
+    /// Converts normalized `[0.0, 1.0]` coordinates on `surface_id` into Win32 virtual-desktop
+    /// normalized `[0, 65535]` coordinates for `MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK`.
+    pub fn map_to_win32_virtual_desktop(&self, surface_id: u64, norm_x: f32, norm_y: f32) -> (i32, i32) {
+        let nx = norm_x.clamp(0.0, 1.0) as f64;
+        let ny = norm_y.clamp(0.0, 1.0) as f64;
+
+        let target = self.surfaces.get(&surface_id).copied().unwrap_or(WindowBounds {
+            x: self.virtual_desktop.left,
+            y: self.virtual_desktop.top,
+            width: self.virtual_desktop.width,
+            height: self.virtual_desktop.height,
+        });
+
+        let px = target.x as f64 + nx * target.width.saturating_sub(1) as f64;
+        let py = target.y as f64 + ny * target.height.saturating_sub(1) as f64;
+
+        let vd_w = self.virtual_desktop.width.saturating_sub(1).max(1) as f64;
+        let vd_h = self.virtual_desktop.height.saturating_sub(1).max(1) as f64;
+
+        let abs_x = (((px - self.virtual_desktop.left as f64) * 65535.0) / vd_w)
+            .clamp(0.0, 65535.0)
+            .round() as i32;
+        let abs_y = (((py - self.virtual_desktop.top as f64) * 65535.0) / vd_h)
+            .clamp(0.0, 65535.0)
+            .round() as i32;
+        (abs_x, abs_y)
+    }
+}
+
+/// High-precision input injector backed by Win32 `SendInput` on Windows and an event recorder in tests.
+pub struct Win32InputInjector {
+    mapper: SurfaceCoordinateMapper,
+    dry_run: bool,
+    injected_count: u64,
+    last_events: Vec<InputEvent>,
+}
+
+impl Default for Win32InputInjector {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Win32InputInjector {
+    pub fn new() -> Self {
+        Self {
+            mapper: SurfaceCoordinateMapper::default(),
+            dry_run: !cfg!(windows),
+            injected_count: 0,
+            last_events: Vec::new(),
+        }
+    }
+
+    pub fn with_dry_run(mut self, dry_run: bool) -> Self {
+        self.dry_run = dry_run;
+        self
+    }
+
+    pub fn mapper_mut(&mut self) -> &mut SurfaceCoordinateMapper {
+        &mut self.mapper
+    }
+
+    pub fn injected_count(&self) -> u64 {
+        self.injected_count
+    }
+
+    pub fn last_events(&self) -> &[InputEvent] {
+        &self.last_events
+    }
+
+    pub fn inject_batch(&mut self, events: &[InputEvent]) -> Result<usize, InputPowerError> {
+        let mut count = 0usize;
+        for ev in events {
+            self.inject_event(ev)?;
+            count += 1;
+        }
+        Ok(count)
+    }
+
+    pub fn inject_event(&mut self, event: &InputEvent) -> Result<(), InputPowerError> {
+        self.injected_count += 1;
+        if self.dry_run {
+            if self.last_events.len() >= 128 {
+                self.last_events.remove(0);
+            }
+            self.last_events.push(event.clone());
+            debug!(?event, "dry-run input event injected");
+            return Ok(());
+        }
+
+        #[cfg(windows)]
+        {
+            windows_input::send_input_event(&self.mapper, event)?;
+        }
+        Ok(())
+    }
+}
+
+/// Session 0 / Host Power Manager executing `HostPowerCommand` safely.
+pub struct PowerManager {
+    dry_run: bool,
+    executed_commands: Vec<HostPowerCommand>,
+}
+
+impl Default for PowerManager {
+    fn default() -> Self {
+        Self::new(false)
+    }
+}
+
+impl PowerManager {
+    pub fn new(dry_run: bool) -> Self {
+        Self {
+            dry_run: dry_run || !cfg!(windows),
+            executed_commands: Vec::new(),
+        }
+    }
+
+    pub fn executed_commands(&self) -> &[HostPowerCommand] {
+        &self.executed_commands
+    }
+
+    pub fn execute(&mut self, cmd: HostPowerCommand) -> Result<(), InputPowerError> {
+        info!(command = ?cmd, dry_run = self.dry_run, "executing host power command");
+        self.executed_commands.push(cmd.clone());
+
+        if self.dry_run {
+            return Ok(());
+        }
+
+        #[cfg(windows)]
+        {
+            windows_power::execute_power_command(cmd)?;
+        }
+        Ok(())
+    }
+}
+
+/// Helper converting scroll delta into Win32 `WHEEL_DELTA` (120 units per notch).
+pub fn wheel_delta_to_win32(delta: f32, is_pixel_precise: bool) -> i32 {
+    if is_pixel_precise {
+        (delta * 3.0).round() as i32
+    } else {
+        (delta * 120.0).round() as i32
+    }
+}
+
+/// Maps `MouseButton` + `pressed` to Win32 `(mouse_flags, mouse_data)`.
+pub fn mouse_button_to_win32_flags(button: MouseButton, pressed: bool) -> (u32, u32) {
+    match (button, pressed) {
+        (MouseButton::Left, true) => (0x0002, 0),    // MOUSEEVENTF_LEFTDOWN
+        (MouseButton::Left, false) => (0x0004, 0),   // MOUSEEVENTF_LEFTUP
+        (MouseButton::Right, true) => (0x0008, 0),   // MOUSEEVENTF_RIGHTDOWN
+        (MouseButton::Right, false) => (0x0010, 0),  // MOUSEEVENTF_RIGHTUP
+        (MouseButton::Middle, true) => (0x0020, 0),  // MOUSEEVENTF_MIDDLEDOWN
+        (MouseButton::Middle, false) => (0x0040, 0), // MOUSEEVENTF_MIDDLEUP
+        (MouseButton::Back, true) => (0x0080, 1),    // MOUSEEVENTF_XDOWN, XBUTTON1
+        (MouseButton::Back, false) => (0x0100, 1),   // MOUSEEVENTF_XUP, XBUTTON1
+        (MouseButton::Forward, true) => (0x0080, 2), // MOUSEEVENTF_XDOWN, XBUTTON2
+        (MouseButton::Forward, false) => (0x0100, 2),// MOUSEEVENTF_XUP, XBUTTON2
+    }
+}
+
+/// Maps `TouchPhase` to whether primary pointer contact is down or up for fallback synthesis.
+pub fn touch_phase_mouse_transition(phase: TouchPhase) -> Option<bool> {
+    match phase {
+        TouchPhase::Down => Some(true),
+        TouchPhase::Up | TouchPhase::Cancel => Some(false),
+        TouchPhase::Move => None,
+    }
+}
+
+#[cfg(windows)]
+mod windows_input {
+    use prismadesk_proto::InputEvent;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT,
+        KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, KEYEVENTF_UNICODE,
+        MOUSE_EVENT_FLAGS, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN,
+        MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL,
+        MOUSEINPUT, SendInput, VIRTUAL_KEY,
+    };
+
+    use super::{
+        InputPowerError, SurfaceCoordinateMapper, mouse_button_to_win32_flags,
+        touch_phase_mouse_transition, wheel_delta_to_win32,
+    };
+
+    fn make_mouse_input(dx: i32, dy: i32, mouse_data: u32, flags: MOUSE_EVENT_FLAGS) -> INPUT {
+        INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx,
+                    dy,
+                    mouseData: mouse_data,
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        }
+    }
+
+    fn make_keybd_input(vk: u16, scan: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(vk),
+                    wScan: scan,
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        }
+    }
+
+    pub fn send_input_event(
+        mapper: &SurfaceCoordinateMapper,
+        event: &InputEvent,
+    ) -> Result<(), InputPowerError> {
+        let mut inputs: Vec<INPUT> = Vec::new();
+
+        match event {
+            InputEvent::MouseMoveAbsolute {
+                surface_id,
+                norm_x,
+                norm_y,
+            } => {
+                let (abs_x, abs_y) = mapper.map_to_win32_virtual_desktop(*surface_id, *norm_x, *norm_y);
+                inputs.push(make_mouse_input(
+                    abs_x,
+                    abs_y,
+                    0,
+                    MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                ));
+            }
+            InputEvent::MouseMoveRelative { dx, dy } => {
+                inputs.push(make_mouse_input(*dx, *dy, 0, MOUSEEVENTF_MOVE));
+            }
+            InputEvent::MouseButton {
+                surface_id: _,
+                button,
+                pressed,
+            } => {
+                let (raw_flags, data) = mouse_button_to_win32_flags(*button, *pressed);
+                inputs.push(make_mouse_input(0, 0, data, MOUSE_EVENT_FLAGS(raw_flags)));
+            }
+            InputEvent::MouseWheel {
+                surface_id: _,
+                delta_x,
+                delta_y,
+                is_pixel_precise,
+            } => {
+                let vy = wheel_delta_to_win32(*delta_y, *is_pixel_precise);
+                if vy != 0 {
+                    inputs.push(make_mouse_input(0, 0, vy as u32, MOUSEEVENTF_WHEEL));
+                }
+                let vx = wheel_delta_to_win32(*delta_x, *is_pixel_precise);
+                if vx != 0 {
+                    inputs.push(make_mouse_input(0, 0, vx as u32, MOUSEEVENTF_HWHEEL));
+                }
+            }
+            InputEvent::KeyboardKey {
+                scancode,
+                vk_code,
+                pressed,
+                is_extended,
+            } => {
+                let mut flags = if *scancode != 0 {
+                    KEYEVENTF_SCANCODE
+                } else {
+                    KEYBD_EVENT_FLAGS(0)
+                };
+                if *is_extended {
+                    flags |= KEYEVENTF_EXTENDEDKEY;
+                }
+                if !*pressed {
+                    flags |= KEYEVENTF_KEYUP;
+                }
+                let vk = if *scancode != 0 { 0 } else { *vk_code };
+                inputs.push(make_keybd_input(vk, *scancode, flags));
+            }
+            InputEvent::UnicodeText { text } => {
+                // Direct UTF-16 Unicode injection (`KEYEVENTF_UNICODE`) so Mac/iOS/Android IMEs work seamlessly!
+                for code_unit in text.encode_utf16() {
+                    inputs.push(make_keybd_input(0, code_unit, KEYEVENTF_UNICODE));
+                    inputs.push(make_keybd_input(
+                        0,
+                        code_unit,
+                        KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
+                    ));
+                }
+            }
+            InputEvent::TouchPoint {
+                surface_id,
+                phase,
+                norm_x,
+                norm_y,
+                ..
+            }
+            | InputEvent::StylusPen {
+                surface_id,
+                phase,
+                norm_x,
+                norm_y,
+                ..
+            } => {
+                let (abs_x, abs_y) = mapper.map_to_win32_virtual_desktop(*surface_id, *norm_x, *norm_y);
+                inputs.push(make_mouse_input(
+                    abs_x,
+                    abs_y,
+                    0,
+                    MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                ));
+                if let Some(down) = touch_phase_mouse_transition(*phase) {
+                    let btn = if down {
+                        MOUSEEVENTF_LEFTDOWN
+                    } else {
+                        MOUSEEVENTF_LEFTUP
+                    };
+                    inputs.push(make_mouse_input(0, 0, 0, btn));
+                }
+            }
+        }
+
+        if inputs.is_empty() {
+            return Ok(());
+        }
+
+        let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+        if sent == 0 {
+            return Err(InputPowerError::InputFailed(
+                "SendInput returned 0 (possibly blocked by UIPI / non-elevated session)".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+mod windows_power {
+    use libloading::Library;
+    use prismadesk_proto::HostPowerCommand;
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, LUID};
+    use windows::Win32::Security::{
+        AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_PRIVILEGE_ENABLED,
+        SE_SHUTDOWN_NAME, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
+    };
+    use windows::Win32::System::Power::SetSuspendState;
+    use windows::Win32::System::Shutdown::{
+        InitiateSystemShutdownExW, LockWorkStation, SHTDN_REASON_MAJOR_OTHER,
+        SHTDN_REASON_MINOR_OTHER,
+    };
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    use windows::core::PWSTR;
+
+    use tracing::warn;
+
+    use super::InputPowerError;
+
+    fn enable_shutdown_privilege() -> Result<(), InputPowerError> {
+        unsafe {
+            let mut token = HANDLE::default();
+            OpenProcessToken(
+                GetCurrentProcess(),
+                TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+                &mut token,
+            )
+            .map_err(|e| InputPowerError::PowerCommandFailed {
+                command: "OpenProcessToken".into(),
+                reason: e.to_string(),
+            })?;
+
+            let mut luid = LUID::default();
+            let lookup = LookupPrivilegeValueW(None, SE_SHUTDOWN_NAME, &mut luid);
+            if let Err(err) = lookup {
+                let _ = CloseHandle(token);
+                return Err(InputPowerError::PowerCommandFailed {
+                    command: "LookupPrivilegeValueW".into(),
+                    reason: err.to_string(),
+                });
+            }
+
+            let tp = TOKEN_PRIVILEGES {
+                PrivilegeCount: 1,
+                Privileges: [LUID_AND_ATTRIBUTES {
+                    Luid: luid,
+                    Attributes: SE_PRIVILEGE_ENABLED,
+                }],
+            };
+            let adj = AdjustTokenPrivileges(token, false, Some(&tp), 0, None, None);
+            let _ = CloseHandle(token);
+            adj.map_err(|e| InputPowerError::PowerCommandFailed {
+                command: "AdjustTokenPrivileges".into(),
+                reason: e.to_string(),
+            })?;
+        }
+        Ok(())
+    }
+
+    pub fn execute_power_command(cmd: HostPowerCommand) -> Result<(), InputPowerError> {
+        match cmd {
+            HostPowerCommand::Shutdown { force, delay_secs } => {
+                if let Err(err) = enable_shutdown_privilege() {
+                    warn!("could not enable SeShutdownPrivilege: {err}");
+                }
+                let mut msg: Vec<u16> = "PrismaDesk Remote Shutdown"
+                    .encode_utf16()
+                    .chain(std::iter::once(0))
+                    .collect();
+                unsafe {
+                    InitiateSystemShutdownExW(
+                        PWSTR::null(),
+                        PWSTR(msg.as_mut_ptr()),
+                        delay_secs as u32,
+                        force,
+                        false,
+                        SHTDN_REASON_MAJOR_OTHER | SHTDN_REASON_MINOR_OTHER,
+                    )
+                }
+                .map_err(|e| InputPowerError::PowerCommandFailed {
+                    command: "Shutdown".into(),
+                    reason: e.to_string(),
+                })
+            }
+            HostPowerCommand::Reboot { force } => {
+                if let Err(err) = enable_shutdown_privilege() {
+                    warn!("could not enable SeShutdownPrivilege: {err}");
+                }
+                let mut msg: Vec<u16> = "PrismaDesk Remote Reboot"
+                    .encode_utf16()
+                    .chain(std::iter::once(0))
+                    .collect();
+                unsafe {
+                    InitiateSystemShutdownExW(
+                        PWSTR::null(),
+                        PWSTR(msg.as_mut_ptr()),
+                        0,
+                        force,
+                        true,
+                        SHTDN_REASON_MAJOR_OTHER | SHTDN_REASON_MINOR_OTHER,
+                    )
+                }
+                .map_err(|e| InputPowerError::PowerCommandFailed {
+                    command: "Reboot".into(),
+                    reason: e.to_string(),
+                })
+            }
+            HostPowerCommand::Sleep => {
+                let ok = unsafe { SetSuspendState(false, false, false) };
+                if !bool::from(ok) {
+                    return Err(InputPowerError::PowerCommandFailed {
+                        command: "Sleep".into(),
+                        reason: "SetSuspendState(false) returned false".into(),
+                    });
+                }
+                Ok(())
+            }
+            HostPowerCommand::Hibernate => {
+                let ok = unsafe { SetSuspendState(true, false, false) };
+                if !bool::from(ok) {
+                    return Err(InputPowerError::PowerCommandFailed {
+                        command: "Hibernate".into(),
+                        reason: "SetSuspendState(true) returned false".into(),
+                    });
+                }
+                Ok(())
+            }
+            HostPowerCommand::LockWorkstation => unsafe { LockWorkStation() }.map_err(|e| {
+                InputPowerError::PowerCommandFailed {
+                    command: "LockWorkstation".into(),
+                    reason: e.to_string(),
+                }
+            }),
+            HostPowerCommand::SendCtrlAltDel => {
+                // Official Windows Session 0 service API: sas.dll!SendSAS(FALSE)
+                let lib = unsafe { Library::new("sas.dll") }.map_err(|e| {
+                    InputPowerError::PowerCommandFailed {
+                        command: "SendCtrlAltDel".into(),
+                        reason: format!("load sas.dll: {e}"),
+                    }
+                })?;
+                unsafe {
+                    let send_sas: libloading::Symbol<'_, unsafe extern "system" fn(i32)> = lib
+                        .get(b"SendSAS\0")
+                        .map_err(|e| InputPowerError::PowerCommandFailed {
+                            command: "SendCtrlAltDel".into(),
+                            reason: format!("resolve SendSAS: {e}"),
+                        })?;
+                    send_sas(0); // FALSE = called from Session 0 service
+                }
+                Ok(())
+            }
+        }
+    }
+}

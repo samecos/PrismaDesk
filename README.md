@@ -1,0 +1,121 @@
+# PrismaDesk
+
+> **极致 4:4:4 / 硬件真无损 · 显存零拷贝串流 · 无 Tailscale 自主 UDP 打洞与自建中继 · 无痕远端 APP · 远程一键开关机**
+
+**PrismaDesk** 是一个使用 **Rust + 原生 GPU 编解码管线 (D3D11/NVENC/Metal/MediaCodec) + Flutter** 构建的开源高性能跨平台远程桌面系统。宿主机面向 **Windows**（针对 **NVIDIA RTX 5070 Ti Blackwell** 及主流 N/I/A 显卡深度优化），控制端支持 **Windows、macOS、iOS、iPadOS 与 Android（手机/平板）**。
+
+---
+
+## 核心特性
+
+- **局域网极致画质（真无损 / YUV 4:4:4 + 高刷多屏）**
+  - **全程显存零拷贝**：`DXGI Desktop Duplication / WGC` -> `D3D11 HLSL Compute Shader` -> `NVENC / QSV / AMF` 硬件编码，不回拷 CPU 内存。
+  - **三级 4:4:4 画质引擎**：支持 **RTX 50 系 Blackwell 原生 AV1 4:4:4**、**原生 HEVC 4:4:4**、**NVENC 硬件真无损 (`Lossless CQP=0`)**，以及面向 AMD 显卡与普通手机硬解的 **Dual-NV12 双流色度重建 4:4:4**，彻底告别远程写代码/看设计稿红蓝文字边缘发虚。
+  - **0ms 硬件光标分离**：光标坐标与位图（CRC32 哈希去重）走独立加密快车道，控制端本地驱动原生硬件光标。
+  - **独立多屏流与虚拟显示器 (IDD)**：每个显示器独立编码轨道（支持不同分辨率与 60Hz/120Hz/144Hz 混用）；支持按 iPad Pro / MacBook Retina 原生分辨率动态插拔虚拟扩展屏，支持宿主机物理屏黑屏隐私模式。
+
+- **无 Tailscale 自主 P2P 打洞与极简自建中继**
+  - 单二进制自托管服务端 `prismadesk-serverd`（集成 **信令 Rendezvous + 双端口 STUN 对称 NAT 步长分析 + UDP/TCP-443 中继**），Docker 一键部署。
+  - **五级 Happy Eyeballs 并行建连**：`局域网直连` -> `公网 IPv6 直连` -> `UPnP/NAT-PMP` -> `锥形/对称型 NAT 端口步长预测 UDP 打洞` -> `自建 Relay 热备兜底（后台打通 P2P 后 0 掉帧无缝热切直连）`。
+  - **端到端加密与抗丢包**：`X25519 + ChaCha20-Poly1305` AEAD 端到端加密（中继节点不可解密）+ `GF(2^8) Cauchy Reed-Solomon` 自适应前向纠错 (FEC) + 选择性重传 (NACK) + 参考帧定向失效恢复 (`nvEncInvalidateRefFrames`)。
+
+- **无痕远端 APP 模式 (Seamless RemoteApp)**
+  - 基于 **IDD 虚拟隔离沙盒屏 + WGC 窗口级显存捕获 + 进程窗口树追踪**，不篡改 Windows 系统文件，完整保留远端软件 D3D/CUDA GPU 硬件加速。
+  - 自动追踪并同步同进程的右键菜单 (`#32768`)、下拉框、Tooltip 与“打开/保存文件”子对话框，在 macOS/Windows 控制端映射为本地无边框独立原生窗口，在 iPad/手机端自适应视口交互。
+  - 支持 **按进程音频隔离捕获 (WASAPI Process Loopback)**，只传输目标远端软件的声音。
+
+- **双向低延迟音频与全能输入**
+  - 48kHz Opus 高保真立体声 / 局域网无损 PCM，无头主机虚拟静音端点兜底。
+  - 支持原生相对/绝对鼠标、平滑滚轮、多点触控、**iPad Apple Pencil / 手写笔压感与倾角**、以及本地输入法 Unicode 直通上屏。
+
+- **远程一键开关机（冷启动三合一唤醒）**
+  - **关机/重启/睡眠/休眠/锁屏登录**：宿主端支持 Session 0 系统服务模式，开机锁屏界面即可连接解锁。
+  - **冷启动开机**：同时内置 **局域网轻量守护节点 `prismadesk-wake-buddy` 代发 WoL**（`<5MB` 内存，可跑在 OpenWrt 路由器/NAS/树莓派）、**公网直发 WoL**、以及 **智能插座 / HomeAssistant / MQTT Webhook 硬件通电联动**。
+
+---
+
+## 仓库目录结构
+
+```text
+PrismaDesk/
+├── Cargo.toml                  # Rust Workspace 根工程
+├── crates/
+│   ├── proto/                  # 单端口多路复用报文头、音视频分片、NAT信令、无痕窗口与唤醒协议
+│   ├── net-p2p/                # X25519+ChaCha20-Poly1305、GF(256) FEC、双端口STUN、五级打洞与中继热切
+│   ├── serverd/                # 单二进制自托管服务端 (Signaling + 双端口STUN + UDP/TCP-443 Relay)
+│   ├── wake-buddy/             # 极轻量局域网开机唤醒守护进程与智能插座 Webhook 执行器
+│   ├── host-win/               # Windows 宿主核心 (DXGI/WGC + D3D11 HLSL 4:4:4 + RTX 50系 NVENC + IDD + WASAPI)
+│   └── client-core/            # 跨平台客户端 Rust 会话内核与 Flutter C-ABI FFI 桥接层
+├── native-render/              # 各平台零拷贝硬解与 4:4:4 GPU 着色器桥接
+│   ├── apple-metal/            # macOS / iOS / iPadOS: VideoToolbox + Metal 4:4:4 / Dual-NV12 + IOSurface
+│   ├── win-d3d11/              # Windows: D3D11VA + DXGI Shared Texture + 原生无边框多窗口
+│   └── android-mediacodec/     # Android: MediaCodec 低延迟硬解 + GLES3 Dual-NV12 4:4:4 合成着色器
+├── client-flutter/             # Flutter 全平台客户端 UI (Win / Mac / iOS / iPadOS / Android)
+├── deploy/                     # 自建服务端与 Wake-Buddy 的 Dockerfile & docker-compose 一键部署配置
+├── scripts/                    # Windows RTX 宿主机安装/WoL配置脚本与 macOS 客户端构建脚本
+└── docs/ARCHITECTURE.md        # 详细架构与协议设计文档
+```
+
+---
+
+## 快速开始
+
+### 1. 编译与运行全套测试
+
+```bash
+cargo test --workspace
+```
+
+### 2. 一键自建信令 / STUN / 中继服务器（无需 Tailscale）
+
+```bash
+cd deploy
+PRISMA_PUBLIC_IP="你的云服务器公网IP" PRISMA_CLUSTER_KEY="你的私有访问密钥" docker compose up -d
+```
+
+或直接运行单二进制文件：
+
+```bash
+cargo run --release -p prismadesk-serverd -- \
+  --public-relay-ip 203.0.113.10 \
+  --cluster-key "my-secret-key"
+```
+
+### 3. 部署 Windows 宿主机（RTX 5070 Ti 等）
+
+在 Windows 宿主机（管理员 PowerShell）中运行：
+
+```powershell
+cargo build --release -p prismadesk-host
+.\scripts\install-windows-host.ps1 `
+  -SignalingServer "203.0.113.10:21116" `
+  -StunPrimary "203.0.113.10:21117" `
+  -StunSecondary "203.0.113.10:21118" `
+  -DeviceId "win-rtx5070ti" `
+  -ClusterKey "my-secret-key" `
+  -DefaultQuality lossless `
+  -EnableWol
+```
+
+### 4. 部署局域网冷启动唤醒节点（可选，跑在路由器/NAS/常开小设备上）
+
+```bash
+cargo run --release -p prismadesk-wake-buddy -- daemon \
+  --signaling 203.0.113.10:21116 \
+  --buddy-id home-nas-buddy \
+  --cluster-key "my-secret-key"
+```
+
+### 5. 构建客户端原生内核与 Flutter 应用
+
+```bash
+./scripts/build-macos-client.sh
+cd client-flutter
+flutter run
+```
+
+---
+
+## 开源许可
+
+本项目采用 **[MIT License](LICENSE)** 开源协议。

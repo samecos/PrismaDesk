@@ -1,0 +1,529 @@
+//! `prismadesk-wake-buddy` — ultra-lightweight (<5 MB RSS) cold-boot wake orchestrator.
+//!
+//! Runs on an always-on LAN device (OpenWrt router, NAS, Raspberry Pi, home-server) and:
+//!
+//! 1. keeps a persistent signaling connection to `prismadesk-serverd` as
+//!    [`DeviceRole::LanWakeBuddy`] (auto-reconnect + periodic heartbeat);
+//! 2. executes [`SignalingMessage::BuddyExecuteWol`] by broadcasting a 102-byte IEEE 802.3 Magic
+//!    Packet and reporting [`WakeStage`] progress back to the requesting client;
+//! 3. optionally probes the target host's TCP port to confirm it actually booted;
+//! 4. exposes a dependency-free async HTTP/1.1 client ([`webhook`]) for smart-plug / HomeAssistant
+//!    / MQTT-bridge power control, including `power_cycle_if_needed` for frozen hosts whose BIOS
+//!    has "Restore on AC Power Loss" enabled.
+
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::time::Duration;
+
+use anyhow::{Context, Result, anyhow, bail};
+use tokio::net::TcpStream;
+use tokio::sync::{mpsc, watch};
+use tracing::{debug, info, warn};
+
+use prismadesk_net::{
+    DeviceIdentity, NetError, build_wol_magic_packet, discover_local_interface_candidates,
+    format_mac_address, read_signaling_frame, send_wol_magic_packet, write_signaling_frame,
+};
+use prismadesk_proto::{
+    DeviceRole, NatType, SignalingMessage, StunProbeMessage, WakeStage, decode_bincode,
+    encode_bincode,
+};
+
+pub mod webhook;
+
+pub use webhook::{
+    WebhookCall, WebhookError, execute_smart_plug_webhook, execute_smart_plug_webhook_with_timeout,
+    http_post_json, parse_http_url,
+};
+
+/// Outbound signaling queue depth.
+const PUSH_QUEUE_DEPTH: usize = 128;
+
+/// Default heartbeat cadence (well below the server's 90 s staleness timeout).
+pub const DEFAULT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(20);
+
+/// Runtime configuration for a [`WakeBuddy`].
+#[derive(Debug, Clone)]
+pub struct BuddyConfig {
+    /// `host:port` of the `prismadesk-serverd` signaling endpoint.
+    pub server_endpoint: String,
+    /// Stable device id (must match the `buddy_device_id` configured on the Windows Host).
+    pub device_id: String,
+    /// Human-readable name shown in the client UI.
+    pub device_name: String,
+    /// Optional cluster access key enforced by the server.
+    pub cluster_key: Option<String>,
+    /// Heartbeat cadence.
+    pub heartbeat_interval: Duration,
+    /// Initial reconnect backoff.
+    pub reconnect_delay: Duration,
+    /// Upper bound for the exponential reconnect backoff.
+    pub max_reconnect_delay: Duration,
+    /// Optional `ip:port` of the Windows Host to TCP-probe after the Magic Packet is sent.
+    pub probe_target: Option<SocketAddr>,
+    /// How long to keep probing before reporting `WakeStage::Failed`.
+    pub probe_timeout: Duration,
+    /// Optional fixed UDP source port for the Magic Packet (some routers only forward WoL
+    /// originating from a privileged port such as 9).
+    pub wol_source_port: Option<u16>,
+    /// Delay between `turn_off` and `turn_on` during a smart-plug power cycle.
+    pub power_cycle_delay: Duration,
+}
+
+impl Default for BuddyConfig {
+    fn default() -> Self {
+        Self {
+            server_endpoint: "127.0.0.1:21116".to_string(),
+            device_id: "wake-buddy".to_string(),
+            device_name: "PrismaDesk Wake-Buddy".to_string(),
+            cluster_key: None,
+            heartbeat_interval: DEFAULT_HEARTBEAT_INTERVAL,
+            reconnect_delay: Duration::from_secs(2),
+            max_reconnect_delay: Duration::from_secs(30),
+            probe_target: None,
+            probe_timeout: Duration::from_secs(45),
+            wol_source_port: None,
+            power_cycle_delay: Duration::from_secs(5),
+        }
+    }
+}
+
+/// A `BuddyExecuteWol` instruction decoded into an owned command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuddyWolCommand {
+    pub request_id: u64,
+    pub target_device_id: String,
+    pub target_mac: [u8; 6],
+    pub broadcast_ip: String,
+    pub wol_port: u16,
+}
+
+/// Final result of executing a [`BuddyWolCommand`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WakeOutcome {
+    pub stage: WakeStage,
+    pub detail: String,
+}
+
+/// The wake-buddy daemon.
+pub struct WakeBuddy {
+    config: BuddyConfig,
+    identity: DeviceIdentity,
+}
+
+impl WakeBuddy {
+    pub fn new(config: BuddyConfig) -> Self {
+        Self {
+            config,
+            identity: DeviceIdentity::generate(),
+        }
+    }
+
+    pub fn config(&self) -> &BuddyConfig {
+        &self.config
+    }
+
+    pub fn device_id(&self) -> &str {
+        &self.config.device_id
+    }
+
+    /// X25519 public key advertised during `Register`.
+    pub fn public_key(&self) -> [u8; 32] {
+        self.identity.public_bytes()
+    }
+
+    /// Persistent daemon loop: connect, serve, reconnect with exponential backoff.
+    pub async fn run(&self, mut shutdown: watch::Receiver<bool>) -> Result<()> {
+        let mut backoff = self.config.reconnect_delay;
+        loop {
+            if *shutdown.borrow() {
+                return Ok(());
+            }
+
+            match self.serve_once(shutdown.clone()).await {
+                Ok(()) => {
+                    info!("wake-buddy disconnected from serverd");
+                    backoff = self.config.reconnect_delay;
+                }
+                Err(err) => {
+                    warn!(error = %err, "wake-buddy connection failed");
+                }
+            }
+
+            tokio::select! {
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        return Ok(());
+                    }
+                }
+                _ = tokio::time::sleep(backoff) => {}
+            }
+            backoff = (backoff * 2)
+                .max(Duration::from_millis(200))
+                .min(self.config.max_reconnect_delay.max(Duration::from_millis(200)));
+        }
+    }
+
+    /// Connects once, registers, and serves until the connection drops or `shutdown` fires.
+    pub async fn serve_once(&self, mut shutdown: watch::Receiver<bool>) -> Result<()> {
+        let stream = TcpStream::connect(&self.config.server_endpoint)
+            .await
+            .with_context(|| format!("connect to serverd {}", self.config.server_endpoint))?;
+        let _ = stream.set_nodelay(true);
+        let (mut reader, mut writer) = stream.into_split();
+
+        let (tx, mut rx) = mpsc::channel::<SignalingMessage>(PUSH_QUEUE_DEPTH);
+        let writer_task = tokio::spawn(async move {
+            while let Some(msg) = rx.recv().await {
+                if let Err(err) = write_signaling_frame(&mut writer, &msg).await {
+                    debug!(error = %err, "wake-buddy signaling write failed");
+                    break;
+                }
+            }
+        });
+
+        let result = self.serve_session(&mut reader, &tx, &mut shutdown).await;
+
+        drop(tx);
+        let _ = writer_task.await;
+        result
+    }
+
+    async fn serve_session<R>(
+        &self,
+        reader: &mut R,
+        tx: &mpsc::Sender<SignalingMessage>,
+        shutdown: &mut watch::Receiver<bool>,
+    ) -> Result<()>
+    where
+        R: tokio::io::AsyncRead + Unpin,
+    {
+        tx.send(SignalingMessage::Register {
+            device_id: self.config.device_id.clone(),
+            device_name: self.config.device_name.clone(),
+            role: DeviceRole::LanWakeBuddy,
+            cluster_key: self.config.cluster_key.clone(),
+            public_key_x25519: self.identity.public_bytes(),
+            nat_type: NatType::OpenInternet,
+            candidates: discover_local_interface_candidates(0),
+            host_mac_addrs: Vec::new(),
+        })
+        .await
+        .map_err(|_| anyhow!("signaling push channel closed"))?;
+
+        match read_signaling_frame(reader).await? {
+            SignalingMessage::RegisterAck { ok, message, .. } if ok => {
+                info!(
+                    device_id = %self.config.device_id,
+                    server = %self.config.server_endpoint,
+                    %message,
+                    "wake-buddy registered"
+                );
+            }
+            SignalingMessage::RegisterAck { message, .. } => {
+                bail!("serverd rejected registration: {message}");
+            }
+            other => bail!("unexpected reply to Register: {other:?}"),
+        }
+
+        let mut heartbeat = tokio::time::interval_at(
+            tokio::time::Instant::now() + self.config.heartbeat_interval,
+            self.config.heartbeat_interval,
+        );
+        heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+        loop {
+            tokio::select! {
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        return Ok(());
+                    }
+                }
+                _ = heartbeat.tick() => {
+                    tx.send(SignalingMessage::Heartbeat {
+                        device_id: self.config.device_id.clone(),
+                        candidates: discover_local_interface_candidates(0),
+                        nat_type: NatType::OpenInternet,
+                    })
+                    .await
+                    .map_err(|_| anyhow!("signaling push channel closed"))?;
+                }
+                frame = read_signaling_frame(reader) => {
+                    let msg = frame?;
+                    self.handle_message(msg, tx).await?;
+                }
+            }
+        }
+    }
+
+    async fn handle_message(
+        &self,
+        msg: SignalingMessage,
+        tx: &mpsc::Sender<SignalingMessage>,
+    ) -> Result<()> {
+        match msg {
+            SignalingMessage::BuddyExecuteWol {
+                request_id,
+                target_device_id,
+                target_mac,
+                broadcast_ip,
+                wol_port,
+            } => {
+                let command = BuddyWolCommand {
+                    request_id,
+                    target_device_id,
+                    target_mac,
+                    broadcast_ip,
+                    wol_port,
+                };
+                info!(?command, "received BuddyExecuteWol");
+                // Execute off the read loop so heartbeats keep flowing while we probe.
+                let config = self.config.clone();
+                let tx = tx.clone();
+                tokio::spawn(async move {
+                    execute_wol_command(&config, command, tx).await;
+                });
+                Ok(())
+            }
+            SignalingMessage::HeartbeatAck { server_time_ms } => {
+                debug!(server_time_ms, "heartbeat acknowledged");
+                Ok(())
+            }
+            other => {
+                debug!(?other, "ignoring unhandled signaling message");
+                Ok(())
+            }
+        }
+    }
+
+    /// Executes one WoL command (exposed for tests and one-shot CLI use).
+    pub async fn execute_wol(
+        &self,
+        command: BuddyWolCommand,
+        tx: mpsc::Sender<SignalingMessage>,
+    ) -> WakeOutcome {
+        execute_wol_command(&self.config, command, tx).await
+    }
+}
+
+/// Broadcasts the Magic Packet and reports progress back through `report`.
+pub async fn execute_wol_command(
+    config: &BuddyConfig,
+    command: BuddyWolCommand,
+    report: mpsc::Sender<SignalingMessage>,
+) -> WakeOutcome {
+    let mac = format_mac_address(&command.target_mac);
+    let target_ip: IpAddr = match command.broadcast_ip.parse() {
+        Ok(ip) => ip,
+        Err(err) => {
+            let detail = format!(
+                "invalid broadcast address {}: {err}",
+                command.broadcast_ip
+            );
+            send_report(&report, &command, WakeStage::Failed, detail.clone()).await;
+            return WakeOutcome {
+                stage: WakeStage::Failed,
+                detail,
+            };
+        }
+    };
+    let target = SocketAddr::new(target_ip, command.wol_port);
+
+    let send_result = match config.wol_source_port {
+        Some(source_port) => {
+            send_wol_magic_packet_from(&command.target_mac, target, source_port).await
+        }
+        None => send_wol_magic_packet(&command.target_mac, target).await,
+    };
+
+    match send_result {
+        Ok(()) => {
+            let detail = format!(
+                "102-byte Magic Packet x3 for {mac} -> {target} ({} source port)",
+                config
+                    .wol_source_port
+                    .map(|p| p.to_string())
+                    .unwrap_or_else(|| "ephemeral".to_string())
+            );
+            send_report(&report, &command, WakeStage::MagicPacketSent, detail.clone()).await;
+
+            match config.probe_target {
+                Some(probe) => probe_host_boot(config, &command, probe, &report, detail).await,
+                None => WakeOutcome {
+                    stage: WakeStage::MagicPacketSent,
+                    detail,
+                },
+            }
+        }
+        Err(err) => {
+            let detail = format!("WoL send to {target} for {mac} failed: {err}");
+            send_report(&report, &command, WakeStage::Failed, detail.clone()).await;
+            WakeOutcome {
+                stage: WakeStage::Failed,
+                detail,
+            }
+        }
+    }
+}
+
+async fn probe_host_boot(
+    config: &BuddyConfig,
+    command: &BuddyWolCommand,
+    probe: SocketAddr,
+    report: &mpsc::Sender<SignalingMessage>,
+    sent_detail: String,
+) -> WakeOutcome {
+    let deadline = tokio::time::Instant::now() + config.probe_timeout;
+    let mut attempt = 0u32;
+    loop {
+        attempt += 1;
+        match tokio::time::timeout(Duration::from_secs(2), TcpStream::connect(probe)).await {
+            Ok(Ok(_stream)) => {
+                let detail = format!("host answered TCP probe on {probe} after {attempt} attempt(s)");
+                send_report(report, command, WakeStage::LanPingResponding, detail.clone()).await;
+                return WakeOutcome {
+                    stage: WakeStage::LanPingResponding,
+                    detail,
+                };
+            }
+            _ => {
+                debug!(%probe, attempt, "host boot probe failed");
+            }
+        }
+
+        if tokio::time::Instant::now() >= deadline {
+            let detail = format!(
+                "Magic Packet sent ({sent_detail}) but {probe} never accepted a TCP connection \
+                 within {:?}",
+                config.probe_timeout
+            );
+            send_report(report, command, WakeStage::Failed, detail.clone()).await;
+            return WakeOutcome {
+                stage: WakeStage::Failed,
+                detail,
+            };
+        }
+        tokio::time::sleep(Duration::from_millis(750)).await;
+    }
+}
+
+async fn send_report(
+    report: &mpsc::Sender<SignalingMessage>,
+    command: &BuddyWolCommand,
+    stage: WakeStage,
+    detail: String,
+) {
+    info!(
+        request_id = command.request_id,
+        target = %command.target_device_id,
+        ?stage,
+        %detail,
+        "wake progress"
+    );
+    if report
+        .send(SignalingMessage::WakeProgressReport {
+            request_id: command.request_id,
+            target_device_id: command.target_device_id.clone(),
+            stage,
+            detail,
+        })
+        .await
+        .is_err()
+    {
+        warn!("dropping wake progress report: signaling channel closed");
+    }
+}
+
+/// Sends a Magic Packet from a **fixed UDP source port** (some routers only forward WoL that
+/// originates from a privileged port such as 9).
+pub async fn send_wol_magic_packet_from(
+    mac: &[u8; 6],
+    target: SocketAddr,
+    source_port: u16,
+) -> Result<(), NetError> {
+    use socket2::{Domain, Protocol, Socket, Type};
+
+    let domain = if target.is_ipv6() {
+        Domain::IPV6
+    } else {
+        Domain::IPV4
+    };
+    let socket = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
+    socket.set_broadcast(true)?;
+    socket.set_reuse_address(true)?;
+    socket.set_nonblocking(true)?;
+    let bind_addr = if target.is_ipv6() {
+        SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), source_port)
+    } else {
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), source_port)
+    };
+    socket.bind(&bind_addr.into())?;
+
+    let udp = tokio::net::UdpSocket::from_std(socket.into())?;
+    let packet = build_wol_magic_packet(mac);
+    for i in 0..3 {
+        udp.send_to(&packet, target).await?;
+        if i < 2 {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    }
+    Ok(())
+}
+
+/// Encodes a [`SignalingMessage`] with the same bincode configuration used on the wire.
+///
+/// Exposed for diagnostics (`prismadesk-wake-buddy decode-frame`) and integration tests that
+/// need to inspect captured frames.
+pub fn encode_signaling_payload(msg: &SignalingMessage) -> Result<Vec<u8>, NetError> {
+    Ok(bincode::serde::encode_to_vec(msg, bincode::config::standard())
+        .map_err(|err| NetError::Protocol(err.to_string()))?)
+}
+
+/// Decodes a [`SignalingMessage`] from a raw bincode payload (no length prefix).
+pub fn decode_signaling_payload(raw: &[u8]) -> Result<SignalingMessage, NetError> {
+    let (msg, _consumed) = bincode::serde::decode_from_slice(raw, bincode::config::standard())
+        .map_err(|err| NetError::Protocol(err.to_string()))?;
+    Ok(msg)
+}
+
+/// Round-trips a [`StunProbeMessage`] through the shared protocol helpers (used by the
+/// `--selftest` path to assert the linked protocol version matches the server).
+pub fn protocol_selftest() -> Result<()> {
+    let probe = StunProbeMessage::BindingRequest {
+        transaction_id: 1,
+        device_id: "wake-buddy-selftest".to_string(),
+    };
+    let encoded = encode_bincode(&probe)?;
+    let decoded: StunProbeMessage = decode_bincode(&encoded)?;
+    if decoded != probe {
+        bail!("protocol self-test failed: bincode round-trip mismatch");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signaling_payload_roundtrip() {
+        let msg = SignalingMessage::HeartbeatAck {
+            server_time_ms: 1_700_000_000_000,
+        };
+        let raw = encode_signaling_payload(&msg).expect("encode");
+        let decoded = decode_signaling_payload(&raw).expect("decode");
+        assert_eq!(decoded, msg);
+    }
+
+    #[test]
+    fn protocol_selftest_passes() {
+        protocol_selftest().expect("protocol self-test");
+    }
+
+    #[test]
+    fn default_config_is_sane() {
+        let cfg = BuddyConfig::default();
+        assert!(cfg.heartbeat_interval < Duration::from_secs(90));
+        assert!(cfg.reconnect_delay <= cfg.max_reconnect_delay);
+        assert_eq!(cfg.power_cycle_delay, Duration::from_secs(5));
+    }
+}

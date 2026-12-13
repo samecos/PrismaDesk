@@ -1,0 +1,76 @@
+# PrismaDesk 自托管信令 / STUN / Relay 一键部署（完全替代 Tailscale）
+#
+#   cp deploy/serverd.example.env deploy/serverd.env   # 填入公网 IP 与集群密钥
+#   docker compose -f deploy/docker-compose.yml up -d --build
+#
+# 端口说明：
+#   21116/tcp  Signaling / Rendezvous
+#   21117/udp  STUN 主端口（NAT 类型与对称端口步长分析）
+#   21118/udp  STUN 副端口
+#   21119/udp  高吞吐零解密 UDP Relay
+#   8443:443   TCP/443 伪装回退 Relay（酒店 / 企业防火墙屏蔽 UDP 时使用）
+
+name: prismadesk
+
+services:
+  serverd:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      target: serverd
+    image: prismadesk-serverd:latest
+    container_name: prismadesk-serverd
+    restart: unless-stopped
+    env_file:
+      - ./serverd.env
+    environment:
+      # 容器内监听 :443（镜像已通过 setcap 授予非 root 用户 cap_net_bind_service）
+      PRISMA_RELAY_TCP_BIND: "0.0.0.0:443"
+      PRISMA_STATUS_FILE: /var/lib/prismadesk/status.json
+    ports:
+      - "21116:21116/tcp"
+      - "21117:21117/udp"
+      - "21118:21118/udp"
+      - "21119:21119/udp"
+      - "8443:443/tcp"
+    volumes:
+      - serverd-state:/var/lib/prismadesk
+    # 注意：中继使用 8MB UDP 套接字缓冲区，受宿主机 net.core.rmem_max / wmem_max 限制。
+    # 请按 deploy/README.md §2.5 在宿主机上设置 sysctl（容器内设置 net.core.* 可能不被内核允许）。
+    ulimits:
+      nofile:
+        soft: 65535
+        hard: 65535
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "test -f /var/lib/prismadesk/status.json && [ $$(( $$(date +%s) - $$(stat -c %Y /var/lib/prismadesk/status.json) )) -lt 60 ]",
+        ]
+      interval: 30s
+      timeout: 5s
+      start_period: 15s
+      retries: 3
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # LAN 侧唤醒助手（可选）。通常直接跑在 OpenWrt / NAS / 树莓派上，而不是这台公网 VPS 上；
+  # 需要在同一台机器上跑时取消注释，并保证 192.168.x.x 广播可达（一般需要 --network host）。
+  # wake-buddy:
+  #   build:
+  #     context: ..
+  #     dockerfile: deploy/Dockerfile
+  #     target: wake-buddy
+  #   image: prismadesk-wake-buddy:latest
+  #   container_name: prismadesk-wake-buddy
+  #   restart: unless-stopped
+  #   network_mode: host
+  #   env_file:
+  #     - ./wake-buddy.env
+  #   command: ["daemon"]
+
+volumes:
+  serverd-state:

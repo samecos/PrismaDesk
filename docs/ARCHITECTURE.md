@@ -1,0 +1,69 @@
+# PrismaDesk 技术架构规范
+
+**PrismaDesk** 是一套面向 **局域网极致 4:4:4 / 硬件真无损画质** 与 **广域网无 Tailscale 自主 UDP 打洞 / 自托管中继** 的新一代开源跨平台远程桌面与无痕远端应用（Seamless RemoteApp）系统。
+
+---
+
+## 1. 设计目标与核心技术突破
+
+| 核心维度 | 传统 MS-RDP / 常规远程桌面痛点 | PrismaDesk 架构方案 |
+| :--- | :--- | :--- |
+| **色彩与清晰度** | YUV 4:2:0 色度抽样砍掉 75% 色彩分辨率，红蓝文字发虚 | **原生 HEVC / AV1 4:4:4** + **NVENC 硬件真无损** + **Dual-NV12 双流色度合成 4:4:4**（全显卡/手机通吃） |
+| **采集与编码延迟** | 显存拷回 CPU 转格式再编码，单帧延迟 >15ms | **DXGI / WGC 显存纹理 -> D3D11 HLSL Compute Shader -> NVENC 直通注册**，全程 0 CPU 内存回拷（`<1ms`） |
+| **鼠标跟手度** | 光标烧录在视频流中，受网络与编解码延迟拖累 | **硬件光标快车道 (`CursorFastPath`)**：位图 CRC32 哈希缓存 + 高频独立坐标包，控制端本地 0ms 原生光标渲染 |
+| **多屏与高刷** | 多屏拼成单张大图，受限于编码器分辨率且刷新率锁定最低屏 | **Per-Display 独立编码流** + **IDD 虚拟显示器动态热插拔**（按 iPad Pro 120Hz / Mac Retina 动态创建虚拟副屏） |
+| **无 Tailscale 穿透** | 依赖第三方虚拟组网或收费慢速公网中继 | **单二进制自建 `serverd`**（信令 + 双端口 STUN 步长分析 + 五级打洞竞速 + UDP/TLS-443 中继热备秒切） |
+| **无痕远端 APP** | 强改 Windows 系统 `termsrv.dll` 或抓单窗口漏掉右键菜单 | **IDD 虚拟隔离沙盒屏 + WGC 窗口显存捕获 + `SetWinEventHook` 弹窗/右键菜单树同步 + 单进程音频隔离** |
+| **远程一键开关机** | 关机后网卡与主机断联，无法远程冷启动 | **三合一唤醒编排**：局域网轻量 `wake-buddy` 节点代发 WoL + 公网直发 WoL + 智能插座/HomeAssistant Webhook |
+
+---
+
+## 2. 针对 NVIDIA RTX 5070 Ti (Blackwell) 的零拷贝管线优化
+
+针对宿主机 **NVIDIA GeForce RTX 5070 Ti (Blackwell 第九代 NVENC)**，PrismaDesk 内置三级硬件编码档位自动协商：
+
+1. **Blackwell AV1 YUV 4:4:4 / HEVC YUV 4:4:4 原生直通**
+   - `IDXGIOutputDuplication` 或 `Windows.Graphics.Capture` 捕获 `ID3D11Texture2D (BGRA8 / RGB10A2)`。
+   - 同一 `ID3D11Device` 调度 `bgra_to_yuv444.hlsl` Compute Shader（`16x16` 线程组，耗时 `<0.25ms`）生成全分辨率 YUV 4:4:4 Planar UAV 纹理。
+   - 调用 `nvEncRegisterResource(NV_ENC_INPUT_RESOURCE_TYPE_DIRECTX)` 直接在 GPU 显存内送入 NVENC：
+     - **局域网真无损模式 (`HardwareLossless`)**：启用 `NV_ENC_TUNING_INFO_LOSSLESS` + `CQP=0`，实现 CAD、代码编辑器、像素设计的 100% 比特级无损。
+     - **超低延迟视觉无损模式 (`VisualLossless444`)**：启用 `NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY`、`P1/P2` 预设、`zeroReorderDelay=1` 与**周期帧内刷新 (Periodic Intra-Refresh)**，彻底消除巨型 IDR 关键帧导致的 UDP 突发抖动；丢包超 FEC 阈值时使用 `nvEncInvalidateRefFrames` 定向失效受损参考帧。
+
+2. **Dual-NV12 双流色度合成 4:4:4（跨平台全硬件兼容兜底）**
+   - 当宿主机为不支持 4:4:4 硬编的 AMD 显卡，或访问端为硬解仅支持 4:2:0 的普通 Android 手机时，`bgra_to_dual_nv12.hlsl` 将每个 `2x2` 像素块拆分为两路标准 4:2:0 纹理：
+     - **主流 (`substream_id = 0`)**：全分辨率亮度 `Y` + 左上偶采样 `U(0,0), V(0,0)`。
+     - **色度辅流 (`substream_id = 1`)**：在其高精度的 `Luma` 平面中紧凑打包该 `2x2` 块剩余的奇采样色度分量。
+   - 访问端通过两路普适 4:2:0 硬件解码器解出纹理后，在 `PrismaChroma444.metal` / `PrismaWinChroma444.hlsl` / `PrismaAndroidDual444.glsl` 中 1:1 还原完整 4:4:4 像素。
+
+---
+
+## 3. 无 Tailscale 五级连接竞速与单端口多路复用协议
+
+所有连接共享同一个外层 28 字节 `WireHeader`（Magic `0x5052534D "PRSM"`），并在同一个本地 UDP 套接字上复用 7 类通道：
+- `0x01 StunProbe`：双端口 STUN 映射探测与 P2P 打洞心跳。
+- `0x02 Handshake`：X25519 密钥协商。
+- `0x03 Control`：可靠加密控制信令（输入批处理、窗口树同步、虚拟屏管理、NACK/参考帧反馈）。
+- `0x04 VideoShard`：22 字节 `VideoShardHeader` + **GF(2^8) 系统性 Cauchy Reed-Solomon 前向纠错 (FEC)** 分片。
+- `0x05 AudioFrame`：48kHz Opus 低延迟音频或局域网无损 PCM。
+- `0x06 CursorFastPath`：0ms 硬件光标坐标与形状更新。
+- `0x07 RelayEnvelope`：自建中继会话令牌绑定头。
+
+### 五级 Happy Eyeballs 建连梯队
+1. **`Tier 0` 局域网直连 (`LanDirect`)**：交换内网网卡候选地址，`<1ms` 直连跑满百兆无损码率。
+2. **`Tier 1` IPv6 公网直连 (`Ipv6Direct`)**：优先探测双端全局单播 IPv6，直接绕过运营商 IPv4 CGNAT。
+3. **`Tier 2` UPnP / NAT-PMP 映射 (`UpnpMapped`)**。
+4. **`Tier 3` 增强型 IPv4 STUN 打洞 (`Ipv4HolePunch`)**：`serverd` 双端口 STUN (`21117`/`21118`) 自动测量对称型 NAT 的端口递增步长 `port_stride`；当手机 5G（对称 NAT）连接家庭宽带（锥形 NAT）时，自动按预测步长窗口展开并发探测（`expand_hole_punch_targets`）。
+5. **`Tier 4` 自建中继热备与无缝升级 (`RelayUdp` / `RelayTls443`)**：建连同时可预绑定自建 Relay 令牌，800ms 内保证秒出画面；后台一旦任意 P2P 探测收到 `PeerPunchPong`，`HybridSessionTransport` **原子切换至 P2P 直连路径，全程不断流、不黑屏**。所有媒体载荷均经 **X25519 + HKDF-SHA256 + ChaCha20-Poly1305** 端到端加密（`WireHeader` 作为 AAD 绑定，带 64 包滑动防重放窗口），中继服务器无法解密任何内容。
+
+---
+
+## 4. 无痕远端 APP 模式 (Seamless RemoteApp) 机制
+
+1. **虚拟显示器沙盒隔离**：通过 IDD 虚拟显示器创建一块物理用户不可见的离屏工作区，将目标远端程序移至该虚拟屏运行——既不干扰宿主机物理显示器，又保证 Windows DWM 持续满帧合成该应用的 GPU 显存纹理（避免最小化停帧）。
+2. **进程窗口树与弹出菜单同步**：单 `HWND` 的 WGC 捕获不会包含独立弹出的右键菜单。宿主端通过 Win32 窗口钩子与 Owner 链追踪同进程的：
+   - 主窗口 (`MainWindow`)
+   - Win32/现代 UI 右键上下文菜单 (`#32768` -> `PopupMenu`)
+   - 下拉列表 (`ComboDropdown`)、悬浮提示 (`Tooltip`)
+   - 模态/非模态子对话框 (`#32770` 文件选择框等 -> `Dialog`)
+   桌面控制端（macOS / Windows）将其一一映射为本地无边框原生窗口与相对锚定透明浮层；平板/手机端将其自适应填满平板画布并合成同进程浮层。
+3. **按进程音频隔离**：利用 Windows 10/11 WASAPI `ProcessIsolated { root_pid }` 仅捕获该远端应用进程树的声音，宿主机后台其他声音互不串音。
