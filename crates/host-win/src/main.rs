@@ -87,6 +87,10 @@ struct CliArgs {
     /// Run in Windows Session 0 service mode (enables SAS Ctrl+Alt+Del & headless pre-logon streaming).
     #[arg(long, default_value_t = false)]
     service_mode: bool,
+
+    /// Fail instead of falling back to the synthetic test encoder when NVENC is unavailable.
+    #[arg(long, default_value_t = false)]
+    require_hardware_encoder: bool,
 }
 
 #[tokio::main]
@@ -123,6 +127,7 @@ async fn main() -> Result<()> {
     config.target_fps = args.fps;
     config.max_bitrate_kbps = args.max_bitrate_kbps;
     config.service_mode = args.service_mode;
+    config.require_hardware_encoder = args.require_hardware_encoder;
 
     info!(
         device_id = %config.device_id,

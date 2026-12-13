@@ -154,6 +154,14 @@ pub trait FrameCaptureBackend: Send {
         timeout_ms: u32,
     ) -> Result<Option<CapturedFrame>, CaptureError>;
     fn reconfigure_target(&mut self, target: CaptureTarget) -> Result<(), CaptureError>;
+
+    /// Returns a decoupled hardware-cursor update that exists without a new desktop image:
+    /// the initial cursor state on a static screen, a pointer-only DXGI frame, or a low-rate
+    /// keepalive so a client that missed a UDP cursor packet recovers without mouse movement.
+    /// Backends without an independent cursor source return `None`.
+    fn take_cursor_update(&mut self, _surface_id: u64) -> Option<CursorFastUpdate> {
+        None
+    }
 }
 
 fn now_us() -> u64 {
@@ -335,11 +343,12 @@ pub mod windows_dxgi {
     use std::ffi::c_void;
 
     use prismadesk_proto::{
-        CursorPixelFormat, CursorShapePayload, DirtyRect, DisplayDescriptor, DisplayTopology,
+        CursorFastUpdate, CursorPixelFormat, CursorShapePayload, DirtyRect, DisplayDescriptor,
+        DisplayTopology,
     };
     use tracing::{debug, info, warn};
     use windows::Graphics::Capture::GraphicsCaptureSession;
-    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Foundation::{POINT, RECT};
     use windows::Win32::Graphics::Direct3D::{
         D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
     };
@@ -352,11 +361,22 @@ pub mod windows_dxgi {
         DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
     };
     use windows::Win32::Graphics::Dxgi::{
-        CreateDXGIFactory1, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT,
+        CreateDXGIFactory1, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_MORE_DATA, DXGI_ERROR_WAIT_TIMEOUT,
         DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_POINTER_SHAPE_INFO,
         DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR, DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR,
         DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput1,
         IDXGIOutputDuplication, IDXGIResource,
+    };
+    use windows::Win32::Graphics::Gdi::{
+        BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC,
+        DeleteObject, GetDIBits, GetObjectW, HDC, HGDIOBJ,
+    };
+    use windows::Win32::UI::HiDpi::{
+        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CURSOR_SHOWING, CURSORINFO, CURSORINFO_FLAGS, GetCursorInfo, GetCursorPos, GetIconInfo,
+        HCURSOR, HICON, ICONINFO,
     };
     use windows::core::Interface;
 
@@ -364,6 +384,114 @@ pub mod windows_dxgi {
         CaptureError, CaptureTarget, CapturedFrame, CapturedPixelSource, CursorShapeCache,
         FrameCaptureBackend, WgcWindowCaptureConfig, now_us,
     };
+
+    /// Extracts an `HCURSOR` icon into the wire cursor format via `GetIconInfo` + `GetDIBits`.
+    /// Color cursors become RGBA8 (icon alpha, AND mask applied); classic monochrome cursors are
+    /// passed through as raw AND/XOR mask rows.
+    fn read_cursor_icon_shape(cursor: HCURSOR) -> Option<CursorShapePayload> {
+        unsafe {
+            let mut icon = ICONINFO::default();
+            if GetIconInfo(HICON(cursor.0), &mut icon).is_err() {
+                return None;
+            }
+            let has_color = !icon.hbmColor.is_invalid();
+            let source = if has_color { icon.hbmColor } else { icon.hbmMask };
+            let mut bm = BITMAP::default();
+            let got = GetObjectW(
+                HGDIOBJ(source.0),
+                std::mem::size_of::<BITMAP>() as i32,
+                Some(&mut bm as *mut BITMAP as *mut c_void),
+            ) != 0;
+
+            let mut result = None;
+            if got && bm.bmWidth > 0 && bm.bmHeight > 0 {
+                let width = bm.bmWidth as u32;
+                let rows = bm.bmHeight as u32;
+                // A null HDC means "compatible with the current screen".
+                let hdc = CreateCompatibleDC(HDC(std::ptr::null_mut()));
+                if !hdc.is_invalid() {
+                    let mut bmi = BITMAPINFO::default();
+                    bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+                    bmi.bmiHeader.biWidth = width as i32;
+                    bmi.bmiHeader.biHeight = -(rows as i32); // top-down rows
+                    bmi.bmiHeader.biPlanes = 1;
+                    bmi.bmiHeader.biBitCount = 32;
+                    bmi.bmiHeader.biCompression = 0; // BI_RGB
+
+                    let mut color = vec![0u8; (width * rows * 4) as usize];
+                    let color_lines = if has_color {
+                        GetDIBits(
+                            hdc,
+                            icon.hbmColor,
+                            0,
+                            rows,
+                            Some(color.as_mut_ptr() as *mut c_void),
+                            &mut bmi,
+                            DIB_RGB_COLORS,
+                        )
+                    } else {
+                        0
+                    };
+
+                    bmi.bmiHeader.biBitCount = 1;
+                    let mask_stride = width.div_ceil(32) * 4;
+                    let mut mask = vec![0u8; (mask_stride * rows) as usize];
+                    let mask_lines = GetDIBits(
+                        hdc,
+                        icon.hbmMask,
+                        0,
+                        rows,
+                        Some(mask.as_mut_ptr() as *mut c_void),
+                        &mut bmi,
+                        DIB_RGB_COLORS,
+                    );
+
+                    if has_color && color_lines > 0 && mask_lines > 0 {
+                        let mut rgba = Vec::with_capacity((width * rows * 4) as usize);
+                        for y in 0..rows {
+                            for x in 0..width {
+                                let i = ((y * width + x) * 4) as usize;
+                                let mask_bit =
+                                    (mask[(y * mask_stride + x / 8) as usize] >> (7 - (x % 8))) & 1;
+                                let alpha = color[i + 3];
+                                // AND = 1 means "keep the screen" (transparent); alpha = 0 with
+                                // AND = 0 is the legacy XOR/invert pixel, rendered as opaque black.
+                                if alpha == 0 && mask_bit == 0 {
+                                    rgba.extend_from_slice(&[0, 0, 0, 255]);
+                                } else {
+                                    rgba.extend_from_slice(&[color[i + 2], color[i + 1], color[i], alpha]);
+                                }
+                            }
+                        }
+                        result = Some(CursorShapePayload {
+                            format: CursorPixelFormat::Rgba8,
+                            width: width.min(u16::MAX as u32) as u16,
+                            height: rows.min(u16::MAX as u32) as u16,
+                            hotspot_x: icon.xHotspot.min(u16::MAX as u32) as u16,
+                            hotspot_y: icon.yHotspot.min(u16::MAX as u32) as u16,
+                            pixels: rgba,
+                        });
+                    } else if !has_color && mask_lines > 0 {
+                        // Monochrome cursor: hbmMask stacks the AND rows above the XOR rows.
+                        result = Some(CursorShapePayload {
+                            format: CursorPixelFormat::MonochromeAndXor,
+                            width: width.min(u16::MAX as u32) as u16,
+                            height: (rows / 2).min(u16::MAX as u32) as u16,
+                            hotspot_x: icon.xHotspot.min(u16::MAX as u32) as u16,
+                            hotspot_y: icon.yHotspot.min(u16::MAX as u32) as u16,
+                            pixels: mask,
+                        });
+                    }
+                    let _ = DeleteDC(hdc);
+                }
+            }
+
+            // GetIconInfo hands ownership of both bitmaps to the caller.
+            let _ = DeleteObject(HGDIOBJ(icon.hbmMask.0));
+            let _ = DeleteObject(HGDIOBJ(icon.hbmColor.0));
+            result
+        }
+    }
 
     /// Real Windows zero-copy DXGI Output Duplication + WGC Seamless Window capture engine.
     pub struct DxgiWgcCaptureBackend {
@@ -378,6 +506,11 @@ pub mod windows_dxgi {
         pointer_shape_buf: Vec<u8>,
         dirty_rect_buf: Vec<RECT>,
         frame_seq: u64,
+        /// Cursor update produced by a pointer-only frame (no new desktop image) awaiting pickup.
+        pending_cursor: Option<CursorFastUpdate>,
+        cursor_ever_sent: bool,
+        shape_ever_sent: bool,
+        last_cursor_sent_us: u64,
     }
 
     // SAFETY: D3D11 device & immediate context access is serialized via `&mut self` on the capture thread.
@@ -385,6 +518,12 @@ pub mod windows_dxgi {
 
     impl DxgiWgcCaptureBackend {
         pub fn new(initial_display_id: u32) -> Result<Self, CaptureError> {
+            // `GetCursorPos` and Win32 window rects must be in physical desktop pixels to match
+            // DXGI metadata; the host ships without a manifest, so opt in explicitly (best effort).
+            let _ = unsafe {
+                SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
+            };
+
             let factory: IDXGIFactory1 = unsafe {
                 CreateDXGIFactory1()
                     .map_err(|e| CaptureError::InitFailed(format!("CreateDXGIFactory1: {e}")))?
@@ -432,6 +571,10 @@ pub mod windows_dxgi {
                 pointer_shape_buf: Vec::new(),
                 dirty_rect_buf: Vec::new(),
                 frame_seq: 0,
+                pending_cursor: None,
+                cursor_ever_sent: false,
+                shape_ever_sent: false,
+                last_cursor_sent_us: 0,
             };
 
             if let Err(err) = backend.bind_dxgi_output(initial_display_id) {
@@ -446,6 +589,174 @@ pub mod windows_dxgi {
 
         pub fn d3d11_context(&self) -> &ID3D11DeviceContext {
             &self.context
+        }
+
+        /// Low-rate cursor keepalive (4 Hz) so a client that joined late or lost a UDP cursor
+        /// packet re-synchronizes position and shape without waiting for the mouse to move.
+        const CURSOR_KEEPALIVE_INTERVAL_US: u64 = 250_000;
+
+        fn cursor_keepalive_due(&self) -> bool {
+            now_us().saturating_sub(self.last_cursor_sent_us) >= Self::CURSOR_KEEPALIVE_INTERVAL_US
+        }
+
+        fn finish_cursor_update(
+            &mut self,
+            surface_id: u64,
+            x: i32,
+            y: i32,
+            visible: bool,
+            shape: Option<CursorShapePayload>,
+        ) -> CursorFastUpdate {
+            if shape.is_some() {
+                self.shape_ever_sent = true;
+            }
+            self.cursor_ever_sent = true;
+            self.last_cursor_sent_us = now_us();
+            self.cursor_cache
+                .build_update(surface_id, x, y, visible, shape)
+        }
+
+        /// Reads the current pointer shape from an acquired DXGI frame. Must run between
+        /// `AcquireNextFrame` and `ReleaseFrame`; `hint_size` is `PointerShapeBufferSize`.
+        fn read_dxgi_pointer_shape(
+            &mut self,
+            dupl: &IDXGIOutputDuplication,
+            hint_size: u32,
+        ) -> Option<CursorShapePayload> {
+            // The first shape read of a session has no DXGI size hint, so start with a
+            // 256x256x4 buffer and grow once if DXGI reports DXGI_ERROR_MORE_DATA.
+            let mut capacity = (hint_size as usize).max(256 * 256 * 4);
+            for _ in 0..2 {
+                self.pointer_shape_buf.resize(capacity, 0);
+                let mut shape_info = DXGI_OUTDUPL_POINTER_SHAPE_INFO::default();
+                let mut required = 0u32;
+                let res = unsafe {
+                    dupl.GetFramePointerShape(
+                        self.pointer_shape_buf.len() as u32,
+                        self.pointer_shape_buf.as_mut_ptr() as *mut c_void,
+                        &mut required,
+                        &mut shape_info,
+                    )
+                };
+                match res {
+                    Ok(()) => {
+                        let format = match shape_info.Type {
+                            t if t == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME.0 as u32 => {
+                                CursorPixelFormat::MonochromeAndXor
+                            }
+                            t if t == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR.0 as u32 => {
+                                CursorPixelFormat::MaskedColor
+                            }
+                            t if t == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR.0 as u32 => {
+                                CursorPixelFormat::Rgba8
+                            }
+                            _ => CursorPixelFormat::Rgba8,
+                        };
+                        let width = shape_info.Width as u16;
+                        let height = shape_info.Height as u16;
+                        let expected = match format {
+                            CursorPixelFormat::MonochromeAndXor => {
+                                ((width as usize + 31) / 32) * 4 * (height as usize) * 2
+                            }
+                            _ => (width as usize) * (height as usize) * 4,
+                        };
+                        let len = if required > 0 {
+                            required as usize
+                        } else {
+                            expected
+                        }
+                        .min(self.pointer_shape_buf.len());
+                        let raw = &self.pointer_shape_buf[..len];
+                        let pixels = match format {
+                            // DXGI delivers 32bpp pointers as BGRA; the wire format is RGBA8.
+                            CursorPixelFormat::Rgba8 | CursorPixelFormat::MaskedColor => {
+                                let mut rgba = raw.to_vec();
+                                for px in rgba.chunks_exact_mut(4) {
+                                    px.swap(0, 2);
+                                }
+                                rgba
+                            }
+                            CursorPixelFormat::MonochromeAndXor => raw.to_vec(),
+                        };
+                        return Some(CursorShapePayload {
+                            format,
+                            width,
+                            height,
+                            hotspot_x: shape_info.HotSpot.x.max(0) as u16,
+                            hotspot_y: shape_info.HotSpot.y.max(0) as u16,
+                            pixels,
+                        });
+                    }
+                    Err(err) if err.code() == DXGI_ERROR_MORE_DATA => {
+                        capacity = (required as usize).max(capacity * 2);
+                    }
+                    Err(err) => {
+                        debug!("GetFramePointerShape failed: {err}");
+                        return None;
+                    }
+                }
+            }
+            None
+        }
+
+        /// Reads the live cursor from Win32 for the cases where DXGI has no acquired frame to read
+        /// metadata from (static desktop at session start, or a keepalive tick).
+        fn read_win32_cursor(
+            &self,
+            with_shape: bool,
+        ) -> Option<(i32, i32, bool, Option<CursorShapePayload>)> {
+            let mut pos = POINT::default();
+            if unsafe { GetCursorPos(&mut pos) }.is_err() {
+                return None;
+            }
+            let mut info = CURSORINFO {
+                cbSize: std::mem::size_of::<CURSORINFO>() as u32,
+                flags: CURSORINFO_FLAGS(0),
+                hCursor: HCURSOR(std::ptr::null_mut()),
+                ptScreenPos: POINT::default(),
+            };
+            let visible = unsafe { GetCursorInfo(&mut info) }.is_ok()
+                && (info.flags.0 & CURSOR_SHOWING.0) != 0;
+            let shape = if with_shape && !info.hCursor.is_invalid() {
+                read_cursor_icon_shape(info.hCursor)
+            } else {
+                None
+            };
+            Some((pos.x, pos.y, visible, shape))
+        }
+
+        /// Builds the cursor fast-path update for one acquired DXGI frame.
+        fn extract_cursor_update(
+            &mut self,
+            dupl: &IDXGIOutputDuplication,
+            frame_info: &DXGI_OUTDUPL_FRAME_INFO,
+            surface_id: u64,
+        ) -> Option<CursorFastUpdate> {
+            if frame_info.LastMouseUpdateTime != 0 {
+                let want_shape = frame_info.PointerShapeBufferSize > 0 || !self.shape_ever_sent;
+                let mut shape = if want_shape {
+                    self.read_dxgi_pointer_shape(dupl, frame_info.PointerShapeBufferSize)
+                } else {
+                    None
+                };
+                if shape.is_none() && !self.shape_ever_sent {
+                    shape = self.read_win32_cursor(true).and_then(|snap| snap.3);
+                }
+                return Some(self.finish_cursor_update(
+                    surface_id,
+                    frame_info.PointerPosition.Position.x,
+                    frame_info.PointerPosition.Position.y,
+                    frame_info.PointerPosition.Visible.as_bool(),
+                    shape,
+                ));
+            }
+
+            let is_desktop = matches!(self.active_target, CaptureTarget::DesktopDisplay { .. });
+            if is_desktop && (!self.cursor_ever_sent || self.cursor_keepalive_due()) {
+                let (x, y, visible, shape) = self.read_win32_cursor(!self.shape_ever_sent)?;
+                return Some(self.finish_cursor_update(surface_id, x, y, visible, shape));
+            }
+            None
         }
 
         /// Configures Win11 borderless WGC capture parameters for a single Seamless RemoteApp window.
@@ -658,58 +969,9 @@ pub mod windows_dxgi {
                 }
             }
 
-            // Extract decoupled hardware cursor position and icon bitmap (only when shape changed!)
-            let mut cursor_update = None;
-            if frame_info.LastMouseUpdateTime != 0 {
-                let new_shape = if frame_info.PointerShapeBufferSize > 0 {
-                    self.pointer_shape_buf
-                        .resize(frame_info.PointerShapeBufferSize as usize, 0);
-                    let mut shape_info = DXGI_OUTDUPL_POINTER_SHAPE_INFO::default();
-                    let mut required = 0u32;
-                    let shape_ok = unsafe {
-                        dupl.GetFramePointerShape(
-                            self.pointer_shape_buf.len() as u32,
-                            self.pointer_shape_buf.as_mut_ptr() as *mut c_void,
-                            &mut required,
-                            &mut shape_info,
-                        )
-                    };
-                    if shape_ok.is_ok() {
-                        let format = match shape_info.Type {
-                            t if t == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME.0 as u32 => {
-                                CursorPixelFormat::MonochromeAndXor
-                            }
-                            t if t == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR.0 as u32 => {
-                                CursorPixelFormat::MaskedColor
-                            }
-                            t if t == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR.0 as u32 => {
-                                CursorPixelFormat::Rgba8
-                            }
-                            _ => CursorPixelFormat::Rgba8,
-                        };
-                        Some(CursorShapePayload {
-                            format,
-                            width: shape_info.Width as u16,
-                            height: shape_info.Height as u16,
-                            hotspot_x: shape_info.HotSpot.x.max(0) as u16,
-                            hotspot_y: shape_info.HotSpot.y.max(0) as u16,
-                            pixels: self.pointer_shape_buf[..required as usize].to_vec(),
-                        })
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-
-                cursor_update = Some(self.cursor_cache.build_update(
-                    surface_id,
-                    frame_info.PointerPosition.Position.x,
-                    frame_info.PointerPosition.Position.y,
-                    frame_info.PointerPosition.Visible.as_bool(),
-                    new_shape,
-                ));
-            }
+            // Decoupled hardware cursor: event-driven on pointer updates, plus the initial
+            // state and a 4 Hz keepalive while the pointer is idle.
+            let cursor_update = self.extract_cursor_update(&dupl, &frame_info, surface_id);
 
             // GPU-to-GPU zero-copy clone of acquired DXGI desktop texture into persistent VRAM texture
             let mut out_frame = None;
@@ -730,7 +992,7 @@ pub mod windows_dxgi {
                             frame_seq: self.frame_seq,
                             capture_timestamp_us: now_us(),
                             dirty_rects,
-                            cursor_update,
+                            cursor_update: cursor_update.clone(),
                             pixels: CapturedPixelSource::GpuD3d11Texture {
                                 raw_texture_ptr: dst_tex.as_raw() as usize,
                                 raw_device_ptr: self.device.as_raw() as usize,
@@ -741,6 +1003,11 @@ pub mod windows_dxgi {
             }
 
             let _ = unsafe { dupl.ReleaseFrame() };
+            if out_frame.is_none() && cursor_update.is_some() {
+                // Pointer-only frame (desktop image unchanged): hand the cursor update to
+                // `take_cursor_update` instead of dropping a mouse move over a static desktop.
+                self.pending_cursor = cursor_update;
+            }
             Ok(out_frame)
         }
 
@@ -760,6 +1027,20 @@ pub mod windows_dxgi {
                     capture_cursor_in_video: false,
                 }),
             }
+        }
+
+        fn take_cursor_update(&mut self, surface_id: u64) -> Option<CursorFastUpdate> {
+            if let Some(pending) = self.pending_cursor.take() {
+                return Some(pending);
+            }
+            if !matches!(self.active_target, CaptureTarget::DesktopDisplay { .. }) {
+                return None;
+            }
+            if self.cursor_ever_sent && !self.cursor_keepalive_due() {
+                return None;
+            }
+            let (x, y, visible, shape) = self.read_win32_cursor(!self.shape_ever_sent)?;
+            Some(self.finish_cursor_update(surface_id, x, y, visible, shape))
         }
     }
 }

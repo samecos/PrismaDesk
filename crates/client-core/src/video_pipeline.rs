@@ -326,7 +326,7 @@ impl MultiTrackVideoDemuxer {
             .entry((header.substream_id, header.frame_id))
             .or_insert_with(|| SubstreamMeta {
                 first_seen: now,
-                data_shards: header.data_shards,
+                data_shards: header.frame_data_shards,
                 seen_data_count: 0,
                 seen_parity: false,
                 is_keyframe: header.is_keyframe(),
@@ -341,7 +341,7 @@ impl MultiTrackVideoDemuxer {
 
         if header.is_parity() {
             meta.seen_parity = true;
-        } else if header.shard_index < header.data_shards {
+        } else {
             meta.seen_data_count = meta.seen_data_count.saturating_add(1);
         }
 

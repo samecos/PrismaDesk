@@ -61,7 +61,7 @@ pub struct VideoTrackConfig {
     pub intra_refresh: bool,
 }
 
-/// Fixed 22-byte binary header prepended to each `ChannelKind::VideoShard` payload.
+/// Fixed 26-byte binary header prepended to each `ChannelKind::VideoShard` payload.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VideoShardHeader {
     /// Logical monitor track or seamless window track ID.
@@ -77,6 +77,12 @@ pub struct VideoShardHeader {
     pub data_shards: u16,
     /// Total Reed-Solomon / GF(256) parity shards in this FEC group/frame.
     pub parity_shards: u16,
+    /// Index of the FEC block this shard belongs to (`0` for frames that fit one block).
+    pub fec_block_index: u8,
+    /// Number of FEC blocks the frame is split into (`1` for frames that fit one block).
+    pub fec_block_count: u8,
+    /// Total data shards across all FEC blocks of the frame.
+    pub frame_data_shards: u16,
     /// Exact byte length of this shard's unpadded data (needed for last data shard in FEC block).
     pub payload_len: u16,
     /// Frame capture-to-encode latency on Host GPU in microseconds.
@@ -86,7 +92,7 @@ pub struct VideoShardHeader {
 }
 
 impl VideoShardHeader {
-    pub const LEN: usize = 22;
+    pub const LEN: usize = 26;
     pub const FLAG_KEYFRAME: u8 = 1 << 0;
     pub const FLAG_INTRA_REFRESH: u8 = 1 << 1;
     pub const FLAG_END_OF_FRAME: u8 = 1 << 2;
@@ -109,6 +115,9 @@ impl VideoShardHeader {
         dst.put_u16(self.shard_index);
         dst.put_u16(self.data_shards);
         dst.put_u16(self.parity_shards);
+        dst.put_u8(self.fec_block_index);
+        dst.put_u8(self.fec_block_count);
+        dst.put_u16(self.frame_data_shards);
         dst.put_u16(self.payload_len);
         dst.put_u32(self.host_encode_us);
         dst.put_u16(self.format_tag);
@@ -129,6 +138,9 @@ impl VideoShardHeader {
             shard_index: src.get_u16(),
             data_shards: src.get_u16(),
             parity_shards: src.get_u16(),
+            fec_block_index: src.get_u8(),
+            fec_block_count: src.get_u8(),
+            frame_data_shards: src.get_u16(),
             payload_len: src.get_u16(),
             host_encode_us: src.get_u32(),
             format_tag: src.get_u16(),

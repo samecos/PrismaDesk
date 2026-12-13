@@ -249,4 +249,166 @@ mod tests {
             other => panic!("unexpected event: {:?}", other),
         }
     }
+
+    /// Two loopback transports sharing one E2EE session, with the sender's direct path set.
+    fn direct_pair(session_id: u64) -> (Arc<HybridSessionTransport>, Arc<HybridSessionTransport>) {
+        let client_key = DeviceIdentity::generate();
+        let host_key = DeviceIdentity::generate();
+
+        let client_sock = Arc::new(HybridSessionTransport::bind_any_ipv4(0).unwrap());
+        let host_sock = Arc::new(HybridSessionTransport::bind_any_ipv4(0).unwrap());
+        let host_addr = SocketAddr::new(
+            "127.0.0.1".parse().unwrap(),
+            host_sock.local_addr().unwrap().port(),
+        );
+
+        let c_cipher = Arc::new(
+            SessionCipher::from_ecdh(&client_key, &host_key.public_bytes(), session_id, true)
+                .unwrap(),
+        );
+        let h_cipher = Arc::new(
+            SessionCipher::from_ecdh(&host_key, &client_key.public_bytes(), session_id, false)
+                .unwrap(),
+        );
+        let client_tx = Arc::new(HybridSessionTransport::new(
+            client_sock,
+            session_id,
+            "client",
+            c_cipher,
+            1,
+        ));
+        let host_tx = Arc::new(HybridSessionTransport::new(
+            host_sock,
+            session_id,
+            "host",
+            h_cipher,
+            1,
+        ));
+        client_tx.set_direct_peer(host_addr, TransportTier::LanDirect);
+        (client_tx, host_tx)
+    }
+
+    #[tokio::test]
+    async fn large_control_message_is_fragmented_and_reassembled() {
+        let (client_tx, host_tx) = direct_pair(4242);
+
+        // A catalog-sized payload (~28 KB encoded): far beyond one MTU-sized datagram.
+        let apps: Vec<prismadesk_proto::RemoteAppEntry> = (0..400)
+            .map(|i| prismadesk_proto::RemoteAppEntry {
+                app_id: format!("app-{i}"),
+                display_name: format!("Application {i}"),
+                executable_path: format!(r"C:\Program Files\Vendor {i}\application.exe"),
+                default_args: Vec::new(),
+                working_dir: None,
+                icon_png: Vec::new(),
+            })
+            .collect();
+        let msg = ControlMessage::SeamlessEvent(
+            prismadesk_proto::SeamlessWindowEvent::AppCatalogUpdated { apps },
+        );
+        let encoded_len = prismadesk_proto::encode_bincode(&msg).unwrap().len();
+        assert!(
+            encoded_len > 10_000,
+            "test message must span many fragments, got {encoded_len} bytes"
+        );
+        let expected = msg.clone();
+
+        let sender = Arc::clone(&client_tx);
+        let send_task = tokio::spawn(async move { sender.send_control(&msg).await.unwrap() });
+
+        let ev = tokio::time::timeout(Duration::from_secs(5), host_tx.recv_event())
+            .await
+            .expect("fragmented control message must reassemble within 5s")
+            .expect("recv_event");
+        send_task.await.unwrap();
+
+        match ev {
+            InboundMediaEvent::Control(decoded) => assert_eq!(decoded, expected),
+            other => panic!("unexpected event: {:?}", other),
+        }
+    }
+
+    #[tokio::test]
+    async fn large_cursor_shape_is_fragmented_and_reassembled() {
+        let (client_tx, host_tx) = direct_pair(4343);
+
+        // A 64x64 RGBA cursor bitmap (16 KB): larger than one datagram, like real high-DPI cursors.
+        let update = prismadesk_proto::CursorFastUpdate {
+            surface_id: 0,
+            x: 1920,
+            y: 1080,
+            visible: true,
+            shape_hash: 0xDEAD_BEEF_CAFE_BABE,
+            shape: Some(prismadesk_proto::CursorShapePayload {
+                format: prismadesk_proto::CursorPixelFormat::Rgba8,
+                width: 64,
+                height: 64,
+                hotspot_x: 3,
+                hotspot_y: 5,
+                pixels: (0..64 * 64 * 4).map(|i| (i % 251) as u8).collect(),
+            }),
+        };
+        let expected = update.clone();
+
+        let sender = Arc::clone(&client_tx);
+        let send_task = tokio::spawn(async move { sender.send_cursor(&update).await.unwrap() });
+
+        let ev = tokio::time::timeout(Duration::from_secs(5), host_tx.recv_event())
+            .await
+            .expect("fragmented cursor update must reassemble within 5s")
+            .expect("recv_event");
+        send_task.await.unwrap();
+
+        match ev {
+            InboundMediaEvent::Cursor(decoded) => assert_eq!(decoded, expected),
+            other => panic!("unexpected event: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn multi_block_fec_reassembles_a_frame_larger_than_one_gf256_block() {
+        let packetizer = FecVideoPacketizer::new(20);
+        // ~700 KB -> more than 500 data shards -> three independent GF(256) FEC blocks.
+        let frame: Vec<u8> = (0..700_000).map(|i| ((i * 31 + (i >> 7)) & 0xFF) as u8).collect();
+        let shards = packetizer
+            .packetize_frame(1, 0, 7, true, false, 900, 0x00, &frame)
+            .expect("packetize");
+        let data_total = shards.iter().filter(|s| !s.header.is_parity()).count();
+        assert!(
+            data_total > MAX_FEC_BLOCK_DATA_SHARDS * 2,
+            "frame must span at least three blocks, got {data_total} data shards"
+        );
+        assert!(shards.iter().all(|s| s.header.fec_block_count == 3
+            && s.header.frame_data_shards as usize == data_total));
+
+        // Missing-shard reporting uses frame-wide indices.
+        let mut probe = FecFrameAssembler::new(8);
+        for shard in shards.iter().filter(|s| !s.header.is_parity()).take(3) {
+            assert!(probe.push_shard(shard.header, shard.payload.clone()).unwrap().is_none());
+        }
+        let missing = probe.missing_data_shards(1, 0, 7);
+        assert_eq!(missing.len(), data_total - 3);
+        assert_eq!(&missing[..3], &[3, 4, 5]);
+
+        // Drop the first five data shards of every block; each block's parity must recover them.
+        let mut assembler = FecFrameAssembler::new(8);
+        let mut dropped = 0usize;
+        let mut delivered = None;
+        for shard in shards {
+            let local = shard.header.shard_index as usize % MAX_FEC_BLOCK_DATA_SHARDS;
+            if !shard.header.is_parity() && local < 5 {
+                dropped += 1;
+                continue;
+            }
+            if let Some(out) = assembler
+                .push_shard(shard.header, shard.payload)
+                .expect("push shard")
+            {
+                delivered = Some(out);
+            }
+        }
+        assert_eq!(dropped, 15);
+        let out = delivered.expect("frame must be reassembled from parity");
+        assert_eq!(&out[..frame.len()], &frame[..]);
+    }
 }

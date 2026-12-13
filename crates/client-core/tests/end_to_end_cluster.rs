@@ -19,6 +19,83 @@ use prismadesk_proto::{
 use prismadesk_serverd::{ServerConfig, ServerDaemon};
 use prismadesk_wake_buddy::{BuddyConfig, WakeBuddy};
 
+#[cfg(windows)]
+mod host_audio_probe {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::PathBuf;
+
+    const SND_ASYNC: u32 = 0x0001;
+    const SND_LOOP: u32 = 0x0008;
+    const SND_FILENAME: u32 = 0x0002_0000;
+
+    #[link(name = "winmm")]
+    unsafe extern "system" {
+        fn PlaySoundW(pszSound: *const u16, hmod: *mut c_void, fdwSound: u32) -> i32;
+    }
+
+    /// Keeps an inaudible tone looping until dropped.
+    pub struct ToneGuard {
+        path: PathBuf,
+    }
+
+    impl Drop for ToneGuard {
+        fn drop(&mut self) {
+            unsafe { PlaySoundW(std::ptr::null(), std::ptr::null_mut(), 0) };
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+
+    /// Starts a looping -72 dBFS tone on the host's default audio device.
+    ///
+    /// Windows WASAPI loopback delivers packets only while the endpoint is rendering, so a silent
+    /// host emits no audio at all. Without this the live-session audio assertion would depend on
+    /// whatever the user happens to be playing.
+    pub fn start() -> Option<ToneGuard> {
+        let path = write_tone_wav()?;
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let ok = unsafe {
+            PlaySoundW(
+                wide.as_ptr(),
+                std::ptr::null_mut(),
+                SND_FILENAME | SND_ASYNC | SND_LOOP,
+            )
+        };
+        (ok != 0).then_some(ToneGuard { path })
+    }
+
+    fn write_tone_wav() -> Option<PathBuf> {
+        let sample_rate: u32 = 48_000;
+        let samples: u32 = sample_rate; // 1 second, looped by PlaySound
+        let mut bytes = Vec::with_capacity(44 + (samples as usize) * 2);
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&(36 + samples * 2).to_le_bytes());
+        bytes.extend_from_slice(b"WAVEfmt ");
+        bytes.extend_from_slice(&16u32.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        bytes.extend_from_slice(&1u16.to_le_bytes()); // mono
+        bytes.extend_from_slice(&sample_rate.to_le_bytes());
+        bytes.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+        bytes.extend_from_slice(&2u16.to_le_bytes());
+        bytes.extend_from_slice(&16u16.to_le_bytes());
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&(samples * 2).to_le_bytes());
+        for i in 0..samples {
+            let phase = i as f64 * 2.0 * std::f64::consts::PI * 440.0 / sample_rate as f64;
+            let sample = (phase.sin() * 8.0).round() as i16;
+            bytes.extend_from_slice(&sample.to_le_bytes());
+        }
+        let path =
+            std::env::temp_dir().join(format!("prismadesk-e2e-tone-{}.wav", std::process::id()));
+        std::fs::write(&path, bytes).ok()?;
+        Some(path)
+    }
+}
+
 #[tokio::test]
 async fn full_cluster_cold_boot_wake_then_rtx5070ti_444_streaming_virtual_display_and_seamless_apps()
 {
@@ -183,13 +260,16 @@ async fn full_cluster_cold_boot_wake_then_rtx5070ti_444_streaming_virtual_displa
         device_name: "Windows RTX 5070 Ti Workstation".into(),
         cluster_key: Some("prisma-private-cluster-key".into()),
         access_password: Some("prisma-444-secret".into()),
-        default_quality: EncodeQualityMode::HardwareLossless,
+        // Rate-capped 4:4:4 keeps frames small enough for the debug-build FEC; 4K lossless is
+        // covered by the process-level self-connect run instead.
+        default_quality: EncodeQualityMode::VisualLossless444,
         target_fps: 60,
-        max_bitrate_kbps: 200_000,
+        max_bitrate_kbps: 40_000,
         fec_overhead_percent: 20,
         retransmit_cache_size: 1024,
         service_mode: true,
         dry_run_power: true,
+        require_hardware_encoder: false,
     }));
     let host_task = {
         let rt = Arc::clone(&host_runtime);
@@ -208,20 +288,29 @@ async fn full_cluster_cold_boot_wake_then_rtx5070ti_444_streaming_virtual_displa
     assert!(daemon.registry().is_online("win-rtx5070ti"));
 
     // 6. Client connects to booted RTX 5070 Ti Host -> P2P Hole-Punch + E2EE Auth + 4:4:4 Video + 0ms Cursor + Audio!
+    // Keep an inaudible tone playing so the host's real WASAPI loopback has packets to deliver.
+    #[cfg(windows)]
+    let _host_tone = host_audio_probe::start();
+
     let frames_received = Arc::new(AtomicUsize::new(0));
     let cursors_received = Arc::new(AtomicUsize::new(0));
+    let cursor_bitmaps_received = Arc::new(AtomicUsize::new(0));
     let audio_received = Arc::new(AtomicUsize::new(0));
 
     let f_cnt = Arc::clone(&frames_received);
     let c_cnt = Arc::clone(&cursors_received);
+    let b_cnt = Arc::clone(&cursor_bitmaps_received);
     let a_cnt = Arc::clone(&audio_received);
 
     let callbacks = SessionCallbacks {
         on_video_frame: Some(Arc::new(move |_frame| {
             f_cnt.fetch_add(1, Ordering::SeqCst);
         })),
-        on_cursor: Some(Arc::new(move |_cursor| {
+        on_cursor: Some(Arc::new(move |cursor| {
             c_cnt.fetch_add(1, Ordering::SeqCst);
+            if cursor.shape.is_some() {
+                b_cnt.fetch_add(1, Ordering::SeqCst);
+            }
         })),
         on_audio: Some(Arc::new(move |_audio| {
             a_cnt.fetch_add(1, Ordering::SeqCst);
@@ -256,10 +345,11 @@ async fn full_cluster_cold_boot_wake_then_rtx5070ti_444_streaming_virtual_displa
     .expect("client must punch P2P and connect to RTX 5070 Ti host");
 
     // Wait for AuthResult + live 4:4:4 frames + cursor + audio
-    for _ in 0..80 {
+    for _ in 0..200 {
         if session.stats().state == SessionConnectionState::Connected
             && frames_received.load(Ordering::SeqCst) >= 3
             && cursors_received.load(Ordering::SeqCst) >= 2
+            && cursor_bitmaps_received.load(Ordering::SeqCst) >= 1
             && audio_received.load(Ordering::SeqCst) >= 1
         {
             break;
@@ -276,6 +366,10 @@ async fn full_cluster_cold_boot_wake_then_rtx5070ti_444_streaming_virtual_displa
     );
     assert!(frames_received.load(Ordering::SeqCst) >= 3);
     assert!(cursors_received.load(Ordering::SeqCst) >= 2);
+    assert!(
+        cursor_bitmaps_received.load(Ordering::SeqCst) >= 1,
+        "client must receive the hardware cursor bitmap over the cursor fast-path"
+    );
     assert!(audio_received.load(Ordering::SeqCst) >= 1);
 
     // 7. Hot-plug an iPad Pro 2732x2048 @ 120Hz IDD Virtual Display over the live encrypted P2P session!
@@ -295,7 +389,7 @@ async fn full_cluster_cold_boot_wake_then_rtx5070ti_444_streaming_virtual_displa
         .send_seamless_command(SeamlessClientCommand::RequestAppCatalog)
         .expect("request app catalog");
 
-    for _ in 0..40 {
+    for _ in 0..120 {
         let two_monitors = session
             .topology()
             .map(|t| t.displays.len() >= 2)

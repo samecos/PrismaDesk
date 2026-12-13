@@ -11,6 +11,7 @@
 pub mod audio_wasapi;
 pub mod capture_dxgi_wgc;
 pub mod encode_nvenc;
+mod nvenc_api;
 pub mod gpu_shader;
 pub mod input_power;
 pub mod seamless_app;
@@ -20,6 +21,7 @@ pub mod virtual_display;
 pub use audio_wasapi::*;
 pub use capture_dxgi_wgc::*;
 pub use encode_nvenc::*;
+pub use nvenc_api::*;
 pub use gpu_shader::*;
 pub use input_power::*;
 pub use seamless_app::*;
@@ -692,5 +694,376 @@ mod tests {
         let u4 = cache.build_update(0, 25, 35, true, Some(arrow));
         assert!(u4.shape.is_none());
         assert_eq!(u4.shape_hash, u1.shape_hash);
+    }
+
+    /// Real DXGI backend: the client must receive the initial cursor state (position + bitmap)
+    /// and a keepalive even when the desktop image never changes and the mouse never moves.
+    #[cfg(windows)]
+    #[test]
+    fn dxgi_backend_emits_initial_cursor_state_and_keepalive_without_pointer_motion() {
+        use crate::capture_dxgi_wgc::windows_dxgi::DxgiWgcCaptureBackend;
+
+        let Ok(mut backend) = DxgiWgcCaptureBackend::new(0) else {
+            eprintln!("skipped: no D3D11 device / DXGI output available in this session");
+            return;
+        };
+        let target = CaptureTarget::DesktopDisplay { display_id: 0 };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let mut updates = Vec::new();
+        while std::time::Instant::now() < deadline && updates.len() < 2 {
+            let frame = backend
+                .capture_next_frame(target, 4)
+                .expect("DXGI capture tick must not fail");
+            if let Some(cursor) = frame.and_then(|f| f.cursor_update) {
+                updates.push(cursor);
+            }
+            if let Some(cursor) = backend.take_cursor_update(0) {
+                updates.push(cursor);
+            }
+        }
+
+        if updates.is_empty() {
+            eprintln!("skipped: no cursor source available (headless session)");
+            return;
+        }
+        let first = &updates[0];
+        let shape = first
+            .shape
+            .as_ref()
+            .expect("initial cursor update must carry the cursor bitmap");
+        assert_ne!(first.shape_hash, 0);
+        assert!(shape.width > 0 && shape.height > 0);
+        assert!(!shape.pixels.is_empty());
+        assert!(
+            updates.len() >= 2,
+            "expected a cursor keepalive within 3s without pointer motion, got {} update(s)",
+            updates.len()
+        );
+        assert!(
+            updates[1].shape.is_none(),
+            "keepalive must not re-send an unchanged cursor bitmap"
+        );
+    }
+
+    /// Hardware NVENC round-trip tests against the real GPU (ignored by default: they need an
+    /// NVIDIA GPU with NVENC and an interactive desktop session).
+    #[cfg(windows)]
+    mod nvenc_hardware_tests {
+        use std::ffi::c_void;
+        use std::path::PathBuf;
+        use std::process::Command;
+
+        use prismadesk_proto::EncodeQualityMode;
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_TEXTURE2D_DESC,
+            D3D11_USAGE_DEFAULT, ID3D11Resource, ID3D11Texture2D,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
+        };
+        use windows::core::Interface;
+
+        use crate::capture_dxgi_wgc::windows_dxgi::DxgiWgcCaptureBackend;
+        use crate::capture_dxgi_wgc::{CapturedFrame, CapturedPixelSource};
+        use crate::encode_nvenc::{
+            ClientCodecCaps, GpuCapabilityProfile, NvencHardwareEncoder, NvencSessionConfig,
+            VideoEncoderBackend, probe_nvenc_driver_caps,
+        };
+
+        const WIDTH: u32 = 1920;
+        const HEIGHT: u32 = 1080;
+
+        struct TestSurface {
+            backend: DxgiWgcCaptureBackend,
+            texture: ID3D11Texture2D,
+            pixels: Vec<u8>,
+        }
+
+        /// BGRA8 pattern: colour bars, a grey ramp, and a band of 1px red/green stripes
+        /// (the worst case for 4:2:0 chroma subsampling).
+        fn test_pattern() -> Vec<u8> {
+            let mut pixels = vec![0u8; (WIDTH * HEIGHT * 4) as usize];
+            for y in 0..HEIGHT {
+                for x in 0..WIDTH {
+                    let i = ((y * WIDTH + x) * 4) as usize;
+                    let (b, g, r) = if y > HEIGHT / 2 {
+                        let v = (x * 255 / WIDTH) as u8;
+                        (v, v, v)
+                    } else if y > HEIGHT / 4 {
+                        if x % 2 == 0 { (0, 0, 255) } else { (0, 255, 0) }
+                    } else {
+                        match x / (WIDTH / 8) {
+                            0 => (255, 255, 255),
+                            1 => (0, 255, 255),
+                            2 => (255, 255, 0),
+                            3 => (0, 255, 0),
+                            4 => (255, 0, 255),
+                            5 => (0, 0, 255),
+                            6 => (255, 0, 0),
+                            _ => (0, 0, 0),
+                        }
+                    };
+                    pixels[i] = b;
+                    pixels[i + 1] = g;
+                    pixels[i + 2] = r;
+                    pixels[i + 3] = 255;
+                }
+            }
+            pixels
+        }
+
+        fn create_surface() -> TestSurface {
+            let backend = DxgiWgcCaptureBackend::new(0).expect("D3D11 device");
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: WIDTH,
+                Height: HEIGHT,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: (D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET).0 as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let mut texture: Option<ID3D11Texture2D> = None;
+            unsafe { backend.d3d11_device().CreateTexture2D(&desc, None, Some(&mut texture)) }
+                .expect("create test texture");
+            let texture = texture.expect("texture");
+            let pixels = test_pattern();
+            let resource: ID3D11Resource = texture.cast().expect("ID3D11Resource");
+            unsafe {
+                backend.d3d11_context().UpdateSubresource(
+                    &resource,
+                    0,
+                    None,
+                    pixels.as_ptr() as *const c_void,
+                    WIDTH * 4,
+                    0,
+                );
+            }
+            TestSurface {
+                backend,
+                texture,
+                pixels,
+            }
+        }
+
+        /// Negotiates the RTX 5070 Ti profile for `quality` against a 4:4:4-capable client.
+        fn negotiate(quality: EncodeQualityMode) -> NvencSessionConfig {
+            NvencSessionConfig::negotiate(
+                &GpuCapabilityProfile::rtx_5070_ti(),
+                &ClientCodecCaps::default(),
+                quality,
+                WIDTH,
+                HEIGHT,
+                60,
+                100_000,
+            )
+        }
+
+        /// Encodes `frames` copies of the test surface with the hardware encoder and returns the
+        /// concatenated bitstream plus `(bytes, is_keyframe)` per frame.
+        fn encode_frames(
+            surface: &TestSurface,
+            cfg: NvencSessionConfig,
+            frames: u64,
+        ) -> (Vec<u8>, Vec<(usize, bool)>, NvencSessionConfig) {
+            let device = surface.backend.d3d11_device();
+            let mut encoder =
+                NvencHardwareEncoder::try_create(cfg, device.as_raw()).expect("NVENC session");
+            assert!(encoder.is_hardware());
+            let mut stream = Vec::new();
+            let mut info = Vec::new();
+            for seq in 1..=frames {
+                let frame = CapturedFrame {
+                    surface_id: 0,
+                    width: WIDTH,
+                    height: HEIGHT,
+                    frame_seq: seq,
+                    capture_timestamp_us: 1_000_000 * seq,
+                    dirty_rects: Vec::new(),
+                    cursor_update: None,
+                    pixels: CapturedPixelSource::GpuD3d11Texture {
+                        raw_texture_ptr: surface.texture.as_raw() as usize,
+                        raw_device_ptr: device.as_raw() as usize,
+                    },
+                };
+                let out = encoder.encode_frame(&frame, false).expect("NVENC encode");
+                assert_eq!(out.len(), 1);
+                info.push((out[0].bitstream.len(), out[0].is_keyframe));
+                stream.extend_from_slice(&out[0].bitstream);
+            }
+            let resolved = encoder.config().clone();
+            (stream, info, resolved)
+        }
+
+        fn out_path(name: &str) -> PathBuf {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../target")
+                .join(name)
+        }
+
+        /// Decodes the first frame to planar YUV 4:4:4 with ffmpeg; `None` when ffmpeg is missing
+        /// or the stream does not decode. `input_format` is the raw demuxer (`hevc` / `obu`).
+        fn decode_first_frame_yuv444(path: &PathBuf, input_format: &str) -> Option<Vec<u8>> {
+            let output = Command::new("ffmpeg")
+                .args([
+                    "-v",
+                    "error",
+                    "-f",
+                    input_format,
+                    "-i",
+                    path.to_str()?,
+                    "-frames:v",
+                    "1",
+                    "-f",
+                    "rawvideo",
+                    "-pix_fmt",
+                    "yuv444p",
+                    "-",
+                ])
+                .output()
+                .ok()?;
+            let expected = (WIDTH * HEIGHT * 3) as usize;
+            (output.status.success() && output.stdout.len() == expected).then_some(output.stdout)
+        }
+
+        /// Converts the decoded YUV 4:4:4 frame back to RGB with the given matrix and returns
+        /// `(PSNR in dB, max absolute channel error)` against the source BGRA pattern.
+        fn psnr(source_bgra: &[u8], yuv: &[u8], bt709: bool) -> (f64, i32) {
+            let plane = (WIDTH * HEIGHT) as usize;
+            let (kr, kg_b, kg_r, kb) = if bt709 {
+                (1.5748, -0.1873, -0.4681, 1.8556)
+            } else {
+                (1.402, -0.344_136, -0.714_136, 1.772)
+            };
+            let mut sum_sq = 0.0f64;
+            let mut max_err = 0i32;
+            for i in 0..plane {
+                // Limited-range BT.709: Y in 16..=235, Cb/Cr in 16..=240.
+                let y = (yuv[i] as f64 - 16.0) * 255.0 / 219.0;
+                let cb = (yuv[plane + i] as f64 - 128.0) * 255.0 / 224.0;
+                let cr = (yuv[2 * plane + i] as f64 - 128.0) * 255.0 / 224.0;
+                let r = (y + kr * cr).round().clamp(0.0, 255.0);
+                let g = (y + kg_b * cb + kg_r * cr).round().clamp(0.0, 255.0);
+                let b = (y + kb * cb).round().clamp(0.0, 255.0);
+                for (decoded, original) in [(b, source_bgra[i * 4]), (g, source_bgra[i * 4 + 1]), (r, source_bgra[i * 4 + 2])] {
+                    let err = (decoded - original as f64).abs();
+                    sum_sq += err * err;
+                    max_err = max_err.max(err as i32);
+                }
+            }
+            let mse = sum_sq / (plane as f64 * 3.0);
+            let psnr = if mse == 0.0 { 99.0 } else { 10.0 * (255.0f64 * 255.0 / mse).log10() };
+            (psnr, max_err)
+        }
+
+        /// Native 4:4:4 keeps 1px chroma detail, and the picture must match under BT.709.
+        fn assert_decoded_native_444(surface: &TestSurface, yuv: &[u8]) {
+            let row = ((HEIGHT / 4 + HEIGHT / 8) * WIDTH) as usize;
+            let u = &yuv[(WIDTH * HEIGHT) as usize..];
+            assert!(
+                u[row] != u[row + 1],
+                "chroma must alternate per pixel (native 4:4:4), got {} and {}",
+                u[row],
+                u[row + 1]
+            );
+            let (psnr709, _) = psnr(&surface.pixels, yuv, true);
+            let (psnr601, _) = psnr(&surface.pixels, yuv, false);
+            println!("decoded 4:4:4 frame: PSNR BT.709 = {psnr709:.2} dB, BT.601 = {psnr601:.2} dB");
+            assert!(
+                psnr709 > 30.0 && psnr709 > psnr601,
+                "expected a faithful BT.709 4:4:4 frame, got {psnr709:.2} dB (BT.601 {psnr601:.2} dB)"
+            );
+        }
+
+        #[test]
+        #[ignore = "requires an NVIDIA GPU with NVENC"]
+        fn nvenc_hardware_av1_444_encodes_and_decodes() {
+            let surface = create_surface();
+            let mut cfg = negotiate(EncodeQualityMode::VisualLossless444);
+            cfg.codec = prismadesk_proto::VideoCodec::Av1;
+            assert_eq!(cfg.chroma, prismadesk_proto::ChromaFormat::Yuv444Native);
+
+            let driver_caps = probe_nvenc_driver_caps(surface.backend.d3d11_device().as_raw());
+            println!("NVENC driver caps: {driver_caps:?}");
+            let (stream, info, resolved) = encode_frames(&surface, cfg, 5);
+            println!("AV1-requested 4:4:4 -> {:?}, frame sizes (bytes, keyframe): {info:?}", resolved.codec);
+            assert!(info[0].1, "first frame must be a keyframe");
+            assert!(info[0].0 > 8_000, "keyframe should be substantial, got {} bytes", info[0].0);
+
+            if driver_caps.map(|c| c.av1_444) == Some(true) {
+                assert_eq!(resolved.codec, prismadesk_proto::VideoCodec::Av1);
+            } else {
+                assert_eq!(
+                    resolved.codec,
+                    prismadesk_proto::VideoCodec::Hevc,
+                    "without driver AV1 4:4:4 support the encoder must fall back to HEVC 4:4:4"
+                );
+            }
+
+            let (name, demuxer) = match resolved.codec {
+                prismadesk_proto::VideoCodec::Av1 => ("nvenc-selftest-444.obu", "obu"),
+                _ => ("nvenc-selftest-444.hevc", "hevc"),
+            };
+            let path = out_path(name);
+            std::fs::write(&path, &stream).expect("write bitstream");
+            let Some(yuv) = decode_first_frame_yuv444(&path, demuxer) else {
+                eprintln!("ffmpeg unavailable or decode failed; skipped decode check ({})", path.display());
+                return;
+            };
+            assert_decoded_native_444(&surface, &yuv);
+        }
+
+        #[test]
+        #[ignore = "requires an NVIDIA GPU with NVENC"]
+        fn nvenc_hardware_hevc_444_encodes_and_decodes() {
+            let surface = create_surface();
+            let cfg = negotiate(EncodeQualityMode::VisualLossless444);
+            assert_eq!(cfg.codec, prismadesk_proto::VideoCodec::Hevc);
+            let (stream, info, resolved) = encode_frames(&surface, cfg, 5);
+            assert_eq!(resolved.codec, prismadesk_proto::VideoCodec::Hevc);
+            println!("HEVC 4:4:4 frame sizes (bytes, keyframe): {info:?}");
+            assert_eq!(&stream[..4], &[0, 0, 0, 1], "stream must start with an Annex-B start code");
+            assert!(info[0].1, "first frame must be an IDR");
+            assert!(info[0].0 > 8_000, "IDR should be substantial, got {} bytes", info[0].0);
+
+            let path = out_path("nvenc-selftest-444.hevc");
+            std::fs::write(&path, &stream).expect("write bitstream");
+            let Some(yuv) = decode_first_frame_yuv444(&path, "hevc") else {
+                eprintln!("ffmpeg unavailable or decode failed; skipped decode check ({})", path.display());
+                return;
+            };
+            assert_decoded_native_444(&surface, &yuv);
+        }
+
+        #[test]
+        #[ignore = "requires an NVIDIA GPU with NVENC"]
+        fn nvenc_hardware_lossless_round_trip_is_within_rounding() {
+            let surface = create_surface();
+            let (stream, info, _) =
+                encode_frames(&surface, negotiate(EncodeQualityMode::HardwareLossless), 3);
+            println!("lossless frame sizes (bytes, keyframe): {info:?}");
+            let path = out_path("nvenc-selftest-lossless.hevc");
+            std::fs::write(&path, &stream).expect("write bitstream");
+            let Some(yuv) = decode_first_frame_yuv444(&path, "hevc") else {
+                eprintln!("ffmpeg unavailable or decode failed; skipped decode check ({})", path.display());
+                return;
+            };
+
+            let (psnr709, max709) = psnr(&surface.pixels, &yuv, true);
+            let (psnr601, max601) = psnr(&surface.pixels, &yuv, false);
+            println!(
+                "lossless round-trip: BT.709 = {psnr709:.2} dB (max err {max709}), BT.601 = {psnr601:.2} dB (max err {max601})"
+            );
+            assert!(
+                psnr709 >= 45.0 && max709 <= 4,
+                "hardware lossless 4:4:4 must round-trip within 8-bit YUV rounding, got {psnr709:.2} dB / max {max709}"
+            );
+        }
     }
 }

@@ -25,13 +25,15 @@ use thiserror::Error;
 use tokio::net::TcpStream;
 use tracing::{debug, info, warn};
 
-use crate::audio_wasapi::{AudioCaptureBackend, AudioCaptureConfig, create_best_audio_capturer};
+use crate::audio_wasapi::{
+    AudioCaptureBackend, AudioCaptureConfig, VirtualSilentAudioCapturer, create_best_audio_capturer,
+};
 use crate::capture_dxgi_wgc::{
     CaptureTarget, FrameCaptureBackend, SyntheticTestCaptureBackend,
 };
 use crate::encode_nvenc::{
-    ClientCodecCaps, GpuCapabilityProfile, NvencSessionConfig, SyntheticVideoEncoder,
-    VideoEncoderBackend,
+    ClientCodecCaps, EncoderError, GpuCapabilityProfile, NvencSessionConfig, SyntheticVideoEncoder,
+    VideoEncoderBackend, probe_nvenc_driver_caps,
 };
 use crate::input_power::{PowerManager, Win32InputInjector};
 use crate::seamless_app::SeamlessAppController;
@@ -76,6 +78,10 @@ pub struct HostConfig {
     pub retransmit_cache_size: usize,
     pub service_mode: bool,
     pub dry_run_power: bool,
+    /// Refuse to stream when the hardware NVENC encoder is unavailable instead of falling back
+    /// to the synthetic test encoder.
+    #[serde(default)]
+    pub require_hardware_encoder: bool,
 }
 
 impl Default for HostConfig {
@@ -95,6 +101,7 @@ impl Default for HostConfig {
             retransmit_cache_size: 2048,
             service_mode: false,
             dry_run_power: false,
+            require_hardware_encoder: false,
         }
     }
 }
@@ -126,8 +133,10 @@ pub struct HostSessionEngine {
     client_caps: ClientCodecCaps,
     view_mode: SessionViewMode,
     active_track_id: u16,
-    capture: Box<dyn FrameCaptureBackend>,
+    // The encoder is declared before the capture backend so it is dropped first: NVENC must
+    // unregister the capture surface before the D3D11 device and texture are released.
     encoder: Box<dyn VideoEncoderBackend>,
+    capture: Box<dyn FrameCaptureBackend>,
     packetizer: FecVideoPacketizer,
     retransmit_cache: OutboundShardRetransmitCache,
     virtual_display: VirtualDisplayController,
@@ -204,7 +213,9 @@ impl HostSessionEngine {
             gpu.adapter_name.clone(),
         ));
         let encoder = Box::new(SyntheticVideoEncoder::new(enc_cfg));
-        let audio = create_best_audio_capturer(AudioCaptureConfig::default());
+        // Deterministic silent audio keeps the synthetic engine reproducible on every OS;
+        // the real WASAPI loopback capturer is wired in `new_platform_best`.
+        let audio = Box::new(VirtualSilentAudioCapturer::new(AudioCaptureConfig::default()));
         Self::new(config, capture, encoder, audio, gpu)
     }
 
@@ -225,7 +236,12 @@ impl HostSessionEngine {
                     .unwrap_or_else(|| "NVIDIA GeForce RTX 5070 Ti".into());
                 let width = first_disp.map(|d| d.width).unwrap_or(1920);
                 let height = first_disp.map(|d| d.height).unwrap_or(1080);
-                let gpu = GpuCapabilityProfile::detect_from_adapter_name(&gpu_name);
+                let mut gpu = GpuCapabilityProfile::detect_from_adapter_name(&gpu_name);
+                let raw_dev = dxgi.d3d11_device().as_raw();
+                if let Some(caps) = probe_nvenc_driver_caps(raw_dev) {
+                    info!(?caps, "probed NVENC driver capabilities");
+                    gpu.apply_driver_caps(&caps);
+                }
                 let enc_cfg = NvencSessionConfig::negotiate(
                     &gpu,
                     &ClientCodecCaps::default(),
@@ -235,8 +251,15 @@ impl HostSessionEngine {
                     config.target_fps,
                     config.max_bitrate_kbps,
                 );
-                let raw_dev = dxgi.d3d11_device().as_raw();
-                let encoder = create_best_encoder(enc_cfg, raw_dev);
+                let encoder = create_best_encoder(enc_cfg.clone(), raw_dev);
+                info!(
+                    backend = encoder.backend_name(),
+                    codec = ?enc_cfg.codec,
+                    chroma = ?enc_cfg.chroma,
+                    width,
+                    height,
+                    "selected video encoder"
+                );
                 let audio = create_best_audio_capturer(AudioCaptureConfig::default());
                 return Self::new(config, Box::new(dxgi), encoder, audio, gpu);
             }
@@ -531,6 +554,10 @@ impl HostSessionEngine {
     pub fn produce_media_tick(&mut self) -> Result<MediaTickOutput, HostError> {
         let mut out = MediaTickOutput::default();
         let target = self.current_capture_target();
+        let surface_id = match target {
+            CaptureTarget::DesktopDisplay { display_id } => display_id as u64,
+            CaptureTarget::SeamlessWindow { hwnd, .. } => hwnd,
+        };
 
         if let Some(frame) = self.capture.capture_next_frame(target, 4)? {
             out.cursor = frame.cursor_update.clone();
@@ -552,6 +579,9 @@ impl HostSessionEngine {
                     out.video_shards.push(shard);
                 }
             }
+        } else if let Some(cursor) = self.capture.take_cursor_update(surface_id) {
+            // Initial / pointer-only / keepalive cursor state without a new desktop image.
+            out.cursor = Some(cursor);
         }
 
         if let Some(audio_pkt) = self.audio.read_next_packet()? {
@@ -816,7 +846,13 @@ async fn run_peer_session(
     }
 
     let frame_period_ms = (1000 / config.target_fps.clamp(15, 240) as u64).max(4);
+    let require_hardware_encoder = config.require_hardware_encoder;
     let mut initial_engine = HostSessionEngine::new_platform_best(config)?;
+    if require_hardware_encoder && !initial_engine.encoder().is_hardware() {
+        return Err(HostError::Encoder(EncoderError::InvalidConfig(
+            "hardware NVENC encoder required but unavailable".into(),
+        )));
+    }
     initial_engine.set_session_id(session_id);
     let engine = Arc::new(Mutex::new(initial_engine));
     let mut media_tick = tokio::time::interval(Duration::from_millis(frame_period_ms));

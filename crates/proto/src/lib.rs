@@ -86,7 +86,8 @@ impl TryFrom<u8> for ChannelKind {
 pub struct WireHeader {
     pub version: u8,
     pub channel: ChannelKind,
-    /// Bit 0: AEAD encrypted payload; Bit 1: Relayed packet; Bit 2: Urgent/Priority QoS.
+    /// Bit 0: AEAD encrypted payload; Bit 1: Relayed packet; Bit 2: Urgent/Priority QoS;
+    /// Bit 3: payload is one fragment of a fragmented Control / CursorFastPath message.
     pub flags: u16,
     pub session_id: u64,
     /// Monotonically increasing per-direction packet sequence (doubles as unique AEAD nonce Counter).
@@ -100,6 +101,8 @@ impl WireHeader {
     pub const FLAG_ENCRYPTED: u16 = 1 << 0;
     pub const FLAG_RELAYED: u16 = 1 << 1;
     pub const FLAG_URGENT: u16 = 1 << 2;
+    /// Payload is one fragment of a multi-datagram Control message (see `HybridSessionTransport::send_control`).
+    pub const FLAG_FRAGMENT: u16 = 1 << 3;
 
     pub fn new(
         channel: ChannelKind,
