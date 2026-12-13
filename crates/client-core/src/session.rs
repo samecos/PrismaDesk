@@ -792,6 +792,8 @@ impl ClientSession {
                         }
                     }
                 }
+                // A video burst must not starve the outbound/control tasks on this worker.
+                tokio::task::yield_now().await;
             }
         });
 

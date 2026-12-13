@@ -32,8 +32,8 @@ use crate::capture_dxgi_wgc::{
     CaptureTarget, FrameCaptureBackend, SyntheticTestCaptureBackend,
 };
 use crate::encode_nvenc::{
-    ClientCodecCaps, EncoderError, GpuCapabilityProfile, NvencSessionConfig, SyntheticVideoEncoder,
-    VideoEncoderBackend, probe_nvenc_driver_caps,
+    ClientCodecCaps, EncodedFrameOutput, EncoderError, GpuCapabilityProfile, NvencSessionConfig,
+    SyntheticVideoEncoder, VideoEncoderBackend, probe_nvenc_driver_caps,
 };
 use crate::input_power::{PowerManager, Win32InputInjector};
 use crate::seamless_app::SeamlessAppController;
@@ -122,6 +122,39 @@ pub struct MediaTickOutput {
     pub seamless_events: Vec<SeamlessWindowEvent>,
 }
 
+/// Phase A of one media tick: GPU capture and encode are done, FEC is not applied yet.
+#[derive(Debug, Default)]
+pub struct RawMediaTick {
+    pub cursor: Option<CursorFastUpdate>,
+    pub encoded_frames: Vec<EncodedFrameOutput>,
+    pub audio: Option<AudioPacket>,
+    pub seamless_events: Vec<SeamlessWindowEvent>,
+    pub track_id: u16,
+    pub fec_overhead_percent: u8,
+}
+
+/// Phase B of a media tick: GF(256) FEC packetization. CPU-bound and independent of the engine,
+/// so the session runner runs it off the async workers without holding the engine lock.
+pub fn packetize_media_tick(
+    tick: &RawMediaTick,
+) -> Result<Vec<EncodedVideoShard>, prismadesk_net::NetError> {
+    let packetizer = FecVideoPacketizer::new(tick.fec_overhead_percent);
+    let mut shards = Vec::new();
+    for frame in &tick.encoded_frames {
+        shards.extend(packetizer.packetize_frame(
+            tick.track_id,
+            frame.substream_id,
+            frame.frame_id,
+            frame.is_keyframe,
+            frame.is_intra_refresh,
+            frame.host_encode_us,
+            frame.format_tag,
+            &frame.bitstream,
+        )?);
+    }
+    Ok(shards)
+}
+
 /// Self-contained per-session Host media & control engine.
 /// Decoupled from socket I/O so every feedback loop (NACK, RFI, Virtual Display, Seamless App,
 /// Auth, Input/Power) is directly unit-testable on any OS.
@@ -137,8 +170,8 @@ pub struct HostSessionEngine {
     // unregister the capture surface before the D3D11 device and texture are released.
     encoder: Box<dyn VideoEncoderBackend>,
     capture: Box<dyn FrameCaptureBackend>,
-    packetizer: FecVideoPacketizer,
-    retransmit_cache: OutboundShardRetransmitCache,
+    /// Shared with the media pipeline so shards are recorded without the engine lock.
+    retransmit_cache: Arc<Mutex<OutboundShardRetransmitCache>>,
     virtual_display: VirtualDisplayController,
     seamless: SeamlessAppController,
     audio: Box<dyn AudioCaptureBackend>,
@@ -166,8 +199,9 @@ impl HostSessionEngine {
             .unwrap_or_else(|| vec![0]);
 
         let virtual_display = VirtualDisplayController::new(initial_topology);
-        let packetizer = FecVideoPacketizer::new(config.fec_overhead_percent);
-        let retransmit_cache = OutboundShardRetransmitCache::new(config.retransmit_cache_size);
+        let retransmit_cache = Arc::new(Mutex::new(OutboundShardRetransmitCache::new(
+            config.retransmit_cache_size,
+        )));
         let power = PowerManager::new(config.dry_run_power);
 
         let authenticated = config.access_password.is_none();
@@ -183,7 +217,6 @@ impl HostSessionEngine {
             active_track_id: 1,
             capture,
             encoder,
-            packetizer,
             retransmit_cache,
             virtual_display,
             seamless: SeamlessAppController::new(),
@@ -394,6 +427,7 @@ impl HostSessionEngine {
                 } => {
                     let found = self
                         .retransmit_cache
+                        .lock()
                         .lookup(track_id, frame_id, &missing_shards);
                     debug!(
                         track_id,
@@ -549,10 +583,14 @@ impl HostSessionEngine {
         Ok(actions)
     }
 
-    /// Executes one zero-copy capture -> GPU encode -> GF(256) FEC packetize -> retransmit cache ->
-    /// 0ms cursor fast-path -> WASAPI audio -> Seamless window diff tick.
-    pub fn produce_media_tick(&mut self) -> Result<MediaTickOutput, HostError> {
-        let mut out = MediaTickOutput::default();
+    /// Phase A: zero-copy capture -> GPU encode -> 0ms cursor fast-path -> WASAPI audio ->
+    /// Seamless window diff. No FEC here, so the engine lock is held only for GPU work.
+    pub fn capture_and_encode(&mut self) -> Result<RawMediaTick, HostError> {
+        let mut out = RawMediaTick {
+            track_id: self.active_track_id,
+            fec_overhead_percent: self.config.fec_overhead_percent,
+            ..RawMediaTick::default()
+        };
         let target = self.current_capture_target();
         let surface_id = match target {
             CaptureTarget::DesktopDisplay { display_id } => display_id as u64,
@@ -561,24 +599,7 @@ impl HostSessionEngine {
 
         if let Some(frame) = self.capture.capture_next_frame(target, 4)? {
             out.cursor = frame.cursor_update.clone();
-
-            let encoded_streams = self.encoder.encode_frame(&frame, false)?;
-            for stream in encoded_streams {
-                let shards = self.packetizer.packetize_frame(
-                    self.active_track_id,
-                    stream.substream_id,
-                    stream.frame_id,
-                    stream.is_keyframe,
-                    stream.is_intra_refresh,
-                    stream.host_encode_us,
-                    stream.format_tag,
-                    &stream.bitstream,
-                )?;
-                for shard in shards {
-                    self.retransmit_cache.record(shard.clone());
-                    out.video_shards.push(shard);
-                }
-            }
+            out.encoded_frames = self.encoder.encode_frame(&frame, false)?;
         } else if let Some(cursor) = self.capture.take_cursor_update(surface_id) {
             // Initial / pointer-only / keepalive cursor state without a new desktop image.
             out.cursor = Some(cursor);
@@ -603,6 +624,25 @@ impl HostSessionEngine {
         out.seamless_events = diffs;
 
         Ok(out)
+    }
+
+    /// Shared retransmit cache handle for the media pipeline (records shards without the engine lock).
+    pub fn retransmit_cache(&self) -> Arc<Mutex<OutboundShardRetransmitCache>> {
+        Arc::clone(&self.retransmit_cache)
+    }
+
+    /// Convenience: both phases in one call (capture + encode + FEC + retransmit cache). The
+    /// session runner uses the two phases separately to keep large frames off the control path.
+    pub fn produce_media_tick(&mut self) -> Result<MediaTickOutput, HostError> {
+        let raw = self.capture_and_encode()?;
+        let shards = packetize_media_tick(&raw)?;
+        self.retransmit_cache.lock().record_all(shards.clone());
+        Ok(MediaTickOutput {
+            cursor: raw.cursor,
+            video_shards: shards,
+            audio: raw.audio,
+            seamless_events: raw.seamless_events,
+        })
     }
 }
 
@@ -855,66 +895,162 @@ async fn run_peer_session(
     }
     initial_engine.set_session_id(session_id);
     let engine = Arc::new(Mutex::new(initial_engine));
-    let mut media_tick = tokio::time::interval(Duration::from_millis(frame_period_ms));
+    let retransmit_cache = engine.lock().retransmit_cache();
 
-    loop {
-        tokio::select! {
-            _ = media_tick.tick() => {
+    // One egress task serializes every burst: control replies first, then NACK retransmissions,
+    // then new-frame shards. Control therefore jumps ahead of queued video, and overlapping
+    // senders can never multiply a burst.
+    enum EgressItem {
+        Control(ControlMessage),
+        Shards(Vec<EncodedVideoShard>),
+    }
+    let (control_tx, mut control_rx) = tokio::sync::mpsc::unbounded_channel::<EgressItem>();
+    let (retransmit_tx, mut retransmit_rx) = tokio::sync::mpsc::channel::<EgressItem>(8);
+    // One queued frame at most: the media task waits instead of piling up multi-megabyte batches.
+    let (media_tx, mut media_rx) = tokio::sync::mpsc::channel::<EgressItem>(1);
+    let egress_task = {
+        let transport = Arc::clone(&transport);
+        tokio::spawn(async move {
+            loop {
+                let item = tokio::select! {
+                    biased;
+                    Some(item) = control_rx.recv() => item,
+                    Some(item) = retransmit_rx.recv() => item,
+                    Some(item) = media_rx.recv() => item,
+                    else => break,
+                };
+                match item {
+                    EgressItem::Control(msg) => {
+                        let _ = transport.send_control(&msg).await;
+                    }
+                    EgressItem::Shards(batch) => {
+                        for (sent, shard) in batch.iter().enumerate() {
+                            let _ = transport.send_video_shard(shard).await;
+                            if sent % 16 == 15 {
+                                tokio::task::yield_now().await;
+                            }
+                        }
+                    }
+                }
+            }
+        })
+    };
+
+    // The media pipeline runs in its own task: a multi-megabyte lossless keyframe takes long to
+    // FEC-encode and send, and must never delay control messages (input, NACK, RFI, power).
+    let media_task = {
+        let engine = Arc::clone(&engine);
+        let transport = Arc::clone(&transport);
+        let retransmit_cache = Arc::clone(&retransmit_cache);
+        tokio::spawn(async move {
+            let mut media_tick = tokio::time::interval(Duration::from_millis(frame_period_ms));
+            // Never burst to catch up: a late tick just means the next frame is captured late.
+            media_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                media_tick.tick().await;
                 if transport.active_path().is_none() {
                     continue;
                 }
-                let tick_out = {
+                let raw = {
                     let mut guard = engine.lock();
                     if !guard.is_authenticated() {
                         continue;
                     }
-                    guard.produce_media_tick()?
+                    match guard.capture_and_encode() {
+                        Ok(raw) => raw,
+                        Err(err) => {
+                            warn!("media tick failed: {err}");
+                            continue;
+                        }
+                    }
                 };
 
-                // 1. Send decoupled 0ms hardware cursor FIRST for zero input-to-cursor lag!
-                if let Some(cursor) = tick_out.cursor {
-                    let _ = transport.send_cursor(&cursor).await;
+                // Small, latency-sensitive items go out directly, before the video burst.
+                if let Some(cursor) = raw.cursor.as_ref() {
+                    let _ = transport.send_cursor(cursor).await;
                 }
-                // 2. Stream GF(256) FEC video shards
-                for shard in &tick_out.video_shards {
-                    let _ = transport.send_video_shard(shard).await;
+                if let Some(audio) = raw.audio.as_ref() {
+                    let _ = transport.send_audio(audio).await;
                 }
-                // 3. Stream low-latency audio packet
-                if let Some(audio) = tick_out.audio {
-                    let _ = transport.send_audio(&audio).await;
+                for ev in &raw.seamless_events {
+                    let _ = transport
+                        .send_control(&ControlMessage::SeamlessEvent(ev.clone()))
+                        .await;
                 }
-                // 4. Synchronize Seamless RemoteApp window tree diffs
-                for ev in tick_out.seamless_events {
-                    let _ = transport.send_control(&ControlMessage::SeamlessEvent(ev)).await;
+
+                // GF(256) FEC is CPU-bound: run it on the blocking pool, without the engine lock.
+                let cache = Arc::clone(&retransmit_cache);
+                let packetized = tokio::task::spawn_blocking(move || {
+                    let shards = packetize_media_tick(&raw)?;
+                    cache.lock().record_all(shards.clone());
+                    Ok::<_, prismadesk_net::NetError>(shards)
+                })
+                .await;
+                let shards = match packetized {
+                    Ok(Ok(shards)) => shards,
+                    Ok(Err(err)) => {
+                        warn!("FEC packetization failed: {err}");
+                        continue;
+                    }
+                    Err(err) => {
+                        warn!("FEC packetization task failed: {err}");
+                        continue;
+                    }
+                };
+                // Backpressure: wait until the egress task has room for this frame.
+                if media_tx.send(EgressItem::Shards(shards)).await.is_err() {
+                    break;
                 }
             }
-            ev_res = transport.recv_event() => {
-                match ev_res {
-                    Ok(InboundMediaEvent::Control(ctrl_msg)) => {
-                        let actions = {
-                            let mut guard = engine.lock();
-                            guard.handle_control_message(ctrl_msg)?
-                        };
-                        for action in actions {
-                            match action {
-                                SessionOutboundAction::Control(reply) => {
-                                    let _ = transport.send_control(&reply).await;
-                                }
-                                SessionOutboundAction::RetransmitShard(shard) => {
-                                    let _ = transport.send_video_shard(&shard).await;
-                                }
+        })
+    };
+
+    let control_result: Result<(), HostError> = async {
+        loop {
+            match transport.recv_event().await {
+                Ok(InboundMediaEvent::Control(ctrl_msg)) => {
+                    if let ControlMessage::Ping { client_send_us } = &ctrl_msg {
+                        // Same-machine measurement: how long the ping waited before the host
+                        // control loop picked it up (socket queue + engine lock).
+                        debug!(
+                            queue_delay_us = now_us().saturating_sub(*client_send_us),
+                            "control ping reached the host"
+                        );
+                    }
+                    let actions = {
+                        let mut guard = engine.lock();
+                        guard.handle_control_message(ctrl_msg)?
+                    };
+                    let mut retransmit = Vec::new();
+                    for action in actions {
+                        match action {
+                            SessionOutboundAction::Control(reply) => {
+                                let _ = control_tx.send(EgressItem::Control(reply));
+                            }
+                            SessionOutboundAction::RetransmitShard(shard) => {
+                                retransmit.push(shard);
                             }
                         }
                     }
-                    Ok(InboundMediaEvent::PathPromoted(new_path)) => {
-                        info!(?new_path, "hot-promoted session transport from Relay to Direct P2P");
-                    }
-                    Ok(_) => {}
-                    Err(err) => {
-                        debug!("ignoring transient UDP receive error: {err}");
+                    if !retransmit.is_empty()
+                        && retransmit_tx.try_send(EgressItem::Shards(retransmit)).is_err()
+                    {
+                        debug!("retransmit queue full; dropping batch (the client will NACK again)");
                     }
                 }
+                Ok(InboundMediaEvent::PathPromoted(new_path)) => {
+                    info!(?new_path, "hot-promoted session transport from Relay to Direct P2P");
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    debug!("ignoring transient UDP receive error: {err}");
+                }
             }
+            tokio::task::yield_now().await;
         }
     }
+    .await;
+    media_task.abort();
+    egress_task.abort();
+    control_result
 }

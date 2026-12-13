@@ -38,7 +38,7 @@ fn parse_args() -> Result<HashMap<String, String>> {
         let Some(key) = arg.strip_prefix("--") else {
             bail!("unexpected argument: {arg}");
         };
-        if key == "request-catalog" {
+        if key == "request-catalog" || key == "client-420-only" {
             map.insert(key.to_string(), "true".into());
             continue;
         }
@@ -77,6 +77,7 @@ async fn main() -> Result<()> {
 
     let frames = Arc::new(AtomicUsize::new(0));
     let frame_bytes = Arc::new(AtomicU64::new(0));
+    let dual_frames = Arc::new(AtomicUsize::new(0));
     let cursors = Arc::new(AtomicUsize::new(0));
     let cursor_bitmaps = Arc::new(AtomicUsize::new(0));
     let cursor_shape: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
@@ -92,8 +93,12 @@ async fn main() -> Result<()> {
             let frame_bytes = Arc::clone(&frame_bytes);
             let last_frame = Arc::clone(&last_frame);
             let bitstream_dump = Arc::clone(&bitstream_dump);
+            let dual_frames = Arc::clone(&dual_frames);
             move |frame: &AssembledVideoFrame| {
                 frames.fetch_add(1, Ordering::SeqCst);
+                if frame.aux_chroma_bitstream.is_some() {
+                    dual_frames.fetch_add(1, Ordering::SeqCst);
+                }
                 frame_bytes.fetch_add(frame.primary_bitstream.len() as u64, Ordering::SeqCst);
                 bitstream_dump
                     .lock()
@@ -170,6 +175,19 @@ async fn main() -> Result<()> {
         on_ui_event: None,
     };
 
+    // A 4:2:0-only client makes the host negotiate Dual-NV12 (two 4:2:0 substreams).
+    let capabilities = if args.contains_key("client-420-only") {
+        ClientCodecCapabilitiesSpec {
+            supports_hevc_444_hw: false,
+            supports_av1_444_hw: false,
+            supports_dual_nv12_shader: true,
+            supports_hdr10: false,
+            max_refresh_hz: 120,
+        }
+    } else {
+        ClientCodecCapabilitiesSpec::default()
+    };
+
     let identity = DeviceIdentity::generate();
     let store = Arc::new(SeamlessStateStore::new());
     let started = Instant::now();
@@ -184,7 +202,7 @@ async fn main() -> Result<()> {
             view_mode: SessionViewMode::FullDesktop {
                 active_display_ids: vec![0],
             },
-            capabilities: ClientCodecCapabilitiesSpec::default(),
+            capabilities,
             prefer_relay_standby: true,
         },
         Arc::clone(&store),
@@ -258,9 +276,10 @@ async fn main() -> Result<()> {
         println!("  - {} -> {}", app.display_name, app.executable_path);
     }
     println!(
-        "frames={} frame_bytes={} cursors={} audio_packets={} audio_bytes={}",
+        "frames={} frame_bytes={} dual_nv12_frames={} cursors={} audio_packets={} audio_bytes={}",
         frames.load(Ordering::SeqCst),
         frame_bytes.load(Ordering::SeqCst),
+        dual_frames.load(Ordering::SeqCst),
         cursors.load(Ordering::SeqCst),
         audio_packets.load(Ordering::SeqCst),
         audio_bytes.load(Ordering::SeqCst),

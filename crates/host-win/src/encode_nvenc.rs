@@ -618,7 +618,10 @@ pub struct NvencHardwareEncoder {
     api: NvencApiVersion,
     device: *mut c_void,
     config: NvencSessionConfig,
-    session: Option<NvencSession>,
+    /// One session for native 4:4:4; two (substream 0 and 1) for Dual-NV12.
+    sessions: Vec<NvencSession>,
+    #[cfg(windows)]
+    converter: Option<crate::gpu_shader::d3d11::D3D11ColorSpaceConverter>,
     frame_counter: u32,
     /// Recent `(frame_id, input timestamp)` pairs: `nvEncInvalidateRefFrames` identifies frames by
     /// the timestamp passed to `nvEncEncodePicture`, not by the protocol's frame id.
@@ -690,9 +693,10 @@ impl NvencHardwareEncoder {
         if d3d11_device_ptr.is_null() {
             return Err(EncoderError::NotInitialized);
         }
+        #[cfg(not(windows))]
         if config.dual_nv12_mode {
             return Err(EncoderError::InvalidConfig(
-                "Dual-NV12 needs two NV12 input surfaces from the GPU chroma-split shader".into(),
+                "Dual-NV12 needs the D3D11 GPU chroma-split shader (Windows only)".into(),
             ));
         }
 
@@ -710,57 +714,77 @@ impl NvencHardwareEncoder {
             }
         }
 
+        // 4:2:0 streams may use either codec; if the driver refuses the negotiated one (for
+        // example AV1 on an older driver), retry with the other before giving up on hardware.
+        let mut candidates = vec![config];
+        if candidates[0].chroma == ChromaFormat::Yuv420 {
+            let mut alt = candidates[0].clone();
+            alt.codec = if alt.codec == VideoCodec::Av1 {
+                VideoCodec::Hevc
+            } else {
+                VideoCodec::Av1
+            };
+            candidates.push(alt);
+        }
+
         let mut last_err = EncoderError::NotInitialized;
-        for api in [NvencApiVersion::SDK_13_1, NvencApiVersion::SDK_13_0] {
-            let lib = match NvencDynamicLibrary::try_load(api) {
-                Ok(lib) => lib,
-                Err(err) => {
-                    last_err = EncoderError::NvencLibraryUnavailable(err);
-                    continue;
-                }
-            };
-            let handle = match Self::open_session(&lib, api, d3d11_device_ptr) {
-                Ok(handle) => handle,
-                Err(err) => {
-                    debug!(api = api.major, api_minor = api.minor, "nvEncOpenEncodeSessionEx rejected: {err}");
-                    last_err = err;
-                    continue;
-                }
-            };
-            if let Err(err) = Self::validate_caps(&lib, api, handle, &config) {
+        for candidate in candidates {
+            for api in [NvencApiVersion::SDK_13_1, NvencApiVersion::SDK_13_0] {
+                let lib = match NvencDynamicLibrary::try_load(api) {
+                    Ok(lib) => lib,
+                    Err(err) => {
+                        last_err = EncoderError::NvencLibraryUnavailable(err);
+                        continue;
+                    }
+                };
+                let handle = match Self::open_session(&lib, api, d3d11_device_ptr) {
+                    Ok(handle) => handle,
+                    Err(err) => {
+                        debug!(api = api.major, api_minor = api.minor, "nvEncOpenEncodeSessionEx rejected: {err}");
+                        last_err = err;
+                        continue;
+                    }
+                };
+                let caps = match Self::validate_caps(&lib, api, handle, &candidate) {
+                    Ok(caps) => caps,
+                    Err(err) => {
+                        if let Some(destroy) = lib.fns.nv_enc_destroy_encoder {
+                            unsafe { destroy(handle) };
+                        }
+                        debug!(codec = ?candidate.codec, "codec rejected: {err}");
+                        last_err = err;
+                        continue;
+                    }
+                };
+                info!(
+                    api = %format!("{}.{}", api.major, api.minor),
+                    codec = ?candidate.codec,
+                    max_width = caps.width_max,
+                    max_height = caps.height_max,
+                    yuv444 = caps.yuv444,
+                    lossless = caps.lossless,
+                    intra_refresh = caps.intra_refresh,
+                    ref_pic_invalidation = caps.ref_pic_invalidation,
+                    engines = caps.engines,
+                    "NVENC session opened"
+                );
                 if let Some(destroy) = lib.fns.nv_enc_destroy_encoder {
                     unsafe { destroy(handle) };
                 }
-                return Err(err);
+                return Ok(Self {
+                    lib,
+                    api,
+                    device: d3d11_device_ptr,
+                    config: candidate,
+                    sessions: Vec::new(),
+                    #[cfg(windows)]
+                    converter: None,
+                    frame_counter: 0,
+                    frame_timestamps: VecDeque::new(),
+                    last_invalidation: None,
+                    av1_444_supported,
+                });
             }
-            let caps = Self::validate_caps(&lib, api, handle, &config)
-                .expect("caps validated on the line above");
-            info!(
-                api = %format!("{}.{}", api.major, api.minor),
-                codec = ?config.codec,
-                max_width = caps.width_max,
-                max_height = caps.height_max,
-                yuv444 = caps.yuv444,
-                lossless = caps.lossless,
-                intra_refresh = caps.intra_refresh,
-                ref_pic_invalidation = caps.ref_pic_invalidation,
-                engines = caps.engines,
-                "NVENC session opened"
-            );
-            if let Some(destroy) = lib.fns.nv_enc_destroy_encoder {
-                unsafe { destroy(handle) };
-            }
-            return Ok(Self {
-                lib,
-                api,
-                device: d3d11_device_ptr,
-                config,
-                session: None,
-                frame_counter: 0,
-                frame_timestamps: VecDeque::new(),
-                last_invalidation: None,
-                av1_444_supported,
-            });
         }
         Err(last_err)
     }
@@ -878,7 +902,12 @@ impl NvencHardwareEncoder {
     }
 
     /// Opens a session and initializes the encoder for `width` x `height` with the current profile.
-    fn initialize_session(&self, width: u32, height: u32) -> Result<NvencSession, EncoderError> {
+    fn initialize_session(
+        &self,
+        width: u32,
+        height: u32,
+        input_format: NvEncBufferFormat,
+    ) -> Result<NvencSession, EncoderError> {
         let cfg = &self.config;
         let fns = &self.lib.fns;
         let preset_fn = fns
@@ -926,7 +955,7 @@ impl NvencHardwareEncoder {
         init.max_encode_width = width;
         init.max_encode_height = height;
         init.tuning_info = cfg.tuning_info as u32;
-        init.buffer_format = NvEncBufferFormat::Argb as u32;
+        init.buffer_format = input_format as u32;
 
         let st = unsafe { init_fn(handle, &mut init) };
         if st != NvEncStatus::Success as u32 {
@@ -1035,13 +1064,16 @@ impl NvencHardwareEncoder {
                 hevc.flags = flags;
                 hevc.output_bit_depth = NV_ENC_BIT_DEPTH_8;
                 hevc.input_bit_depth = NV_ENC_BIT_DEPTH_8;
-                Self::apply_bt709_vui(&mut hevc.hevc_vui_parameters);
+                Self::apply_bt709_vui(&mut hevc.hevc_vui_parameters, cfg.dual_nv12_mode);
             }
             VideoCodec::Av1 => {
                 enc.profile_guid = NV_ENC_AV1_PROFILE_MAIN_GUID;
                 // SAFETY: the union member is selected by the codec negotiated for this session.
                 let av1 = unsafe { &mut enc.encode_codec_config.av1 };
                 let mut flags = av1.flags;
+                // Low-overhead OBU with temporal delimiters (what VideoToolbox and MediaCodec take).
+                // D3D11VA on a Windows client needs Annex-B instead: set OUTPUT_ANNEX_B_FORMAT then.
+                flags &= !av1_flags::OUTPUT_ANNEX_B_FORMAT;
                 flags = set_bits(
                     flags,
                     av1_flags::CHROMA_FORMAT_IDC_SHIFT,
@@ -1062,7 +1094,7 @@ impl NvencHardwareEncoder {
                 av1.color_primaries = 1; // BT.709
                 av1.transfer_characteristics = 1; // BT.709
                 av1.matrix_coefficients = 1; // BT.709
-                av1.color_range = 0; // limited (studio) range
+                av1.color_range = u32::from(cfg.dual_nv12_mode);
             }
             VideoCodec::H264 => {
                 enc.profile_guid = if cfg.chroma_format_idc == 3 {
@@ -1085,16 +1117,17 @@ impl NvencHardwareEncoder {
                 h264.chroma_format_idc = cfg.chroma_format_idc as u32;
                 h264.output_bit_depth = NV_ENC_BIT_DEPTH_8;
                 h264.input_bit_depth = NV_ENC_BIT_DEPTH_8;
-                Self::apply_bt709_vui(&mut h264.h264_vui_parameters);
+                Self::apply_bt709_vui(&mut h264.h264_vui_parameters, cfg.dual_nv12_mode);
             }
         }
     }
 
     /// Signals BT.709 limited-range colour in the VUI, matching the desktop capture colour space.
-    fn apply_bt709_vui(vui: &mut NvEncVuiParameters) {
+    fn apply_bt709_vui(vui: &mut NvEncVuiParameters, full_range: bool) {
         vui.video_signal_type_present_flag = 1;
         vui.video_format = 5; // unspecified
-        vui.video_full_range_flag = 0; // limited (studio) range
+        // Dual-NV12 surfaces carry full-range YUV (see bgra_to_dual_nv12.hlsl); native 4:4:4 is limited.
+        vui.video_full_range_flag = u32::from(full_range);
         vui.colour_description_present_flag = 1;
         vui.colour_primaries = 1; // BT.709
         vui.transfer_characteristics = 1; // BT.709
@@ -1108,6 +1141,7 @@ impl NvencHardwareEncoder {
         texture: usize,
         width: u32,
         height: u32,
+        format: NvEncBufferFormat,
     ) -> Result<RegisteredInput, EncoderError> {
         let register = lib
             .fns
@@ -1124,7 +1158,7 @@ impl NvencHardwareEncoder {
         reg.pitch = 0;
         reg.sub_resource_index = 0;
         reg.resource_to_register = texture as *mut c_void;
-        reg.buffer_format = NvEncBufferFormat::Argb as u32;
+        reg.buffer_format = format as u32;
         let st = unsafe { register(handle, &mut reg) };
         if st != NvEncStatus::Success as u32 || reg.registered_resource.is_null() {
             return Err(Self::call_failed(lib, handle, "nvEncRegisterResource", st));
@@ -1148,29 +1182,35 @@ impl NvencHardwareEncoder {
         })
     }
 
-    /// Makes sure a session for `width` x `height` exists and the surface is registered + mapped;
-    /// returns the mapped input resource.
-    fn ensure_input(
+    /// Makes sure session slot exists for the given size and its input surface is registered
+    /// and mapped; returns the mapped input resource.
+    fn ensure_session_input(
         &mut self,
+        slot: usize,
         texture: usize,
         width: u32,
         height: u32,
+        format: NvEncBufferFormat,
     ) -> Result<*mut c_void, EncoderError> {
-        let session_changed = match &self.session {
+        let needs_new = match self.sessions.get(slot) {
             Some(session) => session.width != width || session.height != height,
             None => true,
         };
-        if session_changed {
-            if let Some(mut old) = self.session.take() {
-                old.destroy(&self.lib);
+        if needs_new {
+            let session = self.initialize_session(width, height, format)?;
+            match self.sessions.get_mut(slot) {
+                Some(existing) => {
+                    let mut old = std::mem::replace(existing, session);
+                    old.destroy(&self.lib);
+                }
+                None => self.sessions.push(session),
             }
-            self.session = Some(self.initialize_session(width, height)?);
         }
 
         let api = self.api;
         let session = self
-            .session
-            .as_mut()
+            .sessions
+            .get_mut(slot)
             .expect("session initialized above");
         if session.input.as_ref().map(|input| input.texture) != Some(texture) {
             session.release_input(&self.lib);
@@ -1181,6 +1221,7 @@ impl NvencHardwareEncoder {
                 texture,
                 width,
                 height,
+                format,
             )?);
         }
         Ok(session
@@ -1188,6 +1229,137 @@ impl NvencHardwareEncoder {
             .as_ref()
             .expect("input registered above")
             .mapped)
+    }
+
+    /// Runs the Dual-NV12 compute shader on the capture surface; returns the two NV12 textures.
+    #[cfg(windows)]
+    fn split_dual_nv12(
+        &mut self,
+        texture: usize,
+        width: u32,
+        height: u32,
+    ) -> Result<(usize, usize), EncoderError> {
+        use crate::gpu_shader::d3d11::D3D11ColorSpaceConverter;
+        use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
+        use windows::core::Interface;
+
+        if width % 2 != 0 || height % 2 != 0 {
+            return Err(EncoderError::InvalidConfig(format!(
+                "Dual-NV12 needs even dimensions, got {width}x{height}"
+            )));
+        }
+        if self.converter.is_none() {
+            let (device, context) = unsafe {
+                let borrowed = ID3D11Device::from_raw(self.device);
+                let device = borrowed.clone();
+                std::mem::forget(borrowed);
+                let context = device.GetImmediateContext().map_err(|e| {
+                    EncoderError::InvalidConfig(format!("GetImmediateContext: {e}"))
+                })?;
+                (device, context)
+            };
+            self.converter = Some(
+                D3D11ColorSpaceConverter::new(device, context)
+                    .map_err(|e| EncoderError::InvalidConfig(e.to_string()))?,
+            );
+        }
+        let converter = self.converter.as_mut().expect("converter created above");
+        let src = unsafe {
+            let borrowed = ID3D11Texture2D::from_raw(texture as *mut c_void);
+            let owned = borrowed.clone();
+            std::mem::forget(borrowed);
+            owned
+        };
+        let targets = converter
+            .dispatch_bgra_to_dual_nv12(&src, width, height)
+            .map_err(|e| EncoderError::InvalidConfig(e.to_string()))?;
+        Ok((
+            targets.stream0_nv12.as_raw() as usize,
+            targets.stream1_nv12.as_raw() as usize,
+        ))
+    }
+
+    /// Encodes the mapped input of one session; returns (bitstream, picture type, average QP).
+    fn encode_one(
+        &self,
+        slot: usize,
+        mapped: *mut c_void,
+        frame_id: u32,
+        timestamp_us: u64,
+        force_idr: bool,
+        format: NvEncBufferFormat,
+    ) -> Result<(Bytes, u32, u32), EncoderError> {
+        let session = self.sessions.get(slot).expect("session exists");
+        let handle = session.handle;
+        let bitstream_buffer = session.bitstream_buffer;
+        let api = self.api;
+        let encode_picture = self
+            .lib
+            .fns
+            .nv_enc_encode_picture
+            .ok_or(EncoderError::NotInitialized)?;
+        let lock_bitstream = self
+            .lib
+            .fns
+            .nv_enc_lock_bitstream
+            .ok_or(EncoderError::NotInitialized)?;
+        let unlock_bitstream = self
+            .lib
+            .fns
+            .nv_enc_unlock_bitstream
+            .ok_or(EncoderError::NotInitialized)?;
+
+        let mut pic = NvEncPicParams::new(api);
+        pic.input_width = session.width;
+        pic.input_height = session.height;
+        pic.input_pitch = 0;
+        pic.encode_pic_flags = if force_idr {
+            NV_ENC_PIC_FLAG_FORCEIDR
+        } else {
+            0
+        };
+        // NVENC frame indices are 0-based and gapless; the protocol frame id stays 1-based.
+        pic.frame_idx = frame_id.wrapping_sub(1);
+        pic.input_time_stamp = timestamp_us;
+        pic.input_duration = 1_000_000 / self.config.target_fps.max(1) as u64;
+        pic.input_buffer = mapped;
+        pic.output_bitstream = bitstream_buffer;
+        pic.buffer_fmt = format as u32;
+        pic.picture_type = NV_ENC_PIC_TYPE_UNKNOWN; // enablePTD: the encoder picks I/P
+        let st = unsafe { encode_picture(handle, &mut pic) };
+        if st != NvEncStatus::Success as u32 {
+            return Err(Self::call_failed(
+                &self.lib,
+                handle,
+                "nvEncEncodePicture",
+                st,
+            ));
+        }
+
+        let mut lock = NvEncLockBitstream::new(api);
+        lock.output_bitstream = bitstream_buffer;
+        lock.frame_idx = frame_id.wrapping_sub(1);
+        let st = unsafe { lock_bitstream(handle, &mut lock) };
+        if st != NvEncStatus::Success as u32 {
+            return Err(Self::call_failed(
+                &self.lib,
+                handle,
+                "nvEncLockBitstream",
+                st,
+            ));
+        }
+        let size = lock.bitstream_size_in_bytes as usize;
+        let bitstream = if size == 0 || lock.bitstream_buffer_ptr.is_null() {
+            Bytes::new()
+        } else {
+            Bytes::copy_from_slice(unsafe {
+                std::slice::from_raw_parts(lock.bitstream_buffer_ptr as *const u8, size)
+            })
+        };
+        let picture_type = lock.picture_type;
+        let frame_avg_qp = lock.frame_avg_qp;
+        let _ = unsafe { unlock_bitstream(handle, lock.output_bitstream) };
+        Ok((bitstream, picture_type, frame_avg_qp))
     }
 
     fn encode_frame(
@@ -1208,116 +1380,81 @@ impl NvencHardwareEncoder {
         let (width, height) = (frame.width, frame.height);
         let start = Instant::now();
 
-        let mapped = self.ensure_input(texture, width, height)?;
-        let session = self
-            .session
-            .as_mut()
-            .expect("session initialized by ensure_input");
-
         self.frame_counter = self.frame_counter.wrapping_add(1);
         let frame_id = self.frame_counter;
-        let api = self.api;
-        let frame_duration_us = 1_000_000 / self.config.target_fps.max(1) as u64;
         let format_tag = self.config.format_tag();
 
-        let encode_picture = self
-            .lib
-            .fns
-            .nv_enc_encode_picture
-            .ok_or(EncoderError::NotInitialized)?;
-        let lock_bitstream = self
-            .lib
-            .fns
-            .nv_enc_lock_bitstream
-            .ok_or(EncoderError::NotInitialized)?;
-        let unlock_bitstream = self
-            .lib
-            .fns
-            .nv_enc_unlock_bitstream
-            .ok_or(EncoderError::NotInitialized)?;
-
-        let mut pic = NvEncPicParams::new(api);
-        pic.input_width = width;
-        pic.input_height = height;
-        pic.input_pitch = 0;
-        pic.encode_pic_flags = if force_idr {
-            NV_ENC_PIC_FLAG_FORCEIDR
+        #[cfg(windows)]
+        let dual_inputs = if self.config.dual_nv12_mode {
+            Some(self.split_dual_nv12(texture, width, height)?)
         } else {
-            0
+            None
         };
-        // NVENC frame indices are 0-based and gapless; the protocol frame id stays 1-based.
-        pic.frame_idx = frame_id.wrapping_sub(1);
-        pic.input_time_stamp = frame.capture_timestamp_us;
-        pic.input_duration = frame_duration_us;
-        pic.input_buffer = mapped;
-        pic.output_bitstream = session.bitstream_buffer;
-        pic.buffer_fmt = NvEncBufferFormat::Argb as u32;
-        pic.picture_type = NV_ENC_PIC_TYPE_UNKNOWN; // enablePTD: the encoder picks I/P
-        let st = unsafe { encode_picture(session.handle, &mut pic) };
-        if st != NvEncStatus::Success as u32 {
-            return Err(Self::call_failed(
-                &self.lib,
-                session.handle,
-                "nvEncEncodePicture",
-                st,
-            ));
-        }
+        #[cfg(not(windows))]
+        let dual_inputs: Option<(usize, usize)> = None;
 
-        let mut lock = NvEncLockBitstream::new(api);
-        lock.output_bitstream = session.bitstream_buffer;
-        lock.frame_idx = frame_id.wrapping_sub(1);
-        let st = unsafe { lock_bitstream(session.handle, &mut lock) };
-        if st != NvEncStatus::Success as u32 {
-            return Err(Self::call_failed(
-                &self.lib,
-                session.handle,
-                "nvEncLockBitstream",
-                st,
-            ));
-        }
-        let size = lock.bitstream_size_in_bytes as usize;
-        let bitstream = if size == 0 || lock.bitstream_buffer_ptr.is_null() {
-            Bytes::new()
-        } else {
-            Bytes::copy_from_slice(unsafe {
-                std::slice::from_raw_parts(lock.bitstream_buffer_ptr as *const u8, size)
-            })
+        let inputs: Vec<(usize, NvEncBufferFormat)> = match dual_inputs {
+            Some((stream0, stream1)) => vec![
+                (stream0, NvEncBufferFormat::Nv12),
+                (stream1, NvEncBufferFormat::Nv12),
+            ],
+            None => {
+                #[cfg(not(windows))]
+                if self.config.dual_nv12_mode {
+                    return Err(EncoderError::InvalidConfig(
+                        "Dual-NV12 GPU split is only available on Windows".into(),
+                    ));
+                }
+                vec![(texture, NvEncBufferFormat::Argb)]
+            }
         };
-        let picture_type = lock.picture_type;
-        let frame_avg_qp = lock.frame_avg_qp;
-        let output_bitstream = lock.output_bitstream;
-        let _ = unsafe { unlock_bitstream(session.handle, output_bitstream) };
+
+        let mut outputs = Vec::with_capacity(inputs.len());
+        for (slot, (input_texture, format)) in inputs.into_iter().enumerate() {
+            let mapped = self.ensure_session_input(slot, input_texture, width, height, format)?;
+            let (bitstream, picture_type, frame_avg_qp) = self.encode_one(
+                slot,
+                mapped,
+                frame_id,
+                frame.capture_timestamp_us,
+                force_idr,
+                format,
+            )?;
+            debug!(
+                frame_id,
+                substream = slot,
+                bytes = bitstream.len(),
+                picture_type,
+                frame_avg_qp,
+                "encoded frame with NVENC"
+            );
+            outputs.push(EncodedFrameOutput {
+                substream_id: slot as u8,
+                frame_id,
+                is_keyframe: matches!(picture_type, NV_ENC_PIC_TYPE_IDR | NV_ENC_PIC_TYPE_I),
+                is_intra_refresh: picture_type == NV_ENC_PIC_TYPE_INTRA_REFRESH,
+                host_encode_us: 0,
+                format_tag,
+                bitstream,
+            });
+        }
 
         let elapsed_us = start.elapsed().as_micros() as u32;
+        for output in &mut outputs {
+            output.host_encode_us = elapsed_us.max(1);
+        }
         self.frame_timestamps
             .push_back((frame_id, frame.capture_timestamp_us));
         if self.frame_timestamps.len() > 256 {
             self.frame_timestamps.pop_front();
         }
-
-        debug!(
-            frame_id,
-            bytes = bitstream.len(),
-            picture_type,
-            frame_avg_qp,
-            elapsed_us,
-            "encoded frame with NVENC"
-        );
-        Ok(vec![EncodedFrameOutput {
-            substream_id: 0,
-            frame_id,
-            is_keyframe: matches!(picture_type, NV_ENC_PIC_TYPE_IDR | NV_ENC_PIC_TYPE_I),
-            is_intra_refresh: picture_type == NV_ENC_PIC_TYPE_INTRA_REFRESH,
-            host_encode_us: elapsed_us.max(1),
-            format_tag,
-            bitstream,
-        }])
+        Ok(outputs)
     }
 }
 
 impl Drop for NvencHardwareEncoder {
     fn drop(&mut self) {
-        if let Some(mut session) = self.session.take() {
+        for mut session in std::mem::take(&mut self.sessions) {
             session.destroy(&self.lib);
         }
     }
@@ -1337,12 +1474,6 @@ impl VideoEncoderBackend for NvencHardwareEncoder {
     }
 
     fn reconfigure(&mut self, config: NvencSessionConfig) -> Result<(), EncoderError> {
-        if config.dual_nv12_mode {
-            error!(
-                "client negotiated Dual-NV12, which needs the GPU chroma-split shader; keeping the native 4:4:4 NVENC profile"
-            );
-            return Ok(());
-        }
         let mut config = config;
         if config.codec == VideoCodec::Av1 && config.chroma == ChromaFormat::Yuv444Native {
             if self.av1_444_supported.is_none() {
@@ -1358,7 +1489,7 @@ impl VideoEncoderBackend for NvencHardwareEncoder {
             }
         }
         if config != self.config {
-            if let Some(mut old) = self.session.take() {
+            for mut old in std::mem::take(&mut self.sessions) {
                 old.destroy(&self.lib);
             }
             self.config = config;
@@ -1383,9 +1514,6 @@ impl VideoEncoderBackend for NvencHardwareEncoder {
             damaged_frame_id,
             last_good_frame_id,
         });
-        let Some(session) = self.session.as_ref() else {
-            return Ok(());
-        };
         let Some(invalidate) = self.lib.fns.nv_enc_invalidate_ref_frames else {
             return Ok(());
         };
@@ -1400,13 +1528,15 @@ impl VideoEncoderBackend for NvencHardwareEncoder {
             );
             return Ok(());
         };
-        let st = unsafe { invalidate(session.handle, *timestamp) };
-        if st != NvEncStatus::Success as u32 {
-            warn!(
-                damaged_frame_id,
-                status = st,
-                "nvEncInvalidateRefFrames failed; the next periodic intra refresh will recover"
-            );
+        for session in &self.sessions {
+            let st = unsafe { invalidate(session.handle, *timestamp) };
+            if st != NvEncStatus::Success as u32 {
+                warn!(
+                    damaged_frame_id,
+                    status = st,
+                    "nvEncInvalidateRefFrames failed; the next periodic intra refresh will recover"
+                );
+            }
         }
         Ok(())
     }
@@ -1586,12 +1716,6 @@ pub fn create_best_encoder(
 ) -> Box<dyn VideoEncoderBackend> {
     if d3d11_device_ptr.is_null() {
         warn!("no D3D11 device available; using the synthetic test encoder");
-        return Box::new(SyntheticVideoEncoder::new(config));
-    }
-    if config.dual_nv12_mode {
-        error!(
-            "Dual-NV12 4:4:4 needs the GPU chroma-split shader (not implemented); using the synthetic test encoder"
-        );
         return Box::new(SyntheticVideoEncoder::new(config));
     }
     match NvencHardwareEncoder::try_create(config.clone(), d3d11_device_ptr) {

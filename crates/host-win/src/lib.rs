@@ -566,6 +566,12 @@ mod tests {
         assert!(tick1.video_shards.iter().any(|s| s.header.substream_id == 1));
         assert!(tick1.audio.is_some());
 
+        // Phase split used by the session runner: capture + encode under the engine lock, FEC outside.
+        let raw = engine.capture_and_encode().expect("raw tick");
+        let phase_b_shards = packetize_media_tick(&raw).expect("phase B");
+        assert!(phase_b_shards.iter().any(|s| s.header.substream_id == 0));
+        assert!(phase_b_shards.iter().any(|s| s.header.substream_id == 1));
+
         let first_shard = &tick1.video_shards[0];
         let target_track = first_shard.header.track_id;
         let target_frame = first_shard.header.frame_id;
@@ -907,6 +913,29 @@ mod tests {
                 .join(name)
         }
 
+        /// Pixel format ffmpeg reports for the stream (e.g. `yuv420p`); `None` when ffmpeg is missing.
+        fn probe_pix_fmt(path: &PathBuf, input_format: &str) -> Option<String> {
+            let output = Command::new("ffmpeg")
+                .args([
+                    "-hide_banner",
+                    "-f",
+                    input_format,
+                    "-i",
+                    path.to_str()?,
+                    "-frames:v",
+                    "1",
+                    "-f",
+                    "null",
+                    "-",
+                ])
+                .output()
+                .ok()?;
+            let log = String::from_utf8_lossy(&output.stderr);
+            ["yuv444p", "yuv422p", "yuv420p", "yuv410p", "gray"]
+                .iter()
+                .find(|fmt| log.contains(**fmt))
+                .map(|fmt| fmt.to_string())
+        }
         /// Decodes the first frame to planar YUV 4:4:4 with ffmpeg; `None` when ffmpeg is missing
         /// or the stream does not decode. `input_format` is the raw demuxer (`hevc` / `obu`).
         fn decode_first_frame_yuv444(path: &PathBuf, input_format: &str) -> Option<Vec<u8>> {
@@ -981,6 +1010,263 @@ mod tests {
             );
         }
 
+        /// Reads an NV12 texture back through a staging copy: `(Y plane, interleaved UV plane)`.
+        fn read_nv12(
+            device: &windows::Win32::Graphics::Direct3D11::ID3D11Device,
+            context: &windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext,
+            tex: &ID3D11Texture2D,
+        ) -> (Vec<u8>, Vec<u8>) {
+            use windows::Win32::Graphics::Direct3D11::{
+                D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_USAGE_STAGING,
+            };
+            use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
+
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: WIDTH,
+                Height: HEIGHT,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_NV12,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_STAGING,
+                BindFlags: 0,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                MiscFlags: 0,
+            };
+            let mut staging = None;
+            unsafe { device.CreateTexture2D(&desc, None, Some(&mut staging)) }.expect("staging texture");
+            let staging = staging.expect("staging texture");
+            unsafe { context.CopyResource(&staging, tex) };
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            unsafe { context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) }.expect("map staging");
+            let pitch = mapped.RowPitch as usize;
+            let data = mapped.pData as *const u8;
+            let mut y = Vec::with_capacity((WIDTH * HEIGHT) as usize);
+            for row in 0..HEIGHT as usize {
+                y.extend_from_slice(unsafe { std::slice::from_raw_parts(data.add(row * pitch), WIDTH as usize) });
+            }
+            let mut uv = Vec::with_capacity((WIDTH * HEIGHT / 2) as usize);
+            for row in 0..(HEIGHT / 2) as usize {
+                uv.extend_from_slice(unsafe {
+                    std::slice::from_raw_parts(data.add((HEIGHT as usize + row) * pitch), WIDTH as usize)
+                });
+            }
+            unsafe { context.Unmap(&staging, 0) };
+            (y, uv)
+        }
+
+        /// The Dual-NV12 compute shader must produce exactly the CPU reference layout.
+        #[test]
+        #[ignore = "requires a D3D11 GPU"]
+        fn d3d11_dual_nv12_compute_shader_matches_cpu_reference() {
+            use crate::gpu_shader::convert_bgra_to_dual_nv12_cpu;
+            use crate::gpu_shader::d3d11::D3D11ColorSpaceConverter;
+
+            let surface = create_surface();
+            let device = surface.backend.d3d11_device();
+            let context = surface.backend.d3d11_context();
+            let mut converter =
+                D3D11ColorSpaceConverter::new(device.clone(), context.clone()).expect("converter");
+            let targets = converter
+                .dispatch_bgra_to_dual_nv12(&surface.texture, WIDTH, HEIGHT)
+                .expect("dispatch dual nv12");
+            let reference =
+                convert_bgra_to_dual_nv12_cpu(&surface.pixels, WIDTH as usize, HEIGHT as usize)
+                    .expect("cpu reference");
+
+            for (label, tex, expected) in [
+                ("stream0", &targets.stream0_nv12, &reference.stream0),
+                ("stream1", &targets.stream1_nv12, &reference.stream1),
+            ] {
+                let (y, uv) = read_nv12(device, context, tex);
+                for (plane, gpu, reference) in [("Y", &y, &expected.y), ("UV", &uv, &expected.uv)] {
+                    let max_diff = gpu
+                        .iter()
+                        .zip(reference)
+                        .map(|(a, b)| (*a as i32 - *b as i32).abs())
+                        .max()
+                        .unwrap_or(0);
+                    let differing = gpu.iter().zip(reference).filter(|(a, b)| a != b).count();
+                    println!("{label} {plane}: max diff {max_diff}, {differing} of {} samples differ", gpu.len());
+                    assert!(
+                        max_diff <= 1,
+                        "{label} {plane} plane must match the CPU reference within 1 LSB (GPU float32 rounding), max diff {max_diff}"
+                    );
+                }
+            }
+        }
+
+        /// Decodes the first frame as raw planar 4:2:0: full-resolution Y, then interleaved UV.
+        fn decode_first_frame_nv12(path: &PathBuf, input_format: &str) -> Option<Vec<u8>> {
+            let output = Command::new("ffmpeg")
+                .args([
+                    "-v",
+                    "error",
+                    "-f",
+                    input_format,
+                    "-i",
+                    path.to_str()?,
+                    "-frames:v",
+                    "1",
+                    "-f",
+                    "rawvideo",
+                    "-pix_fmt",
+                    "nv12",
+                    "-",
+                ])
+                .output()
+                .ok()?;
+            let expected = (WIDTH * HEIGHT * 3 / 2) as usize;
+            (output.status.success() && output.stdout.len() == expected).then_some(output.stdout)
+        }
+
+        /// Reconstructs full 4:4:4 BGRA from two decoded NV12 substreams with the CPU reference
+        /// and returns (PSNR in dB, max channel error) against the source pattern.
+        fn dual_nv12_psnr(source_bgra: &[u8], stream0: &[u8], stream1: &[u8]) -> (f64, i32) {
+            use crate::gpu_shader::{DualNv12Frames, Nv12Surface, reconstruct_dual_nv12_to_bgra_cpu};
+
+            let plane = (WIDTH * HEIGHT) as usize;
+            let surface = |raw: &[u8]| Nv12Surface {
+                width: WIDTH as usize,
+                height: HEIGHT as usize,
+                y: raw[..plane].to_vec(),
+                uv: raw[plane..].to_vec(),
+            };
+            let dual = DualNv12Frames {
+                width: WIDTH as usize,
+                height: HEIGHT as usize,
+                stream0: surface(stream0),
+                stream1: surface(stream1),
+            };
+            let bgra = reconstruct_dual_nv12_to_bgra_cpu(&dual);
+
+            let mut sum_sq = 0.0f64;
+            let mut max_err = 0i32;
+            for (decoded, original) in bgra.chunks_exact(4).zip(source_bgra.chunks_exact(4)) {
+                for channel in 0..3 {
+                    let err = (decoded[channel] as f64 - original[channel] as f64).abs();
+                    sum_sq += err * err;
+                    max_err = max_err.max(err as i32);
+                }
+            }
+            let mse = sum_sq / (plane as f64 * 3.0);
+            let psnr = if mse == 0.0 { 99.0 } else { 10.0 * (255.0f64 * 255.0 / mse).log10() };
+            (psnr, max_err)
+        }
+
+        /// Encodes with the Dual-NV12 profile; returns both substreams, per-frame sizes of
+        /// substream 0, and the configuration the encoder actually used.
+        fn encode_dual_frames(
+            surface: &TestSurface,
+            cfg: NvencSessionConfig,
+            frames: u64,
+        ) -> (Vec<u8>, Vec<u8>, Vec<(usize, bool)>, NvencSessionConfig) {
+            let device = surface.backend.d3d11_device();
+            let mut encoder =
+                NvencHardwareEncoder::try_create(cfg, device.as_raw()).expect("NVENC session");
+            let mut stream0 = Vec::new();
+            let mut stream1 = Vec::new();
+            let mut info = Vec::new();
+            for seq in 1..=frames {
+                let frame = CapturedFrame {
+                    surface_id: 0,
+                    width: WIDTH,
+                    height: HEIGHT,
+                    frame_seq: seq,
+                    capture_timestamp_us: 1_000_000 * seq,
+                    dirty_rects: Vec::new(),
+                    cursor_update: None,
+                    pixels: CapturedPixelSource::GpuD3d11Texture {
+                        raw_texture_ptr: surface.texture.as_raw() as usize,
+                        raw_device_ptr: device.as_raw() as usize,
+                    },
+                };
+                let out = encoder.encode_frame(&frame, false).expect("NVENC encode");
+                assert_eq!(out.len(), 2, "Dual-NV12 must produce two substreams");
+                assert_eq!((out[0].substream_id, out[1].substream_id), (0, 1));
+                assert_eq!(out[0].frame_id, out[1].frame_id);
+                info.push((out[0].bitstream.len(), out[0].is_keyframe));
+                stream0.extend_from_slice(&out[0].bitstream);
+                stream1.extend_from_slice(&out[1].bitstream);
+            }
+            let resolved = encoder.config().clone();
+            (stream0, stream1, info, resolved)
+        }
+
+        /// Dual-NV12: one compute-shader pass plus two 4:2:0 NVENC sessions must carry 4:4:4 chroma.
+        #[test]
+        #[ignore = "requires an NVIDIA GPU with NVENC"]
+        fn nvenc_hardware_dual_nv12_encodes_two_substreams() {
+            let surface = create_surface();
+            let client_420_only = ClientCodecCaps {
+                supports_hevc_444_hw: false,
+                supports_av1_444_hw: false,
+                supports_dual_nv12_shader: true,
+                supports_hdr10: false,
+                max_refresh_hz: 120,
+            };
+            let cfg = NvencSessionConfig::negotiate(
+                &GpuCapabilityProfile::rtx_5070_ti(),
+                &client_420_only,
+                EncodeQualityMode::VisualLossless444,
+                WIDTH,
+                HEIGHT,
+                60,
+                100_000,
+            );
+            assert!(cfg.dual_nv12_mode);
+            assert_eq!(cfg.chroma_format_idc, 1);
+
+            let (stream0, stream1, info, resolved) = encode_dual_frames(&surface, cfg, 5);
+            println!("Dual-NV12 {:?} substream 0 (bytes, keyframe): {info:?}", resolved.codec);
+            assert!(info[0].1, "first frame must be a keyframe");
+
+            let demuxer = match resolved.codec {
+                prismadesk_proto::VideoCodec::Av1 => "obu",
+                _ => "hevc",
+            };
+            let path0 = out_path("nvenc-selftest-dual0.obu");
+            let path1 = out_path("nvenc-selftest-dual1.obu");
+            std::fs::write(&path0, &stream0).expect("write substream 0");
+            std::fs::write(&path1, &stream1).expect("write substream 1");
+            let (Some(raw0), Some(raw1)) = (
+                decode_first_frame_nv12(&path0, demuxer),
+                decode_first_frame_nv12(&path1, demuxer),
+            ) else {
+                eprintln!("ffmpeg unavailable or decode failed; skipped decode check");
+                return;
+            };
+
+            let (psnr, max_err) = dual_nv12_psnr(&surface.pixels, &raw0, &raw1);
+            println!("Dual-NV12 reconstructed 4:4:4: PSNR {psnr:.2} dB, max channel error {max_err}");
+            assert!(
+                psnr > 30.0,
+                "two 4:2:0 substreams must reconstruct a faithful 4:4:4 frame, got {psnr:.2} dB"
+            );
+        }
+
+        /// AV1 is available as 4:2:0 on current drivers (AV1 4:4:4 is rejected by NVENC on this GPU).
+        #[test]
+        #[ignore = "requires an NVIDIA GPU with NVENC"]
+        fn nvenc_hardware_av1_420_encodes_and_decodes() {
+            let surface = create_surface();
+            let cfg = negotiate(EncodeQualityMode::AdaptiveWan);
+            assert_eq!(cfg.codec, prismadesk_proto::VideoCodec::Av1);
+            assert_eq!(cfg.chroma, prismadesk_proto::ChromaFormat::Yuv420);
+            let (stream, info, resolved) = encode_frames(&surface, cfg, 5);
+            assert_eq!(resolved.codec, prismadesk_proto::VideoCodec::Av1);
+            println!("AV1 4:2:0 frame sizes (bytes, keyframe): {info:?}");
+            assert!(info[0].1, "first frame must be a keyframe");
+            assert!(info[0].0 > 8_000, "keyframe should be substantial, got {} bytes", info[0].0);
+
+            let path = out_path("nvenc-selftest-420.obu");
+            std::fs::write(&path, &stream).expect("write bitstream");
+            let Some(pix_fmt) = probe_pix_fmt(&path, "obu") else {
+                eprintln!("ffmpeg unavailable or decode failed; skipped decode check ({})", path.display());
+                return;
+            };
+            assert_eq!(pix_fmt, "yuv420p", "AV1 stream must be 4:2:0");
+        }
         #[test]
         #[ignore = "requires an NVIDIA GPU with NVENC"]
         fn nvenc_hardware_av1_444_encodes_and_decodes() {

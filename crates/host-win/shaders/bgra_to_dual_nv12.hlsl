@@ -61,6 +61,7 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
     uint2 p01 = min(basePx + uint2(0, 1), maxPx);
     uint2 p11 = min(basePx + uint2(1, 1), maxPx);
 
+    // D3D samples a B8G8R8A8 texture in logical RGBA order, so .rgb is (R, G, B).
     float3 yuv00 = rgb_to_yuv709_full(SrcBgra.Load(int3(p00, 0)).rgb);
     float3 yuv10 = rgb_to_yuv709_full(SrcBgra.Load(int3(p10, 0)).rgb);
     float3 yuv01 = rgb_to_yuv709_full(SrcBgra.Load(int3(p01, 0)).rgb);

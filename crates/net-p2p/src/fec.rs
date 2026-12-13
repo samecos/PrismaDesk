@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 
 use bytes::{Bytes, BytesMut};
 use prismadesk_proto::{MAX_SAFE_UDP_MTU, VideoShardHeader, WireHeader};
@@ -535,6 +535,12 @@ impl OutboundShardRetransmitCache {
         }
     }
 
+    pub fn record_all(&mut self, shards: Vec<EncodedVideoShard>) {
+        for shard in shards {
+            self.record(shard);
+        }
+    }
+
     pub fn record(&mut self, shard: EncodedVideoShard) {
         if self.queue.len() >= self.max_entries {
             self.queue.pop_front();
@@ -543,12 +549,15 @@ impl OutboundShardRetransmitCache {
     }
 
     pub fn lookup(&self, track_id: u16, frame_id: u32, shard_indices: &[u16]) -> Vec<EncodedVideoShard> {
+        // A NACK for a multi-megabyte frame can list hundreds of shards: hash them instead of
+        // scanning the list once per cached shard.
+        let wanted: HashSet<u16> = shard_indices.iter().copied().collect();
         self.queue
             .iter()
             .filter(|s| {
                 s.header.track_id == track_id
                     && s.header.frame_id == frame_id
-                    && shard_indices.contains(&s.header.shard_index)
+                    && wanted.contains(&s.header.shard_index)
             })
             .cloned()
             .collect()
