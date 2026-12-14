@@ -5,7 +5,8 @@
 
 use bytes::Bytes;
 use prismadesk_proto::{
-    ChromaFormat, ColorBitDepth, DisplayTopology, EncodeQualityMode, InputEvent, VideoCodec,
+    ChromaFormat, ColorBitDepth, CursorFastUpdate, DisplayTopology, EncodeQualityMode, InputEvent,
+    VideoCodec,
 };
 
 /// Decoder capabilities the connecting side advertises.
@@ -107,6 +108,11 @@ pub trait HostBackend: Send {
         display_id: u32,
         timeout_ms: u32,
     ) -> Result<Vec<EncodedFrame>, String>;
+
+    /// Takes the newest 0ms fast-path cursor update for `display_id`, if any.
+    fn take_cursor(&mut self, _display_id: u32) -> Option<CursorFastUpdate> {
+        None
+    }
 
     /// Makes the next encoded frame of `display_id` a keyframe.
     fn force_keyframe(&mut self, display_id: u32);

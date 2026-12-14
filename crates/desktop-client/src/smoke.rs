@@ -65,6 +65,69 @@ pub fn host(cfg: AppConfig, secs: u64) -> Result<(), Box<dyn std::error::Error>>
     Ok(())
 }
 
+/// Long-running headless host worker spawned inside the physical Windows console session by
+/// `PrismaDeskService` (`--console-host`). Automatically hot-reloads `cfg_path` whenever the user
+/// saves updated settings in the desktop GUI.
+#[cfg(windows)]
+pub fn console_host(
+    mut cfg: AppConfig,
+    cfg_path: std::path::PathBuf,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+    let status = Arc::new(Mutex::new(HostStatus::default()));
+
+    let start_pair = |c: &AppConfig| {
+        let cluster = c.server.to_cluster();
+        let agent = HostAgent::start(
+            runtime.handle(),
+            Arc::new(settings_from_config(c)),
+            cluster.clone(),
+            c.identity(),
+            c.allow_incoming,
+            c.direct_port,
+            Arc::clone(&status),
+            backend_factory(c.ffmpeg.clone()),
+        );
+        let mut beacon = Beacon::new(c.device_id.clone(), c.device_name.clone());
+        beacon.has_password = !c.password.is_empty();
+        beacon.signaling = cluster.map(|cl| cl.signaling_endpoint);
+        beacon.direct_port = if c.allow_incoming { c.direct_port } else { 0 };
+        let discovery = Discovery::start(beacon, DEFAULT_LAN_DISCOVERY_PORT).ok();
+        (agent, discovery)
+    };
+
+    let (mut agent, mut discovery) = start_pair(&cfg);
+    let mut last_mtime = std::fs::metadata(&cfg_path).and_then(|m| m.modified()).ok();
+
+    runtime.block_on(async {
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let st = status.lock().clone();
+            if let Some(disc) = &discovery {
+                disc.update_beacon(|b| {
+                    b.direct_port = if st.direct_listening { st.direct_port } else { 0 };
+                    b.busy = !st.sessions.is_empty();
+                });
+            }
+            let cur_mtime = std::fs::metadata(&cfg_path).and_then(|m| m.modified()).ok();
+            if cur_mtime.is_some() && cur_mtime != last_mtime {
+                last_mtime = cur_mtime;
+                let (reloaded, _) = crate::config::load_or_create_at(Some(&cfg_path));
+                cfg = reloaded;
+                agent.stop();
+                if let Some(mut d) = discovery.take() {
+                    d.stop();
+                }
+                *status.lock() = HostStatus::default();
+                let pair = start_pair(&cfg);
+                agent = pair.0;
+                discovery = pair.1;
+            }
+        }
+    });
+    Ok(())
+}
+
 /// Connects to "lan:IP:PORT" or to a device id through the configured server, prints stats for
 /// `secs` seconds and succeeds only when at least one frame was decoded. With `send_input` it
 /// also sends a few mouse and keyboard events every second.

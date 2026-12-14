@@ -138,6 +138,7 @@ async fn run_inner(
     let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel::<ControlMessage>();
     let (retx_tx, mut retx_rx) = mpsc::unbounded_channel::<EncodedVideoShard>();
     let (shard_tx, mut shard_rx) = mpsc::unbounded_channel::<Vec<EncodedVideoShard>>();
+    let (cursor_tx, mut cursor_rx) = mpsc::unbounded_channel::<prismadesk_proto::CursorFastUpdate>();
     let (init_tx, init_rx) = oneshot::channel::<Result<BackendInfo, String>>();
     let cache = Arc::new(Mutex::new(OutboundShardRetransmitCache::new(
         RETRANSMIT_CACHE_ENTRIES,
@@ -160,6 +161,7 @@ async fn run_inner(
                     settings,
                     media_rx,
                     shard_tx,
+                    cursor_tx,
                     ctl_tx,
                     cache,
                     backend_failed,
@@ -175,11 +177,11 @@ async fn run_inner(
         .map_err(|_| "media thread stopped during startup".to_string())??;
     info!(session_id = params.session_id, backend = %info.name, displays = info.topology.displays.len(), "host backend ready");
 
-    // Single sender: control and retransmits take priority over bulk video shards.
+    // Single sender: control, 0ms cursor fast-path, and retransmits take priority over bulk video shards.
     let egress = {
         let transport = Arc::clone(transport);
         tokio::spawn(async move {
-            let (mut ctl_open, mut retx_open, mut shard_open) = (true, true, true);
+            let (mut ctl_open, mut cur_open, mut retx_open, mut shard_open) = (true, true, true, true);
             loop {
                 tokio::select! { biased;
                     msg = ctl_rx.recv(), if ctl_open => match msg {
@@ -189,6 +191,12 @@ async fn run_inner(
                             }
                         }
                         None => ctl_open = false,
+                    },
+                    cursor = cursor_rx.recv(), if cur_open => match cursor {
+                        Some(cursor) => {
+                            let _ = transport.send_cursor(&cursor).await;
+                        }
+                        None => cur_open = false,
                     },
                     shard = retx_rx.recv(), if retx_open => match shard {
                         Some(shard) => {
@@ -213,7 +221,7 @@ async fn run_inner(
                         None => shard_open = false,
                     },
                 }
-                if !ctl_open && !retx_open && !shard_open {
+                if !ctl_open && !cur_open && !retx_open && !shard_open {
                     break;
                 }
             }
@@ -547,6 +555,7 @@ fn media_loop(
     settings: Arc<HostSettings>,
     rx: std_mpsc::Receiver<MediaCmd>,
     shard_tx: mpsc::UnboundedSender<Vec<EncodedVideoShard>>,
+    cursor_tx: mpsc::UnboundedSender<prismadesk_proto::CursorFastUpdate>,
     ctl_tx: mpsc::UnboundedSender<ControlMessage>,
     cache: Arc<Mutex<OutboundShardRetransmitCache>>,
     backend_failed: Arc<AtomicBool>,
@@ -629,6 +638,9 @@ fn media_loop(
                 match backend.capture_and_encode(display_id, timeout_ms) {
                     Ok(frames) => {
                         failures = 0;
+                        if let Some(cursor) = backend.take_cursor(display_id) {
+                            let _ = cursor_tx.send(cursor);
+                        }
                         for frame in frames {
                             match packetizer.packetize_frame(
                                 track_id,

@@ -161,6 +161,10 @@ impl Win32InputInjector {
     }
 
     pub fn inject_batch(&mut self, events: &[InputEvent]) -> Result<usize, InputPowerError> {
+        #[cfg(windows)]
+        if !self.dry_run && !events.is_empty() {
+            windows_input::sync_thread_to_input_desktop();
+        }
         let mut count = 0usize;
         for ev in events {
             self.inject_event(ev)?;
@@ -264,6 +268,7 @@ pub fn touch_phase_mouse_transition(phase: TouchPhase) -> Option<bool> {
 
 #[cfg(windows)]
 mod windows_input {
+    use std::ffi::c_void;
     use prismadesk_proto::InputEvent;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT,
@@ -277,6 +282,28 @@ mod windows_input {
         InputPowerError, SurfaceCoordinateMapper, mouse_button_to_win32_flags,
         touch_phase_mouse_transition, wheel_delta_to_win32,
     };
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn OpenInputDesktop(flags: u32, inherit: i32, desired_access: u32) -> *mut c_void;
+        fn SetThreadDesktop(desktop: *mut c_void) -> i32;
+        fn CloseDesktop(desktop: *mut c_void) -> i32;
+    }
+
+    /// Switches the calling thread to the currently active input desktop (`WinSta0\Default` or
+    /// `WinSta0\Winlogon`) so `SendInput` works on Lock/Login screens and UAC prompts when running
+    /// under `PrismaDeskService` (`SYSTEM`).
+    pub fn sync_thread_to_input_desktop() {
+        const GENERIC_ALL: u32 = 0x1000_0000;
+        const DESKTOP_SWITCHDESKTOP: u32 = 0x0100;
+        unsafe {
+            let desk = OpenInputDesktop(0, 0, GENERIC_ALL | DESKTOP_SWITCHDESKTOP);
+            if !desk.is_null() {
+                let _ = SetThreadDesktop(desk);
+                let _ = CloseDesktop(desk);
+            }
+        }
+    }
 
     fn make_mouse_input(dx: i32, dy: i32, mouse_data: u32, flags: MOUSE_EVENT_FLAGS) -> INPUT {
         INPUT {

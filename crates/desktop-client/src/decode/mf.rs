@@ -790,19 +790,25 @@ mod tests {
         let rows = height as usize;
         let row_bytes = width as usize * 4;
         let stride = frame.width as usize * 4;
-        if frame.width != width || (frame.height as usize) < rows || frame.pixels.len() < rows * stride
+        let frame_pixels: Vec<u8> = frame
+            .image
+            .as_raw()
+            .chunks_exact(4)
+            .flat_map(|px| [px[2], px[1], px[0], px[3]])
+            .collect();
+        if frame.width != width || (frame.height as usize) < rows || frame_pixels.len() < rows * stride
         {
             println!(
                 "{label}: decoded {}x{} with {} bytes, expected at least {width}x{height}",
                 frame.width,
                 frame.height,
-                frame.pixels.len()
+                frame_pixels.len()
             );
             return;
         }
         let mut sum = [0u64; 3];
         for row in 0..rows {
-            let decoded = &frame.pixels[row * stride..row * stride + row_bytes];
+            let decoded = &frame_pixels[row * stride..row * stride + row_bytes];
             let expected = &source[row * row_bytes..(row + 1) * row_bytes];
             for (decoded, expected) in decoded.chunks_exact(4).zip(expected.chunks_exact(4)) {
                 for channel in 0..3 {
@@ -824,7 +830,7 @@ mod tests {
             let at = y * stride + x * 4;
             println!(
                 "  ({x},{y}) decoded {:?} expected {:?}",
-                &frame.pixels[at..at + 4],
+                &frame_pixels[at..at + 4],
                 &source[y * row_bytes + x * 4..y * row_bytes + x * 4 + 4]
             );
         }
@@ -832,7 +838,7 @@ mod tests {
             println!("  texture {tw}x{th} array={array} mips={mips} mapped_pitch={pitch}");
         }
         // Row and column profiles through the middle of the picture.
-        let pixel = |x: usize, y: usize| frame.pixels[y * stride + x * 4..y * stride + x * 4 + 4].to_vec();
+        let pixel = |x: usize, y: usize| frame_pixels[y * stride + x * 4..y * stride + x * 4 + 4].to_vec();
         let row_profile: Vec<String> = (0..8)
             .map(|i| {
                 let x = (width as usize - 1) * i / 7;

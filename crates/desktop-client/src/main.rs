@@ -15,6 +15,8 @@ mod input;
 #[cfg(windows)]
 mod mf;
 mod pixel;
+#[cfg(windows)]
+mod service_win;
 mod smoke;
 mod ui;
 mod viewer;
@@ -74,6 +76,26 @@ struct Args {
     /// Open a remote-desktop session right after launch: "lan:IP:PORT" or a device id through the server.
     #[arg(long)]
     connect: Option<String>,
+
+    /// (Windows) Install and start PrismaDeskService (Session 0 LocalSystem unattended daemon: no RDP needed, supports lock/login screen & UAC).
+    #[cfg(windows)]
+    #[arg(long)]
+    install_service: bool,
+
+    /// (Windows) Stop and remove PrismaDeskService.
+    #[cfg(windows)]
+    #[arg(long)]
+    uninstall_service: bool,
+
+    /// (Windows internal) Run as the Session 0 Windows Service dispatcher.
+    #[cfg(windows)]
+    #[arg(long, hide = true)]
+    service: bool,
+
+    /// (Windows internal) Run the headless active-console host worker spawned by PrismaDeskService.
+    #[cfg(windows)]
+    #[arg(long, hide = true)]
+    console_host: bool,
 }
 
 impl Args {
@@ -107,6 +129,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
     let (mut cfg, cfg_path) = config::load_or_create_at(args.config.as_deref());
     args.apply(&mut cfg);
+
+    #[cfg(windows)]
+    {
+        if args.install_service {
+            let _ = config::save(&cfg, &cfg_path);
+            service_win::install_and_start(&cfg_path)?;
+            println!("PrismaDeskService installed and running.");
+            return Ok(());
+        }
+        if args.uninstall_service {
+            service_win::uninstall()?;
+            println!("PrismaDeskService uninstalled.");
+            return Ok(());
+        }
+        if args.service {
+            service_win::run_service_dispatcher(&cfg_path)?;
+            return Ok(());
+        }
+        if args.console_host {
+            return smoke::console_host(cfg, cfg_path);
+        }
+    }
 
     if let Some(secs) = args.smoke_host {
         return smoke::host(cfg, secs);

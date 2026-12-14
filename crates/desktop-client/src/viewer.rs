@@ -168,14 +168,17 @@ fn decode_cursor_shape(payload: &CursorShapePayload) -> Option<DecodedCursorShap
             })
         }
         CursorPixelFormat::MonochromeAndXor => {
-            // DXGI stacks AND mask rows above XOR mask rows (`height == 2 * real_height`).
+            // DXGI reports `height == 2 * real_height` (AND rows stacked above XOR rows), whereas
+            // Win32 `GetIconInfo` fallback reports `height == real_height` with `2 * real_height` rows.
             let raw_h = payload.height as usize;
-            let real_h = if raw_h >= 2 && raw_h % 2 == 0 {
+            let pitch = ((w + 31) / 32) * 4;
+            let real_h = if payload.pixels.len() >= pitch.saturating_mul(raw_h).saturating_mul(2) {
+                raw_h
+            } else if raw_h >= 2 && raw_h % 2 == 0 {
                 raw_h / 2
             } else {
                 return None;
             };
-            let pitch = ((w + 31) / 32) * 4;
             let plane_bytes = pitch.checked_mul(real_h)?;
             if payload.pixels.len() < plane_bytes.checked_mul(2)? {
                 return None;
