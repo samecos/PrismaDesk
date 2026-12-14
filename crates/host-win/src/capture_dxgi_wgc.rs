@@ -389,13 +389,14 @@ pub mod windows_dxgi {
     };
     use tracing::{debug, info, warn};
     use windows::Graphics::Capture::GraphicsCaptureSession;
-    use windows::Win32::Foundation::{POINT, RECT};
+    use windows::Win32::Foundation::{LUID, POINT, RECT};
     use windows::Win32::Graphics::Direct3D::{
         D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
     };
     use windows::Win32::Graphics::Direct3D11::{
-        D3D11_BIND_SHADER_RESOURCE, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
-        D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11CreateDevice, ID3D11Device,
+        D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+        D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
+        D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Device,
         ID3D11DeviceContext, ID3D11Texture2D,
     };
     use windows::Win32::Graphics::Dxgi::Common::{
@@ -425,6 +426,28 @@ pub mod windows_dxgi {
         CaptureError, CaptureTarget, CapturedFrame, CapturedPixelSource, CursorShapeCache,
         FrameCaptureBackend, WgcWindowCaptureConfig, now_us,
     };
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn OpenInputDesktop(flags: u32, inherit: i32, desired_access: u32) -> *mut c_void;
+        fn SetThreadDesktop(desktop: *mut c_void) -> i32;
+        fn CloseDesktop(desktop: *mut c_void) -> i32;
+    }
+
+    /// Re-binds the calling thread onto the active input desktop (`WinSta0\Default` or
+    /// `WinSta0\Winlogon`) so DXGI `DuplicateOutput` seamlessly follows Lock Screen, Login, and
+    /// UAC transitions without disconnecting.
+    fn sync_thread_to_input_desktop() {
+        const GENERIC_ALL: u32 = 0x1000_0000;
+        const DESKTOP_SWITCHDESKTOP: u32 = 0x0100;
+        unsafe {
+            let desk = OpenInputDesktop(0, 0, GENERIC_ALL | DESKTOP_SWITCHDESKTOP);
+            if !desk.is_null() {
+                let _ = SetThreadDesktop(desk);
+                let _ = CloseDesktop(desk);
+            }
+        }
+    }
 
     /// Extracts an `HCURSOR` icon into the wire cursor format via `GetIconInfo` + `GetDIBits`.
     /// Color cursors become RGBA8 (icon alpha, AND mask applied); classic monochrome cursors are
@@ -553,9 +576,12 @@ pub mod windows_dxgi {
         }
     }
 
-    /// Independent zero-copy capture state of one display.
+    /// Independent capture state of one display.
     struct OutputCapture {
         duplication: IDXGIOutputDuplication,
+        /// Populated only when this output lives on a different DXGI adapter than `self.device`
+        /// (e.g. an indirect virtual display adapter paired with an NVIDIA discrete encoder GPU).
+        foreign_adapter: Option<(ID3D11Device, ID3D11DeviceContext, Option<ID3D11Texture2D>)>,
         persistent_tex: Option<ID3D11Texture2D>,
         persistent_size: (u32, u32),
         frame_seq: u64,
@@ -603,6 +629,7 @@ pub mod windows_dxgi {
     pub struct DxgiWgcCaptureBackend {
         device: ID3D11Device,
         context: ID3D11DeviceContext,
+        primary_luid: LUID,
         outputs: BTreeMap<u32, OutputCapture>,
         /// Desktop rectangle per display id (from the last enumeration), for cursor surface lookup.
         display_rects: RefCell<Vec<(u32, RECT)>>,
@@ -619,20 +646,46 @@ pub mod windows_dxgi {
 
     impl DxgiWgcCaptureBackend {
         pub fn new(initial_display_id: u32) -> Result<Self, CaptureError> {
-            // `GetCursorPos` and Win32 window rects must be in physical desktop pixels to match
-            // DXGI metadata; the host ships without a manifest, so opt in explicitly (best effort).
             let _ = unsafe {
                 SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
             };
+            sync_thread_to_input_desktop();
 
             let factory: IDXGIFactory1 = unsafe {
                 CreateDXGIFactory1()
                     .map_err(|e| CaptureError::InitFailed(format!("CreateDXGIFactory1: {e}")))?
             };
-            let adapter: IDXGIAdapter1 = unsafe {
-                factory
-                    .EnumAdapters1(0)
-                    .map_err(|e| CaptureError::InitFailed(format!("EnumAdapters1(0): {e}")))?
+
+            // Pick the NVIDIA hardware encoder GPU (`0x10DE`) first (preferring one with outputs),
+            // otherwise the adapter with outputs and largest VRAM, falling back to adapter 0.
+            let mut best_adapter: Option<(IDXGIAdapter1, LUID, u32)> = None;
+            let mut idx = 0u32;
+            while let Ok(candidate) = unsafe { factory.EnumAdapters1(idx) } {
+                if let Ok(desc) = unsafe { candidate.GetDesc1() } {
+                    let has_outputs = unsafe { candidate.EnumOutputs(0) }.is_ok();
+                    let is_nvidia = desc.VendorId == 0x10DE;
+                    let vram_mb = (desc.DedicatedVideoMemory / (1024 * 1024)).min(0xFFFF) as u32;
+                    let score = (u32::from(is_nvidia) << 24)
+                        | (u32::from(has_outputs) << 20)
+                        | vram_mb;
+                    if best_adapter.as_ref().is_none_or(|(_, _, s)| score > *s) {
+                        best_adapter = Some((candidate, desc.AdapterLuid, score));
+                    }
+                }
+                idx += 1;
+            }
+
+            let (adapter, primary_luid) = match best_adapter {
+                Some((a, luid, _)) => (a, luid),
+                None => {
+                    let a = unsafe {
+                        factory
+                            .EnumAdapters1(0)
+                            .map_err(|e| CaptureError::InitFailed(format!("EnumAdapters1(0): {e}")))?
+                    };
+                    let luid = unsafe { a.GetDesc1() }.map(|d| d.AdapterLuid).unwrap_or_default();
+                    (a, luid)
+                }
             };
 
             let feature_levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
@@ -661,6 +714,7 @@ pub mod windows_dxgi {
             let mut backend = Self {
                 device,
                 context,
+                primary_luid,
                 outputs: BTreeMap::new(),
                 display_rects: RefCell::new(Vec::new()),
                 bind_failures: BTreeMap::new(),
@@ -871,6 +925,7 @@ pub mod windows_dxgi {
             if self.outputs.contains_key(&display_id) {
                 return Ok(());
             }
+            sync_thread_to_input_desktop();
             let factory: IDXGIFactory1 = unsafe {
                 CreateDXGIFactory1()
                     .map_err(|e| CaptureError::Platform(format!("CreateDXGIFactory1: {e}")))?
@@ -879,23 +934,68 @@ pub mod windows_dxgi {
             let mut current_id = 0u32;
             let mut adapter_idx = 0u32;
             while let Ok(adapter) = unsafe { factory.EnumAdapters1(adapter_idx) } {
+                let adapter_luid = unsafe { adapter.GetDesc1() }
+                    .map(|d| d.AdapterLuid)
+                    .unwrap_or_default();
+                let same_adapter = adapter_luid.LowPart == self.primary_luid.LowPart
+                    && adapter_luid.HighPart == self.primary_luid.HighPart;
                 let mut output_idx = 0u32;
                 while let Ok(output) = unsafe { adapter.EnumOutputs(output_idx) } {
                     if current_id == display_id {
                         let output1: IDXGIOutput1 = output.cast().map_err(|e| {
                             CaptureError::Platform(format!("cast IDXGIOutput1: {e}"))
                         })?;
-                        let dupl = unsafe {
-                            output1.DuplicateOutput(&self.device).map_err(|e| {
-                                CaptureError::Platform(format!(
-                                    "DuplicateOutput(display {display_id}): {e}"
-                                ))
-                            })?
+                        let (dupl, foreign_adapter) = if same_adapter {
+                            let d = unsafe {
+                                output1.DuplicateOutput(&self.device).map_err(|e| {
+                                    CaptureError::Platform(format!(
+                                        "DuplicateOutput(display {display_id}): {e}"
+                                    ))
+                                })?
+                            };
+                            (d, None)
+                        } else {
+                            let feature_levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
+                            let mut f_dev: Option<ID3D11Device> = None;
+                            let mut f_ctx: Option<ID3D11DeviceContext> = None;
+                            unsafe {
+                                D3D11CreateDevice(
+                                    &adapter,
+                                    D3D_DRIVER_TYPE_UNKNOWN,
+                                    None,
+                                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                                    Some(&feature_levels),
+                                    D3D11_SDK_VERSION,
+                                    Some(&mut f_dev),
+                                    None,
+                                    Some(&mut f_ctx),
+                                )
+                                .map_err(|e| {
+                                    CaptureError::Platform(format!(
+                                        "D3D11CreateDevice(foreign display {display_id}): {e}"
+                                    ))
+                                })?;
+                            }
+                            let f_dev = f_dev.ok_or_else(|| {
+                                CaptureError::Platform("null foreign ID3D11Device".into())
+                            })?;
+                            let f_ctx = f_ctx.ok_or_else(|| {
+                                CaptureError::Platform("null foreign ID3D11DeviceContext".into())
+                            })?;
+                            let d = unsafe {
+                                output1.DuplicateOutput(&f_dev).map_err(|e| {
+                                    CaptureError::Platform(format!(
+                                        "DuplicateOutput(foreign display {display_id}): {e}"
+                                    ))
+                                })?
+                            };
+                            (d, Some((f_dev, f_ctx, None)))
                         };
                         self.outputs.insert(
                             display_id,
                             OutputCapture {
                                 duplication: dupl,
+                                foreign_adapter,
                                 persistent_tex: None,
                                 persistent_size: (0, 0),
                                 frame_seq: 0,
@@ -904,7 +1004,7 @@ pub mod windows_dxgi {
                             },
                         );
                         self.bind_failures.remove(&display_id);
-                        debug!(display_id, "bound zero-copy IDXGIOutputDuplication");
+                        debug!(display_id, same_adapter, "bound IDXGIOutputDuplication");
                         return Ok(());
                     }
                     current_id += 1;
@@ -1101,10 +1201,61 @@ pub mod windows_dxgi {
                     let mut desc = D3D11_TEXTURE2D_DESC::default();
                     unsafe { src_tex.GetDesc(&mut desc) };
                     out.ensure_texture(device, desc.Width, desc.Height)?;
-                    if let Some(dst_tex) = out.persistent_tex.as_ref() {
+                    let mut copied_ok = false;
+                    if let Some((f_dev, f_ctx, staging_slot)) = out.foreign_adapter.as_mut() {
+                        // Cross-adapter transfer (e.g. indirect virtual display -> NVIDIA NVENC GPU).
+                        let need_staging = staging_slot.as_ref().is_none_or(|st| {
+                            let mut sd = D3D11_TEXTURE2D_DESC::default();
+                            unsafe { st.GetDesc(&mut sd) };
+                            sd.Width != desc.Width || sd.Height != desc.Height
+                        });
+                        if need_staging {
+                            let sdesc = D3D11_TEXTURE2D_DESC {
+                                Width: desc.Width,
+                                Height: desc.Height,
+                                MipLevels: 1,
+                                ArraySize: 1,
+                                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                                Usage: D3D11_USAGE_STAGING,
+                                BindFlags: 0,
+                                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                                MiscFlags: 0,
+                            };
+                            let mut new_st = None;
+                            if unsafe { f_dev.CreateTexture2D(&sdesc, None, Some(&mut new_st)) }.is_ok() {
+                                *staging_slot = new_st;
+                            }
+                        }
+                        if let (Some(staging), Some(dst_tex)) =
+                            (staging_slot.as_ref(), out.persistent_tex.as_ref())
+                        {
+                            unsafe {
+                                f_ctx.CopyResource(staging, &src_tex);
+                                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                                if f_ctx.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)).is_ok() {
+                                    context.UpdateSubresource(
+                                        dst_tex,
+                                        0,
+                                        None,
+                                        mapped.pData,
+                                        mapped.RowPitch,
+                                        mapped.RowPitch * desc.Height,
+                                    );
+                                    f_ctx.Unmap(staging, 0);
+                                    copied_ok = true;
+                                }
+                            }
+                        }
+                    } else if let Some(dst_tex) = out.persistent_tex.as_ref() {
                         unsafe {
                             context.CopyResource(dst_tex, &src_tex);
                         }
+                        copied_ok = true;
+                    }
+                    if copied_ok
+                        && let Some(dst_tex) = out.persistent_tex.as_ref()
+                    {
                         out.frame_seq += 1;
                         out_frame = Some(CapturedFrame {
                             surface_id,

@@ -103,6 +103,8 @@ pub struct DesktopApp {
     new_peer: ManualPeer,
     /// Password used for outgoing connections; empty = this machine's own password.
     connect_password: String,
+    /// True on Windows when `PrismaDeskService` (Session-0 unattended console host) is active.
+    windows_service_running: bool,
 }
 
 impl DesktopApp {
@@ -208,6 +210,7 @@ impl DesktopApp {
                 signaling: String::new(),
             },
             connect_password: String::new(),
+            windows_service_running: false,
         };
         app.start_services();
         if let Some(target) = startup_target {
@@ -241,17 +244,29 @@ impl DesktopApp {
         }
         *self.host_status.lock() = HostStatus::default();
 
+        #[cfg(windows)]
+        {
+            self.windows_service_running =
+                crate::service_win::query_status() == crate::service_win::ServiceState::Running;
+        }
+        #[cfg(not(windows))]
+        {
+            self.windows_service_running = false;
+        }
+
         let cluster = self.cfg.server.to_cluster();
-        self.agent = Some(HostAgent::start(
-            self.runtime.handle(),
-            Arc::new(settings_from_config(&self.cfg)),
-            cluster.clone(),
-            self.identity.clone(),
-            self.cfg.allow_incoming,
-            self.cfg.direct_port,
-            Arc::clone(&self.host_status),
-            backend_factory(self.cfg.ffmpeg.clone()),
-        ));
+        if !self.windows_service_running {
+            self.agent = Some(HostAgent::start(
+                self.runtime.handle(),
+                Arc::new(settings_from_config(&self.cfg)),
+                cluster.clone(),
+                self.identity.clone(),
+                self.cfg.allow_incoming,
+                self.cfg.direct_port,
+                Arc::clone(&self.host_status),
+                backend_factory(self.cfg.ffmpeg.clone()),
+            ));
+        }
 
         let mut beacon = Beacon::new(self.cfg.device_id.clone(), self.cfg.device_name.clone());
         beacon.has_password = !self.cfg.password.is_empty();
@@ -263,10 +278,14 @@ impl DesktopApp {
         };
         match Discovery::start(beacon, DEFAULT_LAN_DISCOVERY_PORT) {
             Ok(discovery) => self.discovery = Some(discovery),
-            Err(err) => self.notify(
-                format!("局域网发现不可用（端口 {DEFAULT_LAN_DISCOVERY_PORT}）：{err}"),
-                true,
-            ),
+            Err(err) => {
+                if !self.windows_service_running {
+                    self.notify(
+                        format!("局域网发现不可用（端口 {DEFAULT_LAN_DISCOVERY_PORT}）：{err}"),
+                        true,
+                    );
+                }
+            }
         }
     }
 
@@ -416,13 +435,23 @@ impl DesktopApp {
             .is_none_or(|at| at.elapsed() >= Duration::from_millis(500));
         if refresh_due {
             self.last_refresh = Some(Instant::now());
+            #[cfg(windows)]
+            {
+                let svc_now =
+                    crate::service_win::query_status() == crate::service_win::ServiceState::Running;
+                if svc_now != self.windows_service_running {
+                    self.start_services();
+                }
+            }
             self.peers = self
                 .discovery
                 .as_ref()
                 .map(Discovery::peers)
                 .unwrap_or_default();
             let status = self.host_status.lock().clone();
-            if let Some(discovery) = &self.discovery {
+            if !self.windows_service_running
+                && let Some(discovery) = &self.discovery
+            {
                 discovery.update_beacon(|beacon| {
                     beacon.direct_port = if status.direct_listening {
                         status.direct_port
@@ -534,14 +563,14 @@ impl DesktopApp {
                 ui.selectable_value(&mut self.page, Page::Remote, "远程桌面");
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let incoming = if self.cfg.allow_incoming {
-                    if status.direct_listening {
-                        format!("被连：局域网直连 :{}", status.direct_port)
-                    } else {
-                        "被连：端口不可用".into()
-                    }
-                } else {
+                let incoming = if !self.cfg.allow_incoming {
                     "被连：已关闭".into()
+                } else if self.windows_service_running {
+                    format!("被连：系统服务运行中（免 RDP · 锁屏直连 :{}）", self.cfg.direct_port)
+                } else if status.direct_listening {
+                    format!("被连：局域网直连 :{}", status.direct_port)
+                } else {
+                    "被连：端口不可用".into()
                 };
                 let server = if self.cfg.server.signaling.trim().is_empty() {
                     "服务器：未配置".to_string()
@@ -712,6 +741,43 @@ impl DesktopApp {
                 ));
                 if let Some(error) = &status.last_error {
                     ui.colored_label(egui::Color32::from_rgb(255, 140, 140), error);
+                }
+                #[cfg(windows)]
+                {
+                    ui.add_space(4.0);
+                    if self.windows_service_running {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(120, 220, 150),
+                            "● 无人值守系统服务已启用（彻底替代 RDP · 开机锁屏/UAC/物理显卡直连）",
+                        );
+                        if ui.button("停用后台系统服务").clicked() {
+                            match crate::service_win::uninstall() {
+                                Ok(()) => {
+                                    self.start_services();
+                                    self.notify("已停用后台系统服务，切回普通窗口被连模式", false);
+                                }
+                                Err(err) => self.notify(err, true),
+                            }
+                        }
+                    } else {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(240, 200, 120),
+                            "提示：当前为普通用户进程模式（开机锁屏、UAC 弹窗或会话断开时无法被连）",
+                        );
+                        if ui
+                            .button("一键启用后台系统服务（免 RDP · 支持开机锁屏/UAC 直连）")
+                            .clicked()
+                        {
+                            self.save_config();
+                            match crate::service_win::install_and_start(&self.cfg_path) {
+                                Ok(()) => {
+                                    self.start_services();
+                                    self.notify("后台系统服务已启用！开机锁屏与 UAC 界面均可直接连接", false);
+                                }
+                                Err(err) => self.notify(err, true),
+                            }
+                        }
+                    }
                 }
             });
             if !status.sessions.is_empty() {
@@ -1134,7 +1200,7 @@ impl eframe::App for DesktopApp {
 fn humanize_disconnect_reason(detail: &str) -> String {
     if detail.contains("BitBlt") {
         format!(
-            "{detail} —— 提示：若你刚关闭了微软远程桌面 (RDP)，Windows 会将该会话置为断开 (Disc) 状态并卸载显卡/GDI 桌面；请重新打开 RDP 并最小化（不要点关闭），或在 Windows 内双击「断开RDP切回显卡直连.bat」(tscon /dest:console) 切回 RTX 显卡物理控制台。"
+            "{detail} —— 远端 Windows 当前运行在普通用户进程模式且会话处于无活动桌面/锁屏状态；请在远端 PrismaDesk 点击「一键启用后台系统服务」（或运行 prismadesk-desktop.exe --install-service），即可彻底脱离 Windows RDP，在开机锁屏、UAC 及物理显卡控制台下稳定直连。"
         )
     } else {
         detail.to_string()

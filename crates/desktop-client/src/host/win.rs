@@ -23,8 +23,8 @@ use prismadesk_host::encode_nvenc::{
 };
 use prismadesk_host::input_power::Win32InputInjector;
 use prismadesk_proto::{
-    ChromaFormat, ColorBitDepth, DisplayDescriptor, DisplayTopology, EncodeQualityMode, InputEvent,
-    VideoCodec,
+    ChromaFormat, ColorBitDepth, CursorFastUpdate, DisplayDescriptor, DisplayTopology,
+    EncodeQualityMode, InputEvent, VideoCodec,
 };
 use tracing::{info, warn};
 use windows::core::Interface;
@@ -62,6 +62,7 @@ pub struct WinBackend {
     topology: DisplayTopology,
     software: SoftwareEncoder,
     tracks: BTreeMap<u32, Track>,
+    latest_cursor: BTreeMap<u32, CursorFastUpdate>,
     force_keyframe: BTreeSet<u32>,
     input: Win32InputInjector,
     ffmpeg: Option<PathBuf>,
@@ -84,7 +85,8 @@ impl WinBackend {
             .to_ascii_lowercase();
         let mut input = Win32InputInjector::new().with_dry_run(dry_run_input);
 
-        if mode != "mf" && mode != "software" && let Some(hardware) = try_nvenc_path() {
+        wake_local_displays();
+        if mode != "mf" && mode != "software" && let Some(hardware) = try_nvenc_path_with_wake_retry() {
             let (dxgi, gpu, device, topology) = hardware;
             info!(gpu = %gpu.adapter_name, "host backend: DXGI capture + NVENC hardware encoder");
             input.mapper_mut().update_from_topology(&topology);
@@ -95,6 +97,7 @@ impl WinBackend {
                 topology,
                 software: SoftwareEncoder::Mf,
                 tracks: BTreeMap::new(),
+                latest_cursor: BTreeMap::new(),
                 force_keyframe: BTreeSet::new(),
                 input,
                 ffmpeg,
@@ -132,6 +135,7 @@ impl WinBackend {
             topology,
             software,
             tracks: BTreeMap::new(),
+            latest_cursor: BTreeMap::new(),
             force_keyframe: BTreeSet::new(),
             input,
             ffmpeg,
@@ -145,6 +149,39 @@ impl WinBackend {
             .find(|d| d.display_id == display_id)
             .ok_or_else(|| format!("no display {display_id}"))
     }
+}
+
+/// Wakes physical monitors from DPMS standby when an incoming remote session starts.
+fn wake_local_displays() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetThreadExecutionState(flags: u32) -> u32;
+    }
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn mouse_event(flags: u32, dx: u32, dy: u32, data: u32, extra: usize);
+    }
+    const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001;
+    const ES_DISPLAY_REQUIRED: u32 = 0x0000_0002;
+    const ES_CONTINUOUS: u32 = 0x8000_0000;
+    const MOUSEEVENTF_MOVE: u32 = 0x0001;
+    unsafe {
+        let _ = SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED);
+        mouse_event(MOUSEEVENTF_MOVE, 0, 0, 0, 0);
+    }
+}
+
+fn try_nvenc_path_with_wake_retry(
+) -> Option<(DxgiWgcCaptureBackend, GpuCapabilityProfile, *mut c_void, DisplayTopology)> {
+    for attempt in 0..3 {
+        if let Some(found) = try_nvenc_path() {
+            return Some(found);
+        }
+        if attempt < 2 {
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    }
+    None
 }
 
 /// Opens the DXGI capture backend and proves that NVENC really encodes on this GPU. Returns
@@ -168,7 +205,13 @@ fn try_nvenc_path() -> Option<(DxgiWgcCaptureBackend, GpuCapabilityProfile, *mut
             return None;
         }
     };
-    let gpu_name = topology.displays[0].gpu_adapter_name.clone();
+    let gpu_name = topology
+        .displays
+        .iter()
+        .find(|d| d.gpu_adapter_name.to_ascii_lowercase().contains("nvidia"))
+        .unwrap_or(&topology.displays[0])
+        .gpu_adapter_name
+        .clone();
     let mut gpu = GpuCapabilityProfile::detect_from_adapter_name(&gpu_name);
     let device = dxgi.d3d11_device().as_raw();
     if let Some(caps) = probe_nvenc_driver_caps(device) {
@@ -344,8 +387,14 @@ impl HostBackend for WinBackend {
                     .capture_next_frame(CaptureTarget::DesktopDisplay { display_id }, timeout_ms)
                     .map_err(|e| format!("capture: {e}"))?;
                 let Some(frame) = frame else {
+                    if let Some(cur) = dxgi.take_cursor_update(display_id as u64) {
+                        self.latest_cursor.insert(display_id, cur);
+                    }
                     return Ok(Vec::new());
                 };
+                if let Some(cur) = frame.cursor_update.clone() {
+                    self.latest_cursor.insert(display_id, cur);
+                }
                 let started = Instant::now();
                 let outputs = encoder
                     .encode_frame(&frame, force)
@@ -386,6 +435,16 @@ impl HostBackend for WinBackend {
                     _ => Err(format!("display {display_id} has no encoder")),
                 }
             }
+        }
+    }
+
+    fn take_cursor(&mut self, display_id: u32) -> Option<CursorFastUpdate> {
+        if let Some(cur) = self.latest_cursor.remove(&display_id) {
+            return Some(cur);
+        }
+        match self.capture {
+            Capture::Dxgi(ref mut dxgi) => dxgi.take_cursor_update(display_id as u64),
+            Capture::Gdi(_) => None,
         }
     }
 
