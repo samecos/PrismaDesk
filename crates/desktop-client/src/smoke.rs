@@ -78,6 +78,9 @@ pub fn connect(
     let route = viewer::route_for(&cfg, target)?;
     let (frames_tx, frames_rx) = std_mpsc::channel();
     let events = Arc::new(Mutex::new(Vec::new()));
+    let active_track = Arc::new(std::sync::atomic::AtomicU16::new(u16::MAX));
+    let ignored_track = Arc::new(std::sync::atomic::AtomicU16::new(u16::MAX));
+    let cursor_slot = viewer::RemoteCursorSlot::new(None);
     let session = runtime.block_on(viewer::connect(
         &cfg,
         &cfg.identity(),
@@ -89,16 +92,44 @@ pub fn connect(
         ViewerSinks {
             frames: frames_tx,
             events,
+            active_track: Arc::clone(&active_track),
+            ignored_track: Arc::clone(&ignored_track),
+            cursor: Some(Arc::clone(&cursor_slot)),
         },
     ))?;
     println!("connected to {target}");
+    if let Some(topo) = session.topology() {
+        for d in &topo.displays {
+            println!(
+                "  display id={} name=\"{}\" {}x{} @{}Hz primary={}",
+                d.display_id, d.name, d.width, d.height, d.refresh_hz, d.is_primary
+            );
+        }
+        if let Ok(want) = std::env::var("PRISMADESK_SMOKE_DISPLAY")
+            && let Ok(did) = want.parse::<u32>()
+        {
+            let prev = active_track.swap(u16::MAX, std::sync::atomic::Ordering::Relaxed);
+            if prev != u16::MAX {
+                ignored_track.store(prev, std::sync::atomic::Ordering::Relaxed);
+            }
+            let _ = session.switch_view_mode(prismadesk_proto::SessionViewMode::FullDesktop {
+                active_display_ids: vec![did],
+            });
+            println!("  switched to display_id={did}");
+        }
+    }
 
-    let decoder = Decoder::spawn(frames_rx, find_ffmpeg(&cfg.ffmpeg), None);
+    let kf_cb = viewer::keyframe_requester(&session);
+    let decoder = Decoder::spawn_with_recovery(frames_rx, find_ffmpeg(&cfg.ffmpeg), None, Some(kf_cb));
     let slot = Arc::clone(decoder.slot());
     let started = Instant::now();
     let mut sent = 0u64;
+    let mut last_ready = None;
     while started.elapsed() < Duration::from_secs(secs) {
         std::thread::sleep(Duration::from_secs(1));
+        while let Some(ready) = slot.take() {
+            last_ready = Some(ready);
+        }
         if send_input {
             let surface_id = session
                 .topology()
@@ -137,8 +168,10 @@ pub fn connect(
             session.send_input_batch(events).map_err(|e| e.to_string())?;
         }
         let st = session.stats();
+        let dec = slot.decoder_info();
+        let cur = cursor_slot.snapshot();
         println!(
-            "[{}s] state={:?} tier={:?} relayed={} fps={:.1} mbps={:.1} rtt={:.0}ms codec={:?}/{:?} decoded={} error={:?}",
+            "[{}s] state={:?} tier={:?} relayed={} fps={:.1} mbps={:.1} rtt={:.1}ms codec={:?}/{:?} decoded={} backend=\"{}\" hw={} pix={} dec_us={} cursor={}({},{}) error={:?}",
             started.elapsed().as_secs(),
             st.state,
             st.active_tier,
@@ -149,8 +182,29 @@ pub fn connect(
             st.active_codec,
             st.active_chroma,
             slot.decoded(),
+            dec.backend,
+            dec.hardware,
+            dec.pixel_format,
+            dec.last_decode_us,
+            cur.has_updates,
+            cur.x,
+            cur.y,
             slot.error()
         );
+    }
+    while let Some(ready) = slot.take() {
+        last_ready = Some(ready);
+    }
+    if let (Ok(path), Some(ready)) = (std::env::var("PRISMADESK_SMOKE_PPM"), last_ready.as_ref()) {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&path)?;
+        writeln!(f, "P6\n{} {}\n255", ready.width, ready.height)?;
+        let mut rgb = Vec::with_capacity((ready.width as usize) * (ready.height as usize) * 3);
+        for px in ready.image.as_raw().chunks_exact(4) {
+            rgb.extend_from_slice(&px[..3]);
+        }
+        f.write_all(&rgb)?;
+        println!("saved decoded frame ({}x{}) to {path}", ready.width, ready.height);
     }
     let decoded = slot.decoded();
     if send_input {

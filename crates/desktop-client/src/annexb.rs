@@ -140,12 +140,18 @@ pub fn avcc_parameter_sets_to_annex_b(avcc: &[u8]) -> Vec<u8> {
     out
 }
 
-/// The parameter sets of an Annex-B byte stream, in stream order.
+/// The unique parameter sets of an Annex-B byte stream, in first-seen stream order.
+///
+/// Deduplicating prevents `CMVideoFormatDescriptionCreateFrom*ParameterSets` from failing with
+/// `-12712` when an encoder repeats identical VPS/SPS/PPS NAL units within one access unit.
 pub fn parameter_sets(annex_b: &[u8], codec: VideoCodec) -> Vec<Vec<u8>> {
-    nal_units(annex_b)
-        .filter(|nal| is_parameter_set(nal_type(nal, codec), codec))
-        .map(<[u8]>::to_vec)
-        .collect()
+    let mut sets: Vec<Vec<u8>> = Vec::new();
+    for nal in nal_units(annex_b).filter(|nal| is_parameter_set(nal_type(nal, codec), codec)) {
+        if !sets.iter().any(|existing| existing.as_slice() == nal) {
+            sets.push(nal.to_vec());
+        }
+    }
+    sets
 }
 
 /// Converts AVCC (4-byte big-endian length prefixed NAL units) into Annex-B appended to `out`.
@@ -389,9 +395,9 @@ mod tests {
         let hevc = annex_b(&[&[0x40, 1], &[0x42, 1], &[0x44, 1], &[0x26, 1]]);
         assert_eq!(parameter_sets(&hevc, VideoCodec::Hevc).len(), 3);
         assert_eq!(nal_type(&[0x26, 1], VideoCodec::Hevc), 19);
-        // H.264: SPS 7, PPS 8, IDR slice 5.
-        let h264 = annex_b(&[&[0x67, 1], &[0x68, 1], &[0x65, 1]]);
-        assert_eq!(parameter_sets(&h264, VideoCodec::H264).len(), 2);
+        // H.264: SPS 7, PPS 8, IDR slice 5; duplicate SPS/PPS must be deduplicated in order.
+        let h264 = annex_b(&[&[0x67, 1], &[0x68, 1], &[0x67, 1], &[0x68, 1], &[0x65, 1]]);
+        assert_eq!(parameter_sets(&h264, VideoCodec::H264), vec![vec![0x67, 1], vec![0x68, 1]]);
         assert!(!is_parameter_set(nal_type(&[0x65], VideoCodec::H264), VideoCodec::H264));
     }
 

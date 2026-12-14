@@ -2,28 +2,37 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::mpsc as std_mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use parking_lot::Mutex;
 use prismadesk_client_core::{ClientSession, SessionConnectionState, UiEvent};
 use prismadesk_net::DeviceIdentity;
-use prismadesk_proto::{DEFAULT_LAN_DISCOVERY_PORT, ServerClusterConfig};
+use prismadesk_proto::{DEFAULT_LAN_DISCOVERY_PORT, ServerClusterConfig, SessionViewMode};
 use tokio::sync::mpsc;
 use tracing::warn;
 
 use crate::config::{self, AppConfig, ManualPeer, ServerSettings};
-use crate::decode::{DecodedFrame, Decoder, find_ffmpeg};
+use crate::decode::{Decoder, find_ffmpeg};
 use crate::discovery::{Beacon, DiscoveredPeer, Discovery};
 use crate::host::{HostAgent, HostStatus, backend_factory, settings_from_config};
 use crate::input::{self, PointerTracker};
-use crate::viewer::{self, ConnectRequest, Route, ViewerSinks};
+use crate::viewer::{self, ConnectRequest, RemoteCursorSlot, Route, ViewerSinks};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Page {
     Devices,
     Settings,
     Remote,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScaleMode {
+    /// Fit inside the available panel while preserving aspect ratio and snapping to Retina pixels.
+    FitWindow,
+    /// Map 1 remote pixel to 1 physical Retina pixel when it fits inside the panel.
+    PixelExact1To1,
 }
 
 struct Notice {
@@ -37,10 +46,16 @@ struct Viewer {
     session: Arc<ClientSession>,
     decoder: Decoder,
     events: Arc<Mutex<Vec<UiEvent>>>,
+    active_track: Arc<AtomicU16>,
+    ignored_track: Arc<AtomicU16>,
+    cursor_slot: Arc<RemoteCursorSlot>,
+    cursor_texture: Option<(u64, egui::TextureHandle)>,
     label: String,
     route: String,
     texture: Option<egui::TextureHandle>,
+    last_tex_options: Option<egui::TextureOptions>,
     frame_size: (u32, u32),
+    scale_mode: ScaleMode,
     /// Where the remote picture was drawn last frame; input is mapped against it.
     image_rect: Option<egui::Rect>,
     /// Keyboard and pointer are forwarded to the remote machine.
@@ -48,6 +63,7 @@ struct Viewer {
     pointer: PointerTracker,
     /// Display id of the remote picture; pointer coordinates are normalized to it.
     surface_id: u64,
+    selected_display: Option<u32>,
     last_frame_at: Option<Instant>,
 }
 
@@ -56,6 +72,9 @@ enum WorkerEvent {
         session: Arc<ClientSession>,
         decoder: Decoder,
         events: Arc<Mutex<Vec<UiEvent>>>,
+        active_track: Arc<AtomicU16>,
+        ignored_track: Arc<AtomicU16>,
+        cursor_slot: Arc<RemoteCursorSlot>,
         label: String,
         route: String,
     },
@@ -79,7 +98,7 @@ pub struct DesktopApp {
     connecting: Option<String>,
     notice: Option<Notice>,
     page: Page,
-    cmd_tx: mpsc::UnboundedSender<ConnectRequest>,
+    cmd_tx: mpsc::UnboundedSender<(ConnectRequest, AppConfig)>,
     evt_rx: std_mpsc::Receiver<WorkerEvent>,
     new_peer: ManualPeer,
     /// Password used for outgoing connections; empty = this machine's own password.
@@ -105,41 +124,54 @@ impl DesktopApp {
             .build()
             .expect("tokio runtime");
 
-        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<ConnectRequest>();
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<(ConnectRequest, AppConfig)>();
         let (evt_tx, evt_rx) = std_mpsc::channel::<WorkerEvent>();
         {
-            let cfg = cfg.clone();
             let identity = identity.clone();
             let ctx = ctx.clone();
             runtime.spawn(async move {
-                let ffmpeg = find_ffmpeg(&cfg.ffmpeg);
-                while let Some(request) = cmd_rx.recv().await {
+                while let Some((request, live_cfg)) = cmd_rx.recv().await {
+                    let ffmpeg = find_ffmpeg(&live_cfg.ffmpeg);
                     let (frames_tx, frames_rx) = std_mpsc::channel();
                     let events = Arc::new(Mutex::new(Vec::new()));
+                    let active_track = Arc::new(AtomicU16::new(u16::MAX));
+                    let ignored_track = Arc::new(AtomicU16::new(u16::MAX));
+                    let cursor_ctx = ctx.clone();
+                    let cursor_slot = RemoteCursorSlot::new(Some(Box::new(move || {
+                        cursor_ctx.request_repaint();
+                    })));
                     let label = request.label.clone();
                     let route = request.route.describe();
                     let result = viewer::connect(
-                        &cfg,
+                        &live_cfg,
                         &identity,
                         request,
                         ViewerSinks {
                             frames: frames_tx,
                             events: Arc::clone(&events),
+                            active_track: Arc::clone(&active_track),
+                            ignored_track: Arc::clone(&ignored_track),
+                            cursor: Some(Arc::clone(&cursor_slot)),
                         },
                     )
                     .await;
                     let event = match result {
                         Ok(session) => {
                             let repaint_ctx = ctx.clone();
-                            let decoder = Decoder::spawn(
+                            let kf_cb = viewer::keyframe_requester(&session);
+                            let decoder = Decoder::spawn_with_recovery(
                                 frames_rx,
-                                ffmpeg.clone(),
+                                ffmpeg,
                                 Some(Box::new(move || repaint_ctx.request_repaint())),
+                                Some(kf_cb),
                             );
                             WorkerEvent::Connected {
                                 session,
                                 decoder,
                                 events,
+                                active_track,
+                                ignored_track,
+                                cursor_slot,
                                 label,
                                 route,
                             }
@@ -231,7 +263,10 @@ impl DesktopApp {
         };
         match Discovery::start(beacon, DEFAULT_LAN_DISCOVERY_PORT) {
             Ok(discovery) => self.discovery = Some(discovery),
-            Err(err) => self.notify(format!("局域网发现不可用（端口 {DEFAULT_LAN_DISCOVERY_PORT}）：{err}"), true),
+            Err(err) => self.notify(
+                format!("局域网发现不可用（端口 {DEFAULT_LAN_DISCOVERY_PORT}）：{err}"),
+                true,
+            ),
         }
     }
 
@@ -318,7 +353,7 @@ impl DesktopApp {
             return;
         }
         self.connecting = Some(request.label.clone());
-        if self.cmd_tx.send(request).is_err() {
+        if self.cmd_tx.send((request, self.cfg.clone())).is_err() {
             self.connecting = None;
             self.notify("连接线程不可用", true);
         }
@@ -343,6 +378,9 @@ impl DesktopApp {
                     session,
                     decoder,
                     events,
+                    active_track,
+                    ignored_track,
+                    cursor_slot,
                     label,
                     route,
                 } => {
@@ -350,14 +388,21 @@ impl DesktopApp {
                         session,
                         decoder,
                         events,
+                        active_track,
+                        ignored_track,
+                        cursor_slot,
+                        cursor_texture: None,
                         label,
                         route,
                         texture: None,
+                        last_tex_options: None,
                         frame_size: (0, 0),
+                        scale_mode: ScaleMode::FitWindow,
                         image_rect: None,
                         captured: false,
                         pointer: PointerTracker::default(),
                         surface_id: 0,
+                        selected_display: None,
                         last_frame_at: None,
                     });
                     self.page = Page::Remote;
@@ -366,10 +411,16 @@ impl DesktopApp {
             }
         }
 
-        let refresh_due = self.last_refresh.is_none_or(|at| at.elapsed() >= Duration::from_millis(500));
+        let refresh_due = self
+            .last_refresh
+            .is_none_or(|at| at.elapsed() >= Duration::from_millis(500));
         if refresh_due {
             self.last_refresh = Some(Instant::now());
-            self.peers = self.discovery.as_ref().map(Discovery::peers).unwrap_or_default();
+            self.peers = self
+                .discovery
+                .as_ref()
+                .map(Discovery::peers)
+                .unwrap_or_default();
             let status = self.host_status.lock().clone();
             if let Some(discovery) = &self.discovery {
                 discovery.update_beacon(|beacon| {
@@ -385,27 +436,56 @@ impl DesktopApp {
 
         let mut dropped = None;
         if let Some(viewer) = self.viewer.as_mut() {
-            if refresh_due
+            // Keep `surface_id` synchronized with the actual displayed video track's `target_id`
+            // (falling back to the host's primary display before the first track config arrives).
+            let track_id = viewer.active_track.load(Ordering::Relaxed);
+            if track_id != u16::MAX
+                && let Some(track_cfg) = viewer.session.track_config(track_id)
+            {
+                viewer.surface_id = track_cfg.target_id;
+                if viewer.selected_display.is_none() {
+                    viewer.selected_display = Some(track_cfg.target_id as u32);
+                }
+            } else if refresh_due
                 && let Some(topology) = viewer.session.topology()
             {
-                viewer.surface_id = topology
+                let primary = topology
                     .displays
                     .iter()
                     .find(|d| d.is_primary)
-                    .or_else(|| topology.displays.first())
-                    .map_or(0, |d| d.display_id as u64);
+                    .or_else(|| topology.displays.first());
+                if let Some(d) = primary {
+                    viewer.surface_id = d.display_id as u64;
+                    if viewer.selected_display.is_none() {
+                        viewer.selected_display = Some(d.display_id);
+                    }
+                }
             }
-            while let Some(frame) = viewer.decoder.slot().take() {
-                let image = bgra_to_image(frame);
+
+            // Compute ideal texture filtering based on current Retina viewport vs remote frame size.
+            let ppp = self.ctx.pixels_per_point().max(1.0);
+            while let Some(ready) = viewer.decoder.slot().take() {
+                viewer.frame_size = (ready.width, ready.height);
+                let tex_options = select_texture_options(
+                    viewer.frame_size,
+                    viewer.image_rect,
+                    ppp,
+                    viewer.scale_mode,
+                );
+                viewer.last_tex_options = Some(tex_options);
                 match &mut viewer.texture {
-                    Some(texture) => texture.set(image, egui::TextureOptions::LINEAR),
+                    Some(texture) => texture.set(ready.image, tex_options),
                     None => {
-                        viewer.texture =
-                            Some(self.ctx.load_texture("remote-desktop", image, egui::TextureOptions::LINEAR));
+                        viewer.texture = Some(self.ctx.load_texture(
+                            "remote-desktop",
+                            ready.image,
+                            tex_options,
+                        ));
                     }
                 }
                 viewer.last_frame_at = Some(Instant::now());
             }
+
             if let Some(error) = viewer.decoder.slot().error() {
                 dropped = Some(format!("解码失败：{error}"));
             } else {
@@ -417,11 +497,13 @@ impl DesktopApp {
                             .iter()
                             .rev()
                             .find_map(|event| match event {
-                                UiEvent::ConnectionStateChanged { detail, .. } => Some(detail.clone()),
+                                UiEvent::ConnectionStateChanged { detail, .. } => {
+                                    Some(detail.clone())
+                                }
                                 _ => None,
                             })
                             .unwrap_or_else(|| "连接已断开".into());
-                        dropped = Some(detail);
+                        dropped = Some(humanize_disconnect_reason(&detail));
                     }
                     _ => {}
                 }
@@ -432,7 +514,11 @@ impl DesktopApp {
             self.notify(reason, true);
         }
 
-        if self.notice.as_ref().is_some_and(|n| n.at.elapsed() > Duration::from_secs(8)) {
+        if self
+            .notice
+            .as_ref()
+            .is_some_and(|n| n.at.elapsed() > Duration::from_secs(8))
+        {
             self.notice = None;
         }
     }
@@ -464,7 +550,10 @@ impl DesktopApp {
                 } else {
                     "服务器：未连接".to_string()
                 };
-                ui.label(format!("{incoming}　|　{server}　|　正在被控制：{}", status.sessions.len()));
+                ui.label(format!(
+                    "{incoming}　|　{server}　|　正在被控制：{}",
+                    status.sessions.len()
+                ));
             });
         });
         if let Some(notice) = &self.notice {
@@ -476,7 +565,10 @@ impl DesktopApp {
             ui.colored_label(color, &notice.text);
         }
         if let Some(label) = &self.connecting {
-            ui.colored_label(egui::Color32::from_rgb(240, 200, 120), format!("正在连接 {label} …"));
+            ui.colored_label(
+                egui::Color32::from_rgb(240, 200, 120),
+                format!("正在连接 {label} …"),
+            );
         }
         if self.viewer.is_some() && self.page != Page::Remote {
             ui.horizontal(|ui| {
@@ -492,7 +584,6 @@ impl DesktopApp {
     fn devices_page(&mut self, ui: &mut egui::Ui) {
         let busy = self.viewer.is_some() || self.connecting.is_some();
         let status = self.host_status.lock().clone();
-        // A peer is reachable directly, through the server it advertises, or through my own server.
         let has_server = self.cfg.server.to_cluster().is_some();
         ui.columns(2, |cols| {
             cols[0].heading("附近的设备");
@@ -525,7 +616,9 @@ impl DesktopApp {
                     ui.label(format!("{} · {}", peer.addr.ip(), route));
                     ui.horizontal(|ui| {
                         let enabled = !busy
-                            && (peer.direct_addr().is_some() || peer.beacon.signaling.is_some() || has_server);
+                            && (peer.direct_addr().is_some()
+                                || peer.beacon.signaling.is_some()
+                                || has_server);
                         if ui.add_enabled(enabled, egui::Button::new("连接")).clicked() {
                             self.connect_to_lan_peer(peer);
                         }
@@ -567,11 +660,16 @@ impl DesktopApp {
                 ui.add(egui::TextEdit::singleline(&mut self.connect_password).password(true));
                 ui.label("（留空 = 本机密码）");
             });
-            let manual: Vec<(usize, ManualPeer)> = self.cfg.manual_peers.iter().cloned().enumerate().collect();
+            let manual: Vec<(usize, ManualPeer)> =
+                self.cfg.manual_peers.iter().cloned().enumerate().collect();
             for (index, peer) in manual {
                 cols[0].group(|ui| {
                     ui.horizontal(|ui| {
-                        ui.strong(if peer.name.trim().is_empty() { &peer.device_id } else { &peer.name });
+                        ui.strong(if peer.name.trim().is_empty() {
+                            &peer.device_id
+                        } else {
+                            &peer.name
+                        });
                         ui.label(format!(
                             "{} · {}",
                             peer.device_id,
@@ -598,7 +696,11 @@ impl DesktopApp {
                 ui.label(format!("设备号：{}", self.cfg.device_id));
                 ui.label(format!(
                     "访问密码：{}",
-                    if self.cfg.password.is_empty() { "无（任何人可连接）" } else { "已设置" }
+                    if self.cfg.password.is_empty() {
+                        "无（任何人可连接）"
+                    } else {
+                        "已设置"
+                    }
                 ));
                 ui.label(format!(
                     "信令服务器：{}",
@@ -619,7 +721,11 @@ impl DesktopApp {
                     .unwrap_or_default()
                     .as_secs();
                 for session in &status.sessions {
-                    let via = if session.via == "lan" { "局域网直连" } else { "信令服务器" };
+                    let via = if session.via == "lan" {
+                        "局域网直连"
+                    } else {
+                        "信令服务器"
+                    };
                     cols[1].label(format!(
                         "{} · {via} · 已连接 {} 秒",
                         session.peer,
@@ -680,7 +786,10 @@ impl DesktopApp {
                 });
                 ui.horizontal(|ui| {
                     ui.label("集群密钥　　");
-                    ui.add(egui::TextEdit::singleline(&mut self.draft.server.cluster_key).password(true));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.draft.server.cluster_key)
+                            .password(true),
+                    );
                 });
             });
         });
@@ -697,17 +806,28 @@ impl DesktopApp {
                     })
                     .show_ui(ui, |ui| {
                         ui.selectable_value(&mut self.draft.quality, "444".into(), "4:4:4 视觉无损");
-                        ui.selectable_value(&mut self.draft.quality, "lossless".into(), "真无损（局域网）");
-                        ui.selectable_value(&mut self.draft.quality, "adaptive".into(), "广域网自适应");
+                        ui.selectable_value(
+                            &mut self.draft.quality,
+                            "lossless".into(),
+                            "真无损（局域网）",
+                        );
+                        ui.selectable_value(
+                            &mut self.draft.quality,
+                            "adaptive".into(),
+                            "广域网自适应",
+                        );
                     });
             });
             ui.horizontal(|ui| {
                 ui.label("最高帧率");
-                ui.add(egui::Slider::new(&mut self.draft.max_fps, 15..=120).suffix(" fps"));
+                ui.add(egui::Slider::new(&mut self.draft.max_fps, 15..=240).suffix(" fps"));
             });
             ui.horizontal(|ui| {
                 ui.label("最高码率");
-                ui.add(egui::Slider::new(&mut self.draft.max_bitrate_kbps, 2_000..=150_000).suffix(" kbps"));
+                ui.add(
+                    egui::Slider::new(&mut self.draft.max_bitrate_kbps, 2_000..=150_000)
+                        .suffix(" kbps"),
+                );
             });
             ui.horizontal(|ui| {
                 ui.label("局域网直连端口");
@@ -747,13 +867,29 @@ impl DesktopApp {
             return;
         };
         let stats = viewer.session.stats();
+        let dec_info = viewer.decoder.slot().decoder_info();
+        let topology = viewer.session.topology();
         let mut disconnect = false;
+
         ui.horizontal(|ui| {
             ui.strong(&viewer.label);
             ui.label(&viewer.route);
+            let res_str = if viewer.frame_size.0 > 0 && viewer.frame_size.1 > 0 {
+                format!("{}×{} · ", viewer.frame_size.0, viewer.frame_size.1)
+            } else {
+                String::new()
+            };
+            let dec_str = if !dec_info.backend.is_empty() {
+                format!(
+                    " · {} ({:.1}ms)",
+                    dec_info.backend,
+                    dec_info.last_decode_us as f64 / 1000.0
+                )
+            } else {
+                String::new()
+            };
             ui.label(format!(
-                "{:?} · {:.0} fps · {:.1} Mbps · {:.0} ms · {:?}/{:?}{}",
-                stats.state,
+                "{res_str}{:.0} fps · {:.1} Mbps · RTT {:.0}ms · {:?}/{:?}{}{dec_str}",
                 stats.fps,
                 stats.bitrate_mbps,
                 stats.rtt_ms,
@@ -761,6 +897,7 @@ impl DesktopApp {
                 stats.active_chroma,
                 if stats.is_relayed { " · 中继" } else { "" }
             ));
+
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button("断开连接").clicked() {
                     disconnect = true;
@@ -770,7 +907,52 @@ impl DesktopApp {
                         viewer.captured = false;
                     }
                 } else {
-                    ui.label("点击画面以捕获键鼠");
+                    ui.label("点击画面捕获键鼠");
+                }
+                ui.selectable_value(&mut viewer.scale_mode, ScaleMode::PixelExact1To1, "1:1 像素");
+                ui.selectable_value(&mut viewer.scale_mode, ScaleMode::FitWindow, "适应窗口");
+
+                if let Some(topo) = &topology
+                    && topo.displays.len() > 1
+                {
+                    let current_id = viewer.selected_display.unwrap_or(viewer.surface_id as u32);
+                    let selected_label = topo
+                        .displays
+                        .iter()
+                        .find(|d| d.display_id == current_id)
+                        .map(|d| format!("{} ({}×{})", d.name, d.width, d.height))
+                        .unwrap_or_else(|| format!("显示器 {current_id}"));
+                    egui::ComboBox::from_id_salt("remote-display-select")
+                        .selected_text(selected_label)
+                        .show_ui(ui, |ui| {
+                            for d in &topo.displays {
+                                let label = format!(
+                                    "{}{} ({}×{})",
+                                    d.name,
+                                    if d.is_primary { " [主屏]" } else { "" },
+                                    d.width,
+                                    d.height
+                                );
+                                if ui
+                                    .selectable_label(d.display_id == current_id, label)
+                                    .clicked()
+                                    && d.display_id != current_id
+                                {
+                                    let prev_track =
+                                        viewer.active_track.swap(u16::MAX, Ordering::Relaxed);
+                                    if prev_track != u16::MAX {
+                                        viewer.ignored_track.store(prev_track, Ordering::Relaxed);
+                                    }
+                                    viewer.selected_display = Some(d.display_id);
+                                    viewer.surface_id = d.display_id as u64;
+                                    let _ = viewer.session.switch_view_mode(
+                                        SessionViewMode::FullDesktop {
+                                            active_display_ids: vec![d.display_id],
+                                        },
+                                    );
+                                }
+                            }
+                        });
                 }
             });
         });
@@ -778,12 +960,10 @@ impl DesktopApp {
 
         let avail = ui.available_size();
         let (response, painter) = ui.allocate_painter(avail, egui::Sense::click());
+        let ppp = ui.ctx().pixels_per_point().max(1.0);
         let (width, height) = viewer.frame_size;
-        let rect = if width > 0 && height > 0 {
-            fit_aspect(response.rect, width as f32 / height as f32)
-        } else {
-            response.rect
-        };
+        let rect = compute_display_rect(response.rect, width, height, ppp, viewer.scale_mode);
+
         if let Some(texture) = &viewer.texture {
             painter.image(
                 texture.id(),
@@ -791,6 +971,57 @@ impl DesktopApp {
                 egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
                 egui::Color32::WHITE,
             );
+
+            // Overlay decoupled 0ms remote hardware cursor when active (e.g. DXGI capture hosts).
+            let cursor = viewer.cursor_slot.snapshot();
+            if cursor.has_updates && cursor.visible && width > 0 && height > 0 {
+                if let Some(shape) = &cursor.shape {
+                    let need_upload = viewer
+                        .cursor_texture
+                        .as_ref()
+                        .is_none_or(|(hash, _)| *hash != cursor.shape_hash);
+                    if need_upload {
+                        let img = egui::ColorImage::from_rgba_unmultiplied(
+                            [shape.width as usize, shape.height as usize],
+                            &shape.rgba,
+                        );
+                        let handle = ui.ctx().load_texture(
+                            "remote-cursor",
+                            img,
+                            egui::TextureOptions::LINEAR,
+                        );
+                        viewer.cursor_texture = Some((cursor.shape_hash, handle));
+                    }
+                    if let Some((_, cur_tex)) = &viewer.cursor_texture {
+                        let scale_x = rect.width() / width as f32;
+                        let scale_y = rect.height() / height as f32;
+                        let pos_x =
+                            rect.min.x + (cursor.x as f32 - shape.hotspot_x as f32) * scale_x;
+                        let pos_y =
+                            rect.min.y + (cursor.y as f32 - shape.hotspot_y as f32) * scale_y;
+                        let cur_w = (shape.width as f32 * scale_x).max(shape.width as f32 / ppp);
+                        let cur_h = (shape.height as f32 * scale_y).max(shape.height as f32 / ppp);
+                        let cur_rect = egui::Rect::from_min_size(
+                            egui::pos2(pos_x, pos_y),
+                            egui::vec2(cur_w, cur_h),
+                        );
+                        if rect.intersects(cur_rect) {
+                            painter.with_clip_rect(rect).image(
+                                cur_tex.id(),
+                                cur_rect,
+                                egui::Rect::from_min_max(
+                                    egui::pos2(0.0, 0.0),
+                                    egui::pos2(1.0, 1.0),
+                                ),
+                                egui::Color32::WHITE,
+                            );
+                        }
+                    }
+                }
+                if viewer.captured && response.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::None);
+                }
+            }
         } else {
             painter.text(
                 rect.center(),
@@ -850,9 +1081,12 @@ impl eframe::App for DesktopApp {
         });
         if release {
             viewer.captured = false;
-            raw_input
-                .events
-                .retain(|event| !matches!(event, egui::Event::Key { .. } | egui::Event::Text(_) | egui::Event::Ime(_)));
+            raw_input.events.retain(|event| {
+                !matches!(
+                    event,
+                    egui::Event::Key { .. } | egui::Event::Text(_) | egui::Event::Ime(_)
+                )
+            });
             return;
         }
 
@@ -860,14 +1094,23 @@ impl eframe::App for DesktopApp {
         let mut remote = Vec::new();
         raw_input.events.retain(|event| {
             let inside = match event {
-                egui::Event::PointerMoved(pos) | egui::Event::PointerButton { pos, .. } => rect.contains(*pos),
-                egui::Event::MouseWheel { .. } => pointer.last_position().is_some_and(|pos| rect.contains(pos)),
+                egui::Event::PointerMoved(pos) | egui::Event::PointerButton { pos, .. } => {
+                    rect.contains(*pos)
+                }
+                egui::Event::MouseWheel { .. } => {
+                    pointer.last_position().is_some_and(|pos| rect.contains(pos))
+                }
                 _ => false,
             };
             let goes_remote = match event {
                 // Everything typed goes to the remote machine while input is captured.
-                egui::Event::Key { .. } | egui::Event::Text(_) | egui::Event::Ime(_) | egui::Event::PointerGone => true,
-                egui::Event::PointerMoved(_) | egui::Event::PointerButton { .. } | egui::Event::MouseWheel { .. } => inside,
+                egui::Event::Key { .. }
+                | egui::Event::Text(_)
+                | egui::Event::Ime(_)
+                | egui::Event::PointerGone => true,
+                egui::Event::PointerMoved(_)
+                | egui::Event::PointerButton { .. }
+                | egui::Event::MouseWheel { .. } => inside,
                 _ => false,
             };
             if goes_remote {
@@ -887,6 +1130,17 @@ impl eframe::App for DesktopApp {
     }
 }
 
+/// Translates low-level Windows capture disconnect codes into actionable user guidance.
+fn humanize_disconnect_reason(detail: &str) -> String {
+    if detail.contains("BitBlt") {
+        format!(
+            "{detail} —— 提示：若你刚关闭了微软远程桌面 (RDP)，Windows 会将该会话置为断开 (Disc) 状态并卸载显卡/GDI 桌面；请重新打开 RDP 并最小化（不要点关闭），或在 Windows 内双击「断开RDP切回显卡直连.bat」(tscon /dest:console) 切回 RTX 显卡物理控制台。"
+        )
+    } else {
+        detail.to_string()
+    }
+}
+
 /// Largest rectangle with `aspect` that fits in `outer`, centered.
 fn fit_aspect(outer: egui::Rect, aspect: f32) -> egui::Rect {
     let size = outer.size();
@@ -901,16 +1155,82 @@ fn fit_aspect(outer: egui::Rect, aspect: f32) -> egui::Rect {
     egui::Rect::from_center_size(outer.center(), egui::Vec2::new(width, height))
 }
 
-/// BGRA (as decoders deliver it) -> egui image. Alpha is forced opaque: screen capture leaves
-/// it undefined.
-fn bgra_to_image(mut frame: DecodedFrame) -> egui::ColorImage {
-    let pixels: Vec<egui::Color32> = frame
-        .pixels
-        .chunks_exact(4)
-        .map(|px| egui::Color32::from_rgba_premultiplied(px[2], px[1], px[0], 255))
-        .collect();
-    frame.pixels.clear();
-    egui::ColorImage::new([frame.width as usize, frame.height as usize], pixels)
+/// Snaps rectangle endpoints to exact Retina physical pixel boundaries so texels never sample
+/// across half-pixel boundaries.
+fn snap_rect_to_physical_pixels(rect: egui::Rect, ppp: f32) -> egui::Rect {
+    if ppp <= 0.0 {
+        return rect;
+    }
+    let min_x = (rect.min.x * ppp).round() / ppp;
+    let min_y = (rect.min.y * ppp).round() / ppp;
+    let max_x = (rect.max.x * ppp).round() / ppp;
+    let max_y = (rect.max.y * ppp).round() / ppp;
+    egui::Rect::from_min_max(egui::pos2(min_x, min_y), egui::pos2(max_x.max(min_x), max_y.max(min_y)))
+}
+
+/// Computes the target display rectangle for `(width, height)` inside `outer` on a Retina screen.
+fn compute_display_rect(
+    outer: egui::Rect,
+    width: u32,
+    height: u32,
+    ppp: f32,
+    mode: ScaleMode,
+) -> egui::Rect {
+    if width == 0 || height == 0 {
+        return outer;
+    }
+    let exact_pts = egui::vec2(width as f32 / ppp, height as f32 / ppp);
+    let raw = match mode {
+        ScaleMode::PixelExact1To1
+            if exact_pts.x <= outer.width() + 0.5 && exact_pts.y <= outer.height() + 0.5 =>
+        {
+            egui::Rect::from_center_size(outer.center(), exact_pts)
+        }
+        _ => fit_aspect(outer, width as f32 / height as f32),
+    };
+    snap_rect_to_physical_pixels(raw, ppp)
+}
+
+/// Selects the sharpest `egui::TextureOptions` for the physical Retina pixel ratio:
+/// - `NEAREST` at exact 1:1 or integer 2:1 physical pixels (razor-sharp lossless font stems).
+/// - Trilinear mipmapped filtering when downscaled below 0.85x (eliminates moiré/shimmer on 4K->window).
+/// - `LINEAR` for mild non-integer scaling.
+fn select_texture_options(
+    frame_size: (u32, u32),
+    image_rect: Option<egui::Rect>,
+    ppp: f32,
+    mode: ScaleMode,
+) -> egui::TextureOptions {
+    let (fw, fh) = frame_size;
+    if fw == 0 || fh == 0 {
+        return egui::TextureOptions::LINEAR;
+    }
+    let Some(rect) = image_rect else {
+        return if mode == ScaleMode::PixelExact1To1 {
+            egui::TextureOptions::NEAREST
+        } else {
+            egui::TextureOptions::LINEAR
+        };
+    };
+    let phys_w = rect.width() * ppp;
+    let phys_h = rect.height() * ppp;
+    let ratio_x = phys_w / fw as f32;
+    let ratio_y = phys_h / fh as f32;
+
+    let is_1to1 = (phys_w - fw as f32).abs() <= 1.0 && (phys_h - fh as f32).abs() <= 1.0;
+    let is_2to1 = (phys_w - (fw * 2) as f32).abs() <= 1.5 && (phys_h - (fh * 2) as f32).abs() <= 1.5;
+    if is_1to1 || is_2to1 {
+        egui::TextureOptions::NEAREST
+    } else if ratio_x < 0.85 && ratio_y < 0.85 {
+        egui::TextureOptions {
+            magnification: egui::TextureFilter::Linear,
+            minification: egui::TextureFilter::Linear,
+            wrap_mode: egui::TextureWrapMode::ClampToEdge,
+            mipmap_mode: Some(egui::TextureFilter::Linear),
+        }
+    } else {
+        egui::TextureOptions::LINEAR
+    }
 }
 
 /// egui's built-in fonts have no CJK glyphs; add the system font so Chinese labels render.
@@ -944,11 +1264,16 @@ fn install_cjk_font(ctx: &egui::Context) {
         return;
     };
     let mut fonts = egui::FontDefinitions::default();
-    fonts
-        .font_data
-        .insert("system-cjk".into(), Arc::new(egui::FontData::from_owned(bytes)));
+    fonts.font_data.insert(
+        "system-cjk".into(),
+        Arc::new(egui::FontData::from_owned(bytes)),
+    );
     for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
-        fonts.families.entry(family).or_default().push("system-cjk".into());
+        fonts
+            .families
+            .entry(family)
+            .or_default()
+            .push("system-cjk".into());
     }
     ctx.set_fonts(fonts);
 }
@@ -956,6 +1281,7 @@ fn install_cjk_font(ctx: &egui::Context) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::decode::DecodedFrame;
 
     #[test]
     fn picture_fits_inside_the_panel_and_keeps_aspect() {
@@ -971,16 +1297,35 @@ mod tests {
     }
 
     #[test]
-    fn bgra_becomes_opaque_rgba() {
-        let frame = DecodedFrame {
-            width: 2,
-            height: 1,
-            pixels: vec![1, 2, 3, 0, 10, 20, 30, 255],
-        };
-        let image = bgra_to_image(frame);
-        assert_eq!(image.resolution(), [2, 1]);
-        let raw = image.as_raw();
-        assert_eq!(&raw[0..4], &[3, 2, 1, 255]);
-        assert_eq!(&raw[4..8], &[30, 20, 10, 255]);
+    fn retina_snapping_aligns_to_physical_pixels_and_selects_nearest_at_1to1() {
+        let outer = egui::Rect::from_min_size(egui::pos2(0.3, 0.7), egui::vec2(1200.0, 800.0));
+        let rect = compute_display_rect(outer, 1920, 1080, 2.0, ScaleMode::PixelExact1To1);
+        assert!(((rect.width() * 2.0) - 1920.0).abs() < 0.01);
+        assert!(((rect.height() * 2.0) - 1080.0).abs() < 0.01);
+        assert_eq!(
+            select_texture_options((1920, 1080), Some(rect), 2.0, ScaleMode::PixelExact1To1),
+            egui::TextureOptions::NEAREST
+        );
+
+        let downscaled = compute_display_rect(
+            egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 400.0)),
+            3840,
+            2160,
+            2.0,
+            ScaleMode::FitWindow,
+        );
+        let opts = select_texture_options((3840, 2160), Some(downscaled), 2.0, ScaleMode::FitWindow);
+        assert_eq!(opts.mipmap_mode, Some(egui::TextureFilter::Linear));
+    }
+
+    #[test]
+    fn bgra_and_rgba_become_opaque_color_images() {
+        let bgra = DecodedFrame::bgra(2, 1, vec![1, 2, 3, 0, 10, 20, 30, 255]).into_ready();
+        assert_eq!(bgra.image.resolution(), [2, 1]);
+        assert_eq!(&bgra.image.as_raw()[0..4], &[3, 2, 1, 255]);
+        assert_eq!(&bgra.image.as_raw()[4..8], &[30, 20, 10, 255]);
+
+        let rgba = DecodedFrame::rgba(2, 1, vec![3, 2, 1, 255, 30, 20, 10, 255]).into_ready();
+        assert_eq!(&rgba.image.as_raw()[0..8], &[3, 2, 1, 255, 30, 20, 10, 255]);
     }
 }

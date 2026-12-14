@@ -6,6 +6,7 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 
 mod annexb;
+mod av1;
 mod config;
 mod decode;
 mod discovery;

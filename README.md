@@ -126,14 +126,14 @@ flutter run
 
 ```bash
 # macOS（需在 Mac 上编译：Apple SDK 与系统框架只存在于 macOS）
-./scripts/build-desktop-client-macos.sh     # -> target/aarch64-apple-darwin/release/prismadesk-desktop
+./scripts/build-desktop-client-macos.sh     # -> target/aarch64-apple-darwin/release/{prismadesk-desktop, PrismaDesk.app}
 ```
 
-- **运行**：`prismadesk-desktop [--connect lan:IP:21121 | 设备号]`；设置保存在 `%APPDATA%\PrismaDesk\client.json`（Windows）或 `~/Library/Application Support/PrismaDesk/client.json`（macOS）。
+- **运行**：`prismadesk-desktop [--connect lan:IP:21121 | 设备号]`（或直接打开 `PrismaDesk.app`）；设置保存在 `%APPDATA%\PrismaDesk\client.json`（Windows）或 `~/Library/Application Support/PrismaDesk/client.json`（macOS）。
 - **端口**：局域网发现 UDP `21120`（广播）；被连端的局域网直连 UDP `21121`（可在设置里修改）。同一台机器跑两个实例时用 `--config` 指定不同的配置文件和直连端口。
-- **被连（宿主）**：Windows 有 NVIDIA NVENC 时走 DXGI + NVENC 零拷贝；否则 GDI 抓屏 + 系统自带的 Media Foundation H.264 编码器（优先显卡驱动注册的硬件编码器，第一帧编不出来就自动换成微软软件编码器），`ffmpeg` 只是最后的回退。对方不宣称能解 4:4:4 时统一发 H.264 4:2:0，因为每台 Windows 都自带 H.264 解码器，而 HEVC / AV1 解码要另装扩展。macOS 走 ScreenCaptureKit + VideoToolbox（对方不宣称能解 4:4:4 时同样发 H.264 4:2:0，否则发 HEVC 4:2:0），需要在“系统设置 → 隐私与安全性”授予**屏幕录制**和**辅助功能**权限。
-- **连接（控制）**：Windows 用系统自带的 Media Foundation 解码（驱动注册的硬件解码器，或微软解码器 + D3D11VA），不需要 `ffmpeg`；只有 4:4:4、AV1 这类它解不了的流才交给 `ffmpeg`（需在 PATH 或在设置里指定路径），没有 `ffmpeg` 时也只宣称能解 4:2:0。macOS 用 VideoToolbox 硬解。
-- **当前范围**：画面 + 键鼠；不含音频、剪贴板与多屏切换，控制端显示对端主显示器。
+- **被连（宿主）**：Windows 有 NVIDIA NVENC 时走 DXGI + NVENC 零拷贝；否则 GDI 抓屏 + 系统自带的 Media Foundation H.264 编码器（优先显卡驱动注册的硬件编码器，第一帧编不出来就自动换成微软软件编码器），`ffmpeg` 只是最后的回退。对方不宣称能解 4:4:4 或 Dual-NV12 时统一发 H.264 4:2:0，因为每台 Windows 都自带 H.264 解码器，而 HEVC / AV1 解码要另装扩展。macOS 走 ScreenCaptureKit（Retina 物理像素原生捕获）+ VideoToolbox BT.709 硬件编码，需要在“系统设置 → 隐私与安全性”授予**屏幕录制**和**辅助功能**权限。
+- **连接（控制）**：Windows 用系统自带的 Media Foundation 解码（驱动注册的硬件解码器，或微软解码器 + D3D11VA），不需要 `ffmpeg`；只有 4:4:4、AV1 这类它解不了的流才交给 `ffmpeg`（需在 PATH 或在设置里指定路径），没有 `ffmpeg` 时也只宣称能解 4:2:0。**macOS (Apple Silicon)** 运行时自动探测 VideoToolbox 硬件能力，支持 **H.264 / HEVC 4:2:0、HEVC 4:4:4 RExt、HEVC 4:4:4 硬件真无损 (`ConstQP=0`)、M3/M4/M5 硬件 AV1 4:2:0 (`av1C` OBU)** 以及 **Dual-NV12 双硬解流**，通过 `CVMetalTextureCache` 零拷贝绑定 `IOSurface`（含 Apple Silicon `&8v0`/`&8v4`/`&8f0` 硬件无损压缩表面）并由 **Metal GPU 计算着色器**完成精准色彩空间（BT.709/BT.601/BT.2020 Full & Limited）与 1:1 亚像素 4:4:4 重建，支持 Retina 物理像素对齐、`1:1 像素` / `适应窗口`（含 Mipmap 抗闪烁缩放）及远端多显示器切换。
+- **当前范围**：画面（含远端多屏切换与 0ms 硬件光标通道）+ 键鼠；不含音频与剪贴板。
 
 ---
 

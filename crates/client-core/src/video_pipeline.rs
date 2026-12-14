@@ -152,6 +152,17 @@ impl TrackPipelineState {
     }
 
     fn resolve_codec_chroma(&self, format_tag: u16, substream_id: u8) -> (VideoCodec, ChromaFormat) {
+        let codec_nibble = (format_tag >> 4) & 0x0F;
+        let chroma_nibble = format_tag & 0x0F;
+        // Every encoder stamps the actual frame's codec & chroma into `format_tag`; prefer it over
+        // `ConfigureVideoTrack`, which may arrive out-of-order over UDP or reflect pre-fallback config.
+        if codec_nibble <= 2 && chroma_nibble <= 3 {
+            let (codec, mut chroma) = decode_format_tag(format_tag);
+            if substream_id == 1 {
+                chroma = ChromaFormat::Yuv444DualNv12;
+            }
+            return (codec, chroma);
+        }
         if let Some(cfg) = &self.config {
             return (cfg.codec, cfg.chroma);
         }
@@ -233,6 +244,10 @@ impl MultiTrackVideoDemuxer {
 
     pub fn active_track_ids(&self) -> Vec<u16> {
         self.tracks.keys().copied().collect()
+    }
+
+    pub fn track_config(&self, track_id: u16) -> Option<VideoTrackConfig> {
+        self.tracks.get(&track_id).and_then(|t| t.config.clone())
     }
 
     /// Processes a decrypted `VideoShardHeader` + shard payload and outputs any completed frames

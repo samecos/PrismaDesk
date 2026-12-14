@@ -198,11 +198,12 @@ fn try_nvenc_path() -> Option<(DxgiWgcCaptureBackend, GpuCapabilityProfile, *mut
 fn baseline_codec(mut cfg: NvencSessionConfig, caps: &ClientCaps) -> NvencSessionConfig {
     if !caps.supports_hevc_444_hw
         && !caps.supports_av1_444_hw
+        && !caps.supports_dual_nv12_shader
         && cfg.codec != VideoCodec::H264
     {
         warn!(
             negotiated = ?cfg.codec,
-            "client cannot decode 4:4:4; sending H.264 4:2:0 so it needs no extra decoder"
+            "client cannot decode 4:4:4 or Dual-NV12; sending H.264 4:2:0 so it needs no extra decoder"
         );
         cfg.codec = VideoCodec::H264;
         cfg.chroma = ChromaFormat::Yuv420;
@@ -254,29 +255,32 @@ impl HostBackend for WinBackend {
                     max_bitrate_kbps,
                 );
                 let cfg = baseline_codec(cfg, &caps);
-                let profile = TrackProfile {
-                    codec: cfg.codec,
-                    chroma: cfg.chroma,
-                    bit_depth: cfg.bit_depth,
-                    quality_mode: cfg.quality_mode,
-                    width: cfg.width,
-                    height: cfg.height,
-                    target_fps: cfg.target_fps,
-                    max_bitrate_kbps: cfg.max_bitrate_kbps,
-                    intra_refresh: cfg.intra_refresh,
-                };
-                match self.tracks.get_mut(&display_id) {
+                let actual = match self.tracks.get_mut(&display_id) {
                     Some(Track::Nvenc(encoder)) => {
                         encoder.reconfigure(cfg).map_err(|e| format!("NVENC reconfigure: {e}"))?;
+                        encoder.config().clone()
                     }
                     _ => {
                         let encoder = create_best_encoder(cfg, self.d3d11_device);
                         if !encoder.is_hardware() {
                             return Err("NVENC 硬件编码器创建失败".into());
                         }
+                        let active = encoder.config().clone();
                         self.tracks.insert(display_id, Track::Nvenc(encoder));
+                        active
                     }
-                }
+                };
+                let profile = TrackProfile {
+                    codec: actual.codec,
+                    chroma: actual.chroma,
+                    bit_depth: actual.bit_depth,
+                    quality_mode: actual.quality_mode,
+                    width: actual.width,
+                    height: actual.height,
+                    target_fps: actual.target_fps,
+                    max_bitrate_kbps: actual.max_bitrate_kbps,
+                    intra_refresh: actual.intra_refresh,
+                };
                 Ok(profile)
             }
             Capture::Gdi(_) => {
@@ -390,10 +394,15 @@ impl HostBackend for WinBackend {
     }
 
     fn invalidate_reference(&mut self, display_id: u32, damaged_frame_id: u32, last_good_frame_id: u32) {
+        if last_good_frame_id == 0 {
+            self.force_keyframe.insert(display_id);
+            return;
+        }
         match self.tracks.get_mut(&display_id) {
             Some(Track::Nvenc(encoder)) => {
                 if let Err(err) = encoder.invalidate_reference_frames(damaged_frame_id, last_good_frame_id) {
                     warn!("NVENC reference invalidation failed: {err}");
+                    self.force_keyframe.insert(display_id);
                 }
             }
             // A software encoder cannot drop a reference; the next frame after a restart is an IDR.
@@ -442,6 +451,10 @@ const SM_YVIRTUALSCREEN: i32 = 77;
 const SM_CXVIRTUALSCREEN: i32 = 78;
 const SM_CYVIRTUALSCREEN: i32 = 79;
 const SRCCOPY: u32 = 0x00CC_0020;
+const CAPTUREBLT: u32 = 0x4000_0000;
+const DESKTOP_SWITCHDESKTOP: u32 = 0x0100;
+const GENERIC_ALL: u32 = 0x1000_0000;
+const SM_REMOTESESSION: i32 = 0x1000;
 const BI_RGB: u32 = 0;
 const DIB_RGB_COLORS: u32 = 0;
 /// `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2`: capture and inject in physical pixels.
@@ -453,6 +466,9 @@ unsafe extern "system" {
     fn ReleaseDC(hwnd: *mut c_void, hdc: *mut c_void) -> i32;
     fn GetSystemMetrics(index: i32) -> i32;
     fn SetProcessDpiAwarenessContext(value: isize) -> i32;
+    fn OpenInputDesktop(flags: u32, inherit: i32, desired_access: u32) -> *mut c_void;
+    fn SetThreadDesktop(desktop: *mut c_void) -> i32;
+    fn CloseDesktop(desktop: *mut c_void) -> i32;
 }
 
 #[link(name = "gdi32")]
@@ -580,7 +596,7 @@ impl GdiCapture {
     }
 
     fn capture(&mut self) -> Result<&[u8], String> {
-        let ok = unsafe {
+        let mut ok = unsafe {
             BitBlt(
                 self.mem_dc,
                 0,
@@ -590,11 +606,45 @@ impl GdiCapture {
                 self.screen_dc,
                 self.origin_x,
                 self.origin_y,
-                SRCCOPY,
+                SRCCOPY | CAPTUREBLT,
             )
         };
         if ok == 0 {
-            return Err("BitBlt 失败".into());
+            // Re-bind the active input desktop and refresh `screen_dc` in case a desktop transition
+            // (UAC, lock/unlock, or `tscon` console reattach) invalidated the cached HDC.
+            unsafe {
+                let desk = OpenInputDesktop(0, 0, GENERIC_ALL | DESKTOP_SWITCHDESKTOP);
+                if desk.is_null() {
+                    let is_rdp = GetSystemMetrics(SM_REMOTESESSION) != 0;
+                    return Err(if is_rdp {
+                        "BitBlt 失败：当前 Windows 远程桌面 (RDP) 会话已断开（Disc 无桌面状态），请保持 RDP 最小化，或以管理员运行 tscon 切回物理显卡控制台".into()
+                    } else {
+                        "BitBlt 失败：当前桌面不可访问（可能处于断开的 RDP 会话、UAC 弹窗或系统锁屏界面）".into()
+                    });
+                }
+                let _ = SetThreadDesktop(desk);
+                let _ = CloseDesktop(desk);
+                if !self.screen_dc.is_null() {
+                    ReleaseDC(ptr::null_mut(), self.screen_dc);
+                }
+                self.screen_dc = GetDC(ptr::null_mut());
+                if !self.screen_dc.is_null() {
+                    ok = BitBlt(
+                        self.mem_dc,
+                        0,
+                        0,
+                        self.width,
+                        self.height,
+                        self.screen_dc,
+                        self.origin_x,
+                        self.origin_y,
+                        SRCCOPY | CAPTUREBLT,
+                    );
+                }
+            }
+        }
+        if ok == 0 {
+            return Err("BitBlt 失败：当前 Windows 会话无活动桌面（若刚关闭了微软远程桌面 RDP，会话会进入 Disc 状态卸载显示表面；请执行 scripts\\disconnect-rdp-to-console.bat 切回物理控制台）".into());
         }
         let len = self.width as usize * self.height as usize * 4;
         // SAFETY: the DIB section owns `len` bytes that stay mapped until the bitmap is deleted.

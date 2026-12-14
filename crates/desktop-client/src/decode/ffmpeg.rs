@@ -1,9 +1,9 @@
-//! FFmpeg subprocess decoder: Annex-B bitstream in, raw BGRA frames out.
+//! FFmpeg subprocess decoder: Annex-B H.264/HEVC or low-overhead AV1 OBU in, raw RGBA8 out.
 //!
 //! Decoding stays off the network callback: a writer thread feeds encoded frames to `ffmpeg`'s
-//! stdin and a reader thread turns its stdout into decoded pictures. Encoded frames are never
-//! dropped, so the reference chain stays intact; when the decoder is slower than the network the
-//! queue (and the latency) grows.
+//! stdin and a reader thread turns its stdout into decoded pictures. Output is produced directly
+//! as `RGBA8` using full-chroma accurate `swscale` flags so 4:4:4 chroma precision is preserved
+//! and no main-thread `BGRA -> RGBA` swizzle is required.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -17,9 +17,10 @@ use prismadesk_proto::VideoCodec;
 use tracing::{info, warn};
 
 use super::{DecodedFrame, FrameSlot, RECV_POLL};
+use crate::av1;
 use crate::viewer::EncodedChunk;
 
-/// One running `ffmpeg` process: raw bitstream on stdin, raw BGRA frames on stdout.
+/// One running `ffmpeg` process: raw bitstream on stdin, raw RGBA8 frames on stdout.
 struct Running {
     child: Child,
     stdin: ChildStdin,
@@ -29,27 +30,32 @@ struct Running {
 }
 
 impl Running {
-    /// Starts FFmpeg on a keyframe and writes it twice.
-    ///
-    /// FFmpeg's stream probe does not stop on its own for a live bitstream: by default it waits
-    /// for 5 MB or 5 s of stream time. It does stop once it has read `probesize` bytes, and it
-    /// needs two frames to fill in the stream parameters. The keyframe is therefore written
-    /// twice (the probe size is set to exactly those two copies), so the picture appears at once
-    /// even when the remote screen is static and no second frame follows for seconds.
-    fn spawn(ffmpeg: &Path, first: &EncodedChunk, slot: &Arc<FrameSlot>) -> std::io::Result<Self> {
+    /// Starts FFmpeg on a keyframe and writes the sanitized frame twice so stream probing finishes
+    /// immediately even when the remote desktop is static.
+    fn spawn(
+        ffmpeg: &Path,
+        first: &EncodedChunk,
+        first_bytes: &[u8],
+        slot: &Arc<FrameSlot>,
+    ) -> std::io::Result<Self> {
         let demuxer = match first.codec {
             VideoCodec::Hevc => "hevc",
             VideoCodec::Av1 => "av1",
             VideoCodec::H264 => "h264",
         };
-        let probe_size = first.bitstream.len() * 2 + 1;
-        let filter = format!("scale={}:{},format=bgra", first.width, first.height);
+        let probe_size = first_bytes.len() * 2 + 1;
+        let filter = format!(
+            "scale={}:{}:flags=lanczos+accurate_rnd+full_chroma_int+full_chroma_inp,format=rgba",
+            first.width, first.height
+        );
         let mut child = Command::new(ffmpeg)
             .args([
                 "-hide_banner",
                 "-loglevel",
                 "error",
                 "-nostats",
+                "-fflags",
+                "nobuffer",
                 "-f",
                 demuxer,
                 "-framerate",
@@ -78,13 +84,19 @@ impl Running {
         let mut stdout = child.stdout.take().expect("stdout is piped");
 
         let written = stdin
-            .write_all(&first.bitstream)
-            .and_then(|()| stdin.write_all(&first.bitstream));
+            .write_all(first_bytes)
+            .and_then(|()| stdin.write_all(first_bytes));
         if let Err(err) = written {
             let _ = child.kill();
             let _ = child.wait();
             return Err(err);
         }
+
+        slot.set_decoder_info(
+            format!("FFmpeg ({:?} {:?})", first.codec, first.chroma),
+            false,
+            "RGBA8",
+        );
 
         let (width, height) = (first.width, first.height);
         let frame_bytes = width as usize * height as usize * 4;
@@ -93,21 +105,24 @@ impl Running {
             .name("prisma-ffmpeg-reader".into())
             .spawn(move || {
                 let started = Instant::now();
-                let mut first = true;
+                let mut first_out = true;
                 loop {
+                    let read_started = Instant::now();
                     let mut pixels = vec![0u8; frame_bytes];
                     if stdout.read_exact(&mut pixels).is_err() {
                         break;
                     }
-                    if first {
-                        info!(width, height, startup_ms = started.elapsed().as_millis() as u64, "first frame decoded");
-                        first = false;
+                    if first_out {
+                        info!(
+                            width,
+                            height,
+                            startup_ms = started.elapsed().as_millis() as u64,
+                            "first frame decoded by FFmpeg"
+                        );
+                        first_out = false;
                     }
-                    slot.publish(DecodedFrame {
-                        width,
-                        height,
-                        pixels,
-                    });
+                    slot.record_decode_us(read_started.elapsed().as_micros() as u32);
+                    slot.publish(DecodedFrame::rgba(width, height, pixels));
                 }
             })?;
 
@@ -125,14 +140,14 @@ impl Running {
     }
 
     fn shutdown(mut self) {
-        // Closing stdin lets FFmpeg decode what it has and exit on its own; killing it instead
-        // makes it report a broken output pipe on stderr. Kill only if it does not finish.
         drop(self.stdin);
         let deadline = Instant::now() + Duration::from_millis(300);
         loop {
             match self.child.try_wait() {
                 Ok(Some(_)) => return,
-                Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
                 _ => break,
             }
         }
@@ -146,18 +161,32 @@ struct Session {
     ffmpeg: PathBuf,
     slot: Arc<FrameSlot>,
     running: Option<Running>,
+    av1_scratch: Vec<u8>,
 }
 
 impl Session {
     /// Feeds one encoded frame. Returns false when FFmpeg cannot be started at all.
     fn feed(&mut self, chunk: EncodedChunk) -> bool {
-        if !starts_with_start_code(&chunk.bitstream) {
-            warn!(frame_bytes = chunk.bitstream.len(), "skipping frame: bitstream is not Annex-B");
-            return true;
-        }
+        let payload: &[u8] = if chunk.codec == VideoCodec::Av1 {
+            if !av1::sanitize_stream_for_ffmpeg(&chunk.bitstream, &mut self.av1_scratch) {
+                warn!(
+                    frame_bytes = chunk.bitstream.len(),
+                    "skipping AV1 frame: bitstream is not valid low-overhead OBU"
+                );
+                return true;
+            }
+            &self.av1_scratch
+        } else {
+            if !starts_with_start_code(&chunk.bitstream) {
+                warn!(
+                    frame_bytes = chunk.bitstream.len(),
+                    "skipping frame: bitstream is not Annex-B"
+                );
+                return true;
+            }
+            &chunk.bitstream
+        };
 
-        // A new size or codec needs a new FFmpeg process, and a decoder can only start on a
-        // keyframe (parameter sets are repeated on every IDR).
         if self.running.as_ref().is_some_and(|r| !r.matches(&chunk))
             && let Some(previous) = self.running.take()
         {
@@ -165,10 +194,20 @@ impl Session {
         }
 
         let Some(decoder) = self.running.as_mut() else {
-            if chunk.is_keyframe {
-                match Running::spawn(&self.ffmpeg, &chunk, &self.slot) {
+            let can_start = chunk.is_keyframe
+                || chunk.is_intra_refresh
+                || (chunk.codec == VideoCodec::Av1
+                    && av1::parse_sequence_header(payload).is_some());
+            if can_start {
+                match Running::spawn(&self.ffmpeg, &chunk, payload, &self.slot) {
                     Ok(started) => {
-                        info!(width = chunk.width, height = chunk.height, codec = ?chunk.codec, "ffmpeg decoder started on keyframe");
+                        info!(
+                            width = chunk.width,
+                            height = chunk.height,
+                            codec = ?chunk.codec,
+                            chroma = ?chunk.chroma,
+                            "ffmpeg decoder started"
+                        );
                         self.running = Some(started);
                     }
                     Err(err) => {
@@ -181,7 +220,7 @@ impl Session {
             return true;
         };
 
-        if let Err(err) = decoder.stdin.write_all(&chunk.bitstream) {
+        if let Err(err) = decoder.stdin.write_all(payload) {
             warn!("ffmpeg closed its input ({err}); waiting for the next keyframe");
             if let Some(decoder) = self.running.take() {
                 decoder.shutdown();
@@ -199,8 +238,7 @@ impl Drop for Session {
     }
 }
 
-/// Feeds encoded frames to FFmpeg until the channel closes or stop is set. primed is a frame that
-/// was already taken from the channel by another decoder (used when switching over to FFmpeg).
+/// Feeds encoded frames to FFmpeg until the channel closes or stop is set.
 pub fn run(
     rx: Receiver<EncodedChunk>,
     slot: Arc<FrameSlot>,
@@ -216,6 +254,7 @@ pub fn run(
         ffmpeg,
         slot,
         running: None,
+        av1_scratch: Vec::new(),
     };
     if let Some(first) = primed
         && !session.feed(first)
@@ -254,10 +293,14 @@ mod tests {
 
     fn chunk_with_codec(width: u32, height: u32, is_keyframe: bool, codec: VideoCodec) -> EncodedChunk {
         EncodedChunk {
+            track_id: 1,
+            frame_id: 1,
             bitstream: Bytes::from_static(&[0, 0, 0, 1, 0x40, 0x01]),
+            aux_chroma_bitstream: None,
             width,
             height,
             is_keyframe,
+            is_intra_refresh: false,
             codec,
             chroma: ChromaFormat::Yuv420,
         }
@@ -273,6 +316,20 @@ mod tests {
         assert!(starts_with_start_code(&[0, 0, 1, 0x40]));
         assert!(!starts_with_start_code(&[0, 0, 0, 2, 0x40]));
         assert!(!starts_with_start_code(&[]));
+    }
+
+    #[test]
+    fn av1_low_overhead_obus_are_accepted_while_annex_b_check_only_applies_to_nal_codecs() {
+        let av1_packet = [
+            0x12, 0x00, // OBU_TEMPORAL_DELIMITER
+            0x0a, 0x0b, 0x02, 0x00, 0x00, 0x05, 0x61, 0xe7, 0xfd, 0xe0, 0x17, 0xc0, 0x02, // SEQ_HDR
+            0x32, 0x02, 0xaa, 0xbb, // OBU_FRAME
+            0x00, 0x00, 0x00, // trailing FEC zero padding
+        ];
+        assert!(!starts_with_start_code(&av1_packet));
+        let mut clean = Vec::new();
+        assert!(av1::sanitize_stream_for_ffmpeg(&av1_packet, &mut clean));
+        assert_eq!(clean.len(), av1_packet.len() - 3);
     }
 
     #[test]

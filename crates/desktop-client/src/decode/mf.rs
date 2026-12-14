@@ -431,11 +431,7 @@ impl MfDecoder {
             }
             _ => unsafe { self.read_system_memory(&buffer, &mut pixels) }?,
         };
-        slot.publish(DecodedFrame {
-            width,
-            height,
-            pixels,
-        });
+        slot.publish(DecodedFrame::bgra(width, height, pixels));
         #[cfg(test)]
         {
             self.published += 1;
@@ -877,10 +873,14 @@ mod tests {
     /// (staging copy, pitch, chroma plane offset) reproduces a known picture.
     fn chunk(bitstream: &[u8], is_keyframe: bool, chroma: ChromaFormat) -> EncodedChunk {
         EncodedChunk {
+            track_id: 1,
+            frame_id: 1,
             bitstream: bytes::Bytes::copy_from_slice(bitstream),
+            aux_chroma_bitstream: None,
             width: 640,
             height: 360,
             is_keyframe,
+            is_intra_refresh: false,
             codec: VideoCodec::H264,
             chroma,
         }
@@ -923,10 +923,14 @@ mod tests {
         for _ in 0..40 {
             for frame in encoder.encode(&source).expect("encode") {
                 chunks.push(EncodedChunk {
+                    track_id: 1,
+                    frame_id: chunks.len() as u32 + 1,
                     bitstream: frame.bitstream,
+                    aux_chroma_bitstream: None,
                     width,
                     height,
                     is_keyframe: frame.is_keyframe,
+                    is_intra_refresh: false,
                     codec: VideoCodec::H264,
                     chroma: ChromaFormat::Yuv420,
                 });

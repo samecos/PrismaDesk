@@ -25,16 +25,20 @@ use objc2_core_foundation::{
     CFBoolean, CFDictionary, CFNumber, CFNumberType, CFRetained, CFString, CFType, CGPoint, CGRect,
 };
 use objc2_core_graphics::{
-    CGDirectDisplayID, CGDisplayBounds, CGDisplayPixelsHigh, CGDisplayPixelsWide, CGEvent,
-    CGEventFlags, CGEventTapLocation, CGEventType, CGKeyCode, CGMouseButton, CGMainDisplayID,
-    CGScrollEventUnit,
+    CGDirectDisplayID, CGDisplayBounds, CGDisplayCopyDisplayMode, CGDisplayMode, CGDisplayPixelsHigh,
+    CGDisplayPixelsWide, CGEvent, CGEventFlags, CGEventTapLocation, CGEventType, CGKeyCode,
+    CGMainDisplayID, CGMouseButton, CGScrollEventUnit,
 };
 use objc2_core_media::{
     CMFormatDescription, CMSampleBuffer, CMTime, CMVideoFormatDescriptionGetH264ParameterSetAtIndex,
     CMVideoFormatDescriptionGetHEVCParameterSetAtIndex, kCMVideoCodecType_H264,
     kCMVideoCodecType_HEVC,
 };
-use objc2_core_video::{CVImageBuffer, kCVPixelFormatType_32BGRA};
+use objc2_core_video::{
+    CVImageBuffer, kCVImageBufferColorPrimaries_ITU_R_709_2,
+    kCVImageBufferTransferFunction_ITU_R_709_2, kCVImageBufferYCbCrMatrix_ITU_R_709_2,
+    kCVPixelFormatType_32BGRA,
+};
 use objc2_foundation::{NSArray, NSError};
 use objc2_screen_capture_kit::{
     SCContentFilter, SCDisplay, SCShareableContent, SCStream, SCStreamConfiguration, SCStreamDelegate,
@@ -43,9 +47,11 @@ use objc2_screen_capture_kit::{
 use objc2_video_toolbox::{
     VTCompressionSession, VTEncodeInfoFlags, VTSessionSetProperty,
     kVTCompressionPropertyKey_AllowFrameReordering, kVTCompressionPropertyKey_AverageBitRate,
-    kVTCompressionPropertyKey_ExpectedFrameRate, kVTCompressionPropertyKey_MaxKeyFrameInterval,
-    kVTCompressionPropertyKey_ProfileLevel, kVTCompressionPropertyKey_RealTime,
-    kVTEncodeFrameOptionKey_ForceKeyFrame, kVTProfileLevel_HEVC_Main_AutoLevel,
+    kVTCompressionPropertyKey_ColorPrimaries, kVTCompressionPropertyKey_ExpectedFrameRate,
+    kVTCompressionPropertyKey_MaxKeyFrameInterval, kVTCompressionPropertyKey_ProfileLevel,
+    kVTCompressionPropertyKey_RealTime, kVTCompressionPropertyKey_TransferFunction,
+    kVTCompressionPropertyKey_YCbCrMatrix, kVTEncodeFrameOptionKey_ForceKeyFrame,
+    kVTProfileLevel_HEVC_Main_AutoLevel,
 };
 use prismadesk_proto::{
     ChromaFormat, ColorBitDepth, DisplayDescriptor, DisplayTopology, EncodeQualityMode, InputEvent,
@@ -65,6 +71,7 @@ struct DisplayInfo {
     bounds: CGRect,
     width: u32,
     height: u32,
+    refresh_hz: u16,
     scale_percent: u16,
     sc_display: Retained<SCDisplay>,
 }
@@ -251,6 +258,21 @@ impl VtEncoder {
                 &session,
                 kVTCompressionPropertyKey_MaxKeyFrameInterval,
                 fps as i32 * 2,
+            );
+            let _ = VTSessionSetProperty(
+                &session,
+                kVTCompressionPropertyKey_ColorPrimaries,
+                Some(kCVImageBufferColorPrimaries_ITU_R_709_2.as_ref()),
+            );
+            let _ = VTSessionSetProperty(
+                &session,
+                kVTCompressionPropertyKey_TransferFunction,
+                Some(kCVImageBufferTransferFunction_ITU_R_709_2.as_ref()),
+            );
+            let _ = VTSessionSetProperty(
+                &session,
+                kVTCompressionPropertyKey_YCbCrMatrix,
+                Some(kCVImageBufferYCbCrMatrix_ITU_R_709_2.as_ref()),
             );
         }
         Ok(Self { session, ctx, frames })
@@ -489,9 +511,22 @@ impl MacBackend {
             let sc_display = sc_displays.objectAtIndex(index);
             let id = unsafe { sc_display.displayID() };
             let bounds = CGDisplayBounds(id);
-            // HEVC 4:2:0 needs even dimensions.
-            let width = (CGDisplayPixelsWide(id) as u32) & !1;
-            let height = (CGDisplayPixelsHigh(id) as u32) & !1;
+            let (raw_w, raw_h, refresh_hz) = match CGDisplayCopyDisplayMode(id) {
+                Some(mode) => {
+                    let pw = CGDisplayMode::pixel_width(Some(&mode)) as u32;
+                    let ph = CGDisplayMode::pixel_height(Some(&mode)) as u32;
+                    let hz = CGDisplayMode::refresh_rate(Some(&mode)).round() as u16;
+                    (
+                        if pw >= 16 { pw } else { CGDisplayPixelsWide(id) as u32 },
+                        if ph >= 16 { ph } else { CGDisplayPixelsHigh(id) as u32 },
+                        if hz >= 30 { hz } else { 60 },
+                    )
+                }
+                None => (CGDisplayPixelsWide(id) as u32, CGDisplayPixelsHigh(id) as u32, 60),
+            };
+            // HEVC / H.264 4:2:0 needs even dimensions.
+            let width = raw_w & !1;
+            let height = raw_h & !1;
             if width < 16 || height < 16 {
                 continue;
             }
@@ -503,6 +538,7 @@ impl MacBackend {
                 bounds,
                 width,
                 height,
+                refresh_hz,
                 scale_percent,
                 sc_display,
             });
@@ -525,7 +561,7 @@ impl MacBackend {
                     desktop_y: d.bounds.origin.y.round() as i32,
                     width: d.width,
                     height: d.height,
-                    refresh_hz: 60,
+                    refresh_hz: d.refresh_hz,
                     dpi_scale_percent: d.scale_percent,
                     hdr_enabled: false,
                 })
@@ -636,7 +672,10 @@ impl HostBackend for MacBackend {
         let fps = target_fps.clamp(15, 120);
         // A client that cannot decode native 4:4:4 gets H.264 4:2:0: a Windows client without
         // ffmpeg has no HEVC decoder unless a store extension is installed.
-        let codec = if caps.supports_hevc_444_hw || caps.supports_av1_444_hw {
+        let codec = if caps.supports_hevc_444_hw
+            || caps.supports_av1_444_hw
+            || caps.supports_dual_nv12_shader
+        {
             VideoCodec::Hevc
         } else {
             VideoCodec::H264

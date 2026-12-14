@@ -16,32 +16,43 @@
 //! Scope: one display, video plus mouse and keyboard forwarding. No cursor overlay, no audio,
 //! no IME text. Ctrl+Shift+Q (or the close button) quits; every other key goes to the host.
 
-#[cfg(not(windows))]
-compile_error!("prismadesk-client-viewer currently requires Windows (Win32 GDI window)");
-
+#[cfg_attr(not(windows), allow(dead_code))]
 mod decoder;
+#[cfg(windows)]
 mod window;
 
-use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
-use std::sync::mpsc;
-use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("prismadesk-viewer requires Windows (Win32 GDI window); use prismadesk-desktop on macOS.");
+    std::process::exit(1);
+}
 
-use anyhow::{Context, Result, anyhow};
-use clap::Parser;
-use prismadesk_client_core::{
-    AssembledVideoFrame, ClientCodecCapabilitiesSpec, ClientSession, ConnectOptions,
-    SeamlessStateStore, SessionCallbacks, SessionConnectionState,
-};
-use prismadesk_net::DeviceIdentity;
-use prismadesk_proto::{InputEvent, RelayNodeConfig, ServerClusterConfig, SessionViewMode};
-use tracing::{info, warn};
-use tracing_subscriber::EnvFilter;
+#[cfg(windows)]
+use win_app::main;
 
-use crate::decoder::{Counters, FrameSlot, VideoChunk};
-use crate::window::{InputSink, ViewerWindow};
+#[cfg(windows)]
+mod win_app {
+    use super::{decoder, window};
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+    use std::sync::mpsc;
+    use std::thread::JoinHandle;
+    use std::time::{Duration, Instant};
+
+    use anyhow::{Context, Result, anyhow};
+    use clap::Parser;
+    use prismadesk_client_core::{
+        AssembledVideoFrame, ClientCodecCapabilitiesSpec, ClientSession, ConnectOptions,
+        SeamlessStateStore, SessionCallbacks, SessionConnectionState,
+    };
+    use prismadesk_net::DeviceIdentity;
+    use prismadesk_proto::{InputEvent, RelayNodeConfig, ServerClusterConfig, SessionViewMode};
+    use tracing::{info, warn};
+    use tracing_subscriber::EnvFilter;
+
+    use crate::decoder::{Counters, FrameSlot, VideoChunk};
+    use crate::window::{InputSink, ViewerWindow};
 
 /// Warn when the decoder falls this many encoded frames behind the network.
 const QUEUE_WARN_DEPTH: u64 = 120;
@@ -244,7 +255,7 @@ fn spawn_stats(
         .context("spawn stats thread")
 }
 
-fn main() -> Result<()> {
+pub(super) fn main() -> Result<()> {
     let args = Args::parse();
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -386,4 +397,5 @@ fn main() -> Result<()> {
         "viewer stopped"
     );
     result
+}
 }

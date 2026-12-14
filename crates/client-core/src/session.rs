@@ -249,6 +249,7 @@ enum OutboundSessionCmd {
 /// and Seamless RemoteApp window tree synchronization.
 pub struct ClientSession {
     transport: Arc<HybridSessionTransport>,
+    demuxer: Arc<Mutex<MultiTrackVideoDemuxer>>,
     stats: Arc<RwLock<SessionStats>>,
     seamless: Arc<SeamlessStateStore>,
     topology: Arc<RwLock<Option<DisplayTopology>>>,
@@ -713,6 +714,7 @@ impl ClientSession {
         let rx_tx_cmd = tx_cmd.clone();
 
         let inbound_task = tokio::spawn(async move {
+            let mut burst_count: u8 = 0;
             while rx_running.load(Ordering::Relaxed) {
                 match rx_transport.recv_event().await {
                     Ok(InboundMediaEvent::VideoShard {
@@ -792,8 +794,13 @@ impl ClientSession {
                         }
                     }
                 }
-                // A video burst must not starve the outbound/control tasks on this worker.
-                tokio::task::yield_now().await;
+                // Drain video bursts swiftly out of the kernel UDP socket buffer while still
+                // yielding periodically so outbound/control tasks on the same worker stay responsive.
+                burst_count = burst_count.wrapping_add(1);
+                if burst_count >= 64 {
+                    burst_count = 0;
+                    tokio::task::yield_now().await;
+                }
             }
         });
 
@@ -853,6 +860,7 @@ impl ClientSession {
 
         let session = Arc::new(Self {
             transport,
+            demuxer,
             stats,
             seamless,
             topology,
@@ -986,6 +994,10 @@ impl ClientSession {
 
     pub fn topology(&self) -> Option<DisplayTopology> {
         self.topology.read().clone()
+    }
+
+    pub fn track_config(&self, track_id: u16) -> Option<prismadesk_proto::VideoTrackConfig> {
+        self.demuxer.lock().track_config(track_id)
     }
 
     pub fn seamless_store(&self) -> &Arc<SeamlessStateStore> {

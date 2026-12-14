@@ -45,13 +45,14 @@ windows = { version = "0.58", features = [
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", features = ["NSArray", "NSError", "NSEnumerator"] }
-objc2-core-foundation = { version = "0.3", features = ["CFNumber", "CFString", "CFDictionary", "CFArray", "CFCGTypes"] }
+objc2-foundation = { version = "0.3", features = ["NSArray", "NSError", "NSEnumerator", "NSString"] }
+objc2-core-foundation = { version = "0.3", features = ["CFNumber", "CFString", "CFDictionary", "CFArray", "CFData", "CFCGTypes"] }
 objc2-core-media = { version = "0.3", features = ["CMSampleBuffer", "CMBlockBuffer", "CMFormatDescription", "CMTime", "CMBase"] }
-objc2-core-video = { version = "0.3", features = ["CVPixelBuffer", "CVImageBuffer", "CVBuffer", "CVReturn", "CVBase"] }
+objc2-core-video = { version = "0.3", features = ["CVPixelBuffer", "CVPixelBufferIOSurface", "CVPixelFormatDescription", "CVImageBuffer", "CVBuffer", "CVReturn", "CVBase", "CVMetalTexture", "CVMetalTextureCache", "objc2-metal"] }
 objc2-core-graphics = { version = "0.3", features = ["CGEvent", "CGEventTypes", "CGEventSource", "CGDirectDisplay", "CGError", "CGRemoteOperation", "CGGeometry"] }
 objc2-screen-capture-kit = { version = "0.3", features = ["SCShareableContent", "SCStream", "objc2-core-media", "dispatch2", "block2", "objc2-core-graphics", "objc2-core-foundation"] }
-objc2-video-toolbox = { version = "0.3", features = ["VTCompressionSession", "VTDecompressionSession", "VTCompressionProperties", "VTSession", "VTErrors"] }
+objc2-video-toolbox = { version = "0.3", features = ["VTCompressionSession", "VTDecompressionSession", "VTCompressionProperties", "VTDecompressionProperties", "VTProfessionalVideoWorkflow", "VTUtilities", "VTSession", "VTErrors"] }
+objc2-metal = "0.3"
 block2 = "0.6"
 dispatch2 = "0.3"
 

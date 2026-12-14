@@ -75,8 +75,20 @@ pub struct HybridSessionTransport {
 }
 
 impl HybridSessionTransport {
-    /// Creates a dual-stack / high-buffer UDP socket optimized for 4K 120fps 4:4:4 streaming (8MB socket buffers).
+    /// Creates a dual-stack / high-buffer UDP socket optimized for 4K 120fps 4:4:4 streaming.
+    ///
+    /// macOS caps `SO_RCVBUF` / `SO_SNDBUF` below `kern.ipc.maxsockbuf` (typically ~7.1 MiB out of
+    /// 8 MiB after mbuf overhead) and rejects larger values with `ENOBUFS`, leaving the socket at
+    /// the tiny default buffer if we only try 8 MiB once. Try a descending ladder instead.
     pub fn bind_high_throughput_udp(bind_addr: SocketAddr) -> Result<UdpSocket, NetError> {
+        const BUFFER_CANDIDATES: [usize; 6] = [
+            8 * 1024 * 1024,
+            7 * 1024 * 1024,
+            6 * 1024 * 1024,
+            4 * 1024 * 1024,
+            2 * 1024 * 1024,
+            1024 * 1024,
+        ];
         let domain = if bind_addr.is_ipv6() {
             Domain::IPV6
         } else {
@@ -84,8 +96,16 @@ impl HybridSessionTransport {
         };
         let sock = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
         let _ = sock.set_reuse_address(true);
-        let _ = sock.set_recv_buffer_size(8 * 1024 * 1024);
-        let _ = sock.set_send_buffer_size(8 * 1024 * 1024);
+        for size in BUFFER_CANDIDATES {
+            if sock.set_recv_buffer_size(size).is_ok() {
+                break;
+            }
+        }
+        for size in BUFFER_CANDIDATES {
+            if sock.set_send_buffer_size(size).is_ok() {
+                break;
+            }
+        }
         sock.set_nonblocking(true)?;
         sock.bind(&bind_addr.into())?;
         Ok(UdpSocket::from_std(sock.into())?)
