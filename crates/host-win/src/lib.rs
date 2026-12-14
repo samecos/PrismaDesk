@@ -556,8 +556,8 @@ mod tests {
                 },
             ))
             .expect("negotiate dual nv12");
-        assert!(engine.encoder().config().dual_nv12_mode);
-        assert_eq!(engine.encoder().config().chroma, ChromaFormat::Yuv444DualNv12);
+        assert!(engine.track_encoder(1).expect("track 1").config().dual_nv12_mode);
+        assert_eq!(engine.track_encoder(1).expect("track 1").config().chroma, ChromaFormat::Yuv444DualNv12);
 
         // 3. Produce tick 1 -> must emit cursor WITH bitmap + shards for BOTH substream 0 and substream 1!
         let tick1 = engine.produce_media_tick().expect("tick 1");
@@ -617,7 +617,7 @@ mod tests {
             ))
             .expect("invalidate ref frame");
         assert_eq!(
-            engine.encoder().last_invalidation(),
+            engine.track_encoder(1).expect("track 1").last_invalidation(),
             Some(ReferenceInvalidationRecord {
                 damaged_frame_id: target_frame,
                 last_good_frame_id: 0,
@@ -1351,5 +1351,241 @@ mod tests {
                 "hardware lossless 4:4:4 must round-trip within 8-bit YUV rounding, got {psnr709:.2} dB / max {max709}"
             );
         }
+
+        /// Every DXGI output must become its own hardware-encoded track.
+        #[test]
+        #[ignore = "requires an NVIDIA GPU with NVENC"]
+        fn nvenc_hardware_multi_track_encodes_every_output() {
+            use crate::audio_wasapi::{AudioCaptureConfig, VirtualSilentAudioCapturer};
+            use crate::capture_dxgi_wgc::FrameCaptureBackend;
+            use crate::session_runner::{HostConfig, HostSessionEngine};
+            use prismadesk_proto::{ControlMessage, SessionViewMode};
+
+            let backend = DxgiWgcCaptureBackend::new(0).expect("D3D11 device");
+            let topo = backend.enumerate_displays().expect("topology");
+            let outputs = topo.displays.len();
+            assert!(outputs >= 1, "at least one DXGI output is required");
+            let device_ptr = backend.d3d11_device().as_raw();
+            let gpu =
+                GpuCapabilityProfile::detect_from_adapter_name(&topo.displays[0].gpu_adapter_name);
+            let display_ids: Vec<u32> = topo.displays.iter().map(|d| d.display_id).collect();
+
+            let mut engine = HostSessionEngine::new(
+                HostConfig {
+                    access_password: Some("multi-track-pw".into()),
+                    ..HostConfig::default()
+                },
+                Box::new(backend),
+                Box::new(VirtualSilentAudioCapturer::new(AudioCaptureConfig::default())),
+                gpu,
+                Some(device_ptr),
+            )
+            .expect("engine");
+
+            let actions = engine
+                .handle_control_message(ControlMessage::Authenticate {
+                    device_id: "multi-track-test".into(),
+                    password_proof_sha256: crate::session_runner::compute_password_proof_sha256(
+                        "multi-track-pw",
+                    ),
+                    requested_mode: SessionViewMode::FullDesktop {
+                        active_display_ids: display_ids.clone(),
+                    },
+                })
+                .expect("auth");
+            let track_cfgs: Vec<prismadesk_proto::VideoTrackConfig> = actions
+                .iter()
+                .filter_map(|a| match a {
+                    crate::session_runner::SessionOutboundAction::Control(
+                        ControlMessage::ConfigureVideoTrack(cfg),
+                    ) => Some(cfg.clone()),
+                    _ => None,
+                })
+                .collect();
+            println!("outputs: {outputs}, track configs: {track_cfgs:?}");
+            assert_eq!(track_cfgs.len(), outputs, "one track per active output");
+            assert!(
+                engine.all_tracks_hardware(),
+                "tracks must use the hardware encoder"
+            );
+
+            // A static desktop may not produce a frame on every tick; give each track a few seconds.
+            let mut streams: std::collections::BTreeMap<u16, Vec<u8>> =
+                std::collections::BTreeMap::new();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+            while std::time::Instant::now() < deadline
+                && (streams.len() < outputs || streams.values().any(|s| s.is_empty()))
+            {
+                let raw = engine.capture_and_encode().expect("tick");
+                for track_frame in raw.frames {
+                    streams
+                        .entry(track_frame.track_id)
+                        .or_default()
+                        .extend_from_slice(&track_frame.frame.bitstream);
+                }
+            }
+            if streams.is_empty() {
+                eprintln!("skipped: the desktop produced no frames during the test window");
+                return;
+            }
+            println!(
+                "track bitstreams (bytes): {:?}",
+                streams
+                    .iter()
+                    .map(|(id, s)| (*id, s.len()))
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(streams.len(), outputs, "every output must produce its own track");
+        }
+    }
+
+    #[test]
+    fn multi_display_session_streams_one_track_per_active_display() {
+        let capture = Box::new(SyntheticTestCaptureBackend::new_multi(
+            &[(1920, 1080), (2560, 1440)],
+            "NVIDIA GeForce RTX 5070 Ti",
+        ));
+        let mut engine = HostSessionEngine::new(
+            HostConfig {
+                access_password: Some("multi-track-pw".into()),
+                dry_run_power: true,
+                ..HostConfig::default()
+            },
+            capture,
+            Box::new(VirtualSilentAudioCapturer::new(AudioCaptureConfig::default())),
+            GpuCapabilityProfile::rtx_5070_ti(),
+            None,
+        )
+        .expect("multi-display engine");
+        assert_eq!(engine.track_ids(), vec![1], "one track before authentication");
+
+        let actions = engine
+            .handle_control_message(ControlMessage::Authenticate {
+                device_id: "client".into(),
+                password_proof_sha256: compute_password_proof_sha256("multi-track-pw"),
+                requested_mode: SessionViewMode::FullDesktop {
+                    active_display_ids: vec![0, 1],
+                },
+            })
+            .expect("auth");
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            SessionOutboundAction::Control(ControlMessage::AuthResult { accepted: true, .. })
+        )));
+
+        let track_cfgs: Vec<prismadesk_proto::VideoTrackConfig> = actions
+            .iter()
+            .filter_map(|a| match a {
+                SessionOutboundAction::Control(ControlMessage::ConfigureVideoTrack(cfg)) => {
+                    Some(cfg.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            track_cfgs.len(),
+            2,
+            "client must learn one track per active display"
+        );
+        assert_eq!((track_cfgs[0].target_id, track_cfgs[1].target_id), (0, 1));
+        assert_eq!((track_cfgs[0].width, track_cfgs[0].height), (1920, 1080));
+        assert_eq!((track_cfgs[1].width, track_cfgs[1].height), (2560, 1440));
+
+        let raw = engine.capture_and_encode().expect("tick");
+        let mut track_ids: Vec<u16> = raw.frames.iter().map(|f| f.track_id).collect();
+        track_ids.sort_unstable();
+        track_ids.dedup();
+        assert_eq!(track_ids, vec![1, 2], "each display must produce its own track");
+
+        let shards = packetize_media_tick(&raw).expect("phase B");
+        assert!(shards.iter().any(|s| s.header.track_id == 1));
+        assert!(shards.iter().any(|s| s.header.track_id == 2));
+        engine
+            .retransmit_cache()
+            .lock()
+            .record_all(shards.clone());
+
+        // A NACK for track 2 must only retransmit track 2's shard.
+        let target = shards
+            .iter()
+            .find(|s| s.header.track_id == 2)
+            .expect("track 2 shard");
+        let nack = engine
+            .handle_control_message(ControlMessage::VideoFeedback(VideoFeedback::SelectiveNack {
+                track_id: 2,
+                frame_id: target.header.frame_id,
+                missing_shards: vec![target.header.shard_index],
+            }))
+            .expect("nack");
+        assert!(!nack.is_empty());
+        assert!(nack.iter().all(
+            |a| matches!(a, SessionOutboundAction::RetransmitShard(s) if s.header.track_id == 2)
+        ));
+
+        // Reference-frame invalidation reaches that track's encoder only.
+        engine
+            .handle_control_message(ControlMessage::VideoFeedback(
+                VideoFeedback::InvalidateReferenceFrame {
+                    track_id: 2,
+                    damaged_frame_id: target.header.frame_id,
+                    last_good_frame_id: 0,
+                },
+            ))
+            .expect("rfi");
+        assert!(
+            engine
+                .track_encoder(2)
+                .expect("track 2")
+                .last_invalidation()
+                .is_some()
+        );
+        assert!(
+            engine
+                .track_encoder(1)
+                .expect("track 1")
+                .last_invalidation()
+                .is_none()
+        );
+
+        // Switching to a single display drops the other track and keeps the remaining id.
+        engine
+            .handle_control_message(ControlMessage::SwitchViewMode(SessionViewMode::FullDesktop {
+                active_display_ids: vec![1],
+            }))
+            .expect("switch");
+        assert_eq!(engine.track_ids(), vec![2]);
+    }
+
+    #[test]
+    fn peer_liveness_ends_a_silent_peer_and_tolerates_transient_errors() {
+        use crate::session_runner::PeerLiveness;
+        use std::time::{Duration, Instant};
+
+        let t0 = Instant::now();
+        let mut live = PeerLiveness::new(t0);
+
+        // A live client pings every second, so silence never runs out while events keep arriving.
+        for second in 1..=30 {
+            let now = t0 + Duration::from_secs(second);
+            live.on_inbound(now);
+            assert!(live.silence_remaining(now) > Duration::ZERO);
+        }
+
+        // A short burst of receive errors (path change) does not end the session.
+        let burst = t0 + Duration::from_secs(31);
+        assert!(!live.on_recv_error(burst));
+        assert!(!live.on_recv_error(burst + Duration::from_secs(2)));
+        // One good datagram clears the streak.
+        live.on_inbound(burst + Duration::from_secs(2));
+        assert!(!live.on_recv_error(burst + Duration::from_secs(3)));
+
+        // Errors with no good datagram in between for the 3 s streak timeout end it.
+        assert!(live.on_recv_error(burst + Duration::from_secs(3) + Duration::from_secs(3)));
+
+        // A peer that stops sending entirely is gone once the 15 s silence timeout has passed.
+        let silent = PeerLiveness::new(t0);
+        assert!(silent.silence_remaining(t0 + Duration::from_secs(14)) > Duration::ZERO);
+        assert_eq!(silent.silence_remaining(t0 + Duration::from_secs(15)), Duration::ZERO);
+        assert_eq!(silent.silence_remaining(t0 + Duration::from_secs(60)), Duration::ZERO);
     }
 }

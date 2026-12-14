@@ -38,7 +38,7 @@ fn parse_args() -> Result<HashMap<String, String>> {
         let Some(key) = arg.strip_prefix("--") else {
             bail!("unexpected argument: {arg}");
         };
-        if key == "request-catalog" || key == "client-420-only" {
+        if key == "request-catalog" || key == "client-420-only" || key == "all-displays" {
             map.insert(key.to_string(), "true".into());
             continue;
         }
@@ -78,6 +78,7 @@ async fn main() -> Result<()> {
     let frames = Arc::new(AtomicUsize::new(0));
     let frame_bytes = Arc::new(AtomicU64::new(0));
     let dual_frames = Arc::new(AtomicUsize::new(0));
+    let track_frames: Arc<Mutex<HashMap<u16, usize>>> = Arc::new(Mutex::new(HashMap::new()));
     let cursors = Arc::new(AtomicUsize::new(0));
     let cursor_bitmaps = Arc::new(AtomicUsize::new(0));
     let cursor_shape: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
@@ -94,8 +95,10 @@ async fn main() -> Result<()> {
             let last_frame = Arc::clone(&last_frame);
             let bitstream_dump = Arc::clone(&bitstream_dump);
             let dual_frames = Arc::clone(&dual_frames);
+            let track_frames = Arc::clone(&track_frames);
             move |frame: &AssembledVideoFrame| {
                 frames.fetch_add(1, Ordering::SeqCst);
+                *track_frames.lock().entry(frame.track_id).or_insert(0) += 1;
                 if frame.aux_chroma_bitstream.is_some() {
                     dual_frames.fetch_add(1, Ordering::SeqCst);
                 }
@@ -200,7 +203,12 @@ async fn main() -> Result<()> {
             target_device_id: target_device_id.clone(),
             password: get("password", ""),
             view_mode: SessionViewMode::FullDesktop {
-                active_display_ids: vec![0],
+                // An empty list asks the host for one track per active display.
+                active_display_ids: if args.contains_key("all-displays") {
+                    Vec::new()
+                } else {
+                    vec![0]
+                },
             },
             capabilities,
             prefer_relay_standby: true,
@@ -284,6 +292,12 @@ async fn main() -> Result<()> {
         audio_packets.load(Ordering::SeqCst),
         audio_bytes.load(Ordering::SeqCst),
     );
+
+    let per_track = track_frames.lock();
+    let mut by_track: Vec<(u16, usize)> = per_track.iter().map(|(id, n)| (*id, *n)).collect();
+    by_track.sort_unstable();
+    let by_track: Vec<String> = by_track.iter().map(|(id, n)| format!("{id}:{n}")).collect();
+    println!("frames_by_track: {}", by_track.join(" "));
 
     if let Some(path) = args.get("dump-bitstream") {
         let bytes = bitstream_dump.lock();

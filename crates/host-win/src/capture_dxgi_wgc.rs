@@ -211,6 +211,45 @@ impl SyntheticTestCaptureBackend {
         }
     }
 
+    /// Multi-display variant: one `DisplayDescriptor` per `(width, height)` entry (ids `0..n`),
+    /// arranged left to right in the virtual desktop.
+    pub fn new_multi(sizes: &[(u32, u32)], gpu_adapter_name: impl Into<String>) -> Self {
+        let gpu = gpu_adapter_name.into();
+        let mut desktop_x = 0i32;
+        let displays = sizes
+            .iter()
+            .enumerate()
+            .map(|(index, &(width, height))| {
+                let descriptor = DisplayDescriptor {
+                    display_id: index as u32,
+                    name: format!(r"\\.\DISPLAY{}", index + 1),
+                    gpu_adapter_name: gpu.clone(),
+                    is_primary: index == 0,
+                    is_virtual_idd: false,
+                    is_seamless_sandbox: false,
+                    desktop_x,
+                    desktop_y: 0,
+                    width,
+                    height,
+                    refresh_hz: 120,
+                    dpi_scale_percent: 150,
+                    hdr_enabled: false,
+                };
+                desktop_x += width as i32;
+                descriptor
+            })
+            .collect();
+        let (pattern_width, pattern_height) = sizes.first().copied().unwrap_or((1920, 1080));
+        Self {
+            displays,
+            frame_seq: 0,
+            cursor_cache: CursorShapeCache::new(),
+            active_target: CaptureTarget::DesktopDisplay { display_id: 0 },
+            pattern_width,
+            pattern_height,
+        }
+    }
+
     pub fn new_4k_rtx5070ti() -> Self {
         Self::new(3840, 2160, "NVIDIA GeForce RTX 5070 Ti")
     }
@@ -340,6 +379,8 @@ pub struct WgcWindowCaptureConfig {
 
 #[cfg(windows)]
 pub mod windows_dxgi {
+    use std::cell::RefCell;
+    use std::collections::BTreeMap;
     use std::ffi::c_void;
 
     use prismadesk_proto::{
@@ -493,24 +534,84 @@ pub mod windows_dxgi {
         }
     }
 
-    /// Real Windows zero-copy DXGI Output Duplication + WGC Seamless Window capture engine.
+    /// Per-session cursor fast-path state (one mouse cursor spans the whole desktop).
+    struct CursorState {
+        cache: CursorShapeCache,
+        ever_sent: bool,
+        shape_ever_sent: bool,
+        last_sent_us: u64,
+    }
+
+    impl CursorState {
+        fn new() -> Self {
+            Self {
+                cache: CursorShapeCache::new(),
+                ever_sent: false,
+                shape_ever_sent: false,
+                last_sent_us: 0,
+            }
+        }
+    }
+
+    /// Independent zero-copy capture state of one display.
+    struct OutputCapture {
+        duplication: IDXGIOutputDuplication,
+        persistent_tex: Option<ID3D11Texture2D>,
+        persistent_size: (u32, u32),
+        frame_seq: u64,
+        pointer_shape_buf: Vec<u8>,
+        dirty_rect_buf: Vec<RECT>,
+    }
+
+    impl OutputCapture {
+        fn ensure_texture(
+            &mut self,
+            device: &ID3D11Device,
+            width: u32,
+            height: u32,
+        ) -> Result<(), CaptureError> {
+            if self.persistent_tex.is_some() && self.persistent_size == (width, height) {
+                return Ok(());
+            }
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: width,
+                Height: height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let tex = unsafe {
+                let mut t = None;
+                device
+                    .CreateTexture2D(&desc, None, Some(&mut t))
+                    .map_err(|e| CaptureError::Platform(format!("CreateTexture2D VRAM copy: {e}")))?;
+                t.ok_or_else(|| CaptureError::Platform("null persistent VRAM texture".into()))?
+            };
+            self.persistent_tex = Some(tex);
+            self.persistent_size = (width, height);
+            Ok(())
+        }
+    }
+
+    /// Real Windows zero-copy DXGI Output Duplication capture engine: one independent
+    /// duplication and persistent VRAM texture per display, so every output can be its own track.
     pub struct DxgiWgcCaptureBackend {
         device: ID3D11Device,
         context: ID3D11DeviceContext,
-        duplication: Option<IDXGIOutputDuplication>,
-        persistent_vram_tex: Option<ID3D11Texture2D>,
-        persistent_size: (u32, u32),
-        active_target: CaptureTarget,
+        outputs: BTreeMap<u32, OutputCapture>,
+        /// Desktop rectangle per display id (from the last enumeration), for cursor surface lookup.
+        display_rects: RefCell<Vec<(u32, RECT)>>,
+        /// Time of the last bind-failure warning per display, to keep logs readable.
+        bind_failures: BTreeMap<u32, std::time::Instant>,
         wgc_config: Option<WgcWindowCaptureConfig>,
-        cursor_cache: CursorShapeCache,
-        pointer_shape_buf: Vec<u8>,
-        dirty_rect_buf: Vec<RECT>,
-        frame_seq: u64,
-        /// Cursor update produced by a pointer-only frame (no new desktop image) awaiting pickup.
-        pending_cursor: Option<CursorFastUpdate>,
-        cursor_ever_sent: bool,
-        shape_ever_sent: bool,
-        last_cursor_sent_us: u64,
+        cursor: CursorState,
+        /// Cursor updates from pointer-only frames, keyed by display id.
+        pending_cursors: BTreeMap<u32, CursorFastUpdate>,
     }
 
     // SAFETY: D3D11 device & immediate context access is serialized via `&mut self` on the capture thread.
@@ -560,21 +661,12 @@ pub mod windows_dxgi {
             let mut backend = Self {
                 device,
                 context,
-                duplication: None,
-                persistent_vram_tex: None,
-                persistent_size: (0, 0),
-                active_target: CaptureTarget::DesktopDisplay {
-                    display_id: initial_display_id,
-                },
+                outputs: BTreeMap::new(),
+                display_rects: RefCell::new(Vec::new()),
+                bind_failures: BTreeMap::new(),
                 wgc_config: None,
-                cursor_cache: CursorShapeCache::new(),
-                pointer_shape_buf: Vec::new(),
-                dirty_rect_buf: Vec::new(),
-                frame_seq: 0,
-                pending_cursor: None,
-                cursor_ever_sent: false,
-                shape_ever_sent: false,
-                last_cursor_sent_us: 0,
+                cursor: CursorState::new(),
+                pending_cursors: BTreeMap::new(),
             };
 
             if let Err(err) = backend.bind_dxgi_output(initial_display_id) {
@@ -590,16 +682,18 @@ pub mod windows_dxgi {
         pub fn d3d11_context(&self) -> &ID3D11DeviceContext {
             &self.context
         }
+    }
 
+    impl CursorState {
         /// Low-rate cursor keepalive (4 Hz) so a client that joined late or lost a UDP cursor
         /// packet re-synchronizes position and shape without waiting for the mouse to move.
-        const CURSOR_KEEPALIVE_INTERVAL_US: u64 = 250_000;
+        const KEEPALIVE_INTERVAL_US: u64 = 250_000;
 
-        fn cursor_keepalive_due(&self) -> bool {
-            now_us().saturating_sub(self.last_cursor_sent_us) >= Self::CURSOR_KEEPALIVE_INTERVAL_US
+        fn keepalive_due(&self) -> bool {
+            now_us().saturating_sub(self.last_sent_us) >= Self::KEEPALIVE_INTERVAL_US
         }
 
-        fn finish_cursor_update(
+        fn finish(
             &mut self,
             surface_id: u64,
             x: i32,
@@ -610,30 +704,30 @@ pub mod windows_dxgi {
             if shape.is_some() {
                 self.shape_ever_sent = true;
             }
-            self.cursor_ever_sent = true;
-            self.last_cursor_sent_us = now_us();
-            self.cursor_cache
+            self.ever_sent = true;
+            self.last_sent_us = now_us();
+            self.cache
                 .build_update(surface_id, x, y, visible, shape)
         }
 
         /// Reads the current pointer shape from an acquired DXGI frame. Must run between
         /// `AcquireNextFrame` and `ReleaseFrame`; `hint_size` is `PointerShapeBufferSize`.
         fn read_dxgi_pointer_shape(
-            &mut self,
             dupl: &IDXGIOutputDuplication,
             hint_size: u32,
+            buf: &mut Vec<u8>,
         ) -> Option<CursorShapePayload> {
             // The first shape read of a session has no DXGI size hint, so start with a
             // 256x256x4 buffer and grow once if DXGI reports DXGI_ERROR_MORE_DATA.
             let mut capacity = (hint_size as usize).max(256 * 256 * 4);
             for _ in 0..2 {
-                self.pointer_shape_buf.resize(capacity, 0);
+                buf.resize(capacity, 0);
                 let mut shape_info = DXGI_OUTDUPL_POINTER_SHAPE_INFO::default();
                 let mut required = 0u32;
                 let res = unsafe {
                     dupl.GetFramePointerShape(
-                        self.pointer_shape_buf.len() as u32,
-                        self.pointer_shape_buf.as_mut_ptr() as *mut c_void,
+                        buf.len() as u32,
+                        buf.as_mut_ptr() as *mut c_void,
                         &mut required,
                         &mut shape_info,
                     )
@@ -665,8 +759,8 @@ pub mod windows_dxgi {
                         } else {
                             expected
                         }
-                        .min(self.pointer_shape_buf.len());
-                        let raw = &self.pointer_shape_buf[..len];
+                        .min(buf.len());
+                        let raw = &buf[..len];
                         let pixels = match format {
                             // DXGI delivers 32bpp pointers as BGRA; the wire format is RGBA8.
                             CursorPixelFormat::Rgba8 | CursorPixelFormat::MaskedColor => {
@@ -701,10 +795,7 @@ pub mod windows_dxgi {
 
         /// Reads the live cursor from Win32 for the cases where DXGI has no acquired frame to read
         /// metadata from (static desktop at session start, or a keepalive tick).
-        fn read_win32_cursor(
-            &self,
-            with_shape: bool,
-        ) -> Option<(i32, i32, bool, Option<CursorShapePayload>)> {
+        fn read_win32_cursor(with_shape: bool) -> Option<(i32, i32, bool, Option<CursorShapePayload>)> {
             let mut pos = POINT::default();
             if unsafe { GetCursorPos(&mut pos) }.is_err() {
                 return None;
@@ -726,23 +817,25 @@ pub mod windows_dxgi {
         }
 
         /// Builds the cursor fast-path update for one acquired DXGI frame.
-        fn extract_cursor_update(
+        fn extract(
             &mut self,
             dupl: &IDXGIOutputDuplication,
             frame_info: &DXGI_OUTDUPL_FRAME_INFO,
             surface_id: u64,
+            is_desktop: bool,
+            buf: &mut Vec<u8>,
         ) -> Option<CursorFastUpdate> {
             if frame_info.LastMouseUpdateTime != 0 {
                 let want_shape = frame_info.PointerShapeBufferSize > 0 || !self.shape_ever_sent;
                 let mut shape = if want_shape {
-                    self.read_dxgi_pointer_shape(dupl, frame_info.PointerShapeBufferSize)
+                    Self::read_dxgi_pointer_shape(dupl, frame_info.PointerShapeBufferSize, buf)
                 } else {
                     None
                 };
                 if shape.is_none() && !self.shape_ever_sent {
-                    shape = self.read_win32_cursor(true).and_then(|snap| snap.3);
+                    shape = Self::read_win32_cursor(true).and_then(|snap| snap.3);
                 }
-                return Some(self.finish_cursor_update(
+                return Some(self.finish(
                     surface_id,
                     frame_info.PointerPosition.Position.x,
                     frame_info.PointerPosition.Position.y,
@@ -751,14 +844,16 @@ pub mod windows_dxgi {
                 ));
             }
 
-            let is_desktop = matches!(self.active_target, CaptureTarget::DesktopDisplay { .. });
-            if is_desktop && (!self.cursor_ever_sent || self.cursor_keepalive_due()) {
-                let (x, y, visible, shape) = self.read_win32_cursor(!self.shape_ever_sent)?;
-                return Some(self.finish_cursor_update(surface_id, x, y, visible, shape));
+            if is_desktop && (!self.ever_sent || self.keepalive_due()) {
+                let (x, y, visible, shape) = Self::read_win32_cursor(!self.shape_ever_sent)?;
+                return Some(self.finish(surface_id, x, y, visible, shape));
             }
             None
         }
 
+    }
+
+    impl DxgiWgcCaptureBackend {
         /// Configures Win11 borderless WGC capture parameters for a single Seamless RemoteApp window.
         pub fn configure_wgc_window(&mut self, cfg: WgcWindowCaptureConfig) -> Result<(), CaptureError> {
             let wgc_supported = GraphicsCaptureSession::IsSupported().unwrap_or(false);
@@ -769,14 +864,13 @@ pub mod windows_dxgi {
                 "configured WGC seamless window capture target"
             );
             self.wgc_config = Some(cfg);
-            self.active_target = CaptureTarget::SeamlessWindow {
-                hwnd: cfg.hwnd,
-                borderless_win11: cfg.disable_win11_yellow_border,
-            };
             Ok(())
         }
 
         fn bind_dxgi_output(&mut self, display_id: u32) -> Result<(), CaptureError> {
+            if self.outputs.contains_key(&display_id) {
+                return Ok(());
+            }
             let factory: IDXGIFactory1 = unsafe {
                 CreateDXGIFactory1()
                     .map_err(|e| CaptureError::Platform(format!("CreateDXGIFactory1: {e}")))?
@@ -793,10 +887,23 @@ pub mod windows_dxgi {
                         })?;
                         let dupl = unsafe {
                             output1.DuplicateOutput(&self.device).map_err(|e| {
-                                CaptureError::Platform(format!("DuplicateOutput: {e}"))
+                                CaptureError::Platform(format!(
+                                    "DuplicateOutput(display {display_id}): {e}"
+                                ))
                             })?
                         };
-                        self.duplication = Some(dupl);
+                        self.outputs.insert(
+                            display_id,
+                            OutputCapture {
+                                duplication: dupl,
+                                persistent_tex: None,
+                                persistent_size: (0, 0),
+                                frame_seq: 0,
+                                pointer_shape_buf: Vec::new(),
+                                dirty_rect_buf: Vec::new(),
+                            },
+                        );
+                        self.bind_failures.remove(&display_id);
                         debug!(display_id, "bound zero-copy IDXGIOutputDuplication");
                         return Ok(());
                     }
@@ -811,32 +918,17 @@ pub mod windows_dxgi {
             ))
         }
 
-        fn ensure_persistent_vram_texture(&mut self, width: u32, height: u32) -> Result<(), CaptureError> {
-            if self.persistent_vram_tex.is_some() && self.persistent_size == (width, height) {
-                return Ok(());
+        /// Logs an output that cannot be duplicated at most once every 5 seconds per display.
+        fn note_bind_failure(&mut self, display_id: u32, err: &CaptureError) {
+            let now = std::time::Instant::now();
+            let recently_logged = self
+                .bind_failures
+                .get(&display_id)
+                .is_some_and(|at| now.duration_since(*at).as_secs() < 5);
+            if !recently_logged {
+                warn!(display_id, "DXGI output unavailable: {err}");
+                self.bind_failures.insert(display_id, now);
             }
-            let desc = D3D11_TEXTURE2D_DESC {
-                Width: width,
-                Height: height,
-                MipLevels: 1,
-                ArraySize: 1,
-                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                Usage: D3D11_USAGE_DEFAULT,
-                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
-                CPUAccessFlags: 0,
-                MiscFlags: 0,
-            };
-            let tex = unsafe {
-                let mut t = None;
-                self.device
-                    .CreateTexture2D(&desc, None, Some(&mut t))
-                    .map_err(|e| CaptureError::Platform(format!("CreateTexture2D VRAM copy: {e}")))?;
-                t.ok_or_else(|| CaptureError::Platform("null persistent VRAM texture".into()))?
-            };
-            self.persistent_vram_tex = Some(tex);
-            self.persistent_size = (width, height);
-            Ok(())
         }
     }
 
@@ -896,6 +988,7 @@ pub mod windows_dxgi {
                             dpi_scale_percent: 100,
                             hdr_enabled: false,
                         });
+                        self.display_rects.borrow_mut().push((display_id, rect));
                         display_id += 1;
                     }
                     output_idx += 1;
@@ -914,51 +1007,72 @@ pub mod windows_dxgi {
             target: CaptureTarget,
             timeout_ms: u32,
         ) -> Result<Option<CapturedFrame>, CaptureError> {
-            if target != self.active_target {
-                self.reconfigure_target(target)?;
+            // WGC window capture is not implemented: a window target falls back to the primary output.
+            let (display_id, surface_id, is_desktop) = match target {
+                CaptureTarget::DesktopDisplay { display_id } => {
+                    (display_id, display_id as u64, true)
+                }
+                CaptureTarget::SeamlessWindow { hwnd, .. } => (0, hwnd, false),
+            };
+
+            if !self.outputs.contains_key(&display_id) {
+                if let Err(err) = self.bind_dxgi_output(display_id) {
+                    self.note_bind_failure(display_id, &err);
+                    return Ok(None);
+                }
             }
 
-            let Some(dupl) = self.duplication.clone() else {
+            let Self {
+                outputs,
+                device,
+                context,
+                cursor,
+                pending_cursors,
+                ..
+            } = self;
+            let Some(out) = outputs.get_mut(&display_id) else {
                 return Ok(None);
             };
 
             let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
             let mut desktop_res: Option<IDXGIResource> = None;
 
-            let acquire_res = unsafe { dupl.AcquireNextFrame(timeout_ms, &mut frame_info, &mut desktop_res) };
+            let acquire_res = unsafe {
+                out.duplication
+                    .AcquireNextFrame(timeout_ms, &mut frame_info, &mut desktop_res)
+            };
             if let Err(err) = acquire_res {
                 if err.code() == DXGI_ERROR_WAIT_TIMEOUT {
                     return Ok(None);
                 }
                 if err.code() == DXGI_ERROR_ACCESS_LOST {
-                    self.duplication = None;
-                    return Err(CaptureError::AccessLost);
+                    // Mode change / UAC desktop switch: drop this duplication; the next tick re-binds.
+                    outputs.remove(&display_id);
+                    debug!(display_id, "DXGI output duplication lost; will re-bind");
+                    return Ok(None);
                 }
-                return Err(CaptureError::Platform(format!("AcquireNextFrame: {err}")));
+                return Err(CaptureError::Platform(format!(
+                    "AcquireNextFrame(display {display_id}): {err}"
+                )));
             }
-
-            let surface_id = match target {
-                CaptureTarget::DesktopDisplay { display_id } => display_id as u64,
-                CaptureTarget::SeamlessWindow { hwnd, .. } => hwnd,
-            };
 
             // Extract dirty rects directly from DXGI metadata
             let mut dirty_rects = Vec::new();
             if frame_info.TotalMetadataBufferSize > 0 {
                 let needed_rects =
                     (frame_info.TotalMetadataBufferSize as usize) / std::mem::size_of::<RECT>() + 1;
-                self.dirty_rect_buf.resize(needed_rects, RECT::default());
+                out.dirty_rect_buf.resize(needed_rects, RECT::default());
                 let mut required_bytes = 0u32;
                 let ok = unsafe {
-                    dupl.GetFrameDirtyRects(
-                        (self.dirty_rect_buf.len() * std::mem::size_of::<RECT>()) as u32,
-                        self.dirty_rect_buf.as_mut_ptr(),
+                    out.duplication.GetFrameDirtyRects(
+                        (out.dirty_rect_buf.len() * std::mem::size_of::<RECT>()) as u32,
+                        out.dirty_rect_buf.as_mut_ptr(),
                         &mut required_bytes,
                     )
                 };
                 if ok.is_ok() {
                     let count = (required_bytes as usize) / std::mem::size_of::<RECT>();
-                    for r in &self.dirty_rect_buf[..count] {
+                    for r in &out.dirty_rect_buf[..count] {
                         dirty_rects.push(DirtyRect {
                             x: r.left,
                             y: r.top,
@@ -971,48 +1085,55 @@ pub mod windows_dxgi {
 
             // Decoupled hardware cursor: event-driven on pointer updates, plus the initial
             // state and a 4 Hz keepalive while the pointer is idle.
-            let cursor_update = self.extract_cursor_update(&dupl, &frame_info, surface_id);
+            let cursor_update = cursor.extract(
+                &out.duplication,
+                &frame_info,
+                surface_id,
+                is_desktop,
+                &mut out.pointer_shape_buf,
+            );
 
-            // GPU-to-GPU zero-copy clone of acquired DXGI desktop texture into persistent VRAM texture
+            // GPU-to-GPU zero-copy clone of the acquired desktop texture into this output's
+            // persistent VRAM texture
             let mut out_frame = None;
             if let Some(res) = desktop_res {
                 if let Ok(src_tex) = res.cast::<ID3D11Texture2D>() {
                     let mut desc = D3D11_TEXTURE2D_DESC::default();
                     unsafe { src_tex.GetDesc(&mut desc) };
-                    self.ensure_persistent_vram_texture(desc.Width, desc.Height)?;
-                    if let Some(dst_tex) = self.persistent_vram_tex.as_ref() {
+                    out.ensure_texture(device, desc.Width, desc.Height)?;
+                    if let Some(dst_tex) = out.persistent_tex.as_ref() {
                         unsafe {
-                            self.context.CopyResource(dst_tex, &src_tex);
+                            context.CopyResource(dst_tex, &src_tex);
                         }
-                        self.frame_seq += 1;
+                        out.frame_seq += 1;
                         out_frame = Some(CapturedFrame {
                             surface_id,
                             width: desc.Width,
                             height: desc.Height,
-                            frame_seq: self.frame_seq,
+                            frame_seq: out.frame_seq,
                             capture_timestamp_us: now_us(),
                             dirty_rects,
                             cursor_update: cursor_update.clone(),
                             pixels: CapturedPixelSource::GpuD3d11Texture {
                                 raw_texture_ptr: dst_tex.as_raw() as usize,
-                                raw_device_ptr: self.device.as_raw() as usize,
+                                raw_device_ptr: device.as_raw() as usize,
                             },
                         });
                     }
                 }
             }
 
-            let _ = unsafe { dupl.ReleaseFrame() };
-            if out_frame.is_none() && cursor_update.is_some() {
-                // Pointer-only frame (desktop image unchanged): hand the cursor update to
-                // `take_cursor_update` instead of dropping a mouse move over a static desktop.
-                self.pending_cursor = cursor_update;
+            let _ = unsafe { out.duplication.ReleaseFrame() };
+            if out_frame.is_none() {
+                if let Some(cursor) = cursor_update {
+                    // Pointer-only frame (desktop image unchanged): keep it for `take_cursor_update`.
+                    pending_cursors.insert(display_id, cursor);
+                }
             }
             Ok(out_frame)
         }
 
         fn reconfigure_target(&mut self, target: CaptureTarget) -> Result<(), CaptureError> {
-            self.active_target = target;
             match target {
                 CaptureTarget::DesktopDisplay { display_id } => {
                     self.wgc_config = None;
@@ -1030,17 +1151,24 @@ pub mod windows_dxgi {
         }
 
         fn take_cursor_update(&mut self, surface_id: u64) -> Option<CursorFastUpdate> {
-            if let Some(pending) = self.pending_cursor.take() {
+            let display_id = surface_id as u32;
+            if let Some(pending) = self.pending_cursors.remove(&display_id) {
                 return Some(pending);
             }
-            if !matches!(self.active_target, CaptureTarget::DesktopDisplay { .. }) {
+            if self.cursor.ever_sent && !self.cursor.keepalive_due() {
                 return None;
             }
-            if self.cursor_ever_sent && !self.cursor_keepalive_due() {
-                return None;
-            }
-            let (x, y, visible, shape) = self.read_win32_cursor(!self.shape_ever_sent)?;
-            Some(self.finish_cursor_update(surface_id, x, y, visible, shape))
+            let (x, y, visible, shape) =
+                CursorState::read_win32_cursor(!self.cursor.shape_ever_sent)?;
+            // One cursor spans the desktop: the update belongs to the display under the pointer.
+            let surface = self
+                .display_rects
+                .borrow()
+                .iter()
+                .find(|(_, r)| x >= r.left && x < r.right && y >= r.top && y < r.bottom)
+                .map(|(id, _)| *id as u64)
+                .unwrap_or(surface_id);
+            Some(self.cursor.finish(surface, x, y, visible, shape))
         }
     }
 }

@@ -3,9 +3,11 @@
 //! zero-copy video streaming, 0ms cursor fast-path updates, audio capture, NACK/RFI feedback,
 //! virtual displays, Seamless RemoteApp, input injection, and power management.
 
+use std::collections::BTreeMap;
+use std::ffi::c_void;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use parking_lot::Mutex;
 use prismadesk_net::{
@@ -17,7 +19,7 @@ use prismadesk_proto::{
     AudioCaptureScope, AudioPacket, ClipboardPayload, ControlMessage, CursorFastUpdate,
     DEFAULT_SIGNALING_PORT, DEFAULT_STUN_PRIMARY_PORT, DEFAULT_STUN_SECONDARY_PORT, DeviceRole,
     EncodeQualityMode, SeamlessClientCommand, SeamlessWindowEvent, SessionViewMode,
-    SignalingMessage, VideoFeedback,
+    SignalingMessage, VideoFeedback, VideoTrackConfig,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -33,7 +35,7 @@ use crate::capture_dxgi_wgc::{
 };
 use crate::encode_nvenc::{
     ClientCodecCaps, EncodedFrameOutput, EncoderError, GpuCapabilityProfile, NvencSessionConfig,
-    SyntheticVideoEncoder, VideoEncoderBackend, probe_nvenc_driver_caps,
+    VideoEncoderBackend, create_best_encoder, probe_nvenc_driver_caps,
 };
 use crate::input_power::{PowerManager, Win32InputInjector};
 use crate::seamless_app::SeamlessAppController;
@@ -122,14 +124,20 @@ pub struct MediaTickOutput {
     pub seamless_events: Vec<SeamlessWindowEvent>,
 }
 
+/// One encoded frame tagged with the video track it belongs to.
+#[derive(Debug, Clone)]
+pub struct TrackFrame {
+    pub track_id: u16,
+    pub frame: EncodedFrameOutput,
+}
+
 /// Phase A of one media tick: GPU capture and encode are done, FEC is not applied yet.
 #[derive(Debug, Default)]
 pub struct RawMediaTick {
-    pub cursor: Option<CursorFastUpdate>,
-    pub encoded_frames: Vec<EncodedFrameOutput>,
+    pub cursors: Vec<CursorFastUpdate>,
+    pub frames: Vec<TrackFrame>,
     pub audio: Option<AudioPacket>,
     pub seamless_events: Vec<SeamlessWindowEvent>,
-    pub track_id: u16,
     pub fec_overhead_percent: u8,
 }
 
@@ -140,9 +148,10 @@ pub fn packetize_media_tick(
 ) -> Result<Vec<EncodedVideoShard>, prismadesk_net::NetError> {
     let packetizer = FecVideoPacketizer::new(tick.fec_overhead_percent);
     let mut shards = Vec::new();
-    for frame in &tick.encoded_frames {
+    for track_frame in &tick.frames {
+        let frame = &track_frame.frame;
         shards.extend(packetizer.packetize_frame(
-            tick.track_id,
+            track_frame.track_id,
             frame.substream_id,
             frame.frame_id,
             frame.is_keyframe,
@@ -155,6 +164,13 @@ pub fn packetize_media_tick(
     Ok(shards)
 }
 
+/// One video track: a capture target (one display) and its own encoder.
+struct TrackState {
+    display_id: u32,
+    target: CaptureTarget,
+    encoder: Box<dyn VideoEncoderBackend>,
+}
+
 /// Self-contained per-session Host media & control engine.
 /// Decoupled from socket I/O so every feedback loop (NACK, RFI, Virtual Display, Seamless App,
 /// Auth, Input/Power) is directly unit-testable on any OS.
@@ -165,10 +181,11 @@ pub struct HostSessionEngine {
     gpu_profile: GpuCapabilityProfile,
     client_caps: ClientCodecCaps,
     view_mode: SessionViewMode,
-    active_track_id: u16,
-    // The encoder is declared before the capture backend so it is dropped first: NVENC must
-    // unregister the capture surface before the D3D11 device and texture are released.
-    encoder: Box<dyn VideoEncoderBackend>,
+    /// One track per active display. Declared before the capture backend so encoders are
+    /// dropped first: NVENC must unregister the capture surface before the D3D11 device is released.
+    tracks: BTreeMap<u16, TrackState>,
+    /// D3D11 device used to create per-track hardware encoders (`None` = synthetic encoders).
+    d3d11_device: Option<*mut c_void>,
     capture: Box<dyn FrameCaptureBackend>,
     /// Shared with the media pipeline so shards are recorded without the engine lock.
     retransmit_cache: Arc<Mutex<OutboundShardRetransmitCache>>,
@@ -180,13 +197,16 @@ pub struct HostSessionEngine {
     last_clipboard: Option<ClipboardPayload>,
 }
 
+// SAFETY: the raw D3D11 device pointer is only used to create encoders while the engine lock is held.
+unsafe impl Send for HostSessionEngine {}
+
 impl HostSessionEngine {
     pub fn new(
         config: HostConfig,
         capture: Box<dyn FrameCaptureBackend>,
-        encoder: Box<dyn VideoEncoderBackend>,
         audio: Box<dyn AudioCaptureBackend>,
         gpu_profile: GpuCapabilityProfile,
+        d3d11_device: Option<*mut c_void>,
     ) -> Result<Self, HostError> {
         let initial_topology = capture.enumerate_displays()?;
         let mut input = Win32InputInjector::new();
@@ -205,7 +225,7 @@ impl HostSessionEngine {
         let power = PowerManager::new(config.dry_run_power);
 
         let authenticated = config.access_password.is_none();
-        Ok(Self {
+        let mut engine = Self {
             config,
             session_id: 0,
             authenticated,
@@ -214,9 +234,9 @@ impl HostSessionEngine {
             view_mode: SessionViewMode::FullDesktop {
                 active_display_ids: initial_display_ids,
             },
-            active_track_id: 1,
+            tracks: BTreeMap::new(),
+            d3d11_device,
             capture,
-            encoder,
             retransmit_cache,
             virtual_display,
             seamless: SeamlessAppController::new(),
@@ -224,32 +244,134 @@ impl HostSessionEngine {
             input,
             power,
             last_clipboard: None,
-        })
+        };
+        engine.ensure_tracks();
+        Ok(engine)
     }
 
     /// Creates a default synthetic RTX 5070 Ti session engine for cross-platform simulation & testing.
     pub fn new_synthetic_rtx5070ti(config: HostConfig, width: u32, height: u32) -> Result<Self, HostError> {
         let gpu = GpuCapabilityProfile::rtx_5070_ti();
-        let client_caps = ClientCodecCaps::default();
-        let enc_cfg = NvencSessionConfig::negotiate(
-            &gpu,
-            &client_caps,
-            config.default_quality,
-            width,
-            height,
-            config.target_fps,
-            config.max_bitrate_kbps,
-        );
         let capture = Box::new(SyntheticTestCaptureBackend::new(
             width,
             height,
             gpu.adapter_name.clone(),
         ));
-        let encoder = Box::new(SyntheticVideoEncoder::new(enc_cfg));
         // Deterministic silent audio keeps the synthetic engine reproducible on every OS;
         // the real WASAPI loopback capturer is wired in `new_platform_best`.
         let audio = Box::new(VirtualSilentAudioCapturer::new(AudioCaptureConfig::default()));
-        Self::new(config, capture, encoder, audio, gpu)
+        Self::new(config, capture, audio, gpu, None)
+    }
+
+    /// Brings the track set in line with the view mode and topology: one track, with its own
+    /// encoder, per active display. Returns a `ConfigureVideoTrack` per track so the client
+    /// learns the track layout, codec and geometry.
+    fn ensure_tracks(&mut self) -> Vec<SessionOutboundAction> {
+        let desired: Vec<(u32, CaptureTarget)> = match &self.view_mode {
+            SessionViewMode::FullDesktop { active_display_ids } => {
+                let ids: Vec<u32> = if active_display_ids.is_empty() {
+                    self.virtual_display
+                        .topology()
+                        .displays
+                        .iter()
+                        .map(|d| d.display_id)
+                        .collect()
+                } else {
+                    active_display_ids.clone()
+                };
+                ids.into_iter()
+                    .filter(|id| self.virtual_display.find_display(*id).is_some())
+                    .map(|id| (id, CaptureTarget::DesktopDisplay { display_id: id }))
+                    .collect()
+            }
+            SessionViewMode::SeamlessApp { .. } => {
+                let target = self.current_capture_target();
+                let display_id = match target {
+                    CaptureTarget::DesktopDisplay { display_id } => display_id,
+                    CaptureTarget::SeamlessWindow { .. } => 0,
+                };
+                vec![(display_id, target)]
+            }
+        };
+
+        // Drop tracks whose display is no longer active (dropping the encoder closes its session).
+        let wanted: Vec<u32> = desired.iter().map(|(id, _)| *id).collect();
+        let stale: Vec<u16> = self
+            .tracks
+            .iter()
+            .filter(|(_, track)| !wanted.contains(&track.display_id))
+            .map(|(id, _)| *id)
+            .collect();
+        for track_id in stale {
+            self.tracks.remove(&track_id);
+            info!(track_id, "removed video track");
+        }
+
+        for (display_id, target) in desired {
+            if let Some(track) = self.tracks.values_mut().find(|t| t.display_id == display_id) {
+                track.target = target;
+                continue;
+            }
+            let Some(disp) = self.virtual_display.find_display(display_id).cloned() else {
+                continue;
+            };
+            let track_id = self
+                .tracks
+                .keys()
+                .next_back()
+                .map_or(1, |max| max.saturating_add(1));
+            let cfg = NvencSessionConfig::negotiate(
+                &self.gpu_profile,
+                &self.client_caps,
+                self.config.default_quality,
+                disp.width,
+                disp.height,
+                self.config.target_fps,
+                self.config.max_bitrate_kbps,
+            );
+            let encoder =
+                create_best_encoder(cfg.clone(), self.d3d11_device.unwrap_or(std::ptr::null_mut()));
+            info!(
+                track_id,
+                display_id,
+                backend = encoder.backend_name(),
+                codec = ?cfg.codec,
+                chroma = ?cfg.chroma,
+                width = disp.width,
+                height = disp.height,
+                "created video track"
+            );
+            self.tracks.insert(
+                track_id,
+                TrackState {
+                    display_id,
+                    target,
+                    encoder,
+                },
+            );
+        }
+
+        self.tracks
+            .iter()
+            .map(|(track_id, track)| {
+                let cfg = track.encoder.config();
+                SessionOutboundAction::Control(ControlMessage::ConfigureVideoTrack(
+                    VideoTrackConfig {
+                        track_id: *track_id,
+                        target_id: track.display_id as u64,
+                        codec: cfg.codec,
+                        chroma: cfg.chroma,
+                        bit_depth: cfg.bit_depth,
+                        quality_mode: cfg.quality_mode,
+                        width: cfg.width,
+                        height: cfg.height,
+                        target_fps: cfg.target_fps,
+                        max_bitrate_kbps: cfg.max_bitrate_kbps,
+                        intra_refresh: cfg.intra_refresh,
+                    },
+                ))
+            })
+            .collect()
     }
 
     /// Creates the best platform-native session engine (DXGI/WGC + NVENC + WASAPI on Windows,
@@ -258,43 +380,24 @@ impl HostSessionEngine {
         #[cfg(windows)]
         {
             use crate::capture_dxgi_wgc::windows_dxgi::DxgiWgcCaptureBackend;
-            use crate::encode_nvenc::create_best_encoder;
             use windows::core::Interface;
 
             if let Ok(dxgi) = DxgiWgcCaptureBackend::new(0) {
                 let topo = dxgi.enumerate_displays()?;
-                let first_disp = topo.displays.first();
-                let gpu_name = first_disp
+                let gpu_name = topo
+                    .displays
+                    .first()
                     .map(|d| d.gpu_adapter_name.clone())
                     .unwrap_or_else(|| "NVIDIA GeForce RTX 5070 Ti".into());
-                let width = first_disp.map(|d| d.width).unwrap_or(1920);
-                let height = first_disp.map(|d| d.height).unwrap_or(1080);
                 let mut gpu = GpuCapabilityProfile::detect_from_adapter_name(&gpu_name);
                 let raw_dev = dxgi.d3d11_device().as_raw();
                 if let Some(caps) = probe_nvenc_driver_caps(raw_dev) {
                     info!(?caps, "probed NVENC driver capabilities");
                     gpu.apply_driver_caps(&caps);
                 }
-                let enc_cfg = NvencSessionConfig::negotiate(
-                    &gpu,
-                    &ClientCodecCaps::default(),
-                    config.default_quality,
-                    width,
-                    height,
-                    config.target_fps,
-                    config.max_bitrate_kbps,
-                );
-                let encoder = create_best_encoder(enc_cfg.clone(), raw_dev);
-                info!(
-                    backend = encoder.backend_name(),
-                    codec = ?enc_cfg.codec,
-                    chroma = ?enc_cfg.chroma,
-                    width,
-                    height,
-                    "selected video encoder"
-                );
                 let audio = create_best_audio_capturer(AudioCaptureConfig::default());
-                return Self::new(config, Box::new(dxgi), encoder, audio, gpu);
+                // One track, with its own encoder, is created per active display in `new`.
+                return Self::new(config, Box::new(dxgi), audio, gpu, Some(raw_dev));
             }
         }
         Self::new_synthetic_rtx5070ti(config, 1920, 1080)
@@ -312,8 +415,18 @@ impl HostSessionEngine {
         &self.gpu_profile
     }
 
-    pub fn encoder(&self) -> &dyn VideoEncoderBackend {
-        self.encoder.as_ref()
+    /// Encoder of one video track.
+    pub fn track_encoder(&self, track_id: u16) -> Option<&dyn VideoEncoderBackend> {
+        self.tracks.get(&track_id).map(|t| t.encoder.as_ref())
+    }
+
+    pub fn track_ids(&self) -> Vec<u16> {
+        self.tracks.keys().copied().collect()
+    }
+
+    /// True when every active track is encoded by the GPU hardware encoder.
+    pub fn all_tracks_hardware(&self) -> bool {
+        !self.tracks.is_empty() && self.tracks.values().all(|t| t.encoder.is_hardware())
     }
 
     pub fn virtual_display(&self) -> &VirtualDisplayController {
@@ -406,18 +519,27 @@ impl HostSessionEngine {
                         None
                     },
                 }));
+                if accepted {
+                    actions.extend(self.ensure_tracks());
+                }
             }
             ControlMessage::ConfigureVideoTrack(track_cfg) => {
-                self.active_track_id = track_cfg.track_id;
-                let nvenc_cfg = NvencSessionConfig::from_track_config(&track_cfg);
-                self.encoder.reconfigure(nvenc_cfg)?;
-                info!(
-                    track_id = track_cfg.track_id,
-                    codec = ?track_cfg.codec,
-                    chroma = ?track_cfg.chroma,
-                    quality = ?track_cfg.quality_mode,
-                    "reconfigured video track encoder"
-                );
+                if let Some(track) = self.tracks.get_mut(&track_cfg.track_id) {
+                    let nvenc_cfg = NvencSessionConfig::from_track_config(&track_cfg);
+                    track.encoder.reconfigure(nvenc_cfg)?;
+                    info!(
+                        track_id = track_cfg.track_id,
+                        codec = ?track_cfg.codec,
+                        chroma = ?track_cfg.chroma,
+                        quality = ?track_cfg.quality_mode,
+                        "reconfigured video track encoder"
+                    );
+                } else {
+                    debug!(
+                        track_id = track_cfg.track_id,
+                        "ignoring ConfigureVideoTrack for an unknown track"
+                    );
+                }
             }
             ControlMessage::VideoFeedback(feedback) => match feedback {
                 VideoFeedback::SelectiveNack {
@@ -451,8 +573,10 @@ impl HostSessionEngine {
                         last_good_frame_id,
                         "forwarding reference frame invalidation to NVENC"
                     );
-                    self.encoder
-                        .invalidate_reference_frames(damaged_frame_id, last_good_frame_id)?;
+                    if let Some(track) = self.tracks.get_mut(&track_id) {
+                        track.encoder
+                            .invalidate_reference_frames(damaged_frame_id, last_good_frame_id)?;
+                    }
                 }
                 VideoFeedback::ClientCodecCapabilities {
                     supports_hevc_444_hw,
@@ -468,23 +592,30 @@ impl HostSessionEngine {
                         supports_hdr10,
                         max_refresh_hz,
                     };
-                    let curr = self.encoder.config().clone();
-                    let negotiated = NvencSessionConfig::negotiate(
-                        &self.gpu_profile,
-                        &self.client_caps,
-                        self.config.default_quality,
-                        curr.width,
-                        curr.height,
-                        self.config.target_fps,
-                        self.config.max_bitrate_kbps,
-                    );
-                    info!(
-                        codec = ?negotiated.codec,
-                        chroma = ?negotiated.chroma,
-                        dual_nv12 = negotiated.dual_nv12_mode,
-                        "renegotiated NVENC profile from client codec capabilities"
-                    );
-                    self.encoder.reconfigure(negotiated)?;
+                    let track_ids: Vec<u16> = self.tracks.keys().copied().collect();
+                    for track_id in track_ids {
+                        let curr = self.tracks[&track_id].encoder.config().clone();
+                        let negotiated = NvencSessionConfig::negotiate(
+                            &self.gpu_profile,
+                            &self.client_caps,
+                            self.config.default_quality,
+                            curr.width,
+                            curr.height,
+                            self.config.target_fps,
+                            self.config.max_bitrate_kbps,
+                        );
+                        info!(
+                            track_id,
+                            codec = ?negotiated.codec,
+                            chroma = ?negotiated.chroma,
+                            dual_nv12 = negotiated.dual_nv12_mode,
+                            "renegotiated NVENC profile from client codec capabilities"
+                        );
+                        if let Some(track) = self.tracks.get_mut(&track_id) {
+                            track.encoder.reconfigure(negotiated)?;
+                        }
+                    }
+                    actions.extend(self.ensure_tracks());
                 }
             },
             ControlMessage::SwitchViewMode(mode) => {
@@ -509,8 +640,11 @@ impl HostSessionEngine {
                         }
                     }
                 }
-                let target = self.current_capture_target();
-                let _ = self.capture.reconfigure_target(target);
+                if matches!(mode, SessionViewMode::SeamlessApp { .. }) {
+                    let target = self.current_capture_target();
+                    let _ = self.capture.reconfigure_target(target);
+                }
+                actions.extend(self.ensure_tracks());
             }
             ControlMessage::VirtualDisplay(cmd) => {
                 let updated = self.virtual_display.apply_command(cmd)?;
@@ -518,6 +652,7 @@ impl HostSessionEngine {
                 actions.push(SessionOutboundAction::Control(
                     ControlMessage::DisplayTopologyChanged(updated),
                 ));
+                actions.extend(self.ensure_tracks());
             }
             ControlMessage::SeamlessCommand(cmd) => {
                 let isolate_audio_requested = matches!(
@@ -587,22 +722,43 @@ impl HostSessionEngine {
     /// Seamless window diff. No FEC here, so the engine lock is held only for GPU work.
     pub fn capture_and_encode(&mut self) -> Result<RawMediaTick, HostError> {
         let mut out = RawMediaTick {
-            track_id: self.active_track_id,
             fec_overhead_percent: self.config.fec_overhead_percent,
             ..RawMediaTick::default()
         };
-        let target = self.current_capture_target();
-        let surface_id = match target {
-            CaptureTarget::DesktopDisplay { display_id } => display_id as u64,
-            CaptureTarget::SeamlessWindow { hwnd, .. } => hwnd,
-        };
-
-        if let Some(frame) = self.capture.capture_next_frame(target, 4)? {
-            out.cursor = frame.cursor_update.clone();
-            out.encoded_frames = self.encoder.encode_frame(&frame, false)?;
-        } else if let Some(cursor) = self.capture.take_cursor_update(surface_id) {
-            // Initial / pointer-only / keepalive cursor state without a new desktop image.
-            out.cursor = Some(cursor);
+        // One independent capture and encode per active track; the wait budget is shared so
+        // holding the engine lock never takes longer than it did with a single display.
+        let targets: Vec<(u16, CaptureTarget)> = self
+            .tracks
+            .iter()
+            .map(|(id, track)| (*id, track.target))
+            .collect();
+        let timeout_ms = (4 / targets.len().max(1)).max(1) as u32;
+        for (track_id, target) in targets {
+            let surface_id = match target {
+                CaptureTarget::DesktopDisplay { display_id } => display_id as u64,
+                CaptureTarget::SeamlessWindow { hwnd, .. } => hwnd,
+            };
+            match self.capture.capture_next_frame(target, timeout_ms)? {
+                Some(frame) => {
+                    if let Some(cursor) = frame.cursor_update.clone() {
+                        out.cursors.push(cursor);
+                    }
+                    if let Some(track) = self.tracks.get_mut(&track_id) {
+                        for encoded in track.encoder.encode_frame(&frame, false)? {
+                            out.frames.push(TrackFrame {
+                                track_id,
+                                frame: encoded,
+                            });
+                        }
+                    }
+                }
+                None => {
+                    // Initial / pointer-only / keepalive cursor state without a new desktop image.
+                    if let Some(cursor) = self.capture.take_cursor_update(surface_id) {
+                        out.cursors.push(cursor);
+                    }
+                }
+            }
         }
 
         if let Some(audio_pkt) = self.audio.read_next_packet()? {
@@ -638,7 +794,7 @@ impl HostSessionEngine {
         let shards = packetize_media_tick(&raw)?;
         self.retransmit_cache.lock().record_all(shards.clone());
         Ok(MediaTickOutput {
-            cursor: raw.cursor,
+            cursor: raw.cursors.into_iter().next(),
             video_shards: shards,
             audio: raw.audio,
             seamless_events: raw.seamless_events,
@@ -861,6 +1017,53 @@ impl HostRuntime {
     }
 }
 
+/// How long a peer may stay completely silent before the host ends the session. A live client
+/// sends a control `Ping` every second, so silence this long means the client is gone.
+const PEER_SILENCE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// How long receive errors may persist without one good datagram before the host ends the
+/// session. Once the peer's socket is closed, Windows reports ICMP port-unreachable as a sticky
+/// receive error; a short burst is transient (path change), a sustained streak is not.
+const RECV_ERROR_STREAK_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Pause between receive errors, so a dead peer cannot spin a core on a sticky socket error.
+const RECV_ERROR_BACKOFF: Duration = Duration::from_millis(50);
+
+/// Bookkeeping that decides when the peer of a session is gone. No I/O, so the exit rules can be
+/// unit-tested; `run_peer_session` owns one and stops its control loop when it says so.
+#[derive(Debug)]
+pub(crate) struct PeerLiveness {
+    last_inbound: Instant,
+    error_streak_since: Option<Instant>,
+}
+
+impl PeerLiveness {
+    pub(crate) fn new(now: Instant) -> Self {
+        Self {
+            last_inbound: now,
+            error_streak_since: None,
+        }
+    }
+
+    /// Any decoded inbound event proves the peer is alive.
+    pub(crate) fn on_inbound(&mut self, now: Instant) {
+        self.last_inbound = now;
+        self.error_streak_since = None;
+    }
+
+    /// Time left before a silent peer is considered gone (zero = already gone).
+    pub(crate) fn silence_remaining(&self, now: Instant) -> Duration {
+        PEER_SILENCE_TIMEOUT.saturating_sub(now.saturating_duration_since(self.last_inbound))
+    }
+
+    /// Records a receive error; returns `true` once errors have persisted with no good datagram
+    /// in between for `RECV_ERROR_STREAK_TIMEOUT`.
+    pub(crate) fn on_recv_error(&mut self, now: Instant) -> bool {
+        let since = *self.error_streak_since.get_or_insert(now);
+        now.saturating_duration_since(since) >= RECV_ERROR_STREAK_TIMEOUT
+    }
+}
+
 async fn run_peer_session(
     config: HostConfig,
     session_id: u64,
@@ -888,7 +1091,7 @@ async fn run_peer_session(
     let frame_period_ms = (1000 / config.target_fps.clamp(15, 240) as u64).max(4);
     let require_hardware_encoder = config.require_hardware_encoder;
     let mut initial_engine = HostSessionEngine::new_platform_best(config)?;
-    if require_hardware_encoder && !initial_engine.encoder().is_hardware() {
+    if require_hardware_encoder && !initial_engine.all_tracks_hardware() {
         return Err(HostError::Encoder(EncoderError::InvalidConfig(
             "hardware NVENC encoder required but unavailable".into(),
         )));
@@ -966,7 +1169,7 @@ async fn run_peer_session(
                 };
 
                 // Small, latency-sensitive items go out directly, before the video burst.
-                if let Some(cursor) = raw.cursor.as_ref() {
+                for cursor in &raw.cursors {
                     let _ = transport.send_cursor(cursor).await;
                 }
                 if let Some(audio) = raw.audio.as_ref() {
@@ -1005,10 +1208,14 @@ async fn run_peer_session(
         })
     };
 
+    // The loop below is the only place that notices the peer is gone; see `PeerLiveness`.
+    let mut liveness = PeerLiveness::new(Instant::now());
     let control_result: Result<(), HostError> = async {
         loop {
-            match transport.recv_event().await {
-                Ok(InboundMediaEvent::Control(ctrl_msg)) => {
+            let silence_left = liveness.silence_remaining(Instant::now());
+            match tokio::time::timeout(silence_left, transport.recv_event()).await {
+                Ok(Ok(InboundMediaEvent::Control(ctrl_msg))) => {
+                    liveness.on_inbound(Instant::now());
                     if let ControlMessage::Ping { client_send_us } = &ctrl_msg {
                         // Same-machine measurement: how long the ping waited before the host
                         // control loop picked it up (socket queue + engine lock).
@@ -1038,19 +1245,41 @@ async fn run_peer_session(
                         debug!("retransmit queue full; dropping batch (the client will NACK again)");
                     }
                 }
-                Ok(InboundMediaEvent::PathPromoted(new_path)) => {
+                Ok(Ok(InboundMediaEvent::PathPromoted(new_path))) => {
+                    liveness.on_inbound(Instant::now());
                     info!(?new_path, "hot-promoted session transport from Relay to Direct P2P");
                 }
-                Ok(_) => {}
-                Err(err) => {
+                Ok(Ok(_)) => {
+                    liveness.on_inbound(Instant::now());
+                }
+                Ok(Err(err)) => {
+                    if liveness.on_recv_error(Instant::now()) {
+                        info!(session_id, "peer socket is gone ({err}); ending session");
+                        break;
+                    }
                     debug!("ignoring transient UDP receive error: {err}");
+                    // A closed peer port makes Windows report the same error on every receive;
+                    // pause between attempts so a dead peer cannot spin a core while we wait it out.
+                    tokio::time::sleep(RECV_ERROR_BACKOFF).await;
+                }
+                Err(_elapsed) => {
+                    info!(
+                        session_id,
+                        "peer silent for {PEER_SILENCE_TIMEOUT:?}; ending session"
+                    );
+                    break;
                 }
             }
             tokio::task::yield_now().await;
         }
+        Ok(())
     }
     .await;
     media_task.abort();
     egress_task.abort();
+    // Wait for both tasks to drop their engine and transport references before returning: the
+    // next session can only bind an output once this session's duplication object is released.
+    let _ = media_task.await;
+    let _ = egress_task.await;
     control_result
 }
