@@ -544,6 +544,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "prismadesk-client-viewer"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "clap",
+ "prismadesk-client-core",
+ "prismadesk-net",
+ "prismadesk-proto",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "windows",
+]
+
+[[package]]
 name = "prismadesk-host"
 version = "0.1.0"
 dependencies = [
