@@ -351,6 +351,7 @@ async fn full_cluster_cold_boot_wake_then_rtx5070ti_444_streaming_virtual_displa
             && cursors_received.load(Ordering::SeqCst) >= 2
             && cursor_bitmaps_received.load(Ordering::SeqCst) >= 1
             && audio_received.load(Ordering::SeqCst) >= 1
+            && session.topology().is_some()
         {
             break;
         }
@@ -372,6 +373,18 @@ async fn full_cluster_cold_boot_wake_then_rtx5070ti_444_streaming_virtual_displa
     );
     assert!(audio_received.load(Ordering::SeqCst) >= 1);
 
+    // The host reports however many displays the machine really has; the virtual display
+    // below must add exactly one on top of that count.
+    let initial_displays = session
+        .topology()
+        .expect("initial topology received")
+        .displays
+        .len();
+    assert!(
+        initial_displays >= 1,
+        "the host must report at least one display"
+    );
+
     // 7. Hot-plug an iPad Pro 2732x2048 @ 120Hz IDD Virtual Display over the live encrypted P2P session!
     session
         .send_virtual_display(VirtualDisplayCommand::CreateMonitor {
@@ -390,19 +403,23 @@ async fn full_cluster_cold_boot_wake_then_rtx5070ti_444_streaming_virtual_displa
         .expect("request app catalog");
 
     for _ in 0..120 {
-        let two_monitors = session
+        let virtual_added = session
             .topology()
-            .map(|t| t.displays.len() >= 2)
+            .map(|t| t.displays.len() > initial_displays)
             .unwrap_or(false);
         let has_apps = !session.seamless_store().app_catalog().is_empty();
-        if two_monitors && has_apps {
+        if virtual_added && has_apps {
             break;
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
 
     let topo = session.topology().expect("topology received");
-    assert_eq!(topo.displays.len(), 2);
+    assert_eq!(
+        topo.displays.len(),
+        initial_displays + 1,
+        "creating a virtual display must add exactly one display to the host topology"
+    );
     assert!(
         topo.displays
             .iter()
