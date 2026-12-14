@@ -1,0 +1,129 @@
+//! PrismaDesk desktop client: a peer that both connects to other machines and can be
+//! connected to.
+
+// The macOS backend is one FFI layer whose unsafe functions call other unsafe functions
+// throughout; each of them documents its own preconditions.
+#![allow(unsafe_op_in_unsafe_fn)]
+
+mod annexb;
+mod config;
+mod decode;
+mod discovery;
+mod host;
+mod input;
+#[cfg(windows)]
+mod mf;
+mod pixel;
+mod smoke;
+mod ui;
+mod viewer;
+
+use std::path::PathBuf;
+
+use clap::Parser;
+use tracing_subscriber::EnvFilter;
+
+#[derive(Debug, Parser)]
+#[command(name = "prismadesk-desktop", about = "PrismaDesk peer-to-peer desktop client")]
+struct Args {
+    /// Configuration file to use instead of the per-user default (lets two instances run on one machine).
+    #[arg(long)]
+    config: Option<PathBuf>,
+
+    /// Override the signaling server (host:port) for this run.
+    #[arg(long)]
+    server: Option<String>,
+
+    /// Override the access password for this run.
+    #[arg(long)]
+    password: Option<String>,
+
+    /// Override the device id for this run.
+    #[arg(long)]
+    device_id: Option<String>,
+
+    /// Override the device name for this run.
+    #[arg(long)]
+    name: Option<String>,
+
+    /// Override the ffmpeg executable path for this run.
+    #[arg(long)]
+    ffmpeg: Option<String>,
+
+    /// Run the host side and LAN discovery for this many seconds without a window, print status and exit.
+    #[arg(long)]
+    smoke_host: Option<u64>,
+
+    /// Connect without a window to "lan:IP:PORT" or to a device id through the server, print stats and exit.
+    #[arg(long)]
+    smoke_connect: Option<String>,
+
+    /// How long --smoke-connect stays connected.
+    #[arg(long, default_value_t = 10)]
+    smoke_secs: u64,
+
+    /// With --smoke-connect: also send mouse and keyboard events to the host.
+    #[arg(long)]
+    smoke_input: bool,
+
+    /// Override the direct-LAN host port for this run.
+    #[arg(long)]
+    direct_port: Option<u16>,
+
+    /// Open a remote-desktop session right after launch: "lan:IP:PORT" or a device id through the server.
+    #[arg(long)]
+    connect: Option<String>,
+}
+
+impl Args {
+    fn apply(&self, cfg: &mut config::AppConfig) {
+        if let Some(server) = &self.server {
+            cfg.server.signaling = server.clone();
+        }
+        if let Some(password) = &self.password {
+            cfg.password = password.clone();
+        }
+        if let Some(device_id) = &self.device_id {
+            cfg.device_id = device_id.clone();
+        }
+        if let Some(name) = &self.name {
+            cfg.device_name = name.clone();
+        }
+        if let Some(ffmpeg) = &self.ffmpeg {
+            cfg.ffmpeg = ffmpeg.clone();
+        }
+        if let Some(port) = self.direct_port {
+            cfg.direct_port = port;
+        }
+    }
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    tracing_subscriber::fmt()
+        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
+        .init();
+
+    let args = Args::parse();
+    let (mut cfg, cfg_path) = config::load_or_create_at(args.config.as_deref());
+    args.apply(&mut cfg);
+
+    if let Some(secs) = args.smoke_host {
+        return smoke::host(cfg, secs);
+    }
+    if let Some(target) = &args.smoke_connect {
+        return smoke::connect(cfg, target, args.smoke_secs, args.smoke_input);
+    }
+
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1180.0, 760.0])
+            .with_min_inner_size([860.0, 560.0]),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "PrismaDesk",
+        options,
+        Box::new(move |cc| Ok(Box::new(ui::DesktopApp::new(cc, cfg, cfg_path, args.connect)))),
+    )?;
+    Ok(())
+}

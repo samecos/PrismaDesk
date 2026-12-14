@@ -51,6 +51,8 @@ pub struct Counters {
     pub decoded: AtomicU64,
     /// Frames painted into the window.
     pub displayed: AtomicU64,
+    /// Mouse and keyboard events sent to the host.
+    pub input_sent: AtomicU64,
 }
 
 /// Latest-frame handoff from the decoder's reader thread to the UI thread.

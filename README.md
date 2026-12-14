@@ -45,7 +45,8 @@ PrismaDesk/
 │   ├── serverd/                # 单二进制自托管服务端 (Signaling + 双端口STUN + UDP/TCP-443 Relay)
 │   ├── wake-buddy/             # 极轻量局域网开机唤醒守护进程与智能插座 Webhook 执行器
 │   ├── host-win/               # Windows 宿主核心 (DXGI/WGC + D3D11 HLSL 4:4:4 + RTX 50系 NVENC + IDD + WASAPI)
-│   └── client-core/            # 跨平台客户端 Rust 会话内核与 Flutter C-ABI FFI 桥接层
+│   ├── client-core/            # 跨平台客户端 Rust 会话内核与 Flutter C-ABI FFI 桥接层
+│   └── desktop-client/         # 桌面图形对等客户端 (Windows x86-64 / macOS Apple Silicon)：设备列表 + 远程桌面
 ├── native-render/              # 各平台零拷贝硬解与 4:4:4 GPU 着色器桥接
 │   ├── apple-metal/            # macOS / iOS / iPadOS: VideoToolbox + Metal 4:4:4 / Dual-NV12 + IOSurface
 │   ├── win-d3d11/              # Windows: D3D11VA + DXGI Shared Texture + 原生无边框多窗口
@@ -113,6 +114,26 @@ cargo run --release -p prismadesk-wake-buddy -- daemon \
 cd client-flutter
 flutter run
 ```
+
+### 6. 桌面对等客户端 (`prismadesk-desktop`，Windows x86-64 / macOS Apple Silicon)
+
+同一个可执行文件既能连接别人，也能被别人连接。打开后会自动发现同一局域网内其它打开了客户端的机器，点“连接”即可看到对方桌面并操作键鼠；跨网络时在“设置”里填写自建 `prismadesk-serverd` 的信令地址，按设备号连接。
+
+```powershell
+# Windows
+.\scripts\build-desktop-client.ps1        # -> target\x86_64-pc-windows-msvc\release\prismadesk-desktop.exe
+```
+
+```bash
+# macOS（需在 Mac 上编译：Apple SDK 与系统框架只存在于 macOS）
+./scripts/build-desktop-client-macos.sh     # -> target/aarch64-apple-darwin/release/prismadesk-desktop
+```
+
+- **运行**：`prismadesk-desktop [--connect lan:IP:21121 | 设备号]`；设置保存在 `%APPDATA%\PrismaDesk\client.json`（Windows）或 `~/Library/Application Support/PrismaDesk/client.json`（macOS）。
+- **端口**：局域网发现 UDP `21120`（广播）；被连端的局域网直连 UDP `21121`（可在设置里修改）。同一台机器跑两个实例时用 `--config` 指定不同的配置文件和直连端口。
+- **被连（宿主）**：Windows 有 NVIDIA NVENC 时走 DXGI + NVENC 零拷贝；否则 GDI 抓屏 + 系统自带的 Media Foundation H.264 编码器（优先显卡驱动注册的硬件编码器，第一帧编不出来就自动换成微软软件编码器），`ffmpeg` 只是最后的回退。对方不宣称能解 4:4:4 时统一发 H.264 4:2:0，因为每台 Windows 都自带 H.264 解码器，而 HEVC / AV1 解码要另装扩展。macOS 走 ScreenCaptureKit + VideoToolbox（对方不宣称能解 4:4:4 时同样发 H.264 4:2:0，否则发 HEVC 4:2:0），需要在“系统设置 → 隐私与安全性”授予**屏幕录制**和**辅助功能**权限。
+- **连接（控制）**：Windows 用系统自带的 Media Foundation 解码（驱动注册的硬件解码器，或微软解码器 + D3D11VA），不需要 `ffmpeg`；只有 4:4:4、AV1 这类它解不了的流才交给 `ffmpeg`（需在 PATH 或在设置里指定路径），没有 `ffmpeg` 时也只宣称能解 4:2:0。macOS 用 VideoToolbox 硬解。
+- **当前范围**：画面 + 键鼠；不含音频、剪贴板与多屏切换，控制端显示对端主显示器。
 
 ---
 

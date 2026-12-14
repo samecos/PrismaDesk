@@ -13,7 +13,8 @@
 //!         --password PW
 //!     prismadesk-viewer --device-id win-host-rtx5070ti --cluster-key KEY --password PW
 //!
-//! Scope: one display, video only. No cursor overlay, no input forwarding, no audio.
+//! Scope: one display, video plus mouse and keyboard forwarding. No cursor overlay, no audio,
+//! no IME text. Ctrl+Shift+Q (or the close button) quits; every other key goes to the host.
 
 #[cfg(not(windows))]
 compile_error!("prismadesk-client-viewer currently requires Windows (Win32 GDI window)");
@@ -35,12 +36,12 @@ use prismadesk_client_core::{
     SeamlessStateStore, SessionCallbacks, SessionConnectionState,
 };
 use prismadesk_net::DeviceIdentity;
-use prismadesk_proto::{RelayNodeConfig, ServerClusterConfig, SessionViewMode};
+use prismadesk_proto::{InputEvent, RelayNodeConfig, ServerClusterConfig, SessionViewMode};
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
 use crate::decoder::{Counters, FrameSlot, VideoChunk};
-use crate::window::ViewerWindow;
+use crate::window::{InputSink, ViewerWindow};
 
 /// Warn when the decoder falls this many encoded frames behind the network.
 const QUEUE_WARN_DEPTH: u64 = 120;
@@ -223,6 +224,7 @@ fn spawn_stats(
                     decoded,
                     decode_fps,
                     displayed = counters.displayed.load(Ordering::Relaxed),
+                    inputs = counters.input_sent.load(Ordering::Relaxed),
                     "viewer stats"
                 );
                 if matches!(
@@ -283,6 +285,19 @@ fn main() -> Result<()> {
         started,
     )?;
 
+    let input_sink: InputSink = {
+        let session = Arc::clone(&session);
+        let counters = Arc::clone(&counters);
+        Arc::new(move |events: Vec<InputEvent>| {
+            counters
+                .input_sent
+                .fetch_add(events.len() as u64, Ordering::Relaxed);
+            if session.send_input_batch(events).is_err() {
+                warn!("input events dropped: session is not running");
+            }
+        })
+    };
+
     let deadline = args.secs.map(|secs| started + Duration::from_secs(secs));
     let mut viewer: Option<ViewerWindow> = None;
     let mut snapshot_pending = args.snapshot.clone();
@@ -297,10 +312,16 @@ fn main() -> Result<()> {
         if let Some(frame) = slot.take(Duration::from_millis(8)) {
             if viewer.is_none() {
                 let title = format!(
-                    "PrismaDesk Viewer - {} (display {})",
+                    "PrismaDesk Viewer - {} (display {}) - Ctrl+Shift+Q to quit",
                     args.device_id, args.display
                 );
-                match ViewerWindow::create(&title, frame.width, frame.height) {
+                match ViewerWindow::create(
+                    &title,
+                    frame.width,
+                    frame.height,
+                    Arc::clone(&input_sink),
+                    args.display as u64,
+                ) {
                     Ok(window) => {
                         let (left, top, right, bottom) = window.window_rect();
                         info!(
@@ -353,6 +374,7 @@ fn main() -> Result<()> {
     stop.store(true, Ordering::Relaxed);
     let _ = stats_thread.join();
     session.disconnect();
+    let echoes_dropped = viewer.as_ref().map_or(0, ViewerWindow::echoes_dropped);
     drop(viewer);
     let _ = decoder_thread.join();
     runtime.shutdown_timeout(Duration::from_secs(2));
@@ -360,6 +382,7 @@ fn main() -> Result<()> {
         received = counters.received.load(Ordering::Relaxed),
         decoded = counters.decoded.load(Ordering::Relaxed),
         displayed = counters.displayed.load(Ordering::Relaxed),
+        echoes_dropped,
         "viewer stopped"
     );
     result

@@ -8,6 +8,7 @@ members = [
     "crates/host-win",
     "crates/client-core",
     "crates/client-viewer",
+    "crates/desktop-client",
 ]
 
 [workspace.package]
