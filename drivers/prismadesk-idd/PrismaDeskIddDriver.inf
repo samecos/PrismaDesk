@@ -1,0 +1,72 @@
+;
+; PrismaDeskIddDriver.inf
+;
+
+[Version]
+PnpLockDown=1
+Signature="$Windows NT$"
+ClassGUID = {4D36E968-E325-11CE-BFC1-08002BE10318}
+Class = Display
+ClassVer = 2.0
+Provider=%ManufacturerName%
+CatalogFile=PrismaDeskIddDriver.cat
+DriverVer=12/15/2026,1.0.0.0
+
+[Manufacturer]
+%ManufacturerName%=Standard,NTamd64.10.0...22000
+
+[Standard.NTamd64.10.0...22000]
+%DeviceName%=MyDevice_Install, Root\PrismaDeskIddDriver
+%DeviceName%=MyDevice_Install, PrismaDeskIddDriver
+
+[SourceDisksFiles]
+PrismaDeskIddDriver.dll=1
+
+[SourceDisksNames]
+1 = %DiskName%
+
+; =================== UMDF Device ==================================
+
+[MyDevice_Install.NT]
+Include=WUDFRD.inf
+Needs=WUDFRD.NT
+CopyFiles=UMDriverCopy
+
+[MyDevice_Install.NT.hw]
+Include=WUDFRD.inf
+Needs=WUDFRD.NT.HW
+AddReg = MyDevice_HardwareDeviceSettings
+
+[MyDevice_HardwareDeviceSettings]
+HKR,, "UpperFilters",  %REG_MULTI_SZ%, "IndirectKmd"
+HKR, "WUDF", "DeviceGroupId", %REG_SZ%, "PrismaDeskIddDriverGroup"
+
+[MyDevice_Install.NT.Services]
+Include=WUDFRD.inf
+Needs=WUDFRD.NT.Services
+
+[MyDevice_Install.NT.Wdf]
+UmdfService=PrismaDeskIddDriver,PrismaDeskIddDriver_Install
+UmdfServiceOrder=PrismaDeskIddDriver
+UmdfKernelModeClientPolicy = AllowKernelModeClients
+
+[PrismaDeskIddDriver_Install]
+UmdfLibraryVersion=2.25.0
+ServiceBinary=%12%\UMDF\PrismaDeskIddDriver.dll
+UmdfExtensions = IddCx0102
+
+[DestinationDirs]
+UMDriverCopy=12,UMDF
+
+[UMDriverCopy]
+PrismaDeskIddDriver.dll
+
+; =================== Generic ==================================
+
+[Strings]
+ManufacturerName="PrismaDesk"
+DiskName="PrismaDesk IDD Driver Installation Disk"
+DeviceName="PrismaDesk Virtual Display Driver"
+
+REG_MULTI_SZ  = 0x00010000
+REG_SZ        = 0x00000000
