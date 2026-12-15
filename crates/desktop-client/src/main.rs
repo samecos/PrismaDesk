@@ -1,20 +1,23 @@
-//! PrismaDesk desktop client: a peer that both connects to other machines and can be
-//! connected to.
+//! PrismaDesk desktop client: asymmetric operator cockpit (`ControllerOnly` by default)
+//! with optional opt-in host mode (`--enable-host` / `--smoke-host` / Windows service).
 
 // The macOS backend is one FFI layer whose unsafe functions call other unsafe functions
 // throughout; each of them documents its own preconditions.
 #![allow(unsafe_op_in_unsafe_fn)]
 
 mod annexb;
+mod audio_out;
 mod av1;
 mod config;
 mod decode;
 mod discovery;
 mod host;
+mod hotkey_grab;
 mod input;
 #[cfg(windows)]
 mod mf;
 mod pixel;
+mod satellite_win;
 #[cfg(windows)]
 mod service_win;
 mod smoke;
@@ -27,7 +30,7 @@ use clap::Parser;
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
-#[command(name = "prismadesk-desktop", about = "PrismaDesk peer-to-peer desktop client")]
+#[command(name = "prismadesk-desktop", about = "PrismaDesk asymmetric operator cockpit & remote desktop client")]
 struct Args {
     /// Configuration file to use instead of the per-user default (lets two instances run on one machine).
     #[arg(long)]
@@ -52,6 +55,14 @@ struct Args {
     /// Override the ffmpeg executable path for this run.
     #[arg(long)]
     ffmpeg: Option<String>,
+
+    /// Force strict asymmetric operator mode ("Matrix" model: zero inbound UDP listener, zero cluster host registration, zero discovery broadcast).
+    #[arg(long)]
+    controller_only: bool,
+
+    /// Explicitly opt into inbound hosting (`RoleMode::HostOrPeer` + `allow_incoming = true`) for this run.
+    #[arg(long)]
+    enable_host: bool,
 
     /// Run the host side and LAN discovery for this many seconds without a window, print status and exit.
     #[arg(long)]
@@ -118,12 +129,26 @@ impl Args {
         if let Some(port) = self.direct_port {
             cfg.direct_port = port;
         }
+
+        let mut host_requested = self.enable_host || self.smoke_host.is_some();
+        #[cfg(windows)]
+        {
+            host_requested = host_requested || self.console_host || self.install_service;
+        }
+        if host_requested {
+            cfg.enable_hosting();
+        }
+        if self.controller_only {
+            cfg.enforce_controller_only();
+        }
     }
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
         .init();
 
     let args = Args::parse();
@@ -161,7 +186,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1180.0, 760.0])
+            .with_inner_size([1280.0, 800.0])
             .with_min_inner_size([860.0, 560.0]),
         ..Default::default()
     };
@@ -171,4 +196,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Box::new(move |cc| Ok(Box::new(ui::DesktopApp::new(cc, cfg, cfg_path, args.connect)))),
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::RoleMode;
+
+    #[test]
+    fn cli_flags_enforce_controller_only_and_enable_host_cleanly() {
+        let mut cfg = config::AppConfig::default();
+        assert_eq!(cfg.role_mode, RoleMode::ControllerOnly);
+        assert!(!cfg.is_hosting_enabled());
+
+        let enable = Args::parse_from(["prismadesk-desktop", "--enable-host"]);
+        enable.apply(&mut cfg);
+        assert_eq!(cfg.role_mode, RoleMode::HostOrPeer);
+        assert!(cfg.allow_incoming);
+        assert!(cfg.is_hosting_enabled());
+
+        let force_ctl = Args::parse_from(["prismadesk-desktop", "--controller-only"]);
+        force_ctl.apply(&mut cfg);
+        assert_eq!(cfg.role_mode, RoleMode::ControllerOnly);
+        assert!(!cfg.allow_incoming);
+        assert!(!cfg.is_hosting_enabled());
+
+        let mut smoke_cfg = config::AppConfig::default();
+        let smoke = Args::parse_from(["prismadesk-desktop", "--smoke-host", "2"]);
+        smoke.apply(&mut smoke_cfg);
+        assert_eq!(smoke_cfg.role_mode, RoleMode::HostOrPeer);
+        assert!(smoke_cfg.is_hosting_enabled());
+    }
 }

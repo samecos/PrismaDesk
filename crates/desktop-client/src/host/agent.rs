@@ -1,11 +1,13 @@
 //! Lifecycle of the host side: signaling registration, hole-punch rendezvous and the
 //! direct-LAN listener.
 //!
-//! Two ways in for a peer:
+//! In strict asymmetric `ControllerOnly` mode (`allow_incoming == false`), `HostAgent` spawns
+//! **zero** inbound UDP listeners and **zero** signaling registrations, guaranteeing that remote
+//! machines cannot connect to or control the operator workstation.
+//!
+//! When hosting is explicitly enabled (`allow_incoming == true`), two ways in exist for a peer:
 //! - **Direct LAN**: a UDP listener on a fixed port. The peer learns the port from the discovery
-//!   beacon and opens the session itself; no server is involved. The shared secret is
-//!   `SHA256(password || session_id)`, so the host derives it from the cleartext wire header of
-//!   the first datagram.
+//!   beacon and opens the session itself; no server is involved.
 //! - **Cluster**: registration with `prismadesk-serverd`; the server pushes a `PunchCoordinate`
 //!   for every peer that asks, and both sides punch / fall back to the relay.
 
@@ -18,9 +20,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use bytes::Bytes;
 use parking_lot::Mutex;
 use prismadesk_net::{
-    DeviceIdentity, HybridSessionTransport, SessionCipher,
-    discover_local_interface_candidates, probe_nat_and_reflexive_candidates, read_signaling_frame,
-    write_signaling_frame,
+    DeviceIdentity, HybridSessionTransport, SessionCipher, discover_local_interface_candidates,
+    probe_nat_and_reflexive_candidates, read_maybe_encrypted_signaling_frame,
+    respond_host_ephemeral_handshake_datagram, write_signaling_frame_auto,
 };
 use prismadesk_proto::{
     ChannelKind, DeviceRole, EndpointCandidate, NatType, RelayAllocation, ServerClusterConfig,
@@ -31,8 +33,10 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
-use super::session::{BackendFactory, DatagramSource, SessionParams, direct_lan_psk, run as run_session};
 use super::HostSettings;
+use super::session::{
+    BackendFactory, DatagramSource, SessionParams, direct_lan_psk, run as run_session,
+};
 
 /// Concurrent direct-LAN sessions one instance accepts.
 const MAX_DIRECT_SESSIONS: usize = 4;
@@ -99,9 +103,18 @@ impl HostAgent {
         backend: BackendFactory,
     ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
-        let (events_tx, mut events_rx) = mpsc::unbounded_channel::<HostEvent>();
         let mut tasks = Vec::new();
 
+        if !allow_incoming {
+            // Strict Asymmetric Operator Mode: zero inbound listeners, zero host signaling registration.
+            *status.lock() = HostStatus::default();
+            return Self {
+                stop,
+                tasks: Mutex::new(tasks),
+            };
+        }
+
+        let (events_tx, mut events_rx) = mpsc::unbounded_channel::<HostEvent>();
         {
             let status = Arc::clone(&status);
             tasks.push(rt.spawn(async move {
@@ -111,27 +124,26 @@ impl HostAgent {
             }));
         }
 
-        if allow_incoming {
-            if let Some(cluster) = cluster {
-                tasks.push(rt.spawn(cluster_loop(
-                    settings.clone(),
-                    cluster,
-                    identity,
-                    status.clone(),
-                    events_tx.clone(),
-                    backend.clone(),
-                    stop.clone(),
-                )));
-            }
-            tasks.push(rt.spawn(direct_loop(
-                settings,
-                direct_port,
-                status,
-                events_tx,
-                backend,
+        if let Some(cluster) = cluster {
+            tasks.push(rt.spawn(cluster_loop(
+                settings.clone(),
+                cluster,
+                identity.clone(),
+                status.clone(),
+                events_tx.clone(),
+                backend.clone(),
                 stop.clone(),
             )));
         }
+        tasks.push(rt.spawn(direct_loop(
+            settings,
+            identity,
+            direct_port,
+            status,
+            events_tx,
+            backend,
+            stop.clone(),
+        )));
 
         Self {
             stop,
@@ -156,7 +168,11 @@ impl Drop for HostAgent {
 fn apply_event(status: &Mutex<HostStatus>, event: HostEvent) {
     let mut st = status.lock();
     match event {
-        HostEvent::SessionStarted { session_id, peer, via } => {
+        HostEvent::SessionStarted {
+            session_id,
+            peer,
+            via,
+        } => {
             st.sessions.retain(|s| s.session_id != session_id);
             st.sessions.push(InboundSession {
                 session_id,
@@ -218,7 +234,10 @@ async fn cluster_once(
     backend: &BackendFactory,
     stop: &Arc<AtomicBool>,
 ) -> Result<(), String> {
-    let stun = match (resolve(&cluster.stun_primary).await, resolve(&cluster.stun_secondary).await) {
+    let stun = match (
+        resolve(&cluster.stun_primary).await,
+        resolve(&cluster.stun_secondary).await,
+    ) {
         (Some(primary), Some(secondary)) => Some((primary, secondary)),
         _ => None,
     };
@@ -228,7 +247,8 @@ async fn cluster_once(
         .await
         .map_err(|e| format!("connect {}: {e}", cluster.signaling_endpoint))?;
     let _ = tcp.set_nodelay(true);
-    write_signaling_frame(
+    let sig_key = cluster.cluster_access_key.as_deref();
+    write_signaling_frame_auto(
         &mut tcp,
         &SignalingMessage::Register {
             device_id: settings.device_id.clone(),
@@ -242,13 +262,19 @@ async fn cluster_once(
             candidates: candidates.clone(),
             host_mac_addrs: Vec::new(),
         },
+        sig_key,
     )
     .await
     .map_err(|e| format!("register: {e}"))?;
 
-    match read_signaling_frame(&mut tcp).await.map_err(|e| format!("register reply: {e}"))? {
+    match read_maybe_encrypted_signaling_frame(&mut tcp, sig_key)
+        .await
+        .map_err(|e| format!("register reply: {e}"))?
+    {
         SignalingMessage::RegisterAck { ok: true, .. } => {}
-        SignalingMessage::RegisterAck { ok: false, message, .. } => {
+        SignalingMessage::RegisterAck {
+            ok: false, message, ..
+        } => {
             return Err(format!("服务器拒绝注册: {message}"));
         }
         other => warn!(?other, "unexpected reply to Register"),
@@ -275,9 +301,9 @@ async fn cluster_once(
                     candidates: candidates.clone(),
                     nat_type: nat,
                 };
-                write_signaling_frame(&mut tcp, &beat).await.map_err(|e| format!("heartbeat: {e}"))?;
+                write_signaling_frame_auto(&mut tcp, &beat, sig_key).await.map_err(|e| format!("heartbeat: {e}"))?;
             }
-            frame = read_signaling_frame(&mut tcp) => {
+            frame = read_maybe_encrypted_signaling_frame(&mut tcp, sig_key) => {
                 match frame.map_err(|e| format!("signaling read: {e}"))? {
                     SignalingMessage::PunchCoordinate {
                         session_id,
@@ -325,7 +351,7 @@ async fn cluster_once(
                                     candidates: candidates.clone(),
                                     nat_type: nat,
                                 };
-                                write_signaling_frame(&mut tcp, &beat).await.map_err(|e| format!("heartbeat: {e}"))?;
+                                write_signaling_frame_auto(&mut tcp, &beat, sig_key).await.map_err(|e| format!("heartbeat: {e}"))?;
                             }
                             Err(err) => warn!("cannot refresh the session socket: {err}"),
                         }
@@ -383,13 +409,15 @@ fn spawn_cluster_session(
 
 async fn direct_loop(
     settings: Arc<HostSettings>,
+    identity: DeviceIdentity,
     port: u16,
     status: Arc<Mutex<HostStatus>>,
     events: mpsc::UnboundedSender<HostEvent>,
     backend: BackendFactory,
     stop: Arc<AtomicBool>,
 ) {
-    let socket = match HybridSessionTransport::bind_any_ipv4(port) {
+    let _host_pubkey = identity.public_bytes();
+    let socket = match HybridSessionTransport::bind_dual_stack(port) {
         Ok(socket) => Arc::new(socket),
         Err(err) => {
             status.lock().last_error = Some(format!("局域网直连端口 {port} 不可用: {err}"));
@@ -397,15 +425,17 @@ async fn direct_loop(
             return;
         }
     };
+    let bound_port = socket.local_addr().map_or(port, |a| a.port());
     {
         let mut st = status.lock();
         st.direct_listening = true;
-        st.direct_port = port;
+        st.direct_port = bound_port;
     }
-    info!(port, device_id = %settings.device_id, "direct-LAN host listener ready");
+    info!(port = bound_port, device_id = %settings.device_id, "direct-LAN host listener ready");
 
     struct Entry {
         tx: mpsc::UnboundedSender<(Bytes, SocketAddr)>,
+        host_hello_reply: Option<Bytes>,
     }
     let mut sessions: HashMap<u64, Entry> = HashMap::new();
     let mut buf = vec![0u8; 16 * 1024];
@@ -422,8 +452,57 @@ async fn direct_loop(
             received = socket.recv_from(&mut buf) => {
                 let Ok((n, src)) = received else { continue };
                 let Ok(header) = WireHeader::decode(&buf[..n]) else { continue };
-                // A direct session is encrypted from its very first datagram; anything else on
-                // this port is not ours.
+
+                // Forward-secret X25519 Direct-LAN handshake (`ClientHello` -> `HostHello`):
+                if header.channel == ChannelKind::Handshake && !header.is_encrypted() {
+                    if let Some(existing) = sessions.get(&header.session_id) {
+                        if let Some(reply) = &existing.host_hello_reply {
+                            let _ = socket.send_to(reply, src).await;
+                        }
+                        continue;
+                    }
+                    if sessions.len() >= MAX_DIRECT_SESSIONS {
+                        continue;
+                    }
+                    if let Ok((cipher, session_id, host_hello)) =
+                        respond_host_ephemeral_handshake_datagram(
+                            &buf[..n],
+                            &identity,
+                            settings.password.as_deref(),
+                        )
+                    {
+                        let _ = socket.send_to(&host_hello, src).await;
+                        let cipher = Arc::new(cipher);
+                        let transport = Arc::new(HybridSessionTransport::new(
+                            Arc::clone(&socket),
+                            session_id,
+                            settings.device_id.clone(),
+                            cipher,
+                            0,
+                        ));
+                        transport.set_direct_peer(src, TransportTier::LanDirect);
+                        let (tx, rx) = mpsc::unbounded_channel();
+                        sessions.insert(
+                            session_id,
+                            Entry {
+                                tx,
+                                host_hello_reply: Some(host_hello),
+                            },
+                        );
+                        let params = SessionParams {
+                            session_id,
+                            via: "lan",
+                            peer_hint: format!("lan:{src}"),
+                            settings: Arc::clone(&settings),
+                            backend: Arc::clone(&backend),
+                            events: events.clone(),
+                        };
+                        tokio::spawn(run_session(params, transport, DatagramSource::Fed(rx)));
+                    }
+                    continue;
+                }
+
+                // Encrypted session datagrams (either post-handshake X25519 or legacy PSK fallback):
                 if !header.is_encrypted() || header.session_id == 0 {
                     continue;
                 }
@@ -451,7 +530,13 @@ async fn direct_loop(
                 transport.set_direct_peer(src, TransportTier::LanDirect);
                 let (tx, rx) = mpsc::unbounded_channel();
                 let _ = tx.send((raw, src));
-                sessions.insert(header.session_id, Entry { tx });
+                sessions.insert(
+                    header.session_id,
+                    Entry {
+                        tx,
+                        host_hello_reply: None,
+                    },
+                );
                 let params = SessionParams {
                     session_id: header.session_id,
                     via: "lan",
@@ -473,7 +558,8 @@ async fn probe_socket(
     settings: &HostSettings,
     stun: Option<(SocketAddr, SocketAddr)>,
 ) -> Result<(Arc<UdpSocket>, NatType, Vec<EndpointCandidate>), String> {
-    let socket = HybridSessionTransport::bind_any_ipv4(0).map_err(|e| format!("bind udp: {e}"))?;
+    let socket =
+        HybridSessionTransport::bind_dual_stack_any().map_err(|e| format!("bind udp: {e}"))?;
     let port = socket.local_addr().map_err(|e| e.to_string())?.port();
     let mut nat = NatType::PortRestrictedCone;
     let mut candidates = discover_local_interface_candidates(port);
@@ -514,19 +600,75 @@ fn now_unix() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use prismadesk_proto::EncodeQualityMode;
 
     #[test]
     fn session_events_track_inbound_sessions() {
         let status = Mutex::new(HostStatus::default());
-        apply_event(&status, HostEvent::SessionStarted { session_id: 7, peer: "lan:192.168.1.5:5000".into(), via: "lan" });
-        apply_event(&status, HostEvent::SessionAuthenticated { session_id: 7, peer_device_id: "mac-studio".into() });
+        apply_event(
+            &status,
+            HostEvent::SessionStarted {
+                session_id: 7,
+                peer: "lan:192.168.1.5:5000".into(),
+                via: "lan",
+            },
+        );
+        apply_event(
+            &status,
+            HostEvent::SessionAuthenticated {
+                session_id: 7,
+                peer_device_id: "mac-studio".into(),
+            },
+        );
         {
             let st = status.lock();
             assert_eq!(st.sessions.len(), 1);
             assert_eq!(st.sessions[0].peer, "mac-studio");
             assert_eq!(st.sessions[0].via, "lan");
         }
-        apply_event(&status, HostEvent::SessionEnded { session_id: 7, reason: "closed".into() });
+        apply_event(
+            &status,
+            HostEvent::SessionEnded {
+                session_id: 7,
+                reason: "closed".into(),
+            },
+        );
         assert!(status.lock().sessions.is_empty());
+    }
+
+    #[tokio::test]
+    async fn asymmetric_controller_only_spawns_zero_inbound_listeners() {
+        let status = Arc::new(Mutex::new(HostStatus {
+            registered: true,
+            direct_listening: true,
+            direct_port: 21121,
+            ..HostStatus::default()
+        }));
+        let settings = Arc::new(HostSettings {
+            device_id: "operator-1".into(),
+            device_name: "Operator".into(),
+            password: Some("Secret99".into()),
+            quality: EncodeQualityMode::VisualLossless444,
+            target_fps: 160,
+            max_bitrate_kbps: 120_000,
+            fec_overhead_percent: 20,
+        });
+        let agent = HostAgent::start(
+            &tokio::runtime::Handle::current(),
+            settings,
+            None,
+            DeviceIdentity::generate(),
+            false,
+            0,
+            Arc::clone(&status),
+            Arc::new(|| Err("no backend should be instantiated".into())),
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let st = status.lock().clone();
+        assert!(!st.registered);
+        assert!(!st.direct_listening);
+        assert_eq!(st.direct_port, 0);
+        assert!(agent.tasks.lock().is_empty());
+        agent.stop();
     }
 }

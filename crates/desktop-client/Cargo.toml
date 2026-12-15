@@ -3,7 +3,7 @@ name = "prismadesk-desktop"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "PrismaDesk peer-to-peer desktop client (macOS Apple Silicon / Windows x86_64): device list + remote desktop; every instance can connect to other instances and be connected to"
+description = "PrismaDesk asymmetric operator cockpit (macOS Apple Silicon / Windows x86_64): ControllerOnly by default (zero inbound listeners); inbound hosting requires explicit opt-in (--enable-host)"
 
 [[bin]]
 name = "prismadesk-desktop"
@@ -35,11 +35,21 @@ windows = { version = "0.58", features = [
     "Win32_Foundation",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Direct3D_Fxc",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
+    "Win32_Media_Audio",
+    "Win32_Media_Audio_Endpoints",
     "Win32_Media_MediaFoundation",
     "Win32_System_Com",
+    "Win32_System_DataExchange",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_Threading",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
 ] }
 

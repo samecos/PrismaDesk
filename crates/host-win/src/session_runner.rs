@@ -13,13 +13,15 @@ use parking_lot::Mutex;
 use prismadesk_net::{
     DeviceIdentity, EncodedVideoShard, FecVideoPacketizer, HybridSessionTransport,
     InboundMediaEvent, OutboundShardRetransmitCache, SessionCipher,
-    probe_nat_and_reflexive_candidates, read_signaling_frame, write_signaling_frame,
+    probe_nat_and_reflexive_candidates, read_maybe_encrypted_signaling_frame,
+    write_signaling_frame_auto,
 };
 use prismadesk_proto::{
-    AudioCaptureScope, AudioPacket, ClipboardPayload, ControlMessage, CursorFastUpdate,
-    DEFAULT_SIGNALING_PORT, DEFAULT_STUN_PRIMARY_PORT, DEFAULT_STUN_SECONDARY_PORT, DeviceRole,
-    EncodeQualityMode, SeamlessClientCommand, SeamlessWindowEvent, SessionViewMode,
-    SignalingMessage, VideoFeedback, VideoTrackConfig,
+    AudioCaptureScope, AudioPacket, ClipboardFormatKind, ClipboardPayload, ControlMessage,
+    CursorFastUpdate, DEFAULT_SIGNALING_PORT, DEFAULT_STUN_PRIMARY_PORT,
+    DEFAULT_STUN_SECONDARY_PORT, DeviceRole, EncodeQualityMode, SeamlessClientCommand,
+    SeamlessWindowEvent, SessionViewMode, SignalingMessage, VideoFeedback, VideoTrackConfig,
+    VirtualDisplayCommand,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -33,6 +35,7 @@ use crate::audio_wasapi::{
 use crate::capture_dxgi_wgc::{
     CaptureTarget, FrameCaptureBackend, SyntheticTestCaptureBackend,
 };
+use crate::clipboard_win::{ClipboardError, WinClipboardManager};
 use crate::encode_nvenc::{
     ClientCodecCaps, EncodedFrameOutput, EncoderError, GpuCapabilityProfile, NvencSessionConfig,
     VideoEncoderBackend, create_best_encoder, probe_nvenc_driver_caps,
@@ -57,6 +60,8 @@ pub enum HostError {
     Audio(#[from] crate::audio_wasapi::AudioError),
     #[error("input/power error: {0}")]
     InputPower(#[from] crate::input_power::InputPowerError),
+    #[error("clipboard error: {0}")]
+    Clipboard(#[from] ClipboardError),
     #[error("signaling rejected registration: {0}")]
     SignalingRejected(String),
     #[error("invalid address '{addr}': {reason}")]
@@ -121,6 +126,7 @@ pub struct MediaTickOutput {
     pub cursor: Option<CursorFastUpdate>,
     pub video_shards: Vec<EncodedVideoShard>,
     pub audio: Option<AudioPacket>,
+    pub audio_packets: Vec<AudioPacket>,
     pub seamless_events: Vec<SeamlessWindowEvent>,
 }
 
@@ -137,8 +143,26 @@ pub struct RawMediaTick {
     pub cursors: Vec<CursorFastUpdate>,
     pub frames: Vec<TrackFrame>,
     pub audio: Option<AudioPacket>,
+    pub audio_packets: Vec<AudioPacket>,
     pub seamless_events: Vec<SeamlessWindowEvent>,
     pub fec_overhead_percent: u8,
+}
+
+/// Computes microsecond-precision frame pacing interval for `15Hz`–`360Hz` high-refresh displays
+/// (`160Hz` -> exact `6_250 µs`, `240Hz` -> `4_166 µs`, `360Hz` -> `2_777 µs`).
+pub fn compute_frame_period(target_fps: u16) -> Duration {
+    let clamped_fps = target_fps.clamp(15, 360) as u64;
+    Duration::from_micros((1_000_000 / clamped_fps).max(2_500))
+}
+
+/// Constant-time 32-byte digest comparison (XOR fold with `black_box` barrier against timing side channels).
+#[inline(never)]
+pub fn constant_time_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut acc = 0u8;
+    for i in 0..32 {
+        acc |= std::hint::black_box(a[i] ^ b[i]);
+    }
+    std::hint::black_box(acc) == 0
 }
 
 /// Phase B of a media tick: GF(256) FEC packetization. CPU-bound and independent of the engine,
@@ -150,7 +174,7 @@ pub fn packetize_media_tick(
     let mut shards = Vec::new();
     for track_frame in &tick.frames {
         let frame = &track_frame.frame;
-        shards.extend(packetizer.packetize_frame(
+        shards.extend(packetizer.packetize_frame_with_pts(
             track_frame.track_id,
             frame.substream_id,
             frame.frame_id,
@@ -158,6 +182,7 @@ pub fn packetize_media_tick(
             frame.is_intra_refresh,
             frame.host_encode_us,
             frame.format_tag,
+            frame.capture_pts_us,
             &frame.bitstream,
         )?);
     }
@@ -173,11 +198,15 @@ struct TrackState {
 
 /// Self-contained per-session Host media & control engine.
 /// Decoupled from socket I/O so every feedback loop (NACK, RFI, Virtual Display, Seamless App,
-/// Auth, Input/Power) is directly unit-testable on any OS.
+/// Auth, Input/Power, Privacy Mode, Clipboard) is directly unit-testable on any OS.
 pub struct HostSessionEngine {
     config: HostConfig,
     session_id: u64,
     authenticated: bool,
+    allow_unsalted_auth: bool,
+    session_origin: Instant,
+    audio_enabled: bool,
+    last_audio_seq: u32,
     gpu_profile: GpuCapabilityProfile,
     client_caps: ClientCodecCaps,
     view_mode: SessionViewMode,
@@ -194,6 +223,7 @@ pub struct HostSessionEngine {
     audio: Box<dyn AudioCaptureBackend>,
     input: Win32InputInjector,
     power: PowerManager,
+    clipboard: WinClipboardManager,
     last_clipboard: Option<ClipboardPayload>,
 }
 
@@ -204,12 +234,19 @@ impl HostSessionEngine {
     pub fn new(
         config: HostConfig,
         capture: Box<dyn FrameCaptureBackend>,
-        audio: Box<dyn AudioCaptureBackend>,
+        mut audio: Box<dyn AudioCaptureBackend>,
         gpu_profile: GpuCapabilityProfile,
         d3d11_device: Option<*mut c_void>,
     ) -> Result<Self, HostError> {
+        let session_origin = Instant::now();
+        audio.set_pts_origin(session_origin);
+
+        let is_synthetic = d3d11_device.is_none();
         let initial_topology = capture.enumerate_displays()?;
         let mut input = Win32InputInjector::new();
+        if is_synthetic {
+            input = input.with_dry_run(true);
+        }
         input.mapper_mut().update_from_topology(&initial_topology);
 
         let initial_display_ids = initial_topology
@@ -218,7 +255,11 @@ impl HostSessionEngine {
             .map(|d| vec![d.display_id])
             .unwrap_or_else(|| vec![0]);
 
-        let virtual_display = VirtualDisplayController::new(initial_topology);
+        let mut virtual_display = VirtualDisplayController::new(initial_topology);
+        if is_synthetic {
+            virtual_display = virtual_display.with_dry_run(true);
+        }
+        let clipboard = WinClipboardManager::new().with_dry_run(is_synthetic);
         let retransmit_cache = Arc::new(Mutex::new(OutboundShardRetransmitCache::new(
             config.retransmit_cache_size,
         )));
@@ -229,6 +270,10 @@ impl HostSessionEngine {
             config,
             session_id: 0,
             authenticated,
+            allow_unsalted_auth: false,
+            session_origin,
+            audio_enabled: true,
+            last_audio_seq: 0,
             gpu_profile,
             client_caps: ClientCodecCaps::default(),
             view_mode: SessionViewMode::FullDesktop {
@@ -243,6 +288,7 @@ impl HostSessionEngine {
             audio,
             input,
             power,
+            clipboard,
             last_clipboard: None,
         };
         engine.ensure_tracks();
@@ -264,9 +310,10 @@ impl HostSessionEngine {
     }
 
     /// Brings the track set in line with the view mode and topology: one track, with its own
-    /// encoder, per active display. Returns a `ConfigureVideoTrack` per track so the client
-    /// learns the track layout, codec and geometry.
+    /// encoder, per active display. Returns `RemoveVideoTrack` for closed tracks plus
+    /// `ConfigureVideoTrack` per active track so the client learns the track layout, codec and geometry.
     fn ensure_tracks(&mut self) -> Vec<SessionOutboundAction> {
+        let mut actions = Vec::new();
         let desired: Vec<(u32, CaptureTarget)> = match &self.view_mode {
             SessionViewMode::FullDesktop { active_display_ids } => {
                 let ids: Vec<u32> = if active_display_ids.is_empty() {
@@ -305,16 +352,32 @@ impl HostSessionEngine {
         for track_id in stale {
             self.tracks.remove(&track_id);
             info!(track_id, "removed video track");
+            actions.push(SessionOutboundAction::Control(
+                ControlMessage::RemoveVideoTrack { track_id },
+            ));
         }
 
         for (display_id, target) in desired {
-            if let Some(track) = self.tracks.values_mut().find(|t| t.display_id == display_id) {
-                track.target = target;
-                continue;
-            }
             let Some(disp) = self.virtual_display.find_display(display_id).cloned() else {
                 continue;
             };
+            if let Some(track) = self.tracks.values_mut().find(|t| t.display_id == display_id) {
+                track.target = target;
+                let curr_cfg = track.encoder.config();
+                if curr_cfg.width != disp.width || curr_cfg.height != disp.height {
+                    let resized_cfg = NvencSessionConfig::negotiate(
+                        &self.gpu_profile,
+                        &self.client_caps,
+                        self.config.default_quality,
+                        disp.width,
+                        disp.height,
+                        self.config.target_fps,
+                        self.config.max_bitrate_kbps,
+                    );
+                    let _ = track.encoder.reconfigure(resized_cfg);
+                }
+                continue;
+            }
             let track_id = self
                 .tracks
                 .keys()
@@ -351,27 +414,25 @@ impl HostSessionEngine {
             );
         }
 
-        self.tracks
-            .iter()
-            .map(|(track_id, track)| {
-                let cfg = track.encoder.config();
-                SessionOutboundAction::Control(ControlMessage::ConfigureVideoTrack(
-                    VideoTrackConfig {
-                        track_id: *track_id,
-                        target_id: track.display_id as u64,
-                        codec: cfg.codec,
-                        chroma: cfg.chroma,
-                        bit_depth: cfg.bit_depth,
-                        quality_mode: cfg.quality_mode,
-                        width: cfg.width,
-                        height: cfg.height,
-                        target_fps: cfg.target_fps,
-                        max_bitrate_kbps: cfg.max_bitrate_kbps,
-                        intra_refresh: cfg.intra_refresh,
-                    },
-                ))
-            })
-            .collect()
+        actions.extend(self.tracks.iter().map(|(track_id, track)| {
+            let cfg = track.encoder.config();
+            SessionOutboundAction::Control(ControlMessage::ConfigureVideoTrack(
+                VideoTrackConfig {
+                    track_id: *track_id,
+                    target_id: track.display_id as u64,
+                    codec: cfg.codec,
+                    chroma: cfg.chroma,
+                    bit_depth: cfg.bit_depth,
+                    quality_mode: cfg.quality_mode,
+                    width: cfg.width,
+                    height: cfg.height,
+                    target_fps: cfg.target_fps,
+                    max_bitrate_kbps: cfg.max_bitrate_kbps,
+                    intra_refresh: cfg.intra_refresh,
+                },
+            ))
+        }));
+        actions
     }
 
     /// Creates the best platform-native session engine (DXGI/WGC + NVENC + WASAPI on Windows,
@@ -411,6 +472,21 @@ impl HostSessionEngine {
         self.session_id = session_id;
     }
 
+    pub fn session_id(&self) -> u64 {
+        self.session_id
+    }
+
+    /// Explicitly opts into accepting legacy unsalted `SHA256(password)` proofs even when a non-zero
+    /// `session_id` is bound (disabled by default to defeat cross-session proof replay).
+    pub fn set_allow_unsalted_auth(&mut self, allow: bool) {
+        self.allow_unsalted_auth = allow;
+    }
+
+    /// Session-relative monotonic presentation clock in microseconds (shared across all video tracks & WASAPI audio).
+    pub fn monotonic_pts_us(&self) -> u64 {
+        self.session_origin.elapsed().as_micros().max(1) as u64
+    }
+
     pub fn gpu_profile(&self) -> &GpuCapabilityProfile {
         &self.gpu_profile
     }
@@ -445,8 +521,25 @@ impl HostSessionEngine {
         &self.power
     }
 
+    pub fn clipboard_manager(&self) -> &WinClipboardManager {
+        &self.clipboard
+    }
+
+    pub fn clipboard_manager_mut(&mut self) -> &mut WinClipboardManager {
+        &mut self.clipboard
+    }
+
+    /// Switches between isolated dry-run clipboard memory and real Win32 OS clipboard access.
+    pub fn set_real_os_clipboard(&mut self, enabled: bool) {
+        self.clipboard.set_dry_run(!enabled);
+    }
+
     pub fn last_clipboard(&self) -> Option<&ClipboardPayload> {
         self.last_clipboard.as_ref()
+    }
+
+    pub fn is_audio_enabled(&self) -> bool {
+        self.audio_enabled
     }
 
     fn current_capture_target(&self) -> CaptureTarget {
@@ -473,6 +566,11 @@ impl HostSessionEngine {
         &mut self,
         msg: ControlMessage,
     ) -> Result<Vec<SessionOutboundAction>, HostError> {
+        if msg.requires_authenticated_session() && !self.authenticated {
+            warn!(?msg, "rejecting unauthenticated control command");
+            return Ok(Vec::new());
+        }
+
         let mut actions = Vec::new();
 
         match msg {
@@ -492,10 +590,17 @@ impl HostSessionEngine {
                 let accepted = match &self.config.access_password {
                     None => true,
                     Some(expected_pw) => {
-                        let unsalted = compute_password_proof_sha256(expected_pw);
                         let salted =
                             compute_salted_password_proof_sha256(expected_pw, self.session_id);
-                        password_proof_sha256 == salted || password_proof_sha256 == unsalted
+                        let unsalted = compute_password_proof_sha256(expected_pw);
+                        let match_salted = constant_time_eq_32(&password_proof_sha256, &salted);
+                        let match_unsalted =
+                            constant_time_eq_32(&password_proof_sha256, &unsalted);
+                        if self.session_id == 0 || self.allow_unsalted_auth {
+                            match_salted | match_unsalted
+                        } else {
+                            match_salted
+                        }
                     }
                 };
                 self.authenticated = accepted;
@@ -578,6 +683,27 @@ impl HostSessionEngine {
                             .invalidate_reference_frames(damaged_frame_id, last_good_frame_id)?;
                     }
                 }
+                VideoFeedback::SelectiveNackSubstream {
+                    track_id,
+                    substream_id,
+                    frame_id,
+                    missing_shards,
+                } => {
+                    let found = self
+                        .retransmit_cache
+                        .lock()
+                        .lookup(track_id, frame_id, &missing_shards);
+                    for shard in found {
+                        if shard.header.substream_id == substream_id {
+                            actions.push(SessionOutboundAction::RetransmitShard(shard));
+                        }
+                    }
+                }
+                VideoFeedback::RequestKeyframe { track_id } => {
+                    if let Some(track) = self.tracks.get_mut(&track_id) {
+                        track.encoder.force_keyframe();
+                    }
+                }
                 VideoFeedback::ClientCodecCapabilities {
                     supports_hevc_444_hw,
                     supports_av1_444_hw,
@@ -647,11 +773,27 @@ impl HostSessionEngine {
                 actions.extend(self.ensure_tracks());
             }
             ControlMessage::VirtualDisplay(cmd) => {
+                let is_privacy_cmd = matches!(
+                    cmd,
+                    VirtualDisplayCommand::SetPrivacyMode { .. }
+                        | VirtualDisplayCommand::SetPrivacyBlankPhysicalMonitors { .. }
+                );
                 let updated = self.virtual_display.apply_command(cmd)?;
                 self.input.mapper_mut().update_from_topology(&updated);
                 actions.push(SessionOutboundAction::Control(
                     ControlMessage::DisplayTopologyChanged(updated),
                 ));
+                if is_privacy_cmd {
+                    let st = self.virtual_display.privacy_status();
+                    actions.push(SessionOutboundAction::Control(
+                        ControlMessage::PrivacyModeStatus {
+                            active: st.active,
+                            curtain_monitors: st.curtain_monitors,
+                            physical_input_blocked: st.physical_input_blocked,
+                            local_speakers_muted: st.local_speakers_muted,
+                        },
+                    ));
+                }
                 actions.extend(self.ensure_tracks());
             }
             ControlMessage::SeamlessCommand(cmd) => {
@@ -699,7 +841,49 @@ impl HostSessionEngine {
             }
             ControlMessage::Clipboard(payload) => {
                 debug!("received remote clipboard synchronization payload");
+                if let Err(err) = self.clipboard.write_payload(&payload) {
+                    warn!("failed to synchronize remote clipboard to OS: {err}");
+                }
                 self.last_clipboard = Some(payload);
+            }
+            ControlMessage::ClipboardRequest { format } => {
+                let from_os = self.clipboard.read_format(format).ok().flatten();
+                let fallback = if from_os.is_none() {
+                    match (&self.last_clipboard, format) {
+                        (Some(ClipboardPayload::PlainText(s)), ClipboardFormatKind::PlainText) => {
+                            Some(ClipboardPayload::PlainText(s.clone()))
+                        }
+                        (Some(ClipboardPayload::Html(h)), ClipboardFormatKind::Html) => {
+                            Some(ClipboardPayload::Html(h.clone()))
+                        }
+                        (Some(ClipboardPayload::ImagePng(b)), ClipboardFormatKind::ImagePng) => {
+                            Some(ClipboardPayload::ImagePng(b.clone()))
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                if let Some(payload) = from_os.or(fallback) {
+                    actions.push(SessionOutboundAction::Control(ControlMessage::Clipboard(
+                        payload,
+                    )));
+                }
+            }
+            ControlMessage::AudioConfig {
+                enabled,
+                codec,
+                sample_rate_hz,
+                channels,
+            } => {
+                self.audio_enabled = enabled;
+                info!(
+                    enabled,
+                    ?codec,
+                    sample_rate_hz,
+                    channels,
+                    "updated host audio streaming configuration"
+                );
             }
             ControlMessage::Power(cmd) => {
                 self.power.execute(cmd)?;
@@ -711,35 +895,109 @@ impl HostSessionEngine {
                 info!(?new_tier, probe_token, "client notified transport promotion");
             }
             ControlMessage::AuthResult { .. }
+            | ControlMessage::RemoveVideoTrack { .. }
             | ControlMessage::DisplayTopologyChanged(_)
-            | ControlMessage::SeamlessEvent(_) => {}
+            | ControlMessage::PrivacyModeStatus { .. }
+            | ControlMessage::SeamlessEvent(_)
+            | ControlMessage::ClipboardOffer { .. }
+            | ControlMessage::MediaSyncClock { .. } => {}
         }
 
         Ok(actions)
     }
 
+    /// Drains all queued 48kHz stereo WASAPI audio packets (up to 16 per tick).
+    pub fn drain_audio_packets(&mut self) -> Result<Vec<AudioPacket>, HostError> {
+        if !self.audio_enabled {
+            return Ok(Vec::new());
+        }
+        let packets = self.audio.drain_packets()?;
+        if let Some(last) = packets.last() {
+            self.last_audio_seq = last.sequence;
+        }
+        Ok(packets)
+    }
+
+    /// Polls the host OS clipboard for new local changes (suppressing echoes of remote writes)
+    /// and returns `[ClipboardOffer, Clipboard]` messages when changed.
+    pub fn poll_clipboard_updates(&mut self) -> Vec<ControlMessage> {
+        if !self.authenticated {
+            return Vec::new();
+        }
+        let Some(change) = self.clipboard.poll_change() else {
+            return Vec::new();
+        };
+        self.last_clipboard = Some(change.payload.clone());
+        vec![
+            ControlMessage::ClipboardOffer {
+                sequence: change.sequence,
+                formats: change.formats,
+                byte_len: change.byte_len,
+            },
+            ControlMessage::Clipboard(change.payload),
+        ]
+    }
+
+    /// Builds a periodic A/V clock correlation anchor tying the host's shared monotonic clock
+    /// (`capture_pts_us`) to the latest video `frame_id` and `audio_sequence`.
+    pub fn build_media_sync_clock(&self) -> Option<ControlMessage> {
+        if !self.authenticated {
+            return None;
+        }
+        let (track_id, video_frame_id) = self
+            .tracks
+            .iter()
+            .next()
+            .map(|(&tid, tr)| (tid, tr.encoder.last_frame_id()))
+            .unwrap_or((1, 0));
+        Some(ControlMessage::MediaSyncClock {
+            host_monotonic_us: self.monotonic_pts_us(),
+            track_id,
+            video_frame_id,
+            audio_sequence: self.last_audio_seq,
+        })
+    }
+
+    /// Phase A (video + cursor + seamless diff only; used when `run_peer_session` drains audio on
+    /// its dedicated 5ms high-priority timer).
+    pub fn capture_and_encode_video_only(&mut self) -> Result<RawMediaTick, HostError> {
+        self.capture_and_encode_inner(false)
+    }
+
     /// Phase A: zero-copy capture -> GPU encode -> 0ms cursor fast-path -> WASAPI audio ->
     /// Seamless window diff. No FEC here, so the engine lock is held only for GPU work.
     pub fn capture_and_encode(&mut self) -> Result<RawMediaTick, HostError> {
+        self.capture_and_encode_inner(true)
+    }
+
+    fn capture_and_encode_inner(&mut self, include_audio: bool) -> Result<RawMediaTick, HostError> {
         let mut out = RawMediaTick {
             fec_overhead_percent: self.config.fec_overhead_percent,
             ..RawMediaTick::default()
         };
-        // One independent capture and encode per active track; the wait budget is shared so
-        // holding the engine lock never takes longer than it did with a single display.
+        let tick_pts_us = self.monotonic_pts_us();
+
         let targets: Vec<(u16, CaptureTarget)> = self
             .tracks
             .iter()
             .map(|(id, track)| (*id, track.target))
             .collect();
-        let timeout_ms = (4 / targets.len().max(1)).max(1) as u32;
+        // Multi-display (`N > 1`) and ultra-high-refresh (`> 120Hz`) use `timeout_ms = 0` on
+        // `AcquireNextFrame` so idle secondary monitors return `WAIT_TIMEOUT` instantaneously
+        // instead of stalling `1ms * N` inside DXGI every tick!
+        let timeout_ms: u32 = if targets.len() > 1 || self.config.target_fps > 120 {
+            0
+        } else {
+            1
+        };
         for (track_id, target) in targets {
             let surface_id = match target {
                 CaptureTarget::DesktopDisplay { display_id } => display_id as u64,
                 CaptureTarget::SeamlessWindow { hwnd, .. } => hwnd,
             };
             match self.capture.capture_next_frame(target, timeout_ms)? {
-                Some(frame) => {
+                Some(mut frame) => {
+                    frame.capture_timestamp_us = tick_pts_us;
                     if let Some(cursor) = frame.cursor_update.clone() {
                         out.cursors.push(cursor);
                     }
@@ -761,8 +1019,10 @@ impl HostSessionEngine {
             }
         }
 
-        if let Some(audio_pkt) = self.audio.read_next_packet()? {
-            out.audio = Some(audio_pkt);
+        if include_audio {
+            let packets = self.drain_audio_packets()?;
+            out.audio = packets.first().cloned();
+            out.audio_packets = packets;
         }
 
         let diffs = self.seamless.poll_os_window_diffs();
@@ -797,6 +1057,7 @@ impl HostSessionEngine {
             cursor: raw.cursors.into_iter().next(),
             video_shards: shards,
             audio: raw.audio,
+            audio_packets: raw.audio_packets,
             seamless_events: raw.seamless_events,
         })
     }
@@ -869,7 +1130,7 @@ impl HostRuntime {
                     reason: e.to_string(),
                 })?;
 
-        let mut udp_socket = Arc::new(HybridSessionTransport::bind_any_ipv4(0)?);
+        let mut udp_socket = Arc::new(HybridSessionTransport::bind_dual_stack_any()?);
         let (mut nat_type, mut candidates) = probe_nat_and_reflexive_candidates(
             &udp_socket,
             stun_primary,
@@ -898,9 +1159,10 @@ impl HostRuntime {
             candidates: candidates.clone(),
             host_mac_addrs: Vec::new(),
         };
-        write_signaling_frame(&mut tcp, &register_msg).await?;
+        let sig_key = self.config.cluster_key.as_deref();
+        write_signaling_frame_auto(&mut tcp, &register_msg, sig_key).await?;
 
-        let ack = read_signaling_frame(&mut tcp).await?;
+        let ack = read_maybe_encrypted_signaling_frame(&mut tcp, sig_key).await?;
         match ack {
             SignalingMessage::RegisterAck {
                 ok: true,
@@ -930,9 +1192,9 @@ impl HostRuntime {
                         candidates: candidates.clone(),
                         nat_type,
                     };
-                    write_signaling_frame(&mut tcp, &hb).await?;
+                    write_signaling_frame_auto(&mut tcp, &hb, sig_key).await?;
                 }
-                frame_res = read_signaling_frame(&mut tcp) => {
+                frame_res = read_maybe_encrypted_signaling_frame(&mut tcp, sig_key) => {
                     let msg = frame_res?;
                     match msg {
                         SignalingMessage::HeartbeatAck { server_time_ms } => {
@@ -984,7 +1246,7 @@ impl HostRuntime {
                             });
 
                             // Pre-allocate and STUN-probe a fresh standby UDP socket for any subsequent client session
-                            if let Ok(next_sock) = HybridSessionTransport::bind_any_ipv4(0) {
+                            if let Ok(next_sock) = HybridSessionTransport::bind_dual_stack_any() {
                                 let next_sock = Arc::new(next_sock);
                                 if let Ok((next_nat, next_cands)) = probe_nat_and_reflexive_candidates(
                                     &next_sock,
@@ -1003,7 +1265,7 @@ impl HostRuntime {
                                         candidates: candidates.clone(),
                                         nat_type,
                                     };
-                                    let _ = write_signaling_frame(&mut tcp, &hb).await;
+                                    let _ = write_signaling_frame_auto(&mut tcp, &hb, sig_key).await;
                                 }
                             }
                         }
@@ -1020,6 +1282,66 @@ impl HostRuntime {
 /// How long a peer may stay completely silent before the host ends the session. A live client
 /// sends a control `Ping` every second, so silence this long means the client is gone.
 const PEER_SILENCE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Per-host-device registry of live inbound sessions (`device_id -> session_id -> preempt flag`).
+///
+/// DXGI Desktop Duplication allows only **one** duplication object per physical output, so two
+/// concurrent sessions of the SAME host can never capture the same displays. The newest
+/// authenticated session of a host therefore preempts that host's older sessions ("newest
+/// operator wins"), releasing stale duplications immediately instead of waiting for the 15 s
+/// peer-silence timeout. Sessions of *different* host devices never preempt each other.
+static ACTIVE_SESSIONS: parking_lot::Mutex<
+    std::collections::BTreeMap<String, std::collections::BTreeMap<u64, Arc<std::sync::atomic::AtomicBool>>>,
+> = parking_lot::Mutex::new(std::collections::BTreeMap::new());
+/// `(device_id, session_id)` currently allowed to stream physical displays.
+static STREAM_OWNER: parking_lot::Mutex<std::collections::BTreeMap<String, u64>> =
+    parking_lot::Mutex::new(std::collections::BTreeMap::new());
+
+fn register_host_session(device_id: &str, session_id: u64) -> Arc<std::sync::atomic::AtomicBool> {
+    let preempt = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    ACTIVE_SESSIONS
+        .lock()
+        .entry(device_id.to_string())
+        .or_default()
+        .insert(session_id, Arc::clone(&preempt));
+    preempt
+}
+
+fn claim_host_display_ownership(device_id: &str, session_id: u64) {
+    STREAM_OWNER
+        .lock()
+        .insert(device_id.to_string(), session_id);
+    if let Some(sessions) = ACTIVE_SESSIONS.lock().get(device_id) {
+        for (other_id, flag) in sessions.iter() {
+            if *other_id != session_id {
+                flag.store(true, std::sync::atomic::Ordering::Release);
+            }
+        }
+    }
+}
+
+struct HostSessionGuard {
+    device_id: String,
+    session_id: u64,
+}
+
+impl Drop for HostSessionGuard {
+    fn drop(&mut self) {
+        {
+            let mut sessions = ACTIVE_SESSIONS.lock();
+            if let Some(map) = sessions.get_mut(&self.device_id) {
+                map.remove(&self.session_id);
+                if map.is_empty() {
+                    sessions.remove(&self.device_id);
+                }
+            }
+        }
+        let mut owners = STREAM_OWNER.lock();
+        if owners.get(&self.device_id) == Some(&self.session_id) {
+            owners.remove(&self.device_id);
+        }
+    }
+}
 
 /// How long receive errors may persist without one good datagram before the host ends the
 /// session. Once the peer's socket is closed, Windows reports ICMP port-unreachable as a sticky
@@ -1088,8 +1410,17 @@ async fn run_peer_session(
         warn!("no initial transport path established during punch race; waiting for inbound probes");
     }
 
-    let frame_period_ms = (1000 / config.target_fps.clamp(15, 240) as u64).max(4);
+    let frame_period = compute_frame_period(config.target_fps);
     let require_hardware_encoder = config.require_hardware_encoder;
+    // Newest session of THIS host device wins the physical displays: register before creating the
+    // capture engine so an older live session of the same host releases its DXGI duplication first.
+    let host_device_id = config.device_id.clone();
+    let preempted = register_host_session(&host_device_id, session_id);
+    let _session_guard = HostSessionGuard {
+        device_id: host_device_id.clone(),
+        session_id,
+    };
+    let mut ownership_claimed = false;
     let mut initial_engine = HostSessionEngine::new_platform_best(config)?;
     if require_hardware_encoder && !initial_engine.all_tracks_hardware() {
         return Err(HostError::Encoder(EncoderError::InvalidConfig(
@@ -1139,6 +1470,54 @@ async fn run_peer_session(
         })
     };
 
+    // Independent fast 5ms audio drain + periodic MediaSyncClock + OS clipboard change poller:
+    // decoupled from video FPS & heavy keyframe FEC so 48kHz audio never underruns or bursts.
+    let audio_aux_task = {
+        let engine = Arc::clone(&engine);
+        let transport = Arc::clone(&transport);
+        let control_tx = control_tx.clone();
+        tokio::spawn(async move {
+            let mut audio_tick = tokio::time::interval(Duration::from_millis(5));
+            audio_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut tick_count: u64 = 0;
+            loop {
+                audio_tick.tick().await;
+                if transport.active_path().is_none() {
+                    continue;
+                }
+                tick_count = tick_count.wrapping_add(1);
+                let (audio_packets, clip_msgs, sync_clock) = {
+                    let mut guard = engine.lock();
+                    if !guard.is_authenticated() {
+                        continue;
+                    }
+                    let pkts = guard.drain_audio_packets().unwrap_or_default();
+                    let clips = if tick_count.is_multiple_of(30) {
+                        guard.poll_clipboard_updates()
+                    } else {
+                        Vec::new()
+                    };
+                    let sync = if tick_count.is_multiple_of(50) {
+                        guard.build_media_sync_clock()
+                    } else {
+                        None
+                    };
+                    (pkts, clips, sync)
+                };
+
+                for pkt in &audio_packets {
+                    let _ = transport.send_audio(pkt).await;
+                }
+                for msg in clip_msgs {
+                    let _ = control_tx.send(EgressItem::Control(msg));
+                }
+                if let Some(clock_msg) = sync_clock {
+                    let _ = control_tx.send(EgressItem::Control(clock_msg));
+                }
+            }
+        })
+    };
+
     // The media pipeline runs in its own task: a multi-megabyte lossless keyframe takes long to
     // FEC-encode and send, and must never delay control messages (input, NACK, RFI, power).
     let media_task = {
@@ -1146,7 +1525,7 @@ async fn run_peer_session(
         let transport = Arc::clone(&transport);
         let retransmit_cache = Arc::clone(&retransmit_cache);
         tokio::spawn(async move {
-            let mut media_tick = tokio::time::interval(Duration::from_millis(frame_period_ms));
+            let mut media_tick = tokio::time::interval(frame_period);
             // Never burst to catch up: a late tick just means the next frame is captured late.
             media_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
@@ -1159,7 +1538,7 @@ async fn run_peer_session(
                     if !guard.is_authenticated() {
                         continue;
                     }
-                    match guard.capture_and_encode() {
+                    match guard.capture_and_encode_video_only() {
                         Ok(raw) => raw,
                         Err(err) => {
                             warn!("media tick failed: {err}");
@@ -1171,9 +1550,6 @@ async fn run_peer_session(
                 // Small, latency-sensitive items go out directly, before the video burst.
                 for cursor in &raw.cursors {
                     let _ = transport.send_cursor(cursor).await;
-                }
-                if let Some(audio) = raw.audio.as_ref() {
-                    let _ = transport.send_audio(audio).await;
                 }
                 for ev in &raw.seamless_events {
                     let _ = transport
@@ -1212,8 +1588,14 @@ async fn run_peer_session(
     let mut liveness = PeerLiveness::new(Instant::now());
     let control_result: Result<(), HostError> = async {
         loop {
+            if preempted.load(std::sync::atomic::Ordering::Acquire) {
+                info!(session_id, "superseded by a newer remote session; ending session");
+                break;
+            }
             let silence_left = liveness.silence_remaining(Instant::now());
-            match tokio::time::timeout(silence_left, transport.recv_event()).await {
+            // Poll the preempt flag at least every 500ms so a newer session takes over promptly.
+            let wait = silence_left.min(Duration::from_millis(500));
+            match tokio::time::timeout(wait, transport.recv_event()).await {
                 Ok(Ok(InboundMediaEvent::Control(ctrl_msg))) => {
                     liveness.on_inbound(Instant::now());
                     if let ControlMessage::Ping { client_send_us } = &ctrl_msg {
@@ -1226,7 +1608,12 @@ async fn run_peer_session(
                     }
                     let actions = {
                         let mut guard = engine.lock();
-                        guard.handle_control_message(ctrl_msg)?
+                        let actions = guard.handle_control_message(ctrl_msg)?;
+                        if !ownership_claimed && guard.is_authenticated() {
+                            ownership_claimed = true;
+                            claim_host_display_ownership(&host_device_id, session_id);
+                        }
+                        actions
                     };
                     let mut retransmit = Vec::new();
                     for action in actions {
@@ -1263,11 +1650,17 @@ async fn run_peer_session(
                     tokio::time::sleep(RECV_ERROR_BACKOFF).await;
                 }
                 Err(_elapsed) => {
-                    info!(
-                        session_id,
-                        "peer silent for {PEER_SILENCE_TIMEOUT:?}; ending session"
-                    );
-                    break;
+                    if preempted.load(std::sync::atomic::Ordering::Acquire) {
+                        info!(session_id, "superseded by a newer remote session; ending session");
+                        break;
+                    }
+                    if liveness.silence_remaining(Instant::now()).is_zero() {
+                        info!(
+                            session_id,
+                            "peer silent for {PEER_SILENCE_TIMEOUT:?}; ending session"
+                        );
+                        break;
+                    }
                 }
             }
             tokio::task::yield_now().await;
@@ -1276,10 +1669,13 @@ async fn run_peer_session(
     }
     .await;
     media_task.abort();
+    audio_aux_task.abort();
     egress_task.abort();
-    // Wait for both tasks to drop their engine and transport references before returning: the
-    // next session can only bind an output once this session's duplication object is released.
+    // Wait for all tasks to drop their engine and transport references before returning: the
+    // next session can only bind an output once this session's duplication object is released,
+    // and dropping `engine` releases any held keys, tears down privacy curtains, and restores display modes.
     let _ = media_task.await;
+    let _ = audio_aux_task.await;
     let _ = egress_task.await;
     control_result
 }

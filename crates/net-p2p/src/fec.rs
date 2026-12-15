@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use bytes::{Bytes, BytesMut};
 use prismadesk_proto::{MAX_SAFE_UDP_MTU, VideoShardHeader, WireHeader};
@@ -107,6 +107,32 @@ impl FecVideoPacketizer {
         format_tag: u16,
         frame_bytes: &[u8],
     ) -> Result<Vec<EncodedVideoShard>, NetError> {
+        self.packetize_frame_with_pts(
+            track_id,
+            substream_id,
+            frame_id,
+            is_keyframe,
+            is_intra_refresh,
+            host_encode_us,
+            format_tag,
+            0,
+            frame_bytes,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn packetize_frame_with_pts(
+        &self,
+        track_id: u16,
+        substream_id: u8,
+        frame_id: u32,
+        is_keyframe: bool,
+        is_intra_refresh: bool,
+        host_encode_us: u32,
+        format_tag: u16,
+        capture_pts_us: u64,
+        frame_bytes: &[u8],
+    ) -> Result<Vec<EncodedVideoShard>, NetError> {
         let raw_len = frame_bytes.len().max(1);
         let shard_size = self.max_shard_payload.min(raw_len).max(1);
         let frame_data_shards = frame_bytes.len().div_ceil(shard_size).max(1);
@@ -175,6 +201,7 @@ impl FecVideoPacketizer {
                         payload_len: slice.len() as u16,
                         host_encode_us,
                         format_tag,
+                        capture_pts_us,
                     },
                     payload: Bytes::from(padded),
                 });
@@ -206,6 +233,7 @@ impl FecVideoPacketizer {
                         payload_len: shard_size as u16,
                         host_encode_us,
                         format_tag,
+                        capture_pts_us,
                     },
                     payload: Bytes::from(parity_buf),
                 });
@@ -521,17 +549,26 @@ impl FecFrameAssembler {
     }
 }
 
-/// Host-side bounded ring cache of recently transmitted shards for instant `SelectiveNack` retransmission.
+type ShardCacheKey = (u16, u8, u32, u16);
+
+/// Host-side bounded ring cache of recently transmitted shards keyed by
+/// `(track_id, substream_id, frame_id, shard_index)` for instant `SelectiveNack`
+/// and `SelectiveNackSubstream` retransmission.
 pub struct OutboundShardRetransmitCache {
     max_entries: usize,
-    queue: VecDeque<EncodedVideoShard>,
+    order: VecDeque<ShardCacheKey>,
+    shards: HashMap<ShardCacheKey, EncodedVideoShard>,
+    seen_substreams: Vec<u8>,
 }
 
 impl OutboundShardRetransmitCache {
     pub fn new(max_entries: usize) -> Self {
+        let cap = max_entries.max(64);
         Self {
-            max_entries: max_entries.max(64),
-            queue: VecDeque::new(),
+            max_entries: cap,
+            order: VecDeque::with_capacity(cap),
+            shards: HashMap::with_capacity(cap),
+            seen_substreams: vec![0],
         }
     }
 
@@ -542,24 +579,60 @@ impl OutboundShardRetransmitCache {
     }
 
     pub fn record(&mut self, shard: EncodedVideoShard) {
-        if self.queue.len() >= self.max_entries {
-            self.queue.pop_front();
+        let key = (
+            shard.header.track_id,
+            shard.header.substream_id,
+            shard.header.frame_id,
+            shard.header.shard_index,
+        );
+        if !self.seen_substreams.contains(&shard.header.substream_id) {
+            self.seen_substreams.push(shard.header.substream_id);
         }
-        self.queue.push_back(shard);
+        if !self.shards.contains_key(&key) {
+            if self.order.len() >= self.max_entries {
+                if let Some(evicted) = self.order.pop_front() {
+                    self.shards.remove(&evicted);
+                }
+            }
+            self.order.push_back(key);
+        }
+        self.shards.insert(key, shard);
+    }
+
+    /// Substream-disambiguated shard lookup (`SelectiveNackSubstream`, e.g. Dual-NV12 substream 0 vs 1).
+    pub fn lookup_substream(
+        &self,
+        track_id: u16,
+        substream_id: u8,
+        frame_id: u32,
+        shard_indices: &[u16],
+    ) -> Vec<EncodedVideoShard> {
+        let mut out = Vec::with_capacity(shard_indices.len());
+        let mut seen = HashSet::with_capacity(shard_indices.len());
+        for &idx in shard_indices {
+            if !seen.insert(idx) {
+                continue;
+            }
+            if let Some(shard) = self.shards.get(&(track_id, substream_id, frame_id, idx)) {
+                out.push(shard.clone());
+            }
+        }
+        out
     }
 
     pub fn lookup(&self, track_id: u16, frame_id: u32, shard_indices: &[u16]) -> Vec<EncodedVideoShard> {
-        // A NACK for a multi-megabyte frame can list hundreds of shards: hash them instead of
-        // scanning the list once per cached shard.
-        let wanted: HashSet<u16> = shard_indices.iter().copied().collect();
-        self.queue
-            .iter()
-            .filter(|s| {
-                s.header.track_id == track_id
-                    && s.header.frame_id == frame_id
-                    && wanted.contains(&s.header.shard_index)
-            })
-            .cloned()
-            .collect()
+        let mut out = Vec::with_capacity(shard_indices.len());
+        let mut seen = HashSet::with_capacity(shard_indices.len());
+        for &idx in shard_indices {
+            if !seen.insert(idx) {
+                continue;
+            }
+            for &sub in &self.seen_substreams {
+                if let Some(shard) = self.shards.get(&(track_id, sub, frame_id, idx)) {
+                    out.push(shard.clone());
+                }
+            }
+        }
+        out
     }
 }

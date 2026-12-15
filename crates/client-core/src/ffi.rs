@@ -7,8 +7,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use parking_lot::{Mutex, RwLock};
 use prismadesk_net::DeviceIdentity;
 use prismadesk_proto::{
-    AudioCodec, ChromaFormat, CursorPixelFormat, HostPowerCommand, InputEvent, MouseButton,
-    SeamlessClientCommand, ServerClusterConfig, TouchPhase, VideoCodec, VirtualDisplayCommand,
+    AudioCodec, ChromaFormat, ClipboardPayload, ClipboardPolicy, CursorPixelFormat,
+    HostPowerCommand, InputEvent, MouseButton, SeamlessClientCommand, ServerClusterConfig,
+    TouchPhase, VideoCodec, VirtualDisplayCommand,
 };
 use serde::{Deserialize, Serialize};
 use tokio::runtime::Runtime;
@@ -16,8 +17,8 @@ use tokio::sync::mpsc;
 
 use crate::seamless_state::SeamlessStateStore;
 use crate::session::{
-    ClientSession, ConnectOptions, DirectLanConnectOptions, SessionCallbacks,
-    SessionConnectionState, SessionStats, UiEvent,
+    ClientSession, ConnectOptions, DirectLanConnectOptions, MAX_CLIPBOARD_PAYLOAD_BYTES,
+    SessionCallbacks, SessionConnectionState, SessionStats, UiEvent,
 };
 use crate::wake_client::{WakeClient, WakeHostPlan, WakeProgressEvent};
 
@@ -109,6 +110,7 @@ pub struct PrismaClientHandle {
     device_name: String,
     identity: DeviceIdentity,
     cluster: RwLock<Option<ServerClusterConfig>>,
+    clipboard_policy: RwLock<ClipboardPolicy>,
     session: RwLock<Option<Arc<ClientSession>>>,
     seamless: Arc<SeamlessStateStore>,
     ui_events: Arc<Mutex<VecDeque<String>>>,
@@ -301,6 +303,7 @@ pub extern "C" fn prismadesk_client_create(device_id: *const c_char) -> *mut Pri
         device_id: dev_id,
         identity: DeviceIdentity::generate(),
         cluster: RwLock::new(None),
+        clipboard_policy: RwLock::new(ClipboardPolicy::Bidirectional),
         session: RwLock::new(None),
         seamless: Arc::new(SeamlessStateStore::new()),
         ui_events: Arc::new(Mutex::new(VecDeque::with_capacity(128))),
@@ -319,11 +322,16 @@ pub extern "C" fn prismadesk_client_destroy(handle: *mut PrismaClientHandle) {
     if handle.is_null() {
         return;
     }
-    let boxed = unsafe { Box::from_raw(handle) };
-    if let Some(sess) = boxed.session.write().take() {
+    let mut boxed = unsafe { Box::from_raw(handle) };
+    if let Some(sess) = boxed.session.get_mut().take() {
         sess.disconnect();
     }
-    drop(boxed);
+    if tokio::runtime::Handle::try_current().is_ok() {
+        // Avoid panicking across extern "C" if an embedder or async test calls destroy inside Tokio.
+        let _ = std::thread::spawn(move || drop(boxed)).join();
+    } else {
+        drop(boxed);
+    }
 }
 
 /// Frees a heap-allocated UTF-8 JSON string returned by any `prismadesk_client_*_json` API.
@@ -431,6 +439,7 @@ pub extern "C" fn prismadesk_client_connect_json(
 
     match result {
         Ok(sess) => {
+            sess.set_clipboard_policy(*engine.clipboard_policy.read());
             *engine.session.write() = Some(sess);
             PRISMA_OK
         }
@@ -848,5 +857,57 @@ pub extern "C" fn prismadesk_client_poll_ui_event_json(
     match next {
         Some(json) => into_c_string_ptr(json),
         None => ptr::null_mut(),
+    }
+}
+
+/// Configures the client's asymmetric clipboard security policy:
+/// `policy`: `0 = Disabled`, `1 = ClientToHostOnly`, `2 = ExplicitPullFromHost`, `3 = Bidirectional`.
+#[unsafe(no_mangle)]
+pub extern "C" fn prismadesk_client_set_clipboard_policy(
+    handle: *mut PrismaClientHandle,
+    policy: u8,
+) -> i32 {
+    let Some(engine) = (unsafe { handle.as_ref() }) else {
+        return PRISMA_ERR_NULL_HANDLE;
+    };
+    let mapped = match policy {
+        0 => ClipboardPolicy::Disabled,
+        1 => ClipboardPolicy::ClientToHostOnly,
+        2 => ClipboardPolicy::ExplicitPullFromHost,
+        3 => ClipboardPolicy::Bidirectional,
+        _ => return PRISMA_ERR_JSON_PARSE,
+    };
+    *engine.clipboard_policy.write() = mapped;
+    if let Some(sess) = engine.session.read().as_ref() {
+        sess.set_clipboard_policy(mapped);
+    }
+    PRISMA_OK
+}
+
+/// Sends a UTF-8 plain-text clipboard payload to the connected Host (enforcing local `ClipboardPolicy` and 8 MiB cap).
+#[unsafe(no_mangle)]
+pub extern "C" fn prismadesk_client_send_clipboard_text(
+    handle: *mut PrismaClientHandle,
+    utf8_text: *const c_char,
+) -> i32 {
+    let Some(engine) = (unsafe { handle.as_ref() }) else {
+        return PRISMA_ERR_NULL_HANDLE;
+    };
+    let Ok(text) = (unsafe { read_c_str(utf8_text) }) else {
+        return PRISMA_ERR_INVALID_UTF8;
+    };
+    if *engine.clipboard_policy.read() == ClipboardPolicy::Disabled
+        || text.len() > MAX_CLIPBOARD_PAYLOAD_BYTES
+    {
+        return PRISMA_ERR_INTERNAL;
+    }
+    let guard = engine.session.read();
+    match guard.as_ref() {
+        Some(sess) => match sess.send_clipboard(ClipboardPayload::PlainText(text.to_string())) {
+            Ok(()) => PRISMA_OK,
+            Err(crate::session::ClientError::Disconnected) => PRISMA_ERR_NOT_CONNECTED,
+            Err(_) => PRISMA_ERR_INTERNAL,
+        },
+        None => PRISMA_ERR_NOT_CONNECTED,
     }
 }

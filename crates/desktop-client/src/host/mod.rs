@@ -44,8 +44,8 @@ pub fn settings_from_config(cfg: &crate::config::AppConfig) -> HostSettings {
         device_name: cfg.device_name.clone(),
         password: cfg.host_password(),
         quality: cfg.quality_mode(),
-        target_fps: cfg.max_fps.clamp(15, 120),
-        max_bitrate_kbps: cfg.max_bitrate_kbps.clamp(1_000, 300_000),
+        target_fps: cfg.max_fps.clamp(15, 360),
+        max_bitrate_kbps: cfg.max_bitrate_kbps.clamp(1_000, 500_000),
         fec_overhead_percent: 20,
     }
 }

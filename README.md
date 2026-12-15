@@ -133,7 +133,39 @@ flutter run
 - **端口**：局域网发现 UDP `21120`（广播）；被连端的局域网直连 UDP `21121`（可在设置里修改）。同一台机器跑两个实例时用 `--config` 指定不同的配置文件和直连端口。
 - **被连（宿主）**：Windows 有 NVIDIA NVENC 时走 DXGI + NVENC 零拷贝；否则 GDI 抓屏 + 系统自带的 Media Foundation H.264 编码器（优先显卡驱动注册的硬件编码器，第一帧编不出来就自动换成微软软件编码器），`ffmpeg` 只是最后的回退。对方不宣称能解 4:4:4 或 Dual-NV12 时统一发 H.264 4:2:0，因为每台 Windows 都自带 H.264 解码器，而 HEVC / AV1 解码要另装扩展。macOS 走 ScreenCaptureKit（Retina 物理像素原生捕获）+ VideoToolbox BT.709 硬件编码，需要在“系统设置 → 隐私与安全性”授予**屏幕录制**和**辅助功能**权限。
 - **连接（控制）**：Windows 用系统自带的 Media Foundation 解码（驱动注册的硬件解码器，或微软解码器 + D3D11VA），不需要 `ffmpeg`；只有 4:4:4、AV1 这类它解不了的流才交给 `ffmpeg`（需在 PATH 或在设置里指定路径），没有 `ffmpeg` 时也只宣称能解 4:2:0。**macOS (Apple Silicon)** 运行时自动探测 VideoToolbox 硬件能力，支持 **H.264 / HEVC 4:2:0、HEVC 4:4:4 RExt、HEVC 4:4:4 硬件真无损 (`ConstQP=0`)、M3/M4/M5 硬件 AV1 4:2:0 (`av1C` OBU)** 以及 **Dual-NV12 双硬解流**，通过 `CVMetalTextureCache` 零拷贝绑定 `IOSurface`（含 Apple Silicon `&8v0`/`&8v4`/`&8f0` 硬件无损压缩表面）并由 **Metal GPU 计算着色器**完成精准色彩空间（BT.709/BT.601/BT.2020 Full & Limited）与 1:1 亚像素 4:4:4 重建，支持 Retina 物理像素对齐、`1:1 像素` / `适应窗口`（含 Mipmap 抗闪烁缩放）及远端多显示器切换。
-- **当前范围**：画面（含远端多屏切换与 0ms 硬件光标通道）+ 键鼠；不含音频与剪贴板。
+- **当前范围**：画面（含远端多屏同显与 0ms 硬件光标通道）+ 键鼠 + 音频同步 + 剪贴板同步 + 隐私模式 + 同时广播。
+
+---
+
+## 7. 主控机（Matrix 非对称控制）模式 — 默认开启
+
+`prismadesk-desktop` 默认以 **严格非对称主控（Controller-Only）** 启动：**你控制远端，远端绝无可能反向控制本机**。
+
+| 能力 | 实现 |
+| --- | --- |
+| **非对称安全** | 默认零入站 UDP 监听、零信令宿主注册、零局域网信标广播；`ClientSession` 协议防火墙直接丢弃宿主发来的 `InputBatch` / `Power` / `VirtualDisplay` / `SeamlessCommand` / `SwitchViewMode`，并按 `ClipboardPolicy` 过滤宿主剪贴板 |
+| **显式开启被控** | `--enable-host`（或 `--smoke-host` / `--console-host` / `--install-service`）才允许被连；首次运行自动生成 8 位随机访问密码 |
+| **全路径端到端加密隧道** | 局域网 **临时 X25519 前向安全握手**（`ChannelKind::Handshake`，空密码也不可被嗅探解密）、双栈 IPv6 直连、NAT-PMP/PCP、`PeerPunchPingAuth/PongAuth` 认证打洞、UDP 中继热备（`BindAck` 重试 + 死路自动回退）、**TCP-443 中继兜底**（UDP 被封网络；载荷仍为端到端 AEAD，端口 443 上的封装是明文 TCP 而非 TLS），4096 包抗重放窗口 |
+| **信令加密** | 配置 `cluster_key` 后，所有信令帧（注册、打洞坐标、中继票据、设备身份与 MAC）均为 ChaCha20-Poly1305 加密；服务端**拒绝明文信令** |
+| **多屏同显（原生分辨率 / 刷新率）** | 每条显示器轨道独立硬件编解码；主控端同时解码全部屏幕（2×2 驾驶舱墙），或按 `Ctrl+Alt+Shift+W` 为每块屏弹出原生 **D3D11 Flip-Model (`FLIP_DISCARD` + `ALLOW_TEARING`)** 1:1 高刷窗口；帧率上限 15–360 Hz。**虚拟副屏需要安装 PrismaDesk IDD 驱动**：未安装时宿主端拒绝创建无法采集的“假显示器”，拓扑只包含真正可流式传输的屏幕 |
+| **Dual-NV12 4:4:4 GPU 硬解** | Windows 主控端用 Media Foundation 硬解两路 NV12 子流，再由 `CS_DualNv12To444Rgba` D3D11 计算着色器 1:1 还原 4:4:4（无需 `ffmpeg` CPU 管道） |
+| **隐私模式** | 受控端每块物理屏叠加 `WDA_EXCLUDEFROMCAPTURE` 纯黑幕布（本地旁观者全黑、远端照常 4K 采集），并用 `PRISMA_INJECTED_MAGIC` 过滤的低级钩子锁死受控机物理键鼠；断开自动恢复 |
+| **音频同步** | 48kHz 立体声 WASAPI 采集（自动重采样 + 5ms 分包）→ 加密隧道 → WASAPI 渲染；`AvSyncClock` 以 `capture_pts_us` 做 ±2% 自适应漂移重采样，A/V 偏差收敛到 `<10ms` |
+| **剪贴板** | Text / HTML / PNG（`CF_UNICODETEXT` / `CF_HTML` / `PNG`+`CF_DIB`），SHA-256 回声抑制；策略 `Bidirectional` / `Push-Only` / `Explicit Pull` / `Off` |
+| **同时广播** | `Ctrl+Alt+Shift+B` 开启后，键盘/快捷键/IME/剪贴板**同时**下发到所有已连接主机；`Alt+Tab`、`Win+*` 等系统组合键由 `WH_KEYBOARD_LL` 拦截后转发远端；失焦/释放捕获时自动补发全部修饰键 `key-up` + `ReleaseAllKeys`，永不卡键 |
+
+**主控端操作快捷键**（`Ctrl+Alt+Shift+`）：`Esc` 释放键鼠 · `B` 同时广播 · `P` 远端隐私模式 · `C` 拉取远端剪贴板 · `V` 推送本地剪贴板 · `M` 静音 · `W` 原生多屏窗口 · `Del/End` 发送 `Ctrl+Alt+Del` · `1..9` 选屏（`0` = 全屏墙）。
+
+### 实时端到端验证（本机 RTX 5070 Ti / Windows 11）
+
+```powershell
+cargo test --workspace                     # 全部单元 + 集成测试
+cargo test -p prismadesk-host -- --ignored # 真实 D3D11 / NVENC 硬件测试
+cargo test -p prismadesk-desktop -- --ignored
+cargo test -p prismadesk-desktop --test live_control_machine_e2e -- --nocapture
+```
+
+`live_control_machine_e2e` 会拉起真实的 `prismadesk-desktop.exe` 受控端与 `--controller-only` 主控端进程，实测局域网前向安全握手、集群打洞/中继、每块真实显示器的 Dual-NV12 GPU 硬解帧落盘、音频 PTS、剪贴板往返、隐私模式、多主机同时广播，以及**恶意宿主反向控制被客户端防火墙拒绝**。
 
 ---
 

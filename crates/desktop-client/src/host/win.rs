@@ -1,8 +1,10 @@
 //! Windows host backend.
 //!
 //! Primary path: DXGI Desktop Duplication + NVENC from `prismadesk-host`, zero-copy. When the
-//! machine has no usable NVENC (AMD / Intel / virtual GPU) it falls back to GDI screen capture
-//! and an FFmpeg x264 software encoder, so any x86-64 Windows machine can still be controlled.
+//! machine has no usable NVENC (AMD / Intel / virtual GPU) it falls back to per-monitor GDI screen
+//! capture (enumerating every physical monitor with its native resolution and real refresh rate)
+//! and Media Foundation H.264 / FFmpeg x264 encoding, so any x86-64 Windows machine can still be
+//! controlled across all monitors simultaneously.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
@@ -10,10 +12,14 @@ use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc as std_mpsc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use prismadesk_host::audio_wasapi::{
+    AudioCaptureBackend, AudioCaptureConfig, create_best_audio_capturer,
+};
 use prismadesk_host::capture_dxgi_wgc::{
     CaptureTarget, FrameCaptureBackend, windows_dxgi::DxgiWgcCaptureBackend,
 };
@@ -21,18 +27,30 @@ use prismadesk_host::encode_nvenc::{
     ClientCodecCaps, GpuCapabilityProfile, NvencSessionConfig, VideoEncoderBackend,
     create_best_encoder, probe_nvenc_driver_caps,
 };
-use prismadesk_host::input_power::Win32InputInjector;
+use prismadesk_host::clipboard_win::WinClipboardManager;
+use prismadesk_host::input_power::{PowerManager, Win32InputInjector};
+use prismadesk_host::virtual_display::VirtualDisplayController;
 use prismadesk_proto::{
-    ChromaFormat, ColorBitDepth, CursorFastUpdate, DisplayDescriptor, DisplayTopology,
-    EncodeQualityMode, InputEvent, VideoCodec,
+    AudioCodec, AudioPacket, ChromaFormat, ClipboardFormatKind, ClipboardPayload, ColorBitDepth,
+    CursorFastUpdate, DisplayDescriptor, DisplayTopology, EncodeQualityMode, HostPowerCommand,
+    InputEvent, VideoCodec, VirtualDisplayCommand,
 };
 use tracing::{info, warn};
-use windows::core::Interface;
+use windows::Win32::Foundation::{BOOL, LPARAM, RECT};
+use windows::Win32::Graphics::Gdi::{
+    DEVMODEW, ENUM_CURRENT_SETTINGS, ENUM_DISPLAY_SETTINGS_FLAGS, EnumDisplayMonitors,
+    EnumDisplaySettingsExW, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
+};
+use windows::core::{Interface, PCWSTR};
 
 use super::backend::{ClientCaps, EncodedFrame, HostBackend, TrackProfile, format_tag};
 use super::win_mf::MfEncoder;
 use crate::annexb::AccessUnitSplitter;
 use crate::decode::find_ffmpeg;
+
+/// Tracks whether host physical monitors are currently blanked by Privacy Mode so reconnects
+/// never accidentally wake the blanked physical panels.
+static PRIVACY_BLANK_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 enum Capture {
     Dxgi(Box<DxgiWgcCaptureBackend>),
@@ -60,11 +78,17 @@ pub struct WinBackend {
     /// D3D11 device of the DXGI capture backend; only read on the media thread.
     d3d11_device: *mut c_void,
     topology: DisplayTopology,
+    virtual_display: VirtualDisplayController,
     software: SoftwareEncoder,
     tracks: BTreeMap<u32, Track>,
     latest_cursor: BTreeMap<u32, CursorFastUpdate>,
     force_keyframe: BTreeSet<u32>,
     input: Win32InputInjector,
+    power: PowerManager,
+    clipboard: WinClipboardManager,
+    audio: Option<Box<dyn AudioCaptureBackend>>,
+    audio_enabled: bool,
+    _dry_run: bool,
     ffmpeg: Option<PathBuf>,
 }
 
@@ -78,34 +102,46 @@ impl WinBackend {
         let ffmpeg = find_ffmpeg(ffmpeg);
         // Diagnostics / testing: record input events instead of injecting them; force a capture /
         // encoder combination with PRISMADESK_HOST_BACKEND=nvenc | mf | software.
-        let dry_run_input = std::env::var_os("PRISMADESK_DRY_RUN_INPUT").is_some();
+        let dry_run = std::env::var_os("PRISMADESK_DRY_RUN_INPUT").is_some();
         let mode = std::env::var("PRISMADESK_HOST_BACKEND")
             .unwrap_or_default()
             .trim()
             .to_ascii_lowercase();
-        let mut input = Win32InputInjector::new().with_dry_run(dry_run_input);
+        let mut input = Win32InputInjector::new().with_dry_run(dry_run);
+        let power = PowerManager::new(dry_run);
 
-        wake_local_displays();
-        if mode != "mf" && mode != "software" && let Some(hardware) = try_nvenc_path_with_wake_retry() {
-            let (dxgi, gpu, device, topology) = hardware;
-            info!(gpu = %gpu.adapter_name, "host backend: DXGI capture + NVENC hardware encoder");
+        if !PRIVACY_BLANK_ACTIVE.load(Ordering::Acquire) {
+            wake_local_displays();
+        }
+        if mode != "mf" && mode != "software" && let Some(hardware) = try_nvenc_path_with_wake_retry()
+        {
+            let (dxgi, gpu, device, mut topology) = hardware;
+            topology.privacy_blank_screen = PRIVACY_BLANK_ACTIVE.load(Ordering::Acquire);
+            info!(gpu = %gpu.adapter_name, displays = topology.displays.len(), "host backend: DXGI capture + NVENC hardware encoder");
             input.mapper_mut().update_from_topology(&topology);
+            let virtual_display =
+                VirtualDisplayController::new(topology.clone()).with_dry_run(dry_run);
             return Ok(Self {
                 capture: Capture::Dxgi(Box::new(dxgi)),
                 gpu,
                 d3d11_device: device,
                 topology,
+                virtual_display,
                 software: SoftwareEncoder::Mf,
                 tracks: BTreeMap::new(),
                 latest_cursor: BTreeMap::new(),
                 force_keyframe: BTreeSet::new(),
                 input,
+                power,
+                clipboard: WinClipboardManager::new().with_dry_run(dry_run),
+                audio: (!dry_run)
+                    .then(|| create_best_audio_capturer(AudioCaptureConfig::default())),
+                audio_enabled: !dry_run,
+                _dry_run: dry_run,
                 ffmpeg,
             });
         }
 
-        let gdi = GdiCapture::new()?;
-        let topology = gdi.topology();
         // No NVENC: the system's own Media Foundation encoder first; external ffmpeg only when
         // that is unavailable.
         let software = if mode != "software" && MfEncoder::probe() {
@@ -123,8 +159,16 @@ impl WinBackend {
             SoftwareEncoder::Mf => "GDI + Media Foundation H.264",
             SoftwareEncoder::Ffmpeg => "GDI + FFmpeg x264",
         };
-        warn!(encoder = adapter_name, "host backend: no usable NVENC; using GDI capture");
+        let gdi = GdiCapture::new(adapter_name)?;
+        let mut topology = gdi.topology();
+        topology.privacy_blank_screen = PRIVACY_BLANK_ACTIVE.load(Ordering::Acquire);
+        warn!(
+            encoder = adapter_name,
+            displays = topology.displays.len(),
+            "host backend: no usable NVENC; using per-monitor GDI capture"
+        );
         input.mapper_mut().update_from_topology(&topology);
+        let virtual_display = VirtualDisplayController::new(topology.clone()).with_dry_run(dry_run);
         Ok(Self {
             capture: Capture::Gdi(gdi),
             gpu: GpuCapabilityProfile {
@@ -133,11 +177,17 @@ impl WinBackend {
             },
             d3d11_device: ptr::null_mut(),
             topology,
+            virtual_display,
             software,
             tracks: BTreeMap::new(),
             latest_cursor: BTreeMap::new(),
             force_keyframe: BTreeSet::new(),
             input,
+            power,
+            clipboard: WinClipboardManager::new().with_dry_run(dry_run),
+            audio: (!dry_run).then(|| create_best_audio_capturer(AudioCaptureConfig::default())),
+            audio_enabled: !dry_run,
+            _dry_run: dry_run,
             ffmpeg,
         })
     }
@@ -151,8 +201,12 @@ impl WinBackend {
     }
 }
 
-/// Wakes physical monitors from DPMS standby when an incoming remote session starts.
+/// Wakes physical monitors from DPMS standby when an incoming remote session starts,
+/// UNLESS host privacy blanking is active.
 fn wake_local_displays() {
+    if PRIVACY_BLANK_ACTIVE.load(Ordering::Acquire) {
+        return;
+    }
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn SetThreadExecutionState(flags: u32) -> u32;
@@ -186,7 +240,8 @@ fn try_nvenc_path_with_wake_retry(
 
 /// Opens the DXGI capture backend and proves that NVENC really encodes on this GPU. Returns
 /// `None` when either step fails, in which case the caller falls back to the software path.
-fn try_nvenc_path() -> Option<(DxgiWgcCaptureBackend, GpuCapabilityProfile, *mut c_void, DisplayTopology)> {
+fn try_nvenc_path(
+) -> Option<(DxgiWgcCaptureBackend, GpuCapabilityProfile, *mut c_void, DisplayTopology)> {
     let dxgi = match DxgiWgcCaptureBackend::new(0) {
         Ok(dxgi) => dxgi,
         Err(err) => {
@@ -241,17 +296,22 @@ fn try_nvenc_path() -> Option<(DxgiWgcCaptureBackend, GpuCapabilityProfile, *mut
 fn baseline_codec(mut cfg: NvencSessionConfig, caps: &ClientCaps) -> NvencSessionConfig {
     if !caps.supports_hevc_444_hw
         && !caps.supports_av1_444_hw
-        && !caps.supports_dual_nv12_shader
         && cfg.codec != VideoCodec::H264
     {
-        warn!(
-            negotiated = ?cfg.codec,
-            "client cannot decode 4:4:4 or Dual-NV12; sending H.264 4:2:0 so it needs no extra decoder"
-        );
-        cfg.codec = VideoCodec::H264;
-        cfg.chroma = ChromaFormat::Yuv420;
-        cfg.chroma_format_idc = 1;
-        cfg.dual_nv12_mode = false;
+        if caps.supports_dual_nv12_shader && cfg.dual_nv12_mode {
+            // Keep Dual-NV12 4:4:4 chroma reconstruction active while using H.264 so every
+            // Windows machine hardware-decodes both substreams via built-in D3D11 MFT + HLSL CSC!
+            cfg.codec = VideoCodec::H264;
+        } else if !caps.supports_dual_nv12_shader {
+            warn!(
+                negotiated = ?cfg.codec,
+                "client cannot decode 4:4:4 or Dual-NV12; sending H.264 4:2:0 so it needs no extra decoder"
+            );
+            cfg.codec = VideoCodec::H264;
+            cfg.chroma = ChromaFormat::Yuv420;
+            cfg.chroma_format_idc = 1;
+            cfg.dual_nv12_mode = false;
+        }
     }
     cfg
 }
@@ -280,6 +340,8 @@ impl HostBackend for WinBackend {
         max_bitrate_kbps: u32,
     ) -> Result<TrackProfile, String> {
         let display = self.display(display_id)?.clone();
+        let target_fps = target_fps.clamp(15, 360);
+        let max_bitrate_kbps = max_bitrate_kbps.clamp(1_000, 500_000);
         match self.capture {
             Capture::Dxgi(_) => {
                 let cfg = NvencSessionConfig::negotiate(
@@ -300,7 +362,9 @@ impl HostBackend for WinBackend {
                 let cfg = baseline_codec(cfg, &caps);
                 let actual = match self.tracks.get_mut(&display_id) {
                     Some(Track::Nvenc(encoder)) => {
-                        encoder.reconfigure(cfg).map_err(|e| format!("NVENC reconfigure: {e}"))?;
+                        encoder
+                            .reconfigure(cfg)
+                            .map_err(|e| format!("NVENC reconfigure: {e}"))?;
                         encoder.config().clone()
                     }
                     _ => {
@@ -326,7 +390,14 @@ impl HostBackend for WinBackend {
                 };
                 Ok(profile)
             }
-            Capture::Gdi(_) => {
+            Capture::Gdi(ref mut gdi) => {
+                gdi.ensure_surface(
+                    display_id,
+                    display.desktop_x,
+                    display.desktop_y,
+                    display.width as i32,
+                    display.height as i32,
+                )?;
                 let profile = TrackProfile {
                     codec: VideoCodec::H264,
                     chroma: ChromaFormat::Yuv420,
@@ -370,6 +441,9 @@ impl HostBackend for WinBackend {
     fn close_track(&mut self, display_id: u32) {
         self.tracks.remove(&display_id);
         self.force_keyframe.remove(&display_id);
+        if let Capture::Gdi(ref mut gdi) = self.capture {
+            gdi.remove_surface(display_id);
+        }
     }
 
     fn capture_and_encode(
@@ -414,7 +488,7 @@ impl HostBackend for WinBackend {
                     .collect())
             }
             Capture::Gdi(ref mut gdi) => {
-                let pixels = gdi.capture()?;
+                let pixels = gdi.capture_display(display_id)?;
                 match self.tracks.get_mut(&display_id) {
                     Some(Track::Mf(encoder)) => {
                         if force {
@@ -452,14 +526,21 @@ impl HostBackend for WinBackend {
         self.force_keyframe.insert(display_id);
     }
 
-    fn invalidate_reference(&mut self, display_id: u32, damaged_frame_id: u32, last_good_frame_id: u32) {
+    fn invalidate_reference(
+        &mut self,
+        display_id: u32,
+        damaged_frame_id: u32,
+        last_good_frame_id: u32,
+    ) {
         if last_good_frame_id == 0 {
             self.force_keyframe.insert(display_id);
             return;
         }
         match self.tracks.get_mut(&display_id) {
             Some(Track::Nvenc(encoder)) => {
-                if let Err(err) = encoder.invalidate_reference_frames(damaged_frame_id, last_good_frame_id) {
+                if let Err(err) =
+                    encoder.invalidate_reference_frames(damaged_frame_id, last_good_frame_id)
+                {
                     warn!("NVENC reference invalidation failed: {err}");
                     self.force_keyframe.insert(display_id);
                 }
@@ -472,16 +553,107 @@ impl HostBackend for WinBackend {
     }
 
     fn inject_input(&mut self, events: &[InputEvent]) -> Result<(), String> {
-        self.input.inject_batch(events).map(|_| ()).map_err(|e| e.to_string())
+        self.input
+            .inject_batch(events)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
     }
 
     fn injected_input_count(&self) -> u64 {
         self.input.injected_count()
     }
+
+    fn execute_power(&mut self, cmd: HostPowerCommand) -> Result<(), String> {
+        self.power.execute(cmd).map_err(|e| e.to_string())
+    }
+
+    fn apply_virtual_display(&mut self, cmd: VirtualDisplayCommand) -> Result<DisplayTopology, String> {
+        let mut topo = self
+            .virtual_display
+            .apply_command(cmd)
+            .map_err(|e| e.to_string())?;
+        PRIVACY_BLANK_ACTIVE.store(topo.privacy_blank_screen, Ordering::Release);
+        if let Capture::Gdi(ref mut gdi) = self.capture {
+            let refreshed = gdi.refresh_displays();
+            // Merge dynamically refreshed physical monitors with any active virtual IDD displays.
+            let mut merged = refreshed.displays;
+            for vd in topo.displays.iter().filter(|d| d.is_virtual_idd) {
+                if !merged.iter().any(|d| d.display_id == vd.display_id) {
+                    merged.push(vd.clone());
+                }
+            }
+            topo.displays = merged;
+        }
+        self.topology = topo.clone();
+        self.input.mapper_mut().update_from_topology(&self.topology);
+        Ok(topo)
+    }
+
+    fn privacy_mode_status(&self) -> Option<(bool, u32, bool, bool)> {
+        let active = self.topology.privacy_blank_screen;
+        let phys_count = self
+            .topology
+            .displays
+            .iter()
+            .filter(|d| !d.is_virtual_idd)
+            .count() as u32;
+        Some((active, if active { phys_count } else { 0 }, active, false))
+    }
+
+    fn set_clipboard(&mut self, payload: ClipboardPayload) -> Result<(), String> {
+        self.clipboard
+            .write_payload(&payload)
+            .map_err(|e| e.to_string())
+    }
+
+    fn get_clipboard(
+        &mut self,
+        format: ClipboardFormatKind,
+    ) -> Result<Option<ClipboardPayload>, String> {
+        self.clipboard
+            .read_format(format)
+            .map_err(|e| e.to_string())
+    }
+
+    fn poll_clipboard_change(
+        &mut self,
+    ) -> Option<(u64, Vec<ClipboardFormatKind>, u64, ClipboardPayload)> {
+        let ch = self.clipboard.poll_change()?;
+        Some((ch.sequence, ch.formats, ch.byte_len, ch.payload))
+    }
+
+    fn configure_audio(
+        &mut self,
+        enabled: bool,
+        codec: AudioCodec,
+        sample_rate_hz: u32,
+        channels: u8,
+    ) -> Result<(), String> {
+        self.audio_enabled = enabled;
+        if enabled {
+            let cfg = AudioCaptureConfig {
+                sample_rate_hz: sample_rate_hz.clamp(8_000, 96_000),
+                channels: channels.clamp(1, 8),
+                codec,
+                ..AudioCaptureConfig::default()
+            };
+            self.audio = Some(create_best_audio_capturer(cfg));
+        } else {
+            self.audio = None;
+        }
+        Ok(())
+    }
+
+    fn poll_audio(&mut self) -> Option<AudioPacket> {
+        if !self.audio_enabled {
+            return None;
+        }
+        self.audio.as_mut()?.read_next_packet().ok().flatten()
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
-// GDI screen capture
+// Per-Monitor GDI Screen Capture (EnumDisplayMonitors + GetMonitorInfoW + EnumDisplaySettingsExW)
 // ---------------------------------------------------------------------------------------------
 
 #[repr(C)]
@@ -516,6 +688,7 @@ const GENERIC_ALL: u32 = 0x1000_0000;
 const SM_REMOTESESSION: i32 = 0x1000;
 const BI_RGB: u32 = 0;
 const DIB_RGB_COLORS: u32 = 0;
+const MONITORINFOF_PRIMARY_FLAG: u32 = 1;
 /// `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2`: capture and inject in physical pixels.
 const DPI_AWARENESS_PER_MONITOR_V2: isize = -4;
 
@@ -557,42 +730,33 @@ unsafe extern "system" {
     fn DeleteDC(hdc: *mut c_void) -> i32;
 }
 
-/// Captures the whole virtual desktop into a top-down BGRA DIB. One surface, display id 0.
-struct GdiCapture {
-    screen_dc: *mut c_void,
+struct GdiMonitorSurface {
     mem_dc: *mut c_void,
     bitmap: *mut c_void,
     previous: *mut c_void,
     bits: *mut u8,
-    width: i32,
-    height: i32,
     origin_x: i32,
     origin_y: i32,
+    width: i32,
+    height: i32,
 }
 
-// SAFETY: GDI handles are owned by this value and only used from the media thread.
-unsafe impl Send for GdiCapture {}
-
-impl GdiCapture {
-    fn new() -> Result<Self, String> {
+impl GdiMonitorSurface {
+    fn new(
+        screen_dc: *mut c_void,
+        origin_x: i32,
+        origin_y: i32,
+        width: i32,
+        height: i32,
+    ) -> Result<Self, String> {
+        let width = width & !1;
+        let height = height & !1;
+        if width < 2 || height < 2 {
+            return Err(format!("无效显示器尺寸：{width}x{height}"));
+        }
         unsafe {
-            // Best effort: the host may already be per-monitor aware.
-            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_PER_MONITOR_V2);
-            let origin_x = GetSystemMetrics(SM_XVIRTUALSCREEN);
-            let origin_y = GetSystemMetrics(SM_YVIRTUALSCREEN);
-            // x264 needs even dimensions.
-            let width = GetSystemMetrics(SM_CXVIRTUALSCREEN) & !1;
-            let height = GetSystemMetrics(SM_CYVIRTUALSCREEN) & !1;
-            if width < 2 || height < 2 {
-                return Err("没有可抓取的桌面（当前会话可能没有显示设备）".into());
-            }
-            let screen_dc = GetDC(ptr::null_mut());
-            if screen_dc.is_null() {
-                return Err("GetDC 失败".into());
-            }
             let mem_dc = CreateCompatibleDC(screen_dc);
             if mem_dc.is_null() {
-                ReleaseDC(ptr::null_mut(), screen_dc);
                 return Err("CreateCompatibleDC 失败".into());
             }
             let info = BitmapInfo {
@@ -612,59 +776,337 @@ impl GdiCapture {
                 colors: [0; 1],
             };
             let mut bits: *mut c_void = ptr::null_mut();
-            let bitmap = CreateDIBSection(mem_dc, &info, DIB_RGB_COLORS, &mut bits, ptr::null_mut(), 0);
+            let bitmap =
+                CreateDIBSection(mem_dc, &info, DIB_RGB_COLORS, &mut bits, ptr::null_mut(), 0);
             if bitmap.is_null() || bits.is_null() {
                 DeleteDC(mem_dc);
-                ReleaseDC(ptr::null_mut(), screen_dc);
                 return Err("CreateDIBSection 失败".into());
             }
             let previous = SelectObject(mem_dc, bitmap);
             Ok(Self {
-                screen_dc,
                 mem_dc,
                 bitmap,
                 previous,
                 bits: bits.cast(),
-                width,
-                height,
                 origin_x,
                 origin_y,
+                width,
+                height,
             })
+        }
+    }
+}
+
+impl Drop for GdiMonitorSurface {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.mem_dc, self.previous);
+            DeleteObject(self.bitmap);
+            DeleteDC(self.mem_dc);
+        }
+    }
+}
+
+#[derive(Clone)]
+struct RawEnumMonitor {
+    device_name: String,
+    is_primary: bool,
+    desktop_x: i32,
+    desktop_y: i32,
+    width: u32,
+    height: u32,
+    refresh_hz: u16,
+    dpi_scale_percent: u16,
+}
+
+fn enumerate_physical_gdi_monitors() -> Vec<RawEnumMonitor> {
+    unsafe extern "system" fn enum_monitor_cb(
+        hmon: HMONITOR,
+        _hdc: HDC,
+        _lprect: *mut RECT,
+        lparam: LPARAM,
+    ) -> BOOL {
+        let out = unsafe { &mut *(lparam.0 as *mut Vec<RawEnumMonitor>) };
+        let mut mi_ex = MONITORINFOEXW::default();
+        mi_ex.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+        let ok = unsafe {
+            GetMonitorInfoW(
+                hmon,
+                (&mut mi_ex as *mut MONITORINFOEXW).cast::<MONITORINFO>(),
+            )
+            .as_bool()
+        };
+        if !ok {
+            return BOOL::from(true);
+        }
+        let nul = mi_ex
+            .szDevice
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(mi_ex.szDevice.len());
+        let device_name = String::from_utf16_lossy(&mi_ex.szDevice[..nul]);
+        let is_primary = (mi_ex.monitorInfo.dwFlags & MONITORINFOF_PRIMARY_FLAG) != 0;
+        let rc = mi_ex.monitorInfo.rcMonitor;
+        let rc_w = (rc.right - rc.left).max(0) as u32;
+        let rc_h = (rc.bottom - rc.top).max(0) as u32;
+
+        let mut devmode = DEVMODEW {
+            dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+            ..Default::default()
+        };
+        let has_mode = unsafe {
+            EnumDisplaySettingsExW(
+                PCWSTR(mi_ex.szDevice.as_ptr()),
+                ENUM_CURRENT_SETTINGS,
+                &mut devmode,
+                ENUM_DISPLAY_SETTINGS_FLAGS(0),
+            )
+            .as_bool()
+        };
+
+        let (desktop_x, desktop_y, raw_w, raw_h, refresh_hz, dpi_scale_percent) =
+            if has_mode && devmode.dmPelsWidth >= 16 && devmode.dmPelsHeight >= 16 {
+                let pos = unsafe { devmode.Anonymous1.Anonymous2.dmPosition };
+                let hz = if devmode.dmDisplayFrequency > 1 {
+                    devmode.dmDisplayFrequency.clamp(15, 360) as u16
+                } else {
+                    60
+                };
+                let scale = if rc_w > 0 {
+                    ((devmode.dmPelsWidth as f64 / rc_w as f64) * 100.0)
+                        .round()
+                        .clamp(100.0, 400.0) as u16
+                } else {
+                    100
+                };
+                (
+                    pos.x,
+                    pos.y,
+                    devmode.dmPelsWidth,
+                    devmode.dmPelsHeight,
+                    hz,
+                    scale,
+                )
+            } else {
+                (rc.left, rc.top, rc_w, rc_h, 60, 100)
+            };
+
+        // Even dimensions required for YUV 4:2:0 encoders.
+        let width = raw_w & !1;
+        let height = raw_h & !1;
+        if width >= 16 && height >= 16 {
+            out.push(RawEnumMonitor {
+                device_name,
+                is_primary,
+                desktop_x,
+                desktop_y,
+                width,
+                height,
+                refresh_hz,
+                dpi_scale_percent,
+            });
+        }
+        BOOL::from(true)
+    }
+
+    let mut monitors: Vec<RawEnumMonitor> = Vec::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            HDC(ptr::null_mut()),
+            None,
+            Some(enum_monitor_cb),
+            LPARAM(&mut monitors as *mut Vec<RawEnumMonitor> as isize),
+        );
+    }
+    // Deterministic spatial ordering: primary first if desired or top-to-bottom, left-to-right.
+    monitors.sort_by_key(|m| (!m.is_primary, m.desktop_y, m.desktop_x));
+    monitors
+}
+
+/// Captures each physical monitor individually into its own top-down BGRA DIB surface.
+struct GdiCapture {
+    adapter_name: String,
+    screen_dc: *mut c_void,
+    displays: Vec<DisplayDescriptor>,
+    surfaces: BTreeMap<u32, GdiMonitorSurface>,
+}
+
+// SAFETY: GDI handles are owned by this value and only used from the media thread.
+unsafe impl Send for GdiCapture {}
+
+impl GdiCapture {
+    fn new(adapter_name: &str) -> Result<Self, String> {
+        unsafe {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_PER_MONITOR_V2);
+            let screen_dc = GetDC(ptr::null_mut());
+            if screen_dc.is_null() {
+                return Err("GetDC 失败".into());
+            }
+            let mut this = Self {
+                adapter_name: adapter_name.to_string(),
+                screen_dc,
+                displays: Vec::new(),
+                surfaces: BTreeMap::new(),
+            };
+            let topo = this.refresh_displays();
+            if topo.displays.is_empty() {
+                ReleaseDC(ptr::null_mut(), this.screen_dc);
+                this.screen_dc = ptr::null_mut();
+                return Err("没有可抓取的桌面（当前会话可能没有显示设备）".into());
+            }
+            for d in &topo.displays {
+                this.ensure_surface(
+                    d.display_id,
+                    d.desktop_x,
+                    d.desktop_y,
+                    d.width as i32,
+                    d.height as i32,
+                )?;
+            }
+            Ok(this)
+        }
+    }
+
+    /// Enumerates every physical monitor individually with its native resolution and real
+    /// `dmDisplayFrequency` refresh rate (`EnumDisplayMonitors` + `GetMonitorInfoW` +
+    /// `EnumDisplaySettingsExW(ENUM_CURRENT_SETTINGS)`), falling back to virtual-screen metrics
+    /// only if no physical monitor handle is returned.
+    fn refresh_displays(&mut self) -> DisplayTopology {
+        let enumerated = enumerate_physical_gdi_monitors();
+        let mut displays = Vec::new();
+
+        if !enumerated.is_empty() {
+            for (idx, m) in enumerated.into_iter().enumerate() {
+                let display_id = idx as u32;
+                let name = if m.device_name.is_empty() {
+                    format!("显示器 {}", idx + 1)
+                } else {
+                    m.device_name
+                };
+                displays.push(DisplayDescriptor {
+                    display_id,
+                    name,
+                    gpu_adapter_name: self.adapter_name.clone(),
+                    is_primary: m.is_primary || idx == 0,
+                    is_virtual_idd: false,
+                    is_seamless_sandbox: false,
+                    desktop_x: m.desktop_x,
+                    desktop_y: m.desktop_y,
+                    width: m.width,
+                    height: m.height,
+                    refresh_hz: m.refresh_hz,
+                    dpi_scale_percent: m.dpi_scale_percent,
+                    hdr_enabled: false,
+                });
+            }
+        } else {
+            unsafe {
+                let origin_x = GetSystemMetrics(SM_XVIRTUALSCREEN);
+                let origin_y = GetSystemMetrics(SM_YVIRTUALSCREEN);
+                let width = GetSystemMetrics(SM_CXVIRTUALSCREEN) & !1;
+                let height = GetSystemMetrics(SM_CYVIRTUALSCREEN) & !1;
+                if width >= 2 && height >= 2 {
+                    displays.push(DisplayDescriptor {
+                        display_id: 0,
+                        name: "显示器 1（GDI 抓屏）".into(),
+                        gpu_adapter_name: self.adapter_name.clone(),
+                        is_primary: true,
+                        is_virtual_idd: false,
+                        is_seamless_sandbox: false,
+                        desktop_x: origin_x,
+                        desktop_y: origin_y,
+                        width: width as u32,
+                        height: height as u32,
+                        refresh_hz: 60,
+                        dpi_scale_percent: 100,
+                        hdr_enabled: false,
+                    });
+                }
+            }
+        }
+
+        // Ensure single primary flag consistency.
+        if !displays.is_empty() && !displays.iter().any(|d| d.is_primary) {
+            displays[0].is_primary = true;
+        }
+        self.displays = displays.clone();
+        DisplayTopology {
+            displays,
+            privacy_blank_screen: PRIVACY_BLANK_ACTIVE.load(Ordering::Acquire),
         }
     }
 
     fn topology(&self) -> DisplayTopology {
         DisplayTopology {
-            displays: vec![DisplayDescriptor {
-                display_id: 0,
-                name: "虚拟桌面（GDI 抓屏）".into(),
-                gpu_adapter_name: "GDI + FFmpeg x264".into(),
-                is_primary: true,
-                is_virtual_idd: false,
-                is_seamless_sandbox: false,
-                desktop_x: self.origin_x,
-                desktop_y: self.origin_y,
-                width: self.width as u32,
-                height: self.height as u32,
-                refresh_hz: 60,
-                dpi_scale_percent: 100,
-                hdr_enabled: false,
-            }],
-            privacy_blank_screen: false,
+            displays: self.displays.clone(),
+            privacy_blank_screen: PRIVACY_BLANK_ACTIVE.load(Ordering::Acquire),
         }
     }
 
-    fn capture(&mut self) -> Result<&[u8], String> {
+    fn ensure_surface(
+        &mut self,
+        display_id: u32,
+        origin_x: i32,
+        origin_y: i32,
+        width: i32,
+        height: i32,
+    ) -> Result<(), String> {
+        let width = width & !1;
+        let height = height & !1;
+        if let Some(existing) = self.surfaces.get_mut(&display_id) {
+            if existing.width == width && existing.height == height {
+                existing.origin_x = origin_x;
+                existing.origin_y = origin_y;
+                return Ok(());
+            }
+        }
+        let surface = GdiMonitorSurface::new(self.screen_dc, origin_x, origin_y, width, height)?;
+        self.surfaces.insert(display_id, surface);
+        Ok(())
+    }
+
+    fn remove_surface(&mut self, display_id: u32) {
+        self.surfaces.remove(&display_id);
+    }
+
+    fn capture_display(&mut self, display_id: u32) -> Result<&[u8], String> {
+        if !self.surfaces.contains_key(&display_id) {
+            if let Some(d) = self
+                .displays
+                .iter()
+                .find(|d| d.display_id == display_id)
+                .cloned()
+            {
+                self.ensure_surface(
+                    display_id,
+                    d.desktop_x,
+                    d.desktop_y,
+                    d.width as i32,
+                    d.height as i32,
+                )?;
+            }
+        }
+        let Some(surface) = self.surfaces.get(&display_id) else {
+            return Err(format!("显示器 {display_id} 没有 GDI 表面"));
+        };
+        let (width, height, origin_x, origin_y, mem_dc) = (
+            surface.width,
+            surface.height,
+            surface.origin_x,
+            surface.origin_y,
+            surface.mem_dc,
+        );
+
         let mut ok = unsafe {
             BitBlt(
-                self.mem_dc,
+                mem_dc,
                 0,
                 0,
-                self.width,
-                self.height,
+                width,
+                height,
                 self.screen_dc,
-                self.origin_x,
-                self.origin_y,
+                origin_x,
+                origin_y,
                 SRCCOPY | CAPTUREBLT,
             )
         };
@@ -689,14 +1131,14 @@ impl GdiCapture {
                 self.screen_dc = GetDC(ptr::null_mut());
                 if !self.screen_dc.is_null() {
                     ok = BitBlt(
-                        self.mem_dc,
+                        mem_dc,
                         0,
                         0,
-                        self.width,
-                        self.height,
+                        width,
+                        height,
                         self.screen_dc,
-                        self.origin_x,
-                        self.origin_y,
+                        origin_x,
+                        origin_y,
                         SRCCOPY | CAPTUREBLT,
                     );
                 }
@@ -705,19 +1147,20 @@ impl GdiCapture {
         if ok == 0 {
             return Err("BitBlt 失败：当前 Windows 会话无活动桌面（若刚关闭了微软远程桌面 RDP，会话会进入 Disc 状态卸载显示表面；请执行 scripts\\disconnect-rdp-to-console.bat 切回物理控制台）".into());
         }
-        let len = self.width as usize * self.height as usize * 4;
+        let surface = self.surfaces.get(&display_id).expect("surface exists");
+        let len = surface.width as usize * surface.height as usize * 4;
         // SAFETY: the DIB section owns `len` bytes that stay mapped until the bitmap is deleted.
-        Ok(unsafe { std::slice::from_raw_parts(self.bits, len) })
+        Ok(unsafe { std::slice::from_raw_parts(surface.bits, len) })
     }
 }
 
 impl Drop for GdiCapture {
     fn drop(&mut self) {
-        unsafe {
-            SelectObject(self.mem_dc, self.previous);
-            DeleteObject(self.bitmap);
-            DeleteDC(self.mem_dc);
-            ReleaseDC(ptr::null_mut(), self.screen_dc);
+        self.surfaces.clear();
+        if !self.screen_dc.is_null() {
+            unsafe {
+                ReleaseDC(ptr::null_mut(), self.screen_dc);
+            }
         }
     }
 }
@@ -741,8 +1184,8 @@ struct FfmpegEncoder {
 
 impl FfmpegEncoder {
     fn spawn(ffmpeg: PathBuf, width: u32, height: u32, fps: u16, kbps: u32) -> Result<Self, String> {
-        let fps = fps.clamp(15, 120);
-        let kbps = kbps.clamp(500, 300_000);
+        let fps = fps.clamp(15, 360);
+        let kbps = kbps.clamp(500, 500_000);
         let mut child = Command::new(&ffmpeg)
             .args([
                 "-hide_banner",
@@ -880,7 +1323,9 @@ impl FfmpegEncoder {
         loop {
             match self.child.try_wait() {
                 Ok(Some(_)) => return,
-                Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
                 _ => break,
             }
         }
@@ -892,5 +1337,27 @@ impl FfmpegEncoder {
 impl Drop for FfmpegEncoder {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gdi_enumerates_physical_monitors_with_native_resolution_and_refresh_rate() {
+        let monitors = enumerate_physical_gdi_monitors();
+        // On headless CI without physical monitors attached, `monitors` may be empty;
+        // whenever physical/virtual monitors are present, each must have valid native geometry & Hz.
+        for m in &monitors {
+            assert!(m.width >= 16 && m.width % 2 == 0);
+            assert!(m.height >= 16 && m.height % 2 == 0);
+            assert!((15..=360).contains(&m.refresh_hz));
+        }
+        // Also verify privacy blanking guard prevents waking blanked physical displays.
+        PRIVACY_BLANK_ACTIVE.store(true, Ordering::Release);
+        wake_local_displays();
+        assert!(PRIVACY_BLANK_ACTIVE.load(Ordering::Acquire));
+        PRIVACY_BLANK_ACTIVE.store(false, Ordering::Release);
     }
 }

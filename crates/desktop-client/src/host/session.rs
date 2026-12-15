@@ -2,13 +2,13 @@
 //!
 //! Wire contract (identical to `prismadesk-host`): the connecting side sends
 //! `Authenticate` first, the host answers `AuthResult`, then one `ConfigureVideoTrack` per
-//! display; video travels as FEC-protected shards; the peer pings once a second and reports
-//! losses through `VideoFeedback`.
+//! active display; video travels as FEC-protected shards stamped with monotonic `capture_pts_us`;
+//! the peer pings once a second and reports losses through `VideoFeedback`.
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc as std_mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -19,8 +19,9 @@ use prismadesk_net::{
     OutboundShardRetransmitCache,
 };
 use prismadesk_proto::{
-    ControlMessage, DisplayTopology, EncodeQualityMode, InputEvent, SessionViewMode, VideoFeedback,
-    VideoTrackConfig,
+    AudioCodec, AudioPacket, ClipboardFormatKind, ClipboardPayload, ControlMessage,
+    DisplayTopology, EncodeQualityMode, HostPowerCommand, InputEvent, SessionViewMode,
+    VideoFeedback, VideoTrackConfig, VirtualDisplayCommand,
 };
 use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, oneshot};
@@ -37,6 +38,47 @@ const STREAM_CHECK_INTERVAL: Duration = Duration::from_millis(200);
 const RETRANSMIT_CACHE_ENTRIES: usize = 2048;
 /// Consecutive capture / encode failures before the session is given up on.
 const MAX_MEDIA_FAILURES: u32 = 60;
+
+/// Process-wide registry of live inbound sessions (`session_id -> preempt flag`).
+///
+/// DXGI Desktop Duplication allows only **one** duplication object per physical output, so two
+/// concurrent sessions can never capture the same displays. The newest authenticated session
+/// therefore preempts every older one ("newest operator wins"), which also releases stale
+/// duplications immediately instead of waiting for the 15 s peer-silence timeout.
+static ACTIVE_SESSIONS: Mutex<BTreeMap<u64, Arc<AtomicBool>>> = Mutex::new(BTreeMap::new());
+/// Session currently allowed to stream physical displays (`0` = none).
+static STREAM_OWNER: AtomicU64 = AtomicU64::new(0);
+
+/// Registers `session_id` in the live-session registry (returns this session's preempt flag).
+fn register_session(session_id: u64) -> Arc<AtomicBool> {
+    let preempt = Arc::new(AtomicBool::new(false));
+    ACTIVE_SESSIONS
+        .lock()
+        .insert(session_id, Arc::clone(&preempt));
+    preempt
+}
+
+/// Claims exclusive physical-display ownership for an **authenticated** session: preempts every
+/// older live session (releasing its DXGI duplications) and becomes the only video streamer.
+fn claim_display_ownership(session_id: u64) {
+    STREAM_OWNER.store(session_id, Ordering::Release);
+    for (other_id, flag) in ACTIVE_SESSIONS.lock().iter() {
+        if *other_id != session_id {
+            flag.store(true, Ordering::Release);
+        }
+    }
+}
+
+/// Removes `session_id` from the registry and frees display ownership when it was the owner.
+fn unregister_session(session_id: u64) {
+    ACTIVE_SESSIONS.lock().remove(&session_id);
+    let _ = STREAM_OWNER.compare_exchange(
+        session_id,
+        0,
+        Ordering::AcqRel,
+        Ordering::Relaxed,
+    );
+}
 
 /// Where a session's datagrams come from.
 pub enum DatagramSource {
@@ -65,6 +107,8 @@ struct BackendInfo {
     topology: DisplayTopology,
 }
 
+type VirtualDisplayOutcome = Result<(DisplayTopology, Option<(bool, u32, bool, bool)>), String>;
+
 enum MediaCmd {
     Configure {
         display_id: u32,
@@ -88,13 +132,32 @@ enum MediaCmd {
         damaged_frame_id: u32,
         last_good_frame_id: u32,
     },
+    ForceKeyframe {
+        display_id: u32,
+    },
     Input(Vec<InputEvent>),
+    Power(HostPowerCommand),
+    VirtualDisplay {
+        cmd: VirtualDisplayCommand,
+        reply: oneshot::Sender<VirtualDisplayOutcome>,
+    },
+    SetClipboard(ClipboardPayload),
+    RequestClipboard {
+        format: ClipboardFormatKind,
+    },
+    AudioConfig {
+        enabled: bool,
+        codec: AudioCodec,
+        sample_rate_hz: u32,
+        channels: u8,
+    },
     Shutdown,
 }
 
 struct CtlState {
     authenticated: bool,
     view_mode: SessionViewMode,
+    topology: DisplayTopology,
     caps: ClientCaps,
     /// `track_id -> display_id`.
     tracks: BTreeMap<u16, u32>,
@@ -109,7 +172,11 @@ enum Recv {
 }
 
 /// Runs one session to completion and reports the outcome through `params.events`.
-pub async fn run(params: SessionParams, transport: Arc<HybridSessionTransport>, mut source: DatagramSource) {
+pub async fn run(
+    params: SessionParams,
+    transport: Arc<HybridSessionTransport>,
+    mut source: DatagramSource,
+) {
     let _ = params.events.send(HostEvent::SessionStarted {
         session_id: params.session_id,
         peer: params.peer_hint.clone(),
@@ -133,12 +200,19 @@ async fn run_inner(
     transport: &Arc<HybridSessionTransport>,
     source: &mut DatagramSource,
 ) -> Result<(), String> {
+    // Newest session wins the physical displays: preempt every older live session so its DXGI
+    // Desktop Duplication objects are released before this session binds its own.
+    let preempted = register_session(params.session_id);
+    let session_guard = SessionGuard(params.session_id);
+
     let settings = Arc::clone(&params.settings);
     let (media_tx, media_rx) = std_mpsc::channel::<MediaCmd>();
     let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel::<ControlMessage>();
     let (retx_tx, mut retx_rx) = mpsc::unbounded_channel::<EncodedVideoShard>();
     let (shard_tx, mut shard_rx) = mpsc::unbounded_channel::<Vec<EncodedVideoShard>>();
-    let (cursor_tx, mut cursor_rx) = mpsc::unbounded_channel::<prismadesk_proto::CursorFastUpdate>();
+    let (cursor_tx, mut cursor_rx) =
+        mpsc::unbounded_channel::<prismadesk_proto::CursorFastUpdate>();
+    let (audio_tx, mut audio_rx) = mpsc::unbounded_channel::<AudioPacket>();
     let (init_tx, init_rx) = oneshot::channel::<Result<BackendInfo, String>>();
     let cache = Arc::new(Mutex::new(OutboundShardRetransmitCache::new(
         RETRANSMIT_CACHE_ENTRIES,
@@ -162,6 +236,7 @@ async fn run_inner(
                     media_rx,
                     shard_tx,
                     cursor_tx,
+                    audio_tx,
                     ctl_tx,
                     cache,
                     backend_failed,
@@ -177,11 +252,12 @@ async fn run_inner(
         .map_err(|_| "media thread stopped during startup".to_string())??;
     info!(session_id = params.session_id, backend = %info.name, displays = info.topology.displays.len(), "host backend ready");
 
-    // Single sender: control, 0ms cursor fast-path, and retransmits take priority over bulk video shards.
+    // Single sender: control, 0ms cursor fast-path, audio, and retransmits take priority over bulk video shards.
     let egress = {
         let transport = Arc::clone(transport);
         tokio::spawn(async move {
-            let (mut ctl_open, mut cur_open, mut retx_open, mut shard_open) = (true, true, true, true);
+            let (mut ctl_open, mut cur_open, mut aud_open, mut retx_open, mut shard_open) =
+                (true, true, true, true, true);
             loop {
                 tokio::select! { biased;
                     msg = ctl_rx.recv(), if ctl_open => match msg {
@@ -197,6 +273,12 @@ async fn run_inner(
                             let _ = transport.send_cursor(&cursor).await;
                         }
                         None => cur_open = false,
+                    },
+                    audio = audio_rx.recv(), if aud_open => match audio {
+                        Some(pkt) => {
+                            let _ = transport.send_audio(&pkt).await;
+                        }
+                        None => aud_open = false,
                     },
                     shard = retx_rx.recv(), if retx_open => match shard {
                         Some(shard) => {
@@ -221,7 +303,7 @@ async fn run_inner(
                         None => shard_open = false,
                     },
                 }
-                if !ctl_open && !cur_open && !retx_open && !shard_open {
+                if !ctl_open && !cur_open && !aud_open && !retx_open && !shard_open {
                     break;
                 }
             }
@@ -233,6 +315,7 @@ async fn run_inner(
         view_mode: SessionViewMode::FullDesktop {
             active_display_ids: Vec::new(),
         },
+        topology: info.topology.clone(),
         caps: ClientCaps::default(),
         tracks: BTreeMap::new(),
         streaming: false,
@@ -244,6 +327,9 @@ async fn run_inner(
     check.tick().await;
 
     let result = loop {
+        if preempted.load(Ordering::Acquire) {
+            break Err("superseded by a newer remote session".to_string());
+        }
         let silence_left = PEER_SILENCE_TIMEOUT.saturating_sub(last_inbound.elapsed());
         let recv = async {
             match source {
@@ -270,7 +356,13 @@ async fn run_inner(
                 if backend_failed.load(Ordering::Relaxed) {
                     break Err("host capture/encode failed".to_string());
                 }
-                let want = state.authenticated && transport.active_path().is_some();
+                if preempted.load(Ordering::Acquire) {
+                    break Err("superseded by a newer remote session".to_string());
+                }
+                let is_owner = STREAM_OWNER.load(Ordering::Acquire) == params.session_id;
+                let want = state.authenticated
+                    && transport.active_path().is_some()
+                    && (is_owner || STREAM_OWNER.load(Ordering::Acquire) == 0);
                 if want != state.streaming {
                     state.streaming = want;
                     let _ = media_tx.send(MediaCmd::SetStreaming {
@@ -316,7 +408,17 @@ async fn run_inner(
         let _ = media_thread.join();
     })
     .await;
+    drop(session_guard);
     result
+}
+
+/// RAII guard that unregisters the session (and frees display ownership) on every exit path.
+struct SessionGuard(u64);
+
+impl Drop for SessionGuard {
+    fn drop(&mut self) {
+        unregister_session(self.0);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -337,11 +439,21 @@ async fn handle_event(
             info!(session_id = params.session_id, tier = ?path.tier, relayed = path.is_relayed, remote = %path.remote_addr, "transport path ready");
             return Ok(());
         }
-        InboundMediaEvent::VideoShard { .. } | InboundMediaEvent::Audio(_) | InboundMediaEvent::Cursor(_) => {
+        InboundMediaEvent::VideoShard { .. }
+        | InboundMediaEvent::Audio(_)
+        | InboundMediaEvent::Cursor(_) => {
             debug!(session_id = params.session_id, "ignoring reverse media from peer");
             return Ok(());
         }
     };
+
+    if msg.requires_authenticated_session() && !state.authenticated {
+        debug!(
+            session_id = params.session_id,
+            "dropping unauthenticated control message"
+        );
+        return Ok(());
+    }
 
     match msg {
         ControlMessage::Authenticate {
@@ -349,8 +461,17 @@ async fn handle_event(
             password_proof_sha256,
             requested_mode,
         } => {
-            let accepted = verify_password(settings.password.as_deref(), &password_proof_sha256, params.session_id);
+            let accepted = verify_password(
+                settings.password.as_deref(),
+                &password_proof_sha256,
+                params.session_id,
+            );
             state.authenticated = accepted;
+            if accepted {
+                // Newest authenticated session wins the physical displays: preempt older live
+                // sessions so their DXGI Desktop Duplication objects are released immediately.
+                claim_display_ownership(params.session_id);
+            }
             let reason = if accepted {
                 state.view_mode = requested_mode;
                 let _ = params.events.send(HostEvent::SessionAuthenticated {
@@ -367,14 +488,14 @@ async fn handle_event(
                 accepted,
                 reason,
                 host_gpu_name: info.name.clone(),
-                topology: accepted.then(|| info.topology.clone()),
+                topology: accepted.then(|| state.topology.clone()),
             });
             if !accepted {
                 // Give the rejection a moment to leave before the session is torn down.
                 tokio::time::sleep(Duration::from_millis(300)).await;
                 return Err("invalid access password".to_string());
             }
-            sync_tracks(state, settings, &info.topology, media_tx, ctl_tx).await?;
+            sync_tracks(state, settings, media_tx, ctl_tx).await?;
         }
         ControlMessage::Ping { client_send_us } => {
             let _ = ctl_tx.send(ControlMessage::Pong {
@@ -392,6 +513,22 @@ async fn handle_event(
                 debug!(track_id, frame_id, requested = missing_shards.len(), retransmitted = found.len(), "selective NACK");
                 for shard in found {
                     let _ = retx_tx.send(shard);
+                }
+            }
+            VideoFeedback::SelectiveNackSubstream {
+                track_id,
+                frame_id,
+                missing_shards,
+                ..
+            } => {
+                let found = cache.lock().lookup(track_id, frame_id, &missing_shards);
+                for shard in found {
+                    let _ = retx_tx.send(shard);
+                }
+            }
+            VideoFeedback::RequestKeyframe { track_id } => {
+                if let Some(display_id) = state.tracks.get(&track_id).copied() {
+                    let _ = media_tx.send(MediaCmd::ForceKeyframe { display_id });
                 }
             }
             VideoFeedback::InvalidateReferenceFrame {
@@ -421,44 +558,83 @@ async fn handle_event(
                     supports_hdr10,
                     max_refresh_hz,
                 };
-                if state.authenticated {
-                    sync_tracks(state, settings, &info.topology, media_tx, ctl_tx).await?;
-                }
+                sync_tracks(state, settings, media_tx, ctl_tx).await?;
             }
         },
         ControlMessage::InputBatch(events) => {
-            if state.authenticated && !events.is_empty() {
+            if !events.is_empty() {
                 let _ = media_tx.send(MediaCmd::Input(events));
             }
         }
         ControlMessage::SwitchViewMode(mode) => {
             state.view_mode = mode;
-            if state.authenticated {
-                sync_tracks(state, settings, &info.topology, media_tx, ctl_tx).await?;
+            sync_tracks(state, settings, media_tx, ctl_tx).await?;
+        }
+        ControlMessage::Power(cmd) => {
+            let _ = media_tx.send(MediaCmd::Power(cmd));
+        }
+        ControlMessage::VirtualDisplay(cmd) => {
+            let (reply_tx, reply_rx) = oneshot::channel();
+            if media_tx
+                .send(MediaCmd::VirtualDisplay {
+                    cmd,
+                    reply: reply_tx,
+                })
+                .is_ok()
+                && let Ok(Ok((new_topology, privacy_status))) = reply_rx.await
+            {
+                state.topology = new_topology.clone();
+                let _ = ctl_tx.send(ControlMessage::DisplayTopologyChanged(new_topology));
+                if let Some((active, curtain_monitors, physical_input_blocked, local_speakers_muted)) =
+                    privacy_status
+                {
+                    let _ = ctl_tx.send(ControlMessage::PrivacyModeStatus {
+                        active,
+                        curtain_monitors,
+                        physical_input_blocked,
+                        local_speakers_muted,
+                    });
+                }
+                sync_tracks(state, settings, media_tx, ctl_tx).await?;
             }
+        }
+        ControlMessage::Clipboard(payload) => {
+            let _ = media_tx.send(MediaCmd::SetClipboard(payload));
+        }
+        ControlMessage::ClipboardRequest { format } => {
+            let _ = media_tx.send(MediaCmd::RequestClipboard { format });
+        }
+        ControlMessage::AudioConfig {
+            enabled,
+            codec,
+            sample_rate_hz,
+            channels,
+        } => {
+            let _ = media_tx.send(MediaCmd::AudioConfig {
+                enabled,
+                codec,
+                sample_rate_hz,
+                channels,
+            });
         }
         other => debug!(session_id = params.session_id, ?other, "ignoring control message"),
     }
     Ok(())
 }
 
-/// Brings the track set in line with the view mode and (re)configures every encoder, announcing
-/// each track to the peer. Called again whenever the peer's decoder capabilities change.
-async fn sync_tracks(
-    state: &mut CtlState,
-    settings: &HostSettings,
-    topology: &DisplayTopology,
-    media_tx: &std_mpsc::Sender<MediaCmd>,
-    ctl_tx: &mpsc::UnboundedSender<ControlMessage>,
-) -> Result<(), String> {
+/// Resolves which `display_id`s should be streamed for `view_mode`.
+/// When `active_display_ids` is empty in `SessionViewMode::FullDesktop`, streams **all non-sandbox
+/// displays** simultaneously so multi-monitor clients immediately receive every screen.
+pub fn select_wanted_displays(topology: &DisplayTopology, view_mode: &SessionViewMode) -> Vec<u32> {
     let primary = topology
         .displays
         .iter()
-        .find(|d| d.is_primary)
+        .find(|d| d.is_primary && !d.is_seamless_sandbox)
+        .or_else(|| topology.displays.iter().find(|d| !d.is_seamless_sandbox))
         .or_else(|| topology.displays.first())
         .map(|d| d.display_id);
     let known: Vec<u32> = topology.displays.iter().map(|d| d.display_id).collect();
-    let wanted: Vec<u32> = match &state.view_mode {
+    match view_mode {
         SessionViewMode::FullDesktop { active_display_ids } => {
             let picked: Vec<u32> = active_display_ids
                 .iter()
@@ -466,14 +642,34 @@ async fn sync_tracks(
                 .filter(|id| known.contains(id))
                 .collect();
             if picked.is_empty() {
-                primary.into_iter().collect()
+                let all_non_sandbox: Vec<u32> = topology
+                    .displays
+                    .iter()
+                    .filter(|d| !d.is_seamless_sandbox)
+                    .map(|d| d.display_id)
+                    .collect();
+                if all_non_sandbox.is_empty() {
+                    primary.into_iter().collect()
+                } else {
+                    all_non_sandbox
+                }
             } else {
                 picked
             }
         }
-        // Seamless RemoteApp is Windows-only; the desktop client streams the primary display.
         SessionViewMode::SeamlessApp { .. } => primary.into_iter().collect(),
-    };
+    }
+}
+
+/// Brings the track set in line with the view mode and (re)configures every encoder, announcing
+/// each track to the peer. Called again whenever the peer's decoder capabilities or topology change.
+async fn sync_tracks(
+    state: &mut CtlState,
+    settings: &HostSettings,
+    media_tx: &std_mpsc::Sender<MediaCmd>,
+    ctl_tx: &mpsc::UnboundedSender<ControlMessage>,
+) -> Result<(), String> {
+    let wanted = select_wanted_displays(&state.topology, &state.view_mode);
 
     let stale: Vec<u16> = state
         .tracks
@@ -484,10 +680,15 @@ async fn sync_tracks(
     for track_id in stale {
         if let Some(display_id) = state.tracks.remove(&track_id) {
             let _ = media_tx.send(MediaCmd::Close { display_id });
+            let _ = ctl_tx.send(ControlMessage::RemoveVideoTrack { track_id });
         }
     }
 
-    let mut next_track_id = state.tracks.keys().next_back().map_or(1, |max| max.saturating_add(1));
+    let mut next_track_id = state
+        .tracks
+        .keys()
+        .next_back()
+        .map_or(1, |max| max.saturating_add(1));
     for display_id in wanted {
         let track_id = match state.tracks.iter().find(|(_, d)| **d == display_id) {
             Some((track, _)) => *track,
@@ -556,6 +757,7 @@ fn media_loop(
     rx: std_mpsc::Receiver<MediaCmd>,
     shard_tx: mpsc::UnboundedSender<Vec<EncodedVideoShard>>,
     cursor_tx: mpsc::UnboundedSender<prismadesk_proto::CursorFastUpdate>,
+    audio_tx: mpsc::UnboundedSender<AudioPacket>,
     ctl_tx: mpsc::UnboundedSender<ControlMessage>,
     cache: Arc<Mutex<OutboundShardRetransmitCache>>,
     backend_failed: Arc<AtomicBool>,
@@ -577,9 +779,10 @@ fn media_loop(
     }
 
     let packetizer = FecVideoPacketizer::new(settings.fec_overhead_percent);
+    let session_epoch = Instant::now();
     let mut streaming = false;
     let mut tracks: Vec<(u16, u32)> = Vec::new();
-    let mut period = Duration::from_millis(16);
+    let mut period = Duration::from_micros(1_000_000 / 160);
     let mut next_tick = Instant::now();
     let mut failures = 0u32;
 
@@ -598,17 +801,28 @@ fn media_loop(
                 max_bitrate_kbps,
                 reply,
             }) => {
-                let result = backend.configure_track(display_id, caps, quality, target_fps, max_bitrate_kbps);
+                let result = backend.configure_track(
+                    display_id,
+                    caps,
+                    quality,
+                    target_fps,
+                    max_bitrate_kbps,
+                );
                 if result.is_ok() {
                     backend.force_keyframe(display_id);
                 }
                 let _ = reply.send(result);
             }
             Ok(MediaCmd::Close { display_id }) => backend.close_track(display_id),
-            Ok(MediaCmd::SetStreaming { on, tracks: next, fps }) => {
+            Ok(MediaCmd::ForceKeyframe { display_id }) => backend.force_keyframe(display_id),
+            Ok(MediaCmd::SetStreaming {
+                on,
+                tracks: next,
+                fps,
+            }) => {
                 streaming = on;
                 tracks = next;
-                period = Duration::from_micros(1_000_000 / u64::from(fps.clamp(15, 240)));
+                period = Duration::from_micros((1_000_000 / u64::from(fps.clamp(15, 360))).max(1));
                 next_tick = Instant::now();
                 if on {
                     for (_, display_id) in &tracks {
@@ -626,6 +840,40 @@ fn media_loop(
                     warn!("input injection failed: {err}");
                 }
             }
+            Ok(MediaCmd::Power(cmd)) => {
+                if let Err(err) = backend.execute_power(cmd) {
+                    warn!("power command execution failed: {err}");
+                }
+            }
+            Ok(MediaCmd::VirtualDisplay { cmd, reply }) => {
+                let outcome = backend
+                    .apply_virtual_display(cmd)
+                    .map(|topo| (topo, backend.privacy_mode_status()));
+                let _ = reply.send(outcome);
+            }
+            Ok(MediaCmd::SetClipboard(payload)) => {
+                if let Err(err) = backend.set_clipboard(payload) {
+                    warn!("set_clipboard failed: {err}");
+                }
+            }
+            Ok(MediaCmd::RequestClipboard { format }) => match backend.get_clipboard(format) {
+                Ok(Some(payload)) => {
+                    let _ = ctl_tx.send(ControlMessage::Clipboard(payload));
+                }
+                Ok(None) => {}
+                Err(err) => warn!("get_clipboard failed: {err}"),
+            },
+            Ok(MediaCmd::AudioConfig {
+                enabled,
+                codec,
+                sample_rate_hz,
+                channels,
+            }) => {
+                if let Err(err) = backend.configure_audio(enabled, codec, sample_rate_hz, channels)
+                {
+                    warn!("configure_audio failed: {err}");
+                }
+            }
             Ok(MediaCmd::Shutdown) => break,
             Err(std_mpsc::RecvTimeoutError::Timeout) => {}
             Err(std_mpsc::RecvTimeoutError::Disconnected) => break,
@@ -633,8 +881,18 @@ fn media_loop(
 
         if streaming && Instant::now() >= next_tick {
             next_tick = Instant::now() + period;
-            let timeout_ms = ((period.as_millis() as u32) / (tracks.len().max(1) as u32) / 2).clamp(1, 50);
-            for (track_id, display_id) in tracks.clone() {
+            let capture_pts_us = session_epoch.elapsed().as_micros() as u64;
+            let multi_track = tracks.len() > 1;
+            let single_timeout_ms = ((period.as_millis() as u32) / 2).clamp(1, 8);
+
+            for (idx, &(track_id, display_id)) in tracks.iter().enumerate() {
+                // Avoid serial idle monitor stalls across 2..N monitors: non-blocking poll (`0`)
+                // whenever streaming multiple tracks or after the first track.
+                let timeout_ms = if multi_track || idx > 0 {
+                    0
+                } else {
+                    single_timeout_ms
+                };
                 match backend.capture_and_encode(display_id, timeout_ms) {
                     Ok(frames) => {
                         failures = 0;
@@ -642,7 +900,7 @@ fn media_loop(
                             let _ = cursor_tx.send(cursor);
                         }
                         for frame in frames {
-                            match packetizer.packetize_frame(
+                            match packetizer.packetize_frame_with_pts(
                                 track_id,
                                 frame.substream_id,
                                 frame.frame_id,
@@ -650,6 +908,7 @@ fn media_loop(
                                 frame.is_intra_refresh,
                                 frame.host_encode_us,
                                 frame.format_tag,
+                                capture_pts_us,
                                 &frame.bitstream,
                             ) {
                                 Ok(shards) => {
@@ -678,26 +937,63 @@ fn media_loop(
                     }
                 }
             }
+
+            // Drain up to 16 queued 5ms host audio packets and lock their PTS to the shared monotonic clock.
+            for _ in 0..16 {
+                let Some(mut pkt) = backend.poll_audio() else {
+                    break;
+                };
+                if pkt.capture_pts_us == 0 {
+                    pkt.capture_pts_us = session_epoch.elapsed().as_micros() as u64;
+                }
+                let _ = audio_tx.send(pkt);
+            }
+
+            // Poll local host clipboard changes (echo-suppressed) and emit offer + payload.
+            if let Some((sequence, formats, byte_len, payload)) = backend.poll_clipboard_change() {
+                let _ = ctl_tx.send(ControlMessage::ClipboardOffer {
+                    sequence,
+                    formats,
+                    byte_len,
+                });
+                let _ = ctl_tx.send(ControlMessage::Clipboard(payload));
+            }
         }
     }
-    info!(session_id, injected = backend.injected_input_count(), "media thread stopped");
+    info!(
+        session_id,
+        injected = backend.injected_input_count(),
+        "media thread stopped"
+    );
 }
 
-/// Accepts both proof forms the protocol allows: `SHA256(password)` and the session-bound
-/// `SHA256(password || session_id_be)` that `client-core` sends.
+/// Constant-time 32-byte digest comparison (no data-dependent branches or early return).
+fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    for i in 0..32 {
+        diff |= a[i] ^ b[i];
+    }
+    std::hint::black_box(diff) == 0
+}
+
+/// Constant-time password proof verification. Only the **session-bound salted** proof
+/// `SHA256(password || session_id_be)` is accepted; the unsalted `SHA256(password)` form is a
+/// static, cross-session replayable value and is rejected unless `session_id == 0` (legacy peers
+/// that cannot bind the session id).
 fn verify_password(expected: Option<&str>, proof: &[u8; 32], session_id: u64) -> bool {
     let Some(password) = expected else {
         return true;
     };
-    let unsalted = Sha256::digest(password.as_bytes());
-    let mut salted = Sha256::new();
-    salted.update(password.as_bytes());
-    salted.update(session_id.to_be_bytes());
-    let salted = salted.finalize();
-    proof == unsalted.as_slice() || proof == salted.as_slice()
+    let salted = direct_lan_psk(password, session_id);
+    let ok_salted = ct_eq_32(proof, &salted);
+    if session_id == 0 {
+        let unsalted: [u8; 32] = Sha256::digest(password.as_bytes()).into();
+        return ok_salted | ct_eq_32(proof, &unsalted);
+    }
+    ok_salted
 }
 
-/// `SHA256(password || session_id_be)`: the shared secret of a direct-LAN session.
+/// `SHA256(password || session_id_be)`: the shared secret of a PSK direct-LAN session.
 pub fn direct_lan_psk(password: &str, session_id: u64) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(password.as_bytes());
@@ -716,15 +1012,19 @@ fn now_us() -> u64 {
 mod tests {
     use super::*;
     use prismadesk_client_core::ClientSession;
+    use prismadesk_proto::DisplayDescriptor;
 
     #[test]
-    fn password_check_matches_client_core_proofs() {
+    fn password_check_matches_client_core_proofs_in_constant_time() {
         let session_id = 0x1234_5678_9abc_def0;
         let salted = ClientSession::hash_password_proof("s3cret", session_id);
         assert!(verify_password(Some("s3cret"), &salted, session_id));
         assert!(!verify_password(Some("other"), &salted, session_id));
+        // A static unsalted proof must NOT authenticate a real session (cross-session replay).
         let unsalted: [u8; 32] = Sha256::digest(b"s3cret").into();
-        assert!(verify_password(Some("s3cret"), &unsalted, session_id));
+        assert!(!verify_password(Some("s3cret"), &unsalted, session_id));
+        // Legacy peers that cannot bind a session id (session_id == 0) may still use it.
+        assert!(verify_password(Some("s3cret"), &unsalted, 0));
         assert!(verify_password(None, &[0u8; 32], session_id));
     }
 
@@ -735,5 +1035,41 @@ mod tests {
             direct_lan_psk("pw", session_id),
             ClientSession::hash_password_proof("pw", session_id)
         );
+    }
+
+    #[test]
+    fn empty_active_display_ids_streams_all_non_sandbox_monitors_simultaneously() {
+        let mk = |id: u32, primary: bool, sandbox: bool, x: i32| DisplayDescriptor {
+            display_id: id,
+            name: format!("DISPLAY{id}"),
+            gpu_adapter_name: "RTX 5070 Ti".into(),
+            is_primary: primary,
+            is_virtual_idd: sandbox,
+            is_seamless_sandbox: sandbox,
+            desktop_x: x,
+            desktop_y: 0,
+            width: 3840,
+            height: 2160,
+            refresh_hz: 160,
+            dpi_scale_percent: 150,
+            hdr_enabled: false,
+        };
+        let topo = DisplayTopology {
+            displays: vec![
+                mk(0, true, false, 0),
+                mk(1, false, false, 3840),
+                mk(2, false, false, 7680),
+                mk(3, false, false, 11520),
+                mk(100, false, true, 16384),
+            ],
+            privacy_blank_screen: false,
+        };
+        let wanted = select_wanted_displays(
+            &topo,
+            &SessionViewMode::FullDesktop {
+                active_display_ids: Vec::new(),
+            },
+        );
+        assert_eq!(wanted, vec![0, 1, 2, 3]);
     }
 }

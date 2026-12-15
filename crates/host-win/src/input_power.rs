@@ -2,7 +2,7 @@
 //! smooth scroll, hardware scancodes, and `KEYEVENTF_UNICODE` IME text) and Session 0 / Host
 //! Power Management (`Shutdown`, `Reboot`, `Sleep`, `Hibernate`, `LockWorkstation`, `SendCtrlAltDel`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use prismadesk_proto::{
     DisplayTopology, HostPowerCommand, InputEvent, MouseButton, SeamlessWindowMetadata,
@@ -10,6 +10,8 @@ use prismadesk_proto::{
 };
 use thiserror::Error;
 use tracing::{debug, info};
+
+use crate::privacy_curtain::PRISMA_INJECTED_MAGIC;
 
 #[derive(Debug, Error)]
 pub enum InputPowerError {
@@ -119,12 +121,54 @@ impl SurfaceCoordinateMapper {
     }
 }
 
+type ReleasedHeldBatch = (Vec<(u16, u16, bool)>, Vec<MouseButton>);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum OrderedMouseButton {
+    Left = 0,
+    Right = 1,
+    Middle = 2,
+    Back = 3,
+    Forward = 4,
+}
+
+impl From<MouseButton> for OrderedMouseButton {
+    fn from(b: MouseButton) -> Self {
+        match b {
+            MouseButton::Left => Self::Left,
+            MouseButton::Right => Self::Right,
+            MouseButton::Middle => Self::Middle,
+            MouseButton::Back => Self::Back,
+            MouseButton::Forward => Self::Forward,
+        }
+    }
+}
+
+impl From<OrderedMouseButton> for MouseButton {
+    fn from(b: OrderedMouseButton) -> Self {
+        match b {
+            OrderedMouseButton::Left => Self::Left,
+            OrderedMouseButton::Right => Self::Right,
+            OrderedMouseButton::Middle => Self::Middle,
+            OrderedMouseButton::Back => Self::Back,
+            OrderedMouseButton::Forward => Self::Forward,
+        }
+    }
+}
+
 /// High-precision input injector backed by Win32 `SendInput` on Windows and an event recorder in tests.
+///
+/// Tracks every depressed keyboard key `(scancode, vk_code, is_extended)` and mouse button so
+/// `InputEvent::ReleaseAllKeys`, `release_all_held()`, and `Drop` unconditionally release stuck
+/// modifiers/buttons if a session disconnects mid-press.
 pub struct Win32InputInjector {
     mapper: SurfaceCoordinateMapper,
     dry_run: bool,
     injected_count: u64,
+    atomic_send_calls: u64,
     last_events: Vec<InputEvent>,
+    held_keys: BTreeSet<(u16, u16, bool)>,
+    held_buttons: BTreeSet<OrderedMouseButton>,
 }
 
 impl Default for Win32InputInjector {
@@ -139,13 +183,20 @@ impl Win32InputInjector {
             mapper: SurfaceCoordinateMapper::default(),
             dry_run: !cfg!(windows),
             injected_count: 0,
+            atomic_send_calls: 0,
             last_events: Vec::new(),
+            held_keys: BTreeSet::new(),
+            held_buttons: BTreeSet::new(),
         }
     }
 
     pub fn with_dry_run(mut self, dry_run: bool) -> Self {
         self.dry_run = dry_run;
         self
+    }
+
+    pub fn is_dry_run(&self) -> bool {
+        self.dry_run
     }
 
     pub fn mapper_mut(&mut self) -> &mut SurfaceCoordinateMapper {
@@ -156,39 +207,211 @@ impl Win32InputInjector {
         self.injected_count
     }
 
+    /// Number of atomic Win32 `SendInput` syscalls issued (1 per non-empty `InputBatch`).
+    pub fn atomic_send_calls(&self) -> u64 {
+        self.atomic_send_calls
+    }
+
     pub fn last_events(&self) -> &[InputEvent] {
         &self.last_events
     }
 
-    pub fn inject_batch(&mut self, events: &[InputEvent]) -> Result<usize, InputPowerError> {
-        #[cfg(windows)]
-        if !self.dry_run && !events.is_empty() {
-            windows_input::sync_thread_to_input_desktop();
-        }
-        let mut count = 0usize;
-        for ev in events {
-            self.inject_event(ev)?;
-            count += 1;
-        }
-        Ok(count)
+    /// Currently depressed keyboard keys `(scancode, vk_code, is_extended)`.
+    pub fn held_keys(&self) -> &BTreeSet<(u16, u16, bool)> {
+        &self.held_keys
     }
 
-    pub fn inject_event(&mut self, event: &InputEvent) -> Result<(), InputPowerError> {
-        self.injected_count += 1;
-        if self.dry_run {
-            if self.last_events.len() >= 128 {
-                self.last_events.remove(0);
+    /// Currently depressed mouse buttons in deterministic order.
+    pub fn held_buttons(&self) -> Vec<MouseButton> {
+        self.held_buttons.iter().copied().map(MouseButton::from).collect()
+    }
+
+    fn record_dry_run_event(&mut self, event: &InputEvent) {
+        if self.last_events.len() >= 128 {
+            self.last_events.remove(0);
+        }
+        self.last_events.push(event.clone());
+    }
+
+    /// Updates `held_keys` / `held_buttons` for `event`. When `event` is `InputEvent::ReleaseAllKeys`,
+    /// drains and returns `(released_keys, released_buttons)` in deterministic release order.
+    fn update_held_tracker(&mut self, event: &InputEvent) -> Option<ReleasedHeldBatch> {
+        match event {
+            InputEvent::KeyboardKey {
+                scancode,
+                vk_code,
+                pressed,
+                is_extended,
+            } => {
+                if *pressed {
+                    self.held_keys.insert((*scancode, *vk_code, *is_extended));
+                } else {
+                    self.held_keys.remove(&(*scancode, *vk_code, *is_extended));
+                    if *scancode != 0 {
+                        self.held_keys
+                            .retain(|&(s, _, ext)| !(s == *scancode && ext == *is_extended));
+                    } else if *vk_code != 0 {
+                        self.held_keys
+                            .retain(|&(s, vk, ext)| !(s == 0 && vk == *vk_code && ext == *is_extended));
+                    }
+                }
+                None
             }
-            self.last_events.push(event.clone());
-            debug!(?event, "dry-run input event injected");
-            return Ok(());
+            InputEvent::MouseButton {
+                button, pressed, ..
+            } => {
+                let ord = OrderedMouseButton::from(*button);
+                if *pressed {
+                    self.held_buttons.insert(ord);
+                } else {
+                    self.held_buttons.remove(&ord);
+                }
+                None
+            }
+            InputEvent::TouchPoint { phase, .. } | InputEvent::StylusPen { phase, .. } => {
+                if let Some(down) = touch_phase_mouse_transition(*phase) {
+                    if down {
+                        self.held_buttons.insert(OrderedMouseButton::Left);
+                    } else {
+                        self.held_buttons.remove(&OrderedMouseButton::Left);
+                    }
+                }
+                None
+            }
+            InputEvent::ReleaseAllKeys => Some(self.drain_held_sets()),
+            _ => None,
+        }
+    }
+
+    fn drain_held_sets(&mut self) -> ReleasedHeldBatch {
+        let buttons: Vec<MouseButton> = std::mem::take(&mut self.held_buttons)
+            .into_iter()
+            .map(MouseButton::from)
+            .collect();
+        // Release in reverse order so chord keys unwind cleanly before modifier keys
+        let keys: Vec<(u16, u16, bool)> = std::mem::take(&mut self.held_keys)
+            .into_iter()
+            .rev()
+            .collect();
+        (keys, buttons)
+    }
+
+    /// Synthesizes and injects `KEYUP` and mouse-button-up events for every currently depressed
+    /// key and mouse button in one atomic `SendInput` call. Returns total items released.
+    pub fn release_all_held(&mut self) -> Result<usize, InputPowerError> {
+        let (keys, buttons) = self.drain_held_sets();
+        let released_total = keys.len() + buttons.len();
+        if released_total == 0 {
+            return Ok(0);
+        }
+
+        if self.dry_run {
+            for btn in &buttons {
+                self.record_dry_run_event(&InputEvent::MouseButton {
+                    surface_id: 0,
+                    button: *btn,
+                    pressed: false,
+                });
+            }
+            for &(scancode, vk_code, is_extended) in &keys {
+                self.record_dry_run_event(&InputEvent::KeyboardKey {
+                    scancode,
+                    vk_code,
+                    pressed: false,
+                    is_extended,
+                });
+            }
+            return Ok(released_total);
         }
 
         #[cfg(windows)]
         {
-            windows_input::send_input_event(&self.mapper, event)?;
+            windows_input::sync_thread_to_input_desktop();
+            let mut all_inputs = Vec::with_capacity(released_total);
+            windows_input::append_release_inputs(&keys, &buttons, &mut all_inputs);
+            if !all_inputs.is_empty() {
+                windows_input::dispatch_atomic_inputs(&all_inputs)?;
+                self.atomic_send_calls += 1;
+            }
         }
+        Ok(released_total)
+    }
+
+    /// Coalesces an entire `InputBatch` into a **single atomic Win32 `SendInput` call** so
+    /// multi-key remote hotkey chords execute atomically without OS scheduler interleaving.
+    pub fn inject_batch(&mut self, events: &[InputEvent]) -> Result<usize, InputPowerError> {
+        if events.is_empty() {
+            return Ok(0);
+        }
+
+        if self.dry_run {
+            for ev in events {
+                self.injected_count += 1;
+                let released = self.update_held_tracker(ev);
+                self.record_dry_run_event(ev);
+                if let Some((keys, buttons)) = released {
+                    for btn in buttons {
+                        self.record_dry_run_event(&InputEvent::MouseButton {
+                            surface_id: 0,
+                            button: btn,
+                            pressed: false,
+                        });
+                    }
+                    for (scancode, vk_code, is_extended) in keys {
+                        self.record_dry_run_event(&InputEvent::KeyboardKey {
+                            scancode,
+                            vk_code,
+                            pressed: false,
+                            is_extended,
+                        });
+                    }
+                }
+                debug!(?ev, "dry-run input event injected");
+            }
+            self.atomic_send_calls += 1;
+            return Ok(events.len());
+        }
+
+        #[cfg(windows)]
+        {
+            windows_input::sync_thread_to_input_desktop();
+            let mut all_inputs = Vec::with_capacity(events.len() * 2);
+            for ev in events {
+                self.injected_count += 1;
+                if let Some((keys, buttons)) = self.update_held_tracker(ev) {
+                    windows_input::append_release_inputs(&keys, &buttons, &mut all_inputs);
+                } else {
+                    windows_input::append_event_inputs(&self.mapper, ev, &mut all_inputs);
+                }
+            }
+            if !all_inputs.is_empty() {
+                windows_input::dispatch_atomic_inputs(&all_inputs)?;
+                self.atomic_send_calls += 1;
+            }
+            Ok(events.len())
+        }
+
+        #[cfg(not(windows))]
+        {
+            self.injected_count += events.len() as u64;
+            Ok(events.len())
+        }
+    }
+
+    pub fn inject_event(&mut self, event: &InputEvent) -> Result<(), InputPowerError> {
+        let _ = self.inject_batch(std::slice::from_ref(event))?;
         Ok(())
+    }
+}
+
+impl Drop for Win32InputInjector {
+    fn drop(&mut self) {
+        if !self.dry_run && (!self.held_keys.is_empty() || !self.held_buttons.is_empty()) {
+            let _ = self.release_all_held();
+        } else {
+            self.held_keys.clear();
+            self.held_buttons.clear();
+        }
     }
 }
 
@@ -267,9 +490,9 @@ pub fn touch_phase_mouse_transition(phase: TouchPhase) -> Option<bool> {
 }
 
 #[cfg(windows)]
-mod windows_input {
+pub mod windows_input {
     use std::ffi::c_void;
-    use prismadesk_proto::InputEvent;
+    use prismadesk_proto::{InputEvent, MouseButton};
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT,
         KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, KEYEVENTF_UNICODE,
@@ -279,8 +502,8 @@ mod windows_input {
     };
 
     use super::{
-        InputPowerError, SurfaceCoordinateMapper, mouse_button_to_win32_flags,
-        touch_phase_mouse_transition, wheel_delta_to_win32,
+        InputPowerError, PRISMA_INJECTED_MAGIC, SurfaceCoordinateMapper,
+        mouse_button_to_win32_flags, touch_phase_mouse_transition, wheel_delta_to_win32,
     };
 
     #[link(name = "user32")]
@@ -305,7 +528,7 @@ mod windows_input {
         }
     }
 
-    fn make_mouse_input(dx: i32, dy: i32, mouse_data: u32, flags: MOUSE_EVENT_FLAGS) -> INPUT {
+    pub fn make_mouse_input(dx: i32, dy: i32, mouse_data: u32, flags: MOUSE_EVENT_FLAGS) -> INPUT {
         INPUT {
             r#type: INPUT_MOUSE,
             Anonymous: INPUT_0 {
@@ -315,13 +538,13 @@ mod windows_input {
                     mouseData: mouse_data,
                     dwFlags: flags,
                     time: 0,
-                    dwExtraInfo: 0,
+                    dwExtraInfo: PRISMA_INJECTED_MAGIC,
                 },
             },
         }
     }
 
-    fn make_keybd_input(vk: u16, scan: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
+    pub fn make_keybd_input(vk: u16, scan: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
         INPUT {
             r#type: INPUT_KEYBOARD,
             Anonymous: INPUT_0 {
@@ -330,25 +553,47 @@ mod windows_input {
                     wScan: scan,
                     dwFlags: flags,
                     time: 0,
-                    dwExtraInfo: 0,
+                    dwExtraInfo: PRISMA_INJECTED_MAGIC,
                 },
             },
         }
     }
 
-    pub fn send_input_event(
+    pub fn append_release_inputs(
+        keys: &[(u16, u16, bool)],
+        buttons: &[MouseButton],
+        inputs: &mut Vec<INPUT>,
+    ) {
+        for &button in buttons {
+            let (raw_flags, data) = mouse_button_to_win32_flags(button, false);
+            inputs.push(make_mouse_input(0, 0, data, MOUSE_EVENT_FLAGS(raw_flags)));
+        }
+        for &(scancode, vk_code, is_extended) in keys {
+            let mut flags = KEYEVENTF_KEYUP;
+            if scancode != 0 {
+                flags |= KEYEVENTF_SCANCODE;
+            }
+            if is_extended {
+                flags |= KEYEVENTF_EXTENDEDKEY;
+            }
+            let vk = if scancode != 0 { 0 } else { vk_code };
+            inputs.push(make_keybd_input(vk, scancode, flags));
+        }
+    }
+
+    pub fn append_event_inputs(
         mapper: &SurfaceCoordinateMapper,
         event: &InputEvent,
-    ) -> Result<(), InputPowerError> {
-        let mut inputs: Vec<INPUT> = Vec::new();
-
+        inputs: &mut Vec<INPUT>,
+    ) {
         match event {
             InputEvent::MouseMoveAbsolute {
                 surface_id,
                 norm_x,
                 norm_y,
             } => {
-                let (abs_x, abs_y) = mapper.map_to_win32_virtual_desktop(*surface_id, *norm_x, *norm_y);
+                let (abs_x, abs_y) =
+                    mapper.map_to_win32_virtual_desktop(*surface_id, *norm_x, *norm_y);
                 inputs.push(make_mouse_input(
                     abs_x,
                     abs_y,
@@ -427,7 +672,8 @@ mod windows_input {
                 norm_y,
                 ..
             } => {
-                let (abs_x, abs_y) = mapper.map_to_win32_virtual_desktop(*surface_id, *norm_x, *norm_y);
+                let (abs_x, abs_y) =
+                    mapper.map_to_win32_virtual_desktop(*surface_id, *norm_x, *norm_y);
                 inputs.push(make_mouse_input(
                     abs_x,
                     abs_y,
@@ -443,19 +689,43 @@ mod windows_input {
                     inputs.push(make_mouse_input(0, 0, 0, btn));
                 }
             }
+            InputEvent::ReleaseAllKeys => {}
         }
+    }
 
+    pub fn dispatch_atomic_inputs(inputs: &[INPUT]) -> Result<(), InputPowerError> {
         if inputs.is_empty() {
             return Ok(());
         }
-
-        let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+        let sent = unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32) };
         if sent == 0 {
             return Err(InputPowerError::InputFailed(
                 "SendInput returned 0 (possibly blocked by UIPI / non-elevated session)".into(),
             ));
         }
         Ok(())
+    }
+
+    /// Inspects `dwExtraInfo` on every Win32 `INPUT` struct built for `events` (for unit testing
+    /// `PRISMA_INJECTED_MAGIC` stamping without dispatching hardware events).
+    pub fn inspect_batch_extra_infos(
+        mapper: &SurfaceCoordinateMapper,
+        events: &[InputEvent],
+    ) -> Vec<usize> {
+        let mut inputs = Vec::new();
+        for ev in events {
+            append_event_inputs(mapper, ev, &mut inputs);
+        }
+        inputs
+            .into_iter()
+            .map(|inp| unsafe {
+                if inp.r#type == INPUT_MOUSE {
+                    inp.Anonymous.mi.dwExtraInfo
+                } else {
+                    inp.Anonymous.ki.dwExtraInfo
+                }
+            })
+            .collect()
     }
 }
 

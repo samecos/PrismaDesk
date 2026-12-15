@@ -3,8 +3,8 @@ use std::time::Duration;
 
 use anyhow::{Result as AnyhowResult, anyhow, bail};
 use prismadesk_net::{
-    DeviceIdentity, format_mac_address, read_signaling_frame, send_wol_magic_packet,
-    write_signaling_frame,
+    DeviceIdentity, format_mac_address, read_maybe_encrypted_signaling_frame,
+    send_wol_magic_packet, write_signaling_frame_auto,
 };
 use prismadesk_proto::{
     DeviceRole, NatType, ServerClusterConfig, SignalingMessage, WakeMethod, WakeStage,
@@ -259,10 +259,14 @@ impl WakeClient {
             candidates: Vec::new(),
             host_mac_addrs: Vec::new(),
         };
-        write_signaling_frame(&mut stream, &reg).await?;
-        match timeout(Duration::from_secs(3), read_signaling_frame(&mut stream))
-            .await
-            .map_err(|_| anyhow!("register ack timeout"))??
+        let sig_key = cluster.cluster_access_key.as_deref();
+        write_signaling_frame_auto(&mut stream, &reg, sig_key).await?;
+        match timeout(
+            Duration::from_secs(3),
+            read_maybe_encrypted_signaling_frame(&mut stream, sig_key),
+        )
+        .await
+        .map_err(|_| anyhow!("register ack timeout"))??
         {
             SignalingMessage::RegisterAck { ok: true, .. } => {}
             SignalingMessage::RegisterAck {
@@ -288,14 +292,19 @@ impl WakeClient {
             target_device_id: plan.target_device_id.clone(),
             methods: server_methods,
         };
-        write_signaling_frame(&mut stream, &req).await?;
+        write_signaling_frame_auto(&mut stream, &req, sig_key).await?;
 
         let listen_deadline = tokio::time::Instant::now()
             + Duration::from_secs(plan.server_listen_secs.clamp(1, 30));
 
         while tokio::time::Instant::now() < listen_deadline {
             let remaining = listen_deadline.saturating_duration_since(tokio::time::Instant::now());
-            match timeout(remaining, read_signaling_frame(&mut stream)).await {
+            match timeout(
+                remaining,
+                read_maybe_encrypted_signaling_frame(&mut stream, sig_key),
+            )
+            .await
+            {
                 Ok(Ok(SignalingMessage::WakeProgressReport {
                     request_id,
                     target_device_id,

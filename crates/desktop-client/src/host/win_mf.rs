@@ -156,6 +156,7 @@ impl MfEncoder {
 
     /// Test hook: the software encoder with its two input options under the test's control.
     #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn software_with(
         width: u32,
         height: u32,
@@ -259,8 +260,8 @@ impl MfEncoder {
     ) -> Result<Self, String> {
         // NV12 needs even dimensions.
         let (width, height) = (width & !1, height & !1);
-        let fps = fps.clamp(15, 120);
-        let kbps = kbps.clamp(500, 300_000);
+        let fps = fps.clamp(15, 360);
+        let kbps = kbps.clamp(500, 500_000);
         if width < 16 || height < 16 {
             return Err(format!("画面太小：{width}x{height}"));
         }

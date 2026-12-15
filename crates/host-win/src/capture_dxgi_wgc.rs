@@ -410,17 +410,20 @@ pub mod windows_dxgi {
         IDXGIOutputDuplication, IDXGIResource,
     };
     use windows::Win32::Graphics::Gdi::{
-        BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC,
-        DeleteObject, GetDIBits, GetObjectW, HDC, HGDIOBJ,
+        BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DEVMODEW, DIB_RGB_COLORS,
+        DeleteDC, DeleteObject, ENUM_CURRENT_SETTINGS, ENUM_DISPLAY_SETTINGS_FLAGS,
+        EnumDisplaySettingsExW, GetDIBits, GetObjectW, HDC, HGDIOBJ, HMONITOR,
+        MONITOR_DEFAULTTONEAREST, MonitorFromRect,
     };
     use windows::Win32::UI::HiDpi::{
-        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, MDT_EFFECTIVE_DPI,
+        SetProcessDpiAwarenessContext,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CURSOR_SHOWING, CURSORINFO, CURSORINFO_FLAGS, GetCursorInfo, GetCursorPos, GetIconInfo,
         HCURSOR, HICON, ICONINFO,
     };
-    use windows::core::Interface;
+    use windows::core::{Interface, PCWSTR};
 
     use super::{
         CaptureError, CaptureTarget, CapturedFrame, CapturedPixelSource, CursorShapeCache,
@@ -736,6 +739,158 @@ pub mod windows_dxgi {
         pub fn d3d11_context(&self) -> &ID3D11DeviceContext {
             &self.context
         }
+
+        /// Copies a GPU VRAM `CapturedFrame` texture into a CPU BGRA8 buffer (`width * height * 4`)
+        /// via a temporary D3D11 staging texture (used by automated Win32 Privacy Curtain verification).
+        pub fn readback_captured_frame_bgra(
+            &self,
+            frame: &CapturedFrame,
+        ) -> Result<Vec<u8>, CaptureError> {
+            match &frame.pixels {
+                CapturedPixelSource::CpuBgra(buf) => Ok(buf.clone()),
+                CapturedPixelSource::GpuD3d11Texture {
+                    raw_texture_ptr, ..
+                } => {
+                    if *raw_texture_ptr == 0 {
+                        return Err(CaptureError::Platform("null GPU texture pointer".into()));
+                    }
+                    let src_tex = unsafe {
+                        let borrowed = ID3D11Texture2D::from_raw(*raw_texture_ptr as *mut c_void);
+                        let owned = borrowed.clone();
+                        std::mem::forget(borrowed);
+                        owned
+                    };
+                    let sdesc = D3D11_TEXTURE2D_DESC {
+                        Width: frame.width,
+                        Height: frame.height,
+                        MipLevels: 1,
+                        ArraySize: 1,
+                        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        SampleDesc: DXGI_SAMPLE_DESC {
+                            Count: 1,
+                            Quality: 0,
+                        },
+                        Usage: D3D11_USAGE_STAGING,
+                        BindFlags: 0,
+                        CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                        MiscFlags: 0,
+                    };
+                    let mut staging = None;
+                    unsafe { self.device.CreateTexture2D(&sdesc, None, Some(&mut staging)) }
+                        .map_err(|e| CaptureError::Platform(format!("CreateTexture2D staging: {e}")))?;
+                    let staging = staging.ok_or_else(|| {
+                        CaptureError::Platform("null readback staging texture".into())
+                    })?;
+                    unsafe {
+                        self.context.CopyResource(&staging, &src_tex);
+                    }
+                    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                    unsafe {
+                        self.context
+                            .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                    }
+                    .map_err(|e| CaptureError::Platform(format!("Map staging: {e}")))?;
+
+                    let row_bytes = (frame.width as usize) * 4;
+                    let pitch = mapped.RowPitch as usize;
+                    let base = mapped.pData as *const u8;
+                    let mut bgra = Vec::with_capacity(row_bytes * (frame.height as usize));
+                    for y in 0..(frame.height as usize) {
+                        let row =
+                            unsafe { std::slice::from_raw_parts(base.add(y * pitch), row_bytes) };
+                        bgra.extend_from_slice(row);
+                    }
+                    unsafe {
+                        self.context.Unmap(&staging, 0);
+                    }
+                    Ok(bgra)
+                }
+            }
+        }
+    }
+
+    /// Queries real physical pixel resolution, native refresh rate (`Hz`, supporting 160Hz–360Hz+),
+    /// and effective per-monitor DPI scale (`100`–`500`%) for a Win32 display device (e.g. `\\.\DISPLAY1`).
+    pub fn query_win32_display_mode_and_dpi(
+        device_name: &str,
+        fallback_rect: Option<RECT>,
+        monitor_hint: Option<HMONITOR>,
+    ) -> Option<(u32, u32, u16, u16)> {
+        let wide_name: Vec<u16> = device_name
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut dm = DEVMODEW {
+            dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+            ..Default::default()
+        };
+        let ok = unsafe {
+            EnumDisplaySettingsExW(
+                PCWSTR(wide_name.as_ptr()),
+                ENUM_CURRENT_SETTINGS,
+                &mut dm,
+                ENUM_DISPLAY_SETTINGS_FLAGS(0),
+            )
+            .as_bool()
+        };
+        if !ok && fallback_rect.is_none() {
+            return None;
+        }
+
+        let (pos_x, pos_y) = if ok {
+            unsafe {
+                let p = dm.Anonymous1.Anonymous2.dmPosition;
+                (p.x, p.y)
+            }
+        } else if let Some(r) = fallback_rect {
+            (r.left, r.top)
+        } else {
+            (0, 0)
+        };
+
+        let width = if ok && dm.dmPelsWidth > 0 {
+            dm.dmPelsWidth
+        } else {
+            let r = fallback_rect?;
+            (r.right - r.left).max(1) as u32
+        };
+
+        let height = if ok && dm.dmPelsHeight > 0 {
+            dm.dmPelsHeight
+        } else {
+            let r = fallback_rect?;
+            (r.bottom - r.top).max(1) as u32
+        };
+
+        let refresh_hz = if ok && dm.dmDisplayFrequency > 1 {
+            dm.dmDisplayFrequency.min(1000) as u16
+        } else {
+            60
+        };
+
+        let probe_rect = fallback_rect.unwrap_or(RECT {
+            left: pos_x,
+            top: pos_y,
+            right: pos_x + width as i32,
+            bottom: pos_y + height as i32,
+        });
+        let hmon = match monitor_hint {
+            Some(m) if !m.is_invalid() => m,
+            _ => unsafe { MonitorFromRect(&probe_rect, MONITOR_DEFAULTTONEAREST) },
+        };
+
+        let mut dpi_x = 96u32;
+        let mut dpi_y = 96u32;
+        let dpi_scale_percent = if !hmon.is_invalid()
+            && unsafe { GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) }.is_ok()
+            && dpi_x > 0
+        {
+            ((dpi_x * 100 + 48) / 96).clamp(100, 500) as u16
+        } else {
+            100
+        };
+
+        Some((width, height, refresh_hz, dpi_scale_percent))
     }
 
     impl CursorState {
@@ -1039,6 +1194,7 @@ pub mod windows_dxgi {
                     .map_err(|e| CaptureError::Platform(format!("CreateDXGIFactory1: {e}")))?
             };
 
+            self.display_rects.borrow_mut().clear();
             let mut displays = Vec::new();
             let mut display_id = 0u32;
             let mut adapter_idx = 0u32;
@@ -1066,8 +1222,11 @@ pub mod windows_dxgi {
                             .unwrap_or(desc.DeviceName.len());
                         let name = String::from_utf16_lossy(&desc.DeviceName[..name_end]);
                         let rect = desc.DesktopCoordinates;
-                        let width = (rect.right - rect.left).max(1) as u32;
-                        let height = (rect.bottom - rect.top).max(1) as u32;
+                        let fallback_w = (rect.right - rect.left).max(1) as u32;
+                        let fallback_h = (rect.bottom - rect.top).max(1) as u32;
+                        let (width, height, refresh_hz, dpi_scale_percent) =
+                            query_win32_display_mode_and_dpi(&name, Some(rect), Some(desc.Monitor))
+                                .unwrap_or((fallback_w, fallback_h, 60, 100));
                         let is_primary = rect.left == 0 && rect.top == 0;
                         let is_virtual_idd = gpu_name.contains("PrismaDesk")
                             || gpu_name.contains("Indirect")
@@ -1084,8 +1243,8 @@ pub mod windows_dxgi {
                             desktop_y: rect.top,
                             width,
                             height,
-                            refresh_hz: 60,
-                            dpi_scale_percent: 100,
+                            refresh_hz,
+                            dpi_scale_percent,
                             hdr_enabled: false,
                         });
                         self.display_rects.borrow_mut().push((display_id, rect));
@@ -1143,6 +1302,18 @@ pub mod windows_dxgi {
             };
             if let Err(err) = acquire_res {
                 if err.code() == DXGI_ERROR_WAIT_TIMEOUT {
+                    // The desktop is static: no new frame, but the 0ms hardware-cursor fast path
+                    // must still emit its 4 Hz keepalive so a remote client never loses the cursor.
+                    let idle_info = DXGI_OUTDUPL_FRAME_INFO::default();
+                    if let Some(cursor_update) = cursor.extract(
+                        &out.duplication,
+                        &idle_info,
+                        surface_id,
+                        is_desktop,
+                        &mut out.pointer_shape_buf,
+                    ) {
+                        pending_cursors.insert(display_id, cursor_update);
+                    }
                     return Ok(None);
                 }
                 if err.code() == DXGI_ERROR_ACCESS_LOST {
@@ -1194,9 +1365,14 @@ pub mod windows_dxgi {
             );
 
             // GPU-to-GPU zero-copy clone of the acquired desktop texture into this output's
-            // persistent VRAM texture
+            // persistent VRAM texture. Per DXGI docs, `AcquireNextFrame` still populates
+            // `desktop_res` on pointer-only updates (`LastPresentTime == 0`), in which case the
+            // surface has no new desktop image (and is blank right after `DuplicateOutput`).
             let mut out_frame = None;
-            if let Some(res) = desktop_res {
+            let has_desktop_image = frame_info.LastPresentTime != 0;
+            if has_desktop_image
+                && let Some(res) = desktop_res
+            {
                 if let Ok(src_tex) = res.cast::<ID3D11Texture2D>() {
                     let mut desc = D3D11_TEXTURE2D_DESC::default();
                     unsafe { src_tex.GetDesc(&mut desc) };

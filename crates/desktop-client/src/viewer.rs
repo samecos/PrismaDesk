@@ -1,31 +1,41 @@
-//! Connecting side: opens a remote-control session to another machine through `client-core`.
+//! Connecting side: opens a remote-control session to another machine through `client-core`,
+//! demultiplexing all simultaneously active monitor tracks (`0..N`) into dedicated hardware/FFmpeg
+//! decoders, capturing incoming audio packets into a bounded non-blocking queue, and collecting
+//! clipboard events according to the operator's asymmetric `ClipboardPolicy`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc as std_mpsc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use parking_lot::Mutex;
 use prismadesk_client_core::{
-    ClientCodecCapabilitiesSpec, ClientSession, ConnectOptions, DirectLanConnectOptions,
-    SeamlessStateStore, SessionCallbacks, SessionConnectionState, UiEvent,
+    AssembledVideoFrame, ClientCodecCapabilitiesSpec, ClientSession, ConnectOptions,
+    DirectLanConnectOptions, SeamlessStateStore, SessionCallbacks, SessionConnectionState, UiEvent,
 };
 use prismadesk_net::DeviceIdentity;
 use prismadesk_proto::{
-    ChromaFormat, ControlMessage, CursorFastUpdate, CursorPixelFormat, CursorShapePayload,
-    ServerClusterConfig, SessionViewMode, VideoCodec, VideoFeedback,
+    AudioCodec, AudioPacket, ChromaFormat, ClipboardPayload, ControlMessage, CursorFastUpdate,
+    CursorPixelFormat, CursorShapePayload, DisplayTopology, ServerClusterConfig, SessionViewMode,
+    VideoCodec, VideoFeedback,
 };
 
 use crate::config::AppConfig;
-use crate::decode::KeyframeCallback;
+use crate::decode::{Decoder, FrameSlot, KeyframeCallback};
 
 /// How long to wait for the host to answer `Authenticate` before giving up.
 const AUTH_WAIT: Duration = Duration::from_secs(10);
 
-/// One encoded frame (including optional Dual-NV12 chroma substream) delivered to the decoder.
+/// Bounded capacity of the incoming `AudioPacket` queue (non-blocking `try_send`).
+pub const AUDIO_QUEUE_CAPACITY: usize = 256;
+/// Maximum queued remote clipboard payloads retained for inspection / explicit pull.
+const CLIPBOARD_QUEUE_CAPACITY: usize = 64;
+
+/// One encoded frame (including optional Dual-NV12 chroma substream) delivered to a per-track decoder.
 #[derive(Debug, Clone)]
 pub struct EncodedChunk {
     pub track_id: u16,
@@ -38,6 +48,209 @@ pub struct EncodedChunk {
     pub is_intra_refresh: bool,
     pub codec: VideoCodec,
     pub chroma: ChromaFormat,
+}
+
+/// Live per-track metadata maintained by [`MultiTrackSink`] for HUD badges and multi-screen wall layout.
+#[derive(Debug, Clone)]
+pub struct TrackMetadata {
+    pub track_id: u16,
+    pub width: u32,
+    pub height: u32,
+    pub codec: VideoCodec,
+    pub chroma: ChromaFormat,
+    pub fps: f32,
+    pub frame_id: u32,
+    pub capture_pts_us: u64,
+    pub frames_routed: u64,
+    pub aux_chroma_frames: u64,
+}
+
+/// Spawns a per-track consumer returning `(Sender<EncodedChunk>, Arc<FrameSlot>, Option<Decoder>)`.
+pub type TrackDecoderSpawner = Arc<
+    dyn Fn(u16) -> (std_mpsc::Sender<EncodedChunk>, Arc<FrameSlot>, Option<Decoder>) + Send + Sync,
+>;
+
+struct TrackSink {
+    tx: std_mpsc::Sender<EncodedChunk>,
+    slot: Arc<FrameSlot>,
+    _decoder: Option<Decoder>,
+    meta: TrackMetadata,
+    recent_arrivals: VecDeque<Instant>,
+}
+
+/// Concurrent multi-track video sink: automatically spawns and feeds a dedicated `Decoder` +
+/// `FrameSlot` + `TrackMetadata` for **every** incoming `track_id` (`0..N` monitors simultaneously).
+pub struct MultiTrackSink {
+    tracks: Mutex<BTreeMap<u16, TrackSink>>,
+    spawner: TrackDecoderSpawner,
+    keyframe_cb: Arc<Mutex<Option<KeyframeCallback>>>,
+}
+
+impl MultiTrackSink {
+    /// Creates a production multi-track sink that spawns a dedicated hardware/FFmpeg [`Decoder`]
+    /// for every active remote display track.
+    pub fn new(
+        ffmpeg: Option<PathBuf>,
+        repaint: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Arc<Self> {
+        let keyframe_cb: Arc<Mutex<Option<KeyframeCallback>>> = Arc::new(Mutex::new(None));
+        let kf_shared = Arc::clone(&keyframe_cb);
+        let spawner: TrackDecoderSpawner = Arc::new(move |_track_id| {
+            let (tx, rx) = std_mpsc::channel::<EncodedChunk>();
+            let repaint_box: Option<Box<dyn Fn() + Send + Sync>> = repaint.as_ref().map(|cb| {
+                let cb = Arc::clone(cb);
+                Box::new(move || cb()) as Box<dyn Fn() + Send + Sync>
+            });
+            let kf_slot = Arc::clone(&kf_shared);
+            let kf_proxy: KeyframeCallback = Arc::new(move |tid, damaged_fid| {
+                if let Some(cb) = kf_slot.lock().clone() {
+                    cb(tid, damaged_fid);
+                }
+            });
+            let decoder =
+                Decoder::spawn_with_recovery(rx, ffmpeg.clone(), repaint_box, Some(kf_proxy));
+            let slot = Arc::clone(decoder.slot());
+            (tx, slot, Some(decoder))
+        });
+
+        Arc::new(Self {
+            tracks: Mutex::new(BTreeMap::new()),
+            spawner,
+            keyframe_cb,
+        })
+    }
+
+    /// Creates a multi-track sink backed by a custom per-track spawner (used in deterministic unit tests).
+    #[cfg(test)]
+    pub fn with_spawner(spawner: TrackDecoderSpawner) -> Arc<Self> {
+        Arc::new(Self {
+            tracks: Mutex::new(BTreeMap::new()),
+            spawner,
+            keyframe_cb: Arc::new(Mutex::new(None)),
+        })
+    }
+
+    /// Attaches the session's keyframe/RFI recovery callback once `ClientSession` is established.
+    pub fn set_keyframe_callback(&self, cb: KeyframeCallback) {
+        *self.keyframe_cb.lock() = Some(cb);
+    }
+
+    /// Demultiplexes an [`AssembledVideoFrame`] from `client-core` into its track's dedicated decoder.
+    pub fn push_assembled_frame(&self, frame: &AssembledVideoFrame) {
+        let pts_us = if frame.capture_pts_us > 0 {
+            frame.capture_pts_us
+        } else {
+            now_us().saturating_sub(
+                u64::from(frame.network_transit_us) + u64::from(frame.host_encode_us),
+            )
+        };
+        let chunk = EncodedChunk {
+            track_id: frame.track_id,
+            frame_id: frame.frame_id,
+            bitstream: frame.primary_bitstream.clone(),
+            aux_chroma_bitstream: frame.aux_chroma_bitstream.clone(),
+            width: frame.width,
+            height: frame.height,
+            is_keyframe: frame.is_keyframe,
+            is_intra_refresh: frame.is_intra_refresh,
+            codec: frame.codec,
+            chroma: frame.chroma,
+        };
+        self.push_chunk(chunk, pts_us);
+    }
+
+    /// Routes an [`EncodedChunk`] to `chunk.track_id`'s dedicated decoder channel without blocking other tracks.
+    pub fn push_chunk(&self, chunk: EncodedChunk, capture_pts_us: u64) {
+        let now = Instant::now();
+        let track_id = chunk.track_id;
+        let frame_id = chunk.frame_id;
+        let has_aux = chunk
+            .aux_chroma_bitstream
+            .as_ref()
+            .is_some_and(|b| !b.is_empty());
+        let _is_sync = chunk.is_keyframe || chunk.is_intra_refresh;
+
+        let tx = {
+            let mut guard = self.tracks.lock();
+            let sink = guard.entry(track_id).or_insert_with(|| {
+                let (tx, slot, decoder) = (self.spawner)(track_id);
+                TrackSink {
+                    tx,
+                    slot,
+                    _decoder: decoder,
+                    meta: TrackMetadata {
+                        track_id,
+                        width: chunk.width,
+                        height: chunk.height,
+                        codec: chunk.codec,
+                        chroma: chunk.chroma,
+                        fps: 0.0,
+                        frame_id,
+                        capture_pts_us,
+                        frames_routed: 0,
+                        aux_chroma_frames: 0,
+                    },
+                    recent_arrivals: VecDeque::with_capacity(256),
+                }
+            });
+
+            sink.recent_arrivals.push_back(now);
+            let cutoff = now.checked_sub(Duration::from_secs(1)).unwrap_or(now);
+            while sink.recent_arrivals.front().is_some_and(|&t| t < cutoff) {
+                sink.recent_arrivals.pop_front();
+            }
+
+            sink.meta.track_id = track_id;
+            sink.meta.frame_id = frame_id;
+            sink.meta.width = chunk.width;
+            sink.meta.height = chunk.height;
+            sink.meta.codec = chunk.codec;
+            sink.meta.chroma = chunk.chroma;
+            sink.meta.fps = sink.recent_arrivals.len() as f32;
+            sink.meta.capture_pts_us = capture_pts_us;
+            sink.meta.frames_routed += 1;
+            if has_aux {
+                sink.meta.aux_chroma_frames += 1;
+            }
+            if capture_pts_us > 0 {
+                sink.slot
+                    .record_pts_hint(track_id, frame_id, capture_pts_us);
+            }
+
+            sink.tx.clone()
+        };
+
+        let _ = tx.send(chunk);
+    }
+
+    /// Ordered list of all active `track_id`s that have received frames.
+    pub fn track_ids(&self) -> Vec<u16> {
+        self.tracks.lock().keys().copied().collect()
+    }
+
+    /// Snapshot of `(track_id, TrackMetadata, Arc<FrameSlot>)` for every active track.
+    pub fn track_snapshots(&self) -> Vec<(u16, TrackMetadata, Arc<FrameSlot>)> {
+        self.tracks
+            .lock()
+            .iter()
+            .map(|(&tid, sink)| (tid, sink.meta.clone(), Arc::clone(&sink.slot)))
+            .collect()
+    }
+
+    pub fn track_metadata(&self, track_id: u16) -> Option<TrackMetadata> {
+        self.tracks.lock().get(&track_id).map(|s| s.meta.clone())
+    }
+
+    #[cfg(test)]
+    pub fn slot_for(&self, track_id: u16) -> Option<Arc<FrameSlot>> {
+        self.tracks.lock().get(&track_id).map(|s| Arc::clone(&s.slot))
+    }
+
+    /// Removes a closed track and stops its decoder thread.
+    #[allow(dead_code)]
+    pub fn remove_track(&self, track_id: u16) {
+        self.tracks.lock().remove(&track_id);
+    }
 }
 
 /// Decoded RGBA8888 cursor bitmap cached by `shape_hash`.
@@ -218,6 +431,8 @@ pub enum Route {
     Lan {
         addr: SocketAddr,
         host_device_id: String,
+        /// Host's X25519 public key discovered via LAN beacon for true ECDH E2EE.
+        host_pubkey_x25519: Option<[u8; 32]>,
     },
     /// Through a signaling server, by device id.
     Cluster {
@@ -229,10 +444,14 @@ pub enum Route {
 /// Resolves a command-line target: "lan:IP:PORT" dials a peer's LAN listener directly,
 /// anything else is a device id reached through the configured signaling server.
 pub fn route_for(cfg: &AppConfig, target: &str) -> Result<Route, String> {
-    if let Some(addr) = target.strip_prefix("lan:").and_then(|s| s.parse::<SocketAddr>().ok()) {
+    if let Some(addr) = target
+        .strip_prefix("lan:")
+        .and_then(|s| s.parse::<SocketAddr>().ok())
+    {
         return Ok(Route::Lan {
             addr,
             host_device_id: "lan-host".into(),
+            host_pubkey_x25519: None,
         });
     }
     let cluster = cfg
@@ -249,10 +468,9 @@ impl Route {
     pub fn describe(&self) -> String {
         match self {
             Route::Lan { addr, .. } => format!("局域网直连 {addr}"),
-            Route::Cluster {
-                cluster,
-                device_id,
-            } => format!("信令服务器 {} · {device_id}", cluster.signaling_endpoint),
+            Route::Cluster { cluster, device_id } => {
+                format!("信令服务器 {} · {device_id}", cluster.signaling_endpoint)
+            }
         }
     }
 }
@@ -261,25 +479,79 @@ impl Route {
 pub struct ConnectRequest {
     pub route: Route,
     pub password: String,
-    /// Name shown in the window title while connected.
+    /// Name shown in the window title / cockpit tab while connected.
     pub label: String,
 }
 
-/// Where the session's output goes.
+/// Sinks supplied when establishing a [`ViewerSession`].
 pub struct ViewerSinks {
-    /// Encoded frames for the decoder thread.
-    pub frames: std_mpsc::Sender<EncodedChunk>,
+    /// Concurrent multi-track decoder map (decodes all remote screens `0..N` simultaneously).
+    pub tracks: Arc<MultiTrackSink>,
     /// Connection state changes and errors for the UI.
     pub events: Arc<Mutex<Vec<UiEvent>>>,
-    /// Track id currently being decoded (`u16::MAX` = lock onto first arriving track).
-    pub active_track: Arc<AtomicU16>,
-    /// Previous track id to ignore while switching displays (`u16::MAX` = none).
-    pub ignored_track: Arc<AtomicU16>,
     /// Optional 0ms fast-path cursor sink.
     pub cursor: Option<Arc<RemoteCursorSlot>>,
 }
 
-/// Builds a decoder keyframe-recovery callback wired to `session`.
+/// Connected viewer session bundling the underlying [`ClientSession`], simultaneous multi-track
+/// video decoders, fast-path cursor, bounded non-blocking audio queue, and clipboard inbox.
+pub struct ViewerSession {
+    pub session: Arc<ClientSession>,
+    pub tracks: Arc<MultiTrackSink>,
+    pub cursor: Arc<RemoteCursorSlot>,
+    pub events: Arc<Mutex<Vec<UiEvent>>>,
+    pub clipboard_inbox: Arc<Mutex<VecDeque<ClipboardPayload>>>,
+    pub audio_rx: Mutex<std_mpsc::Receiver<AudioPacket>>,
+    pub audio_packets_received: Arc<AtomicU64>,
+    pub audio_packets_dropped: Arc<AtomicU64>,
+    #[allow(dead_code)]
+    pub audio_last_pts_us: Arc<AtomicU64>,
+}
+
+impl ViewerSession {
+    /// Drains all newly received remote clipboard payloads queued from `UiEvent::ClipboardReceived`.
+    pub fn drain_clipboard(&self) -> Vec<ClipboardPayload> {
+        let mut guard = self.clipboard_inbox.lock();
+        guard.drain(..).collect()
+    }
+
+    /// Drains buffered `AudioPacket`s from the bounded 256-packet receiver without blocking.
+    pub fn drain_audio_packets(&self) -> Vec<AudioPacket> {
+        let rx = self.audio_rx.lock();
+        let mut out = Vec::new();
+        while let Ok(pkt) = rx.try_recv() {
+            out.push(pkt);
+        }
+        out
+    }
+
+    /// Requests all non-sandbox displays in `topology` simultaneously so multi-monitor hosts stream
+    /// every physical/virtual screen at once.
+    pub fn request_all_displays(&self) -> Option<Vec<u32>> {
+        let topo = self.session.topology()?;
+        let all_ids = all_non_sandbox_display_ids(&topo);
+        if !all_ids.is_empty() {
+            let _ = self.session.switch_view_mode(SessionViewMode::FullDesktop {
+                active_display_ids: all_ids.clone(),
+            });
+        }
+        Some(all_ids)
+    }
+}
+
+/// Returns all non-sandbox display IDs ordered spatially by `(desktop_y, desktop_x, display_id)`.
+pub fn all_non_sandbox_display_ids(topology: &DisplayTopology) -> Vec<u32> {
+    let mut displays: Vec<_> = topology
+        .displays
+        .iter()
+        .filter(|d| !d.is_seamless_sandbox)
+        .collect();
+    displays.sort_by_key(|d| (d.desktop_y, d.desktop_x, d.display_id));
+    displays.into_iter().map(|d| d.display_id).collect()
+}
+
+/// Builds a per-track decoder keyframe-recovery callback wired to `session` (without closing
+/// any concurrently active display tracks!).
 pub fn keyframe_requester(session: &Arc<ClientSession>) -> KeyframeCallback {
     let weak = Arc::downgrade(session);
     Arc::new(move |track_id, damaged_frame_id| {
@@ -293,32 +565,20 @@ pub fn keyframe_requester(session: &Arc<ClientSession>) -> KeyframeCallback {
                 last_good_frame_id: 0,
             },
         ));
-        // Also nudge view mode so unmodified hosts running Periodic Intra-Refresh immediately
-        // restart streaming on a clean IDR keyframe.
-        let active_ids = sess
-            .track_config(track_id)
-            .map(|c| vec![c.target_id as u32])
-            .unwrap_or_default();
-        let _ = sess.switch_view_mode(SessionViewMode::FullDesktop {
-            active_display_ids: active_ids,
-        });
+        let _ = sess.send_control(ControlMessage::VideoFeedback(
+            VideoFeedback::RequestKeyframe { track_id },
+        ));
     })
 }
 
-/// Advertises the client's true hardware and shader decoding capabilities.
-///
-/// - On **macOS (Apple Silicon / Metal)**: probes VideoToolbox hardware HEVC 4:4:4 RExt, AV1 4:4:4,
-///   and Metal GPU Dual-NV12 4:4:4 reconstruction at runtime so Windows RTX / AMD / Intel hosts
-///   negotiate full 4:4:4 or Hardware Lossless instead of downgrading to H.264 4:2:0.
-/// - On **Windows**: Media Foundation handles 4:2:0 natively; 4:4:4 is advertised when `ffmpeg` is
-///   available.
+/// Advertises the client's true hardware and shader decoding capabilities (`15..=360` Hz).
 pub fn capabilities(max_fps: u16, has_ffmpeg: bool) -> ClientCodecCapabilitiesSpec {
     #[cfg(target_os = "macos")]
     {
         let force_dual = std::env::var("PRISMADESK_FORCE_DUAL_NV12")
             .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-        let hevc_444 = !force_dual
-            && (crate::decode::videotoolbox::supports_hevc_444_hw() || has_ffmpeg);
+        let hevc_444 =
+            !force_dual && (crate::decode::videotoolbox::supports_hevc_444_hw() || has_ffmpeg);
         let av1_444 = !force_dual && crate::decode::videotoolbox::supports_av1_444_hw();
         let dual_nv12 = crate::decode::videotoolbox::supports_metal_dual_nv12();
         ClientCodecCapabilitiesSpec {
@@ -326,29 +586,33 @@ pub fn capabilities(max_fps: u16, has_ffmpeg: bool) -> ClientCodecCapabilitiesSp
             supports_av1_444_hw: av1_444,
             supports_dual_nv12_shader: dual_nv12,
             supports_hdr10: false,
-            max_refresh_hz: max_fps.clamp(30, 240),
+            max_refresh_hz: max_fps.clamp(15, 360),
         }
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let software_444 = cfg!(windows) && has_ffmpeg;
+        let force_ffmpeg_444 = std::env::var("PRISMADESK_FORCE_FFMPEG_444")
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        let hw_dual_nv12 = crate::decode::supports_d3d11_dual_nv12();
+        let software_444 = cfg!(windows) && has_ffmpeg && (!hw_dual_nv12 || force_ffmpeg_444);
         ClientCodecCapabilitiesSpec {
             supports_hevc_444_hw: software_444,
             supports_av1_444_hw: software_444,
-            supports_dual_nv12_shader: false,
+            supports_dual_nv12_shader: hw_dual_nv12,
             supports_hdr10: false,
-            max_refresh_hz: max_fps.clamp(30, 240),
+            max_refresh_hz: max_fps.clamp(15, 360),
         }
     }
 }
 
-/// Opens a session and waits until the host has accepted the authentication.
+/// Opens a session, waits until the host accepts authentication, wires per-track keyframe recovery,
+/// configures audio, and activates simultaneous multi-screen streaming when `multi_screen_all_at_once` is set.
 pub async fn connect(
     cfg: &AppConfig,
     identity: &DeviceIdentity,
     request: ConnectRequest,
     sinks: ViewerSinks,
-) -> Result<Arc<ClientSession>, String> {
+) -> Result<ViewerSession, String> {
     let capabilities = capabilities(
         cfg.max_fps,
         crate::decode::find_ffmpeg(&cfg.ffmpeg).is_some(),
@@ -357,12 +621,34 @@ pub async fn connect(
         active_display_ids: Vec::new(),
     };
     let seamless = Arc::new(SeamlessStateStore::new());
-    let callbacks = build_callbacks(sinks);
+    let cursor = sinks
+        .cursor
+        .clone()
+        .unwrap_or_else(|| RemoteCursorSlot::new(None));
+    let tracks = Arc::clone(&sinks.tracks);
+    let events = Arc::clone(&sinks.events);
+    let clipboard_inbox = Arc::new(Mutex::new(VecDeque::with_capacity(16)));
+    let (audio_tx, audio_rx) = std_mpsc::sync_channel::<AudioPacket>(AUDIO_QUEUE_CAPACITY);
+    let audio_packets_received = Arc::new(AtomicU64::new(0));
+    let audio_packets_dropped = Arc::new(AtomicU64::new(0));
+    let audio_last_pts_us = Arc::new(AtomicU64::new(0));
+
+    let callbacks = build_callbacks(
+        Arc::clone(&tracks),
+        Arc::clone(&events),
+        Some(Arc::clone(&cursor)),
+        Arc::clone(&clipboard_inbox),
+        audio_tx,
+        Arc::clone(&audio_packets_received),
+        Arc::clone(&audio_packets_dropped),
+        Arc::clone(&audio_last_pts_us),
+    );
 
     let session = match request.route {
         Route::Lan {
             addr,
             host_device_id,
+            host_pubkey_x25519,
         } => {
             ClientSession::connect_direct_lan(
                 identity,
@@ -370,7 +656,7 @@ pub async fn connect(
                 DirectLanConnectOptions {
                     host_addr: addr,
                     host_device_id,
-                    host_pubkey_x25519: None,
+                    host_pubkey_x25519,
                     session_id: rand::random::<u64>() | 1,
                     password: request.password,
                     view_mode,
@@ -405,7 +691,7 @@ pub async fn connect(
     let deadline = Instant::now() + AUTH_WAIT;
     loop {
         match session.stats().state {
-            SessionConnectionState::Connected => return Ok(session),
+            SessionConnectionState::Connected => break,
             SessionConnectionState::Failed | SessionConnectionState::Disconnected => {
                 session.disconnect();
                 return Err("对方拒绝了连接（密码错误或会话已结束）".into());
@@ -417,17 +703,51 @@ pub async fn connect(
             _ => tokio::time::sleep(Duration::from_millis(50)).await,
         }
     }
+
+    tracks.set_keyframe_callback(keyframe_requester(&session));
+    session.set_clipboard_policy(cfg.clipboard_policy);
+
+    // Apply initial low-latency 48kHz stereo PCM audio configuration from operator preferences.
+    let _ = session.send_control(ControlMessage::AudioConfig {
+        enabled: cfg.audio_enabled,
+        codec: AudioCodec::PcmI16Lossless,
+        sample_rate_hz: 48_000,
+        channels: 2,
+    });
+
+    let viewer_session = ViewerSession {
+        session,
+        tracks,
+        cursor,
+        events,
+        clipboard_inbox,
+        audio_rx: Mutex::new(audio_rx),
+        audio_packets_received,
+        audio_packets_dropped,
+        audio_last_pts_us,
+    };
+
+    // When `multi_screen_all_at_once` is enabled, explicitly activate ALL non-sandbox displays
+    // as soon as topology is known so both `prismadesk-host` and `desktop-client` hosts stream
+    // every monitor concurrently!
+    if cfg.multi_screen_all_at_once {
+        let _ = viewer_session.request_all_displays();
+    }
+
+    Ok(viewer_session)
 }
 
-fn build_callbacks(sinks: ViewerSinks) -> SessionCallbacks {
-    let ViewerSinks {
-        frames,
-        events,
-        active_track,
-        ignored_track,
-        cursor,
-    } = sinks;
-
+#[allow(clippy::too_many_arguments)]
+pub fn build_callbacks(
+    tracks: Arc<MultiTrackSink>,
+    events: Arc<Mutex<Vec<UiEvent>>>,
+    cursor: Option<Arc<RemoteCursorSlot>>,
+    clipboard_inbox: Arc<Mutex<VecDeque<ClipboardPayload>>>,
+    audio_tx: std_mpsc::SyncSender<AudioPacket>,
+    audio_packets_received: Arc<AtomicU64>,
+    audio_packets_dropped: Arc<AtomicU64>,
+    audio_last_pts_us: Arc<AtomicU64>,
+) -> SessionCallbacks {
     let on_cursor = cursor.map(|slot| -> Arc<dyn Fn(&CursorFastUpdate) + Send + Sync> {
         Arc::new(move |pkt| {
             slot.update(pkt);
@@ -436,44 +756,30 @@ fn build_callbacks(sinks: ViewerSinks) -> SessionCallbacks {
 
     SessionCallbacks {
         on_video_frame: Some(Arc::new(move |frame| {
-            if frame.track_id == ignored_track.load(Ordering::Relaxed) {
-                return;
-            }
-            let seen = active_track.load(Ordering::Relaxed);
-            if seen == u16::MAX {
-                let _ = active_track.compare_exchange(
-                    u16::MAX,
-                    frame.track_id,
-                    Ordering::Relaxed,
-                    Ordering::Relaxed,
-                );
-            }
-            if active_track.load(Ordering::Relaxed) != frame.track_id {
-                return;
-            }
-            let chunk = EncodedChunk {
-                track_id: frame.track_id,
-                frame_id: frame.frame_id,
-                bitstream: frame.primary_bitstream.clone(),
-                aux_chroma_bitstream: frame.aux_chroma_bitstream.clone(),
-                width: frame.width,
-                height: frame.height,
-                is_keyframe: frame.is_keyframe,
-                is_intra_refresh: frame.is_intra_refresh,
-                codec: frame.codec,
-                chroma: frame.chroma,
-            };
-            let _ = frames.send(chunk);
+            tracks.push_assembled_frame(frame);
         })),
         on_cursor,
+        on_audio: Some(Arc::new(move |pkt| {
+            audio_packets_received.fetch_add(1, Ordering::Relaxed);
+            audio_last_pts_us.store(pkt.capture_pts_us, Ordering::Relaxed);
+            if audio_tx.try_send(pkt.clone()).is_err() {
+                audio_packets_dropped.fetch_add(1, Ordering::Relaxed);
+            }
+        })),
         on_ui_event: Some(Arc::new(move |event| {
+            if let UiEvent::ClipboardReceived { payload } = &event {
+                let mut inbox = clipboard_inbox.lock();
+                if inbox.len() >= CLIPBOARD_QUEUE_CAPACITY {
+                    inbox.pop_front();
+                }
+                inbox.push_back(payload.clone());
+            }
             let mut guard = events.lock();
             if guard.len() >= 256 {
                 guard.remove(0);
             }
             guard.push(event);
         })),
-        ..SessionCallbacks::default()
     }
 }
 
@@ -485,12 +791,21 @@ fn describe_error(raw: &str) -> String {
     }
 }
 
+fn now_us() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_micros() as u64
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::decode::DecodedFrame;
+    use prismadesk_proto::{AudioCaptureScope, AudioCodec};
 
     #[test]
-    fn capabilities_reflect_platform_hardware_and_ffmpeg_support() {
+    fn capabilities_reflect_platform_hardware_and_360hz_ceiling() {
         let caps = capabilities(60, true);
         #[cfg(target_os = "macos")]
         {
@@ -499,14 +814,137 @@ mod tests {
         }
         #[cfg(windows)]
         {
-            assert!(caps.supports_hevc_444_hw);
-            assert!(caps.supports_av1_444_hw);
-            assert!(!caps.supports_dual_nv12_shader);
+            let hw_dual = crate::decode::supports_d3d11_dual_nv12();
+            assert_eq!(caps.supports_dual_nv12_shader, hw_dual);
+            if hw_dual {
+                // When D3D11 Dual-NV12 GPU compute shader hardware decode is available, Windows
+                // prefers GPU Dual-NV12 4:4:4 over external CPU FFmpeg pipes by default.
+                assert!(!caps.supports_hevc_444_hw);
+                assert!(!caps.supports_av1_444_hw);
+            } else {
+                assert!(caps.supports_hevc_444_hw);
+                assert!(caps.supports_av1_444_hw);
+            }
             assert!(!capabilities(60, false).supports_hevc_444_hw);
         }
         assert_eq!(caps.max_refresh_hz, 60);
-        assert_eq!(capabilities(5, true).max_refresh_hz, 30);
+        assert_eq!(capabilities(5, true).max_refresh_hz, 15);
         assert_eq!(capabilities(160, true).max_refresh_hz, 160);
+        assert_eq!(capabilities(360, true).max_refresh_hz, 360);
+    }
+
+    #[test]
+    fn multi_track_sink_routes_four_4k_160hz_screens_concurrently_without_dropping_any_track() {
+        // Synthetic per-track decoder worker that decodes every received chunk into its track's FrameSlot.
+        let sink = MultiTrackSink::with_spawner(Arc::new(|track_id| {
+            let (tx, rx) = std_mpsc::channel::<EncodedChunk>();
+            let slot = FrameSlot::new(None);
+            let slot_worker = Arc::clone(&slot);
+            std::thread::spawn(move || {
+                while let Ok(chunk) = rx.recv() {
+                    assert_eq!(chunk.track_id, track_id);
+                    // Publish a compact synthetic proof frame tagged with `track_id` and `frame_id`.
+                    slot_worker.publish(DecodedFrame::rgba(
+                        4,
+                        4,
+                        vec![track_id as u8, chunk.frame_id as u8, 0xFF, 255].repeat(16),
+                    ));
+                }
+            });
+            (tx, slot, None)
+        }));
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let clipboard_inbox = Arc::new(Mutex::new(VecDeque::new()));
+        let (audio_tx, audio_rx) = std_mpsc::sync_channel(AUDIO_QUEUE_CAPACITY);
+        let audio_recv = Arc::new(AtomicU64::new(0));
+        let audio_drop = Arc::new(AtomicU64::new(0));
+        let audio_pts = Arc::new(AtomicU64::new(0));
+
+        let callbacks = build_callbacks(
+            Arc::clone(&sink),
+            Arc::clone(&events),
+            None,
+            Arc::clone(&clipboard_inbox),
+            audio_tx,
+            Arc::clone(&audio_recv),
+            Arc::clone(&audio_drop),
+            Arc::clone(&audio_pts),
+        );
+
+        let video_cb = callbacks.on_video_frame.as_ref().expect("video callback");
+        // Push 10 frames across all 4 simultaneous 4K tracks (`0, 1, 2, 3`), including Dual-NV12 aux chroma!
+        for frame_id in 1..=10u32 {
+            for track_id in 0..=3u16 {
+                let assembled = AssembledVideoFrame {
+                    track_id,
+                    frame_id,
+                    codec: VideoCodec::Hevc,
+                    chroma: ChromaFormat::Yuv444DualNv12,
+                    width: 3840,
+                    height: 2160,
+                    is_keyframe: frame_id == 1,
+                    is_intra_refresh: frame_id > 1,
+                    primary_bitstream: Bytes::from(vec![track_id as u8; 128]),
+                    aux_chroma_bitstream: Some(Bytes::from(vec![0xCC; 64])),
+                    dirty_tile_payload: None,
+                    host_encode_us: 450,
+                    network_transit_us: 300,
+                    capture_pts_us: u64::from(frame_id) * 6_250,
+                    fec_recovered: false,
+                };
+                video_cb(&assembled);
+            }
+        }
+
+        // Verify all 4 tracks (`0, 1, 2, 3`) exist concurrently and none of tracks `1..=3` were dropped!
+        assert_eq!(sink.track_ids(), vec![0, 1, 2, 3]);
+        for track_id in 0..=3u16 {
+            let meta = sink.track_metadata(track_id).expect("track metadata");
+            assert_eq!(meta.width, 3840);
+            assert_eq!(meta.height, 2160);
+            assert_eq!(meta.frame_id, 10);
+            assert_eq!(meta.frames_routed, 10);
+            assert_eq!(meta.aux_chroma_frames, 10);
+
+            let slot = sink.slot_for(track_id).expect("track frame slot");
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while slot.decoded() < 10 && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(
+                slot.decoded(),
+                10,
+                "track {track_id} must decode all 10 frames concurrently"
+            );
+            let ready = slot.take().expect("latest ready frame");
+            assert_eq!(ready.image.as_raw()[0], track_id as u8);
+            assert_eq!(ready.image.as_raw()[1], 10);
+        }
+
+        // Also verify audio bounded queue and clipboard inbox capture instead of dropping!
+        let audio_cb = callbacks.on_audio.as_ref().expect("audio callback");
+        audio_cb(&AudioPacket {
+            sequence: 7,
+            codec: AudioCodec::Opus,
+            scope: AudioCaptureScope::SystemGlobal,
+            sample_rate_hz: 48_000,
+            channels: 2,
+            frame_duration_us: 10_000,
+            capture_pts_us: 987_654,
+            payload: vec![1, 2, 3, 4],
+        });
+        assert_eq!(audio_recv.load(Ordering::Relaxed), 1);
+        assert_eq!(audio_pts.load(Ordering::Relaxed), 987_654);
+        assert_eq!(audio_rx.try_recv().expect("queued audio").sequence, 7);
+
+        callbacks.emit_ui(UiEvent::ClipboardReceived {
+            payload: ClipboardPayload::PlainText("matrix-clipboard".into()),
+        });
+        assert_eq!(
+            clipboard_inbox.lock().pop_front(),
+            Some(ClipboardPayload::PlainText("matrix-clipboard".into()))
+        );
     }
 
     #[test]

@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use prismadesk_proto::VideoCodec;
 use tracing::{info, warn};
 
-use super::{DecodedFrame, FrameSlot, RECV_POLL};
+use super::{FrameSlot, RECV_POLL};
 use crate::av1;
 use crate::viewer::EncodedChunk;
 
@@ -99,17 +99,31 @@ impl Running {
         );
 
         let (width, height) = (first.width, first.height);
-        let frame_bytes = width as usize * height as usize * 4;
+        let pixel_count = width as usize * height as usize;
+        let frame_bytes = pixel_count * 4;
+        let track_id = first.track_id;
         let slot = Arc::clone(slot);
         std::thread::Builder::new()
             .name("prisma-ffmpeg-reader".into())
             .spawn(move || {
                 let started = Instant::now();
                 let mut first_out = true;
+                let mut seq = 0u32;
                 loop {
                     let read_started = Instant::now();
-                    let mut pixels = vec![0u8; frame_bytes];
-                    if stdout.read_exact(&mut pixels).is_err() {
+                    let mut pixels = Vec::<egui::Color32>::with_capacity(pixel_count);
+                    // SAFETY: `egui::Color32` is `#[repr(C, align(4))]` `[u8; 4]`, and `read_exact`
+                    // initializes every byte (`frame_bytes == pixel_count * 4`) before `set_len`.
+                    let read_res = unsafe {
+                        let buf =
+                            std::slice::from_raw_parts_mut(pixels.as_mut_ptr().cast::<u8>(), frame_bytes);
+                        let res = stdout.read_exact(buf);
+                        if res.is_ok() {
+                            pixels.set_len(pixel_count);
+                        }
+                        res
+                    };
+                    if read_res.is_err() {
                         break;
                     }
                     if first_out {
@@ -121,8 +135,9 @@ impl Running {
                         );
                         first_out = false;
                     }
+                    seq = seq.wrapping_add(1);
                     slot.record_decode_us(read_started.elapsed().as_micros() as u32);
-                    slot.publish(DecodedFrame::rgba(width, height, pixels));
+                    slot.publish_color32_with_meta(track_id, seq, 0, width, height, pixels);
                 }
             })?;
 

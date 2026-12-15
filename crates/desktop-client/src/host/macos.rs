@@ -873,6 +873,7 @@ impl HostBackend for MacBackend {
                 InputEvent::TouchPoint { .. } | InputEvent::StylusPen { .. } => {
                     warn!("touch and stylus events are not injected on macOS");
                 }
+                InputEvent::ReleaseAllKeys => {}
             }
         }
         self.injected += events.len() as u64;

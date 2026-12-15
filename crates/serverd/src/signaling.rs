@@ -14,7 +14,7 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use dashmap::DashMap;
@@ -24,8 +24,8 @@ use tokio::sync::{mpsc, watch};
 use tracing::{debug, info, warn};
 
 use prismadesk_net::{
-    NetError, format_mac_address, read_signaling_frame, send_wol_magic_packet,
-    write_signaling_frame,
+    NetError, format_mac_address, read_maybe_encrypted_signaling_frame_with_flag,
+    send_wol_magic_packet, write_encrypted_signaling_frame, write_signaling_frame,
 };
 use prismadesk_proto::{
     DeviceRole, EndpointCandidate, NatType, RelayAllocation, SignalingMessage, WakeMethod,
@@ -39,6 +39,20 @@ const PUSH_QUEUE_DEPTH: usize = 512;
 
 /// Maximum time the coordinator waits for a peer's push queue to accept a frame.
 const PUSH_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Maximum lifetime of a pending cold-boot wake entry before automatic TTL cleanup.
+pub const PENDING_WAKE_TTL: Duration = Duration::from_secs(120);
+
+#[inline]
+fn constant_time_bytes_eq(expected: &[u8], actual: &[u8]) -> bool {
+    let len_diff = expected.len() ^ actual.len();
+    let mut byte_diff = 0u8;
+    for i in 0..expected.len() {
+        let rhs = actual.get(i).copied().unwrap_or(0xFF);
+        byte_diff |= expected[i] ^ rhs;
+    }
+    (std::hint::black_box(len_diff) | (std::hint::black_box(byte_diff) as usize)) == 0
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum SignalingError {
@@ -140,17 +154,65 @@ impl PeerRegistry {
         }
     }
 
-    /// `true` when no cluster key is configured, or when `provided` matches it.
+    pub fn cluster_key(&self) -> Option<&str> {
+        self.cluster_key.as_deref()
+    }
+
+    /// `true` when no cluster key is configured, or when `provided` matches it in constant time.
     pub fn verify_cluster_key(&self, provided: Option<&str>) -> bool {
         match (&self.cluster_key, provided) {
             (None, _) => true,
             (Some(_), None) => false,
-            (Some(expected), Some(actual)) => expected == actual,
+            (Some(expected), Some(actual)) => {
+                constant_time_bytes_eq(expected.as_bytes(), actual.as_bytes())
+            }
         }
     }
 
     pub fn next_conn_id(&self) -> u64 {
         self.next_conn_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Atomically registers an online peer while defending against Device ID hijacking:
+    /// rejects an imposter `Register` if `device_id` is currently online with a different
+    /// `public_key_x25519` and an open signaling channel (`!existing.tx.is_closed()`),
+    /// while allowing the *same* `public_key_x25519` to reconnect and replace its stale socket.
+    pub fn try_register(&self, peer: RegisteredPeer) -> Result<(), &'static str> {
+        let device_id = peer.device_id.clone();
+        match self.online.entry(device_id.clone()) {
+            dashmap::mapref::entry::Entry::Occupied(mut occ) => {
+                let existing = occ.get();
+                let same_identity = constant_time_bytes_eq(
+                    &existing.public_key_x25519,
+                    &peer.public_key_x25519,
+                );
+                if !same_identity && !existing.tx.is_closed() {
+                    return Err("device_id already registered by another identity key");
+                }
+                info!(
+                    device_id = %peer.device_id,
+                    device_name = %peer.device_name,
+                    role = ?peer.role,
+                    observed = %peer.observed_addr,
+                    candidates = peer.candidates.len(),
+                    "device re-registered (replaced previous connection)"
+                );
+                occ.insert(peer);
+            }
+            dashmap::mapref::entry::Entry::Vacant(vac) => {
+                info!(
+                    device_id = %peer.device_id,
+                    device_name = %peer.device_name,
+                    role = ?peer.role,
+                    observed = %peer.observed_addr,
+                    candidates = peer.candidates.len(),
+                    "device registered"
+                );
+                vac.insert(peer);
+            }
+        }
+        self.offline.remove(&device_id);
+        Ok(())
     }
 
     /// Inserts (or replaces) an online peer.
@@ -273,7 +335,18 @@ impl PeerRegistry {
 
     /// Records a wake request so progress reports can be routed back to the requester.
     pub fn add_pending_wake(&self, wake: PendingWake) {
+        if !self.pending_wakes.is_empty() {
+            let _ = self.prune_expired_wakes(PENDING_WAKE_TTL);
+        }
         self.pending_wakes.insert(wake.request_id, wake);
+    }
+
+    /// Removes pending cold-boot wake requests older than `ttl` so memory never grows unboundedly.
+    pub fn prune_expired_wakes(&self, ttl: Duration) -> usize {
+        let before = self.pending_wakes.len();
+        self.pending_wakes
+            .retain(|_, wake| wake.created_at.elapsed() <= ttl);
+        before.saturating_sub(self.pending_wakes.len())
     }
 
     /// Removes and returns a pending wake by request id.
@@ -299,8 +372,9 @@ impl PeerRegistry {
         self.pending_wakes.len()
     }
 
-    /// Demotes peers that stopped sending heartbeats; returns the demoted device ids.
+    /// Demotes peers that stopped sending heartbeats and expires old pending wakes; returns the demoted device ids.
     pub fn prune_stale(&self, timeout: Duration) -> Vec<String> {
+        let _ = self.prune_expired_wakes(PENDING_WAKE_TTL);
         let stale: Vec<String> = self
             .online
             .iter()
@@ -333,7 +407,10 @@ fn unix_now_secs() -> u64 {
 
 /// `true` when a relay hot-standby ticket must be allocated for this NAT pair.
 pub fn requires_relay_standby(requester: NatType, host: NatType, prefer_relay: bool) -> bool {
-    if prefer_relay {
+    if prefer_relay
+        || matches!(requester, NatType::UdpBlocked)
+        || matches!(host, NatType::UdpBlocked)
+    {
         return true;
     }
     let hostile = |nat: NatType| {
@@ -429,10 +506,22 @@ async fn handle_connection(
     let conn_id = registry.next_conn_id();
     let (mut reader, mut writer) = stream.into_split();
     let (tx, mut rx) = mpsc::channel::<SignalingMessage>(PUSH_QUEUE_DEPTH);
+    let conn_encrypted = Arc::new(AtomicBool::new(false));
+    let writer_encrypted = Arc::clone(&conn_encrypted);
+    let writer_psk = registry.cluster_key().map(|s| s.to_string());
 
     let writer_task = tokio::spawn(async move {
         while let Some(msg) = rx.recv().await {
-            if let Err(err) = write_signaling_frame(&mut writer, &msg).await {
+            let res = if writer_encrypted.load(Ordering::Acquire) {
+                if let Some(psk) = writer_psk.as_deref() {
+                    write_encrypted_signaling_frame(&mut writer, &msg, psk).await
+                } else {
+                    write_signaling_frame(&mut writer, &msg).await
+                }
+            } else {
+                write_signaling_frame(&mut writer, &msg).await
+            };
+            if let Err(err) = res {
                 debug!(error = %err, "signaling write failed");
                 break;
             }
@@ -454,16 +543,24 @@ async fn handle_connection(
                 }
                 continue;
             }
-            frame = read_signaling_frame(&mut reader) => frame,
+            frame = read_maybe_encrypted_signaling_frame_with_flag(&mut reader, registry.cluster_key()) => frame,
         };
 
-        let msg = match frame {
-            Ok(msg) => msg,
+        let (msg, was_encrypted) = match frame {
+            Ok(pair) => pair,
             Err(err) => {
                 debug!(%peer_addr, error = %err, "signaling connection closed");
                 break;
             }
         };
+        if was_encrypted {
+            conn_encrypted.store(true, Ordering::Release);
+        } else if registry.cluster_key().is_some() {
+            // A keyed deployment must never accept cleartext signaling: the cluster key, device
+            // identities, host MACs and relay auth tokens would otherwise leak to any on-path observer.
+            warn!(%peer_addr, "rejected cleartext signaling frame on a keyed cluster");
+            break;
+        }
 
         match handle_message(msg, &mut state, &registry, &relay).await {
             Ok(ConnAction::Continue) => {}
@@ -514,12 +611,15 @@ async fn handle_message(
                 return Ok(ConnAction::Close);
             }
 
-            // A device may only own one connection: drop the previous registration first.
-            if let Some(previous) = state.device_id.replace(device_id.clone()) {
-                registry.unregister(&previous, state.conn_id);
+            // If this same socket previously registered under a different device_id, unregister the old one first.
+            if let Some(previous) = state.device_id.as_ref() {
+                if previous != &device_id {
+                    registry.unregister(previous, state.conn_id);
+                    state.device_id = None;
+                }
             }
 
-            registry.register(RegisteredPeer {
+            let candidate_peer = RegisteredPeer {
                 conn_id: state.conn_id,
                 device_id: device_id.clone(),
                 device_name,
@@ -532,7 +632,27 @@ async fn handle_message(
                 last_heartbeat: Instant::now(),
                 last_heartbeat_unix_ms: unix_now_millis(),
                 tx: state.tx.clone(),
-            });
+            };
+
+            if let Err(reason) = registry.try_register(candidate_peer) {
+                warn!(
+                    %device_id,
+                    observed = %state.peer_addr,
+                    "rejected Register: {reason}"
+                );
+                state
+                    .tx
+                    .send(SignalingMessage::RegisterAck {
+                        ok: false,
+                        observed_ip: state.peer_addr,
+                        message: reason.to_string(),
+                    })
+                    .await
+                    .map_err(|_| SignalingError::Protocol("push channel closed".into()))?;
+                return Ok(ConnAction::Close);
+            }
+
+            state.device_id = Some(device_id.clone());
 
             state
                 .tx
@@ -614,6 +734,21 @@ async fn handle_message(
                     .map_err(|_| SignalingError::Protocol("push channel closed".into()))?;
                 return Ok(ConnAction::Continue);
             };
+
+            // ASYMMETRIC SAFETY: only controllable host roles may ever be punched/relayed to.
+            // A `ControllerClient` (operator) registers only so it can reach hosts; it must never be
+            // a valid ConnectRequest target, otherwise anyone could learn its candidates and pull a
+            // relay ticket against the operator machine.
+            if host.role == DeviceRole::ControllerClient {
+                warn!(
+                    requester = %registered,
+                    target = %target_device_id,
+                    "rejected ConnectRequest targeting a ControllerClient (operator) device"
+                );
+                return Err(SignalingError::Protocol(
+                    "target device is an operator client and cannot be connected to".into(),
+                ));
+            }
 
             // Scope the RNG so `ThreadRng` (which is `!Send`) never crosses an await point.
             let (session_id, punch_token) = {

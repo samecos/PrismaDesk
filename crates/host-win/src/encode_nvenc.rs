@@ -285,6 +285,10 @@ impl NvencSessionConfig {
         target_fps: u16,
         max_bitrate_kbps: u32,
     ) -> Self {
+        // NVENC requires even frame dimensions for every chroma format (and Dual-NV12 splits 2x2
+        // blocks), so odd-dimension displays (e.g. 1512x949) are cropped to even automatically.
+        let width = width & !1;
+        let height = height & !1;
         let clamped_fps = target_fps.min(client.max_refresh_hz.max(30)).max(15);
         let bit_depth = if host_gpu.supports_10bit_hdr && client.supports_hdr10 {
             ColorBitDepth::Bit10Hdr
@@ -578,6 +582,7 @@ pub struct EncodedFrameOutput {
     pub is_intra_refresh: bool,
     pub host_encode_us: u32,
     pub format_tag: u16,
+    pub capture_pts_us: u64,
     pub bitstream: Bytes,
 }
 
@@ -595,6 +600,13 @@ pub trait VideoEncoderBackend: Send {
     }
     fn backend_name(&self) -> &'static str {
         "synthetic"
+    }
+    /// Marks the next encoded frame to emit an immediate clean IDR + SPS/PPS (or AV1 Sequence Header)
+    /// without destroying/reinitializing the NVENC session.
+    fn force_keyframe(&mut self) {}
+    /// Latest 1-based `frame_id` emitted by this encoder track (`0` before first frame).
+    fn last_frame_id(&self) -> u32 {
+        0
     }
     fn reconfigure(&mut self, config: NvencSessionConfig) -> Result<(), EncoderError>;
     fn encode_frame(
@@ -622,7 +634,15 @@ pub struct NvencHardwareEncoder {
     sessions: Vec<NvencSession>,
     #[cfg(windows)]
     converter: Option<crate::gpu_shader::d3d11::D3D11ColorSpaceConverter>,
+    /// Cached even-dimension crop texture for odd-sized capture surfaces (`CopySubresourceRegion`).
+    #[cfg(windows)]
+    crop_tex: Option<(
+        windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
+        u32,
+        u32,
+    )>,
     frame_counter: u32,
+    force_idr_next: bool,
     /// Recent `(frame_id, input timestamp)` pairs: `nvEncInvalidateRefFrames` identifies frames by
     /// the timestamp passed to `nvEncEncodePicture`, not by the protocol's frame id.
     frame_timestamps: VecDeque<(u32, u64)>,
@@ -779,7 +799,10 @@ impl NvencHardwareEncoder {
                     sessions: Vec::new(),
                     #[cfg(windows)]
                     converter: None,
+                    #[cfg(windows)]
+                    crop_tex: None,
                     frame_counter: 0,
+                    force_idr_next: false,
                     frame_timestamps: VecDeque::new(),
                     last_invalidation: None,
                     av1_444_supported,
@@ -1279,6 +1302,80 @@ impl NvencHardwareEncoder {
         ))
     }
 
+    /// GPU-to-GPU crops the top-left `enc_w x enc_h` region of an odd-sized capture texture into a
+    /// cached even-sized texture so NVENC always receives even dimensions.
+    #[cfg(windows)]
+    fn crop_to_even(
+        &mut self,
+        texture: usize,
+        _src_w: u32,
+        _src_h: u32,
+        enc_w: u32,
+        enc_h: u32,
+    ) -> Result<usize, EncoderError> {
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, ID3D11Device, ID3D11DeviceContext,
+            ID3D11Texture2D,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
+        };
+        use windows::core::Interface;
+
+        let need_new = self
+            .crop_tex
+            .as_ref()
+            .is_none_or(|(_, w, h)| *w != enc_w || *h != enc_h);
+        if need_new {
+            let (device, context) = unsafe {
+                let borrowed = ID3D11Device::from_raw(self.device);
+                let device = borrowed.clone();
+                std::mem::forget(borrowed);
+                let context = device
+                    .GetImmediateContext()
+                    .map_err(|e| EncoderError::InvalidConfig(format!("GetImmediateContext: {e}")))?;
+                (device, context)
+            };
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: enc_w,
+                Height: enc_h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: 0,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let mut tex: Option<ID3D11Texture2D> = None;
+            unsafe { device.CreateTexture2D(&desc, None, Some(&mut tex)) }
+                .map_err(|e| EncoderError::InvalidConfig(format!("CreateTexture2D(crop): {e}")))?;
+            let tex = tex.ok_or_else(|| {
+                EncoderError::InvalidConfig("CreateTexture2D(crop) returned null".into())
+            })?;
+            let _ = context;
+            self.crop_tex = Some((tex, enc_w, enc_h));
+        }
+        let (dst, _, _) = self.crop_tex.as_ref().expect("crop texture created above");
+        unsafe {
+            let src_borrowed = ID3D11Texture2D::from_raw(texture as *mut c_void);
+            let src = src_borrowed.clone();
+            std::mem::forget(src_borrowed);
+            let borrowed_dev = ID3D11Device::from_raw(self.device);
+            let device = borrowed_dev.clone();
+            std::mem::forget(borrowed_dev);
+            let context: ID3D11DeviceContext = device
+                .GetImmediateContext()
+                .map_err(|e| EncoderError::InvalidConfig(format!("GetImmediateContext: {e}")))?;
+            context.CopySubresourceRegion(dst, 0, 0, 0, 0, &src, 0, None);
+        }
+        Ok(dst.as_raw() as usize)
+    }
+
     /// Encodes the mapped input of one session; returns (bitstream, picture type, average QP).
     fn encode_one(
         &self,
@@ -1314,7 +1411,7 @@ impl NvencHardwareEncoder {
         pic.input_height = session.height;
         pic.input_pitch = 0;
         pic.encode_pic_flags = if force_idr {
-            NV_ENC_PIC_FLAG_FORCEIDR
+            NV_ENC_PIC_FLAG_FORCEIDR | NV_ENC_PIC_FLAG_OUTPUT_SPSPPS
         } else {
             0
         };
@@ -1379,19 +1476,36 @@ impl NvencHardwareEncoder {
         };
         let (width, height) = (frame.width, frame.height);
         let start = Instant::now();
+        let force_idr = force_idr || std::mem::replace(&mut self.force_idr_next, false);
 
         self.frame_counter = self.frame_counter.wrapping_add(1);
         let frame_id = self.frame_counter;
         let format_tag = self.config.format_tag();
 
+        // NVENC (and Dual-NV12 2x2 chroma blocks) require even dimensions: crop odd capture
+        // surfaces (e.g. 1512x949) to the configured even encoder size instead of failing.
+        let enc_w = width.min(self.config.width.max(2)) & !1;
+        let enc_h = height.min(self.config.height.max(2)) & !1;
+
         #[cfg(windows)]
         let dual_inputs = if self.config.dual_nv12_mode {
-            Some(self.split_dual_nv12(texture, width, height)?)
+            // The compute shader reads only the top-left `enc_w x enc_h` region of the source SRV,
+            // so no intermediate crop copy is needed for Dual-NV12.
+            Some(self.split_dual_nv12(texture, enc_w, enc_h)?)
         } else {
             None
         };
         #[cfg(not(windows))]
         let dual_inputs: Option<(usize, usize)> = None;
+
+        #[cfg(windows)]
+        let argb_input = if dual_inputs.is_none() && (enc_w != width || enc_h != height) {
+            self.crop_to_even(texture, width, height, enc_w, enc_h)?
+        } else {
+            texture
+        };
+        #[cfg(not(windows))]
+        let argb_input = texture;
 
         let inputs: Vec<(usize, NvEncBufferFormat)> = match dual_inputs {
             Some((stream0, stream1)) => vec![
@@ -1405,13 +1519,13 @@ impl NvencHardwareEncoder {
                         "Dual-NV12 GPU split is only available on Windows".into(),
                     ));
                 }
-                vec![(texture, NvEncBufferFormat::Argb)]
+                vec![(argb_input, NvEncBufferFormat::Argb)]
             }
         };
 
         let mut outputs = Vec::with_capacity(inputs.len());
         for (slot, (input_texture, format)) in inputs.into_iter().enumerate() {
-            let mapped = self.ensure_session_input(slot, input_texture, width, height, format)?;
+            let mapped = self.ensure_session_input(slot, input_texture, enc_w, enc_h, format)?;
             let (bitstream, picture_type, frame_avg_qp) = self.encode_one(
                 slot,
                 mapped,
@@ -1435,6 +1549,7 @@ impl NvencHardwareEncoder {
                 is_intra_refresh: picture_type == NV_ENC_PIC_TYPE_INTRA_REFRESH,
                 host_encode_us: 0,
                 format_tag,
+                capture_pts_us: frame.capture_timestamp_us,
                 bitstream,
             });
         }
@@ -1471,6 +1586,14 @@ impl VideoEncoderBackend for NvencHardwareEncoder {
 
     fn backend_name(&self) -> &'static str {
         "nvenc-hardware"
+    }
+
+    fn force_keyframe(&mut self) {
+        self.force_idr_next = true;
+    }
+
+    fn last_frame_id(&self) -> u32 {
+        self.frame_counter
     }
 
     fn reconfigure(&mut self, config: NvencSessionConfig) -> Result<(), EncoderError> {
@@ -1552,6 +1675,7 @@ impl VideoEncoderBackend for NvencHardwareEncoder {
 pub struct SyntheticVideoEncoder {
     config: NvencSessionConfig,
     next_frame_id: u32,
+    force_idr_next: bool,
     pending_ref_recovery: bool,
     last_invalidation: Option<ReferenceInvalidationRecord>,
     invalidation_count: u64,
@@ -1562,6 +1686,7 @@ impl SyntheticVideoEncoder {
         Self {
             config,
             next_frame_id: 0,
+            force_idr_next: false,
             pending_ref_recovery: false,
             last_invalidation: None,
             invalidation_count: 0,
@@ -1629,6 +1754,14 @@ impl VideoEncoderBackend for SyntheticVideoEncoder {
         &self.config
     }
 
+    fn force_keyframe(&mut self) {
+        self.force_idr_next = true;
+    }
+
+    fn last_frame_id(&self) -> u32 {
+        self.next_frame_id
+    }
+
     fn reconfigure(&mut self, config: NvencSessionConfig) -> Result<(), EncoderError> {
         if config.width == 0 || config.height == 0 {
             return Err(EncoderError::InvalidConfig(
@@ -1647,7 +1780,8 @@ impl VideoEncoderBackend for SyntheticVideoEncoder {
         let start = Instant::now();
         self.next_frame_id = self.next_frame_id.wrapping_add(1);
         let frame_id = self.next_frame_id;
-        let is_keyframe = force_idr || frame_id == 1;
+        let forced = std::mem::replace(&mut self.force_idr_next, false);
+        let is_keyframe = force_idr || forced || frame_id == 1;
         let is_ref_recovery = self.pending_ref_recovery;
         self.pending_ref_recovery = false;
 
@@ -1669,6 +1803,7 @@ impl VideoEncoderBackend for SyntheticVideoEncoder {
             is_intra_refresh,
             host_encode_us: encode_us,
             format_tag,
+            capture_pts_us: frame.capture_timestamp_us,
             bitstream: primary_bytes,
         }];
 
@@ -1682,6 +1817,7 @@ impl VideoEncoderBackend for SyntheticVideoEncoder {
                 is_intra_refresh,
                 host_encode_us: encode_us,
                 format_tag,
+                capture_pts_us: frame.capture_timestamp_us,
                 bitstream: aux_bytes,
             });
         }

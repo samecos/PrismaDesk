@@ -1,19 +1,21 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use parking_lot::{Mutex, RwLock};
 use prismadesk_net::{
     ActivePathState, DeviceIdentity, HybridSessionTransport, InboundMediaEvent, NetError,
-    SessionCipher, discover_local_interface_candidates, probe_nat_and_reflexive_candidates,
-    read_signaling_frame, write_signaling_frame,
+    SessionCipher, decode_stun_datagram, discover_local_interface_candidates, encode_stun_datagram,
+    perform_client_ephemeral_handshake, probe_nat_and_reflexive_candidates,
+    read_maybe_encrypted_signaling_frame, send_udp_dual_stack, write_signaling_frame_auto,
 };
 use prismadesk_proto::{
-    AudioPacket, ChromaFormat, ClipboardPayload, ControlMessage, CursorFastUpdate, DeviceRole,
-    DisplayTopology, EndpointCandidate, HostPowerCommand, InputEvent, NatType,
-    SeamlessClientCommand, ServerClusterConfig, SessionViewMode, SignalingMessage, TransportTier,
-    VideoCodec, VideoFeedback, VirtualDisplayCommand,
+    AudioCodec, AudioPacket, ChromaFormat, ClipboardFormatKind, ClipboardPayload, ClipboardPolicy,
+    ControlMessage, CursorFastUpdate, DeviceRole, DisplayTopology, DroppedFileMeta,
+    EndpointCandidate, HostPowerCommand, InputEvent, NatType, RelayNodeConfig,
+    SeamlessClientCommand, ServerClusterConfig, SessionViewMode, SignalingMessage,
+    StunProbeMessage, TransportTier, VideoCodec, VideoFeedback, VirtualDisplayCommand,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -27,6 +29,10 @@ use tracing::{debug, info, warn};
 use crate::seamless_state::{SeamlessStateStore, SeamlessUiNotification};
 use crate::video_pipeline::{AssembledVideoFrame, MultiTrackVideoDemuxer};
 use crate::wake_client::WakeProgressEvent;
+
+/// Hard maximum size for a clipboard payload accepted by the client (`8 MiB`).
+pub const MAX_CLIPBOARD_PAYLOAD_BYTES: usize = 8 * 1024 * 1024;
+const EXPLICIT_CLIPBOARD_PULL_TTL: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Error)]
 pub enum ClientError {
@@ -81,6 +87,8 @@ pub struct SessionStats {
     pub host_gpu_name: String,
     pub host_encode_ms: f32,
     pub network_transit_ms: f32,
+    #[serde(default)]
+    pub rejected_reverse_commands: u64,
 }
 
 impl Default for SessionStats {
@@ -104,6 +112,7 @@ impl Default for SessionStats {
             host_gpu_name: String::new(),
             host_encode_ms: 0.0,
             network_transit_ms: 0.0,
+            rejected_reverse_commands: 0,
         }
     }
 }
@@ -161,7 +170,7 @@ fn default_true() -> bool {
 pub struct DirectLanConnectOptions {
     pub host_addr: SocketAddr,
     pub host_device_id: String,
-    /// Optional 32-byte X25519 host public key; if omitted, derives deterministic PSK from password + session_id.
+    /// Optional 32-byte X25519 host public key; if omitted, performs ephemeral X25519 handshake (falling back to PSK).
     #[serde(default)]
     pub host_pubkey_x25519: Option<[u8; 32]>,
     #[serde(default = "default_lan_session_id")]
@@ -198,11 +207,22 @@ pub enum UiEvent {
     DisplayTopologyChanged {
         topology: DisplayTopology,
     },
+    PrivacyModeChanged {
+        active: bool,
+        curtain_monitors: u32,
+        physical_input_blocked: bool,
+        local_speakers_muted: bool,
+    },
     Seamless {
         notification: SeamlessUiNotification,
     },
     WakeProgress {
         progress: WakeProgressEvent,
+    },
+    ClipboardOffered {
+        sequence: u64,
+        formats: Vec<ClipboardFormatKind>,
+        byte_len: u64,
     },
     ClipboardReceived {
         payload: ClipboardPayload,
@@ -239,20 +259,151 @@ impl SessionCallbacks {
     }
 }
 
+/// Sanitizes a `DroppedFileMeta::relative_path` received from a remote Host:
+/// rejects `..` traversal components, rooted paths (`/`, `\`), Windows drive letters / NTFS ADS (`:`),
+/// NUL/control characters, and Windows reserved device names.
+pub fn sanitize_dropped_relative_path(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+        || trimmed.contains(':')
+        || trimmed.bytes().any(|b| b < 0x20)
+    {
+        return None;
+    }
+
+    let mut clean_segments = Vec::new();
+    for seg in trimmed.split(['/', '\\']) {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return None;
+        }
+        let base_upper = seg
+            .split('.')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_uppercase();
+        if matches!(
+            base_upper.as_str(),
+            "CON"
+                | "PRN"
+                | "AUX"
+                | "NUL"
+                | "COM1"
+                | "COM2"
+                | "COM3"
+                | "COM4"
+                | "COM5"
+                | "COM6"
+                | "COM7"
+                | "COM8"
+                | "COM9"
+                | "LPT1"
+                | "LPT2"
+                | "LPT3"
+                | "LPT4"
+                | "LPT5"
+                | "LPT6"
+                | "LPT7"
+                | "LPT8"
+                | "LPT9"
+        ) {
+            return None;
+        }
+        clean_segments.push(seg);
+    }
+
+    if clean_segments.is_empty() {
+        None
+    } else {
+        Some(clean_segments.join("/"))
+    }
+}
+
+/// Validates maximum clipboard byte size (`8 MiB`) and sanitizes any file-drop relative paths.
+pub fn sanitize_clipboard_payload(payload: ClipboardPayload) -> Option<ClipboardPayload> {
+    match payload {
+        ClipboardPayload::PlainText(s) => {
+            (s.len() <= MAX_CLIPBOARD_PAYLOAD_BYTES).then_some(ClipboardPayload::PlainText(s))
+        }
+        ClipboardPayload::Html(s) => {
+            (s.len() <= MAX_CLIPBOARD_PAYLOAD_BYTES).then_some(ClipboardPayload::Html(s))
+        }
+        ClipboardPayload::ImagePng(bytes) => {
+            (bytes.len() <= MAX_CLIPBOARD_PAYLOAD_BYTES).then_some(ClipboardPayload::ImagePng(bytes))
+        }
+        ClipboardPayload::FileDropOffer { transfer_id, files } => {
+            if files.len() > 4096 {
+                return None;
+            }
+            let was_non_empty = !files.is_empty();
+            let mut total_meta_bytes = 0usize;
+            let mut clean_files = Vec::with_capacity(files.len());
+            for f in files {
+                let Some(clean_path) = sanitize_dropped_relative_path(&f.relative_path) else {
+                    continue;
+                };
+                total_meta_bytes = total_meta_bytes.saturating_add(clean_path.len());
+                if total_meta_bytes > MAX_CLIPBOARD_PAYLOAD_BYTES {
+                    return None;
+                }
+                clean_files.push(DroppedFileMeta {
+                    relative_path: clean_path,
+                    size_bytes: f.size_bytes,
+                });
+            }
+            if was_non_empty && clean_files.is_empty() {
+                return None;
+            }
+            Some(ClipboardPayload::FileDropOffer {
+                transfer_id,
+                files: clean_files,
+            })
+        }
+    }
+}
+
+fn clipboard_matches_requested_format(
+    payload: &ClipboardPayload,
+    format: ClipboardFormatKind,
+) -> bool {
+    matches!(
+        (payload, format),
+        (ClipboardPayload::PlainText(_), ClipboardFormatKind::PlainText)
+            | (ClipboardPayload::Html(_), ClipboardFormatKind::Html)
+            | (ClipboardPayload::ImagePng(_), ClipboardFormatKind::ImagePng)
+    )
+}
+
+#[derive(Clone, Copy)]
+struct PendingClipboardPull {
+    format: ClipboardFormatKind,
+    expires_at: Instant,
+}
+
 enum OutboundSessionCmd {
     Control(ControlMessage),
     Audio(AudioPacket),
 }
 
 /// Active PrismaDesk client session handling signaling, P2P hole punch + Relay hot-standby,
-/// E2EE ChaCha20-Poly1305 media transport, multi-track FEC video assembly, 0ms cursor, audio,
-/// and Seamless RemoteApp window tree synchronization.
+/// E2EE ChaCha20-Poly1305 media transport, strict asymmetric protocol firewall, multi-track FEC
+/// video assembly, 0ms cursor, audio, and Seamless RemoteApp window tree synchronization.
 pub struct ClientSession {
     transport: Arc<HybridSessionTransport>,
     demuxer: Arc<Mutex<MultiTrackVideoDemuxer>>,
     stats: Arc<RwLock<SessionStats>>,
     seamless: Arc<SeamlessStateStore>,
     topology: Arc<RwLock<Option<DisplayTopology>>>,
+    clipboard_policy: Arc<RwLock<ClipboardPolicy>>,
+    pending_clipboard_pull: Arc<Mutex<Option<PendingClipboardPull>>>,
+    rejected_reverse_commands: Arc<AtomicU64>,
+    rejected_clipboard_payloads: Arc<AtomicU64>,
+    media_sync_clock: Arc<RwLock<Option<(u64, u16, u32, u32)>>>,
     callbacks: SessionCallbacks,
     tx_cmd: mpsc::UnboundedSender<OutboundSessionCmd>,
     running: Arc<AtomicBool>,
@@ -286,12 +437,116 @@ impl ClientSession {
             .ok_or_else(|| ClientError::Config(format!("no addresses resolved for '{spec}'")))
     }
 
-    /// Runs dual-port STUN NAT type & reflexive candidate discovery against the configured cluster.
+    async fn measure_single_relay_rtt(node: &RelayNodeConfig, probe_timeout: Duration) -> Duration {
+        let tcp_fut = async {
+            let Some(tls_ep) = node.tls443_endpoint.as_deref().filter(|s| !s.trim().is_empty())
+            else {
+                return Duration::MAX;
+            };
+            let Ok(addr) = Self::resolve_socket_addr(tls_ep).await else {
+                return Duration::MAX;
+            };
+            let start = Instant::now();
+            match timeout(probe_timeout, TcpStream::connect(addr)).await {
+                Ok(Ok(stream)) => {
+                    drop(stream);
+                    start.elapsed()
+                }
+                _ => Duration::MAX,
+            }
+        };
+
+        let udp_fut = async {
+            if node.udp_endpoint.trim().is_empty() {
+                return Duration::MAX;
+            }
+            let Ok(addr) = Self::resolve_socket_addr(&node.udp_endpoint).await else {
+                return Duration::MAX;
+            };
+            let Ok(sock) = HybridSessionTransport::bind_dual_stack_any() else {
+                return Duration::MAX;
+            };
+            let tx_id: u64 = rand::random();
+            let Ok(pkt) = encode_stun_datagram(&StunProbeMessage::BindingRequest {
+                transaction_id: tx_id,
+                device_id: "relay-rtt-probe".into(),
+            }) else {
+                return Duration::MAX;
+            };
+            let start = Instant::now();
+            if send_udp_dual_stack(&sock, &pkt, addr).await.is_err() {
+                return Duration::MAX;
+            }
+            let mut buf = [0u8; 512];
+            match timeout(probe_timeout, sock.recv_from(&mut buf)).await {
+                Ok(Ok((n, _))) => match decode_stun_datagram(&buf[..n]) {
+                    Ok(StunProbeMessage::BindingResponse { transaction_id, .. })
+                        if transaction_id == tx_id =>
+                    {
+                        start.elapsed()
+                    }
+                    _ => Duration::MAX,
+                },
+                _ => Duration::MAX,
+            }
+        };
+
+        let (tcp_rtt, udp_rtt) = tokio::join!(tcp_fut, udp_fut);
+        tcp_rtt.min(udp_rtt)
+    }
+
+    /// Probes all configured `RelayNodeConfig` endpoints concurrently and returns them ordered by
+    /// lowest measured RTT (unreachable nodes sort last in original configuration order).
+    pub async fn rank_relay_nodes_by_rtt(
+        relay_nodes: &[RelayNodeConfig],
+        probe_timeout: Duration,
+    ) -> Vec<(RelayNodeConfig, Duration)> {
+        if relay_nodes.is_empty() {
+            return Vec::new();
+        }
+        if relay_nodes.len() == 1 {
+            let rtt = Self::measure_single_relay_rtt(&relay_nodes[0], probe_timeout).await;
+            return vec![(relay_nodes[0].clone(), rtt)];
+        }
+
+        let mut handles = Vec::with_capacity(relay_nodes.len());
+        for (idx, node) in relay_nodes.iter().cloned().enumerate() {
+            handles.push(tokio::spawn(async move {
+                let rtt = Self::measure_single_relay_rtt(&node, probe_timeout).await;
+                (idx, node, rtt)
+            }));
+        }
+
+        let mut results = Vec::with_capacity(relay_nodes.len());
+        for h in handles {
+            if let Ok(item) = h.await {
+                results.push(item);
+            }
+        }
+        results.sort_by(|a, b| a.2.cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
+        results
+            .into_iter()
+            .map(|(_, node, rtt)| (node, rtt))
+            .collect()
+    }
+
+    /// Selects the lowest-RTT relay node from `relay_nodes`.
+    pub async fn select_fastest_relay_node(
+        relay_nodes: &[RelayNodeConfig],
+        probe_timeout: Duration,
+    ) -> Option<(RelayNodeConfig, Duration)> {
+        Self::rank_relay_nodes_by_rtt(relay_nodes, probe_timeout)
+            .await
+            .into_iter()
+            .next()
+    }
+
+    /// Runs dual-port STUN NAT type, IPv6, & NAT-PMP reflexive candidate discovery against the configured cluster.
     pub async fn probe_cluster_nat(
         cluster: Option<&ServerClusterConfig>,
         device_id: &str,
     ) -> Result<NatDiagnosticReport, ClientError> {
-        let sock = HybridSessionTransport::bind_any_ipv4(0)?;
+        let sock = HybridSessionTransport::bind_dual_stack_any()?;
         let local_port = sock.local_addr()?.port();
 
         if let Some(cfg) = cluster {
@@ -332,10 +587,10 @@ impl ClientSession {
     }
 
     /// Full async cluster session lifecycle:
-    /// 1. Dual-port STUN NAT probe
+    /// 1. Dual-stack socket + Dual-port STUN + NAT-PMP probe (+ parallel Multi-Relay RTT ranking if `relay_nodes.len() > 1`)
     /// 2. Signaling Register & ConnectRequest -> PunchCoordinate (or PeerOffline)
-    /// 3. 5-tier Happy Eyeballs hole punch + Relay hot-standby race + background zero-drop promotion
-    /// 4. E2EE Authenticate + ClientCodecCapabilities + bidirectional media/cursor/audio/control loops
+    /// 3. 5-tier Happy Eyeballs authenticated hole punch + UDP/TCP-443 Relay hot-standby race + zero-drop background promotion
+    /// 4. E2EE Authenticate + ClientCodecCapabilities + strict asymmetric firewall media/cursor/audio/control loops
     pub async fn connect_via_cluster(
         cluster: &ServerClusterConfig,
         identity: &DeviceIdentity,
@@ -356,45 +611,66 @@ impl ClientSession {
             detail: format!("Probing NAT via {}", cluster.stun_primary),
         });
 
-        let udp_socket = Arc::new(HybridSessionTransport::bind_any_ipv4(0)?);
+        let udp_socket = Arc::new(HybridSessionTransport::bind_dual_stack_any()?);
         let local_port = udp_socket.local_addr()?.port();
 
-        let (local_nat, local_candidates) = if !cluster.stun_primary.trim().is_empty()
-            && !cluster.stun_secondary.trim().is_empty()
-        {
-            match (
-                Self::resolve_socket_addr(&cluster.stun_primary).await,
-                Self::resolve_socket_addr(&cluster.stun_secondary).await,
-            ) {
-                (Ok(p1), Ok(p2)) => probe_nat_and_reflexive_candidates(
-                    &udp_socket,
-                    p1,
-                    p2,
-                    local_device_id,
-                    Duration::from_millis(850),
-                )
-                .await
-                .unwrap_or_else(|_| {
-                    (
+        let nat_fut = async {
+            if !cluster.stun_primary.trim().is_empty() && !cluster.stun_secondary.trim().is_empty()
+            {
+                match (
+                    Self::resolve_socket_addr(&cluster.stun_primary).await,
+                    Self::resolve_socket_addr(&cluster.stun_secondary).await,
+                ) {
+                    (Ok(p1), Ok(p2)) => probe_nat_and_reflexive_candidates(
+                        &udp_socket,
+                        p1,
+                        p2,
+                        local_device_id,
+                        Duration::from_millis(850),
+                    )
+                    .await
+                    .unwrap_or_else(|_| {
+                        (
+                            NatType::PortRestrictedCone,
+                            discover_local_interface_candidates(local_port),
+                        )
+                    }),
+                    _ => (
                         NatType::PortRestrictedCone,
                         discover_local_interface_candidates(local_port),
-                    )
-                }),
-                _ => (
+                    ),
+                }
+            } else {
+                (
                     NatType::PortRestrictedCone,
                     discover_local_interface_candidates(local_port),
-                ),
+                )
             }
-        } else {
-            (
-                NatType::PortRestrictedCone,
-                discover_local_interface_candidates(local_port),
-            )
         };
+
+        let relay_rank_fut = async {
+            if cluster.relay_nodes.len() > 1 {
+                Self::rank_relay_nodes_by_rtt(&cluster.relay_nodes, Duration::from_millis(150))
+                    .await
+            } else {
+                cluster
+                    .relay_nodes
+                    .first()
+                    .cloned()
+                    .map(|n| vec![(n, Duration::ZERO)])
+                    .unwrap_or_default()
+            }
+        };
+
+        let ((local_nat, local_candidates), ranked_relays) =
+            tokio::join!(nat_fut, relay_rank_fut);
 
         callbacks.emit_ui(UiEvent::ConnectionStateChanged {
             state: SessionConnectionState::Signaling,
-            detail: format!("Connecting to signaling server {}", cluster.signaling_endpoint),
+            detail: format!(
+                "Connecting to signaling server {}",
+                cluster.signaling_endpoint
+            ),
         });
 
         let mut sig_stream = timeout(
@@ -403,6 +679,22 @@ impl ClientSession {
         )
         .await
         .map_err(|_| ClientError::Signaling("signaling connect timeout".into()))??;
+
+        // ALL ROADS ENCRYPTED: a cluster deployment must carry a cluster access key so signaling
+        // (identities, candidates, host MACs, relay tokens) is never cleartext and the server is
+        // authenticated by that shared secret. Unkeyed signaling is an explicit legacy opt-in.
+        if cluster
+            .cluster_access_key
+            .as_deref()
+            .is_none_or(|k| k.trim().is_empty())
+            && std::env::var_os("PRISMADESK_ALLOW_UNKEYED_SIGNALING").is_none()
+        {
+            return Err(ClientError::Signaling(
+                "refusing unkeyed signaling: configure a cluster access key on both the server and \
+                 this client (or set PRISMADESK_ALLOW_UNKEYED_SIGNALING=1 for a legacy deployment)"
+                    .into(),
+            ));
+        }
 
         let register_msg = SignalingMessage::Register {
             device_id: local_device_id.to_string(),
@@ -414,11 +706,22 @@ impl ClientSession {
             candidates: local_candidates.clone(),
             host_mac_addrs: Vec::new(),
         };
-        write_signaling_frame(&mut sig_stream, &register_msg).await?;
+        write_signaling_frame_auto(
+            &mut sig_stream,
+            &register_msg,
+            cluster.cluster_access_key.as_deref(),
+        )
+        .await?;
 
-        match timeout(Duration::from_secs(5), read_signaling_frame(&mut sig_stream))
-            .await
-            .map_err(|_| ClientError::Signaling("RegisterAck timeout".into()))??
+        match timeout(
+            Duration::from_secs(5),
+            read_maybe_encrypted_signaling_frame(
+                &mut sig_stream,
+                cluster.cluster_access_key.as_deref(),
+            ),
+        )
+        .await
+        .map_err(|_| ClientError::Signaling("RegisterAck timeout".into()))??
         {
             SignalingMessage::RegisterAck { ok: true, .. } => {}
             SignalingMessage::RegisterAck {
@@ -435,19 +738,32 @@ impl ClientSession {
             }
         }
 
+        let prefer_relay =
+            opts.prefer_relay_standby || matches!(local_nat, NatType::UdpBlocked);
         let connect_req = SignalingMessage::ConnectRequest {
             requester_id: local_device_id.to_string(),
             target_device_id: opts.target_device_id.clone(),
             requester_pubkey: identity.public_bytes(),
             requester_nat: local_nat,
             requester_candidates: local_candidates,
-            prefer_relay_standby: opts.prefer_relay_standby,
+            prefer_relay_standby: prefer_relay,
         };
-        write_signaling_frame(&mut sig_stream, &connect_req).await?;
+        write_signaling_frame_auto(
+            &mut sig_stream,
+            &connect_req,
+            cluster.cluster_access_key.as_deref(),
+        )
+        .await?;
 
-        let coord = match timeout(Duration::from_secs(6), read_signaling_frame(&mut sig_stream))
-            .await
-            .map_err(|_| ClientError::Signaling("PunchCoordinate timeout".into()))??
+        let coord = match timeout(
+            Duration::from_secs(6),
+            read_maybe_encrypted_signaling_frame(
+                &mut sig_stream,
+                cluster.cluster_access_key.as_deref(),
+            ),
+        )
+        .await
+        .map_err(|_| ClientError::Signaling("PunchCoordinate timeout".into()))??
         {
             SignalingMessage::PunchCoordinate {
                 session_id,
@@ -496,8 +812,24 @@ impl ClientSession {
             peer_pubkey,
             peer_nat,
             peer_candidates,
-            relay_ticket,
+            mut relay_ticket,
         ) = coord;
+
+        // Enrich relay ticket with fastest probed RelayNodeConfig TLS-443 endpoint if omitted by signaling
+        if let Some(ref mut ticket) = relay_ticket {
+            if ticket.relay_tls_addr.is_none() {
+                for (node, _) in &ranked_relays {
+                    if let Some(tls_ep) =
+                        node.tls443_endpoint.as_deref().filter(|s| !s.trim().is_empty())
+                    {
+                        if let Ok(addr) = Self::resolve_socket_addr(tls_ep).await {
+                            ticket.relay_tls_addr = Some(addr);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
 
         callbacks.emit_ui(UiEvent::ConnectionStateChanged {
             state: SessionConnectionState::HolePunching,
@@ -520,6 +852,7 @@ impl ClientSession {
             cipher,
             punch_token,
         ));
+        transport.set_local_nat(local_nat);
 
         let active_path = transport
             .start_punch_and_relay_race(
@@ -547,11 +880,17 @@ impl ClientSession {
         )
         .await?;
 
-        // If started on Relay hot-standby, continue low-rate background hole-punch attempts for zero-drop promotion!
-        if active_path.is_relayed && !peer_candidates.is_empty() {
+        // If started on UDP Relay hot-standby, continue low-rate background hole-punch probes
+        // using `send_punch_probes_only` (NEVER calling `recv_from`, so `inbound_task` receives
+        // `PeerPunchPongAuth` and promotes to Direct P2P with 0 dropped video/control packets!).
+        if active_path.is_relayed
+            && local_nat != NatType::UdpBlocked
+            && !peer_candidates.is_empty()
+        {
             let bg_transport = Arc::clone(&session.transport);
             let bg_running = Arc::clone(&session.running);
             let bg_candidates = peer_candidates;
+            let bg_device_id = local_device_id.to_string();
             let bg_handle = tokio::spawn(async move {
                 for _ in 0..8 {
                     if !bg_running.load(Ordering::Relaxed) {
@@ -563,15 +902,14 @@ impl ClientSession {
                         }
                     }
                     let _ = bg_transport
-                        .start_punch_and_relay_race(
+                        .send_punch_probes_only(
+                            &bg_device_id,
+                            punch_token,
                             peer_nat,
                             &bg_candidates,
-                            None,
-                            1,
-                            Duration::from_millis(120),
                         )
                         .await;
-                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    tokio::time::sleep(Duration::from_millis(500)).await;
                 }
             });
             session.tasks.lock().push(bg_handle);
@@ -581,6 +919,9 @@ impl ClientSession {
     }
 
     /// Direct LAN IP connection mode without requiring any signaling or STUN server.
+    /// Attempts an ephemeral forward-secret X25519 handshake (`ChannelKind::Handshake`) first so
+    /// Direct-LAN sessions are forward-secret even with an empty password, falling back cleanly if
+    /// connecting to a legacy pre-handshake peer.
     pub async fn connect_direct_lan(
         identity: &DeviceIdentity,
         local_device_id: &str,
@@ -593,21 +934,49 @@ impl ClientSession {
             detail: format!("Direct LAN connect to {}", opts.host_addr),
         });
 
-        let udp_socket = Arc::new(HybridSessionTransport::bind_any_ipv4(0)?);
-        let cipher = if let Some(host_pk) = opts.host_pubkey_x25519 {
-            Arc::new(SessionCipher::from_ecdh(
-                identity,
-                &host_pk,
-                opts.session_id,
-                true,
-            )?)
-        } else {
-            let psk = Self::hash_password_proof(&opts.password, opts.session_id);
-            Arc::new(SessionCipher::from_shared_secret(
-                &psk,
-                opts.session_id,
-                true,
-            )?)
+        let udp_socket = Arc::new(HybridSessionTransport::bind_dual_stack_any()?);
+        let cipher = match perform_client_ephemeral_handshake(
+            &udp_socket,
+            opts.host_addr,
+            opts.session_id,
+            Some(&opts.password),
+            opts.host_pubkey_x25519.as_ref(),
+            Duration::from_millis(160),
+        )
+        .await
+        {
+            Ok((eph_cipher, _host_id_pk)) => Arc::new(eph_cipher),
+            Err(NetError::Crypto(e)) => return Err(ClientError::Net(NetError::Crypto(e))),
+            Err(other) => {
+                // NO SILENT CRYPTO DOWNGRADE: an on-path attacker who drops `HostHello` must not be
+                // able to force a static-ECDH or password-PSK session. Legacy peers without the
+                // forward-secret handshake are only accepted behind an explicit opt-in.
+                if std::env::var_os("PRISMADESK_ALLOW_INSECURE_LAN_FALLBACK").is_none() {
+                    return Err(ClientError::Net(NetError::Crypto(format!(
+                        "forward-secret LAN handshake failed ({other}); refusing insecure fallback \
+                         (set PRISMADESK_ALLOW_INSECURE_LAN_FALLBACK=1 only for legacy pre-handshake peers)"
+                    ))));
+                }
+                tracing::warn!(
+                    error = %other,
+                    "forward-secret LAN handshake failed; falling back to legacy key derivation (explicitly allowed)"
+                );
+                if let Some(host_pk) = opts.host_pubkey_x25519 {
+                    Arc::new(SessionCipher::from_ecdh(
+                        identity,
+                        &host_pk,
+                        opts.session_id,
+                        true,
+                    )?)
+                } else {
+                    let psk = Self::hash_password_proof(&opts.password, opts.session_id);
+                    Arc::new(SessionCipher::from_shared_secret(
+                        &psk,
+                        opts.session_id,
+                        true,
+                    )?)
+                }
+            }
         };
 
         let transport = Arc::new(HybridSessionTransport::new(
@@ -632,6 +1001,36 @@ impl ClientSession {
             opts.password,
             opts.view_mode,
             opts.capabilities,
+            seamless,
+            callbacks,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn from_established_transport(
+        transport: Arc<HybridSessionTransport>,
+        session_id: u64,
+        target_device_id: String,
+        local_device_id: String,
+        local_nat: NatType,
+        initial_path: ActivePathState,
+        password: String,
+        view_mode: SessionViewMode,
+        capabilities: ClientCodecCapabilitiesSpec,
+        seamless: Arc<SeamlessStateStore>,
+        callbacks: SessionCallbacks,
+    ) -> Result<Arc<Self>, ClientError> {
+        Self::finalize_session(
+            transport,
+            session_id,
+            target_device_id,
+            local_device_id,
+            local_nat,
+            initial_path,
+            password,
+            view_mode,
+            capabilities,
             seamless,
             callbacks,
         )
@@ -666,6 +1065,11 @@ impl ClientSession {
 
         let stats = Arc::new(RwLock::new(initial_stats));
         let topology = Arc::new(RwLock::new(None));
+        let clipboard_policy = Arc::new(RwLock::new(ClipboardPolicy::Bidirectional));
+        let pending_clipboard_pull = Arc::new(Mutex::new(None));
+        let rejected_reverse_commands = Arc::new(AtomicU64::new(0));
+        let rejected_clipboard_payloads = Arc::new(AtomicU64::new(0));
+        let media_sync_clock = Arc::new(RwLock::new(None));
         let running = Arc::new(AtomicBool::new(true));
         let (tx_cmd, mut rx_cmd) = mpsc::unbounded_channel::<OutboundSessionCmd>();
 
@@ -709,6 +1113,11 @@ impl ClientSession {
         let rx_stats = Arc::clone(&stats);
         let rx_seamless = Arc::clone(&seamless);
         let rx_topology = Arc::clone(&topology);
+        let rx_clip_policy = Arc::clone(&clipboard_policy);
+        let rx_clip_pull = Arc::clone(&pending_clipboard_pull);
+        let rx_rejected_rev = Arc::clone(&rejected_reverse_commands);
+        let rx_rejected_clip = Arc::clone(&rejected_clipboard_payloads);
+        let rx_sync_clock = Arc::clone(&media_sync_clock);
         let rx_callbacks = callbacks.clone();
         let rx_running = Arc::clone(&running);
         let rx_tx_cmd = tx_cmd.clone();
@@ -757,7 +1166,7 @@ impl ClientSession {
                     }
                     Ok(InboundMediaEvent::PathPromoted(new_path)) => {
                         info!(
-                            "Transport seamlessly promoted to {:?} ({})",
+                            "Transport seamlessly updated to {:?} ({})",
                             new_path.tier, new_path.remote_addr
                         );
                         {
@@ -785,6 +1194,11 @@ impl ClientSession {
                             &rx_stats,
                             &rx_seamless,
                             &rx_topology,
+                            &rx_clip_policy,
+                            &rx_clip_pull,
+                            &rx_rejected_rev,
+                            &rx_rejected_clip,
+                            &rx_sync_clock,
                             &rx_callbacks,
                         );
                     }
@@ -794,8 +1208,6 @@ impl ClientSession {
                         }
                     }
                 }
-                // Drain video bursts swiftly out of the kernel UDP socket buffer while still
-                // yielding periodically so outbound/control tasks on the same worker stay responsive.
                 burst_count = burst_count.wrapping_add(1);
                 if burst_count >= 64 {
                     burst_count = 0;
@@ -807,6 +1219,7 @@ impl ClientSession {
         // Periodic NACK/RFI timeout watcher, RTT ping, and HUD telemetry broadcaster
         let tick_demuxer = Arc::clone(&demuxer);
         let tick_stats = Arc::clone(&stats);
+        let tick_rejected_rev = Arc::clone(&rejected_reverse_commands);
         let tick_callbacks = callbacks.clone();
         let tick_running = Arc::clone(&running);
         let tick_tx_cmd = tx_cmd.clone();
@@ -850,6 +1263,7 @@ impl ClientSession {
                             st.rfi_sent = vid.rfi_sent;
                             st.host_encode_ms = vid.last_host_encode_us as f32 / 1000.0;
                             st.network_transit_ms = vid.last_network_transit_us as f32 / 1000.0;
+                            st.rejected_reverse_commands = tick_rejected_rev.load(Ordering::Relaxed);
                             st.clone()
                         };
                         tick_callbacks.emit_ui(UiEvent::StatsUpdated { stats: snapshot });
@@ -864,6 +1278,11 @@ impl ClientSession {
             stats,
             seamless,
             topology,
+            clipboard_policy,
+            pending_clipboard_pull,
+            rejected_reverse_commands,
+            rejected_clipboard_payloads,
+            media_sync_clock,
             callbacks,
             tx_cmd,
             running,
@@ -873,14 +1292,32 @@ impl ClientSession {
         Ok(session)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn handle_inbound_control(
         msg: ControlMessage,
         demuxer: &Arc<Mutex<MultiTrackVideoDemuxer>>,
         stats: &Arc<RwLock<SessionStats>>,
         seamless: &Arc<SeamlessStateStore>,
         topology: &Arc<RwLock<Option<DisplayTopology>>>,
+        clipboard_policy: &Arc<RwLock<ClipboardPolicy>>,
+        pending_clipboard_pull: &Arc<Mutex<Option<PendingClipboardPull>>>,
+        rejected_reverse_commands: &Arc<AtomicU64>,
+        rejected_clipboard_payloads: &Arc<AtomicU64>,
+        media_sync_clock: &Arc<RwLock<Option<(u64, u16, u32, u32)>>>,
         callbacks: &SessionCallbacks,
     ) {
+        // STRICT ASYMMETRIC PROTOCOL FIREWALL:
+        // Block any Client -> Host-only control command sent in reverse by a malicious/compromised Host!
+        if !msg.is_host_to_client_allowed() {
+            let count = rejected_reverse_commands.fetch_add(1, Ordering::Relaxed) + 1;
+            stats.write().rejected_reverse_commands = count;
+            warn!(
+                rejected_reverse_commands = count,
+                "SECURITY FIREWALL: rejected forbidden reverse Host -> Client command"
+            );
+            return;
+        }
+
         match msg {
             ControlMessage::AuthResult {
                 accepted,
@@ -922,9 +1359,28 @@ impl ClientSession {
                 }
                 demuxer.lock().configure_track(cfg);
             }
+            ControlMessage::RemoveVideoTrack { track_id } => {
+                demuxer.lock().remove_track(track_id);
+            }
             ControlMessage::DisplayTopologyChanged(topo) => {
                 *topology.write() = Some(topo.clone());
                 callbacks.emit_ui(UiEvent::DisplayTopologyChanged { topology: topo });
+            }
+            ControlMessage::PrivacyModeStatus {
+                active,
+                curtain_monitors,
+                physical_input_blocked,
+                local_speakers_muted,
+            } => {
+                if let Some(ref mut topo) = *topology.write() {
+                    topo.privacy_blank_screen = active;
+                }
+                callbacks.emit_ui(UiEvent::PrivacyModeChanged {
+                    active,
+                    curtain_monitors,
+                    physical_input_blocked,
+                    local_speakers_muted,
+                });
             }
             ControlMessage::SeamlessEvent(ev) => {
                 let notifications = seamless.apply_event(ev);
@@ -932,11 +1388,130 @@ impl ClientSession {
                     callbacks.emit_ui(UiEvent::Seamless { notification });
                 }
             }
+            ControlMessage::ClipboardOffer {
+                sequence,
+                formats,
+                byte_len,
+            } => {
+                let policy = *clipboard_policy.read();
+                if matches!(
+                    policy,
+                    ClipboardPolicy::Disabled | ClipboardPolicy::ClientToHostOnly
+                ) || (byte_len as usize) > MAX_CLIPBOARD_PAYLOAD_BYTES
+                {
+                    return;
+                }
+                callbacks.emit_ui(UiEvent::ClipboardOffered {
+                    sequence,
+                    formats,
+                    byte_len,
+                });
+            }
             ControlMessage::Clipboard(payload) => {
-                callbacks.emit_ui(UiEvent::ClipboardReceived { payload });
+                let policy = *clipboard_policy.read();
+                match policy {
+                    ClipboardPolicy::Disabled | ClipboardPolicy::ClientToHostOnly => {
+                        rejected_clipboard_payloads.fetch_add(1, Ordering::Relaxed);
+                        warn!(
+                            ?policy,
+                            "SECURITY FIREWALL: dropped unsolicited Host -> Client clipboard payload"
+                        );
+                        return;
+                    }
+                    ClipboardPolicy::ExplicitPullFromHost => {
+                        let mut permit_guard = pending_clipboard_pull.lock();
+                        let valid_permit = match *permit_guard {
+                            Some(permit)
+                                if Instant::now() <= permit.expires_at
+                                    && clipboard_matches_requested_format(
+                                        &payload,
+                                        permit.format,
+                                    ) =>
+                            {
+                                true
+                            }
+                            _ => false,
+                        };
+                        if !valid_permit {
+                            rejected_clipboard_payloads.fetch_add(1, Ordering::Relaxed);
+                            warn!(
+                                "SECURITY FIREWALL: dropped unsolicited Host -> Client clipboard without explicit pull permit"
+                            );
+                            return;
+                        }
+                        // One-shot permit consumed upon receipt!
+                        *permit_guard = None;
+                    }
+                    ClipboardPolicy::Bidirectional => {}
+                }
+
+                let Some(clean_payload) = sanitize_clipboard_payload(payload) else {
+                    rejected_clipboard_payloads.fetch_add(1, Ordering::Relaxed);
+                    warn!(
+                        "SECURITY FIREWALL: dropped oversized or path-traversal Host -> Client clipboard payload"
+                    );
+                    return;
+                };
+                callbacks.emit_ui(UiEvent::ClipboardReceived {
+                    payload: clean_payload,
+                });
+            }
+            ControlMessage::MediaSyncClock {
+                host_monotonic_us,
+                track_id,
+                video_frame_id,
+                audio_sequence,
+            } => {
+                *media_sync_clock.write() =
+                    Some((host_monotonic_us, track_id, video_frame_id, audio_sequence));
             }
             _ => {}
         }
+    }
+
+    pub fn transport(&self) -> &Arc<HybridSessionTransport> {
+        &self.transport
+    }
+
+    pub fn set_clipboard_policy(&self, policy: ClipboardPolicy) {
+        *self.clipboard_policy.write() = policy;
+        if policy != ClipboardPolicy::ExplicitPullFromHost {
+            *self.pending_clipboard_pull.lock() = None;
+        }
+    }
+
+    pub fn clipboard_policy(&self) -> ClipboardPolicy {
+        *self.clipboard_policy.read()
+    }
+
+    /// Grants a one-shot explicit pull permit (`15s` window) and sends `ControlMessage::ClipboardRequest` to the Host.
+    pub fn request_remote_clipboard(&self, format: ClipboardFormatKind) -> Result<(), ClientError> {
+        let policy = *self.clipboard_policy.read();
+        if matches!(
+            policy,
+            ClipboardPolicy::Disabled | ClipboardPolicy::ClientToHostOnly
+        ) {
+            return Err(ClientError::Config(
+                "remote clipboard pull is disabled by current ClipboardPolicy".into(),
+            ));
+        }
+        *self.pending_clipboard_pull.lock() = Some(PendingClipboardPull {
+            format,
+            expires_at: Instant::now() + EXPLICIT_CLIPBOARD_PULL_TTL,
+        });
+        self.send_control(ControlMessage::ClipboardRequest { format })
+    }
+
+    pub fn rejected_reverse_command_count(&self) -> u64 {
+        self.rejected_reverse_commands.load(Ordering::Relaxed)
+    }
+
+    pub fn rejected_clipboard_count(&self) -> u64 {
+        self.rejected_clipboard_payloads.load(Ordering::Relaxed)
+    }
+
+    pub fn latest_media_sync_clock(&self) -> Option<(u64, u16, u32, u32)> {
+        *self.media_sync_clock.read()
     }
 
     pub fn send_control(&self, msg: ControlMessage) -> Result<(), ClientError> {
@@ -972,7 +1547,36 @@ impl ClientSession {
     }
 
     pub fn send_clipboard(&self, payload: ClipboardPayload) -> Result<(), ClientError> {
-        self.send_control(ControlMessage::Clipboard(payload))
+        if *self.clipboard_policy.read() == ClipboardPolicy::Disabled {
+            return Err(ClientError::Config(
+                "clipboard synchronization is disabled by ClipboardPolicy".into(),
+            ));
+        }
+        let clean = sanitize_clipboard_payload(payload).ok_or_else(|| {
+            ClientError::Config("clipboard payload exceeds 8 MiB or contains unsafe paths".into())
+        })?;
+        self.send_control(ControlMessage::Clipboard(clean))
+    }
+
+    pub fn send_audio_config(
+        &self,
+        enabled: bool,
+        codec: AudioCodec,
+        sample_rate_hz: u32,
+        channels: u8,
+    ) -> Result<(), ClientError> {
+        self.send_control(ControlMessage::AudioConfig {
+            enabled,
+            codec,
+            sample_rate_hz,
+            channels,
+        })
+    }
+
+    pub fn request_keyframe(&self, track_id: u16) -> Result<(), ClientError> {
+        self.send_control(ControlMessage::VideoFeedback(
+            VideoFeedback::RequestKeyframe { track_id },
+        ))
     }
 
     pub fn switch_view_mode(&self, mode: SessionViewMode) -> Result<(), ClientError> {
@@ -998,6 +1602,10 @@ impl ClientSession {
 
     pub fn track_config(&self, track_id: u16) -> Option<prismadesk_proto::VideoTrackConfig> {
         self.demuxer.lock().track_config(track_id)
+    }
+
+    pub fn active_track_ids(&self) -> Vec<u16> {
+        self.demuxer.lock().active_track_ids()
     }
 
     pub fn seamless_store(&self) -> &Arc<SeamlessStateStore> {

@@ -2,7 +2,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket as StdUdpSocket
 use std::time::Duration;
 
 use bytes::BytesMut;
-use rand::Rng;
+use rand::{Rng, RngCore};
 use tokio::net::UdpSocket;
 use tokio::time::timeout;
 
@@ -11,7 +11,190 @@ use prismadesk_proto::{
     decode_bincode, encode_bincode,
 };
 
-use crate::NetError;
+use crate::{NetError, normalize_socket_addr, send_udp_dual_stack};
+
+/// Default NAT-PMP / PCP router port (RFC 6886 / RFC 6887).
+pub const NAT_PMP_PORT: u16 = 5351;
+/// Hard timeout for local gateway NAT-PMP / PCP probe so non-NAT-PMP networks never stall.
+pub const NAT_PMP_PROBE_TIMEOUT: Duration = Duration::from_millis(120);
+
+fn discover_preferred_lan_ipv4() -> Option<Ipv4Addr> {
+    let probe4 = StdUdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    probe4.connect(("198.51.100.1", 80)).ok()?;
+    match probe4.local_addr().ok()?.ip() {
+        IpAddr::V4(v4) if !v4.is_loopback() && !v4.is_unspecified() => Some(v4),
+        _ => None,
+    }
+}
+
+fn infer_default_gateways(local_ip: Ipv4Addr) -> Vec<Ipv4Addr> {
+    let oct = local_ip.octets();
+    let is_private_or_cgnat = local_ip.is_private() || (oct[0] == 100 && (64..=127).contains(&oct[1]));
+    if !is_private_or_cgnat {
+        return Vec::new();
+    }
+    let mut gateways = Vec::with_capacity(2);
+    let gw1 = Ipv4Addr::new(oct[0], oct[1], oct[2], 1);
+    if gw1 != local_ip {
+        gateways.push(gw1);
+    }
+    let gw254 = Ipv4Addr::new(oct[0], oct[1], oct[2], 254);
+    if gw254 != local_ip && !gateways.contains(&gw254) {
+        gateways.push(gw254);
+    }
+    gateways
+}
+
+/// Probes a specific NAT-PMP / PCP gateway (`gateway_addr`, typically `<router_ip>:5351`) to map
+/// `internal_port` (UDP) and discover a `TransportTier::UpnpMapped` public candidate within `probe_timeout`.
+pub async fn probe_nat_pmp_gateway(
+    gateway_addr: SocketAddr,
+    local_client_ip: Option<Ipv4Addr>,
+    internal_port: u16,
+    lifetime_secs: u32,
+    probe_timeout: Duration,
+) -> Result<Option<EndpointCandidate>, NetError> {
+    if internal_port == 0 {
+        return Ok(None);
+    }
+    let bounded_timeout = probe_timeout.min(NAT_PMP_PROBE_TIMEOUT).max(Duration::from_millis(15));
+    let bind_addr: SocketAddr = if gateway_addr.is_ipv6() {
+        (Ipv6Addr::UNSPECIFIED, 0).into()
+    } else {
+        (Ipv4Addr::UNSPECIFIED, 0).into()
+    };
+    let sock = UdpSocket::bind(bind_addr).await?;
+
+    // 1. Send RFC 6886 NAT-PMP External Address Request (opcode 0) + UDP Map Request (opcode 1)
+    let ext_addr_req = [0u8, 0u8];
+    let mut udp_map_req = [0u8; 12];
+    udp_map_req[0] = 0; // version 0 (NAT-PMP)
+    udp_map_req[1] = 1; // opcode 1 (Map UDP)
+    udp_map_req[4..6].copy_from_slice(&internal_port.to_be_bytes());
+    udp_map_req[6..8].copy_from_slice(&internal_port.to_be_bytes());
+    udp_map_req[8..12].copy_from_slice(&lifetime_secs.to_be_bytes());
+
+    let _ = sock.send_to(&ext_addr_req, gateway_addr).await;
+    let _ = sock.send_to(&udp_map_req, gateway_addr).await;
+
+    let mut pcp_nonce = [0u8; 12];
+    rand::thread_rng().fill_bytes(&mut pcp_nonce);
+    let mut sent_pcp_fallback = false;
+
+    let mut ext_ip: Option<IpAddr> = None;
+    let mut ext_port: Option<u16> = None;
+    let mut buf = [0u8; 256];
+    let deadline = tokio::time::Instant::now() + bounded_timeout;
+
+    while tokio::time::Instant::now() < deadline {
+        if let (Some(ip), Some(port)) = (ext_ip, ext_port) {
+            return Ok(Some(EndpointCandidate {
+                tier: TransportTier::UpnpMapped,
+                addr: SocketAddr::new(ip, port),
+                priority: 850,
+            }));
+        }
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let Ok(Ok((n, from))) = timeout(rem, sock.recv_from(&mut buf)).await else {
+            break;
+        };
+        if normalize_socket_addr(from).ip() != normalize_socket_addr(gateway_addr).ip() {
+            continue;
+        }
+        let pkt = &buf[..n];
+
+        // Check if gateway requested PCP v2 (NAT-PMP UNSUPP_VERSION result_code == 1)
+        if n >= 4 && !sent_pcp_fallback {
+            let result_code = u16::from_be_bytes([pkt[2], pkt[3]]);
+            if result_code == 1 {
+                sent_pcp_fallback = true;
+                let client_v4 = local_client_ip.unwrap_or(Ipv4Addr::UNSPECIFIED);
+                let mut pcp_req = [0u8; 60];
+                pcp_req[0] = 2; // PCP v2
+                pcp_req[1] = 1; // MAP opcode
+                pcp_req[4..8].copy_from_slice(&lifetime_secs.to_be_bytes());
+                pcp_req[8..24].copy_from_slice(&client_v4.to_ipv6_mapped().octets());
+                pcp_req[24..36].copy_from_slice(&pcp_nonce);
+                pcp_req[36] = 17; // UDP
+                pcp_req[40..42].copy_from_slice(&internal_port.to_be_bytes());
+                pcp_req[42..44].copy_from_slice(&internal_port.to_be_bytes());
+                pcp_req[44..60].copy_from_slice(&Ipv4Addr::UNSPECIFIED.to_ipv6_mapped().octets());
+                let _ = sock.send_to(&pcp_req, gateway_addr).await;
+                continue;
+            }
+        }
+
+        // Parse NAT-PMP External Address Response (12 bytes, version 0, opcode 128)
+        if n >= 12 && pkt[0] == 0 && pkt[1] == 128 && u16::from_be_bytes([pkt[2], pkt[3]]) == 0 {
+            let v4 = Ipv4Addr::new(pkt[8], pkt[9], pkt[10], pkt[11]);
+            if !v4.is_unspecified() && !v4.is_loopback() {
+                ext_ip = Some(IpAddr::V4(v4));
+            }
+        }
+        // Parse NAT-PMP UDP Mapping Response (16 bytes, version 0, opcode 129)
+        else if n >= 16 && pkt[0] == 0 && pkt[1] == 129 && u16::from_be_bytes([pkt[2], pkt[3]]) == 0
+        {
+            let resp_internal = u16::from_be_bytes([pkt[8], pkt[9]]);
+            let mapped_port = u16::from_be_bytes([pkt[10], pkt[11]]);
+            let mapped_lifetime = u32::from_be_bytes([pkt[12], pkt[13], pkt[14], pkt[15]]);
+            if resp_internal == internal_port && mapped_port > 0 && mapped_lifetime > 0 {
+                ext_port = Some(mapped_port);
+            }
+        }
+        // Parse RFC 6887 PCP v2 MAP Response (60 bytes, version 2, opcode 0x81, result 0)
+        else if n >= 60 && pkt[0] == 2 && pkt[1] == 0x81 && pkt[3] == 0 {
+            if pkt[24..36] == pcp_nonce && u16::from_be_bytes([pkt[40], pkt[41]]) == internal_port {
+                let mapped_port = u16::from_be_bytes([pkt[42], pkt[43]]);
+                let mut raw_ip = [0u8; 16];
+                raw_ip.copy_from_slice(&pkt[44..60]);
+                let v6 = Ipv6Addr::from(raw_ip);
+                let ip = match v6.to_ipv4_mapped() {
+                    Some(v4) if !v4.is_unspecified() && !v4.is_loopback() => Some(IpAddr::V4(v4)),
+                    None if !v6.is_unspecified() && !v6.is_loopback() => Some(IpAddr::V6(v6)),
+                    _ => None,
+                };
+                if let Some(valid_ip) = ip {
+                    if mapped_port > 0 {
+                        return Ok(Some(EndpointCandidate {
+                            tier: TransportTier::UpnpMapped,
+                            addr: SocketAddr::new(valid_ip, mapped_port),
+                            priority: 850,
+                        }));
+                    }
+                }
+            }
+        }
+    }
+
+    if let (Some(ip), Some(port)) = (ext_ip, ext_port) {
+        return Ok(Some(EndpointCandidate {
+            tier: TransportTier::UpnpMapped,
+            addr: SocketAddr::new(ip, port),
+            priority: 850,
+        }));
+    }
+
+    Ok(None)
+}
+
+/// Best-effort bounded (`<= 120ms`) NAT-PMP / PCP discovery against the inferred default LAN gateway.
+pub async fn try_discover_nat_pmp_candidate(
+    internal_port: u16,
+    probe_timeout: Duration,
+) -> Option<EndpointCandidate> {
+    let local_ip = discover_preferred_lan_ipv4()?;
+    let gateways = infer_default_gateways(local_ip);
+    let budget = probe_timeout.min(NAT_PMP_PROBE_TIMEOUT);
+    for gw in gateways {
+        let gw_addr = SocketAddr::new(IpAddr::V4(gw), NAT_PMP_PORT);
+        if let Ok(Some(cand)) =
+            probe_nat_pmp_gateway(gw_addr, Some(local_ip), internal_port, 3600, budget).await
+        {
+            return Some(cand);
+        }
+    }
+    None
+}
 
 /// Discovers local LAN IPv4 (`TransportTier::LanDirect`) and Global Unicast IPv6 (`TransportTier::Ipv6Direct`)
 /// candidates without external Tailscale/VPN dependencies.
@@ -19,18 +202,12 @@ pub fn discover_local_interface_candidates(local_bound_port: u16) -> Vec<Endpoin
     let mut candidates = Vec::new();
 
     // Probe outbound routing table for preferred LAN IPv4 address (no packets actually transmitted on UDP connect)
-    if let Ok(probe4) = StdUdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)) {
-        if probe4.connect(("198.51.100.1", 80)).is_ok() {
-            if let Ok(local_addr) = probe4.local_addr() {
-                if !local_addr.ip().is_loopback() && !local_addr.ip().is_unspecified() {
-                    candidates.push(EndpointCandidate {
-                        tier: TransportTier::LanDirect,
-                        addr: SocketAddr::new(local_addr.ip(), local_bound_port),
-                        priority: 1000,
-                    });
-                }
-            }
-        }
+    if let Some(v4) = discover_preferred_lan_ipv4() {
+        candidates.push(EndpointCandidate {
+            tier: TransportTier::LanDirect,
+            addr: SocketAddr::new(IpAddr::V4(v4), local_bound_port),
+            priority: 1000,
+        });
     }
 
     // Probe outbound routing table for Global Unicast IPv6 address (critical for bypassing carrier IPv4 CGNAT!)
@@ -74,8 +251,8 @@ pub fn decode_stun_datagram(raw: &[u8]) -> Result<StunProbeMessage, NetError> {
     Ok(decode_bincode(&raw[WireHeader::LEN..])?)
 }
 
-/// Performs Dual-Port STUN probing on the caller's exact P2P `UdpSocket` against `prismadesk-serverd`
-/// (`stun_primary` e.g. `:21117` and `stun_secondary` e.g. `:21118`).
+/// Performs Dual-Port STUN probing (with up to 3 automatic retries on UDP packet loss) AND
+/// concurrent bounded (`<=120ms`) NAT-PMP / PCP router mapping discovery on the caller's P2P `UdpSocket`.
 /// Accurately distinguishes OpenInternet, Cone NAT, and Symmetric NAT (including exact `port_stride` delta!).
 pub async fn probe_nat_and_reflexive_candidates(
     socket: &UdpSocket,
@@ -87,8 +264,10 @@ pub async fn probe_nat_and_reflexive_candidates(
     let local_port = socket.local_addr()?.port();
     let mut candidates = discover_local_interface_candidates(local_port);
 
-    let tx1: u64 = rand::thread_rng().r#gen();
-    let tx2: u64 = rand::thread_rng().r#gen();
+    let (tx1, tx2): (u64, u64) = {
+        let mut rng = rand::thread_rng();
+        (rng.r#gen(), rng.r#gen())
+    };
 
     let pkt1 = encode_stun_datagram(&StunProbeMessage::BindingRequest {
         transaction_id: tx1,
@@ -99,33 +278,70 @@ pub async fn probe_nat_and_reflexive_candidates(
         device_id: device_id.to_string(),
     })?;
 
-    let _ = socket.send_to(&pkt1, stun_primary).await;
-    let _ = socket.send_to(&pkt2, stun_secondary).await;
+    let stun_fut = async {
+        let mut mapped1: Option<SocketAddr> = None;
+        let mut mapped2: Option<SocketAddr> = None;
+        let mut buf = [0u8; 1500];
 
-    let mut mapped1: Option<SocketAddr> = None;
-    let mut mapped2: Option<SocketAddr> = None;
-    let mut buf = [0u8; 1500];
+        let max_attempts = 3usize;
+        let retry_interval = (probe_timeout / max_attempts as u32)
+            .min(Duration::from_millis(250))
+            .max(Duration::from_millis(15));
+        let overall_deadline = tokio::time::Instant::now() + probe_timeout;
 
-    let deadline = tokio::time::Instant::now() + probe_timeout;
-    while (mapped1.is_none() || mapped2.is_none()) && tokio::time::Instant::now() < deadline {
-        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
-        match timeout(rem, socket.recv_from(&mut buf)).await {
-            Ok(Ok((n, _from))) => {
-                if let Ok(StunProbeMessage::BindingResponse {
-                    transaction_id,
-                    mapped_addr,
-                    ..
-                }) = decode_stun_datagram(&buf[..n])
-                {
-                    if transaction_id == tx1 {
-                        mapped1 = Some(mapped_addr);
-                    } else if transaction_id == tx2 {
-                        mapped2 = Some(mapped_addr);
+        for attempt in 0..max_attempts {
+            if mapped1.is_some() && mapped2.is_some() {
+                break;
+            }
+            if tokio::time::Instant::now() >= overall_deadline {
+                break;
+            }
+            if mapped1.is_none() {
+                let _ = send_udp_dual_stack(socket, &pkt1, stun_primary).await;
+            }
+            if mapped2.is_none() {
+                let _ = send_udp_dual_stack(socket, &pkt2, stun_secondary).await;
+            }
+
+            let attempt_deadline = if attempt + 1 == max_attempts {
+                overall_deadline
+            } else {
+                (tokio::time::Instant::now() + retry_interval).min(overall_deadline)
+            };
+
+            while (mapped1.is_none() || mapped2.is_none())
+                && tokio::time::Instant::now() < attempt_deadline
+            {
+                let rem = attempt_deadline.saturating_duration_since(tokio::time::Instant::now());
+                match timeout(rem, socket.recv_from(&mut buf)).await {
+                    Ok(Ok((n, _from))) => {
+                        if let Ok(StunProbeMessage::BindingResponse {
+                            transaction_id,
+                            mapped_addr,
+                            ..
+                        }) = decode_stun_datagram(&buf[..n])
+                        {
+                            let clean_addr = normalize_socket_addr(mapped_addr);
+                            if transaction_id == tx1 {
+                                mapped1 = Some(clean_addr);
+                            } else if transaction_id == tx2 {
+                                mapped2 = Some(clean_addr);
+                            }
+                        }
                     }
+                    _ => break,
                 }
             }
-            _ => break,
         }
+        (mapped1, mapped2)
+    };
+
+    let pmp_budget = probe_timeout.min(NAT_PMP_PROBE_TIMEOUT);
+    let ((mapped1, mapped2), nat_pmp_cand) =
+        tokio::join!(stun_fut, try_discover_nat_pmp_candidate(local_port, pmp_budget));
+
+    if let Some(upnp_cand) = nat_pmp_cand {
+        candidates.push(upnp_cand);
     }
 
     let nat_type = match (mapped1, mapped2) {
@@ -139,7 +355,9 @@ pub async fn probe_nat_and_reflexive_candidates(
             NatType::PortRestrictedCone
         }
         (Some(m1), Some(m2)) => {
-            let matches_local = candidates.iter().any(|c| c.addr == m1);
+            let matches_local = candidates
+                .iter()
+                .any(|c| c.tier == TransportTier::LanDirect && c.addr == m1);
             candidates.push(EndpointCandidate {
                 tier: TransportTier::Ipv4HolePunch,
                 addr: m1,
@@ -159,7 +377,7 @@ pub async fn probe_nat_and_reflexive_candidates(
     };
 
     candidates.sort_by(|a, b| b.priority.cmp(&a.priority));
-    candidates.dedup_by(|a, b| a.addr == b.addr);
+    candidates.dedup_by(|a, b| a.addr == b.addr && a.tier == b.tier);
     Ok((nat_type, candidates))
 }
 

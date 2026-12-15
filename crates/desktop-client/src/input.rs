@@ -1,8 +1,11 @@
-//! Local mouse / keyboard events -> `InputEvent` for the remote machine.
+//! Local mouse / keyboard events -> `InputEvent` for the remote machine, plus [`HeldInputTracker`]
+//! fail-safe zero-stuck-key tracking across focus loss, capture release, and display switches.
 //!
 //! Keys are sent as Windows virtual-key code plus PS/2 set-1 scancode, which is what
 //! `prismadesk-host` injects with `SendInput`; the macOS host maps the same pair to macOS key
 //! codes. Text produced by an input method goes through `UnicodeText` instead of key presses.
+
+use std::collections::BTreeMap;
 
 use egui::{Event, ImeEvent, Key, PointerButton, Pos2, Rect};
 use prismadesk_proto::{InputEvent, MouseButton};
@@ -27,7 +30,151 @@ impl PointerTracker {
     }
 }
 
-/// Maps an egui key to `(virtual-key, PS/2 scancode, extended)`.
+/// Tracks every depressed `(scancode, vk_code, is_extended)` keyboard key and
+/// `(surface_id, MouseButton)` emitted to a remote session so focus loss, operator hotkeys, or
+/// session mode switches can atomically release all held inputs without leaving stuck modifiers.
+#[derive(Debug, Default, Clone)]
+pub struct HeldInputTracker {
+    /// Keyed by `(scancode, is_extended)` -> `vk_code`.
+    held_keys: BTreeMap<(u16, bool), u16>,
+    /// Depressed `(surface_id, MouseButton)` pairs in press order.
+    held_buttons: Vec<(u64, MouseButton)>,
+}
+
+impl HeldInputTracker {
+    #[allow(dead_code)]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Observes one outgoing [`InputEvent`] and updates held key/button state.
+    pub fn observe(&mut self, event: &InputEvent) {
+        match *event {
+            InputEvent::KeyboardKey {
+                scancode,
+                vk_code,
+                pressed: true,
+                is_extended,
+            } => {
+                self.held_keys.insert((scancode, is_extended), vk_code);
+            }
+            InputEvent::KeyboardKey {
+                scancode,
+                vk_code,
+                pressed: false,
+                is_extended,
+            } => {
+                if self.held_keys.remove(&(scancode, is_extended)).is_none() && vk_code != 0 {
+                    self.held_keys.retain(|_, &mut v| v != vk_code);
+                }
+            }
+            InputEvent::MouseButton {
+                surface_id,
+                button,
+                pressed: true,
+            } => {
+                if !self.held_buttons.contains(&(surface_id, button)) {
+                    self.held_buttons.push((surface_id, button));
+                }
+            }
+            InputEvent::MouseButton {
+                surface_id,
+                button,
+                pressed: false,
+            } => {
+                self.held_buttons
+                    .retain(|&(sid, btn)| !(sid == surface_id && btn == button));
+            }
+            InputEvent::ReleaseAllKeys => {
+                self.held_keys.clear();
+                self.held_buttons.clear();
+            }
+            _ => {}
+        }
+    }
+
+    /// Observes a slice of outgoing [`InputEvent`]s.
+    #[allow(dead_code)]
+    pub fn observe_batch(&mut self, events: &[InputEvent]) {
+        for ev in events {
+            self.observe(ev);
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn held_key_count(&self) -> usize {
+        self.held_keys.len()
+    }
+
+    #[allow(dead_code)]
+    pub fn held_button_count(&self) -> usize {
+        self.held_buttons.len()
+    }
+
+    #[allow(dead_code)]
+    pub fn is_empty(&self) -> bool {
+        self.held_keys.is_empty() && self.held_buttons.is_empty()
+    }
+
+    /// Drains all currently held mouse buttons and keyboard keys (releasing non-modifier keys
+    /// before modifier keys `Shift/Ctrl/Alt/Win`), followed by [`InputEvent::ReleaseAllKeys`].
+    #[allow(dead_code)]
+    pub fn release_all(&mut self) -> Vec<InputEvent> {
+        let mut out =
+            Vec::with_capacity(self.held_buttons.len() + self.held_keys.len() + 1);
+
+        for (surface_id, button) in self.held_buttons.drain(..) {
+            out.push(InputEvent::MouseButton {
+                surface_id,
+                button,
+                pressed: false,
+            });
+        }
+
+        let mut keys: Vec<((u16, bool), u16)> = std::mem::take(&mut self.held_keys)
+            .into_iter()
+            .collect();
+        // Release regular keys first (0), then Shift/Alt/Ctrl/Win modifiers last (1) so releasing
+        // a chord never looks like an unintended bare key tap.
+        keys.sort_by_key(|&(_, vk)| u8::from(is_modifier_vk(vk)));
+
+        for ((scancode, is_extended), vk_code) in keys {
+            out.push(InputEvent::KeyboardKey {
+                scancode,
+                vk_code,
+                pressed: false,
+                is_extended,
+            });
+        }
+
+        out.push(InputEvent::ReleaseAllKeys);
+        out
+    }
+
+    /// Translates `egui` events via [`translate`] and automatically records every emitted event.
+    #[allow(dead_code)]
+    pub fn translate_tracked(
+        &mut self,
+        events: &[Event],
+        rect: Rect,
+        surface_id: u64,
+        tracker: &mut PointerTracker,
+    ) -> Vec<InputEvent> {
+        let out = translate(events, rect, surface_id, tracker);
+        self.observe_batch(&out);
+        out
+    }
+}
+
+#[inline]
+fn is_modifier_vk(vk: u16) -> bool {
+    matches!(
+        vk,
+        0x10..=0x12 | 0x5B | 0x5C | 0xA0..=0xA5
+    )
+}
+
+/// Maps an egui key to `(virtual-key, PS/2 set-1 scancode, extended)`.
 pub fn win32_key(key: Key) -> Option<WinKey> {
     use Key::*;
     let (vk, scancode, extended) = match key {
@@ -79,6 +226,19 @@ pub fn win32_key(key: Key) -> Option<WinKey> {
         F10 => (0x79, 0x44, false),
         F11 => (0x7A, 0x57, false),
         F12 => (0x7B, 0x58, false),
+        // Extended function keys F13..F24: VK 0x7C..=0x87, standard PC Set-1 scancodes 0x64..=0x6F.
+        F13 => (0x7C, 0x64, false),
+        F14 => (0x7D, 0x65, false),
+        F15 => (0x7E, 0x66, false),
+        F16 => (0x7F, 0x67, false),
+        F17 => (0x80, 0x68, false),
+        F18 => (0x81, 0x69, false),
+        F19 => (0x82, 0x6A, false),
+        F20 => (0x83, 0x6B, false),
+        F21 => (0x84, 0x6C, false),
+        F22 => (0x85, 0x6D, false),
+        F23 => (0x86, 0x6E, false),
+        F24 => (0x87, 0x6F, false),
         Escape => (0x1B, 0x01, false),
         Tab => (0x09, 0x0F, false),
         Backspace => (0x08, 0x0E, false),
@@ -113,6 +273,10 @@ pub fn win32_key(key: Key) -> Option<WinKey> {
         Plus => (0xBB, 0x0D, false),
         OpenCurlyBracket => (0xDB, 0x1A, false),
         CloseCurlyBracket => (0xDD, 0x1B, false),
+        // Dedicated Copy / Cut / Paste keys map to their standard physical C / X / V scancodes.
+        Copy => (0x43, 0x2E, false),
+        Cut => (0x58, 0x2D, false),
+        Paste => (0x56, 0x2F, false),
         ShiftLeft => (0xA0, 0x2A, false),
         ShiftRight => (0xA1, 0x36, false),
         ControlLeft => (0xA2, 0x1D, false),
@@ -122,13 +286,65 @@ pub fn win32_key(key: Key) -> Option<WinKey> {
         SuperLeft => (0x5B, 0x5B, true),
         SuperRight => (0x5C, 0x5C, true),
         CapsLock => (0x14, 0x3A, false),
-        NumLock => (0x90, 0x45, true),
+        // NumLock is non-extended PS/2 Set-1 0x45 (0xE0 0x45 is Pause/Break on PC hardware).
+        NumLock => (0x90, 0x45, false),
         ScrollLock => (0x91, 0x46, false),
         PrintScreen => (0x2C, 0x37, true),
         Menu => (0x5D, 0x5D, true),
         _ => return None,
     };
-    Some(WinKey { vk, scancode, extended })
+    Some(WinKey {
+        vk,
+        scancode,
+        extended,
+    })
+}
+
+/// Synthesizes a complete remote `Ctrl + <letter>` chord (`Ctrl down -> key down -> key up -> Ctrl up`).
+#[allow(dead_code)]
+pub fn ctrl_letter_chord(letter: Key) -> Option<[InputEvent; 4]> {
+    let win = win32_key(letter)?;
+    Some([
+        InputEvent::KeyboardKey {
+            scancode: 0x1D,
+            vk_code: 0xA2,
+            pressed: true,
+            is_extended: false,
+        },
+        InputEvent::KeyboardKey {
+            scancode: win.scancode,
+            vk_code: win.vk,
+            pressed: true,
+            is_extended: win.extended,
+        },
+        InputEvent::KeyboardKey {
+            scancode: win.scancode,
+            vk_code: win.vk,
+            pressed: false,
+            is_extended: win.extended,
+        },
+        InputEvent::KeyboardKey {
+            scancode: 0x1D,
+            vk_code: 0xA2,
+            pressed: false,
+            is_extended: false,
+        },
+    ])
+}
+
+#[allow(dead_code)]
+pub fn copy_chord_events() -> [InputEvent; 4] {
+    ctrl_letter_chord(Key::C).expect("Key::C mapped")
+}
+
+#[allow(dead_code)]
+pub fn cut_chord_events() -> [InputEvent; 4] {
+    ctrl_letter_chord(Key::X).expect("Key::X mapped")
+}
+
+#[allow(dead_code)]
+pub fn paste_chord_events() -> [InputEvent; 4] {
+    ctrl_letter_chord(Key::V).expect("Key::V mapped")
 }
 
 fn mouse_button(button: PointerButton) -> MouseButton {
@@ -143,8 +359,16 @@ fn mouse_button(button: PointerButton) -> MouseButton {
 
 fn normalized(rect: Rect, pos: Pos2) -> (f32, f32) {
     let size = rect.size();
-    let x = if size.x > 0.0 { (pos.x - rect.min.x) / size.x } else { 0.0 };
-    let y = if size.y > 0.0 { (pos.y - rect.min.y) / size.y } else { 0.0 };
+    let x = if size.x > 0.0 {
+        (pos.x - rect.min.x) / size.x
+    } else {
+        0.0
+    };
+    let y = if size.y > 0.0 {
+        (pos.y - rect.min.y) / size.y
+    } else {
+        0.0
+    };
     (x.clamp(0.0, 1.0), y.clamp(0.0, 1.0))
 }
 
@@ -152,7 +376,12 @@ fn normalized(rect: Rect, pos: Pos2) -> (f32, f32) {
 ///
 /// Pointer events outside `rect` are ignored so the surrounding UI stays usable; key events are
 /// converted wherever they happen, because the caller only passes them while input is captured.
-pub fn translate(events: &[Event], rect: Rect, surface_id: u64, tracker: &mut PointerTracker) -> Vec<InputEvent> {
+pub fn translate(
+    events: &[Event],
+    rect: Rect,
+    surface_id: u64,
+    tracker: &mut PointerTracker,
+) -> Vec<InputEvent> {
     let mut out = Vec::new();
     for event in events {
         match event {
@@ -240,18 +469,136 @@ mod tests {
     }
 
     #[test]
-    fn letters_digits_and_special_keys_have_distinct_scancodes() {
+    fn letters_digits_f13_to_f24_and_numlock_have_exact_scancodes() {
         let mut seen = std::collections::HashMap::new();
-        for key in [Key::A, Key::B, Key::Z, Key::Num0, Key::Num9, Key::F1, Key::F12, Key::Enter, Key::Space, Key::ArrowUp, Key::ShiftLeft, Key::ControlRight] {
+        for key in [
+            Key::A,
+            Key::B,
+            Key::Z,
+            Key::Num0,
+            Key::Num9,
+            Key::F1,
+            Key::F12,
+            Key::F13,
+            Key::F14,
+            Key::F15,
+            Key::F16,
+            Key::F17,
+            Key::F18,
+            Key::F19,
+            Key::F20,
+            Key::F21,
+            Key::F22,
+            Key::F23,
+            Key::F24,
+            Key::Enter,
+            Key::Space,
+            Key::ArrowUp,
+            Key::ShiftLeft,
+            Key::ControlRight,
+            Key::NumLock,
+        ] {
             let win = win32_key(key).expect("mapped");
             assert_ne!(win.scancode, 0, "{key:?}");
-            assert!(seen.insert(win.scancode, key).is_none(), "scancode {:#x} used twice", win.scancode);
+            assert!(
+                seen.insert((win.scancode, win.extended), key).is_none(),
+                "scancode ({:#x}, ext={}) used twice",
+                win.scancode,
+                win.extended
+            );
         }
         assert_eq!(win32_key(Key::A).unwrap().vk, 0x41);
         assert!(win32_key(Key::ArrowLeft).unwrap().extended);
         assert!(!win32_key(Key::ControlLeft).unwrap().extended);
         assert!(win32_key(Key::ControlRight).unwrap().extended);
-        assert!(win32_key(Key::F13).is_none());
+        assert_eq!(
+            win32_key(Key::F13),
+            Some(WinKey {
+                vk: 0x7C,
+                scancode: 0x64,
+                extended: false
+            })
+        );
+        assert_eq!(
+            win32_key(Key::F24),
+            Some(WinKey {
+                vk: 0x87,
+                scancode: 0x6F,
+                extended: false
+            })
+        );
+        assert_eq!(
+            win32_key(Key::NumLock),
+            Some(WinKey {
+                vk: 0x90,
+                scancode: 0x45,
+                extended: false
+            })
+        );
+        assert_eq!(win32_key(Key::Copy).unwrap().vk, 0x43);
+        assert_eq!(win32_key(Key::Cut).unwrap().vk, 0x58);
+        assert_eq!(win32_key(Key::Paste).unwrap().vk, 0x56);
+    }
+
+    #[test]
+    fn held_input_tracker_releases_ctrl_alt_shift_and_buttons_cleanly_on_release_all() {
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(200.0, 100.0));
+        let mut ptr = PointerTracker::default();
+        let mut held = HeldInputTracker::new();
+
+        let incoming = vec![
+            key_event(Key::ControlLeft, None, true),
+            key_event(Key::AltLeft, None, true),
+            key_event(Key::ShiftLeft, None, true),
+            key_event(Key::B, None, true),
+            Event::PointerButton {
+                pos: Pos2::new(50.0, 50.0),
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::default(),
+            },
+        ];
+
+        let translated = held.translate_tracked(&incoming, rect, 3, &mut ptr);
+        assert_eq!(translated.len(), 6); // 4 keys + move + button
+        assert_eq!(held.held_key_count(), 4);
+        assert_eq!(held.held_button_count(), 1);
+
+        let cleanup = held.release_all();
+        assert!(held.is_empty());
+        // Expected: MouseButton(Left, false), B(false), then modifiers (Shift, Ctrl, Alt), then ReleaseAllKeys!
+        assert_eq!(
+            cleanup.first(),
+            Some(&InputEvent::MouseButton {
+                surface_id: 3,
+                button: MouseButton::Left,
+                pressed: false,
+            })
+        );
+        // Second event should release non-modifier 'B' before modifiers
+        assert_eq!(
+            cleanup.get(1),
+            Some(&InputEvent::KeyboardKey {
+                scancode: 0x30,
+                vk_code: 0x42,
+                pressed: false,
+                is_extended: false,
+            })
+        );
+        for mod_vk in [0xA0u16, 0xA2u16, 0xA4u16] {
+            assert!(
+                cleanup.iter().any(|ev| matches!(
+                    ev,
+                    InputEvent::KeyboardKey {
+                        vk_code,
+                        pressed: false,
+                        ..
+                    } if *vk_code == mod_vk
+                )),
+                "missing modifier release for vk={mod_vk:#x} in {cleanup:?}"
+            );
+        }
+        assert_eq!(cleanup.last(), Some(&InputEvent::ReleaseAllKeys));
     }
 
     #[test]
@@ -324,7 +671,9 @@ mod tests {
                     pressed: false,
                     is_extended: false
                 },
-                InputEvent::UnicodeText { text: "你好".into() },
+                InputEvent::UnicodeText {
+                    text: "你好".into()
+                },
             ]
         );
     }

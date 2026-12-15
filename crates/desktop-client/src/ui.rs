@@ -1,24 +1,42 @@
-//! Desktop window: device list, settings and the remote-desktop view.
+//! Desktop operator cockpit: LAN/WAN device discovery, asymmetric security controls,
+//! multi-session remote desktop tabs, simultaneous 4× 4K @ 160Hz Multi-Screen Wall,
+//! and simultaneous multi-host input broadcast.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::mpsc as std_mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use parking_lot::Mutex;
-use prismadesk_client_core::{ClientSession, SessionConnectionState, UiEvent};
+use prismadesk_client_core::{SessionConnectionState, UiEvent};
 use prismadesk_net::DeviceIdentity;
-use prismadesk_proto::{DEFAULT_LAN_DISCOVERY_PORT, ServerClusterConfig, SessionViewMode};
+use prismadesk_proto::{
+    AudioCodec, ClientDisplaySpec, ClipboardFormatKind, ClipboardPayload, ClipboardPolicy,
+    ControlMessage, DEFAULT_LAN_DISCOVERY_PORT, HostPowerCommand, InputEvent, ServerClusterConfig,
+    SessionViewMode, TransportTier, VirtualDisplayCommand,
+};
 use tokio::sync::mpsc;
 use tracing::warn;
 
-use crate::config::{self, AppConfig, ManualPeer, ServerSettings};
-use crate::decode::{Decoder, find_ffmpeg};
+use crate::audio_out::{AudioPlayer, AvSyncClock};
+use crate::config::{
+    self, AppConfig, MAX_SUPPORTED_BITRATE_KBPS, MAX_SUPPORTED_FPS, MIN_SUPPORTED_BITRATE_KBPS,
+    MIN_SUPPORTED_FPS, ManualPeer, RoleMode, ServerSettings, generate_random_password,
+};
+use crate::decode::find_ffmpeg;
 use crate::discovery::{Beacon, DiscoveredPeer, Discovery};
 use crate::host::{HostAgent, HostStatus, backend_factory, settings_from_config};
-use crate::input::{self, PointerTracker};
-use crate::viewer::{self, ConnectRequest, RemoteCursorSlot, Route, ViewerSinks};
+use crate::hotkey_grab::{GrabbedEvent, OperatorHotkeyAction, SystemChordGrabber};
+use crate::input::{self, HeldInputTracker, PointerTracker};
+use crate::satellite_win::{
+    SatelliteCursorBitmap, SatelliteCursorUpdate, SatelliteInputEvent, SatelliteWindowManager,
+};
+use crate::viewer::{
+    self, ConnectRequest, MultiTrackSink, RemoteCursorSlot, Route, ViewerSession, ViewerSinks,
+    all_non_sandbox_display_ids,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Page {
@@ -28,11 +46,54 @@ enum Page {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ScaleMode {
-    /// Fit inside the available panel while preserving aspect ratio and snapping to Retina pixels.
+pub enum ScaleMode {
+    /// Fit inside the available tile/panel while preserving aspect ratio and snapping to Retina pixels.
     FitWindow,
     /// Map 1 remote pixel to 1 physical Retina pixel when it fits inside the panel.
     PixelExact1To1,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MonitorLayoutMode {
+    /// Simultaneous Multi-Monitor Wall: renders all active remote displays live at once
+    /// (1 screen = full panel, 2 = 2×1 side-by-side, 3–4 = 2×2 4K cockpit wall, 5+ = grid).
+    AllScreensWall,
+    /// Focuses a single remote display `display_id` at `FitWindow` or `PixelExact1To1`.
+    SingleDisplay(u32),
+}
+
+/// Geometry input for placing one remote screen tile in the Multi-Screen Wall.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WallTileSpec {
+    pub track_id: u16,
+    pub display_id: u32,
+    pub desktop_x: i32,
+    pub desktop_y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub refresh_hz: u16,
+}
+
+/// Computed screen rectangle for one remote monitor tile inside the Multi-Screen Wall.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WallTilePlacement {
+    pub index: usize,
+    pub track_id: u16,
+    pub display_id: u32,
+    pub cell_rect: egui::Rect,
+    pub image_rect: egui::Rect,
+    pub width: u32,
+    pub height: u32,
+    pub refresh_hz: u16,
+}
+
+/// Quick-send system chords supported from the remote toolbar and broadcast mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SystemChord {
+    AltTab,
+    WindowsKey,
+    CtrlShiftEsc,
+    WinShowDesktop,
 }
 
 struct Notice {
@@ -41,40 +102,44 @@ struct Notice {
     at: Instant,
 }
 
-/// An active remote-control session as the UI sees it.
+/// One active remote-control session inside the multi-session operator cockpit.
 struct Viewer {
-    session: Arc<ClientSession>,
-    decoder: Decoder,
-    events: Arc<Mutex<Vec<UiEvent>>>,
-    active_track: Arc<AtomicU16>,
-    ignored_track: Arc<AtomicU16>,
-    cursor_slot: Arc<RemoteCursorSlot>,
+    remote: ViewerSession,
     cursor_texture: Option<(u64, egui::TextureHandle)>,
     label: String,
     route: String,
-    texture: Option<egui::TextureHandle>,
-    last_tex_options: Option<egui::TextureOptions>,
-    frame_size: (u32, u32),
+    /// Per-track live GPU textures (`mipmap_mode: None` for zero-stall 4K @ 160Hz uploads).
+    track_textures: BTreeMap<u16, egui::TextureHandle>,
+    track_sizes: BTreeMap<u16, (u32, u32)>,
+    /// Latest rendered `(display_id, image_rect)` per `track_id`, used for exact multi-screen pointer hit-testing.
+    track_rects: BTreeMap<u16, (u32, egui::Rect)>,
+    layout_mode: MonitorLayoutMode,
     scale_mode: ScaleMode,
-    /// Where the remote picture was drawn last frame; input is mapped against it.
-    image_rect: Option<egui::Rect>,
-    /// Keyboard and pointer are forwarded to the remote machine.
+    /// Keyboard and pointer inside remote screen tiles are forwarded to the remote host(s).
     captured: bool,
     pointer: PointerTracker,
-    /// Display id of the remote picture; pointer coordinates are normalized to it.
+    held_inputs: HeldInputTracker,
+    /// Low-latency WASAPI / virtual audio renderer + adaptive `AvSyncClock` (`< 15ms` A/V lock).
+    audio_player: AudioPlayer,
+    /// Native Win32 D3D11 Flip-Model (`FLIP_DISCARD` + `ALLOW_TEARING`) per-monitor 4K 160Hz+ windows.
+    satellites: SatelliteWindowManager,
+    satellites_rx: std_mpsc::Receiver<SatelliteInputEvent>,
+    satellites_open: bool,
+    last_cursor_seq_sent: (u64, i32, i32, u64, bool),
+    /// Display `surface_id` most recently targeted by the pointer.
     surface_id: u64,
-    selected_display: Option<u32>,
+    last_topology_display_count: usize,
+    privacy_mode_active: bool,
+    audio_enabled: bool,
+    clipboard_policy: ClipboardPolicy,
+    allow_next_clipboard_pull: bool,
+    last_clipboard_chars: Option<usize>,
     last_frame_at: Option<Instant>,
 }
 
 enum WorkerEvent {
     Connected {
-        session: Arc<ClientSession>,
-        decoder: Decoder,
-        events: Arc<Mutex<Vec<UiEvent>>>,
-        active_track: Arc<AtomicU16>,
-        ignored_track: Arc<AtomicU16>,
-        cursor_slot: Arc<RemoteCursorSlot>,
+        remote: ViewerSession,
         label: String,
         route: String,
     },
@@ -94,7 +159,12 @@ pub struct DesktopApp {
     discovery: Option<Discovery>,
     peers: Vec<DiscoveredPeer>,
     last_refresh: Option<Instant>,
-    viewer: Option<Viewer>,
+    /// Multi-session cockpit: supports 1 or multiple simultaneous remote host sessions.
+    sessions: Vec<Viewer>,
+    active_session_idx: usize,
+    /// Simultaneous Broadcast Mode (`Ctrl+Alt+Shift+B`): dispatches keyboard, chords, IME, and
+    /// clipboard paste across ALL connected sessions in parallel.
+    broadcast_input: bool,
     connecting: Option<String>,
     notice: Option<Notice>,
     page: Page,
@@ -103,6 +173,12 @@ pub struct DesktopApp {
     new_peer: ManualPeer,
     /// Password used for outgoing connections; empty = this machine's own password.
     connect_password: String,
+    /// Last text copied/pasted locally (fallback when OS clipboard read is unavailable).
+    last_local_clipboard: String,
+    /// Low-level `WH_KEYBOARD_LL` system chord grabber (`Alt+Tab`, `Win+*`, operator chords).
+    chord_grabber: Option<SystemChordGrabber>,
+    #[cfg(windows)]
+    os_clipboard: prismadesk_host::clipboard_win::WinClipboardManager,
     /// True on Windows when `PrismaDeskService` (Session-0 unattended console host) is active.
     windows_service_running: bool,
 }
@@ -134,10 +210,12 @@ impl DesktopApp {
             runtime.spawn(async move {
                 while let Some((request, live_cfg)) = cmd_rx.recv().await {
                     let ffmpeg = find_ffmpeg(&live_cfg.ffmpeg);
-                    let (frames_tx, frames_rx) = std_mpsc::channel();
+                    let repaint_ctx = ctx.clone();
+                    let repaint_cb: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                        repaint_ctx.request_repaint();
+                    });
+                    let tracks = MultiTrackSink::new(ffmpeg, Some(repaint_cb));
                     let events = Arc::new(Mutex::new(Vec::new()));
-                    let active_track = Arc::new(AtomicU16::new(u16::MAX));
-                    let ignored_track = Arc::new(AtomicU16::new(u16::MAX));
                     let cursor_ctx = ctx.clone();
                     let cursor_slot = RemoteCursorSlot::new(Some(Box::new(move || {
                         cursor_ctx.request_repaint();
@@ -149,35 +227,18 @@ impl DesktopApp {
                         &identity,
                         request,
                         ViewerSinks {
-                            frames: frames_tx,
-                            events: Arc::clone(&events),
-                            active_track: Arc::clone(&active_track),
-                            ignored_track: Arc::clone(&ignored_track),
-                            cursor: Some(Arc::clone(&cursor_slot)),
+                            tracks,
+                            events,
+                            cursor: Some(cursor_slot),
                         },
                     )
                     .await;
                     let event = match result {
-                        Ok(session) => {
-                            let repaint_ctx = ctx.clone();
-                            let kf_cb = viewer::keyframe_requester(&session);
-                            let decoder = Decoder::spawn_with_recovery(
-                                frames_rx,
-                                ffmpeg,
-                                Some(Box::new(move || repaint_ctx.request_repaint())),
-                                Some(kf_cb),
-                            );
-                            WorkerEvent::Connected {
-                                session,
-                                decoder,
-                                events,
-                                active_track,
-                                ignored_track,
-                                cursor_slot,
-                                label,
-                                route,
-                            }
-                        }
+                        Ok(remote) => WorkerEvent::Connected {
+                            remote,
+                            label,
+                            route,
+                        },
                         Err(err) => WorkerEvent::Failed(err),
                     };
                     let _ = evt_tx.send(event);
@@ -198,7 +259,9 @@ impl DesktopApp {
             discovery: None,
             peers: Vec::new(),
             last_refresh: None,
-            viewer: None,
+            sessions: Vec::new(),
+            active_session_idx: 0,
+            broadcast_input: false,
             connecting: None,
             notice: None,
             page: Page::Devices,
@@ -210,6 +273,10 @@ impl DesktopApp {
                 signaling: String::new(),
             },
             connect_password: String::new(),
+            last_local_clipboard: String::new(),
+            chord_grabber: SystemChordGrabber::start().ok(),
+            #[cfg(windows)]
+            os_clipboard: prismadesk_host::clipboard_win::WinClipboardManager::new(),
             windows_service_running: false,
         };
         app.start_services();
@@ -223,7 +290,7 @@ impl DesktopApp {
     fn connect_target(&mut self, target: &str) {
         match viewer::route_for(&self.cfg, target) {
             Ok(route) => {
-                let password = self.cfg.password.clone();
+                let password = self.outgoing_password();
                 self.start_connect(ConnectRequest {
                     route,
                     password,
@@ -234,7 +301,8 @@ impl DesktopApp {
         }
     }
 
-    /// (Re)starts the host side and LAN discovery from the current configuration.
+    /// (Re)starts the host side (only if explicitly opted into `HostOrPeer`) and LAN discovery.
+    /// In `ControllerOnly` mode, zero inbound ports are opened and LAN discovery runs passively.
     fn start_services(&mut self) {
         if let Some(agent) = self.agent.take() {
             agent.stop();
@@ -254,6 +322,7 @@ impl DesktopApp {
             self.windows_service_running = false;
         }
 
+        let allow_incoming = self.cfg.is_hosting_enabled();
         let cluster = self.cfg.server.to_cluster();
         if !self.windows_service_running {
             self.agent = Some(HostAgent::start(
@@ -261,7 +330,7 @@ impl DesktopApp {
                 Arc::new(settings_from_config(&self.cfg)),
                 cluster.clone(),
                 self.identity.clone(),
-                self.cfg.allow_incoming,
+                allow_incoming,
                 self.cfg.direct_port,
                 Arc::clone(&self.host_status),
                 backend_factory(self.cfg.ffmpeg.clone()),
@@ -271,12 +340,16 @@ impl DesktopApp {
         let mut beacon = Beacon::new(self.cfg.device_id.clone(), self.cfg.device_name.clone());
         beacon.has_password = !self.cfg.password.is_empty();
         beacon.signaling = cluster.map(|c| c.signaling_endpoint);
-        beacon.direct_port = if self.cfg.allow_incoming {
+        beacon.direct_port = if allow_incoming {
             self.cfg.direct_port
         } else {
             0
         };
-        match Discovery::start(beacon, DEFAULT_LAN_DISCOVERY_PORT) {
+        beacon.public_key_x25519 = allow_incoming.then(|| self.identity.public_bytes());
+
+        // Passive discovery (`announce = false`) in ControllerOnly mode; active announce only when hosting!
+        let announce = allow_incoming && !self.windows_service_running;
+        match Discovery::start_with_mode(beacon, DEFAULT_LAN_DISCOVERY_PORT, announce) {
             Ok(discovery) => self.discovery = Some(discovery),
             Err(err) => {
                 if !self.windows_service_running {
@@ -314,6 +387,7 @@ impl DesktopApp {
             Route::Lan {
                 addr,
                 host_device_id: peer.beacon.device_id.clone(),
+                host_pubkey_x25519: peer.beacon.public_key_x25519,
             }
         } else if let Some(cluster) = self.cluster_for(peer.beacon.signaling.as_deref()) {
             Route::Cluster {
@@ -368,9 +442,10 @@ impl DesktopApp {
     }
 
     fn start_connect(&mut self, request: ConnectRequest) {
-        if self.viewer.is_some() || self.connecting.is_some() {
+        if self.connecting.is_some() {
             return;
         }
+        self.release_captured_modifiers();
         self.connecting = Some(request.label.clone());
         if self.cmd_tx.send((request, self.cfg.clone())).is_err() {
             self.connecting = None;
@@ -378,52 +453,309 @@ impl DesktopApp {
         }
     }
 
-    fn disconnect(&mut self) {
-        if let Some(viewer) = self.viewer.take() {
-            viewer.session.disconnect();
-            drop(viewer);
+    /// Releases all depressed modifier keys + held buttons + `InputEvent::ReleaseAllKeys` BEFORE
+    /// uncapturing so `Ctrl` / `Alt` / `Shift` / `Win` NEVER stick on any remote host.
+    fn release_captured_modifiers(&mut self) {
+        if let Some(grabber) = &self.chord_grabber {
+            grabber.set_grab_enabled(false);
         }
+        for viewer in &mut self.sessions {
+            let mut held_batch = viewer.held_inputs.release_all();
+            let mut should_release = viewer.captured || self.broadcast_input || held_batch.len() > 1;
+            let session = Arc::clone(&viewer.remote.session);
+            uncapture_with_release(&mut should_release, |mod_batch| {
+                let mut out = std::mem::take(&mut held_batch);
+                out.extend(mod_batch);
+                let _ = session.send_input_batch(out);
+            });
+            viewer.captured = false;
+        }
+    }
+
+    fn disconnect_session(&mut self, idx: usize) {
+        if idx >= self.sessions.len() {
+            return;
+        }
+        let mut viewer = self.sessions.remove(idx);
+        let session = Arc::clone(&viewer.remote.session);
+        uncapture_with_release(&mut viewer.captured, |batch| {
+            let _ = session.send_input_batch(batch);
+        });
+        viewer.remote.session.disconnect();
+        drop(viewer);
+
+        if self.sessions.is_empty() {
+            self.active_session_idx = 0;
+            if self.page == Page::Remote {
+                self.page = Page::Devices;
+            }
+        } else if self.active_session_idx >= self.sessions.len() {
+            self.active_session_idx = self.sessions.len() - 1;
+        }
+    }
+
+    fn disconnect_all(&mut self) {
+        self.release_captured_modifiers();
+        for viewer in self.sessions.drain(..) {
+            viewer.remote.session.disconnect();
+        }
+        self.active_session_idx = 0;
         if self.page == Page::Remote {
             self.page = Page::Devices;
         }
     }
 
-    /// Drains worker results, refreshes peers and keeps the remote picture current.
+    /// Sends a control message to the active session, or broadcasts across ALL connected sessions
+    /// when `self.broadcast_input` is active.
+    fn send_target_control(&self, msg: ControlMessage) {
+        if self.broadcast_input {
+            for v in &self.sessions {
+                let _ = v.remote.session.send_control(msg.clone());
+            }
+        } else if let Some(v) = self.sessions.get(self.active_session_idx) {
+            let _ = v.remote.session.send_control(msg);
+        }
+    }
+
+    /// Dispatches a system chord or power command across the active session (or all sessions in Broadcast Mode).
+    fn trigger_system_chord(&self, chord: SystemChord) {
+        let batch = build_system_chord_events(chord);
+        self.send_target_control(ControlMessage::InputBatch(batch));
+    }
+
+    fn push_local_clipboard_to_targets(&mut self) {
+        let policy = self
+            .sessions
+            .get(self.active_session_idx)
+            .map_or(self.cfg.clipboard_policy, |v| v.clipboard_policy);
+        if policy == ClipboardPolicy::Disabled {
+            self.notify("当前剪贴板策略为 Off，已阻止发送剪贴板", true);
+            return;
+        }
+        #[cfg(windows)]
+        let payload_opt = self
+            .os_clipboard
+            .read_format(ClipboardFormatKind::ImagePng)
+            .ok()
+            .flatten()
+            .or_else(|| {
+                self.os_clipboard
+                    .read_format(ClipboardFormatKind::PlainText)
+                    .ok()
+                    .flatten()
+            })
+            .or_else(|| {
+                self.os_clipboard
+                    .read_format(ClipboardFormatKind::Html)
+                    .ok()
+                    .flatten()
+            });
+        #[cfg(not(windows))]
+        let payload_opt: Option<ClipboardPayload> = None;
+
+        let payload = match payload_opt {
+            Some(p) => p,
+            None => {
+                let text =
+                    read_os_clipboard_text().unwrap_or_else(|| self.last_local_clipboard.clone());
+                if text.is_empty() {
+                    self.notify("本地剪贴板当前没有可发送的内容", true);
+                    return;
+                }
+                self.last_local_clipboard = text.clone();
+                ClipboardPayload::PlainText(text)
+            }
+        };
+        if let ClipboardPayload::PlainText(ref text) = payload {
+            self.last_local_clipboard = text.clone();
+        }
+        let count = if self.broadcast_input {
+            self.sessions.len()
+        } else {
+            1
+        };
+        self.send_target_control(ControlMessage::Clipboard(payload));
+        self.notify(format!("已推送本地剪贴板到 {count} 台远端主机"), false);
+    }
+
+    fn toggle_active_satellite_windows(&mut self) {
+        let Some(viewer) = self.sessions.get_mut(self.active_session_idx) else {
+            return;
+        };
+        if viewer.satellites_open {
+            for (_tid, _meta, slot) in viewer.remote.tracks.track_snapshots() {
+                slot.set_rgba_sink(None);
+            }
+            viewer.satellites.close_all();
+            viewer.satellites_open = false;
+            self.notify("已关闭原生多屏独立窗口，恢复主控舱内嵌同显", false);
+        } else {
+            let Some(topo) = viewer.remote.session.topology() else {
+                self.notify("尚未收到远端多屏拓扑，请稍候重试", true);
+                return;
+            };
+            let mut displays: Vec<_> = topo
+                .displays
+                .into_iter()
+                .filter(|d| !d.is_seamless_sandbox)
+                .collect();
+            displays.sort_by_key(|d| (d.desktop_y, d.desktop_x, d.display_id));
+            let snapshots = viewer.remote.tracks.track_snapshots();
+            let sess = Arc::clone(&viewer.remote.session);
+            if let Err(err) = viewer.satellites.sync_topology(
+                &displays,
+                |did| {
+                    snapshots
+                        .iter()
+                        .find(|(tid, _, _)| {
+                            sess.track_config(*tid)
+                                .is_some_and(|c| c.target_id == u64::from(did))
+                        })
+                        .map_or(did as u16, |(tid, _, _)| *tid)
+                },
+                false,
+            ) {
+                self.notify(format!("开启原生 D3D11 多屏窗口失败：{err}"), true);
+                return;
+            }
+            for (tid, _meta, slot) in &snapshots {
+                let did = sess
+                    .track_config(*tid)
+                    .map_or(u32::from(*tid), |c| c.target_id as u32);
+                slot.set_rgba_sink(viewer.satellites.make_frame_sink(did));
+            }
+            viewer.satellites_open = true;
+            self.notify(
+                format!(
+                    "已弹出 {} 个原生 D3D11 Flip-Model (ALLOW_TEARING) 独立显示器窗口（F11 切换无边框 1:1 全屏）",
+                    displays.len()
+                ),
+                false,
+            );
+        }
+    }
+
+    fn match_client_native_resolution(&mut self) {
+        let ppp = self.ctx.pixels_per_point().max(1.0);
+        let screen = self.ctx.input(|i| i.content_rect());
+        let phys_w = (((screen.width() * ppp).round() as u32) & !1).clamp(640, 7680);
+        let phys_h = (((screen.height() * ppp).round() as u32) & !1).clamp(480, 4320);
+        let hz = self.cfg.max_fps.clamp(24, 360);
+        let dpi_scale_percent = ((ppp * 100.0).round() as u16).clamp(100, 400);
+        let cmd = VirtualDisplayCommand::MatchClientDisplays {
+            specs: vec![ClientDisplaySpec {
+                display_index: 0,
+                width: phys_w,
+                height: phys_h,
+                refresh_hz: hz,
+                dpi_scale_percent,
+            }],
+            restore_on_disconnect: true,
+        };
+        self.send_target_control(ControlMessage::VirtualDisplay(cmd));
+        self.notify(
+            format!("已请求远端匹配本机原生规格：{phys_w}×{phys_h} @{hz}Hz ({dpi_scale_percent}% DPI)"),
+            false,
+        );
+    }
+
+    /// Drains worker results, refreshes peers and keeps every active remote session & track current.
     fn poll(&mut self) {
         while let Ok(event) = self.evt_rx.try_recv() {
             self.connecting = None;
             match event {
                 WorkerEvent::Connected {
-                    session,
-                    decoder,
-                    events,
-                    active_track,
-                    ignored_track,
-                    cursor_slot,
+                    remote,
                     label,
                     route,
                 } => {
-                    self.viewer = Some(Viewer {
-                        session,
-                        decoder,
-                        events,
-                        active_track,
-                        ignored_track,
-                        cursor_slot,
+                    let initial_layout = if self.cfg.multi_screen_all_at_once {
+                        MonitorLayoutMode::AllScreensWall
+                    } else {
+                        let primary_id = remote
+                            .session
+                            .topology()
+                            .and_then(|t| {
+                                t.displays
+                                    .iter()
+                                    .find(|d| d.is_primary)
+                                    .or_else(|| t.displays.first())
+                                    .map(|d| d.display_id)
+                            })
+                            .unwrap_or(0);
+                        MonitorLayoutMode::SingleDisplay(primary_id)
+                    };
+                    let initial_disp_count = remote
+                        .session
+                        .topology()
+                        .map_or(0, |t| all_non_sandbox_display_ids(&t).len());
+                    let primary_surface = remote
+                        .session
+                        .topology()
+                        .and_then(|t| {
+                            t.displays
+                                .iter()
+                                .find(|d| d.is_primary)
+                                .or_else(|| t.displays.first())
+                                .map(|d| d.display_id as u64)
+                        })
+                        .unwrap_or(0);
+
+                    if self.cfg.match_client_resolution {
+                        let ppp = self.ctx.pixels_per_point().max(1.0);
+                        let screen = self.ctx.input(|i| i.content_rect());
+                        let phys_w = (((screen.width() * ppp).round() as u32) & !1).clamp(640, 7680);
+                        let phys_h =
+                            (((screen.height() * ppp).round() as u32) & !1).clamp(480, 4320);
+                        let _ = remote.session.send_virtual_display(
+                            VirtualDisplayCommand::MatchClientDisplays {
+                                specs: vec![ClientDisplaySpec {
+                                    display_index: 0,
+                                    width: phys_w,
+                                    height: phys_h,
+                                    refresh_hz: self.cfg.max_fps.clamp(24, 360),
+                                    dpi_scale_percent: ((ppp * 100.0).round() as u16)
+                                        .clamp(100, 400),
+                                }],
+                                restore_on_disconnect: true,
+                            },
+                        );
+                    }
+
+                    self.release_captured_modifiers();
+                    let av_clock = AvSyncClock::new();
+                    let audio_player = AudioPlayer::spawn(av_clock);
+                    audio_player.set_muted(!self.cfg.audio_enabled);
+                    let (sat_tx, sat_rx) = std_mpsc::channel::<SatelliteInputEvent>();
+                    let satellites = SatelliteWindowManager::new(sat_tx);
+                    self.sessions.push(Viewer {
+                        remote,
                         cursor_texture: None,
                         label,
                         route,
-                        texture: None,
-                        last_tex_options: None,
-                        frame_size: (0, 0),
+                        track_textures: BTreeMap::new(),
+                        track_sizes: BTreeMap::new(),
+                        track_rects: BTreeMap::new(),
+                        layout_mode: initial_layout,
                         scale_mode: ScaleMode::FitWindow,
-                        image_rect: None,
                         captured: false,
                         pointer: PointerTracker::default(),
-                        surface_id: 0,
-                        selected_display: None,
+                        held_inputs: HeldInputTracker::new(),
+                        audio_player,
+                        satellites,
+                        satellites_rx: sat_rx,
+                        satellites_open: false,
+                        last_cursor_seq_sent: (u64::MAX, 0, 0, 0, false),
+                        surface_id: primary_surface,
+                        last_topology_display_count: initial_disp_count,
+                        privacy_mode_active: false,
+                        audio_enabled: self.cfg.audio_enabled,
+                        clipboard_policy: self.cfg.clipboard_policy,
+                        allow_next_clipboard_pull: false,
+                        last_clipboard_chars: None,
                         last_frame_at: None,
                     });
+                    self.active_session_idx = self.sessions.len() - 1;
                     self.page = Page::Remote;
                 }
                 WorkerEvent::Failed(err) => self.notify(err, true),
@@ -449,78 +781,332 @@ impl DesktopApp {
                 .map(Discovery::peers)
                 .unwrap_or_default();
             let status = self.host_status.lock().clone();
+            let allow_incoming = self.cfg.is_hosting_enabled();
             if !self.windows_service_running
                 && let Some(discovery) = &self.discovery
             {
+                discovery.set_announce_enabled(allow_incoming);
                 discovery.update_beacon(|beacon| {
-                    beacon.direct_port = if status.direct_listening {
+                    beacon.direct_port = if allow_incoming && status.direct_listening {
                         status.direct_port
                     } else {
                         0
                     };
+                    beacon.public_key_x25519 =
+                        allow_incoming.then(|| self.identity.public_bytes());
                     beacon.busy = !status.sessions.is_empty();
                 });
             }
         }
 
-        let mut dropped = None;
-        if let Some(viewer) = self.viewer.as_mut() {
-            // Keep `surface_id` synchronized with the actual displayed video track's `target_id`
-            // (falling back to the host's primary display before the first track config arrives).
-            let track_id = viewer.active_track.load(Ordering::Relaxed);
-            if track_id != u16::MAX
-                && let Some(track_cfg) = viewer.session.track_config(track_id)
-            {
-                viewer.surface_id = track_cfg.target_id;
-                if viewer.selected_display.is_none() {
-                    viewer.selected_display = Some(track_cfg.target_id as u32);
-                }
-            } else if refresh_due
-                && let Some(topology) = viewer.session.topology()
-            {
-                let primary = topology
-                    .displays
-                    .iter()
-                    .find(|d| d.is_primary)
-                    .or_else(|| topology.displays.first());
-                if let Some(d) = primary {
-                    viewer.surface_id = d.display_id as u64;
-                    if viewer.selected_display.is_none() {
-                        viewer.selected_display = Some(d.display_id);
+        let ppp = self.ctx.pixels_per_point().max(1.0);
+        let mut dropped_sessions: Vec<(usize, String)> = Vec::new();
+        let mut accepted_remote_clipboards: Vec<ClipboardPayload> = Vec::new();
+
+        // Sync low-level `WH_KEYBOARD_LL` chord grabber with active capture state and drain grabbed events!
+        let should_grab = self.page == Page::Remote
+            && self
+                .sessions
+                .iter()
+                .any(|v| v.captured || v.satellites_open);
+        let grabbed_events = if let Some(grabber) = &self.chord_grabber {
+            if grabber.is_grab_enabled() != should_grab {
+                grabber.set_grab_enabled(should_grab);
+            }
+            grabber.drain_events()
+        } else {
+            Vec::new()
+        };
+        if !grabbed_events.is_empty() {
+            let mut remote_keys: Vec<InputEvent> = Vec::new();
+            let mut op_actions: Vec<OperatorHotkeyAction> = Vec::new();
+            for ev in grabbed_events {
+                match ev {
+                    GrabbedEvent::RemoteKey {
+                        scancode,
+                        vk_code,
+                        pressed,
+                        is_extended,
+                    } => {
+                        remote_keys.push(InputEvent::KeyboardKey {
+                            scancode,
+                            vk_code,
+                            pressed,
+                            is_extended,
+                        });
                     }
+                    GrabbedEvent::OperatorAction(action) => op_actions.push(action),
                 }
             }
-
-            // Compute ideal texture filtering based on current Retina viewport vs remote frame size.
-            let ppp = self.ctx.pixels_per_point().max(1.0);
-            while let Some(ready) = viewer.decoder.slot().take() {
-                viewer.frame_size = (ready.width, ready.height);
-                let tex_options = select_texture_options(
-                    viewer.frame_size,
-                    viewer.image_rect,
-                    ppp,
-                    viewer.scale_mode,
+            if !remote_keys.is_empty() && !self.sessions.is_empty() {
+                let active_idx = self.active_session_idx.min(self.sessions.len() - 1);
+                let broadcast = self.broadcast_input;
+                dispatch_input_to_sinks(
+                    self.sessions.len(),
+                    active_idx,
+                    broadcast,
+                    &remote_keys,
+                    |idx, batch| {
+                        self.sessions[idx].held_inputs.observe_batch(batch);
+                        let _ = self.sessions[idx]
+                            .remote
+                            .session
+                            .send_input_batch(batch.to_vec());
+                    },
                 );
-                viewer.last_tex_options = Some(tex_options);
-                match &mut viewer.texture {
-                    Some(texture) => texture.set(ready.image, tex_options),
-                    None => {
-                        viewer.texture = Some(self.ctx.load_texture(
-                            "remote-desktop",
-                            ready.image,
-                            tex_options,
+            }
+            for action in op_actions {
+                match action {
+                    OperatorHotkeyAction::ReleaseCapture => self.release_captured_modifiers(),
+                    OperatorHotkeyAction::ToggleBroadcastAll => {
+                        self.broadcast_input = !self.broadcast_input;
+                    }
+                    OperatorHotkeyAction::TogglePrivacyMode => {
+                        if let Some(v) = self.sessions.get_mut(self.active_session_idx) {
+                            let next = !v.privacy_mode_active;
+                            v.privacy_mode_active = next;
+                            let _ = v.remote.session.send_virtual_display(
+                                VirtualDisplayCommand::SetPrivacyMode {
+                                    blank_physical_monitors: next,
+                                    block_physical_input: next,
+                                    mute_local_speakers: false,
+                                },
+                            );
+                        }
+                    }
+                    OperatorHotkeyAction::PullRemoteClipboard => {
+                        if let Some(v) = self.sessions.get_mut(self.active_session_idx)
+                            && v.clipboard_policy != ClipboardPolicy::Disabled
+                        {
+                            v.allow_next_clipboard_pull = true;
+                            let _ = v.remote.session.request_remote_clipboard(
+                                ClipboardFormatKind::PlainText,
+                            );
+                        }
+                    }
+                    OperatorHotkeyAction::PushLocalClipboard => {
+                        self.push_local_clipboard_to_targets();
+                    }
+                    OperatorHotkeyAction::ToggleAudioMute => {
+                        if let Some(v) = self.sessions.get_mut(self.active_session_idx) {
+                            v.audio_enabled = !v.audio_enabled;
+                            v.audio_player.set_muted(!v.audio_enabled);
+                            let _ = v.remote.session.send_control(ControlMessage::AudioConfig {
+                                enabled: v.audio_enabled,
+                                codec: AudioCodec::PcmI16Lossless,
+                                sample_rate_hz: 48_000,
+                                channels: 2,
+                            });
+                        }
+                    }
+                    OperatorHotkeyAction::ToggleNativeSatelliteWindows => {
+                        self.toggle_active_satellite_windows();
+                    }
+                    OperatorHotkeyAction::SendCtrlAltDel => {
+                        self.send_target_control(ControlMessage::Power(
+                            HostPowerCommand::SendCtrlAltDel,
                         ));
                     }
+                    OperatorHotkeyAction::SelectDisplay(slot_num) => {
+                        if let Some(v) = self.sessions.get_mut(self.active_session_idx) {
+                            if slot_num == 0 {
+                                v.layout_mode = MonitorLayoutMode::AllScreensWall;
+                                let _ = v.remote.request_all_displays();
+                            } else if let Some(topo) = v.remote.session.topology() {
+                                let ids = all_non_sandbox_display_ids(&topo);
+                                if let Some(&did) = ids.get((slot_num as usize).saturating_sub(1)) {
+                                    v.layout_mode = MonitorLayoutMode::SingleDisplay(did);
+                                    v.surface_id = u64::from(did);
+                                }
+                            }
+                        }
+                    }
                 }
-                viewer.last_frame_at = Some(Instant::now());
+            }
+        }
+
+        // In Bidirectional / ClientToHostOnly clipboard mode on Windows, auto-push local OS clipboard edits!
+        #[cfg(windows)]
+        if !self.sessions.is_empty()
+            && let Some(change) = self.os_clipboard.poll_change()
+        {
+            if let ClipboardPayload::PlainText(ref text) = change.payload {
+                self.last_local_clipboard = text.clone();
+            }
+            for viewer in &self.sessions {
+                if matches!(
+                    viewer.clipboard_policy,
+                    ClipboardPolicy::Bidirectional | ClipboardPolicy::ClientToHostOnly
+                ) {
+                    let _ = viewer
+                        .remote
+                        .session
+                        .send_control(ControlMessage::Clipboard(change.payload.clone()));
+                }
+            }
+        }
+
+        let session_count = self.sessions.len();
+        let broadcast_now = self.broadcast_input;
+        let mut satellite_key_broadcasts: Vec<InputEvent> = Vec::new();
+
+        for (idx, viewer) in self.sessions.iter_mut().enumerate() {
+            viewer
+                .remote
+                .session
+                .set_clipboard_policy(viewer.clipboard_policy);
+            viewer.audio_player.set_muted(!viewer.audio_enabled);
+
+            // Feed incoming 48kHz audio packets into the WASAPI renderer + AvSyncClock!
+            for pkt in viewer.remote.drain_audio_packets() {
+                viewer.audio_player.push_packet(pkt);
             }
 
-            if let Some(error) = viewer.decoder.slot().error() {
-                dropped = Some(format!("解码失败：{error}"));
+            // Drain native D3D11 Flip-Model satellite window input events & hardware cursor sync!
+            if viewer.satellites_open {
+                let cur = viewer.remote.cursor.snapshot();
+                let cur_key = (cur.surface_id, cur.x, cur.y, cur.shape_hash, cur.visible);
+                if cur.has_updates && cur_key != viewer.last_cursor_seq_sent {
+                    viewer.last_cursor_seq_sent = cur_key;
+                    viewer.satellites.update_cursor(SatelliteCursorUpdate {
+                        surface_id: cur.surface_id,
+                        x: cur.x,
+                        y: cur.y,
+                        visible: cur.visible,
+                        shape_hash: cur.shape_hash,
+                        shape: cur.shape.as_ref().map(|s| SatelliteCursorBitmap {
+                            width: s.width,
+                            height: s.height,
+                            hotspot_x: s.hotspot_x,
+                            hotspot_y: s.hotspot_y,
+                            rgba: s.rgba.clone(),
+                        }),
+                    });
+                }
+                let mut sat_direct_events: Vec<InputEvent> = Vec::new();
+                while let Ok(sat_ev) = viewer.satellites_rx.try_recv() {
+                    match sat_ev {
+                        SatelliteInputEvent::Input { event, .. } => {
+                            let is_key = matches!(
+                                event,
+                                InputEvent::KeyboardKey { .. } | InputEvent::UnicodeText { .. }
+                            );
+                            if is_key && broadcast_now && session_count > 1 {
+                                satellite_key_broadcasts.push(event);
+                            } else {
+                                sat_direct_events.push(event);
+                            }
+                        }
+                        SatelliteInputEvent::WindowClosed { display_id } => {
+                            viewer.satellites.close_window(display_id);
+                            if viewer.satellites.active_display_ids().is_empty() {
+                                viewer.satellites_open = false;
+                            }
+                        }
+                        SatelliteInputEvent::FullscreenToggled { .. }
+                        | SatelliteInputEvent::FocusChanged { .. } => {}
+                    }
+                }
+                if !sat_direct_events.is_empty() {
+                    viewer.held_inputs.observe_batch(&sat_direct_events);
+                    let _ = viewer.remote.session.send_input_batch(sat_direct_events);
+                }
+            }
+
+            // Enforce asymmetric clipboard policy on incoming remote clipboard events (Text, HTML, PNG)!
+            for payload in viewer.remote.drain_clipboard() {
+                let byte_len = match &payload {
+                    ClipboardPayload::PlainText(s) => {
+                        viewer.last_clipboard_chars = Some(s.chars().count());
+                        s.len()
+                    }
+                    ClipboardPayload::Html(h) => h.len(),
+                    ClipboardPayload::ImagePng(b) => b.len(),
+                    ClipboardPayload::FileDropOffer { .. } => usize::MAX,
+                };
+                let accept = match viewer.clipboard_policy {
+                    ClipboardPolicy::Bidirectional => byte_len <= 8 * 1024 * 1024,
+                    ClipboardPolicy::ExplicitPullFromHost => {
+                        let ok = viewer.allow_next_clipboard_pull && byte_len <= 8 * 1024 * 1024;
+                        viewer.allow_next_clipboard_pull = false;
+                        ok
+                    }
+                    ClipboardPolicy::ClientToHostOnly | ClipboardPolicy::Disabled => false,
+                };
+                if accept {
+                    accepted_remote_clipboards.push(payload);
+                }
+            }
+
+            // If topology dynamically expanded while in AllScreensWall mode, ensure all monitors stream!
+            if let Some(topo) = viewer.remote.session.topology() {
+                viewer.privacy_mode_active = topo.privacy_blank_screen;
+                let non_sandbox = all_non_sandbox_display_ids(&topo);
+                if viewer.layout_mode == MonitorLayoutMode::AllScreensWall
+                    && non_sandbox.len() != viewer.last_topology_display_count
+                    && !non_sandbox.is_empty()
+                {
+                    viewer.last_topology_display_count = non_sandbox.len();
+                    let _ = viewer
+                        .remote
+                        .session
+                        .switch_view_mode(SessionViewMode::FullDesktop {
+                            active_display_ids: non_sandbox,
+                        });
+                }
+            }
+
+            // Upload newly decoded frames for ALL active tracks simultaneously (mipmap_mode = None)!
+            let mut track_error = None;
+            for (track_id, _meta, slot) in viewer.remote.tracks.track_snapshots() {
+                if viewer.satellites_open {
+                    let did = viewer
+                        .remote
+                        .session
+                        .track_config(track_id)
+                        .map_or(u32::from(track_id), |c| c.target_id as u32);
+                    if let Some(sink) = viewer.satellites.make_frame_sink(did) {
+                        slot.set_rgba_sink(Some(sink));
+                    }
+                }
+                while let Some(ready) = slot.take() {
+                    let pts_us = slot.last_capture_pts_us();
+                    if pts_us > 0 {
+                        viewer
+                            .audio_player
+                            .clock()
+                            .record_track_video_pts(track_id, pts_us);
+                    }
+                    let size = (ready.width, ready.height);
+                    viewer.track_sizes.insert(track_id, size);
+                    let target_rect = viewer.track_rects.get(&track_id).map(|(_, r)| *r);
+                    let tex_options =
+                        select_texture_options(size, target_rect, ppp, viewer.scale_mode);
+                    match viewer.track_textures.get_mut(&track_id) {
+                        Some(tex) => tex.set(ready.image, tex_options),
+                        None => {
+                            let tex = self.ctx.load_texture(
+                                format!("remote-s{idx}-track-{track_id}"),
+                                ready.image,
+                                tex_options,
+                            );
+                            viewer.track_textures.insert(track_id, tex);
+                        }
+                    }
+                    viewer.last_frame_at = Some(Instant::now());
+                }
+                if track_error.is_none() {
+                    track_error = slot.error();
+                }
+            }
+
+            if let Some(error) = track_error {
+                dropped_sessions.push((idx, format!("{} 解码失败：{error}", viewer.label)));
             } else {
-                match viewer.session.stats().state {
+                match viewer.remote.session.stats().state {
                     SessionConnectionState::Disconnected | SessionConnectionState::Failed => {
                         let detail = viewer
+                            .remote
                             .events
                             .lock()
                             .iter()
@@ -532,14 +1118,40 @@ impl DesktopApp {
                                 _ => None,
                             })
                             .unwrap_or_else(|| "连接已断开".into());
-                        dropped = Some(humanize_disconnect_reason(&detail));
+                        dropped_sessions.push((
+                            idx,
+                            format!("{}：{}", viewer.label, humanize_disconnect_reason(&detail)),
+                        ));
                     }
                     _ => {}
                 }
             }
         }
-        if let Some(reason) = dropped {
-            self.disconnect();
+
+        if !satellite_key_broadcasts.is_empty() {
+            for viewer in &mut self.sessions {
+                viewer.held_inputs.observe_batch(&satellite_key_broadcasts);
+                let _ = viewer
+                    .remote
+                    .session
+                    .send_input_batch(satellite_key_broadcasts.clone());
+            }
+        }
+
+        for payload in accepted_remote_clipboards {
+            #[cfg(windows)]
+            {
+                let _ = self.os_clipboard.write_payload(&payload);
+            }
+            if let ClipboardPayload::PlainText(text) = payload {
+                self.last_local_clipboard = text.clone();
+                #[cfg(not(windows))]
+                self.ctx.copy_text(text);
+            }
+        }
+
+        for (idx, reason) in dropped_sessions.into_iter().rev() {
+            self.disconnect_session(idx);
             self.notify(reason, true);
         }
 
@@ -554,19 +1166,42 @@ impl DesktopApp {
 
     fn top_bar(&mut self, ui: &mut egui::Ui) {
         let status = self.host_status.lock().clone();
+        let prev_page = self.page;
         ui.horizontal(|ui| {
             ui.heading("PrismaDesk");
-            ui.add_space(12.0);
+            ui.add_space(8.0);
+            if !self.cfg.is_hosting_enabled() {
+                ui.colored_label(
+                    egui::Color32::from_rgb(90, 230, 175),
+                    "🛡 OPERATOR-ONLY (ASYMMETRIC)",
+                )
+                .on_hover_text(
+                    "严格单向主控矩阵模式：零入站 UDP 监听、零被控信令注册、零局域网信标广播；你控制远端，远端绝无可能反向控制本机。",
+                );
+            } else {
+                ui.colored_label(
+                    egui::Color32::from_rgb(245, 195, 100),
+                    "⇄ HOST ENABLED",
+                );
+            }
+            ui.add_space(8.0);
             ui.selectable_value(&mut self.page, Page::Devices, "设备");
             ui.selectable_value(&mut self.page, Page::Settings, "设置");
-            if self.viewer.is_some() {
-                ui.selectable_value(&mut self.page, Page::Remote, "远程桌面");
+            if !self.sessions.is_empty() {
+                ui.selectable_value(
+                    &mut self.page,
+                    Page::Remote,
+                    format!("远程桌面 ({})", self.sessions.len()),
+                );
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let incoming = if !self.cfg.allow_incoming {
-                    "被连：已关闭".into()
+                let incoming = if !self.cfg.is_hosting_enabled() {
+                    "被连：严格关闭（仅主控）".into()
                 } else if self.windows_service_running {
-                    format!("被连：系统服务运行中（免 RDP · 锁屏直连 :{}）", self.cfg.direct_port)
+                    format!(
+                        "被连：系统服务运行中（免 RDP · 锁屏直连 :{}）",
+                        self.cfg.direct_port
+                    )
                 } else if status.direct_listening {
                     format!("被连：局域网直连 :{}", status.direct_port)
                 } else {
@@ -574,17 +1209,22 @@ impl DesktopApp {
                 };
                 let server = if self.cfg.server.signaling.trim().is_empty() {
                     "服务器：未配置".to_string()
+                } else if !self.cfg.is_hosting_enabled() {
+                    "服务器：仅出站主控".to_string()
                 } else if status.registered {
                     "服务器：已注册".to_string()
                 } else {
                     "服务器：未连接".to_string()
                 };
                 ui.label(format!(
-                    "{incoming}　|　{server}　|　正在被控制：{}",
+                    "{incoming}　|　{server}　|　受控会话：{}",
                     status.sessions.len()
                 ));
             });
         });
+        if prev_page == Page::Remote && self.page != Page::Remote {
+            self.release_captured_modifiers();
+        }
         if let Some(notice) = &self.notice {
             let color = if notice.is_error {
                 egui::Color32::from_rgb(255, 140, 140)
@@ -599,10 +1239,10 @@ impl DesktopApp {
                 format!("正在连接 {label} …"),
             );
         }
-        if self.viewer.is_some() && self.page != Page::Remote {
+        if !self.sessions.is_empty() && self.page != Page::Remote {
             ui.horizontal(|ui| {
-                ui.label("正在控制远程桌面");
-                if ui.button("返回远程桌面").clicked() {
+                ui.label(format!("当前已连接 {} 台远程主机", self.sessions.len()));
+                if ui.button("返回远程桌面驾驶舱").clicked() {
                     self.page = Page::Remote;
                 }
             });
@@ -611,15 +1251,17 @@ impl DesktopApp {
     }
 
     fn devices_page(&mut self, ui: &mut egui::Ui) {
-        let busy = self.viewer.is_some() || self.connecting.is_some();
+        let busy = self.connecting.is_some();
         let status = self.host_status.lock().clone();
         let has_server = self.cfg.server.to_cluster().is_some();
         ui.columns(2, |cols| {
-            cols[0].heading("附近的设备");
-            cols[0].label("同一局域网内打开了 PrismaDesk 的机器会自动出现在这里。");
+            cols[0].heading("附近的受控主机（被动发现）");
+            cols[0].label(
+                "自动监听局域网内开放被控的 PrismaDesk 主机；主控模式下本机不会广播自身存在。",
+            );
             cols[0].add_space(6.0);
             if self.peers.is_empty() {
-                cols[0].colored_label(egui::Color32::GRAY, "还没有发现其它设备…");
+                cols[0].colored_label(egui::Color32::GRAY, "还没有发现可控制的远端主机…");
             }
             let peers = self.peers.clone();
             for peer in &peers {
@@ -627,8 +1269,17 @@ impl DesktopApp {
                     ui.horizontal(|ui| {
                         ui.strong(&peer.beacon.device_name);
                         ui.colored_label(egui::Color32::from_rgb(120, 220, 150), "● 在线");
+                        if peer.beacon.public_key_x25519.is_some() {
+                            ui.colored_label(
+                                egui::Color32::from_rgb(110, 205, 255),
+                                "🔒 X25519 E2EE",
+                            );
+                        }
                         if peer.beacon.busy {
-                            ui.colored_label(egui::Color32::from_rgb(240, 200, 120), "正在被控制");
+                            ui.colored_label(
+                                egui::Color32::from_rgb(240, 200, 120),
+                                "正在被控制",
+                            );
                         }
                     });
                     ui.label(format!(
@@ -648,7 +1299,15 @@ impl DesktopApp {
                             && (peer.direct_addr().is_some()
                                 || peer.beacon.signaling.is_some()
                                 || has_server);
-                        if ui.add_enabled(enabled, egui::Button::new("连接")).clicked() {
+                        let btn_label = if self.sessions.is_empty() {
+                            "连接"
+                        } else {
+                            "+ 并行连接（加入多主机驾驶舱）"
+                        };
+                        if ui
+                            .add_enabled(enabled, egui::Button::new(btn_label))
+                            .clicked()
+                        {
                             self.connect_to_lan_peer(peer);
                         }
                         if peer.beacon.has_password {
@@ -659,8 +1318,8 @@ impl DesktopApp {
             }
 
             cols[0].add_space(10.0);
-            cols[0].heading("手动添加");
-            cols[0].label("不在同一局域网的设备：通过信令服务器按设备号连接。");
+            cols[0].heading("手动添加跨网受控机");
+            cols[0].label("不在同一局域网的设备：通过自建信令服务器按设备号 P2P 打洞 / 中继连接。");
             cols[0].horizontal(|ui| {
                 ui.label("设备号");
                 ui.text_edit_singleline(&mut self.new_peer.device_id);
@@ -719,22 +1378,56 @@ impl DesktopApp {
                 });
             }
 
-            cols[1].heading("本机");
+            cols[1].heading("本机角色与安全边界");
             cols[1].group(|ui| {
                 ui.strong(&self.cfg.device_name);
-                ui.label(format!("设备号：{}", self.cfg.device_id));
+                if !self.cfg.is_hosting_enabled() {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(90, 230, 175),
+                        "🛡 当前模式：严格单向主控端（Matrix Operator-Only）",
+                    );
+                    ui.label("• 零入站监听端口、零被控信令注册、零局域网广播（远端无法发现或反控本机）");
+                } else {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(245, 195, 100),
+                        "⇄ 当前模式：受控主机已开启（允许通过访问密码控制本机）",
+                    );
+                    ui.label(format!("设备号：{}", self.cfg.device_id));
+                    ui.label(format!(
+                        "访问密码：{}",
+                        if self.cfg.password.is_empty() {
+                            "无（警告：任何人可连接）"
+                        } else {
+                            "已启用随机强密码保护"
+                        }
+                    ));
+                }
                 ui.label(format!(
-                    "访问密码：{}",
-                    if self.cfg.password.is_empty() {
-                        "无（任何人可连接）"
+                    "多屏最高规格：4× 4K @ {} Hz · {} kbps/轨 · 默认全屏同显：{}",
+                    self.cfg.max_fps,
+                    self.cfg.max_bitrate_kbps,
+                    if self.cfg.multi_screen_all_at_once {
+                        "开启"
                     } else {
-                        "已设置"
+                        "单屏切换"
                     }
                 ));
+                if let Some(disc) = &self.discovery {
+                    ui.label(format!(
+                        "局域网发现端口 :{} · 广播信标：{}（已发包：{}）",
+                        disc.local_port(),
+                        if disc.is_announce_enabled() {
+                            "开启"
+                        } else {
+                            "严格静默（被动监听）"
+                        },
+                        disc.announced_packets()
+                    ));
+                }
                 ui.label(format!(
                     "信令服务器：{}",
                     if self.cfg.server.signaling.trim().is_empty() {
-                        "未配置（仅局域网直连）"
+                        "未配置（局域网直连）"
                     } else {
                         &self.cfg.server.signaling
                     }
@@ -743,7 +1436,7 @@ impl DesktopApp {
                     ui.colored_label(egui::Color32::from_rgb(255, 140, 140), error);
                 }
                 #[cfg(windows)]
-                {
+                if self.cfg.is_hosting_enabled() || self.windows_service_running {
                     ui.add_space(4.0);
                     if self.windows_service_running {
                         ui.colored_label(
@@ -754,28 +1447,26 @@ impl DesktopApp {
                             match crate::service_win::uninstall() {
                                 Ok(()) => {
                                     self.start_services();
-                                    self.notify("已停用后台系统服务，切回普通窗口被连模式", false);
+                                    self.notify("已停用后台系统服务", false);
                                 }
                                 Err(err) => self.notify(err, true),
                             }
                         }
-                    } else {
-                        ui.colored_label(
-                            egui::Color32::from_rgb(240, 200, 120),
-                            "提示：当前为普通用户进程模式（开机锁屏、UAC 弹窗或会话断开时无法被连）",
-                        );
-                        if ui
-                            .button("一键启用后台系统服务（免 RDP · 支持开机锁屏/UAC 直连）")
-                            .clicked()
-                        {
-                            self.save_config();
-                            match crate::service_win::install_and_start(&self.cfg_path) {
-                                Ok(()) => {
-                                    self.start_services();
-                                    self.notify("后台系统服务已启用！开机锁屏与 UAC 界面均可直接连接", false);
-                                }
-                                Err(err) => self.notify(err, true),
+                    } else if ui
+                        .button("一键启用后台受控系统服务（免 RDP · 支持开机锁屏/UAC 直连）")
+                        .clicked()
+                    {
+                        self.cfg.enable_hosting();
+                        self.save_config();
+                        match crate::service_win::install_and_start(&self.cfg_path) {
+                            Ok(()) => {
+                                self.start_services();
+                                self.notify(
+                                    "后台系统服务已启用！开机锁屏与 UAC 界面均可直接连接",
+                                    false,
+                                );
                             }
+                            Err(err) => self.notify(err, true),
                         }
                     }
                 }
@@ -800,17 +1491,38 @@ impl DesktopApp {
                 }
             }
             cols[1].add_space(10.0);
-            cols[1].heading("怎么用");
-            cols[1].label("1. 两台机器都打开 PrismaDesk。");
-            cols[1].label("2. 在“设备”里点另一台机器的“连接”。");
-            cols[1].label("3. 点击画面后，键鼠会送到对方；点“释放键鼠”或按 Ctrl+Alt+Shift+Esc 收回。");
-            cols[1].label("4. 跨网络使用时，在“设置”里填写自建信令服务器地址。");
+            cols[1].heading("操作说明");
+            cols[1].label("1. 主控机默认处于「严格单向主控」模式，只控制远端受控机，绝不被反控。");
+            cols[1].label("2. 受控机可在「设置」或通过 --enable-host 开启受控模式。");
+            cols[1].label("3. 支持 4 块 4K @ 160Hz 显示器同时同屏解码渲染，鼠标落入哪块屏就精确控制哪块屏。");
+            cols[1].label("4. 开启「⚡ Simultaneous Broadcast」(Ctrl+Alt+Shift+B) 可同时向多台主机同步广播输入；按 Ctrl+Alt+Shift+Esc 安全释放全部修饰键并退出捕获。");
         });
     }
 
     fn settings_page(&mut self, ui: &mut egui::Ui) {
         ui.heading("设置");
         ui.group(|ui| {
+            ui.strong("单向控制安全模型（Matrix Asymmetric Role）");
+            ui.horizontal(|ui| {
+                let mut host_mode =
+                    self.draft.role_mode == RoleMode::HostOrPeer && self.draft.allow_incoming;
+                if ui
+                    .selectable_label(
+                        !host_mode,
+                        "🛡 严格主控端模式（仅控制他人 · 零入站端口 · 零广播）",
+                    )
+                    .clicked()
+                {
+                    host_mode = false;
+                    self.draft.enforce_controller_only();
+                }
+                if ui
+                    .selectable_label(host_mode, "⇄ 受控主机模式（允许凭密码连接本机）")
+                    .clicked()
+                {
+                    self.draft.enable_hosting();
+                }
+            });
             ui.horizontal(|ui| {
                 ui.label("本机名称");
                 ui.text_edit_singleline(&mut self.draft.device_name);
@@ -822,9 +1534,30 @@ impl DesktopApp {
             ui.horizontal(|ui| {
                 ui.label("访问密码");
                 ui.add(egui::TextEdit::singleline(&mut self.draft.password).password(true));
-                ui.label("别人连接本机时需要；留空 = 不需要密码");
+                if ui.button("重新生成 8 位随机密码").clicked() {
+                    self.draft.password = generate_random_password();
+                }
             });
-            ui.checkbox(&mut self.draft.allow_incoming, "允许其它机器连接本机");
+        });
+        ui.add_space(6.0);
+        ui.group(|ui| {
+            ui.strong("多屏同显、剪贴板安全策略与音频");
+            ui.checkbox(
+                &mut self.draft.multi_screen_all_at_once,
+                "同时解码并同屏展示远端全部显示器（4× 4K @ 160Hz 多屏同屏墙）",
+            );
+            ui.checkbox(
+                &mut self.draft.audio_enabled,
+                "连接时默认开启远端低延迟音频同步",
+            );
+            ui.checkbox(
+                &mut self.draft.match_client_resolution,
+                "连接时自动请求远端匹配主控机分辨率与刷新率",
+            );
+            ui.horizontal(|ui| {
+                ui.label("默认剪贴板安全策略");
+                clipboard_policy_combo(ui, "settings-clip-policy", &mut self.draft.clipboard_policy);
+            });
         });
         ui.add_space(6.0);
         ui.group(|ui| {
@@ -861,7 +1594,7 @@ impl DesktopApp {
         });
         ui.add_space(6.0);
         ui.group(|ui| {
-            ui.strong("画面");
+            ui.strong("超清高刷画面（支持 4× 4K @ 160–360Hz）");
             ui.horizontal(|ui| {
                 ui.label("画质档位");
                 egui::ComboBox::from_id_salt("quality")
@@ -871,7 +1604,11 @@ impl DesktopApp {
                         _ => "4:4:4 视觉无损",
                     })
                     .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.draft.quality, "444".into(), "4:4:4 视觉无损");
+                        ui.selectable_value(
+                            &mut self.draft.quality,
+                            "444".into(),
+                            "4:4:4 视觉无损",
+                        );
                         ui.selectable_value(
                             &mut self.draft.quality,
                             "lossless".into(),
@@ -886,13 +1623,22 @@ impl DesktopApp {
             });
             ui.horizontal(|ui| {
                 ui.label("最高帧率");
-                ui.add(egui::Slider::new(&mut self.draft.max_fps, 15..=240).suffix(" fps"));
+                ui.add(
+                    egui::Slider::new(
+                        &mut self.draft.max_fps,
+                        MIN_SUPPORTED_FPS..=MAX_SUPPORTED_FPS,
+                    )
+                    .suffix(" Hz"),
+                );
             });
             ui.horizontal(|ui| {
                 ui.label("最高码率");
                 ui.add(
-                    egui::Slider::new(&mut self.draft.max_bitrate_kbps, 2_000..=150_000)
-                        .suffix(" kbps"),
+                    egui::Slider::new(
+                        &mut self.draft.max_bitrate_kbps,
+                        MIN_SUPPORTED_BITRATE_KBPS..=MAX_SUPPORTED_BITRATE_KBPS,
+                    )
+                    .suffix(" kbps"),
                 );
             });
             ui.horizontal(|ui| {
@@ -928,178 +1674,617 @@ impl DesktopApp {
     }
 
     fn remote_page(&mut self, ui: &mut egui::Ui) {
-        let Some(viewer) = self.viewer.as_mut() else {
-            ui.label("当前没有连接");
+        if self.sessions.is_empty() {
+            ui.label("当前没有远程连接");
             return;
-        };
-        let stats = viewer.session.stats();
-        let dec_info = viewer.decoder.slot().decoder_info();
-        let topology = viewer.session.topology();
-        let mut disconnect = false;
+        }
+        if self.active_session_idx >= self.sessions.len() {
+            self.active_session_idx = self.sessions.len() - 1;
+        }
 
-        ui.horizontal(|ui| {
-            ui.strong(&viewer.label);
-            ui.label(&viewer.route);
-            let res_str = if viewer.frame_size.0 > 0 && viewer.frame_size.1 > 0 {
-                format!("{}×{} · ", viewer.frame_size.0, viewer.frame_size.1)
-            } else {
-                String::new()
-            };
-            let dec_str = if !dec_info.backend.is_empty() {
-                format!(
-                    " · {} ({:.1}ms)",
-                    dec_info.backend,
-                    dec_info.last_decode_us as f64 / 1000.0
-                )
-            } else {
-                String::new()
-            };
-            ui.label(format!(
-                "{res_str}{:.0} fps · {:.1} Mbps · RTT {:.0}ms · {:?}/{:?}{}{dec_str}",
-                stats.fps,
-                stats.bitrate_mbps,
-                stats.rtt_ms,
-                stats.active_codec,
-                stats.active_chroma,
-                if stats.is_relayed { " · 中继" } else { "" }
-            ));
+        // Row 1: Multi-Session Cockpit Tabs + Simultaneous Broadcast Toggle + Asymmetric Security Badge
+        let mut switch_to_tab = None;
+        let mut close_tab = None;
+        let mut close_all = false;
+        let mut open_devices_page = false;
 
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("断开连接").clicked() {
-                    disconnect = true;
+        ui.horizontal_wrapped(|ui| {
+            for (idx, sess) in self.sessions.iter().enumerate() {
+                let selected = idx == self.active_session_idx;
+                let tracks_n = sess.remote.tracks.track_ids().len().max(1);
+                let tab_title = format!("🖥 {} ({}屏)", sess.label, tracks_n);
+                if ui.selectable_label(selected, tab_title).clicked() && !selected {
+                    switch_to_tab = Some(idx);
                 }
-                if viewer.captured {
-                    if ui.button("释放键鼠").clicked() {
-                        viewer.captured = false;
-                    }
-                } else {
-                    ui.label("点击画面捕获键鼠");
-                }
-                ui.selectable_value(&mut viewer.scale_mode, ScaleMode::PixelExact1To1, "1:1 像素");
-                ui.selectable_value(&mut viewer.scale_mode, ScaleMode::FitWindow, "适应窗口");
-
-                if let Some(topo) = &topology
-                    && topo.displays.len() > 1
+                if ui
+                    .small_button("✕")
+                    .on_hover_text("断开此主机")
+                    .clicked()
                 {
-                    let current_id = viewer.selected_display.unwrap_or(viewer.surface_id as u32);
-                    let selected_label = topo
-                        .displays
-                        .iter()
-                        .find(|d| d.display_id == current_id)
-                        .map(|d| format!("{} ({}×{})", d.name, d.width, d.height))
-                        .unwrap_or_else(|| format!("显示器 {current_id}"));
-                    egui::ComboBox::from_id_salt("remote-display-select")
-                        .selected_text(selected_label)
-                        .show_ui(ui, |ui| {
-                            for d in &topo.displays {
-                                let label = format!(
-                                    "{}{} ({}×{})",
-                                    d.name,
-                                    if d.is_primary { " [主屏]" } else { "" },
-                                    d.width,
-                                    d.height
+                    close_tab = Some(idx);
+                }
+                ui.add_space(4.0);
+            }
+            if ui.button("+ 连接更多主机").clicked() {
+                open_devices_page = true;
+            }
+            if self.sessions.len() > 1 && ui.button("全部断开").clicked() {
+                close_all = true;
+            }
+
+            ui.separator();
+            let bcast_color = if self.broadcast_input {
+                egui::Color32::from_rgb(255, 195, 65)
+            } else {
+                egui::Color32::LIGHT_GRAY
+            };
+            let bcast_text = egui::RichText::new(if self.broadcast_input {
+                "⚡ Simultaneous Broadcast: ON (All Screens / All Hosts)"
+            } else {
+                "⚡ Simultaneous Broadcast (All Screens / All Hosts)"
+            })
+            .color(bcast_color)
+            .strong();
+            if ui
+                .selectable_label(self.broadcast_input, bcast_text)
+                .on_hover_text("快捷键 Ctrl+Alt+Shift+B：开启后键盘输入、快捷键组合、IME 中文与剪贴板将同步广播至所有已连接主机")
+                .clicked()
+            {
+                self.broadcast_input = !self.broadcast_input;
+            }
+        });
+
+        if let Some(next_idx) = switch_to_tab {
+            self.release_captured_modifiers();
+            self.active_session_idx = next_idx;
+        }
+        if open_devices_page {
+            self.release_captured_modifiers();
+            self.page = Page::Devices;
+            return;
+        }
+        if close_all {
+            self.disconnect_all();
+            return;
+        }
+        if let Some(idx) = close_tab {
+            self.disconnect_session(idx);
+            if self.sessions.is_empty() {
+                return;
+            }
+        }
+
+        // Row 2: Active Session Telemetry, Route E2EE Badge, Layout Selector (All Screens Wall vs 1..N)
+        let mut disconnect_active = false;
+        let mut uncapture_active = false;
+        let mut request_match_res = false;
+        let mut request_push_clip = false;
+        let mut toggle_satellites = false;
+        let mut fire_chord: Option<SystemChord> = None;
+        let mut fire_power: Option<HostPowerCommand> = None;
+        let operator_only = !self.cfg.is_hosting_enabled();
+
+        {
+            let viewer = &mut self.sessions[self.active_session_idx];
+            let stats = viewer.remote.session.stats();
+            let topology = viewer.remote.session.topology();
+            let tier_badge = format_route_tier_badge(stats.active_tier);
+            let snapshots = viewer.remote.tracks.track_snapshots();
+            let first_dec = snapshots
+                .first()
+                .map(|(_, _, slot)| slot.decoder_info())
+                .unwrap_or_default();
+
+            ui.horizontal_wrapped(|ui| {
+                if operator_only {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(90, 230, 175),
+                        "🛡 OPERATOR-ONLY (ASYMMETRIC)",
+                    );
+                }
+                ui.colored_label(
+                    egui::Color32::from_rgb(120, 205, 255),
+                    format!("🔒 {tier_badge}"),
+                );
+                ui.strong(&viewer.label);
+                ui.label(&viewer.route);
+                let dec_str = if !first_dec.backend.is_empty() {
+                    format!(
+                        " · {} ({:.1}ms)",
+                        first_dec.backend,
+                        first_dec.last_decode_us as f64 / 1000.0
+                    )
+                } else {
+                    String::new()
+                };
+                ui.label(format!(
+                    "{} 轨同解 · {:.0} fps · {:.1} Mbps · RTT {:.0}ms · {:?}/{:?}{dec_str}",
+                    snapshots.len().max(1),
+                    stats.fps,
+                    stats.bitrate_mbps,
+                    stats.rtt_ms,
+                    stats.active_codec,
+                    stats.active_chroma,
+                ));
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("断开连接").clicked() {
+                        disconnect_active = true;
+                    }
+                    if viewer.captured {
+                        if ui.button("释放键鼠 (Ctrl+Alt+Shift+Esc)").clicked() {
+                            uncapture_active = true;
+                        }
+                    } else {
+                        ui.colored_label(egui::Color32::GRAY, "点击任意屏幕画面捕获键鼠");
+                    }
+                    ui.selectable_value(
+                        &mut viewer.scale_mode,
+                        ScaleMode::PixelExact1To1,
+                        "1:1 像素",
+                    );
+                    ui.selectable_value(
+                        &mut viewer.scale_mode,
+                        ScaleMode::FitWindow,
+                        "适应窗口",
+                    );
+
+                    // Monitor Layout Selector: Simultaneous All-Screens Wall vs Single Screen 1..N
+                    let non_sandbox_displays: Vec<_> = topology
+                        .as_ref()
+                        .map(|t| {
+                            let mut ds: Vec<_> = t
+                                .displays
+                                .iter()
+                                .filter(|d| !d.is_seamless_sandbox)
+                                .cloned()
+                                .collect();
+                            ds.sort_by_key(|d| (d.desktop_y, d.desktop_x, d.display_id));
+                            ds
+                        })
+                        .unwrap_or_default();
+
+                    if non_sandbox_displays.len() > 1 || snapshots.len() > 1 {
+                        let current_label = match viewer.layout_mode {
+                            MonitorLayoutMode::AllScreensWall => format!(
+                                "🧱 All Screens Wall ({}屏同显)",
+                                non_sandbox_displays.len().max(snapshots.len())
+                            ),
+                            MonitorLayoutMode::SingleDisplay(did) => non_sandbox_displays
+                                .iter()
+                                .enumerate()
+                                .find(|(_, d)| d.display_id == did)
+                                .map(|(idx, d)| {
+                                    format!(
+                                        "屏 #{}: {} ({}×{} @{}Hz)",
+                                        idx + 1,
+                                        d.name,
+                                        d.width,
+                                        d.height,
+                                        d.refresh_hz
+                                    )
+                                })
+                                .unwrap_or_else(|| format!("显示器 {did}")),
+                        };
+                        egui::ComboBox::from_id_salt("remote-wall-mode-select")
+                            .selected_text(current_label)
+                            .show_ui(ui, |ui| {
+                                let wall_text = format!(
+                                    "🧱 All Screens Wall (Simultaneous {}× Monitor Grid)",
+                                    non_sandbox_displays.len().max(snapshots.len())
                                 );
                                 if ui
-                                    .selectable_label(d.display_id == current_id, label)
+                                    .selectable_label(
+                                        viewer.layout_mode == MonitorLayoutMode::AllScreensWall,
+                                        wall_text,
+                                    )
                                     .clicked()
-                                    && d.display_id != current_id
                                 {
-                                    let prev_track =
-                                        viewer.active_track.swap(u16::MAX, Ordering::Relaxed);
-                                    if prev_track != u16::MAX {
-                                        viewer.ignored_track.store(prev_track, Ordering::Relaxed);
-                                    }
-                                    viewer.selected_display = Some(d.display_id);
-                                    viewer.surface_id = d.display_id as u64;
-                                    let _ = viewer.session.switch_view_mode(
-                                        SessionViewMode::FullDesktop {
-                                            active_display_ids: vec![d.display_id],
-                                        },
-                                    );
+                                    viewer.layout_mode = MonitorLayoutMode::AllScreensWall;
+                                    let _ = viewer.remote.request_all_displays();
                                 }
-                            }
-                        });
+                                for (idx, d) in non_sandbox_displays.iter().enumerate() {
+                                    let item_label = format!(
+                                        "Screen #{}{}: {} ({}×{} @{}Hz)",
+                                        idx + 1,
+                                        if d.is_primary { " [主屏]" } else { "" },
+                                        d.name,
+                                        d.width,
+                                        d.height,
+                                        d.refresh_hz
+                                    );
+                                    if ui
+                                        .selectable_label(
+                                            viewer.layout_mode
+                                                == MonitorLayoutMode::SingleDisplay(d.display_id),
+                                            item_label,
+                                        )
+                                        .clicked()
+                                    {
+                                        viewer.layout_mode =
+                                            MonitorLayoutMode::SingleDisplay(d.display_id);
+                                        viewer.surface_id = d.display_id as u64;
+                                        if !self.cfg.multi_screen_all_at_once {
+                                            let _ = viewer.remote.session.switch_view_mode(
+                                                SessionViewMode::FullDesktop {
+                                                    active_display_ids: vec![d.display_id],
+                                                },
+                                            );
+                                        }
+                                    }
+                                }
+                            });
+                    }
+                });
+            });
+
+            // Row 3: Host Privacy Mode, Match Resolution/Hz, Audio Sync, Clipboard Policy & Actions, System Chords
+            ui.horizontal_wrapped(|ui| {
+                // Privacy Mode Toggle
+                let priv_label = if viewer.privacy_mode_active {
+                    "🕶 Host Privacy Mode: ON"
+                } else {
+                    "🕶 Host Privacy Mode"
+                };
+                if ui
+                    .selectable_label(viewer.privacy_mode_active, priv_label)
+                    .on_hover_text("开启受控端隐私黑屏幕布并锁定受控机物理键鼠输入")
+                    .clicked()
+                {
+                    let next = !viewer.privacy_mode_active;
+                    viewer.privacy_mode_active = next;
+                    let _ = viewer.remote.session.send_virtual_display(
+                        VirtualDisplayCommand::SetPrivacyMode {
+                            blank_physical_monitors: next,
+                            block_physical_input: next,
+                            mute_local_speakers: false,
+                        },
+                    );
+                    let _ = viewer.remote.session.send_virtual_display(
+                        VirtualDisplayCommand::SetPrivacyBlankPhysicalMonitors { enabled: next },
+                    );
+                }
+
+                if ui
+                    .button("🖥 Match Native Resolution & Hz")
+                    .on_hover_text("将远端显示器分辨率与刷新率切换为匹配主控窗口规格，断开时自动恢复")
+                    .clicked()
+                {
+                    request_match_res = true;
+                }
+
+                let sat_label = if viewer.satellites_open {
+                    "🪟 Native 4K Windows: OPEN"
+                } else {
+                    "🪟 Pop-Out All Native Screens"
+                };
+                if ui
+                    .selectable_label(viewer.satellites_open, sat_label)
+                    .on_hover_text("快捷键 Ctrl+Alt+Shift+W：为远端每块显示器弹出独立原生 D3D11 Flip-Model (ALLOW_TEARING) 1:1 高刷窗口（按 F11 切换全屏）")
+                    .clicked()
+                {
+                    toggle_satellites = true;
+                }
+
+                // Audio Mute / WASAPI AvSyncClock Status
+                let audio_pkts = viewer
+                    .remote
+                    .audio_packets_received
+                    .load(Ordering::Relaxed);
+                let audio_dropped = viewer
+                    .remote
+                    .audio_packets_dropped
+                    .load(Ordering::Relaxed);
+                let aud_telem = viewer.audio_player.telemetry();
+                let audio_label = if viewer.audio_enabled {
+                    if audio_pkts > 0 {
+                        format!(
+                            "🔊 Audio Sync (AV {:+.1}ms · {} pkts)",
+                            aud_telem.av_skew_ms, audio_pkts
+                        )
+                    } else {
+                        "🔊 Audio ON".to_string()
+                    }
+                } else {
+                    "🔇 Audio Muted".to_string()
+                };
+                if ui
+                    .selectable_label(viewer.audio_enabled, audio_label)
+                    .on_hover_text(format!(
+                        "音频输出后端：{} | 已收 {} 包，队列 {:.1}ms，A/V 同步偏差 {:+.1}ms，自适应重采样 {:.4}x，溢出丢弃 {} 包",
+                        aud_telem.backend,
+                        audio_pkts,
+                        aud_telem.queued_ms,
+                        aud_telem.av_skew_ms,
+                        aud_telem.resample_ratio,
+                        audio_dropped
+                    ))
+                    .clicked()
+                {
+                    viewer.audio_enabled = !viewer.audio_enabled;
+                    viewer.audio_player.set_muted(!viewer.audio_enabled);
+                    let _ = viewer.remote.session.send_control(ControlMessage::AudioConfig {
+                        enabled: viewer.audio_enabled,
+                        codec: AudioCodec::PcmI16Lossless,
+                        sample_rate_hz: 48_000,
+                        channels: 2,
+                    });
+                }
+
+                ui.separator();
+                clipboard_policy_combo(ui, "live-clip-policy", &mut viewer.clipboard_policy);
+                let pull_tip = match viewer.last_clipboard_chars {
+                    Some(n) => format!("主动向受控主机拉取当前纯文本剪贴板（最近接收 {n} 字符）"),
+                    None => "主动向受控主机拉取当前纯文本剪贴板".to_string(),
+                };
+                if ui
+                    .add_enabled(
+                        viewer.clipboard_policy != ClipboardPolicy::Disabled,
+                        egui::Button::new("📋 Pull Remote"),
+                    )
+                    .on_hover_text(pull_tip)
+                    .clicked()
+                {
+                    viewer.allow_next_clipboard_pull = true;
+                    let _ = viewer
+                        .remote
+                        .session
+                        .request_remote_clipboard(ClipboardFormatKind::PlainText);
+                }
+                if ui
+                    .add_enabled(
+                        viewer.clipboard_policy != ClipboardPolicy::Disabled,
+                        egui::Button::new("📤 Push Local"),
+                    )
+                    .on_hover_text("将主控机本地剪贴板推送至受控主机（广播模式下同步推送至全部主机）")
+                    .clicked()
+                {
+                    request_push_clip = true;
+                }
+
+                ui.separator();
+                ui.label("系统键:");
+                if ui.small_button("Ctrl+Alt+Del").clicked() {
+                    fire_power = Some(HostPowerCommand::SendCtrlAltDel);
+                }
+                if ui.small_button("Alt+Tab").clicked() {
+                    fire_chord = Some(SystemChord::AltTab);
+                }
+                if ui.small_button("Win").clicked() {
+                    fire_chord = Some(SystemChord::WindowsKey);
+                }
+                if ui.small_button("Ctrl+Shift+Esc").clicked() {
+                    fire_chord = Some(SystemChord::CtrlShiftEsc);
+                }
+                if ui.small_button("Win+D").clicked() {
+                    fire_chord = Some(SystemChord::WinShowDesktop);
+                }
+                if ui.small_button("🔒 Lock Host").clicked() {
+                    fire_power = Some(HostPowerCommand::LockWorkstation);
                 }
             });
-        });
+        }
+
+        if uncapture_active {
+            self.release_captured_modifiers();
+        }
+        if request_match_res {
+            self.match_client_native_resolution();
+        }
+        if request_push_clip {
+            self.push_local_clipboard_to_targets();
+        }
+        if toggle_satellites {
+            self.toggle_active_satellite_windows();
+        }
+        if let Some(chord) = fire_chord {
+            self.trigger_system_chord(chord);
+        }
+        if let Some(power_cmd) = fire_power {
+            self.send_target_control(ControlMessage::Power(power_cmd));
+        }
+        if disconnect_active {
+            self.disconnect_session(self.active_session_idx);
+            return;
+        }
+
         ui.separator();
 
+        // Multi-Screen Canvas: render All Screens Simultaneously (or focused Single Display)
         let avail = ui.available_size();
         let (response, painter) = ui.allocate_painter(avail, egui::Sense::click());
         let ppp = ui.ctx().pixels_per_point().max(1.0);
-        let (width, height) = viewer.frame_size;
-        let rect = compute_display_rect(response.rect, width, height, ppp, viewer.scale_mode);
 
-        if let Some(texture) = &viewer.texture {
-            painter.image(
-                texture.id(),
-                rect,
-                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                egui::Color32::WHITE,
-            );
+        let viewer = &mut self.sessions[self.active_session_idx];
+        let tile_specs = collect_viewer_tile_specs(viewer);
+        let placements = compute_wall_placements(
+            response.rect,
+            &tile_specs,
+            ppp,
+            viewer.scale_mode,
+        );
 
-            // Overlay decoupled 0ms remote hardware cursor when active (e.g. DXGI capture hosts).
-            let cursor = viewer.cursor_slot.snapshot();
-            if cursor.has_updates && cursor.visible && width > 0 && height > 0 {
-                if let Some(shape) = &cursor.shape {
-                    let need_upload = viewer
-                        .cursor_texture
-                        .as_ref()
-                        .is_none_or(|(hash, _)| *hash != cursor.shape_hash);
-                    if need_upload {
-                        let img = egui::ColorImage::from_rgba_unmultiplied(
-                            [shape.width as usize, shape.height as usize],
-                            &shape.rgba,
-                        );
-                        let handle = ui.ctx().load_texture(
-                            "remote-cursor",
-                            img,
-                            egui::TextureOptions::LINEAR,
-                        );
-                        viewer.cursor_texture = Some((cursor.shape_hash, handle));
-                    }
-                    if let Some((_, cur_tex)) = &viewer.cursor_texture {
-                        let scale_x = rect.width() / width as f32;
-                        let scale_y = rect.height() / height as f32;
-                        let pos_x =
-                            rect.min.x + (cursor.x as f32 - shape.hotspot_x as f32) * scale_x;
-                        let pos_y =
-                            rect.min.y + (cursor.y as f32 - shape.hotspot_y as f32) * scale_y;
-                        let cur_w = (shape.width as f32 * scale_x).max(shape.width as f32 / ppp);
-                        let cur_h = (shape.height as f32 * scale_y).max(shape.height as f32 / ppp);
-                        let cur_rect = egui::Rect::from_min_size(
-                            egui::pos2(pos_x, pos_y),
-                            egui::vec2(cur_w, cur_h),
-                        );
-                        if rect.intersects(cur_rect) {
-                            painter.with_clip_rect(rect).image(
-                                cur_tex.id(),
-                                cur_rect,
-                                egui::Rect::from_min_max(
-                                    egui::pos2(0.0, 0.0),
-                                    egui::pos2(1.0, 1.0),
-                                ),
-                                egui::Color32::WHITE,
-                            );
-                        }
-                    }
-                }
-                if viewer.captured && response.hovered() {
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::None);
-                }
-            }
-        } else {
+        viewer.track_rects.clear();
+        let cursor = viewer.remote.cursor.snapshot();
+        let mut cursor_drawn = false;
+
+        if placements.is_empty() {
             painter.text(
-                rect.center(),
+                response.rect.center(),
                 egui::Align2::CENTER_CENTER,
-                "等待第一帧画面…",
+                "等待远端多屏画面流…",
                 egui::FontId::proportional(18.0),
                 egui::Color32::GRAY,
             );
-        }
-        viewer.image_rect = Some(rect);
-        if disconnect {
-            self.disconnect();
+        } else {
+            let multi_wall = placements.len() > 1;
+            for tile in &placements {
+                viewer
+                    .track_rects
+                    .insert(tile.track_id, (tile.display_id, tile.image_rect));
+
+                // Subtle frame border in multi-screen wall mode so monitor boundaries are crystal clear.
+                if multi_wall {
+                    painter.rect_filled(
+                        tile.cell_rect,
+                        2.0,
+                        egui::Color32::from_rgb(14, 17, 22),
+                    );
+                    let active_tile = viewer.surface_id == tile.display_id as u64;
+                    let stroke_color = if active_tile {
+                        egui::Color32::from_rgb(80, 195, 255)
+                    } else {
+                        egui::Color32::from_rgb(55, 62, 72)
+                    };
+                    painter.rect_stroke(
+                        tile.image_rect,
+                        0.0,
+                        egui::Stroke::new(if active_tile { 1.5 } else { 1.0 }, stroke_color),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+
+                if let Some(texture) = viewer.track_textures.get(&tile.track_id) {
+                    painter.image(
+                        texture.id(),
+                        tile.image_rect,
+                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                        egui::Color32::WHITE,
+                    );
+
+                    // Overlay decoupled 0ms remote hardware cursor onto whichever display owns `cursor.surface_id`!
+                    let cursor_matches_tile = cursor.surface_id == tile.display_id as u64
+                        || (!multi_wall && tile.index == 0);
+                    if cursor.has_updates
+                        && cursor.visible
+                        && cursor_matches_tile
+                        && tile.width > 0
+                        && tile.height > 0
+                    {
+                        if let Some(shape) = &cursor.shape {
+                            let need_upload = viewer
+                                .cursor_texture
+                                .as_ref()
+                                .is_none_or(|(hash, _)| *hash != cursor.shape_hash);
+                            if need_upload {
+                                let img = egui::ColorImage::from_rgba_unmultiplied(
+                                    [shape.width as usize, shape.height as usize],
+                                    &shape.rgba,
+                                );
+                                let handle = ui.ctx().load_texture(
+                                    "remote-cursor",
+                                    img,
+                                    egui::TextureOptions::LINEAR,
+                                );
+                                viewer.cursor_texture = Some((cursor.shape_hash, handle));
+                            }
+                            if let Some((_, cur_tex)) = &viewer.cursor_texture {
+                                let scale_x = tile.image_rect.width() / tile.width as f32;
+                                let scale_y = tile.image_rect.height() / tile.height as f32;
+                                let pos_x = tile.image_rect.min.x
+                                    + (cursor.x as f32 - shape.hotspot_x as f32) * scale_x;
+                                let pos_y = tile.image_rect.min.y
+                                    + (cursor.y as f32 - shape.hotspot_y as f32) * scale_y;
+                                let cur_w =
+                                    (shape.width as f32 * scale_x).max(shape.width as f32 / ppp);
+                                let cur_h =
+                                    (shape.height as f32 * scale_y).max(shape.height as f32 / ppp);
+                                let cur_rect = egui::Rect::from_min_size(
+                                    egui::pos2(pos_x, pos_y),
+                                    egui::vec2(cur_w, cur_h),
+                                );
+                                if tile.image_rect.intersects(cur_rect) {
+                                    painter.with_clip_rect(tile.image_rect).image(
+                                        cur_tex.id(),
+                                        cur_rect,
+                                        egui::Rect::from_min_max(
+                                            egui::pos2(0.0, 0.0),
+                                            egui::pos2(1.0, 1.0),
+                                        ),
+                                        egui::Color32::WHITE,
+                                    );
+                                }
+                            }
+                        }
+                        cursor_drawn = true;
+                    }
+                } else {
+                    painter.rect_filled(
+                        tile.image_rect,
+                        2.0,
+                        egui::Color32::from_rgb(18, 22, 28),
+                    );
+                    painter.text(
+                        tile.image_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        format!("显示器 {} (Track {}) 等待关键帧…", tile.display_id, tile.track_id),
+                        egui::FontId::proportional(14.0),
+                        egui::Color32::GRAY,
+                    );
+                }
+
+                // Per-screen resolution / Hz / track overlay badge
+                if multi_wall || tile.width > 0 {
+                    let meta_opt = viewer.remote.tracks.track_metadata(tile.track_id);
+                    let live_fps = meta_opt.as_ref().map_or(0.0, |m| m.fps);
+                    let fresh_ms = viewer
+                        .last_frame_at
+                        .map_or(0, |t| t.elapsed().as_millis() as u64);
+                    let badge_text = if let Some(m) = &meta_opt {
+                        format!(
+                            "Screen #{} · ID {} · {}×{} @{}Hz ({:.0}fps) · T{}/{:?}/{:?} · #{} (PTS {}ms, {}f/{}aux, Δ{}ms)",
+                            tile.index + 1,
+                            tile.display_id,
+                            tile.width,
+                            tile.height,
+                            tile.refresh_hz,
+                            live_fps,
+                            m.track_id,
+                            m.codec,
+                            m.chroma,
+                            m.frame_id,
+                            m.capture_pts_us / 1_000,
+                            m.frames_routed,
+                            m.aux_chroma_frames,
+                            fresh_ms
+                        )
+                    } else {
+                        format!(
+                            "Screen #{} · ID {} · {}×{} @{}Hz · T{}",
+                            tile.index + 1,
+                            tile.display_id,
+                            tile.width,
+                            tile.height,
+                            tile.refresh_hz,
+                            tile.track_id
+                        )
+                    };
+                    let badge_pos = tile.image_rect.min + egui::vec2(8.0, 6.0);
+                    let galley = painter.layout_no_wrap(
+                        badge_text,
+                        egui::FontId::monospace(11.5),
+                        egui::Color32::from_rgb(225, 235, 245),
+                    );
+                    let bg_rect =
+                        egui::Rect::from_min_size(badge_pos, galley.size() + egui::vec2(10.0, 4.0));
+                    if tile.image_rect.contains_rect(bg_rect) {
+                        painter.rect_filled(
+                            bg_rect,
+                            3.0,
+                            egui::Color32::from_rgba_unmultiplied(12, 16, 24, 190),
+                        );
+                        painter.galley(
+                            badge_pos + egui::vec2(5.0, 2.0),
+                            galley,
+                            egui::Color32::WHITE,
+                        );
+                    }
+                }
+            }
+
+            if cursor_drawn && viewer.captured && response.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::None);
+            }
         }
     }
 }
@@ -1120,79 +2305,593 @@ impl eframe::App for DesktopApp {
     }
 
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
-        if self.page != Page::Remote {
-            return;
-        }
-        let Some(viewer) = self.viewer.as_mut() else {
-            return;
-        };
-        let Some(rect) = viewer.image_rect else {
-            return;
-        };
-
-        if !viewer.captured {
-            // A click on the picture starts capturing; the click itself still goes to egui.
-            let clicked = raw_input.events.iter().any(|event| {
-                matches!(event, egui::Event::PointerButton { pos, pressed: true, .. } if rect.contains(*pos))
-            });
-            if clicked {
-                viewer.captured = true;
-            }
+        // 1. If the window loses OS focus while captured, immediately release all modifiers on
+        //    all sessions BEFORE uncapturing so no modifier can get stuck on any remote host!
+        let lost_focus = raw_input
+            .events
+            .iter()
+            .any(|ev| matches!(ev, egui::Event::WindowFocused(false)));
+        if lost_focus {
+            self.release_captured_modifiers();
             return;
         }
 
-        let release = raw_input.events.iter().any(|event| {
-            matches!(event, egui::Event::Key { key: egui::Key::Escape, pressed: true, modifiers, .. }
-                if modifiers.ctrl && modifiers.alt && modifiers.shift)
+        if self.page != Page::Remote || self.sessions.is_empty() {
+            return;
+        }
+        if self.active_session_idx >= self.sessions.len() {
+            self.active_session_idx = self.sessions.len() - 1;
+        }
+
+        // 2. Global cockpit hotkey `Ctrl+Alt+Shift+B`: toggle Simultaneous Broadcast Mode!
+        let toggle_broadcast = raw_input.events.iter().any(|event| {
+            matches!(
+                event,
+                egui::Event::Key {
+                    key: egui::Key::B,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if modifiers.ctrl && modifiers.alt && modifiers.shift
+            )
         });
-        if release {
-            viewer.captured = false;
+        if toggle_broadcast {
+            self.broadcast_input = !self.broadcast_input;
             raw_input.events.retain(|event| {
                 !matches!(
                     event,
-                    egui::Event::Key { .. } | egui::Event::Text(_) | egui::Event::Ime(_)
+                    egui::Event::Key {
+                        key: egui::Key::B,
+                        ..
+                    }
+                )
+            });
+        }
+
+        // 3. Global uncapture hotkey `Ctrl+Alt+Shift+Escape`: emit all 8 modifier key-ups +
+        //    `InputEvent::ReleaseAllKeys` BEFORE setting `captured = false`!
+        let release_capture = raw_input.events.iter().any(|event| {
+            matches!(
+                event,
+                egui::Event::Key {
+                    key: egui::Key::Escape,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if modifiers.ctrl && modifiers.alt && modifiers.shift
+            )
+        });
+        if release_capture {
+            self.release_captured_modifiers();
+            raw_input.events.retain(|event| {
+                !matches!(
+                    event,
+                    egui::Event::Key { .. }
+                        | egui::Event::Text(_)
+                        | egui::Event::Ime(_)
+                        | egui::Event::Paste(_)
                 )
             });
             return;
         }
 
-        let mut pointer = std::mem::take(&mut viewer.pointer);
-        let mut remote = Vec::new();
-        raw_input.events.retain(|event| {
-            let inside = match event {
-                egui::Event::PointerMoved(pos) | egui::Event::PointerButton { pos, .. } => {
-                    rect.contains(*pos)
-                }
-                egui::Event::MouseWheel { .. } => {
-                    pointer.last_position().is_some_and(|pos| rect.contains(pos))
-                }
-                _ => false,
-            };
-            let goes_remote = match event {
-                // Everything typed goes to the remote machine while input is captured.
-                egui::Event::Key { .. }
-                | egui::Event::Text(_)
-                | egui::Event::Ime(_)
-                | egui::Event::PointerGone => true,
-                egui::Event::PointerMoved(_)
-                | egui::Event::PointerButton { .. }
-                | egui::Event::MouseWheel { .. } => inside,
-                _ => false,
-            };
-            if goes_remote {
-                remote.push(event.clone());
-            }
-            !goes_remote
-        });
-        if !remote.is_empty() {
-            let events = input::translate(&remote, rect, viewer.surface_id, &mut pointer);
-            if !events.is_empty()
-                && let Err(err) = viewer.session.send_input_batch(events)
-            {
-                warn!("input not sent: {err}");
+        let track_rects = self.sessions[self.active_session_idx].track_rects.clone();
+        if track_rects.is_empty() {
+            return;
+        }
+
+        // 4. First-click capture fix: clicking inside ANY remote screen tile starts capturing AND
+        //    falls straight through so the very first click is forwarded to that exact screen tile
+        //    instead of being swallowed!
+        if !self.sessions[self.active_session_idx].captured {
+            let clicked_tile = raw_input.events.iter().find_map(|event| match event {
+                egui::Event::PointerButton {
+                    pos, pressed: true, ..
+                } => map_pointer_to_tile(&track_rects, *pos),
+                _ => None,
+            });
+            if let Some((_, surface_id, _, _, _)) = clicked_tile {
+                let active = &mut self.sessions[self.active_session_idx];
+                active.captured = true;
+                active.surface_id = surface_id;
+            } else {
+                return;
             }
         }
-        viewer.pointer = pointer;
+
+        // 5. Translate pointer events per hovered monitor tile, keyboard/IME events, and Paste events!
+        let mut pointer_events: Vec<InputEvent> = Vec::new();
+        let mut key_and_text_events: Vec<InputEvent> = Vec::new();
+        let mut pasted_texts: Vec<String> = Vec::new();
+
+        {
+            let active = &mut self.sessions[self.active_session_idx];
+            let mut pointer = std::mem::take(&mut active.pointer);
+            let mut active_surface = active.surface_id;
+            let clip_policy = active.clipboard_policy;
+
+            raw_input.events.retain(|event| match event {
+                egui::Event::PointerMoved(pos) | egui::Event::PointerButton { pos, .. } => {
+                    if let Some((_tid, surface_id, tile_rect, _nx, _ny)) =
+                        map_pointer_to_tile(&track_rects, *pos)
+                    {
+                        active_surface = surface_id;
+                        let translated = input::translate(
+                            std::slice::from_ref(event),
+                            tile_rect,
+                            surface_id,
+                            &mut pointer,
+                        );
+                        pointer_events.extend(translated);
+                        false
+                    } else {
+                        true
+                    }
+                }
+                egui::Event::MouseWheel { .. } => {
+                    if let Some(last_pos) = pointer.last_position()
+                        && let Some((_tid, surface_id, tile_rect, _nx, _ny)) =
+                            map_pointer_to_tile(&track_rects, last_pos)
+                    {
+                        active_surface = surface_id;
+                        let translated = input::translate(
+                            std::slice::from_ref(event),
+                            tile_rect,
+                            surface_id,
+                            &mut pointer,
+                        );
+                        pointer_events.extend(translated);
+                        false
+                    } else {
+                        true
+                    }
+                }
+                egui::Event::PointerGone => {
+                    let dummy_rect = egui::Rect::ZERO;
+                    let _ = input::translate(
+                        std::slice::from_ref(event),
+                        dummy_rect,
+                        active_surface,
+                        &mut pointer,
+                    );
+                    false
+                }
+                egui::Event::Key { .. } | egui::Event::Text(_) | egui::Event::Ime(_) => {
+                    let dummy_rect =
+                        egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(100.0, 100.0));
+                    let translated = input::translate(
+                        std::slice::from_ref(event),
+                        dummy_rect,
+                        active_surface,
+                        &mut pointer,
+                    );
+                    key_and_text_events.extend(translated);
+                    false
+                }
+                egui::Event::Paste(text) => {
+                    if !text.is_empty() && clip_policy != ClipboardPolicy::Disabled {
+                        pasted_texts.push(text.clone());
+                    }
+                    false
+                }
+                _ => true,
+            });
+
+            active.surface_id = active_surface;
+            active.pointer = pointer;
+        }
+
+        // Send exact per-screen pointer events to the active session.
+        if !pointer_events.is_empty() {
+            self.sessions[self.active_session_idx]
+                .held_inputs
+                .observe_batch(&pointer_events);
+            if let Err(err) = self.sessions[self.active_session_idx]
+                .remote
+                .session
+                .send_input_batch(pointer_events)
+            {
+                warn!("pointer input not sent: {err}");
+            }
+        }
+
+        // Handle OS paste (`Ctrl+V` / `Cmd+V`): push clipboard text + synthesize `V` keystroke.
+        for text in pasted_texts {
+            self.last_local_clipboard = text.clone();
+            self.send_target_control(ControlMessage::Clipboard(ClipboardPayload::PlainText(text)));
+            if let Some(v_key) = input::win32_key(egui::Key::V) {
+                key_and_text_events.push(InputEvent::KeyboardKey {
+                    scancode: v_key.scancode,
+                    vk_code: v_key.vk,
+                    pressed: true,
+                    is_extended: v_key.extended,
+                });
+                key_and_text_events.push(InputEvent::KeyboardKey {
+                    scancode: v_key.scancode,
+                    vk_code: v_key.vk,
+                    pressed: false,
+                    is_extended: v_key.extended,
+                });
+            }
+        }
+
+        // Dispatch keyboard, chord, and IME events either to active session or simultaneously across ALL sessions!
+        if !key_and_text_events.is_empty() {
+            let active_idx = self.active_session_idx;
+            let broadcast = self.broadcast_input;
+            dispatch_input_to_sinks(
+                self.sessions.len(),
+                active_idx,
+                broadcast,
+                &key_and_text_events,
+                |idx, batch| {
+                    self.sessions[idx].held_inputs.observe_batch(batch);
+                    if let Err(err) = self.sessions[idx]
+                        .remote
+                        .session
+                        .send_input_batch(batch.to_vec())
+                    {
+                        warn!(session_idx = idx, "keyboard input not sent: {err}");
+                    }
+                },
+            );
+        }
+    }
+}
+
+/// Pure multi-session broadcast dispatcher: dispatches `batch` simultaneously to ALL `session_count`
+/// sessions when `broadcast == true`, or strictly to `active_idx` when `broadcast == false`.
+pub fn dispatch_input_to_sinks(
+    session_count: usize,
+    active_idx: usize,
+    broadcast: bool,
+    batch: &[InputEvent],
+    mut send_fn: impl FnMut(usize, &[InputEvent]),
+) {
+    if batch.is_empty() || session_count == 0 {
+        return;
+    }
+    if broadcast {
+        for idx in 0..session_count {
+            send_fn(idx, batch);
+        }
+    } else if active_idx < session_count {
+        send_fn(active_idx, batch);
+    }
+}
+
+/// Builds the fail-safe modifier key-up batch (`ControlLeft`, `ControlRight`, `AltLeft`, `AltRight`,
+/// `ShiftLeft`, `ShiftRight`, `SuperLeft`, `SuperRight` + `InputEvent::ReleaseAllKeys`) sent BEFORE
+/// uncapturing input so modifiers never stick on the remote host.
+pub fn build_modifier_release_batch() -> Vec<InputEvent> {
+    use egui::Key;
+    let modifiers = [
+        Key::ControlLeft,
+        Key::ControlRight,
+        Key::AltLeft,
+        Key::AltRight,
+        Key::ShiftLeft,
+        Key::ShiftRight,
+        Key::SuperLeft,
+        Key::SuperRight,
+    ];
+    let mut batch = Vec::with_capacity(modifiers.len() + 1);
+    for key in modifiers {
+        if let Some(win) = input::win32_key(key) {
+            batch.push(InputEvent::KeyboardKey {
+                scancode: win.scancode,
+                vk_code: win.vk,
+                pressed: false,
+                is_extended: win.extended,
+            });
+        }
+    }
+    batch.push(InputEvent::ReleaseAllKeys);
+    batch
+}
+
+/// Uncaptures a session safely by emitting `build_modifier_release_batch()` BEFORE setting `*captured = false`.
+pub fn uncapture_with_release(captured: &mut bool, mut send_fn: impl FnMut(Vec<InputEvent>)) {
+    if *captured {
+        send_fn(build_modifier_release_batch());
+        *captured = false;
+    }
+}
+
+/// Builds a complete key-down + key-up `InputEvent` sequence for a system chord.
+pub fn build_system_chord_events(chord: SystemChord) -> Vec<InputEvent> {
+    use egui::Key;
+    let keys: &[Key] = match chord {
+        SystemChord::AltTab => &[Key::AltLeft, Key::Tab],
+        SystemChord::WindowsKey => &[Key::SuperLeft],
+        SystemChord::CtrlShiftEsc => &[Key::ControlLeft, Key::ShiftLeft, Key::Escape],
+        SystemChord::WinShowDesktop => &[Key::SuperLeft, Key::D],
+    };
+    let mut events = Vec::with_capacity(keys.len() * 2);
+    for &k in keys {
+        if let Some(w) = input::win32_key(k) {
+            events.push(InputEvent::KeyboardKey {
+                scancode: w.scancode,
+                vk_code: w.vk,
+                pressed: true,
+                is_extended: w.extended,
+            });
+        }
+    }
+    for &k in keys.iter().rev() {
+        if let Some(w) = input::win32_key(k) {
+            events.push(InputEvent::KeyboardKey {
+                scancode: w.scancode,
+                vk_code: w.vk,
+                pressed: false,
+                is_extended: w.extended,
+            });
+        }
+    }
+    events
+}
+
+/// Formats the encrypted transport route tier badge shown in the remote control bar.
+pub fn format_route_tier_badge(tier: Option<TransportTier>) -> &'static str {
+    match tier {
+        Some(TransportTier::LanDirect) => "LanDirect E2EE",
+        Some(TransportTier::Ipv6Direct) => "Ipv6Direct E2EE",
+        Some(TransportTier::UpnpMapped) => "UpnpMapped E2EE",
+        Some(TransportTier::Ipv4HolePunch) => "Ipv4HolePunch E2EE",
+        Some(TransportTier::RelayUdp) => "RelayUdp E2EE",
+        Some(TransportTier::RelayTls443) => "RelayTls443 E2EE",
+        None => "Negotiating E2EE",
+    }
+}
+
+fn clipboard_policy_combo(ui: &mut egui::Ui, id_salt: &str, policy: &mut ClipboardPolicy) {
+    let text = match *policy {
+        ClipboardPolicy::Bidirectional => "📋 Bidirectional",
+        ClipboardPolicy::ClientToHostOnly => "📋 Push-Only",
+        ClipboardPolicy::ExplicitPullFromHost => "📋 Explicit Pull",
+        ClipboardPolicy::Disabled => "📋 Off",
+    };
+    egui::ComboBox::from_id_salt(id_salt)
+        .selected_text(text)
+        .show_ui(ui, |ui| {
+            ui.selectable_value(
+                policy,
+                ClipboardPolicy::Bidirectional,
+                "Bidirectional（双向自动同步）",
+            );
+            ui.selectable_value(
+                policy,
+                ClipboardPolicy::ClientToHostOnly,
+                "Push-Only（仅主控推送至受控）",
+            );
+            ui.selectable_value(
+                policy,
+                ClipboardPolicy::ExplicitPullFromHost,
+                "Explicit Pull（仅手动拉取）",
+            );
+            ui.selectable_value(policy, ClipboardPolicy::Disabled, "Off（完全禁止）");
+        });
+}
+
+/// Collects the active tile specifications for `viewer` based on its `MonitorLayoutMode`,
+/// live decoded tracks, and host `DisplayTopology`.
+fn collect_viewer_tile_specs(viewer: &Viewer) -> Vec<WallTileSpec> {
+    let topology = viewer.remote.session.topology();
+    let snapshots = viewer.remote.tracks.track_snapshots();
+
+    let mut tiles: Vec<WallTileSpec> = Vec::new();
+    for (track_id, meta, _slot) in &snapshots {
+        let target_display_id = viewer
+            .remote
+            .session
+            .track_config(*track_id)
+            .map(|c| c.target_id as u32)
+            .unwrap_or_else(|| {
+                if snapshots.len() == 1 {
+                    viewer.surface_id as u32
+                } else {
+                    u32::from(*track_id)
+                }
+            });
+
+        if let MonitorLayoutMode::SingleDisplay(wanted_did) = viewer.layout_mode
+            && target_display_id != wanted_did
+            && snapshots.len() > 1
+        {
+            continue;
+        }
+
+        let disp_desc = topology
+            .as_ref()
+            .and_then(|t| t.displays.iter().find(|d| d.display_id == target_display_id));
+        let (width, height) = viewer
+            .track_sizes
+            .get(track_id)
+            .copied()
+            .unwrap_or((meta.width, meta.height));
+
+        tiles.push(WallTileSpec {
+            track_id: *track_id,
+            display_id: target_display_id,
+            desktop_x: disp_desc.map_or((target_display_id as i32) * 3840, |d| d.desktop_x),
+            desktop_y: disp_desc.map_or(0, |d| d.desktop_y),
+            width: width.max(disp_desc.map_or(1920, |d| d.width)),
+            height: height.max(disp_desc.map_or(1080, |d| d.height)),
+            refresh_hz: disp_desc.map_or(160, |d| d.refresh_hz),
+        });
+    }
+
+    tiles
+}
+
+/// Computes `(cols, rows)` for `count` screens in the Multi-Screen Wall:
+/// - 1 screen -> `1×1` full panel
+/// - 2 screens -> `2×1` side-by-side
+/// - 3–4 screens -> `2×2` 4K cockpit wall
+/// - 5+ screens -> responsive grid
+pub fn wall_grid_dimensions(count: usize) -> (usize, usize) {
+    match count {
+        0 => (0, 0),
+        1 => (1, 1),
+        2 => (2, 1),
+        3 | 4 => (2, 2),
+        n => {
+            let cols = (n as f32).sqrt().ceil() as usize;
+            let rows = n.div_ceil(cols);
+            (cols, rows)
+        }
+    }
+}
+
+/// Computes non-overlapping, Retina pixel-snapped screen tile rectangles ordered by remote
+/// `(desktop_y, desktop_x, display_id, track_id)`.
+pub fn compute_wall_placements(
+    outer: egui::Rect,
+    specs: &[WallTileSpec],
+    ppp: f32,
+    single_scale_mode: ScaleMode,
+) -> Vec<WallTilePlacement> {
+    if specs.is_empty() || outer.width() <= 0.0 || outer.height() <= 0.0 {
+        return Vec::new();
+    }
+    let mut ordered = specs.to_vec();
+    ordered.sort_by_key(|s| (s.desktop_y, s.desktop_x, s.display_id, s.track_id));
+
+    let count = ordered.len();
+    let (cols, rows) = wall_grid_dimensions(count);
+    let cell_w = outer.width() / cols as f32;
+    let cell_h = outer.height() / rows as f32;
+    // Leave a 2pt visual gutter between multi-monitor tiles so adjacent tile rects never touch or overlap.
+    let gutter = if count > 1 { 2.0 } else { 0.0 };
+
+    let mut placements = Vec::with_capacity(count);
+    for (index, spec) in ordered.into_iter().enumerate() {
+        let col = index % cols;
+        let row = index / cols;
+        let raw_cell = egui::Rect::from_min_size(
+            egui::pos2(
+                outer.min.x + col as f32 * cell_w,
+                outer.min.y + row as f32 * cell_h,
+            ),
+            egui::vec2(cell_w, cell_h),
+        );
+        let padded_cell = if gutter > 0.0 && raw_cell.width() > 8.0 && raw_cell.height() > 8.0 {
+            raw_cell.shrink(gutter)
+        } else {
+            raw_cell
+        };
+        let mode = if count == 1 {
+            single_scale_mode
+        } else {
+            ScaleMode::FitWindow
+        };
+        let image_rect =
+            compute_display_rect(padded_cell, spec.width, spec.height, ppp, mode);
+        placements.push(WallTilePlacement {
+            index,
+            track_id: spec.track_id,
+            display_id: spec.display_id,
+            cell_rect: padded_cell,
+            image_rect,
+            width: spec.width,
+            height: spec.height,
+            refresh_hz: spec.refresh_hz,
+        });
+    }
+    placements
+}
+
+/// Convenience map wrapper returning `track_id -> (display_id, image_rect)` for the Multi-Screen Wall.
+#[cfg(test)]
+pub fn compute_wall_layout(
+    outer: egui::Rect,
+    specs: &[WallTileSpec],
+    ppp: f32,
+    single_scale_mode: ScaleMode,
+) -> BTreeMap<u16, (u32, egui::Rect)> {
+    compute_wall_placements(outer, specs, ppp, single_scale_mode)
+        .into_iter()
+        .map(|p| (p.track_id, (p.display_id, p.image_rect)))
+        .collect()
+}
+
+/// Maps a local window pointer coordinate `pos` to `(track_id, surface_id, tile_rect, norm_x, norm_y)`
+/// for whichever screen tile contains `pos`.
+pub fn map_pointer_to_tile(
+    track_rects: &BTreeMap<u16, (u32, egui::Rect)>,
+    pos: egui::Pos2,
+) -> Option<(u16, u64, egui::Rect, f32, f32)> {
+    for (&track_id, &(display_id, rect)) in track_rects {
+        if rect.contains(pos) {
+            let size = rect.size();
+            let norm_x = if size.x > 0.0 {
+                ((pos.x - rect.min.x) / size.x).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let norm_y = if size.y > 0.0 {
+                ((pos.y - rect.min.y) / size.y).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            return Some((track_id, u64::from(display_id), rect, norm_x, norm_y));
+        }
+    }
+    None
+}
+
+/// Reads plain text from the operator's local OS clipboard (for `"📤 Push Local"`).
+fn read_os_clipboard_text() -> Option<String> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::HGLOBAL;
+        use windows::Win32::System::DataExchange::{
+            CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+        };
+        use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+        const CF_UNICODETEXT_FMT: u32 = 13;
+        unsafe {
+            if IsClipboardFormatAvailable(CF_UNICODETEXT_FMT).is_err() {
+                return None;
+            }
+            if OpenClipboard(None).is_err() {
+                return None;
+            }
+            let out = match GetClipboardData(CF_UNICODETEXT_FMT) {
+                Ok(h) if !h.0.is_null() => {
+                    let hg = HGLOBAL(h.0);
+                    let size = GlobalSize(hg).min(1024 * 1024);
+                    let ptr = GlobalLock(hg);
+                    let s = if !ptr.is_null() && size >= 2 {
+                        let slice = std::slice::from_raw_parts(ptr.cast::<u16>(), size / 2);
+                        let len = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+                        Some(String::from_utf16_lossy(&slice[..len]))
+                    } else {
+                        None
+                    };
+                    if !ptr.is_null() {
+                        let _ = GlobalUnlock(hg);
+                    }
+                    s
+                }
+                _ => None,
+            };
+            let _ = CloseClipboard();
+            out.filter(|s| !s.is_empty())
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("pbpaste")
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .filter(|s| !s.is_empty())
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        None
     }
 }
 
@@ -1231,7 +2930,10 @@ fn snap_rect_to_physical_pixels(rect: egui::Rect, ppp: f32) -> egui::Rect {
     let min_y = (rect.min.y * ppp).round() / ppp;
     let max_x = (rect.max.x * ppp).round() / ppp;
     let max_y = (rect.max.y * ppp).round() / ppp;
-    egui::Rect::from_min_max(egui::pos2(min_x, min_y), egui::pos2(max_x.max(min_x), max_y.max(min_y)))
+    egui::Rect::from_min_max(
+        egui::pos2(min_x, min_y),
+        egui::pos2(max_x.max(min_x), max_y.max(min_y)),
+    )
 }
 
 /// Computes the target display rectangle for `(width, height)` inside `outer` on a Retina screen.
@@ -1257,10 +2959,10 @@ fn compute_display_rect(
     snap_rect_to_physical_pixels(raw, ppp)
 }
 
-/// Selects the sharpest `egui::TextureOptions` for the physical Retina pixel ratio:
+/// Selects the sharpest `egui::TextureOptions` for live 4K @ 160Hz video upload:
 /// - `NEAREST` at exact 1:1 or integer 2:1 physical pixels (razor-sharp lossless font stems).
-/// - Trilinear mipmapped filtering when downscaled below 0.85x (eliminates moiré/shimmer on 4K->window).
-/// - `LINEAR` for mild non-integer scaling.
+/// - `LINEAR` with `mipmap_mode: None` at all non-integer scales so live 4K @ 160Hz multi-screen
+///   texture uploads never trigger expensive per-frame `glGenerateMipmap` (12 mip levels × 640 uploads/s)!
 fn select_texture_options(
     frame_size: (u32, u32),
     image_rect: Option<egui::Rect>,
@@ -1280,22 +2982,19 @@ fn select_texture_options(
     };
     let phys_w = rect.width() * ppp;
     let phys_h = rect.height() * ppp;
-    let ratio_x = phys_w / fw as f32;
-    let ratio_y = phys_h / fh as f32;
 
     let is_1to1 = (phys_w - fw as f32).abs() <= 1.0 && (phys_h - fh as f32).abs() <= 1.0;
-    let is_2to1 = (phys_w - (fw * 2) as f32).abs() <= 1.5 && (phys_h - (fh * 2) as f32).abs() <= 1.5;
+    let is_2to1 =
+        (phys_w - (fw * 2) as f32).abs() <= 1.5 && (phys_h - (fh * 2) as f32).abs() <= 1.5;
     if is_1to1 || is_2to1 {
         egui::TextureOptions::NEAREST
-    } else if ratio_x < 0.85 && ratio_y < 0.85 {
+    } else {
         egui::TextureOptions {
             magnification: egui::TextureFilter::Linear,
             minification: egui::TextureFilter::Linear,
             wrap_mode: egui::TextureWrapMode::ClampToEdge,
-            mipmap_mode: Some(egui::TextureFilter::Linear),
+            mipmap_mode: None,
         }
-    } else {
-        egui::TextureOptions::LINEAR
     }
 }
 
@@ -1363,7 +3062,7 @@ mod tests {
     }
 
     #[test]
-    fn retina_snapping_aligns_to_physical_pixels_and_selects_nearest_at_1to1() {
+    fn retina_snapping_aligns_to_physical_pixels_and_disables_per_frame_mipmaps() {
         let outer = egui::Rect::from_min_size(egui::pos2(0.3, 0.7), egui::vec2(1200.0, 800.0));
         let rect = compute_display_rect(outer, 1920, 1080, 2.0, ScaleMode::PixelExact1To1);
         assert!(((rect.width() * 2.0) - 1920.0).abs() < 0.01);
@@ -1381,7 +3080,175 @@ mod tests {
             ScaleMode::FitWindow,
         );
         let opts = select_texture_options((3840, 2160), Some(downscaled), 2.0, ScaleMode::FitWindow);
-        assert_eq!(opts.mipmap_mode, Some(egui::TextureFilter::Linear));
+        assert_eq!(
+            opts.mipmap_mode, None,
+            "live 4K @ 160Hz uploads must never trigger per-frame glGenerateMipmap"
+        );
+    }
+
+    #[test]
+    fn four_4k_multi_screen_wall_computes_non_overlapping_2x2_tiles_and_maps_cursor_to_exact_display_id() {
+        let outer = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1920.0, 1080.0));
+        // Provide specs out-of-order to verify spatial sorting by `(desktop_y, desktop_x)`.
+        let specs = vec![
+            WallTileSpec {
+                track_id: 3,
+                display_id: 40,
+                desktop_x: 3840,
+                desktop_y: 2160,
+                width: 3840,
+                height: 2160,
+                refresh_hz: 160,
+            },
+            WallTileSpec {
+                track_id: 0,
+                display_id: 10,
+                desktop_x: 0,
+                desktop_y: 0,
+                width: 3840,
+                height: 2160,
+                refresh_hz: 160,
+            },
+            WallTileSpec {
+                track_id: 2,
+                display_id: 30,
+                desktop_x: 0,
+                desktop_y: 2160,
+                width: 3840,
+                height: 2160,
+                refresh_hz: 160,
+            },
+            WallTileSpec {
+                track_id: 1,
+                display_id: 20,
+                desktop_x: 3840,
+                desktop_y: 0,
+                width: 3840,
+                height: 2160,
+                refresh_hz: 160,
+            },
+        ];
+
+        assert_eq!(wall_grid_dimensions(1), (1, 1));
+        assert_eq!(wall_grid_dimensions(2), (2, 1));
+        assert_eq!(wall_grid_dimensions(3), (2, 2));
+        assert_eq!(wall_grid_dimensions(4), (2, 2));
+        assert_eq!(wall_grid_dimensions(5), (3, 2));
+
+        let placements = compute_wall_placements(outer, &specs, 2.0, ScaleMode::FitWindow);
+        assert_eq!(placements.len(), 4);
+        assert_eq!(
+            placements.iter().map(|p| p.display_id).collect::<Vec<_>>(),
+            vec![10, 20, 30, 40],
+            "2x2 cockpit wall must match remote spatial desktop_x/desktop_y order"
+        );
+
+        // Every tile must lie inside `outer`, preserve 16:9 aspect, and NOT overlap any other tile!
+        for i in 0..placements.len() {
+            let r = placements[i].image_rect;
+            assert!(outer.contains_rect(r));
+            let aspect = r.width() / r.height();
+            assert!((aspect - (16.0 / 9.0)).abs() < 0.02, "aspect={aspect}");
+            for j in (i + 1)..placements.len() {
+                assert!(
+                    !r.intersects(placements[j].image_rect),
+                    "tile {i} ({r:?}) must not overlap tile {j} ({:?})",
+                    placements[j].image_rect
+                );
+            }
+        }
+
+        // Verify pointer hit-testing maps cursor coordinates inside each tile to its exact `display_id`!
+        let track_rects = compute_wall_layout(outer, &specs, 2.0, ScaleMode::FitWindow);
+        for p in &placements {
+            let center = p.image_rect.center();
+            let (hit_track, hit_surface, _rect, nx, ny) =
+                map_pointer_to_tile(&track_rects, center).expect("cursor inside tile must hit");
+            assert_eq!(hit_track, p.track_id);
+            assert_eq!(hit_surface, u64::from(p.display_id));
+            assert!((nx - 0.5).abs() < 0.01);
+            assert!((ny - 0.5).abs() < 0.01);
+        }
+    }
+
+    #[test]
+    fn simultaneous_broadcast_dispatches_chord_across_all_sessions_and_uncapture_releases_all_modifiers() {
+        let chord = build_system_chord_events(SystemChord::CtrlShiftEsc);
+        assert_eq!(
+            chord.len(),
+            6,
+            "Ctrl+Shift+Esc must contain 3 key-downs + 3 reverse key-ups"
+        );
+
+        // Single-target mode (`broadcast == false`): only active session (index 1) receives the batch.
+        let mut per_session_single: Vec<Vec<InputEvent>> = vec![Vec::new(); 3];
+        dispatch_input_to_sinks(3, 1, false, &chord, |idx, batch| {
+            per_session_single[idx].extend_from_slice(batch);
+        });
+        assert!(per_session_single[0].is_empty());
+        assert_eq!(per_session_single[1], chord);
+        assert!(per_session_single[2].is_empty());
+
+        // Simultaneous Broadcast Mode (`broadcast == true`): ALL 3 connected hosts receive the chord!
+        let mut per_session_bcast: Vec<Vec<InputEvent>> = vec![Vec::new(); 3];
+        dispatch_input_to_sinks(3, 1, true, &chord, |idx, batch| {
+            per_session_bcast[idx].extend_from_slice(batch);
+        });
+        for idx in 0..3 {
+            assert_eq!(
+                per_session_bcast[idx], chord,
+                "session {idx} must receive simultaneous broadcast chord"
+            );
+        }
+
+        // Uncapturing must emit explicit key-ups for all 8 modifier keys + `ReleaseAllKeys`
+        // BEFORE setting `captured = false`!
+        let mut captured = true;
+        let mut sent_while_still_captured = false;
+        let mut released_events = Vec::new();
+        uncapture_with_release(&mut captured, |batch| {
+            // Observe state at the exact instant the release batch is transmitted:
+            sent_while_still_captured = true;
+            released_events = batch;
+        });
+        assert!(sent_while_still_captured);
+        assert!(!captured, "captured must become false after sending modifier release batch");
+        assert_eq!(
+            released_events.len(),
+            9,
+            "8 modifier key-ups + InputEvent::ReleaseAllKeys"
+        );
+        for ev in &released_events[..8] {
+            assert!(
+                matches!(ev, InputEvent::KeyboardKey { pressed: false, .. }),
+                "expected modifier key-up, got {ev:?}"
+            );
+        }
+        assert_eq!(released_events[8], InputEvent::ReleaseAllKeys);
+    }
+
+    #[test]
+    fn route_tier_badges_cover_all_five_e2ee_transport_tiers() {
+        assert_eq!(
+            format_route_tier_badge(Some(TransportTier::LanDirect)),
+            "LanDirect E2EE"
+        );
+        assert_eq!(
+            format_route_tier_badge(Some(TransportTier::Ipv6Direct)),
+            "Ipv6Direct E2EE"
+        );
+        assert_eq!(
+            format_route_tier_badge(Some(TransportTier::Ipv4HolePunch)),
+            "Ipv4HolePunch E2EE"
+        );
+        assert_eq!(
+            format_route_tier_badge(Some(TransportTier::RelayUdp)),
+            "RelayUdp E2EE"
+        );
+        assert_eq!(
+            format_route_tier_badge(Some(TransportTier::RelayTls443)),
+            "RelayTls443 E2EE"
+        );
     }
 
     #[test]
@@ -1392,6 +3259,9 @@ mod tests {
         assert_eq!(&bgra.image.as_raw()[4..8], &[30, 20, 10, 255]);
 
         let rgba = DecodedFrame::rgba(2, 1, vec![3, 2, 1, 255, 30, 20, 10, 255]).into_ready();
-        assert_eq!(&rgba.image.as_raw()[0..8], &[3, 2, 1, 255, 30, 20, 10, 255]);
+        assert_eq!(
+            &rgba.image.as_raw()[0..8],
+            &[3, 2, 1, 255, 30, 20, 10, 255]
+        );
     }
 }

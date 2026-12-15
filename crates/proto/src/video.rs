@@ -61,7 +61,7 @@ pub struct VideoTrackConfig {
     pub intra_refresh: bool,
 }
 
-/// Fixed 26-byte binary header prepended to each `ChannelKind::VideoShard` payload.
+/// Fixed 34-byte binary header prepended to each `ChannelKind::VideoShard` payload.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VideoShardHeader {
     /// Logical monitor track or seamless window track ID.
@@ -89,10 +89,12 @@ pub struct VideoShardHeader {
     pub host_encode_us: u32,
     /// Codec + Chroma compact descriptor (`(codec as u8) << 4 | (chroma as u8)`).
     pub format_tag: u16,
+    /// Shared host monotonic capture presentation timestamp in microseconds (for A/V & multi-monitor sync).
+    pub capture_pts_us: u64,
 }
 
 impl VideoShardHeader {
-    pub const LEN: usize = 26;
+    pub const LEN: usize = 34;
     pub const FLAG_KEYFRAME: u8 = 1 << 0;
     pub const FLAG_INTRA_REFRESH: u8 = 1 << 1;
     pub const FLAG_END_OF_FRAME: u8 = 1 << 2;
@@ -121,6 +123,7 @@ impl VideoShardHeader {
         dst.put_u16(self.payload_len);
         dst.put_u32(self.host_encode_us);
         dst.put_u16(self.format_tag);
+        dst.put_u64(self.capture_pts_us);
     }
 
     pub fn decode(mut src: &[u8]) -> Result<Self, ProtoError> {
@@ -144,6 +147,7 @@ impl VideoShardHeader {
             payload_len: src.get_u16(),
             host_encode_us: src.get_u32(),
             format_tag: src.get_u16(),
+            capture_pts_us: src.get_u64(),
         })
     }
 }
@@ -183,7 +187,18 @@ pub struct DisplayTopology {
     pub privacy_blank_screen: bool,
 }
 
-/// Client request to dynamically plug/resize/unplug a virtual display (e.g. matching iPad Pro 2732x2048 @ 120Hz).
+/// Desired client-side display geometry & refresh rate to match on the Host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientDisplaySpec {
+    pub display_index: u32,
+    pub width: u32,
+    pub height: u32,
+    pub refresh_hz: u16,
+    pub dpi_scale_percent: u16,
+}
+
+/// Client request to dynamically plug/resize/unplug a virtual display (e.g. matching iPad Pro 2732x2048 @ 120Hz
+/// or four 4K @ 160Hz desktop screens) and configure Host Privacy Mode.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum VirtualDisplayCommand {
     CreateMonitor {
@@ -207,6 +222,19 @@ pub enum VirtualDisplayCommand {
     SetPrivacyBlankPhysicalMonitors {
         enabled: bool,
     },
+    /// Full Host Privacy Mode: `WDA_EXCLUDEFROMCAPTURE` black curtain overlays across physical screens,
+    /// physical host keyboard/mouse lockout (`PRISMA_INJECTED_MAGIC` pass-through), and optional local mute.
+    SetPrivacyMode {
+        blank_physical_monitors: bool,
+        block_physical_input: bool,
+        mute_local_speakers: bool,
+    },
+    /// Match Host display modes (resolution & refresh rate, e.g. 3840x2160 @ 160Hz) to the Client's screens,
+    /// restoring the Host's original modes automatically when the session ends if `restore_on_disconnect` is true.
+    MatchClientDisplays {
+        specs: Vec<ClientDisplaySpec>,
+        restore_on_disconnect: bool,
+    },
 }
 
 /// Client -> Host real-time decoder feedback (Selective NACK & Reference Frame Invalidation).
@@ -217,6 +245,17 @@ pub enum VideoFeedback {
         track_id: u16,
         frame_id: u32,
         missing_shards: Vec<u16>,
+    },
+    /// Substream-aware Selective NACK (disambiguates Dual-NV12 substream 0 vs substream 1).
+    SelectiveNackSubstream {
+        track_id: u16,
+        substream_id: u8,
+        frame_id: u32,
+        missing_shards: Vec<u16>,
+    },
+    /// Explicitly request an immediate IDR keyframe for `track_id`.
+    RequestKeyframe {
+        track_id: u16,
     },
     /// Notify NVENC/QSV to invalidate damaged reference frames (`nvEncInvalidateRefFrames`)
     /// and encode a clean predicted frame from an earlier known-good reference without full IDR stall.

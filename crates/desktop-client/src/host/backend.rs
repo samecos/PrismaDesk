@@ -1,12 +1,14 @@
-//! Platform boundary of the host side: screen capture, video encoding and input injection.
+//! Platform boundary of the host side: screen capture, video encoding, input injection,
+//! power management, virtual displays / privacy mode, clipboard, and audio loopback.
 //!
 //! Everything above this trait (signaling, session protocol, FEC, retransmission) is shared by
 //! all platforms; Windows and macOS each provide one implementation.
 
 use bytes::Bytes;
 use prismadesk_proto::{
-    ChromaFormat, ColorBitDepth, CursorFastUpdate, DisplayTopology, EncodeQualityMode, InputEvent,
-    VideoCodec,
+    AudioCodec, AudioPacket, ChromaFormat, ClipboardFormatKind, ClipboardPayload, ColorBitDepth,
+    CursorFastUpdate, DisplayTopology, EncodeQualityMode, HostPowerCommand, InputEvent, VideoCodec,
+    VirtualDisplayCommand,
 };
 
 /// Decoder capabilities the connecting side advertises.
@@ -27,7 +29,7 @@ impl Default for ClientCaps {
             supports_av1_444_hw: false,
             supports_dual_nv12_shader: false,
             supports_hdr10: false,
-            max_refresh_hz: 60,
+            max_refresh_hz: 160,
         }
     }
 }
@@ -76,10 +78,10 @@ pub fn format_tag(codec: VideoCodec, chroma: ChromaFormat) -> u16 {
     (c << 4) | ch
 }
 
-/// Capture + encode + input for the machine this client runs on.
+/// Capture + encode + input + host control boundary for the machine this client runs on.
 ///
 /// All methods run on one dedicated media thread, so implementations need not be `Sync` and may
-/// keep thread-affine GPU objects.
+/// keep thread-affine GPU / COM objects.
 pub trait HostBackend: Send {
     /// Human-readable encoder / GPU name shown on the connecting side.
     fn name(&self) -> String;
@@ -126,6 +128,61 @@ pub trait HostBackend: Send {
     /// How many input events have been injected so far (diagnostics).
     fn injected_input_count(&self) -> u64 {
         0
+    }
+
+    /// Executes an authenticated OS power / SAS command (`SendCtrlAltDel`, `LockWorkstation`, etc.).
+    fn execute_power(&mut self, cmd: HostPowerCommand) -> Result<(), String> {
+        let _ = cmd;
+        Err("power commands are not supported on this host backend".into())
+    }
+
+    /// Applies a virtual display / privacy mode / client display matching command.
+    fn apply_virtual_display(&mut self, cmd: VirtualDisplayCommand) -> Result<DisplayTopology, String> {
+        let _ = cmd;
+        Ok(self.topology())
+    }
+
+    /// Returns `(active, curtain_monitors, physical_input_blocked, local_speakers_muted)` when
+    /// privacy mode status reporting is supported.
+    fn privacy_mode_status(&self) -> Option<(bool, u32, bool, bool)> {
+        None
+    }
+
+    /// Writes `payload` to the local host clipboard on request from the authenticated operator.
+    fn set_clipboard(&mut self, payload: ClipboardPayload) -> Result<(), String> {
+        let _ = payload;
+        Ok(())
+    }
+
+    /// Reads the local host clipboard in `format` when explicitly requested by the operator.
+    fn get_clipboard(&mut self, format: ClipboardFormatKind) -> Result<Option<ClipboardPayload>, String> {
+        let _ = format;
+        Ok(None)
+    }
+
+    /// Polls for new local host clipboard changes (`(sequence, formats, byte_len, payload)`),
+    /// suppressing self-writes so no echo loop occurs.
+    fn poll_clipboard_change(
+        &mut self,
+    ) -> Option<(u64, Vec<ClipboardFormatKind>, u64, ClipboardPayload)> {
+        None
+    }
+
+    /// Configures or mutes/unmutes host audio loopback capture.
+    fn configure_audio(
+        &mut self,
+        enabled: bool,
+        codec: AudioCodec,
+        sample_rate_hz: u32,
+        channels: u8,
+    ) -> Result<(), String> {
+        let _ = (enabled, codec, sample_rate_hz, channels);
+        Ok(())
+    }
+
+    /// Polls the next captured host audio packet, if available.
+    fn poll_audio(&mut self) -> Option<AudioPacket> {
+        None
     }
 }
 

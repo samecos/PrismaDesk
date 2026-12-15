@@ -7,6 +7,9 @@ use prismadesk_proto::{
     ChromaFormat, VideoCodec, VideoFeedback, VideoShardHeader, VideoTrackConfig,
 };
 
+/// Maximum concurrent video tracks accepted from a Host (protects client memory against track-flooding).
+pub const MAX_VIDEO_TRACKS: usize = 32;
+
 /// Encodes `(VideoCodec, ChromaFormat)` into the 16-bit wire `format_tag`.
 pub fn encode_format_tag(codec: VideoCodec, chroma: ChromaFormat) -> u16 {
     let c: u16 = match codec {
@@ -58,6 +61,8 @@ pub struct AssembledVideoFrame {
     pub dirty_tile_payload: Option<Bytes>,
     pub host_encode_us: u32,
     pub network_transit_us: u32,
+    /// Shared host monotonic capture presentation timestamp in microseconds (locked to `AudioPacket.capture_pts_us`).
+    pub capture_pts_us: u64,
     pub fec_recovered: bool,
 }
 
@@ -94,6 +99,7 @@ struct SubstreamMeta {
     host_encode_us: u32,
     network_transit_us: u32,
     format_tag: u16,
+    capture_pts_us: u64,
     nack_sent: bool,
     rfi_sent: bool,
     completed: bool,
@@ -107,6 +113,7 @@ struct CompletedSubstream {
     host_encode_us: u32,
     network_transit_us: u32,
     format_tag: u16,
+    capture_pts_us: u64,
     fec_recovered: bool,
 }
 
@@ -179,6 +186,29 @@ impl TrackPipelineState {
     }
 }
 
+#[inline]
+fn build_selective_nack(
+    track_id: u16,
+    substream_id: u8,
+    frame_id: u32,
+    missing_shards: Vec<u16>,
+) -> VideoFeedback {
+    if substream_id == 0 {
+        VideoFeedback::SelectiveNack {
+            track_id,
+            frame_id,
+            missing_shards,
+        }
+    } else {
+        VideoFeedback::SelectiveNackSubstream {
+            track_id,
+            substream_id,
+            frame_id,
+            missing_shards,
+        }
+    }
+}
+
 /// Multi-track video stream demuxer and FEC frame assembler manager.
 /// Simultaneously manages multiple physical/virtual display tracks and Seamless RemoteApp window tracks.
 pub struct MultiTrackVideoDemuxer {
@@ -231,6 +261,9 @@ impl MultiTrackVideoDemuxer {
     }
 
     pub fn configure_track(&mut self, config: VideoTrackConfig) {
+        if !self.tracks.contains_key(&config.track_id) && self.tracks.len() >= MAX_VIDEO_TRACKS {
+            return;
+        }
         let state = self
             .tracks
             .entry(config.track_id)
@@ -251,7 +284,7 @@ impl MultiTrackVideoDemuxer {
     }
 
     /// Processes a decrypted `VideoShardHeader` + shard payload and outputs any completed frames
-    /// and/or immediate `SelectiveNack` / `InvalidateReferenceFrame` feedback packets.
+    /// and/or immediate `SelectiveNack` / `SelectiveNackSubstream` / `InvalidateReferenceFrame` feedback packets.
     pub fn push_shard(
         &mut self,
         wire_timestamp_us: u32,
@@ -259,6 +292,13 @@ impl MultiTrackVideoDemuxer {
         header: VideoShardHeader,
         payload: Bytes,
     ) -> Result<VideoPipelineOutput, NetError> {
+        if !self.tracks.contains_key(&header.track_id) && self.tracks.len() >= MAX_VIDEO_TRACKS {
+            return Err(NetError::Protocol(format!(
+                "maximum concurrent video tracks ({MAX_VIDEO_TRACKS}) exceeded; rejecting track {}",
+                header.track_id
+            )));
+        }
+
         let now = Instant::now();
         let network_transit_us = now_us.wrapping_sub(wire_timestamp_us);
         let payload_len = payload.len();
@@ -297,7 +337,8 @@ impl MultiTrackVideoDemuxer {
             track.highest_seen_frame_id = Some(header.frame_id);
         }
 
-        // Trigger proactive SelectiveNack for any older incomplete frame once a newer frame begins arriving
+        // Trigger proactive SelectiveNack / SelectiveNackSubstream for any older incomplete frame
+        // once a newer frame begins arriving on that substream.
         let older_keys: Vec<(u8, u32)> = track
             .in_flight
             .iter()
@@ -324,11 +365,8 @@ impl MultiTrackVideoDemuxer {
                         .missing_data_shards(track.track_id, sub, fid);
                     if !missing.is_empty() {
                         meta.nack_sent = true;
-                        out.feedback.push(VideoFeedback::SelectiveNack {
-                            track_id: track.track_id,
-                            frame_id: fid,
-                            missing_shards: missing,
-                        });
+                        out.feedback
+                            .push(build_selective_nack(track.track_id, sub, fid, missing));
                         self.nacks_sent += 1;
                     }
                 }
@@ -349,11 +387,15 @@ impl MultiTrackVideoDemuxer {
                 host_encode_us: header.host_encode_us,
                 network_transit_us,
                 format_tag: header.format_tag,
+                capture_pts_us: header.capture_pts_us,
                 nack_sent: false,
                 rfi_sent: false,
                 completed: false,
             });
 
+        if meta.capture_pts_us == 0 && header.capture_pts_us != 0 {
+            meta.capture_pts_us = header.capture_pts_us;
+        }
         if header.is_parity() {
             meta.seen_parity = true;
         } else {
@@ -371,6 +413,7 @@ impl MultiTrackVideoDemuxer {
                 host_encode_us,
                 effective_transit_us,
                 format_tag,
+                capture_pts_us,
                 fec_recovered,
             ) = if let Some(m) = meta_done {
                 m.completed = true;
@@ -381,6 +424,7 @@ impl MultiTrackVideoDemuxer {
                     m.host_encode_us,
                     m.network_transit_us.min(network_transit_us),
                     m.format_tag,
+                    m.capture_pts_us,
                     recovered,
                 )
             } else {
@@ -390,6 +434,7 @@ impl MultiTrackVideoDemuxer {
                     header.host_encode_us,
                     network_transit_us,
                     header.format_tag,
+                    header.capture_pts_us,
                     false,
                 )
             };
@@ -401,6 +446,7 @@ impl MultiTrackVideoDemuxer {
                 host_encode_us,
                 network_transit_us: effective_transit_us,
                 format_tag,
+                capture_pts_us,
                 fec_recovered,
             };
 
@@ -425,6 +471,7 @@ impl MultiTrackVideoDemuxer {
                     dirty_tile_payload: Some(completed_sub.bitstream),
                     host_encode_us: completed_sub.host_encode_us,
                     network_transit_us: completed_sub.network_transit_us,
+                    capture_pts_us: completed_sub.capture_pts_us,
                     fec_recovered: completed_sub.fec_recovered,
                 })
             } else if is_dual {
@@ -461,6 +508,11 @@ impl MultiTrackVideoDemuxer {
                         dirty_tile_payload: None,
                         host_encode_us: p.host_encode_us.max(a.host_encode_us),
                         network_transit_us: p.network_transit_us.max(a.network_transit_us),
+                        capture_pts_us: if p.capture_pts_us != 0 {
+                            p.capture_pts_us
+                        } else {
+                            a.capture_pts_us
+                        },
                         fec_recovered: p.fec_recovered || a.fec_recovered,
                     })
                 } else {
@@ -482,6 +534,7 @@ impl MultiTrackVideoDemuxer {
                     dirty_tile_payload: None,
                     host_encode_us: completed_sub.host_encode_us,
                     network_transit_us: completed_sub.network_transit_us,
+                    capture_pts_us: completed_sub.capture_pts_us,
                     fec_recovered: completed_sub.fec_recovered,
                 })
             };
@@ -517,8 +570,8 @@ impl MultiTrackVideoDemuxer {
         Ok(out)
     }
 
-    /// Periodic timer tick (e.g. every 5-10ms) that emits `SelectiveNack` for stalled frames
-    /// and `InvalidateReferenceFrame` when a frame cannot be recovered in time.
+    /// Periodic timer tick (e.g. every 5-10ms) that emits `SelectiveNack` / `SelectiveNackSubstream`
+    /// for stalled frames and `InvalidateReferenceFrame` when a frame cannot be recovered in time.
     pub fn poll_timeouts(&mut self, now: Instant) -> Vec<VideoFeedback> {
         let mut feedback = Vec::new();
 
@@ -542,11 +595,7 @@ impl MultiTrackVideoDemuxer {
                     let missing = track.assembler.missing_data_shards(track.track_id, sub, fid);
                     if !missing.is_empty() {
                         meta.nack_sent = true;
-                        feedback.push(VideoFeedback::SelectiveNack {
-                            track_id: track.track_id,
-                            frame_id: fid,
-                            missing_shards: missing,
-                        });
+                        feedback.push(build_selective_nack(track.track_id, sub, fid, missing));
                         self.nacks_sent += 1;
                     }
                 }

@@ -1,16 +1,38 @@
-//! Persistent client settings: device identity, access password, signaling server and peers.
+//! Persistent client settings: device identity, asymmetric role mode, access password,
+//! signaling server, media targets and peers.
 
 use std::path::PathBuf;
 
 use prismadesk_net::DeviceIdentity;
 use prismadesk_proto::{
-    DEFAULT_RELAY_UDP_PORT, DEFAULT_STUN_PRIMARY_PORT, DEFAULT_STUN_SECONDARY_PORT,
-    RelayNodeConfig, ServerClusterConfig,
+    ClipboardPolicy, DEFAULT_RELAY_UDP_PORT, DEFAULT_STUN_PRIMARY_PORT,
+    DEFAULT_STUN_SECONDARY_PORT, RelayNodeConfig, ServerClusterConfig,
 };
 use serde::{Deserialize, Serialize};
 
 /// Default UDP port of the host side's direct-LAN listener.
 pub const DEFAULT_DIRECT_PORT: u16 = 21121;
+
+/// Minimum supported target refresh rate (Hz).
+pub const MIN_SUPPORTED_FPS: u16 = 15;
+/// Maximum supported target refresh rate (Hz) — supports 160Hz, 240Hz, and 360Hz displays.
+pub const MAX_SUPPORTED_FPS: u16 = 360;
+/// Minimum supported video bitrate per track (kbps).
+pub const MIN_SUPPORTED_BITRATE_KBPS: u32 = 2_000;
+/// Maximum supported video bitrate per track (kbps) for multi-4K @ 160Hz 4:4:4 / Lossless.
+pub const MAX_SUPPORTED_BITRATE_KBPS: u32 = 500_000;
+
+/// Asymmetric operating role of this PrismaDesk instance ("Matrix" operator security model).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RoleMode {
+    /// Strict asymmetric operator mode ("Matrix" model: you control them, they CANNOT control you).
+    /// Zero inbound UDP listeners, zero signaling host registrations, and zero LAN beacon broadcasts.
+    #[default]
+    ControllerOnly,
+    /// Explicitly opted-in host/peer mode for machines intended to be remotely controlled.
+    HostOrPeer,
+}
 
 /// Self-hosted signaling / STUN / relay endpoints. Empty `signaling` means "no server".
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,17 +115,27 @@ pub struct ManualPeer {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
-    /// Device id other machines use to connect to this instance's host side.
+    /// Device id other machines use to connect to this instance's host side (when hosting is enabled).
     pub device_id: String,
     pub device_name: String,
-    /// Access password required from peers; empty = no password.
+    /// Asymmetric role mode: defaults to `RoleMode::ControllerOnly` so operator workstations never expose an inbound host surface.
+    pub role_mode: RoleMode,
+    /// Access password required from peers; auto-generated 8-char alphanumeric secret on first creation.
     pub password: String,
     /// X25519 identity secret (hex). Persisted so the device keeps one identity across restarts.
     pub identity_secret: String,
     pub server: ServerSettings,
     pub manual_peers: Vec<ManualPeer>,
-    /// Whether other machines may connect to this instance.
+    /// Whether other machines may connect to this instance (`false` by default in `ControllerOnly` mode).
     pub allow_incoming: bool,
+    /// Asymmetric clipboard security policy enforced by the controller client.
+    pub clipboard_policy: ClipboardPolicy,
+    /// Stream remote audio packets by default when connecting to a host.
+    pub audio_enabled: bool,
+    /// Request host display resolution & refresh rate matching upon connection.
+    pub match_client_resolution: bool,
+    /// Stream and render all remote monitors simultaneously in the Multi-Screen Wall by default.
+    pub multi_screen_all_at_once: bool,
     /// `444`, `lossless` or `adaptive`.
     pub quality: String,
     pub max_fps: u16,
@@ -119,14 +151,19 @@ impl Default for AppConfig {
         Self {
             device_id: format!("{}-{}", sanitize_id(&host), short_random_hex()),
             device_name: host,
-            password: String::new(),
+            role_mode: RoleMode::ControllerOnly,
+            password: generate_random_password(),
             identity_secret: hex_encode(&rand::random::<[u8; 32]>()),
             server: ServerSettings::default(),
             manual_peers: Vec::new(),
-            allow_incoming: true,
+            allow_incoming: false,
+            clipboard_policy: ClipboardPolicy::Bidirectional,
+            audio_enabled: true,
+            match_client_resolution: false,
+            multi_screen_all_at_once: true,
             quality: "444".into(),
-            max_fps: 60,
-            max_bitrate_kbps: 40_000,
+            max_fps: 160,
+            max_bitrate_kbps: 120_000,
             direct_port: DEFAULT_DIRECT_PORT,
             ffmpeg: String::new(),
         }
@@ -141,6 +178,23 @@ impl AppConfig {
         }
     }
 
+    /// True iff this machine is explicitly configured to accept incoming remote-control sessions.
+    pub fn is_hosting_enabled(&self) -> bool {
+        self.role_mode == RoleMode::HostOrPeer && self.allow_incoming
+    }
+
+    /// Enables inbound hosting (`RoleMode::HostOrPeer` + `allow_incoming = true`).
+    pub fn enable_hosting(&mut self) {
+        self.role_mode = RoleMode::HostOrPeer;
+        self.allow_incoming = true;
+    }
+
+    /// Forces strict asymmetric operator mode (`RoleMode::ControllerOnly` + `allow_incoming = false`).
+    pub fn enforce_controller_only(&mut self) {
+        self.role_mode = RoleMode::ControllerOnly;
+        self.allow_incoming = false;
+    }
+
     /// Device id used by the connecting side. It must differ from the host id: `serverd` keeps one
     /// signaling connection per device id, and a second registration under the same id would take
     /// the host's hole-punch notifications away from it.
@@ -148,7 +202,7 @@ impl AppConfig {
         format!("{}-ctl", self.device_id)
     }
 
-    /// Password peers must present; `None` when this instance is open.
+    /// Password peers must present; `None` when this instance is explicitly left open (`""`).
     pub fn host_password(&self) -> Option<String> {
         (!self.password.is_empty()).then(|| self.password.clone())
     }
@@ -161,6 +215,20 @@ impl AppConfig {
             _ => EncodeQualityMode::VisualLossless444,
         }
     }
+}
+
+/// Generates a uniform random 8-character ASCII alphanumeric password (`[A-Za-z0-9]{8}`).
+pub fn generate_random_password() -> String {
+    const CHARSET: &[u8; 62] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    // 62 * 4 = 248: reject >= 248 to eliminate modulo bias completely.
+    let mut out = String::with_capacity(8);
+    while out.len() < 8 {
+        let byte = rand::random::<u8>();
+        if byte < 248 {
+            out.push(CHARSET[(byte % 62) as usize] as char);
+        }
+    }
+    out
 }
 
 /// Per-user configuration file path.
@@ -189,20 +257,42 @@ pub fn config_path() -> PathBuf {
     dir.join("client.json")
 }
 
-/// Loads the configuration file, creating it with defaults on first run. `override_path`
+/// Loads the configuration file, creating it with secure defaults on first run. `override_path`
 /// selects a specific file (two instances on one machine need separate ones).
 pub fn load_or_create_at(override_path: Option<&std::path::Path>) -> (AppConfig, PathBuf) {
     let path = override_path.map(PathBuf::from).unwrap_or_else(config_path);
-    if let Ok(raw) = std::fs::read_to_string(&path)
-        && let Ok(mut cfg) = serde_json::from_str::<AppConfig>(&raw)
-    {
-        if cfg.device_id.trim().is_empty() {
-            cfg.device_id = AppConfig::default().device_id;
+    if let Ok(raw) = std::fs::read_to_string(&path) {
+        if let Ok(mut cfg) = serde_json::from_str::<AppConfig>(&raw) {
+            if cfg.device_id.trim().is_empty() {
+                cfg.device_id = AppConfig::default().device_id;
+            }
+            if cfg.identity_secret.trim().is_empty() {
+                cfg.identity_secret = hex_encode(&rand::random::<[u8; 32]>());
+            }
+            cfg.max_fps = cfg.max_fps.clamp(MIN_SUPPORTED_FPS, MAX_SUPPORTED_FPS);
+            cfg.max_bitrate_kbps = cfg
+                .max_bitrate_kbps
+                .clamp(MIN_SUPPORTED_BITRATE_KBPS, MAX_SUPPORTED_BITRATE_KBPS);
+            if cfg.role_mode == RoleMode::ControllerOnly {
+                cfg.allow_incoming = false;
+            }
+            return (cfg, path);
         }
-        if cfg.identity_secret.trim().is_empty() {
-            cfg.identity_secret = hex_encode(&rand::random::<[u8; 32]>());
+        // An existing but unparsable config must NEVER be silently destroyed: preserve it as a
+        // timestamped `.corrupt` backup and continue with secure defaults in memory.
+        let backup = path.with_extension(format!(
+            "corrupt-{}.json",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs())
+        ));
+        if std::fs::rename(&path, &backup).is_ok() {
+            eprintln!(
+                "PrismaDesk: config {} could not be parsed; original preserved as {}",
+                path.display(),
+                backup.display()
+            );
         }
-        return (cfg, path);
     }
     let cfg = AppConfig::default();
     let _ = save(&cfg, &path);
@@ -272,6 +362,30 @@ pub fn hex_decode(s: &str) -> Option<[u8; 32]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_app_config_is_asymmetric_controller_only_with_generated_password_and_160fps() {
+        let cfg = AppConfig::default();
+        assert_eq!(cfg.role_mode, RoleMode::ControllerOnly);
+        assert!(!cfg.allow_incoming);
+        assert!(!cfg.is_hosting_enabled());
+        assert_eq!(cfg.password.len(), 8);
+        assert!(
+            cfg.password.chars().all(|c| c.is_ascii_alphanumeric()),
+            "generated password must be 8-char alphanumeric, got {:?}",
+            cfg.password
+        );
+        assert!(cfg.host_password().is_some());
+        assert_eq!(cfg.max_fps, 160);
+        assert_eq!(cfg.max_bitrate_kbps, 120_000);
+        assert_eq!(cfg.clipboard_policy, ClipboardPolicy::Bidirectional);
+        assert!(cfg.audio_enabled);
+        assert!(!cfg.match_client_resolution);
+        assert!(cfg.multi_screen_all_at_once);
+
+        let cfg2 = AppConfig::default();
+        assert_ne!(cfg.password, cfg2.password, "passwords must be randomly generated");
+    }
 
     #[test]
     fn server_settings_derive_stun_and_relay_from_signaling_host() {

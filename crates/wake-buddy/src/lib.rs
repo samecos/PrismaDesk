@@ -21,7 +21,8 @@ use tracing::{debug, info, warn};
 
 use prismadesk_net::{
     DeviceIdentity, NetError, build_wol_magic_packet, discover_local_interface_candidates,
-    format_mac_address, read_signaling_frame, send_wol_magic_packet, write_signaling_frame,
+    format_mac_address, read_maybe_encrypted_signaling_frame, send_wol_magic_packet,
+    write_signaling_frame_auto,
 };
 use prismadesk_proto::{
     DeviceRole, NatType, SignalingMessage, StunProbeMessage, WakeStage, decode_bincode,
@@ -172,9 +173,12 @@ impl WakeBuddy {
         let (mut reader, mut writer) = stream.into_split();
 
         let (tx, mut rx) = mpsc::channel::<SignalingMessage>(PUSH_QUEUE_DEPTH);
+        let writer_key = self.config.cluster_key.clone();
         let writer_task = tokio::spawn(async move {
             while let Some(msg) = rx.recv().await {
-                if let Err(err) = write_signaling_frame(&mut writer, &msg).await {
+                if let Err(err) =
+                    write_signaling_frame_auto(&mut writer, &msg, writer_key.as_deref()).await
+                {
                     debug!(error = %err, "wake-buddy signaling write failed");
                     break;
                 }
@@ -210,7 +214,9 @@ impl WakeBuddy {
         .await
         .map_err(|_| anyhow!("signaling push channel closed"))?;
 
-        match read_signaling_frame(reader).await? {
+        match read_maybe_encrypted_signaling_frame(reader, self.config.cluster_key.as_deref())
+            .await?
+        {
             SignalingMessage::RegisterAck { ok, message, .. } if ok => {
                 info!(
                     device_id = %self.config.device_id,
@@ -247,7 +253,7 @@ impl WakeBuddy {
                     .await
                     .map_err(|_| anyhow!("signaling push channel closed"))?;
                 }
-                frame = read_signaling_frame(reader) => {
+                frame = read_maybe_encrypted_signaling_frame(reader, self.config.cluster_key.as_deref()) => {
                     let msg = frame?;
                     self.handle_message(msg, tx).await?;
                 }

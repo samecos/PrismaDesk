@@ -3,8 +3,9 @@ use std::net::SocketAddr;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ClipboardPayload, DisplayTopology, InputEvent, SeamlessClientCommand, SeamlessWindowEvent,
-    SessionViewMode, VideoFeedback, VideoTrackConfig, VirtualDisplayCommand,
+    AudioCodec, ClipboardFormatKind, ClipboardPayload, DisplayTopology, InputEvent,
+    SeamlessClientCommand, SeamlessWindowEvent, SessionViewMode, VideoFeedback, VideoTrackConfig,
+    VirtualDisplayCommand,
 };
 
 /// Detected NAT mapping behavior from dual-port STUN probing (no Tailscale required).
@@ -33,7 +34,9 @@ pub enum TransportTier {
     Ipv4HolePunch = 3,
     /// Tier 4a: Self-hosted high-throughput UDP Relay (hot-standby + seamless promotion to P2P).
     RelayUdp = 4,
-    /// Tier 4b: Self-hosted TCP/TLS-443 disguised Relay (enterprise/hotel UDP-blocked firewall bypass).
+    /// Tier 4b: Self-hosted TCP-443 disguised Relay for enterprise/hotel UDP-blocked firewall bypass.
+    /// NOTE: this is length-prefixed framing over plain TCP on port 443 (not TLS); all payloads it
+    /// carries remain end-to-end ChaCha20-Poly1305 encrypted, so the relay never sees plaintext.
     RelayTls443 = 5,
 }
 
@@ -71,6 +74,22 @@ pub enum StunProbeMessage {
         responder_device_id: String,
         tier: TransportTier,
         echo_send_ts_us: u64,
+    },
+    /// Cryptographically authenticated hole-punch probes keyed by the ECDH session key (`auth_mac`),
+    /// preventing on-path attackers who sniff `punch_token` from hijacking `active_path`.
+    PeerPunchPingAuth {
+        punch_token: u64,
+        sender_device_id: String,
+        tier: TransportTier,
+        send_ts_us: u64,
+        auth_mac: [u8; 16],
+    },
+    PeerPunchPongAuth {
+        punch_token: u64,
+        responder_device_id: String,
+        tier: TransportTier,
+        echo_send_ts_us: u64,
+        auth_mac: [u8; 16],
     },
 }
 
@@ -280,18 +299,98 @@ pub enum ControlMessage {
         topology: Option<DisplayTopology>,
     },
     ConfigureVideoTrack(VideoTrackConfig),
+    RemoveVideoTrack {
+        track_id: u16,
+    },
     VideoFeedback(VideoFeedback),
     SwitchViewMode(SessionViewMode),
     VirtualDisplay(VirtualDisplayCommand),
     DisplayTopologyChanged(DisplayTopology),
+    /// Host -> Client report confirming real Privacy Mode curtain & physical input lock state.
+    PrivacyModeStatus {
+        active: bool,
+        curtain_monitors: u32,
+        physical_input_blocked: bool,
+        local_speakers_muted: bool,
+    },
     SeamlessCommand(SeamlessClientCommand),
     SeamlessEvent(SeamlessWindowEvent),
     InputBatch(Vec<InputEvent>),
     Clipboard(ClipboardPayload),
+    /// Host -> Client lightweight notification that remote clipboard changed (for asymmetric explicit-pull mode).
+    ClipboardOffer {
+        sequence: u64,
+        formats: Vec<ClipboardFormatKind>,
+        byte_len: u64,
+    },
+    /// Client -> Host explicit pull request for the remote machine's current clipboard in `format`.
+    ClipboardRequest {
+        format: ClipboardFormatKind,
+    },
+    /// Client -> Host audio streaming configuration / mute control.
+    AudioConfig {
+        enabled: bool,
+        codec: AudioCodec,
+        sample_rate_hz: u32,
+        channels: u8,
+    },
+    /// Host -> Client periodic A/V clock correlation anchor.
+    MediaSyncClock {
+        host_monotonic_us: u64,
+        track_id: u16,
+        video_frame_id: u32,
+        audio_sequence: u32,
+    },
     Power(HostPowerCommand),
     /// Seamless transport promotion notification when background P2P hole punch beats active Relay.
     PromoteTransport {
         new_tier: TransportTier,
         probe_token: u64,
     },
+}
+
+impl ControlMessage {
+    /// Returns `true` iff this message is strictly an asymmetric Client -> Host control command
+    /// that a Host is NEVER authorized to execute against a Controller Client.
+    pub fn is_client_to_host_only(&self) -> bool {
+        matches!(
+            self,
+            Self::Authenticate { .. }
+                | Self::VideoFeedback(_)
+                | Self::SwitchViewMode(_)
+                | Self::VirtualDisplay(_)
+                | Self::SeamlessCommand(_)
+                | Self::InputBatch(_)
+                | Self::ClipboardRequest { .. }
+                | Self::AudioConfig { .. }
+                | Self::Power(_)
+        )
+    }
+
+    /// Returns `true` iff a Controller Client is permitted to accept this message from a Host.
+    ///
+    /// This is an **allow-list**: any newly added `ControlMessage` variant is rejected by default
+    /// until it is explicitly reviewed and listed here (fail-closed asymmetric safety).
+    pub fn is_host_to_client_allowed(&self) -> bool {
+        matches!(
+            self,
+            Self::Ping { .. }
+                | Self::Pong { .. }
+                | Self::AuthResult { .. }
+                | Self::ConfigureVideoTrack(_)
+                | Self::RemoveVideoTrack { .. }
+                | Self::DisplayTopologyChanged(_)
+                | Self::PrivacyModeStatus { .. }
+                | Self::SeamlessEvent(_)
+                | Self::Clipboard(_)
+                | Self::ClipboardOffer { .. }
+                | Self::MediaSyncClock { .. }
+                | Self::PromoteTransport { .. }
+        )
+    }
+
+    /// Returns `true` iff the Host MUST verify `session.authenticated == true` before executing this message.
+    pub fn requires_authenticated_session(&self) -> bool {
+        !matches!(self, Self::Ping { .. } | Self::Pong { .. } | Self::Authenticate { .. })
+    }
 }

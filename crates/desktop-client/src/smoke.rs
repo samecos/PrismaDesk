@@ -1,29 +1,32 @@
 //! Window-less run modes used to verify a build on a machine without a desktop session.
 
 use std::sync::Arc;
-use std::sync::mpsc as std_mpsc;
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
-use prismadesk_proto::{DEFAULT_LAN_DISCOVERY_PORT, InputEvent, MouseButton};
+use prismadesk_proto::{DEFAULT_LAN_DISCOVERY_PORT, InputEvent, MouseButton, SessionViewMode};
 
 use crate::config::AppConfig;
-use crate::decode::{Decoder, find_ffmpeg};
+use crate::decode::find_ffmpeg;
 use crate::discovery::{Beacon, Discovery};
 use crate::host::{HostAgent, HostStatus, backend_factory, settings_from_config};
-use crate::viewer::{self, ConnectRequest, ViewerSinks};
+use crate::viewer::{self, ConnectRequest, MultiTrackSink, ViewerSinks};
 
 /// Runs the host side and discovery for `secs` seconds, printing what they see.
 pub fn host(cfg: AppConfig, secs: u64) -> Result<(), Box<dyn std::error::Error>> {
-    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
     let status = Arc::new(Mutex::new(HostStatus::default()));
     let cluster = cfg.server.to_cluster();
+    let identity = cfg.identity();
+    let allow_incoming = cfg.is_hosting_enabled();
     let agent = HostAgent::start(
         runtime.handle(),
         Arc::new(settings_from_config(&cfg)),
         cluster.clone(),
-        cfg.identity(),
-        cfg.allow_incoming,
+        identity.clone(),
+        allow_incoming,
         cfg.direct_port,
         Arc::clone(&status),
         backend_factory(cfg.ffmpeg.clone()),
@@ -31,11 +34,14 @@ pub fn host(cfg: AppConfig, secs: u64) -> Result<(), Box<dyn std::error::Error>>
     let mut beacon = Beacon::new(cfg.device_id.clone(), cfg.device_name.clone());
     beacon.has_password = !cfg.password.is_empty();
     beacon.signaling = cluster.map(|c| c.signaling_endpoint);
-    beacon.direct_port = if cfg.allow_incoming { cfg.direct_port } else { 0 };
-    let discovery = Discovery::start(beacon, DEFAULT_LAN_DISCOVERY_PORT).ok();
+    beacon.direct_port = if allow_incoming { cfg.direct_port } else { 0 };
+    beacon.public_key_x25519 = allow_incoming.then(|| identity.public_bytes());
+    let discovery =
+        Discovery::start_with_mode(beacon, DEFAULT_LAN_DISCOVERY_PORT, allow_incoming).ok();
     println!(
-        "host smoke: device_id={} direct_port={} discovery={}",
+        "host smoke: device_id={} allow_incoming={} direct_port={} discovery={}",
         cfg.device_id,
+        allow_incoming,
         cfg.direct_port,
         discovery.is_some()
     );
@@ -73,17 +79,22 @@ pub fn console_host(
     mut cfg: AppConfig,
     cfg_path: std::path::PathBuf,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+    cfg.enable_hosting();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
     let status = Arc::new(Mutex::new(HostStatus::default()));
 
     let start_pair = |c: &AppConfig| {
         let cluster = c.server.to_cluster();
+        let identity = c.identity();
+        let allow = c.is_hosting_enabled();
         let agent = HostAgent::start(
             runtime.handle(),
             Arc::new(settings_from_config(c)),
             cluster.clone(),
-            c.identity(),
-            c.allow_incoming,
+            identity.clone(),
+            allow,
             c.direct_port,
             Arc::clone(&status),
             backend_factory(c.ffmpeg.clone()),
@@ -91,8 +102,9 @@ pub fn console_host(
         let mut beacon = Beacon::new(c.device_id.clone(), c.device_name.clone());
         beacon.has_password = !c.password.is_empty();
         beacon.signaling = cluster.map(|cl| cl.signaling_endpoint);
-        beacon.direct_port = if c.allow_incoming { c.direct_port } else { 0 };
-        let discovery = Discovery::start(beacon, DEFAULT_LAN_DISCOVERY_PORT).ok();
+        beacon.direct_port = if allow { c.direct_port } else { 0 };
+        beacon.public_key_x25519 = allow.then(|| identity.public_bytes());
+        let discovery = Discovery::start_with_mode(beacon, DEFAULT_LAN_DISCOVERY_PORT, allow).ok();
         (agent, discovery)
     };
 
@@ -105,14 +117,19 @@ pub fn console_host(
             let st = status.lock().clone();
             if let Some(disc) = &discovery {
                 disc.update_beacon(|b| {
-                    b.direct_port = if st.direct_listening { st.direct_port } else { 0 };
+                    b.direct_port = if st.direct_listening {
+                        st.direct_port
+                    } else {
+                        0
+                    };
                     b.busy = !st.sessions.is_empty();
                 });
             }
             let cur_mtime = std::fs::metadata(&cfg_path).and_then(|m| m.modified()).ok();
             if cur_mtime.is_some() && cur_mtime != last_mtime {
                 last_mtime = cur_mtime;
-                let (reloaded, _) = crate::config::load_or_create_at(Some(&cfg_path));
+                let (mut reloaded, _) = crate::config::load_or_create_at(Some(&cfg_path));
+                reloaded.enable_hosting();
                 cfg = reloaded;
                 agent.stop();
                 if let Some(mut d) = discovery.take() {
@@ -128,23 +145,23 @@ pub fn console_host(
     Ok(())
 }
 
-/// Connects to "lan:IP:PORT" or to a device id through the configured server, prints stats for
-/// `secs` seconds and succeeds only when at least one frame was decoded. With `send_input` it
-/// also sends a few mouse and keyboard events every second.
+/// Connects to "lan:IP:PORT" or to a device id through the configured server, decodes all remote
+/// display tracks simultaneously, prints stats for `secs` seconds and succeeds only when at least
+/// one frame was decoded. With `send_input` it also sends mouse and keyboard events every second.
 pub fn connect(
     cfg: AppConfig,
     target: &str,
     secs: u64,
     send_input: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
     let route = viewer::route_for(&cfg, target)?;
-    let (frames_tx, frames_rx) = std_mpsc::channel();
+    let tracks = MultiTrackSink::new(find_ffmpeg(&cfg.ffmpeg), None);
     let events = Arc::new(Mutex::new(Vec::new()));
-    let active_track = Arc::new(std::sync::atomic::AtomicU16::new(u16::MAX));
-    let ignored_track = Arc::new(std::sync::atomic::AtomicU16::new(u16::MAX));
     let cursor_slot = viewer::RemoteCursorSlot::new(None);
-    let session = runtime.block_on(viewer::connect(
+    let viewer_sess = runtime.block_on(viewer::connect(
         &cfg,
         &cfg.identity(),
         ConnectRequest {
@@ -153,13 +170,12 @@ pub fn connect(
             label: target.to_string(),
         },
         ViewerSinks {
-            frames: frames_tx,
+            tracks: Arc::clone(&tracks),
             events,
-            active_track: Arc::clone(&active_track),
-            ignored_track: Arc::clone(&ignored_track),
             cursor: Some(Arc::clone(&cursor_slot)),
         },
     ))?;
+    let session = Arc::clone(&viewer_sess.session);
     println!("connected to {target}");
     if let Some(topo) = session.topology() {
         for d in &topo.displays {
@@ -171,32 +187,90 @@ pub fn connect(
         if let Ok(want) = std::env::var("PRISMADESK_SMOKE_DISPLAY")
             && let Ok(did) = want.parse::<u32>()
         {
-            let prev = active_track.swap(u16::MAX, std::sync::atomic::Ordering::Relaxed);
-            if prev != u16::MAX {
-                ignored_track.store(prev, std::sync::atomic::Ordering::Relaxed);
-            }
-            let _ = session.switch_view_mode(prismadesk_proto::SessionViewMode::FullDesktop {
+            let _ = session.switch_view_mode(SessionViewMode::FullDesktop {
                 active_display_ids: vec![did],
             });
             println!("  switched to display_id={did}");
         }
     }
 
-    let kf_cb = viewer::keyframe_requester(&session);
-    let decoder = Decoder::spawn_with_recovery(frames_rx, find_ffmpeg(&cfg.ffmpeg), None, Some(kf_cb));
-    let slot = Arc::clone(decoder.slot());
     let started = Instant::now();
+    let av_clock = crate::audio_out::AvSyncClock::new();
+    let audio_player = Arc::new(crate::audio_out::AudioPlayer::spawn(Arc::clone(&av_clock)));
+    audio_player.set_muted(!cfg.audio_enabled);
+    let viewer_sess = Arc::new(Mutex::new(viewer_sess));
+    // Continuously drain the bounded audio queue into the WASAPI renderer (5ms cadence) so the
+    // measured A/V skew reflects real production behavior instead of the 1 Hz stats loop.
+    let audio_drain = {
+        let player = Arc::clone(&audio_player);
+        let sink = Arc::clone(&viewer_sess);
+        std::thread::Builder::new()
+            .name("prisma-smoke-audio".into())
+            .spawn(move || {
+                while started.elapsed() < Duration::from_secs(secs + 2) {
+                    let packets = sink.lock().drain_audio_packets();
+                    for pkt in packets {
+                        player.push_packet(pkt);
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            })
+            .ok()
+    };
+    // Continuously record the newest presented video PTS per track so `AvSyncClock` compares true
+    // presentation instants instead of a 1 Hz stale sample.
+    let video_pts_probe = {
+        let tracks_probe = Arc::clone(&tracks);
+        let clock = Arc::clone(&av_clock);
+        std::thread::Builder::new()
+            .name("prisma-smoke-vpts".into())
+            .spawn(move || {
+                while started.elapsed() < Duration::from_secs(secs + 2) {
+                    for (tid, _meta, slot) in tracks_probe.track_snapshots() {
+                        let pts = slot.last_capture_pts_us();
+                        if pts > 0 {
+                            clock.record_track_video_pts(tid, pts);
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            })
+            .ok()
+    };
     let mut sent = 0u64;
     let mut last_ready = None;
     while started.elapsed() < Duration::from_secs(secs) {
         std::thread::sleep(Duration::from_secs(1));
-        while let Some(ready) = slot.take() {
-            last_ready = Some(ready);
+        let mut total_decoded = 0u64;
+        let mut first_dec = crate::decode::DecoderInfo::default();
+        let mut first_err = None;
+        for (tid, _meta, slot) in tracks.track_snapshots() {
+            total_decoded += slot.decoded();
+            if first_dec.backend.is_empty() {
+                first_dec = slot.decoder_info();
+            }
+            if first_err.is_none() {
+                first_err = slot.error();
+            }
+            while let Some(ready) = slot.take() {
+                let pts = slot.last_capture_pts_us();
+                if pts > 0 {
+                    av_clock.record_track_video_pts(tid, pts);
+                }
+                last_ready = Some(ready);
+            }
         }
+
         if send_input {
             let surface_id = session
                 .topology()
-                .and_then(|t| t.displays.iter().find(|d| d.is_primary).or(t.displays.first()).map(|d| d.display_id as u64))
+                .and_then(|t| {
+                    t.displays
+                        .iter()
+                        .find(|d| d.is_primary)
+                        .or(t.displays.first())
+                        .map(|d| d.display_id as u64)
+                })
                 .unwrap_or(0);
             let events = vec![
                 InputEvent::MouseMoveAbsolute {
@@ -228,35 +302,48 @@ pub fn connect(
                 },
             ];
             sent += events.len() as u64;
-            session.send_input_batch(events).map_err(|e| e.to_string())?;
+            session
+                .send_input_batch(events)
+                .map_err(|e| e.to_string())?;
         }
         let st = session.stats();
-        let dec = slot.decoder_info();
         let cur = cursor_slot.snapshot();
+        let aud = audio_player.telemetry();
         println!(
-            "[{}s] state={:?} tier={:?} relayed={} fps={:.1} mbps={:.1} rtt={:.1}ms codec={:?}/{:?} decoded={} backend=\"{}\" hw={} pix={} dec_us={} cursor={}({},{}) error={:?}",
+            "[{}s] state={:?} tier={:?} relayed={} tracks={} fps={:.1} mbps={:.1} rtt={:.1}ms codec={:?}/{:?} decoded={} backend=\"{}\" hw={} pix={} dec_us={} audio_pkts={} av_skew={:.1}ms cursor={}({},{}) error={:?}",
             started.elapsed().as_secs(),
             st.state,
             st.active_tier,
             st.is_relayed,
+            tracks.track_ids().len(),
             st.fps,
             st.bitrate_mbps,
             st.rtt_ms,
             st.active_codec,
             st.active_chroma,
-            slot.decoded(),
-            dec.backend,
-            dec.hardware,
-            dec.pixel_format,
-            dec.last_decode_us,
+            total_decoded,
+            first_dec.backend,
+            first_dec.hardware,
+            first_dec.pixel_format,
+            first_dec.last_decode_us,
+            viewer_sess
+                .lock()
+                .audio_packets_received
+                .load(std::sync::atomic::Ordering::Relaxed),
+            aud.av_skew_ms,
             cur.has_updates,
             cur.x,
             cur.y,
-            slot.error()
+            first_err
         );
     }
-    while let Some(ready) = slot.take() {
-        last_ready = Some(ready);
+
+    let mut total_decoded = 0u64;
+    for (_tid, _meta, slot) in tracks.track_snapshots() {
+        total_decoded += slot.decoded();
+        while let Some(ready) = slot.take() {
+            last_ready = Some(ready);
+        }
     }
     if let (Ok(path), Some(ready)) = (std::env::var("PRISMADESK_SMOKE_PPM"), last_ready.as_ref()) {
         use std::io::Write;
@@ -267,17 +354,28 @@ pub fn connect(
             rgb.extend_from_slice(&px[..3]);
         }
         f.write_all(&rgb)?;
-        println!("saved decoded frame ({}x{}) to {path}", ready.width, ready.height);
+        println!(
+            "saved decoded frame ({}x{}) to {path}",
+            ready.width, ready.height
+        );
     }
-    let decoded = slot.decoded();
     if send_input {
         println!("sent {sent} input events");
     }
     session.disconnect();
-    drop(decoder);
-    if decoded == 0 {
+    if let Some(handle) = audio_drain {
+        let _ = handle.join();
+    }
+    if let Some(handle) = video_pts_probe {
+        let _ = handle.join();
+    }
+    drop(viewer_sess);
+    if total_decoded == 0 {
         return Err("连接成功但没有解出任何画面".into());
     }
-    println!("decoded {decoded} frames");
+    println!(
+        "decoded {total_decoded} frames across {} track(s)",
+        tracks.track_ids().len()
+    );
     Ok(())
 }

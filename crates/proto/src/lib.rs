@@ -103,6 +103,10 @@ impl WireHeader {
     pub const FLAG_URGENT: u16 = 1 << 2;
     /// Payload is one fragment of a multi-datagram Control message (see `HybridSessionTransport::send_control`).
     pub const FLAG_FRAGMENT: u16 = 1 << 3;
+    /// Payload carries a reliable sequenced `ReliableControlFrame` expecting an explicit `ControlAck`.
+    pub const FLAG_RELIABLE_CONTROL: u16 = 1 << 4;
+    /// Payload carries a compact `ControlAckPacket` acknowledging reliable control delivery.
+    pub const FLAG_CONTROL_ACK: u16 = 1 << 5;
 
     pub fn new(
         channel: ChannelKind,
@@ -174,6 +178,40 @@ impl WireHeader {
             timestamp_us,
         })
     }
+}
+
+/// Ephemeral X25519 forward-secret session handshake exchanged over `ChannelKind::Handshake`
+/// (protects Direct-LAN and P2P sessions against passive sniffing even when an access password is empty).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HandshakeMessage {
+    ClientHello {
+        session_id: u64,
+        client_ephemeral_pubkey: [u8; 32],
+        client_nonce: [u8; 16],
+    },
+    HostHello {
+        session_id: u64,
+        host_ephemeral_pubkey: [u8; 32],
+        host_identity_pubkey: [u8; 32],
+        host_nonce: [u8; 16],
+        /// HMAC/SHA-256 transcript proof binding `(session_id, client_ephemeral, host_ephemeral, nonces)`.
+        transcript_tag: [u8; 32],
+    },
+}
+
+/// Sequenced envelope for reliable, ordered, retransmitted `ChannelKind::Control` delivery.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReliableControlHeader {
+    pub reliable_seq: u32,
+    pub cumulative_ack: u32,
+}
+
+/// Compact acknowledgement packet sent when `WireHeader::FLAG_CONTROL_ACK` is set on `ChannelKind::Control`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlAckPacket {
+    pub ack_seq: u32,
+    /// Bitmask of the 64 sequence numbers immediately following `ack_seq` received out-of-order.
+    pub selective_bitmap: u64,
 }
 
 /// Compact binary serialization helper using `bincode` v2 standard config.

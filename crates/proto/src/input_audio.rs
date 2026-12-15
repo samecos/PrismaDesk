@@ -107,6 +107,29 @@ pub enum InputEvent {
         barrel_button: bool,
         eraser: bool,
     },
+    /// Atomic fail-safe release of all depressed keys and mouse buttons injected by this session.
+    ReleaseAllKeys,
+}
+
+/// Asymmetric clipboard security policy enforced on the Controller Client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ClipboardPolicy {
+    /// Clipboard synchronization disabled in both directions.
+    Disabled,
+    /// Client can push local clipboard to Host; Host cannot modify Client clipboard.
+    ClientToHostOnly,
+    /// Host announces clipboard availability via `ClipboardOffer`, and Client only pulls on explicit operator action.
+    ExplicitPullFromHost,
+    /// Automatic two-way sanitized clipboard synchronization (Text/HTML/PNG within size limit).
+    #[default]
+    Bidirectional,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ClipboardFormatKind {
+    PlainText,
+    Html,
+    ImagePng,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -153,5 +176,7 @@ pub struct AudioPacket {
     pub sample_rate_hz: u32,
     pub channels: u8,
     pub frame_duration_us: u32,
+    /// Shared host monotonic capture presentation timestamp in microseconds (locked to `VideoShardHeader.capture_pts_us`).
+    pub capture_pts_us: u64,
     pub payload: Vec<u8>,
 }
