@@ -1,0 +1,12 @@
+/out/
+/x64/
+/ARM64/
+/Win32/
+*.cat
+*.cer
+*.pfx
+*.pvk
+*.pdb
+*.ilk
+*.obj
+*.tlog

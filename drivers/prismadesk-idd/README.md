@@ -21,10 +21,11 @@
 ## 文件
 
 - `Driver.h` / `Driver.cpp`：IddCx 适配器、动态显示器表、模式回调、SwapChain 消费线程。
-- `ControlPipe.h` / `ControlPipe.cpp`：命名管道服务端（4 个监听线程）和 JSON 行解析。
+- `ControlPipe.h` / `ControlPipe.cpp`：命名管道服务端（单线程串行处理 + 备用监听实例）和 JSON 行解析。
 - `Log.h` / `Log.cpp`：文件日志和调试输出。
 - `PrismaDeskIddDriver.inf`：UMDF + IddCx 安装信息。
 - `PrismaDeskIddDriver.vcxproj`：Visual Studio 驱动工程（x64）。
+- `scripts/`：`build-driver.ps1`、`sign-driver.ps1`、`install-driver.ps1`、`uninstall-driver.ps1`。
 
 ## 构建
 
@@ -33,38 +34,71 @@
 - Visual Studio（含 MSVC C++ 工具链）
 - Windows Driver Kit 与 Windows SDK `10.0.26100`（`IddCx.h`、`wdf.h`、`iddcxstub.lib` 等）
 
-在 Visual Studio 中打开 `PrismaDeskIddDriver.vcxproj`，选择 `Release | x64` 构建；或使用开发者命令行：
+> WDK 10.0.26100 的 IDE/MSBuild 集成只支持 Visual Studio 2022（`WindowsUserModeDriver10.0` 平台工具集），在 VS 2026（v145 工具集）上会报 `MSB8020`。因此本工程显式使用 `v145` 工具集，并直接引用 Windows Kits 下的 WDK `IddCx`/`WDF` 头文件和 `iddcxstub.lib`/`WdfDriverStubUm.lib`，不依赖 WDK 的 VS 平台工具集集成；如在 VS 2022 上构建，请把 `PrismaDeskIddDriver.vcxproj` 中的 `PlatformToolset` 改为 `v143`。
+
+推荐使用脚本：
+
+```powershell
+.\drivers\prismadesk-idd\scripts\build-driver.ps1
+```
+
+脚本会加载 Visual Studio 开发环境、检查 WDK 的 `IddCx.h`，执行 MSBuild Rebuild，并把 `PrismaDeskIddDriver.dll` 和源 INF 复制到 `drivers\prismadesk-idd\out\staging`（`-Configuration Debug` 可切换配置，`-StagingDir` 可指定输出目录）。中间产物位于 `out\obj` 和 `out\bin`，已被 `.gitignore` 忽略。
+
+也可以直接在 Visual Studio 中打开 `PrismaDeskIddDriver.vcxproj` 选择 `Release | x64` 构建，或手动执行：
 
 ```powershell
 msbuild drivers\prismadesk-idd\PrismaDeskIddDriver.vcxproj /p:Configuration=Release /p:Platform=x64
 ```
 
-当前这台测试机没有安装 WDK，所以源码只用 NuGet 的 WDK 头文件/库做过单独编译和链接检查，尚未在本机生成带签名的驱动安装包。
+## 签名与安装（脚本）
 
-## 签名、安装与测试签名
+脚本都位于 `drivers/prismadesk-idd/scripts/`，编译、签名、安装、卸载互相独立：
 
-驱动需要管理员权限安装，并且必须被 Windows 信任：
-
-- 正式分发：使用 EV 证书或通过 Microsoft Partner Center / Hardware Dev Center 完成 Attestation Signing。
-- 本地开发验证：需要自签名证书 + 测试签名：
+1. 编译（无需管理员）：
 
 ```powershell
-# 管理员 PowerShell：生成测试证书并签名（示例）
-# 1. 把构建输出的 PrismaDeskIddDriver.dll 和 PrismaDeskIddDriver.inf 复制到同一个 staging 目录
-# 2. 生成带私钥的自签证书（Code Signing EKU）
-# 3. inf2cat /driver:drivers\prismadesk-idd\staging /os:10_X64
-# 4. signtool sign /fd sha256 /f test.pfx /p <密码> staging\PrismaDeskIddDriver.cat
-# 5. bcdedit /set testsigning on
-# 6. 关闭 Secure Boot（若已开启）并重启
+.\drivers\prismadesk-idd\scripts\build-driver.ps1
 ```
 
-注意：本机当前 `Secure Boot = 1`、测试签名未开启，当前会话也不是管理员（`admin=False`）。因此在本机加载自签驱动需要你先在固件里关闭 Secure Boot、开启测试签名并重启，再用管理员 PowerShell 安装（请在包含 DLL 和 INF 的 staging 目录执行，或把 INF 路径指向该目录）：
+2. 签名：
+
+- 开发自签（管理员 PowerShell，会创建/复用 `CN=PrismaDesk IDD Test Signing` 测试证书，导出到 `out\certs\PrismaDeskIddTest.cer`）：
 
 ```powershell
-pnputil /add-driver drivers\prismadesk-idd\PrismaDeskIddDriver.inf /install
+.\drivers\prismadesk-idd\scripts\sign-driver.ps1 -Test -TrustTestCertificate -EnableTestSigning
 ```
 
-安装后检查：
+  - 如果 Secure Boot 处于开启状态，Windows 会保护 `testsigning` BCD 设置，`bcdedit` 无法写入；此时脚本只签名并提示，不会强行修改启动配置。
+  - 正确顺序：先在固件（UEFI）中关闭 Secure Boot 并保存启动回 Windows，再以管理员运行上面的脚本（或单独执行 `bcdedit /set testsigning on`），然后重启。
+  - `-TrustTestCertificate` 会把证书加入本机 `Root` 和 `TrustedPublisher` 存储（需要管理员）。
+  - `-EnableTestSigning` 会执行 `bcdedit /set testsigning on` 修改启动配置，必须重启才生效。
+  - 如果只传 `-Test`，脚本会签名但不会自动信任证书或修改启动配置，会输出后续手工步骤。
+
+- 正式证书签名（证书需已安装在 `CurrentUser\My` 或 `LocalMachine\My` 且带私钥；可选 `-TimestampUrl`）：
+
+```powershell
+.\drivers\prismadesk-idd\scripts\sign-driver.ps1 -CertificateThumbprint <证书指纹>
+```
+
+  正式分发需要通过 Microsoft Partner Center / Hardware Dev Center 完成 Attestation Signing 或使用 EV 签名，自签证书仅用于开发机测试签名环境。
+
+3. 安装（管理员 PowerShell）：
+
+```powershell
+.\drivers\prismadesk-idd\scripts\install-driver.ps1
+```
+
+脚本会调用 WDK 自带的 `devcon.exe`：首次创建根枚举设备 `Root\PrismaDeskIddDriver` 并安装驱动，已有设备时执行更新；随后等待设备进入 `OK` 状态并检查 `\\.\pipe\PrismaDeskIddControl` 是否出现。默认使用 `out\staging`，也可传 `-StagingDir`。
+
+4. 卸载（管理员 PowerShell）：
+
+```powershell
+.\drivers\prismadesk-idd\scripts\uninstall-driver.ps1
+```
+
+脚本会移除 PrismaDesk IDD 设备并删除 DriverStore 中对应的 `oemXX.inf` 驱动包；不会自动关闭 `testsigning`，需要时手动执行 `bcdedit /set testsigning off` 并重启。
+
+安装后也可以手动检查：
 
 ```powershell
 Get-PnpDevice -Class Display -PresentOnly | Select-Object FriendlyName, Status, InstanceId
@@ -73,7 +107,7 @@ Get-Content C:\ProgramData\PrismaDesk\idd-driver.log -Wait
 
 ## 手动验证管道
 
-管理员或普通用户都可以向管道写入命令（驱动端设置了允许 Authenticated Users 读写）：
+驱动端 DACL 使用 `IU`，交互式登录用户可以写入管道命令：
 
 ```powershell
 $pipe = New-Object System.IO.Pipes.NamedPipeClientStream('.', 'PrismaDeskIddControl', [System.IO.Pipes.PipeDirection]::Out)
