@@ -14,6 +14,7 @@ mod discovery;
 mod host;
 mod hotkey_grab;
 mod input;
+mod local_displays;
 #[cfg(windows)]
 mod mf;
 mod pixel;
@@ -30,7 +31,10 @@ use clap::Parser;
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
-#[command(name = "prismadesk-desktop", about = "PrismaDesk asymmetric operator cockpit & remote desktop client")]
+#[command(
+    name = "prismadesk-desktop",
+    about = "PrismaDesk asymmetric operator cockpit & remote desktop client"
+)]
 struct Args {
     /// Configuration file to use instead of the per-user default (lets two instances run on one machine).
     #[arg(long)]
@@ -200,7 +204,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     eframe::run_native(
         "PrismaDesk",
         options,
-        Box::new(move |cc| Ok(Box::new(ui::DesktopApp::new(cc, cfg, cfg_path, args.connect)))),
+        Box::new(move |cc| {
+            Ok(Box::new(ui::DesktopApp::new(
+                cc,
+                cfg,
+                cfg_path,
+                args.connect,
+            )))
+        }),
     )?;
     Ok(())
 }
@@ -235,11 +246,7 @@ mod tests {
         assert!(smoke_cfg.is_hosting_enabled());
 
         let mut open_cfg = config::AppConfig::default();
-        let open = Args::parse_from([
-            "prismadesk-desktop",
-            "--enable-host",
-            "--no-password",
-        ]);
+        let open = Args::parse_from(["prismadesk-desktop", "--enable-host", "--no-password"]);
         open.apply(&mut open_cfg);
         assert!(open_cfg.is_hosting_enabled());
         assert!(open_cfg.is_passwordless());

@@ -4,10 +4,16 @@
 
 use std::collections::BTreeMap;
 
-use prismadesk_proto::{DisplayDescriptor, DisplayTopology, VirtualDisplayCommand};
+use prismadesk_proto::{
+    ClientMonitorSpec, DisplayDescriptor, DisplayMappingReport, DisplayMappingStatus,
+    DisplayTopology, VirtualDisplayCommand,
+};
 use thiserror::Error;
 use tracing::{info, warn};
 
+use crate::capture_dxgi_wgc::IddOsIdentity;
+use crate::display_reconciler::{DisplayReconcileOps, PhysicalModeAttempt, reconcile_displays};
+use crate::idd_client::{IddCommandOutcome, IddControlResponse, send_command};
 use crate::privacy_curtain::{
     PrivacyCurtainController, PrivacyModeAppliedStatus, PrivacyModeConfig,
 };
@@ -28,7 +34,9 @@ pub enum VirtualDisplayError {
     },
     #[error("display {0} not found")]
     DisplayNotFound(u32),
-    #[error("display {0} is a physical monitor and cannot be modified or removed as a virtual IDD display")]
+    #[error(
+        "display {0} is a physical monitor and cannot be modified or removed as a virtual IDD display"
+    )]
     NotVirtualDisplay(u32),
     #[error("IDD driver transport error: {0}")]
     DriverIo(String),
@@ -147,6 +155,9 @@ pub struct VirtualDisplayController {
     dry_run: bool,
     privacy_curtain: PrivacyCurtainController,
     mode_restore_guard: DisplayModeRestoreGuard,
+    pending_display_mapping_report: Option<DisplayMappingReport>,
+    active_display_mapping_request_id: Option<u64>,
+    idd_identities: BTreeMap<u32, IddControlResponse>,
 }
 
 impl VirtualDisplayController {
@@ -166,6 +177,9 @@ impl VirtualDisplayController {
             dry_run,
             privacy_curtain: PrivacyCurtainController::new().with_dry_run(dry_run),
             mode_restore_guard: DisplayModeRestoreGuard::new(dry_run),
+            pending_display_mapping_report: None,
+            active_display_mapping_request_id: None,
+            idd_identities: BTreeMap::new(),
         }
     }
 
@@ -179,6 +193,86 @@ impl VirtualDisplayController {
 
     pub fn topology(&self) -> &DisplayTopology {
         &self.topology
+    }
+
+    /// Takes the newest full-topology mapping report. A second call returns None until
+    /// another ReconcileClientDisplays command produces a new report.
+    pub fn take_display_mapping_report(&mut self) -> Option<DisplayMappingReport> {
+        self.pending_display_mapping_report.take()
+    }
+
+    pub fn is_dry_run(&self) -> bool {
+        self.dry_run
+    }
+
+    /// Full snapshot for capture re-enumeration. Removed monitors are absent by construction.
+    pub fn idd_os_identity_snapshot(&self) -> Vec<IddOsIdentity> {
+        self.idd_identities
+            .values()
+            .filter(|identity| identity.has_os_identity)
+            .map(|identity| IddOsIdentity {
+                display_id: identity.display_id,
+                os_adapter_luid_high: identity.os_adapter_luid_high,
+                os_adapter_luid_low: identity.os_adapter_luid_low,
+                os_target_id: identity.os_target_id,
+                container_id: identity.container_id.clone(),
+            })
+            .collect()
+    }
+
+    /// Commits the same actual generation used by capture, input, and subsequent reconciliation.
+    pub fn commit_display_topology(&mut self, topology: DisplayTopology) {
+        self.topology = topology;
+    }
+
+    /// Replaces provisional descriptors with the actual OS generation and recomputes each result.
+    pub fn revalidate_pending_display_mapping(&mut self, actual: &DisplayTopology) {
+        let Some(report) = self.pending_display_mapping_report.as_mut() else {
+            return;
+        };
+        for entry in &mut report.entries {
+            let Some(provisional) = entry.applied.take() else {
+                continue;
+            };
+            let Some(current) = actual
+                .displays
+                .iter()
+                .find(|display| {
+                    display.display_id == provisional.display_id
+                        || (!provisional.is_virtual_idd
+                            && !display.is_virtual_idd
+                            && display.name == provisional.name)
+                })
+                .cloned()
+            else {
+                entry.status = DisplayMappingStatus::Failed;
+                entry.detail = format!(
+                    "{}; host output {} was absent after OS topology re-enumeration",
+                    entry.detail, provisional.display_id
+                );
+                continue;
+            };
+            let requested = &entry.requested;
+            let exact = requested.width == current.width
+                && requested.height == current.height
+                && requested.refresh_hz == current.refresh_hz
+                && requested.dpi_scale_percent == current.dpi_scale_percent
+                && requested.desktop_x == current.desktop_x
+                && requested.desktop_y == current.desktop_y
+                && requested.is_primary == current.is_primary;
+            entry.status = if exact {
+                DisplayMappingStatus::Exact
+            } else {
+                DisplayMappingStatus::Degraded
+            };
+            entry.applied = Some(current);
+            entry.detail = format!("{}; OS topology re-enumerated", entry.detail);
+        }
+    }
+
+    /// Returns the OS identity acknowledged by the new duplex IDD driver, if available.
+    pub fn idd_os_identity(&self, display_id: u32) -> Option<&IddControlResponse> {
+        self.idd_identities.get(&display_id)
     }
 
     pub fn find_display(&self, display_id: u32) -> Option<&DisplayDescriptor> {
@@ -265,7 +359,7 @@ impl VirtualDisplayController {
                     dpi_scale_percent,
                     hdr,
                     for_seamless_sandbox,
-                );
+                )?;
             }
             VirtualDisplayCommand::ResizeMonitor {
                 display_id,
@@ -437,14 +531,21 @@ impl VirtualDisplayController {
                     } else {
                         // Client has more screens than the host has physical outputs (e.g. 4x 4K 160Hz):
                         // hot-plug a logical/IDD virtual monitor for each additional client screen.
-                        self.create_virtual_monitor_internal(
+                        if let Err(err) = self.create_virtual_monitor_internal(
                             spec.width,
                             spec.height,
                             spec.refresh_hz,
                             spec.dpi_scale_percent,
                             false,
                             false,
-                        );
+                        ) {
+                            // Preserve legacy best-effort behavior, but never advertise a
+                            // monitor whose driver create command failed.
+                            warn!(
+                                display_index = spec.display_index,
+                                "legacy MatchClientDisplays could not create IDD monitor: {err}"
+                            );
+                        }
                     }
                 }
 
@@ -476,6 +577,19 @@ impl VirtualDisplayController {
 
                 self.reflow_non_sandbox_virtual_displays();
             }
+            VirtualDisplayCommand::ReconcileClientDisplays {
+                request_id,
+                displays,
+                restore_on_disconnect,
+            } => {
+                self.mode_restore_guard
+                    .set_restore_on_drop(restore_on_disconnect);
+                let initial_displays = self.topology.displays.clone();
+                self.active_display_mapping_request_id = Some(request_id);
+                let report = reconcile_displays(&initial_displays, request_id, &displays, self);
+                self.active_display_mapping_request_id = None;
+                self.pending_display_mapping_report = Some(report);
+            }
         }
 
         Ok(self.topology.clone())
@@ -489,9 +603,8 @@ impl VirtualDisplayController {
         dpi_scale_percent: u16,
         hdr: bool,
         for_seamless_sandbox: bool,
-    ) {
+    ) -> Result<DisplayDescriptor, VirtualDisplayError> {
         let display_id = self.next_virtual_id;
-        self.next_virtual_id += 1;
 
         let desktop_x = if for_seamless_sandbox {
             self.topology
@@ -549,7 +662,9 @@ impl VirtualDisplayController {
                 refresh_hz,
                 "refusing to create an unbacked IDD virtual display (install the PrismaDesk IDD driver first)"
             );
-            return;
+            return Err(VirtualDisplayError::DriverIo(format!(
+                "IDD driver did not accept create command for display {display_id}"
+            )));
         }
 
         info!(
@@ -558,9 +673,11 @@ impl VirtualDisplayController {
             height,
             refresh_hz,
             sandbox = for_seamless_sandbox,
-            "created IDD virtual display"
+            "IDD create command accepted; OS arrival unverified"
         );
-        self.topology.displays.push(descriptor);
+        self.next_virtual_id += 1;
+        self.topology.displays.push(descriptor.clone());
+        Ok(descriptor)
     }
 
     fn resize_physical_display_at_index(
@@ -665,39 +782,183 @@ impl VirtualDisplayController {
         Ok(())
     }
 
-    fn notify_idd_driver(&self, payload: &serde_json::Value) -> bool {
+    fn notify_idd_driver(&mut self, payload: &serde_json::Value) -> bool {
         if self.dry_run {
             return true;
         }
-        #[cfg(windows)]
-        {
-            use std::io::Write;
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .open(&self.idd_pipe_path)
-            {
-                Ok(mut pipe) => {
-                    let line = format!("{payload}\n");
-                    if let Err(err) = pipe.write_all(line.as_bytes()) {
-                        warn!(pipe = %self.idd_pipe_path, "IDD pipe write failed: {err}");
-                        return false;
-                    }
-                    true
+        let request_id = payload
+            .get("request_id")
+            .and_then(serde_json::Value::as_u64)
+            .or(self.active_display_mapping_request_id)
+            .unwrap_or(0);
+        let display_id = payload
+            .get("display_id")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or_default() as u32;
+        let op = payload
+            .get("op")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        match send_command(&self.idd_pipe_path, request_id, payload) {
+            Ok(IddCommandOutcome::Applied(response)) => {
+                if op == "remove" {
+                    self.idd_identities.remove(&display_id);
+                } else if response.has_os_identity {
+                    self.idd_identities.insert(display_id, response);
                 }
-                Err(err) => {
-                    warn!(
-                        pipe = %self.idd_pipe_path,
-                        "PrismaDesk IDD driver is not installed; no virtual monitor was created: {err}"
-                    );
-                    false
-                }
+                true
+            }
+            Ok(IddCommandOutcome::AcceptedUnverified) => {
+                // Legacy write-only drivers offer no arrival result. Keep the command working,
+                // but discard any identity that might now be stale after a mode replacement.
+                self.idd_identities.remove(&display_id);
+                true
+            }
+            Err(err) => {
+                warn!(
+                    pipe = %self.idd_pipe_path,
+                    display_id,
+                    request_id,
+                    "PrismaDesk IDD command was not confirmed: {err}"
+                );
+                false
             }
         }
-        #[cfg(not(windows))]
-        {
-            let _ = (&self.idd_pipe_path, payload);
-            false
+    }
+}
+
+impl DisplayReconcileOps for VirtualDisplayController {
+    fn apply_physical_mode(
+        &mut self,
+        current: &DisplayDescriptor,
+        requested: &ClientMonitorSpec,
+    ) -> PhysicalModeAttempt {
+        let Some(index) = self
+            .topology
+            .displays
+            .iter()
+            .position(|display| display.display_id == current.display_id)
+        else {
+            return PhysicalModeAttempt {
+                actual: current.clone(),
+                exact_mode: false,
+                detail: format!(
+                    "physical host display {} disappeared before mode reconciliation",
+                    current.display_id
+                ),
+            };
+        };
+
+        // This helper snapshots only the original physical DEVMODE. It never snapshots
+        // virtual outputs, and the restore guard's drop behavior remains unchanged.
+        self.resize_physical_display_at_index(
+            index,
+            requested.width,
+            requested.height,
+            requested.refresh_hz,
+            requested.dpi_scale_percent,
+        );
+        let actual = self.topology.displays[index].clone();
+        let exact_mode = actual.width == requested.width
+            && actual.height == requested.height
+            && actual.refresh_hz == requested.refresh_hz
+            && actual.dpi_scale_percent == requested.dpi_scale_percent;
+        let detail = if exact_mode {
+            format!(
+                "physical driver accepted the exact requested mode on {}",
+                current.name
+            )
+        } else {
+            format!(
+                "physical EDID/mode negotiation did not accept the exact request on {}; actual mode is {}x{}@{}Hz/{}%",
+                current.name,
+                actual.width,
+                actual.height,
+                actual.refresh_hz,
+                actual.dpi_scale_percent
+            )
+        };
+        PhysicalModeAttempt {
+            actual,
+            exact_mode,
+            detail,
         }
+    }
+
+    fn resize_virtual(
+        &mut self,
+        current: &DisplayDescriptor,
+        requested: &ClientMonitorSpec,
+    ) -> Result<DisplayDescriptor, String> {
+        let Some(index) = self.topology.displays.iter().position(|display| {
+            display.display_id == current.display_id
+                && display.is_virtual_idd
+                && !display.is_seamless_sandbox
+        }) else {
+            return Err(format!(
+                "virtual host display {} is no longer present",
+                current.display_id
+            ));
+        };
+
+        if !self.notify_idd_driver(&serde_json::json!({
+            "op": "resize",
+            "display_id": current.display_id,
+            "width": requested.width,
+            "height": requested.height,
+            "refresh_hz": requested.refresh_hz,
+            "dpi_scale_percent": requested.dpi_scale_percent,
+        })) {
+            return Err(format!(
+                "IDD driver did not accept resize command for display {}",
+                current.display_id
+            ));
+        }
+
+        let display = &mut self.topology.displays[index];
+        display.width = requested.width;
+        display.height = requested.height;
+        display.refresh_hz = requested.refresh_hz;
+        display.dpi_scale_percent = requested.dpi_scale_percent;
+        // Do not call the legacy rightward reflow here: target coordinates stay
+        // independent, and unapplied OS layout differences are reported as Degraded.
+        Ok(display.clone())
+    }
+
+    fn create_virtual(
+        &mut self,
+        requested: &ClientMonitorSpec,
+    ) -> Result<DisplayDescriptor, String> {
+        self.create_virtual_monitor_internal(
+            requested.width,
+            requested.height,
+            requested.refresh_hz,
+            requested.dpi_scale_percent,
+            false,
+            false,
+        )
+        .map_err(|error| error.to_string())
+    }
+
+    fn remove_virtual(&mut self, display_id: u32) {
+        let Some(index) = self.topology.displays.iter().position(|display| {
+            display.display_id == display_id
+                && display.is_virtual_idd
+                && !display.is_seamless_sandbox
+        }) else {
+            return;
+        };
+        self.topology.displays.remove(index);
+        if !self.notify_idd_driver(&serde_json::json!({
+            "op": "remove",
+            "display_id": display_id,
+        })) {
+            warn!(
+                display_id,
+                "IDD remove command failed after shrinking the requested topology"
+            );
+        }
+        // Deliberately no legacy reflow after a full-topology reconciliation.
     }
 }
 
@@ -847,13 +1108,7 @@ pub mod win32_modes {
             .chain(std::iter::once(0))
             .collect();
         let status = unsafe {
-            ChangeDisplaySettingsExW(
-                PCWSTR(wide.as_ptr()),
-                Some(dm),
-                None,
-                CDS_TEST,
-                None,
-            )
+            ChangeDisplaySettingsExW(PCWSTR(wide.as_ptr()), Some(dm), None, CDS_TEST, None)
         };
         status == DISP_CHANGE_SUCCESSFUL
     }
@@ -864,13 +1119,7 @@ pub mod win32_modes {
             .chain(std::iter::once(0))
             .collect();
         let status = unsafe {
-            ChangeDisplaySettingsExW(
-                PCWSTR(wide.as_ptr()),
-                Some(dm),
-                None,
-                CDS_FULLSCREEN,
-                None,
-            )
+            ChangeDisplaySettingsExW(PCWSTR(wide.as_ptr()), Some(dm), None, CDS_FULLSCREEN, None)
         };
         status == DISP_CHANGE_SUCCESSFUL
     }

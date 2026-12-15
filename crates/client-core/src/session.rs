@@ -12,8 +12,8 @@ use prismadesk_net::{
 };
 use prismadesk_proto::{
     AudioCodec, AudioPacket, ChromaFormat, ClipboardFormatKind, ClipboardPayload, ClipboardPolicy,
-    ControlMessage, CursorFastUpdate, DeviceRole, DisplayTopology, DroppedFileMeta,
-    EndpointCandidate, HostPowerCommand, InputEvent, NatType, RelayNodeConfig,
+    ControlMessage, CursorFastUpdate, DeviceRole, DisplayMappingReport, DisplayTopology,
+    DroppedFileMeta, EndpointCandidate, HostPowerCommand, InputEvent, NatType, RelayNodeConfig,
     SeamlessClientCommand, ServerClusterConfig, SessionViewMode, SignalingMessage,
     StunProbeMessage, TransportTier, VideoCodec, VideoFeedback, VirtualDisplayCommand,
 };
@@ -207,6 +207,15 @@ pub enum UiEvent {
     DisplayTopologyChanged {
         topology: DisplayTopology,
     },
+    VideoTrackConfigured {
+        track_id: u16,
+    },
+    VideoTrackRemoved {
+        track_id: u16,
+    },
+    DisplayMappingCompleted {
+        report: DisplayMappingReport,
+    },
     PrivacyModeChanged {
         active: bool,
         curtain_monitors: u32,
@@ -333,9 +342,8 @@ pub fn sanitize_clipboard_payload(payload: ClipboardPayload) -> Option<Clipboard
         ClipboardPayload::Html(s) => {
             (s.len() <= MAX_CLIPBOARD_PAYLOAD_BYTES).then_some(ClipboardPayload::Html(s))
         }
-        ClipboardPayload::ImagePng(bytes) => {
-            (bytes.len() <= MAX_CLIPBOARD_PAYLOAD_BYTES).then_some(ClipboardPayload::ImagePng(bytes))
-        }
+        ClipboardPayload::ImagePng(bytes) => (bytes.len() <= MAX_CLIPBOARD_PAYLOAD_BYTES)
+            .then_some(ClipboardPayload::ImagePng(bytes)),
         ClipboardPayload::FileDropOffer { transfer_id, files } => {
             if files.len() > 4096 {
                 return None;
@@ -373,8 +381,10 @@ fn clipboard_matches_requested_format(
 ) -> bool {
     matches!(
         (payload, format),
-        (ClipboardPayload::PlainText(_), ClipboardFormatKind::PlainText)
-            | (ClipboardPayload::Html(_), ClipboardFormatKind::Html)
+        (
+            ClipboardPayload::PlainText(_),
+            ClipboardFormatKind::PlainText
+        ) | (ClipboardPayload::Html(_), ClipboardFormatKind::Html)
             | (ClipboardPayload::ImagePng(_), ClipboardFormatKind::ImagePng)
     )
 }
@@ -399,6 +409,7 @@ pub struct ClientSession {
     stats: Arc<RwLock<SessionStats>>,
     seamless: Arc<SeamlessStateStore>,
     topology: Arc<RwLock<Option<DisplayTopology>>>,
+    display_mapping: Arc<RwLock<Option<DisplayMappingReport>>>,
     clipboard_policy: Arc<RwLock<ClipboardPolicy>>,
     pending_clipboard_pull: Arc<Mutex<Option<PendingClipboardPull>>>,
     rejected_reverse_commands: Arc<AtomicU64>,
@@ -439,7 +450,10 @@ impl ClientSession {
 
     async fn measure_single_relay_rtt(node: &RelayNodeConfig, probe_timeout: Duration) -> Duration {
         let tcp_fut = async {
-            let Some(tls_ep) = node.tls443_endpoint.as_deref().filter(|s| !s.trim().is_empty())
+            let Some(tls_ep) = node
+                .tls443_endpoint
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
             else {
                 return Duration::MAX;
             };
@@ -662,8 +676,7 @@ impl ClientSession {
             }
         };
 
-        let ((local_nat, local_candidates), ranked_relays) =
-            tokio::join!(nat_fut, relay_rank_fut);
+        let ((local_nat, local_candidates), ranked_relays) = tokio::join!(nat_fut, relay_rank_fut);
 
         callbacks.emit_ui(UiEvent::ConnectionStateChanged {
             state: SessionConnectionState::Signaling,
@@ -738,8 +751,7 @@ impl ClientSession {
             }
         }
 
-        let prefer_relay =
-            opts.prefer_relay_standby || matches!(local_nat, NatType::UdpBlocked);
+        let prefer_relay = opts.prefer_relay_standby || matches!(local_nat, NatType::UdpBlocked);
         let connect_req = SignalingMessage::ConnectRequest {
             requester_id: local_device_id.to_string(),
             target_device_id: opts.target_device_id.clone(),
@@ -819,8 +831,10 @@ impl ClientSession {
         if let Some(ref mut ticket) = relay_ticket {
             if ticket.relay_tls_addr.is_none() {
                 for (node, _) in &ranked_relays {
-                    if let Some(tls_ep) =
-                        node.tls443_endpoint.as_deref().filter(|s| !s.trim().is_empty())
+                    if let Some(tls_ep) = node
+                        .tls443_endpoint
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
                     {
                         if let Ok(addr) = Self::resolve_socket_addr(tls_ep).await {
                             ticket.relay_tls_addr = Some(addr);
@@ -883,9 +897,7 @@ impl ClientSession {
         // If started on UDP Relay hot-standby, continue low-rate background hole-punch probes
         // using `send_punch_probes_only` (NEVER calling `recv_from`, so `inbound_task` receives
         // `PeerPunchPongAuth` and promotes to Direct P2P with 0 dropped video/control packets!).
-        if active_path.is_relayed
-            && local_nat != NatType::UdpBlocked
-            && !peer_candidates.is_empty()
+        if active_path.is_relayed && local_nat != NatType::UdpBlocked && !peer_candidates.is_empty()
         {
             let bg_transport = Arc::clone(&session.transport);
             let bg_running = Arc::clone(&session.running);
@@ -1065,6 +1077,7 @@ impl ClientSession {
 
         let stats = Arc::new(RwLock::new(initial_stats));
         let topology = Arc::new(RwLock::new(None));
+        let display_mapping = Arc::new(RwLock::new(None));
         let clipboard_policy = Arc::new(RwLock::new(ClipboardPolicy::Bidirectional));
         let pending_clipboard_pull = Arc::new(Mutex::new(None));
         let rejected_reverse_commands = Arc::new(AtomicU64::new(0));
@@ -1113,6 +1126,7 @@ impl ClientSession {
         let rx_stats = Arc::clone(&stats);
         let rx_seamless = Arc::clone(&seamless);
         let rx_topology = Arc::clone(&topology);
+        let rx_display_mapping = Arc::clone(&display_mapping);
         let rx_clip_policy = Arc::clone(&clipboard_policy);
         let rx_clip_pull = Arc::clone(&pending_clipboard_pull);
         let rx_rejected_rev = Arc::clone(&rejected_reverse_commands);
@@ -1194,6 +1208,7 @@ impl ClientSession {
                             &rx_stats,
                             &rx_seamless,
                             &rx_topology,
+                            &rx_display_mapping,
                             &rx_clip_policy,
                             &rx_clip_pull,
                             &rx_rejected_rev,
@@ -1278,6 +1293,7 @@ impl ClientSession {
             stats,
             seamless,
             topology,
+            display_mapping,
             clipboard_policy,
             pending_clipboard_pull,
             rejected_reverse_commands,
@@ -1299,6 +1315,7 @@ impl ClientSession {
         stats: &Arc<RwLock<SessionStats>>,
         seamless: &Arc<SeamlessStateStore>,
         topology: &Arc<RwLock<Option<DisplayTopology>>>,
+        display_mapping: &Arc<RwLock<Option<DisplayMappingReport>>>,
         clipboard_policy: &Arc<RwLock<ClipboardPolicy>>,
         pending_clipboard_pull: &Arc<Mutex<Option<PendingClipboardPull>>>,
         rejected_reverse_commands: &Arc<AtomicU64>,
@@ -1357,14 +1374,29 @@ impl ClientSession {
                     st.active_codec = cfg.codec;
                     st.active_chroma = cfg.chroma;
                 }
+                let track_id = cfg.track_id;
                 demuxer.lock().configure_track(cfg);
+                callbacks.emit_ui(UiEvent::VideoTrackConfigured { track_id });
             }
             ControlMessage::RemoveVideoTrack { track_id } => {
                 demuxer.lock().remove_track(track_id);
+                callbacks.emit_ui(UiEvent::VideoTrackRemoved { track_id });
             }
             ControlMessage::DisplayTopologyChanged(topo) => {
                 *topology.write() = Some(topo.clone());
                 callbacks.emit_ui(UiEvent::DisplayTopologyChanged { topology: topo });
+            }
+            ControlMessage::DisplayMappingReport(report) => {
+                // UDP control messages can be reordered: an older reconciliation must never
+                // replace the display selection produced by a newer request.
+                let is_newest = display_mapping
+                    .read()
+                    .as_ref()
+                    .is_none_or(|current| report.request_id >= current.request_id);
+                if is_newest {
+                    *display_mapping.write() = Some(report.clone());
+                    callbacks.emit_ui(UiEvent::DisplayMappingCompleted { report });
+                }
             }
             ControlMessage::PrivacyModeStatus {
                 active,
@@ -1598,6 +1630,17 @@ impl ClientSession {
 
     pub fn topology(&self) -> Option<DisplayTopology> {
         self.topology.read().clone()
+    }
+
+    pub fn display_mapping_report(&self) -> Option<DisplayMappingReport> {
+        self.display_mapping.read().clone()
+    }
+
+    pub fn supports_display_reconciliation(&self) -> bool {
+        self.stats
+            .read()
+            .host_gpu_name
+            .ends_with(prismadesk_proto::DISPLAY_RECONCILE_CAPABILITY_SUFFIX)
     }
 
     pub fn track_config(&self, track_id: u16) -> Option<prismadesk_proto::VideoTrackConfig> {

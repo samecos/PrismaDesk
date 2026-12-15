@@ -2,11 +2,13 @@ use bytes::{Buf, BufMut, Bytes, BytesMut};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub mod display_mapping;
 pub mod input_audio;
 pub mod seamless;
 pub mod signaling_power;
 pub mod video;
 
+pub use display_mapping::*;
 pub use input_audio::*;
 pub use seamless::*;
 pub use signaling_power::*;

@@ -36,7 +36,8 @@ struct JsonValue
 {
     JsonType type = JsonType::Other;
     std::string stringValue;
-    std::int64_t integerValue = 0;
+    std::uint64_t integerValue = 0;
+    bool integerNegative = false;
     bool boolValue = false;
 };
 
@@ -198,12 +199,12 @@ private:
             return false;
         }
 
-        constexpr std::uint64_t kMaxMagnitude = 0x7FFFFFFFFFFFFFFFULL;
+        const std::uint64_t maxMagnitude = negative ? 0x8000000000000000ULL : 0xFFFFFFFFFFFFFFFFULL;
         std::uint64_t magnitude = 0;
         while (std::isdigit(static_cast<unsigned char>(Peek())))
         {
             std::uint64_t digit = static_cast<std::uint64_t>(m_input[m_pos] - '0');
-            if (magnitude > (kMaxMagnitude - digit) / 10)
+            if (magnitude > (maxMagnitude - digit) / 10)
             {
                 return false;
             }
@@ -218,8 +219,8 @@ private:
         }
 
         out.type = JsonType::Integer;
-        out.integerValue = negative ? -static_cast<std::int64_t>(magnitude)
-                                    : static_cast<std::int64_t>(magnitude);
+        out.integerValue = magnitude;
+        out.integerNegative = negative;
         return true;
     }
 
@@ -334,7 +335,7 @@ bool GetUInt32(const std::vector<JsonField>& fields, const char* key, std::uint3
     {
         return false;
     }
-    if (value->integerValue < 0 || value->integerValue > 0xFFFFFFFFLL)
+    if (value->integerNegative || value->integerValue > 0xFFFFFFFFULL)
     {
         return false;
     }
@@ -352,8 +353,81 @@ bool GetBool(const std::vector<JsonField>& fields, const char* key, bool default
     return value->boolValue;
 }
 
-void ProcessBufferedLines(std::string& pending, const ControlPipeServer::Handler& handler)
+bool GetUInt64(const std::vector<JsonField>& fields, const char* key, std::uint64_t& out)
 {
+    const JsonValue* value = FindField(fields, key);
+    if (value == nullptr || value->type != JsonType::Integer || value->integerNegative)
+    {
+        return false;
+    }
+    out = value->integerValue;
+    return true;
+}
+
+bool WritePipeResponse(HANDLE pipe, HANDLE ioEvent, HANDLE stopEvent, const ControlResponse& response)
+{
+    std::string line = BuildControlResponseJson(response);
+    line.push_back('\n');
+
+    size_t totalWritten = 0;
+    while (totalWritten < line.size())
+    {
+        ResetEvent(ioEvent);
+        OVERLAPPED overlapped = {};
+        overlapped.hEvent = ioEvent;
+        DWORD bytesWritten = 0;
+        const DWORD remaining = static_cast<DWORD>(line.size() - totalWritten);
+        BOOL writeResult = WriteFile(pipe, line.data() + totalWritten, remaining, &bytesWritten, &overlapped);
+        if (!writeResult)
+        {
+            if (GetLastError() != ERROR_IO_PENDING)
+            {
+                return false;
+            }
+            HANDLE waits[2] = {stopEvent, ioEvent};
+            DWORD wait = WaitForMultipleObjects(2, waits, FALSE, kReadIdleTimeoutMs);
+            if (wait != WAIT_OBJECT_0 + 1)
+            {
+                CancelIoEx(pipe, &overlapped);
+                DWORD ignored = 0;
+                GetOverlappedResult(pipe, &overlapped, &ignored, TRUE);
+                return false;
+            }
+            bytesWritten = 0;
+            if (!GetOverlappedResult(pipe, &overlapped, &bytesWritten, FALSE))
+            {
+                return false;
+            }
+        }
+        if (bytesWritten == 0)
+        {
+            return false;
+        }
+        totalWritten += bytesWritten;
+    }
+    return true;
+}
+
+bool ProcessBufferedLines(
+    std::string& pending,
+    bool& discardingUntilNewline,
+    const ControlPipeServer::Handler& handler,
+    HANDLE pipe,
+    HANDLE ioEvent,
+    HANDLE stopEvent)
+{
+    if (discardingUntilNewline)
+    {
+        const size_t discardedNewline = pending.find('\n');
+        if (discardedNewline == std::string::npos)
+        {
+            pending.clear();
+            return true;
+        }
+        pending.erase(0, discardedNewline + 1);
+        discardingUntilNewline = false;
+    }
+
     size_t newline = 0;
     while ((newline = pending.find('\n')) != std::string::npos)
     {
@@ -368,27 +442,50 @@ void ProcessBufferedLines(std::string& pending, const ControlPipeServer::Handler
             continue;
         }
 
+        ControlCommand command;
+        ControlResponse response;
         try
         {
-            ControlCommand command;
             if (!ParseControlLine(line, command) || command.kind == ControlCommand::Kind::Invalid)
             {
-                continue;
+                response.error = "invalid_command";
             }
-            if (handler)
+            else if (handler)
             {
-                handler(command);
+                response = handler(command);
+            }
+            else
+            {
+                response.error = "handler_unavailable";
             }
         }
         catch (...)
         {
-            // Drop only the malformed/failed command and keep the pipe alive.
+            response = ControlResponse{};
+            response.error = "internal_error";
+        }
+
+        response.request_id = command.request_id;
+        response.display_id = command.display_id;
+        if (response.op.empty())
+        {
+            response.op = command.op.empty() ? "invalid" : command.op;
+        }
+        if (!WritePipeResponse(pipe, ioEvent, stopEvent, response))
+        {
+            return false;
         }
     }
     if (pending.size() > kMaxPendingLineBytes)
     {
         pending.clear();
+        discardingUntilNewline = true;
+        ControlResponse response;
+        response.op = "invalid";
+        response.error = "line_too_long";
+        return WritePipeResponse(pipe, ioEvent, stopEvent, response);
     }
+    return true;
 }
 
 struct PipeInstance
@@ -422,9 +519,16 @@ void ClosePipeInstance(PipeInstance& instance)
 
 bool ParseControlLine(const std::string& line, ControlCommand& out)
 {
+    out = ControlCommand{};
     std::vector<JsonField> fields;
     FlatJsonParser parser(line);
     if (!parser.ParseObject(fields))
+    {
+        return false;
+    }
+
+    if (FindField(fields, "request_id") != nullptr &&
+        !GetUInt64(fields, "request_id", out.request_id))
     {
         return false;
     }
@@ -434,8 +538,8 @@ bool ParseControlLine(const std::string& line, ControlCommand& out)
     {
         return false;
     }
+    out.op = op;
 
-    out = ControlCommand{};
     if (op == "create")
     {
         out.kind = ControlCommand::Kind::Create;
@@ -475,7 +579,79 @@ bool ParseControlLine(const std::string& line, ControlCommand& out)
         out.kind = ControlCommand::Kind::Remove;
         return GetUInt32(fields, "display_id", out.display_id);
     }
+    if (op == "capabilities")
+    {
+        out.kind = ControlCommand::Kind::Capabilities;
+        return true;
+    }
     return false;
+}
+
+std::string BuildControlResponseJson(const ControlResponse& response)
+{
+    auto appendString = [](std::string& json, const std::string& value)
+    {
+        static constexpr char kHex[] = "0123456789abcdef";
+        json.push_back('"');
+        for (unsigned char c : value)
+        {
+            switch (c)
+            {
+            case '"': json += "\\\""; break;
+            case '\\': json += "\\\\"; break;
+            case '\b': json += "\\b"; break;
+            case '\f': json += "\\f"; break;
+            case '\n': json += "\\n"; break;
+            case '\r': json += "\\r"; break;
+            case '\t': json += "\\t"; break;
+            default:
+                if (c < 0x20)
+                {
+                    json += "\\u00";
+                    json.push_back(kHex[(c >> 4) & 0x0F]);
+                    json.push_back(kHex[c & 0x0F]);
+                }
+                else
+                {
+                    json.push_back(static_cast<char>(c));
+                }
+                break;
+            }
+        }
+        json.push_back('"');
+    };
+
+    std::string json = "{\"request_id\":" + std::to_string(response.request_id);
+    json += ",\"op\":";
+    appendString(json, response.op);
+    json += ",\"display_id\":" + std::to_string(response.display_id);
+    json += ",\"ok\":";
+    json += response.ok ? "true" : "false";
+    json += ",\"error\":";
+    appendString(json, response.error);
+    json += ",\"max_monitors\":" + std::to_string(response.max_monitors);
+    json += ",\"active_monitors\":" + std::to_string(response.active_monitors);
+    json += ",\"has_os_identity\":";
+    json += response.has_os_identity ? "true" : "false";
+    json += ",\"has_connector_index\":";
+    json += response.has_connector_index ? "true" : "false";
+    if (response.has_os_identity)
+    {
+        json += ",\"os_adapter_luid_high\":" + std::to_string(response.os_adapter_luid_high);
+        json += ",\"os_adapter_luid_low\":" + std::to_string(response.os_adapter_luid_low);
+        json += ",\"os_target_id\":" + std::to_string(response.os_target_id);
+    }
+    if (response.has_connector_index)
+    {
+        json += ",\"connector_index\":" + std::to_string(response.connector_index);
+    }
+    if (!response.container_id.empty())
+    {
+        json += ",\"container_id\":";
+        appendString(json, response.container_id);
+    }
+    json.push_back('}');
+    return json;
 }
 
 ControlPipeServer::~ControlPipeServer()
@@ -571,7 +747,7 @@ void ControlPipeServer::WorkerLoop()
     auto createInstance = [this, &securityAttributes, securityDescriptor]() -> PipeInstance
     {
         PipeInstance instance;
-        DWORD openMode = PIPE_ACCESS_INBOUND | FILE_FLAG_OVERLAPPED;
+        DWORD openMode = PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED;
         if (!m_firstInstanceCreated)
         {
             openMode |= FILE_FLAG_FIRST_PIPE_INSTANCE;
@@ -599,31 +775,10 @@ void ControlPipeServer::WorkerLoop()
             return instance;
         }
 
-        OVERLAPPED overlapped = {};
-        overlapped.hEvent = ioEvent;
-        BOOL connectResult = ConnectNamedPipe(pipe, &overlapped);
-        if (connectResult)
-        {
-            instance.connected = true;
-        }
-        else
-        {
-            DWORD connectError = GetLastError();
-            if (connectError == ERROR_PIPE_CONNECTED)
-            {
-                instance.connected = true;
-            }
-            else if (connectError != ERROR_IO_PENDING)
-            {
-                CloseHandle(ioEvent);
-                CloseHandle(pipe);
-                return instance;
-            }
-        }
-
         instance.pipe = pipe;
         instance.ioEvent = ioEvent;
-        instance.overlapped = overlapped;
+        instance.overlapped = {};
+        instance.overlapped.hEvent = ioEvent;
         return instance;
     };
 
@@ -647,28 +802,56 @@ void ControlPipeServer::WorkerLoop()
 
             if (!pending.connected)
             {
-                HANDLE waits[2] = {m_stop_event, pending.ioEvent};
-                DWORD wait = WaitForMultipleObjects(2, waits, FALSE, kConnectPollTimeoutMs);
-                if (wait == WAIT_OBJECT_0)
+                // ConnectNamedPipe must retain this OVERLAPPED until completion. Starting it here
+                // keeps the address stable in `pending`; no stack-local or later copied OVERLAPPED
+                // is ever exposed to the asynchronous connect operation.
+                ResetEvent(pending.ioEvent);
+                pending.overlapped = {};
+                pending.overlapped.hEvent = pending.ioEvent;
+                const BOOL connectResult = ConnectNamedPipe(pending.pipe, &pending.overlapped);
+                if (connectResult)
                 {
-                    break;
+                    pending.connected = true;
                 }
-                if (wait == WAIT_TIMEOUT)
+                else
                 {
-                    continue;
+                    const DWORD connectError = GetLastError();
+                    if (connectError == ERROR_PIPE_CONNECTED)
+                    {
+                        pending.connected = true;
+                    }
+                    else if (connectError != ERROR_IO_PENDING)
+                    {
+                        ClosePipeInstance(pending);
+                        continue;
+                    }
                 }
-                if (wait != WAIT_OBJECT_0 + 1)
+
+                if (!pending.connected)
                 {
-                    ClosePipeInstance(pending);
-                    continue;
+                    HANDLE waits[2] = {m_stop_event, pending.ioEvent};
+                    DWORD wait = WaitForMultipleObjects(2, waits, FALSE, kConnectPollTimeoutMs);
+                    if (wait == WAIT_OBJECT_0)
+                    {
+                        break;
+                    }
+                    if (wait == WAIT_TIMEOUT)
+                    {
+                        continue;
+                    }
+                    if (wait != WAIT_OBJECT_0 + 1)
+                    {
+                        ClosePipeInstance(pending);
+                        continue;
+                    }
+                    DWORD ignoredBytes = 0;
+                    if (!GetOverlappedResult(pending.pipe, &pending.overlapped, &ignoredBytes, FALSE))
+                    {
+                        ClosePipeInstance(pending);
+                        continue;
+                    }
+                    pending.connected = true;
                 }
-                DWORD ignoredBytes = 0;
-                if (!GetOverlappedResult(pending.pipe, &pending.overlapped, &ignoredBytes, FALSE))
-                {
-                    ClosePipeInstance(pending);
-                    continue;
-                }
-                pending.connected = true;
             }
 
             // Keep a standby instance listening while the current connection is processed so the
@@ -677,6 +860,7 @@ void ControlPipeServer::WorkerLoop()
             pending = createInstance();
 
             std::string lineBuffer;
+            bool discardingUntilNewline = false;
             char buffer[2048];
             for (;;)
             {
@@ -721,11 +905,15 @@ void ControlPipeServer::WorkerLoop()
                 try
                 {
                     lineBuffer.append(buffer, bytesRead);
-                    ProcessBufferedLines(lineBuffer, m_handler);
+                    if (!ProcessBufferedLines(lineBuffer, discardingUntilNewline, m_handler, current.pipe, current.ioEvent, m_stop_event))
+                    {
+                        break;
+                    }
                 }
                 catch (...)
                 {
                     lineBuffer.clear();
+                    discardingUntilNewline = false;
                 }
             }
 

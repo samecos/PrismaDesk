@@ -1,7 +1,7 @@
 use bytes::{Buf, BufMut, BytesMut};
 use serde::{Deserialize, Serialize};
 
-use crate::ProtoError;
+use crate::{ProtoError, display_mapping::ClientMonitorSpec};
 
 /// Hardware video codec negotiated between Windows Host and Client.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -198,7 +198,7 @@ pub struct ClientDisplaySpec {
 }
 
 /// Client request to dynamically plug/resize/unplug a virtual display (e.g. matching iPad Pro 2732x2048 @ 120Hz
-/// or four 4K @ 160Hz desktop screens) and configure Host Privacy Mode.
+/// or a heterogeneous set of desktop screens) and configure Host Privacy Mode.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum VirtualDisplayCommand {
     CreateMonitor {
@@ -235,6 +235,17 @@ pub enum VirtualDisplayCommand {
         specs: Vec<ClientDisplaySpec>,
         restore_on_disconnect: bool,
     },
+    /// Replace the host topology with this complete client target topology.
+    ///
+    /// Each display has an independent position and mode. Signed coordinates permit
+    /// negative desktop origins, and neither monitor count nor resolution is capped at
+    /// four displays or 4K. The host reports actual per-display capability or driver
+    /// failures through DisplayMappingReport instead of silently imposing such limits.
+    ReconcileClientDisplays {
+        request_id: u64,
+        displays: Vec<ClientMonitorSpec>,
+        restore_on_disconnect: bool,
+    },
 }
 
 /// Client -> Host real-time decoder feedback (Selective NACK & Reference Frame Invalidation).
@@ -254,9 +265,7 @@ pub enum VideoFeedback {
         missing_shards: Vec<u16>,
     },
     /// Explicitly request an immediate IDR keyframe for `track_id`.
-    RequestKeyframe {
-        track_id: u16,
-    },
+    RequestKeyframe { track_id: u16 },
     /// Notify NVENC/QSV to invalidate damaged reference frames (`nvEncInvalidateRefFrames`)
     /// and encode a clean predicted frame from an earlier known-good reference without full IDR stall.
     InvalidateReferenceFrame {

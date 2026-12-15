@@ -117,6 +117,28 @@ void GenerateContainerId(UINT displayId, GUID& guid)
     guid.Data4[5] = static_cast<BYTE>(displayId & 0xFF);
 }
 
+std::string FormatContainerId(const GUID& guid)
+{
+    std::string text = "00000000-0000-0000-0000-000000000000";
+    auto writeHex = [&text](size_t offset, std::uint64_t value, size_t digits)
+    {
+        static constexpr char kHex[] = "0123456789ABCDEF";
+        for (size_t i = 0; i < digits; ++i)
+        {
+            text[offset + digits - i - 1] = kHex[value & 0x0F];
+            value >>= 4;
+        }
+    };
+    writeHex(0, guid.Data1, 8);
+    writeHex(9, guid.Data2, 4);
+    writeHex(14, guid.Data3, 4);
+    for (size_t i = 0; i < 8; ++i)
+    {
+        writeHex((i < 2 ? 19 : 20) + i * 2, guid.Data4[i], 2);
+    }
+    return text;
+}
+
 inline void FillSignalInfo(DISPLAYCONFIG_VIDEO_SIGNAL_INFO& Mode, DWORD Width, DWORD Height, DWORD VSync, bool bMonitorMode)
 {
     Mode.totalSize.cx = Width;
@@ -497,7 +519,7 @@ void IndirectDeviceContext::StartControlChannelLocked()
     {
         started = m_PipeServer.Start([this](const ControlCommand& command)
         {
-            ApplyCommand(command);
+            return ApplyCommand(command);
         });
     }
     catch (...)
@@ -594,13 +616,7 @@ void IndirectDeviceContext::Shutdown()
         CriticalSectionGuard guard(m_Lock);
         // WDF already ran child adapter/monitor cleanup callbacks before this device cleanup
         // callback, so only release bookkeeping here and never touch IDDCX monitor handles.
-        for (UINT i = 0; i < kMaxMonitors; ++i)
-        {
-            m_Slots[i].Monitor = nullptr;
-            m_Slots[i].HasMonitor = false;
-            m_Slots[i].InUse = false;
-            m_Slots[i].Config.reset();
-        }
+        m_Slots.clear();
         m_Adapter = nullptr;
         m_AdapterReady = false;
         m_PipeStarted = false;
@@ -677,40 +693,69 @@ void IndirectDeviceContext::EnsureDefaultMonitorIfHeadless()
     ApplyCommand(command, true);
 }
 
-void IndirectDeviceContext::ApplyCommand(const ControlCommand& command, bool autoCreated)
+ControlResponse IndirectDeviceContext::ApplyCommand(const ControlCommand& command, bool autoCreated)
 {
     CriticalSectionGuard guard(m_Lock);
+    ControlResponse response;
     if (m_ShuttingDown || !m_AdapterReady || m_Adapter == nullptr)
     {
-        return;
+        response.error = "adapter_not_ready";
     }
-
-    try
+    else
     {
-        switch (command.kind)
+        try
         {
-        case ControlCommand::Kind::Create:
-            HandleCreate(command, autoCreated);
-            break;
-        case ControlCommand::Kind::Resize:
-            HandleResize(command);
-            break;
-        case ControlCommand::Kind::Remove:
-            HandleRemove(command);
-            break;
-        default:
-            break;
+            switch (command.kind)
+            {
+            case ControlCommand::Kind::Create:
+                response = HandleCreate(command, autoCreated);
+                break;
+            case ControlCommand::Kind::Resize:
+                response = HandleResize(command);
+                break;
+            case ControlCommand::Kind::Remove:
+                response = HandleRemove(command);
+                break;
+            case ControlCommand::Kind::Capabilities:
+                response.ok = true;
+                break;
+            default:
+                response.error = "unsupported_operation";
+                break;
+            }
+        }
+        catch (...)
+        {
+            PrismaIddLog("exception while handling control command");
+            response = ControlResponse{};
+            response.error = "internal_error";
         }
     }
-    catch (...)
+
+    response.request_id = command.request_id;
+    response.op = command.op;
+    response.display_id = command.display_id;
+    response.max_monitors = kMaxMonitors;
+    response.active_monitors = ActiveMonitorCount();
+    return response;
+}
+
+UINT IndirectDeviceContext::ActiveMonitorCount() const
+{
+    UINT count = 0;
+    for (const auto& slot : m_Slots)
     {
-        PrismaIddLog("exception while handling control command");
+        if (slot.InUse)
+        {
+            ++count;
+        }
     }
+    return count;
 }
 
 int IndirectDeviceContext::FindSlotByDisplayId(UINT displayId) const
 {
-    for (UINT i = 0; i < kMaxMonitors; ++i)
+    for (UINT i = 0; i < m_Slots.size(); ++i)
     {
         if (m_Slots[i].InUse && m_Slots[i].Config && m_Slots[i].Config->DisplayId == displayId)
         {
@@ -720,58 +765,73 @@ int IndirectDeviceContext::FindSlotByDisplayId(UINT displayId) const
     return -1;
 }
 
-int IndirectDeviceContext::FindSoleAutoCreatedSlot() const
+int IndirectDeviceContext::AllocateSlot()
 {
-    int autoSlot = -1;
-    int inUseCount = 0;
-    for (UINT i = 0; i < kMaxMonitors; ++i)
-    {
-        if (!m_Slots[i].InUse)
-        {
-            continue;
-        }
-        ++inUseCount;
-        if (m_Slots[i].Config && m_Slots[i].Config->AutoCreated)
-        {
-            autoSlot = static_cast<int>(i);
-        }
-    }
-    if (inUseCount == 1 && autoSlot >= 0)
-    {
-        return autoSlot;
-    }
-    return -1;
-}
-
-int IndirectDeviceContext::AllocateSlot() const
-{
-    for (UINT i = 0; i < kMaxMonitors; ++i)
+    for (UINT i = 0; i < m_Slots.size(); ++i)
     {
         if (!m_Slots[i].InUse)
         {
             return static_cast<int>(i);
         }
     }
-    return -1;
+    if (m_Slots.size() >= kMaxMonitors)
+    {
+        return -1;
+    }
+
+    // Never erase a middle slot: its vector index is also its persistent IddCx ConnectorIndex.
+    m_Slots.emplace_back();
+    return static_cast<int>(m_Slots.size() - 1);
 }
 
 void IndirectDeviceContext::ClearSlot(UINT slotIndex)
 {
-    if (slotIndex >= kMaxMonitors)
+    if (slotIndex >= m_Slots.size())
     {
         return;
     }
-    m_Slots[slotIndex].Monitor = nullptr;
-    m_Slots[slotIndex].HasMonitor = false;
-    m_Slots[slotIndex].InUse = false;
-    m_Slots[slotIndex].Config.reset();
+    MonitorSlot& slot = m_Slots[slotIndex];
+    slot.Monitor = nullptr;
+    slot.HasMonitor = false;
+    slot.InUse = false;
+    slot.Config.reset();
+    slot.HasOsIdentity = false;
+    slot.OsAdapterLuid = LUID{};
+    slot.OsTargetId = 0;
 }
 
-bool IndirectDeviceContext::CreateMonitorInSlot(UINT slotIndex, const std::shared_ptr<MonitorConfig>& config)
+void IndirectDeviceContext::FillMonitorIdentity(ControlResponse& response, UINT slotIndex) const
 {
-    if (slotIndex >= kMaxMonitors || !config)
+    if (slotIndex >= m_Slots.size())
     {
-        return false;
+        return;
+    }
+    const MonitorSlot& slot = m_Slots[slotIndex];
+    response.has_connector_index = true;
+    response.connector_index = slotIndex;
+    if (slot.Config)
+    {
+        response.container_id = FormatContainerId(slot.Config->ContainerId);
+    }
+    if (!slot.HasMonitor || !slot.HasOsIdentity)
+    {
+        return;
+    }
+    response.has_os_identity = true;
+    response.os_adapter_luid_high = slot.OsAdapterLuid.HighPart;
+    response.os_adapter_luid_low = slot.OsAdapterLuid.LowPart;
+    response.os_target_id = slot.OsTargetId;
+}
+
+ControlResponse IndirectDeviceContext::CreateMonitorInSlot(
+    UINT slotIndex,
+    const std::shared_ptr<MonitorConfig>& config)
+{
+    ControlResponse response;
+    if (slotIndex >= m_Slots.size() || !config)
+    {
+        response.error = "invalid_connector";
+        return response;
     }
 
     WDF_OBJECT_ATTRIBUTES Attr;
@@ -805,7 +865,8 @@ bool IndirectDeviceContext::CreateMonitorInSlot(UINT slotIndex, const std::share
             config->RefreshHz,
             static_cast<unsigned>(Status));
         ClearSlot(slotIndex);
-        return false;
+        response.error = "iddcx_monitor_create_failed";
+        return response;
     }
 
     auto* wrapper = WdfObjectGet_IndirectMonitorContextWrapper(MonitorCreateOut.MonitorObject);
@@ -819,7 +880,8 @@ bool IndirectDeviceContext::CreateMonitorInSlot(UINT slotIndex, const std::share
         PrismaIddLog("failed to allocate monitor context for display %u", config->DisplayId);
         WdfObjectDelete(reinterpret_cast<WDFOBJECT>(MonitorCreateOut.MonitorObject));
         ClearSlot(slotIndex);
-        return false;
+        response.error = "monitor_context_allocation_failed";
+        return response;
     }
     wrapper->pContext = monitorContext;
 
@@ -833,14 +895,22 @@ bool IndirectDeviceContext::CreateMonitorInSlot(UINT slotIndex, const std::share
             static_cast<unsigned>(Status));
         WdfObjectDelete(reinterpret_cast<WDFOBJECT>(MonitorCreateOut.MonitorObject));
         ClearSlot(slotIndex);
-        return false;
+        response.error = "iddcx_monitor_arrival_failed";
+        return response;
     }
 
-    m_Slots[slotIndex].InUse = true;
-    m_Slots[slotIndex].HasMonitor = true;
-    m_Slots[slotIndex].Monitor = MonitorCreateOut.MonitorObject;
-    m_Slots[slotIndex].Config = config;
+    MonitorSlot& slot = m_Slots[slotIndex];
+    slot.InUse = true;
+    slot.HasMonitor = true;
+    slot.Monitor = MonitorCreateOut.MonitorObject;
+    slot.Config = config;
+    slot.HasOsIdentity = true;
+    slot.OsAdapterLuid = ArrivalOut.OsAdapterLuid;
+    slot.OsTargetId = ArrivalOut.OsTargetId;
 
+    response.ok = true;
+    response.error.clear();
+    FillMonitorIdentity(response, slotIndex);
     PrismaIddLog(
         "monitor arrived display_id=%u connector=%u mode=%ux%u@%u dpi=%u%% sandbox=%d luid=%08X:%08X target=%u",
         config->DisplayId,
@@ -853,72 +923,111 @@ bool IndirectDeviceContext::CreateMonitorInSlot(UINT slotIndex, const std::share
         static_cast<unsigned>(ArrivalOut.OsAdapterLuid.HighPart),
         static_cast<unsigned>(ArrivalOut.OsAdapterLuid.LowPart),
         ArrivalOut.OsTargetId);
-    return true;
+    return response;
 }
 
-void IndirectDeviceContext::RemoveMonitorFromSlot(UINT slotIndex)
+bool IndirectDeviceContext::RemoveMonitorFromSlot(UINT slotIndex)
 {
-    if (slotIndex >= kMaxMonitors)
-    {
-        return;
-    }
-
-    MonitorSlot& slot = m_Slots[slotIndex];
-    if (slot.HasMonitor && slot.Monitor != nullptr)
-    {
-        const UINT displayId = slot.Config ? slot.Config->DisplayId : 0;
-        NTSTATUS Status = IddCxMonitorDeparture(slot.Monitor);
-        if (!NT_SUCCESS(Status))
-        {
-            PrismaIddLog("IddCxMonitorDeparture(display %u) failed: 0x%08X", displayId, static_cast<unsigned>(Status));
-        }
-        // IddCxMonitorDeparture destroys the IDDCX_MONITOR object itself; calling WdfObjectDelete
-        // on the handle afterward would double-destroy it.
-        slot.Monitor = nullptr;
-        slot.HasMonitor = false;
-        PrismaIddLog("monitor departed display_id=%u connector=%u", displayId, slotIndex);
-    }
-}
-
-bool IndirectDeviceContext::ReplaceMonitorInSlot(UINT slotIndex, const std::shared_ptr<MonitorConfig>& config)
-{
-    if (slotIndex >= kMaxMonitors || !config)
+    if (slotIndex >= m_Slots.size())
     {
         return false;
     }
 
-    std::shared_ptr<MonitorConfig> previousConfig = m_Slots[slotIndex].Config;
-    const bool hadMonitor = m_Slots[slotIndex].HasMonitor;
-    RemoveMonitorFromSlot(slotIndex);
-
-    if (CreateMonitorInSlot(slotIndex, config))
+    MonitorSlot& slot = m_Slots[slotIndex];
+    if (!slot.HasMonitor || slot.Monitor == nullptr)
     {
         return true;
+    }
+
+    const UINT displayId = slot.Config ? slot.Config->DisplayId : 0;
+    NTSTATUS Status = IddCxMonitorDeparture(slot.Monitor);
+
+    // IddCx documents that this call destroys the IDDCX_MONITOR object. Never reuse or delete the
+    // old handle, including on an error return; the error means OS departure is not confirmed.
+    slot.Monitor = nullptr;
+    slot.HasMonitor = false;
+    slot.HasOsIdentity = false;
+    if (!NT_SUCCESS(Status))
+    {
+        PrismaIddLog("IddCxMonitorDeparture(display %u) failed: 0x%08X", displayId, static_cast<unsigned>(Status));
+        return false;
+    }
+
+    PrismaIddLog("monitor departed display_id=%u connector=%u", displayId, slotIndex);
+    return true;
+}
+
+ControlResponse IndirectDeviceContext::ReplaceMonitorInSlot(
+    UINT slotIndex,
+    const std::shared_ptr<MonitorConfig>& config)
+{
+    ControlResponse response;
+    if (slotIndex >= m_Slots.size() || !config)
+    {
+        response.error = "invalid_connector";
+        return response;
+    }
+
+    std::shared_ptr<MonitorConfig> previousConfig = m_Slots[slotIndex].Config;
+    const bool hadMonitor = m_Slots[slotIndex].HasMonitor;
+    if (!RemoveMonitorFromSlot(slotIndex))
+    {
+        // The departure call consumed the old object. Do not create a possible duplicate on the
+        // same connector when the OS did not confirm departure.
+        ClearSlot(slotIndex);
+        response.error = "iddcx_monitor_departure_failed";
+        return response;
+    }
+
+    response = CreateMonitorInSlot(slotIndex, config);
+    if (response.ok)
+    {
+        return response;
     }
 
     if (hadMonitor && previousConfig)
     {
         PrismaIddLog("restoring previous mode for display %u after replacement failure", previousConfig->DisplayId);
-        if (CreateMonitorInSlot(slotIndex, previousConfig))
+        ControlResponse rollback = CreateMonitorInSlot(slotIndex, previousConfig);
+        if (rollback.ok)
         {
-            return false;
+            PrismaIddLog("previous mode restored for display %u; requested replacement still failed", previousConfig->DisplayId);
+        }
+        else
+        {
+            PrismaIddLog(
+                "failed to restore previous mode for display %u: %s",
+                previousConfig->DisplayId,
+                rollback.error.c_str());
         }
     }
-    ClearSlot(slotIndex);
-    return false;
+    if (FindSlotByDisplayId(previousConfig ? previousConfig->DisplayId : config->DisplayId) < 0)
+    {
+        ClearSlot(slotIndex);
+    }
+
+    // Preserve the original create/arrival error. ok=false always means the requested mode was not
+    // applied, even if the old mode was restored and now has a new OS target identity.
+    response.ok = false;
+    response.has_os_identity = false;
+    response.has_connector_index = false;
+    response.container_id.clear();
+    return response;
 }
 
-void IndirectDeviceContext::HandleCreate(const ControlCommand& command, bool autoCreated)
+ControlResponse IndirectDeviceContext::HandleCreate(const ControlCommand& command, bool autoCreated)
 {
+    ControlResponse response;
     if (!IsValidGeometry(command.width, command.height, command.refresh_hz))
     {
         PrismaIddLog(
-            "create ignored: invalid geometry display_id=%u %ux%u@%u",
+            "create rejected: invalid geometry display_id=%u %ux%u@%u",
             command.display_id,
             command.width,
             command.height,
             command.refresh_hz);
-        return;
+        response.error = "invalid_geometry";
+        return response;
     }
 
     int existingSlot = FindSlotByDisplayId(command.display_id);
@@ -938,21 +1047,23 @@ void IndirectDeviceContext::HandleCreate(const ControlCommand& command, bool aut
         if (!geometryChanged && m_Slots[existingSlot].HasMonitor)
         {
             m_Slots[existingSlot].Config = config;
+            response.ok = true;
+            FillMonitorIdentity(response, static_cast<UINT>(existingSlot));
             PrismaIddLog("create for existing display %u kept current geometry", command.display_id);
-            return;
+            return response;
         }
-        ReplaceMonitorInSlot(static_cast<UINT>(existingSlot), config);
-        return;
+        return ReplaceMonitorInSlot(static_cast<UINT>(existingSlot), config);
     }
 
     int freeSlot = AllocateSlot();
     if (freeSlot < 0)
     {
         PrismaIddLog(
-            "create ignored: no free connector for display_id=%u (max=%u)",
+            "create rejected: connector budget exhausted for display_id=%u (max=%u)",
             command.display_id,
             kMaxMonitors);
-        return;
+        response.error = "monitor_limit";
+        return response;
     }
 
     auto config = std::make_shared<MonitorConfig>();
@@ -972,50 +1083,32 @@ void IndirectDeviceContext::HandleCreate(const ControlCommand& command, bool aut
         command.width,
         command.height,
         command.refresh_hz);
-    CreateMonitorInSlot(static_cast<UINT>(freeSlot), config);
+    return CreateMonitorInSlot(static_cast<UINT>(freeSlot), config);
 }
 
-void IndirectDeviceContext::HandleResize(const ControlCommand& command)
+ControlResponse IndirectDeviceContext::HandleResize(const ControlCommand& command)
 {
+    ControlResponse response;
     if (!IsValidGeometry(command.width, command.height, command.refresh_hz))
     {
         PrismaIddLog(
-            "resize ignored: invalid geometry display_id=%u %ux%u@%u",
+            "resize rejected: invalid geometry display_id=%u %ux%u@%u",
             command.display_id,
             command.width,
             command.height,
             command.refresh_hz);
-        return;
+        response.error = "invalid_geometry";
+        return response;
     }
 
     int slotIndex = FindSlotByDisplayId(command.display_id);
     if (slotIndex < 0)
     {
-        // If PrismaDesk's host-visible DXGI ordinal for the auto-created headless monitor changed
-        // (e.g. a physical output appeared later), rebind that sole auto monitor instead of
-        // creating a duplicate and leaving the original orphaned.
-        int autoSlot = FindSoleAutoCreatedSlot();
-        if (autoSlot >= 0)
-        {
-            auto rebindConfig = std::make_shared<MonitorConfig>(*m_Slots[autoSlot].Config);
-            PrismaIddLog(
-                "rebinding auto-created monitor display_id=%u -> %u",
-                rebindConfig->DisplayId,
-                command.display_id);
-            rebindConfig->DisplayId = command.display_id;
-            m_Slots[autoSlot].Config = rebindConfig;
-            slotIndex = autoSlot;
-        }
-    }
-    if (slotIndex < 0)
-    {
-        // A fresh driver instance may receive a resize for a monitor created before it restarted.
-        // Treat it as a create so the requested mode becomes available.
-        PrismaIddLog("resize for unknown display_id=%u; creating it", command.display_id);
-        ControlCommand createCommand = command;
-        createCommand.kind = ControlCommand::Kind::Create;
-        HandleCreate(createCommand, false);
-        return;
+        // display_id is a PrismaDesk protocol identity, not a DXGI output ordinal. Do not guess a
+        // monitor from enumeration order or implicitly turn a mistargeted resize into a create.
+        PrismaIddLog("resize rejected: display_id=%u not found", command.display_id);
+        response.error = "display_not_found";
+        return response;
     }
 
     auto& slot = m_Slots[slotIndex];
@@ -1026,13 +1119,22 @@ void IndirectDeviceContext::HandleResize(const ControlCommand& command)
     {
         config->DpiScalePercent = ClampDpi(command.dpi_scale_percent);
         slot.Config = config;
+        response.ok = slot.HasMonitor;
+        if (response.ok)
+        {
+            FillMonitorIdentity(response, static_cast<UINT>(slotIndex));
+        }
+        else
+        {
+            response.error = "monitor_not_arrived";
+        }
         PrismaIddLog(
             "resize display_id=%u mode unchanged %ux%u@%u",
             command.display_id,
             command.width,
             command.height,
             command.refresh_hz);
-        return;
+        return response;
     }
 
     PrismaIddLog(
@@ -1047,21 +1149,30 @@ void IndirectDeviceContext::HandleResize(const ControlCommand& command)
     config->RefreshHz = command.refresh_hz;
     config->DpiScalePercent = ClampDpi(command.dpi_scale_percent);
 
-    ReplaceMonitorInSlot(static_cast<UINT>(slotIndex), config);
+    return ReplaceMonitorInSlot(static_cast<UINT>(slotIndex), config);
 }
 
-void IndirectDeviceContext::HandleRemove(const ControlCommand& command)
+ControlResponse IndirectDeviceContext::HandleRemove(const ControlCommand& command)
 {
+    ControlResponse response;
     int slotIndex = FindSlotByDisplayId(command.display_id);
     if (slotIndex < 0)
     {
-        PrismaIddLog("remove ignored: display_id=%u not found", command.display_id);
-        return;
+        PrismaIddLog("remove rejected: display_id=%u not found", command.display_id);
+        response.error = "display_not_found";
+        return response;
     }
 
     PrismaIddLog("remove request display_id=%u slot=%d", command.display_id, slotIndex);
-    RemoveMonitorFromSlot(static_cast<UINT>(slotIndex));
+    const bool departed = RemoveMonitorFromSlot(static_cast<UINT>(slotIndex));
     ClearSlot(static_cast<UINT>(slotIndex));
+    if (!departed)
+    {
+        response.error = "iddcx_monitor_departure_failed";
+        return response;
+    }
+    response.ok = true;
+    return response;
 }
 } // namespace PrismaDeskIdd
 

@@ -4,19 +4,65 @@
 
 参考并复用了 Microsoft `Windows-driver-samples` 中 `IddSampleDriver` 的 IddCx / SwapChain 框架（MIT License）。
 
-## 功能
+## 功能与控制协议
 
-- 命名管道 `\\.\pipe\PrismaDeskIddControl`，按行接收 JSON 命令（与 `crates/host-win/src/virtual_display.rs` 的 `notify_idd_driver` 对应）：
-  - `{"op":"create","display_id":100,"width":2560,"height":1440,"refresh_hz":120,"dpi_scale_percent":100,"hdr":false,"sandbox":false}`
-  - `{"op":"resize","display_id":0,"width":1920,"height":1080,"refresh_hz":60,"dpi_scale_percent":100}`
-  - `{"op":"remove","display_id":100}`
-- 最多同时挂载 8 块虚拟显示器（`kMaxMonitors`）。
-- 显示器使用无 EDID 方式创建，由驱动直接报告目标分辨率和刷新率，因此支持 640x480 到 7680x4320、24Hz 到 360Hz 的任意组合，不依赖 EDID 的像素时钟/时序限制。
-- `resize` 通过“移除显示器再以新模式接入”实现，避免 IddCx 版本兼容问题；Windows 会重新枚举该输出，DXGI 捕获端需要重新绑定 Desktop Duplication。
-- 驱动启动时如果没有发现任何其他显示输出，会自动创建一块 `1920x1080@60`、`display_id=0` 的默认虚拟屏，保证无物理显示器的被控端能先启动宿主会话，再接收主控端的 `MatchClientDisplays`（resize）请求；若之后宿主侧 DXGI 序号变化导致对未知 `display_id` 的 resize，驱动会把这块自动创建的虚拟屏重绑定到新 id，而不是再创建一块重复屏幕。
-- 控制管道由单个工作线程串行处理（保留一个备用监听实例避免连续命令之间连接丢失），并带 1.5 秒空闲读超时；首个管道实例使用 `FILE_FLAG_FIRST_PIPE_INSTANCE`，模式包含 `PIPE_REJECT_REMOTE_CLIENTS`。
-- 设备 D0Entry/D0Exit 会启动/停止控制管道，适配器只初始化一次；移除虚拟屏时按 IddCx 契约调用 `IddCxMonitorDeparture`（该调用自身会销毁 `IDDCX_MONITOR` 对象）。
+- 命名管道 `\\.\pipe\PrismaDeskIddControl` 使用双向字节流；请求和应答均为“一行一个 UTF-8 JSON 对象”。驱动串行处理命令，并按相同顺序逐行写回应答，仍保留备用监听实例避免连续短连接的竞争。
+- 请求可携带非负整数 `request_id`（范围 0 到 2^64-1），缺失时为 0；驱动在应答中原样返回。即使 JSON/命令无效也会尽力返回 `op=invalid`、`request_id=0` 的失败应答，因此宿主不能把“写入成功”当作“创建成功”。
+- 支持的操作：
+
+  ```json
+  {"op":"capabilities","request_id":41}
+  {"op":"create","request_id":42,"display_id":100,"width":2560,"height":1440,"refresh_hz":120,"dpi_scale_percent":100,"hdr":false,"sandbox":false}
+  {"op":"resize","request_id":43,"display_id":100,"width":1920,"height":1080,"refresh_hz":60,"dpi_scale_percent":100}
+  {"op":"remove","request_id":44,"display_id":100}
+  ```
+
+- 每个应答都包含 `request_id`、`op`、`display_id`、`ok`、`error`、`max_monitors` 和 `active_monitors`。成功时 `ok=true` 且 `error=""`；失败时 `ok=false` 且 `error` 是稳定的机器可读错误码。
+- `capabilities` 可在创建前查询本适配器的连接器预算和当前数量：
+
+  ```json
+  {"request_id":41,"op":"capabilities","display_id":0,"ok":true,"error":"","max_monitors":64,"active_monitors":2}
+  ```
+
+- `create` 只有在 `IddCxMonitorCreate` 和 `IddCxMonitorArrival` 都成功后才返回成功；相同 `display_id`、相同几何参数的重复创建是幂等成功，并返回现有 arrival 身份。几何参数变化时走“移除后重新 arrival”的替换路径。
+- `resize` 只有在替换后的 `IddCxMonitorArrival` 成功后才返回成功。未知 `display_id` 返回 `display_not_found`：不会按 DXGI 枚举顺序猜测旧屏，也不会隐式把 resize 变成 create。相同模式的 resize 仅更新记录并返回现有身份。
+- `remove` 只有在 `IddCxMonitorDeparture` 成功后才返回成功。按照 [IddCx 对象生命周期](https://learn.microsoft.com/en-us/windows-hardware/drivers/display/iddcx-objects)，departure 调用会销毁 monitor 对象，所以即使返回错误也会清理旧句柄和槽位，但 `ok=false` 表示 OS 移除未获确认；宿主必须重新枚举，不能重试旧对象。
+- 成功的 create/resize 还返回以下可选字段（无可用身份或失败的应答中省略）：
+  - `os_adapter_luid_high` / `os_adapter_luid_low` / `os_target_id`：直接来自 `IDARG_OUT_MONITORARRIVAL` 的 `OsAdapterLuid` 和 `OsTargetId`，标识本次 arrival 暴露给 Windows 的显示目标。
+  - `connector_index`：传给 `IddCxMonitorCreate` 的稳定连接器索引；不是 DXGI 输出序号，宿主不应自行假定它与 `OsTargetId` 相等。
+  - `container_id`：由逻辑 `display_id` 生成的稳定 GUID，在同一驱动实例的重建/resize 间保持不变。
+
+  成功示例（数值仅为协议演示）：
+
+  ```json
+  {"request_id":42,"op":"create","display_id":100,"ok":true,"error":"","max_monitors":64,"active_monitors":3,"os_adapter_luid_high":0,"os_adapter_luid_low":123456,"os_target_id":3,"connector_index":2,"container_id":"50524953-4D41-4445-534B-000000000064"}
+  ```
+
+  容量耗尽示例：
+
+  ```json
+  {"request_id":42,"op":"create","display_id":100,"ok":false,"error":"monitor_limit","max_monitors":64,"active_monitors":64}
+  ```
+
+- 常见错误码包括 `invalid_command`、`line_too_long`、`adapter_not_ready`、`invalid_geometry`、`monitor_limit`、`display_not_found`、`iddcx_monitor_create_failed`、`iddcx_monitor_arrival_failed`、`iddcx_monitor_departure_failed` 和 `internal_error`。具体 NTSTATUS 仍写入驱动日志，失败应答不伪造 OS 目标身份。
+- 每块屏独立支持 640x480 到 7680x4320、24Hz 到 360Hz 的任意合法组合，不依赖 EDID 像素时钟，也不存在固定“4×4K”模板。
+- 驱动启动时如果没有发现任何其他显示输出，会自动创建一块 `1920x1080@60`、`display_id=0` 的默认虚拟屏。宿主后续必须显式使用该逻辑 ID 操作它，而不是使用 DXGI ordinal。
+- 控制管道仍由单个工作线程串行处理，带 1.5 秒空闲 I/O 超时；首个实例使用 `FILE_FLAG_FIRST_PIPE_INSTANCE`，模式包含 `PIPE_REJECT_REMOTE_CLIENTS`。
+- 设备 D0Entry/D0Exit 启动/停止控制管道；成功移除虚拟屏时调用 `IddCxMonitorDeparture`，不得再次 `WdfObjectDelete` 同一个 monitor 对象。
 - 运行日志写入 `C:\ProgramData\PrismaDesk\idd-driver.log`，同时输出到 `OutputDebugStringA`。
+
+## 容量声明与显示身份
+
+`IDDCX_ADAPTER_CAPS.MaxMonitorsSupported` 的含义是“可同时连接的显示器上限”，而本机 WDK 10.0.26100.0 的 `IddCx.h` 和 Microsoft 文档都明确要求 `ConnectorIndex` 位于 `0..MaxMonitorsSupported-1`。因此不能通过把数组换成 `vector` 就诚实宣称“无限显示器”：
+
+- [IDDCX_ADAPTER_CAPS](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/iddcx/ns-iddcx-iddcx_adapter_caps)
+- [IDDCX_MONITOR_INFO / ConnectorIndex](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/iddcx/ns-iddcx-iddcx_monitor_info)
+
+本驱动将 `MaxMonitorsSupported` 声明为 **64 个虚拟连接器/适配器**。这是有意的驱动资源预算：每个活动显示器可能持有一个 D3D11 设备和一个 SwapChain 消费线程，不能接受本地管道客户端无上限地增长这些资源。它不是 Microsoft 公布的 Windows 硬上限，也不代表任何 GPU 都能以任意模式流畅运行 64 屏；实际创建可能更早因 IddCx、WDF、D3D11、渲染 GPU 或内存资源失败。宿主应先查询 `capabilities`，并以每条命令的真实失败应答降级。
+
+显示器表使用 `std::vector<MonitorSlot>`，创建时复用空槽或按需追加，删除时清空槽位而不移动其他槽的 `ConnectorIndex`。容量判断与 IddCx 声明使用同一个 `kMaxMonitors`，不会再出现固定 8 项数组与能力声明脱节。
+
+`OsAdapterLuid + OsTargetId` 是 IddCx 官方提供给配套应用的身份通道；Microsoft 特别说明驱动不应依赖 `ConnectorIndex` 到 `OsTargetId` 的内部映射：[IDARG_OUT_MONITORARRIVAL](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/iddcx/ns-iddcx-idarg_out_monitorarrival)。该身份对应**某次 arrival**，resize 的热插拔/回滚可能改变目标标识，宿主必须重新枚举。驱动不生成、不猜测也不返回 DXGI ordinal。
 
 ## 文件
 
@@ -105,31 +151,45 @@ Get-PnpDevice -Class Display -PresentOnly | Select-Object FriendlyName, Status, 
 Get-Content C:\ProgramData\PrismaDesk\idd-driver.log -Wait
 ```
 
-## 手动验证管道
+## 手动验证管道（仅限获批测试机）
 
-驱动端 DACL 使用 `IU`，交互式登录用户可以写入管道命令：
+以下操作会改变测试机的真实显示拓扑，本次源码改造不执行该步骤。驱动端 DACL 允许交互式登录用户读写管道；客户端必须使用 `PipeDirection.InOut`，发送一行后读取一行应答：
 
 ```powershell
-$pipe = New-Object System.IO.Pipes.NamedPipeClientStream('.', 'PrismaDeskIddControl', [System.IO.Pipes.PipeDirection]::Out)
+$pipe = [System.IO.Pipes.NamedPipeClientStream]::new(
+    '.',
+    'PrismaDeskIddControl',
+    [System.IO.Pipes.PipeDirection]::InOut)
 $pipe.Connect(2000)
-$writer = New-Object System.IO.StreamWriter($pipe)
-$writer.WriteLine('{"op":"resize","display_id":0,"width":2560,"height":1440,"refresh_hz":120,"dpi_scale_percent":100}')
+$writer = [System.IO.StreamWriter]::new($pipe)
+$reader = [System.IO.StreamReader]::new($pipe)
+$writer.WriteLine('{"op":"capabilities","request_id":41}')
 $writer.Flush()
+$reader.ReadLine()
+$writer.WriteLine('{"op":"create","request_id":42,"display_id":100,"width":2560,"height":1440,"refresh_hz":120,"dpi_scale_percent":100,"hdr":false,"sandbox":false}')
+$writer.Flush()
+$response = $reader.ReadLine()
+$response
 $pipe.Dispose()
 ```
 
-随后可以查看日志确认 `monitor arrived ... mode=2560x1440@120`，并在系统显示设置或 DXGI 枚举结果中看到新的分辨率。
+只有 `$response` 中 `request_id=42`、`op=create`、`display_id=100` 且 `ok=true` 才能认定创建成功。应再检查日志中的 `monitor arrived ... mode=2560x1440@120`，并用 QueryDisplayConfig 验证 LUID/TargetId 关联。返回 `ok=false` 或读取/连接超时时均按失败处理，不得仅依据 `WriteLine` 成功发布虚拟屏。
 
-如果机器上已有其他输出（例如 RDP 会话的 Microsoft Remote Display Adapter），自动默认虚拟屏不会创建；此时先用上面的管道发送 `create`：
+纯编译验证（不安装、不签名、不改变显示状态）：
 
 ```powershell
-$writer.WriteLine('{"op":"create","display_id":0,"width":1920,"height":1080,"refresh_hz":60,"dpi_scale_percent":100,"hdr":false,"sandbox":false}')
+.\drivers\prismadesk-idd\scripts\build-driver.ps1
 ```
 
-## 已知限制 / 后续配套修改
+预期脚本以退出码 0 完成，MSBuild 报告 0 错误，并在 `out\staging` 生成 DLL 和 INF。该检查不能替代真机热插拔、DXGI Desktop Duplication 重绑、资源耗尽和多客户端协议测试。
 
-- `dpi_scale_percent` 和 `hdr` 目前只记录在驱动配置中，未实现 Windows DPI 物理尺寸推导或 HDR10 元数据输出。
-- 管道 DACL 允许交互式登录用户（`IU`）写入以便普通桌面权限的 PrismaDesk 宿主使用；阻止了远程客户端和首个实例抢占，但同一交互用户仍可访问该本地管道。
-- 没有 EDID，Windows 会显示为通用显示器，无法反映真实厂商/序列号信息。
-- `resize` 会触发一次显示器热插拔；宿主端 `WinBackend` 需要能容忍短暂的 Desktop Duplication `ACCESS_LOST` 并重新绑定（现有代码已有重绑逻辑，但还需在真实无显示器环境验证）。
-- 宿主端仍需修改：零显示器时允许会话启动、虚拟 display_id 与 DXGI 实际输出序号对齐、主控端上报真实显示器原生分辨率等（见仓库现有 `VirtualDisplayController` / `WinBackend` 代码路径）。
+## 宿主集成注意点 / 已知限制
+
+1. **宿主代码必须同步升级读写路径。** 当前历史客户端只以 write 方式打开管道；与本驱动配套时应改为 read/write，维护 `request_id` 关联，并等待匹配且 `ok=true` 的应答后再更新 `DisplayTopology`。`create`、`resize`、`remove` 的失败都不能被忽略。
+2. **不要再用 DXGI ordinal 当 `display_id`。** 首选直接用 `DISPLAYCONFIG_PATH_TARGET_INFO.adapterId`（LUID 高低两部分）与 `id` 匹配应答中的 `OsAdapterLuid/OsTargetId`。需要跨 arrival 关联时，用 `QueryDisplayConfig` + `DisplayConfigGetDeviceInfo` 取得 target 的 `DevicePath`，再通过 CfgMgr/SetupAPI 查询 monitor 的 `ContainerId`，与应答的 `container_id` 对照。枚举序号只可用于本次遍历，不可持久化。
+3. **resize 是热插拔。** 宿主的 Desktop Duplication 必须容忍 `ACCESS_LOST` 并重新绑定。新模式 arrival 失败时驱动会尝试恢复旧模式，但应答仍为 `ok=false`，且恢复后的 target 也可能重新枚举；旧模式 departure 失败时则直接中止替换，避免可能重复接入。任何替换失败后都应重新 QueryDisplayConfig，而不是沿用旧 ordinal/target。`ok=true` 仅证明 IddCx 已接受 arrival，不等于 SwapChain/DXGI 采集已经就绪。
+4. **按真实能力失败降级。** `monitor_limit` 表示本 IDD 适配器 64 个连接器的明确预算已耗尽；其他 `iddcx_*_failed` 或资源异常也必须减少虚拟屏或改用已有真实输出。不得预先按 4 屏、4K 或同质化分辨率拒绝合法请求，也不得在失败后继续通告一个无法采集的逻辑屏。
+5. `dpi_scale_percent` 和 `hdr` 目前只记录在驱动配置中，未实现 Windows DPI 物理尺寸推导或 HDR10 元数据输出。
+6. 管道 DACL 允许交互式登录用户（`IU`）读写，以便普通桌面权限的 PrismaDesk 宿主使用；阻止了远程客户端和首个实例抢占，但同一交互用户仍可访问该本地管道。
+7. 没有 EDID，Windows 会显示为通用显示器，无法反映真实厂商/序列号信息。
+8. 本次纵向改造只覆盖驱动侧。零显示器会话启动、主控异构模式上报、宿主拓扑提交和采集端稳定身份绑定仍需在对应宿主模块落地并做真机验证。

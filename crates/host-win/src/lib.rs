@@ -11,10 +11,12 @@
 pub mod audio_wasapi;
 pub mod capture_dxgi_wgc;
 pub mod clipboard_win;
+pub mod display_reconciler;
 pub mod encode_nvenc;
-mod nvenc_api;
 pub mod gpu_shader;
+pub mod idd_client;
 pub mod input_power;
+mod nvenc_api;
 pub mod privacy_curtain;
 pub mod seamless_app;
 pub mod session_runner;
@@ -23,10 +25,11 @@ pub mod virtual_display;
 pub use audio_wasapi::*;
 pub use capture_dxgi_wgc::*;
 pub use clipboard_win::*;
+pub use display_reconciler::*;
 pub use encode_nvenc::*;
-pub use nvenc_api::*;
 pub use gpu_shader::*;
 pub use input_power::*;
+pub use nvenc_api::*;
 pub use privacy_curtain::*;
 pub use seamless_app::*;
 pub use session_runner::*;
@@ -181,11 +184,8 @@ mod tests {
         // Worst-case 1px alternating R/G/B/Yellow ClearType subpixel pattern (64x32)
         let width = 64usize;
         let height = 32usize;
-        let original_bgra = SyntheticTestCaptureBackend::generate_subpixel_bgra(
-            width as u32,
-            height as u32,
-            3,
-        );
+        let original_bgra =
+            SyntheticTestCaptureBackend::generate_subpixel_bgra(width as u32, height as u32, 3);
 
         // Native YUV 4:4:4 forward + inverse round-trip
         let planes = convert_bgra_to_yuv444_cpu(&original_bgra, width, height).expect("yuv444");
@@ -526,7 +526,12 @@ mod tests {
                 display_id: ipad_id,
             })
             .expect("remove virtual display");
-        assert!(topo_removed.displays.iter().all(|d| d.display_id != ipad_id));
+        assert!(
+            topo_removed
+                .displays
+                .iter()
+                .all(|d| d.display_id != ipad_id)
+        );
     }
 
     // ========================================================================
@@ -572,14 +577,39 @@ mod tests {
                 },
             ))
             .expect("negotiate dual nv12");
-        assert!(engine.track_encoder(1).expect("track 1").config().dual_nv12_mode);
-        assert_eq!(engine.track_encoder(1).expect("track 1").config().chroma, ChromaFormat::Yuv444DualNv12);
+        assert!(
+            engine
+                .track_encoder(1)
+                .expect("track 1")
+                .config()
+                .dual_nv12_mode
+        );
+        assert_eq!(
+            engine.track_encoder(1).expect("track 1").config().chroma,
+            ChromaFormat::Yuv444DualNv12
+        );
 
         // 3. Produce tick 1 -> must emit cursor WITH bitmap + shards for BOTH substream 0 and substream 1!
         let tick1 = engine.produce_media_tick().expect("tick 1");
-        assert!(tick1.cursor.as_ref().and_then(|c| c.shape.as_ref()).is_some());
-        assert!(tick1.video_shards.iter().any(|s| s.header.substream_id == 0));
-        assert!(tick1.video_shards.iter().any(|s| s.header.substream_id == 1));
+        assert!(
+            tick1
+                .cursor
+                .as_ref()
+                .and_then(|c| c.shape.as_ref())
+                .is_some()
+        );
+        assert!(
+            tick1
+                .video_shards
+                .iter()
+                .any(|s| s.header.substream_id == 0)
+        );
+        assert!(
+            tick1
+                .video_shards
+                .iter()
+                .any(|s| s.header.substream_id == 1)
+        );
         assert!(tick1.audio.is_some());
 
         // Phase split used by the session runner: capture + encode under the engine lock, FEC outside.
@@ -604,11 +634,13 @@ mod tests {
 
         // 5. SelectiveNack for lost shard -> must return exact cached shard(s) immediately!
         let nack_actions = engine
-            .handle_control_message(ControlMessage::VideoFeedback(VideoFeedback::SelectiveNack {
-                track_id: target_track,
-                frame_id: target_frame,
-                missing_shards: vec![target_shard_idx],
-            }))
+            .handle_control_message(ControlMessage::VideoFeedback(
+                VideoFeedback::SelectiveNack {
+                    track_id: target_track,
+                    frame_id: target_frame,
+                    missing_shards: vec![target_shard_idx],
+                },
+            ))
             .expect("selective nack");
         assert!(
             !nack_actions.is_empty(),
@@ -633,7 +665,10 @@ mod tests {
             ))
             .expect("invalidate ref frame");
         assert_eq!(
-            engine.track_encoder(1).expect("track 1").last_invalidation(),
+            engine
+                .track_encoder(1)
+                .expect("track 1")
+                .last_invalidation(),
             Some(ReferenceInvalidationRecord {
                 damaged_frame_id: target_frame,
                 last_good_frame_id: 0,
@@ -856,8 +891,12 @@ mod tests {
                 MiscFlags: 0,
             };
             let mut texture: Option<ID3D11Texture2D> = None;
-            unsafe { backend.d3d11_device().CreateTexture2D(&desc, None, Some(&mut texture)) }
-                .expect("create test texture");
+            unsafe {
+                backend
+                    .d3d11_device()
+                    .CreateTexture2D(&desc, None, Some(&mut texture))
+            }
+            .expect("create test texture");
             let texture = texture.expect("texture");
             let pixels = test_pattern();
             let resource: ID3D11Resource = texture.cast().expect("ID3D11Resource");
@@ -1000,14 +1039,22 @@ mod tests {
                 let r = (y + kr * cr).round().clamp(0.0, 255.0);
                 let g = (y + kg_b * cb + kg_r * cr).round().clamp(0.0, 255.0);
                 let b = (y + kb * cb).round().clamp(0.0, 255.0);
-                for (decoded, original) in [(b, source_bgra[i * 4]), (g, source_bgra[i * 4 + 1]), (r, source_bgra[i * 4 + 2])] {
+                for (decoded, original) in [
+                    (b, source_bgra[i * 4]),
+                    (g, source_bgra[i * 4 + 1]),
+                    (r, source_bgra[i * 4 + 2]),
+                ] {
                     let err = (decoded - original as f64).abs();
                     sum_sq += err * err;
                     max_err = max_err.max(err as i32);
                 }
             }
             let mse = sum_sq / (plane as f64 * 3.0);
-            let psnr = if mse == 0.0 { 99.0 } else { 10.0 * (255.0f64 * 255.0 / mse).log10() };
+            let psnr = if mse == 0.0 {
+                99.0
+            } else {
+                10.0 * (255.0f64 * 255.0 / mse).log10()
+            };
             (psnr, max_err)
         }
 
@@ -1023,7 +1070,9 @@ mod tests {
             );
             let (psnr709, _) = psnr(&surface.pixels, yuv, true);
             let (psnr601, _) = psnr(&surface.pixels, yuv, false);
-            println!("decoded 4:4:4 frame: PSNR BT.709 = {psnr709:.2} dB, BT.601 = {psnr601:.2} dB");
+            println!(
+                "decoded 4:4:4 frame: PSNR BT.709 = {psnr709:.2} dB, BT.601 = {psnr601:.2} dB"
+            );
             assert!(
                 psnr709 > 30.0 && psnr709 > psnr601,
                 "expected a faithful BT.709 4:4:4 frame, got {psnr709:.2} dB (BT.601 {psnr601:.2} dB)"
@@ -1037,7 +1086,8 @@ mod tests {
             tex: &ID3D11Texture2D,
         ) -> (Vec<u8>, Vec<u8>) {
             use windows::Win32::Graphics::Direct3D11::{
-                D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_USAGE_STAGING,
+                D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
+                D3D11_USAGE_STAGING,
             };
             use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
 
@@ -1047,28 +1097,38 @@ mod tests {
                 MipLevels: 1,
                 ArraySize: 1,
                 Format: DXGI_FORMAT_NV12,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
                 Usage: D3D11_USAGE_STAGING,
                 BindFlags: 0,
                 CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
                 MiscFlags: 0,
             };
             let mut staging = None;
-            unsafe { device.CreateTexture2D(&desc, None, Some(&mut staging)) }.expect("staging texture");
+            unsafe { device.CreateTexture2D(&desc, None, Some(&mut staging)) }
+                .expect("staging texture");
             let staging = staging.expect("staging texture");
             unsafe { context.CopyResource(&staging, tex) };
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-            unsafe { context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) }.expect("map staging");
+            unsafe { context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) }
+                .expect("map staging");
             let pitch = mapped.RowPitch as usize;
             let data = mapped.pData as *const u8;
             let mut y = Vec::with_capacity((WIDTH * HEIGHT) as usize);
             for row in 0..HEIGHT as usize {
-                y.extend_from_slice(unsafe { std::slice::from_raw_parts(data.add(row * pitch), WIDTH as usize) });
+                y.extend_from_slice(unsafe {
+                    std::slice::from_raw_parts(data.add(row * pitch), WIDTH as usize)
+                });
             }
             let mut uv = Vec::with_capacity((WIDTH * HEIGHT / 2) as usize);
             for row in 0..(HEIGHT / 2) as usize {
                 uv.extend_from_slice(unsafe {
-                    std::slice::from_raw_parts(data.add((HEIGHT as usize + row) * pitch), WIDTH as usize)
+                    std::slice::from_raw_parts(
+                        data.add((HEIGHT as usize + row) * pitch),
+                        WIDTH as usize,
+                    )
                 });
             }
             unsafe { context.Unmap(&staging, 0) };
@@ -1107,7 +1167,10 @@ mod tests {
                         .max()
                         .unwrap_or(0);
                     let differing = gpu.iter().zip(reference).filter(|(a, b)| a != b).count();
-                    println!("{label} {plane}: max diff {max_diff}, {differing} of {} samples differ", gpu.len());
+                    println!(
+                        "{label} {plane}: max diff {max_diff}, {differing} of {} samples differ",
+                        gpu.len()
+                    );
                     assert!(
                         max_diff <= 1,
                         "{label} {plane} plane must match the CPU reference within 1 LSB (GPU float32 rounding), max diff {max_diff}"
@@ -1143,7 +1206,9 @@ mod tests {
         /// Reconstructs full 4:4:4 BGRA from two decoded NV12 substreams with the CPU reference
         /// and returns (PSNR in dB, max channel error) against the source pattern.
         fn dual_nv12_psnr(source_bgra: &[u8], stream0: &[u8], stream1: &[u8]) -> (f64, i32) {
-            use crate::gpu_shader::{DualNv12Frames, Nv12Surface, reconstruct_dual_nv12_to_bgra_cpu};
+            use crate::gpu_shader::{
+                DualNv12Frames, Nv12Surface, reconstruct_dual_nv12_to_bgra_cpu,
+            };
 
             let plane = (WIDTH * HEIGHT) as usize;
             let surface = |raw: &[u8]| Nv12Surface {
@@ -1170,7 +1235,11 @@ mod tests {
                 }
             }
             let mse = sum_sq / (plane as f64 * 3.0);
-            let psnr = if mse == 0.0 { 99.0 } else { 10.0 * (255.0f64 * 255.0 / mse).log10() };
+            let psnr = if mse == 0.0 {
+                99.0
+            } else {
+                10.0 * (255.0f64 * 255.0 / mse).log10()
+            };
             (psnr, max_err)
         }
 
@@ -1238,7 +1307,10 @@ mod tests {
             assert_eq!(cfg.chroma_format_idc, 1);
 
             let (stream0, stream1, info, resolved) = encode_dual_frames(&surface, cfg, 5);
-            println!("Dual-NV12 {:?} substream 0 (bytes, keyframe): {info:?}", resolved.codec);
+            println!(
+                "Dual-NV12 {:?} substream 0 (bytes, keyframe): {info:?}",
+                resolved.codec
+            );
             assert!(info[0].1, "first frame must be a keyframe");
 
             let demuxer = match resolved.codec {
@@ -1258,7 +1330,9 @@ mod tests {
             };
 
             let (psnr, max_err) = dual_nv12_psnr(&surface.pixels, &raw0, &raw1);
-            println!("Dual-NV12 reconstructed 4:4:4: PSNR {psnr:.2} dB, max channel error {max_err}");
+            println!(
+                "Dual-NV12 reconstructed 4:4:4: PSNR {psnr:.2} dB, max channel error {max_err}"
+            );
             assert!(
                 psnr > 30.0,
                 "two 4:2:0 substreams must reconstruct a faithful 4:4:4 frame, got {psnr:.2} dB"
@@ -1277,12 +1351,19 @@ mod tests {
             assert_eq!(resolved.codec, prismadesk_proto::VideoCodec::Av1);
             println!("AV1 4:2:0 frame sizes (bytes, keyframe): {info:?}");
             assert!(info[0].1, "first frame must be a keyframe");
-            assert!(info[0].0 > 8_000, "keyframe should be substantial, got {} bytes", info[0].0);
+            assert!(
+                info[0].0 > 8_000,
+                "keyframe should be substantial, got {} bytes",
+                info[0].0
+            );
 
             let path = out_path("nvenc-selftest-420.obu");
             std::fs::write(&path, &stream).expect("write bitstream");
             let Some(pix_fmt) = probe_pix_fmt(&path, "obu") else {
-                eprintln!("ffmpeg unavailable or decode failed; skipped decode check ({})", path.display());
+                eprintln!(
+                    "ffmpeg unavailable or decode failed; skipped decode check ({})",
+                    path.display()
+                );
                 return;
             };
             assert_eq!(pix_fmt, "yuv420p", "AV1 stream must be 4:2:0");
@@ -1298,9 +1379,16 @@ mod tests {
             let driver_caps = probe_nvenc_driver_caps(surface.backend.d3d11_device().as_raw());
             println!("NVENC driver caps: {driver_caps:?}");
             let (stream, info, resolved) = encode_frames(&surface, cfg, 5);
-            println!("AV1-requested 4:4:4 -> {:?}, frame sizes (bytes, keyframe): {info:?}", resolved.codec);
+            println!(
+                "AV1-requested 4:4:4 -> {:?}, frame sizes (bytes, keyframe): {info:?}",
+                resolved.codec
+            );
             assert!(info[0].1, "first frame must be a keyframe");
-            assert!(info[0].0 > 8_000, "keyframe should be substantial, got {} bytes", info[0].0);
+            assert!(
+                info[0].0 > 8_000,
+                "keyframe should be substantial, got {} bytes",
+                info[0].0
+            );
 
             if driver_caps.map(|c| c.av1_444) == Some(true) {
                 assert_eq!(resolved.codec, prismadesk_proto::VideoCodec::Av1);
@@ -1319,7 +1407,10 @@ mod tests {
             let path = out_path(name);
             std::fs::write(&path, &stream).expect("write bitstream");
             let Some(yuv) = decode_first_frame_yuv444(&path, demuxer) else {
-                eprintln!("ffmpeg unavailable or decode failed; skipped decode check ({})", path.display());
+                eprintln!(
+                    "ffmpeg unavailable or decode failed; skipped decode check ({})",
+                    path.display()
+                );
                 return;
             };
             assert_decoded_native_444(&surface, &yuv);
@@ -1334,14 +1425,25 @@ mod tests {
             let (stream, info, resolved) = encode_frames(&surface, cfg, 5);
             assert_eq!(resolved.codec, prismadesk_proto::VideoCodec::Hevc);
             println!("HEVC 4:4:4 frame sizes (bytes, keyframe): {info:?}");
-            assert_eq!(&stream[..4], &[0, 0, 0, 1], "stream must start with an Annex-B start code");
+            assert_eq!(
+                &stream[..4],
+                &[0, 0, 0, 1],
+                "stream must start with an Annex-B start code"
+            );
             assert!(info[0].1, "first frame must be an IDR");
-            assert!(info[0].0 > 8_000, "IDR should be substantial, got {} bytes", info[0].0);
+            assert!(
+                info[0].0 > 8_000,
+                "IDR should be substantial, got {} bytes",
+                info[0].0
+            );
 
             let path = out_path("nvenc-selftest-444.hevc");
             std::fs::write(&path, &stream).expect("write bitstream");
             let Some(yuv) = decode_first_frame_yuv444(&path, "hevc") else {
-                eprintln!("ffmpeg unavailable or decode failed; skipped decode check ({})", path.display());
+                eprintln!(
+                    "ffmpeg unavailable or decode failed; skipped decode check ({})",
+                    path.display()
+                );
                 return;
             };
             assert_decoded_native_444(&surface, &yuv);
@@ -1357,7 +1459,10 @@ mod tests {
             let path = out_path("nvenc-selftest-lossless.hevc");
             std::fs::write(&path, &stream).expect("write bitstream");
             let Some(yuv) = decode_first_frame_yuv444(&path, "hevc") else {
-                eprintln!("ffmpeg unavailable or decode failed; skipped decode check ({})", path.display());
+                eprintln!(
+                    "ffmpeg unavailable or decode failed; skipped decode check ({})",
+                    path.display()
+                );
                 return;
             };
 
@@ -1399,23 +1504,34 @@ mod tests {
                 },
             };
 
-            let f1 = encoder.encode_frame(&make_frame(1), false).expect("frame 1");
+            let f1 = encoder
+                .encode_frame(&make_frame(1), false)
+                .expect("frame 1");
             assert!(f1[0].is_keyframe);
             assert_eq!(f1[0].capture_pts_us, 100_000);
 
-            let f2 = encoder.encode_frame(&make_frame(2), false).expect("frame 2");
+            let f2 = encoder
+                .encode_frame(&make_frame(2), false)
+                .expect("frame 2");
             assert!(!f2[0].is_keyframe);
 
             encoder.force_keyframe();
-            let f3 = encoder.encode_frame(&make_frame(3), false).expect("frame 3 forced IDR");
+            let f3 = encoder
+                .encode_frame(&make_frame(3), false)
+                .expect("frame 3 forced IDR");
             assert!(
                 f3[0].is_keyframe,
                 "force_keyframe() must trigger NV_ENC_PIC_FLAG_FORCEIDR | NV_ENC_PIC_FLAG_OUTPUT_SPSPPS"
             );
-            assert_eq!(f3[0].frame_id, 3, "frame_id counter must stay contiguous without session reinit");
+            assert_eq!(
+                f3[0].frame_id, 3,
+                "frame_id counter must stay contiguous without session reinit"
+            );
             assert!(f3[0].bitstream.len() > 8_000);
 
-            let f4 = encoder.encode_frame(&make_frame(4), false).expect("frame 4 predicted");
+            let f4 = encoder
+                .encode_frame(&make_frame(4), false)
+                .expect("frame 4 predicted");
             assert!(!f4[0].is_keyframe);
         }
 
@@ -1443,7 +1559,9 @@ mod tests {
                     ..HostConfig::default()
                 },
                 Box::new(backend),
-                Box::new(VirtualSilentAudioCapturer::new(AudioCaptureConfig::default())),
+                Box::new(VirtualSilentAudioCapturer::new(
+                    AudioCaptureConfig::default(),
+                )),
                 gpu,
                 Some(device_ptr),
             )
@@ -1502,7 +1620,11 @@ mod tests {
                     .map(|(id, s)| (*id, s.len()))
                     .collect::<Vec<_>>()
             );
-            assert_eq!(streams.len(), outputs, "every output must produce its own track");
+            assert_eq!(
+                streams.len(),
+                outputs,
+                "every output must produce its own track"
+            );
         }
     }
 
@@ -1519,12 +1641,18 @@ mod tests {
                 ..HostConfig::default()
             },
             capture,
-            Box::new(VirtualSilentAudioCapturer::new(AudioCaptureConfig::default())),
+            Box::new(VirtualSilentAudioCapturer::new(
+                AudioCaptureConfig::default(),
+            )),
             GpuCapabilityProfile::rtx_5070_ti(),
             None,
         )
         .expect("multi-display engine");
-        assert_eq!(engine.track_ids(), vec![1], "one track before authentication");
+        assert_eq!(
+            engine.track_ids(),
+            vec![1],
+            "one track before authentication"
+        );
 
         let actions = engine
             .handle_control_message(ControlMessage::Authenticate {
@@ -1562,15 +1690,16 @@ mod tests {
         let mut track_ids: Vec<u16> = raw.frames.iter().map(|f| f.track_id).collect();
         track_ids.sort_unstable();
         track_ids.dedup();
-        assert_eq!(track_ids, vec![1, 2], "each display must produce its own track");
+        assert_eq!(
+            track_ids,
+            vec![1, 2],
+            "each display must produce its own track"
+        );
 
         let shards = packetize_media_tick(&raw).expect("phase B");
         assert!(shards.iter().any(|s| s.header.track_id == 1));
         assert!(shards.iter().any(|s| s.header.track_id == 2));
-        engine
-            .retransmit_cache()
-            .lock()
-            .record_all(shards.clone());
+        engine.retransmit_cache().lock().record_all(shards.clone());
 
         // A NACK for track 2 must only retransmit track 2's shard.
         let target = shards
@@ -1578,11 +1707,13 @@ mod tests {
             .find(|s| s.header.track_id == 2)
             .expect("track 2 shard");
         let nack = engine
-            .handle_control_message(ControlMessage::VideoFeedback(VideoFeedback::SelectiveNack {
-                track_id: 2,
-                frame_id: target.header.frame_id,
-                missing_shards: vec![target.header.shard_index],
-            }))
+            .handle_control_message(ControlMessage::VideoFeedback(
+                VideoFeedback::SelectiveNack {
+                    track_id: 2,
+                    frame_id: target.header.frame_id,
+                    missing_shards: vec![target.header.shard_index],
+                },
+            ))
             .expect("nack");
         assert!(!nack.is_empty());
         assert!(nack.iter().all(
@@ -1616,9 +1747,11 @@ mod tests {
 
         // Switching to a single display drops the other track and keeps the remaining id.
         engine
-            .handle_control_message(ControlMessage::SwitchViewMode(SessionViewMode::FullDesktop {
-                active_display_ids: vec![1],
-            }))
+            .handle_control_message(ControlMessage::SwitchViewMode(
+                SessionViewMode::FullDesktop {
+                    active_display_ids: vec![1],
+                },
+            ))
             .expect("switch");
         assert_eq!(engine.track_ids(), vec![2]);
     }
@@ -1652,8 +1785,14 @@ mod tests {
         // A peer that stops sending entirely is gone once the 15 s silence timeout has passed.
         let silent = PeerLiveness::new(t0);
         assert!(silent.silence_remaining(t0 + Duration::from_secs(14)) > Duration::ZERO);
-        assert_eq!(silent.silence_remaining(t0 + Duration::from_secs(15)), Duration::ZERO);
-        assert_eq!(silent.silence_remaining(t0 + Duration::from_secs(60)), Duration::ZERO);
+        assert_eq!(
+            silent.silence_remaining(t0 + Duration::from_secs(15)),
+            Duration::ZERO
+        );
+        assert_eq!(
+            silent.silence_remaining(t0 + Duration::from_secs(60)),
+            Duration::ZERO
+        );
     }
 
     // ========================================================================
@@ -1669,7 +1808,8 @@ mod tests {
             dry_run_power: true,
             ..HostConfig::default()
         };
-        let mut engine = HostSessionEngine::new_synthetic_rtx5070ti(cfg, 1280, 720).expect("engine");
+        let mut engine =
+            HostSessionEngine::new_synthetic_rtx5070ti(cfg, 1280, 720).expect("engine");
         let session_id = 0xCAFE_BABE_1357_2468u64;
         engine.set_session_id(session_id);
         assert!(!engine.is_authenticated());
@@ -1959,12 +2099,11 @@ mod tests {
             toggle = !toggle;
             unsafe {
                 use windows::Win32::UI::WindowsAndMessaging::{
-                    DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, SetWindowPos, SWP_NOACTIVATE,
-                    SWP_NOSIZE, SWP_NOZORDER, TranslateMessage,
+                    DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, SWP_NOACTIVATE, SWP_NOSIZE,
+                    SWP_NOZORDER, SetWindowPos, TranslateMessage,
                 };
                 let mut msg = MSG::default();
-                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool()
-                {
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                     let _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);
                 }
@@ -1980,10 +2119,7 @@ mod tests {
                 let _ = InvalidateRect(Some(beacon_hwnd), None, false);
                 let _ = UpdateWindow(beacon_hwnd);
             }
-            paint_beacon(
-                beacon_hwnd,
-                if toggle { 0x00FF_D020 } else { 0x00E0_B030 },
-            );
+            paint_beacon(beacon_hwnd, if toggle { 0x00FF_D020 } else { 0x00E0_B030 });
             if let Ok(Some(frame)) =
                 dxgi.capture_next_frame(CaptureTarget::DesktopDisplay { display_id: 0 }, 50)
             {
@@ -2002,7 +2138,10 @@ mod tests {
         }
 
         let (frame, bgra, non_black_pixels) = captured.expect("DXGI must capture live non-black desktop while WDA_EXCLUDEFROMCAPTURE black curtain covers monitor");
-        assert_eq!(bgra.len(), (frame.width as usize) * (frame.height as usize) * 4);
+        assert_eq!(
+            bgra.len(),
+            (frame.width as usize) * (frame.height as usize) * 4
+        );
         println!(
             "Privacy Curtain live DXGI capture: {}x{}, curtains={:?}, non_black_pixels={}/{}",
             frame.width,
@@ -2084,9 +2223,91 @@ mod tests {
             })
             .expect("match 4x 4K 160Hz");
         assert_eq!(matched.displays.len(), 4);
-        assert!(matched.displays.iter().all(|d| d.width == 3840 && d.height == 2160 && d.refresh_hz == 160));
+        assert!(
+            matched
+                .displays
+                .iter()
+                .all(|d| d.width == 3840 && d.height == 2160 && d.refresh_hz == 160)
+        );
         assert_eq!(vd.mode_restore_guard().saved_device_count(), 1);
         assert!(vd.mode_restore_guard().restore_on_drop());
+    }
+
+    #[test]
+    fn reconcile_client_displays_dry_run_reports_per_display_and_takes_report_once() {
+        use prismadesk_proto::{ClientMonitorSpec, DisplayMappingStatus};
+
+        let initial = DisplayTopology {
+            displays: vec![DisplayDescriptor {
+                display_id: 0,
+                name: r"\\.\DISPLAY1".into(),
+                gpu_adapter_name: "dry-run physical adapter".into(),
+                is_primary: true,
+                is_virtual_idd: false,
+                is_seamless_sandbox: false,
+                desktop_x: 0,
+                desktop_y: 0,
+                width: 1920,
+                height: 1080,
+                refresh_hz: 60,
+                dpi_scale_percent: 100,
+                hdr_enabled: false,
+            }],
+            privacy_blank_screen: false,
+        };
+        let requested = vec![
+            ClientMonitorSpec {
+                display_index: 40,
+                desktop_x: 0,
+                desktop_y: 0,
+                width: 1280,
+                height: 720,
+                refresh_hz: 60,
+                dpi_scale_percent: 100,
+                is_primary: true,
+            },
+            ClientMonitorSpec {
+                display_index: 7,
+                desktop_x: 1280,
+                desktop_y: 0,
+                width: 2560,
+                height: 1440,
+                refresh_hz: 120,
+                dpi_scale_percent: 150,
+                is_primary: false,
+            },
+        ];
+        let mut controller = VirtualDisplayController::new(initial).with_dry_run(true);
+
+        let topology = controller
+            .apply_command(VirtualDisplayCommand::ReconcileClientDisplays {
+                request_id: 0x1234_5678,
+                displays: requested,
+                restore_on_disconnect: true,
+            })
+            .expect("dry-run reconciliation");
+        assert_eq!(topology.displays.len(), 2);
+        assert_eq!(controller.mode_restore_guard().saved_device_count(), 1);
+        assert!(controller.mode_restore_guard().restore_on_drop());
+
+        let report = controller
+            .take_display_mapping_report()
+            .expect("pending mapping report");
+        assert_eq!(report.request_id, 0x1234_5678);
+        assert_eq!(report.entries.len(), 2);
+        assert_eq!(report.entries[0].status, DisplayMappingStatus::Exact);
+        assert_eq!(report.entries[1].status, DisplayMappingStatus::Degraded);
+        assert_eq!(report.entries[0].display_index, 40);
+        assert_eq!(report.entries[1].display_index, 7);
+        assert_eq!(expected_active_display_ids(&report), vec![0, 100]);
+        assert_eq!(report.entries[0].applied.as_ref().unwrap().display_id, 0);
+        assert_eq!(report.entries[1].applied.as_ref().unwrap().display_id, 100);
+        assert!(
+            report.entries[1]
+                .detail
+                .contains("OS arrival/layout/capture are not re-enumerated")
+        );
+        assert!(controller.take_display_mapping_report().is_none());
     }
 
     #[cfg(windows)]
@@ -2113,7 +2334,7 @@ mod tests {
         // `dry_run = false` = production. With no PrismaDesk IDD driver installed the controller
         // must NOT invent logical monitors that could never stream a single pixel.
         let mut vd = VirtualDisplayController::new(initial);
-        let topo = vd
+        let err = vd
             .apply_command(VirtualDisplayCommand::CreateMonitor {
                 width: 3840,
                 height: 2160,
@@ -2122,13 +2343,14 @@ mod tests {
                 hdr: false,
                 for_seamless_sandbox: false,
             })
-            .expect("apply create monitor");
+            .expect_err("an unacknowledged IDD create command must not return success");
+        assert!(matches!(err, VirtualDisplayError::DriverIo(_)));
         assert_eq!(
-            topo.displays.len(),
+            vd.topology().displays.len(),
             1,
             "without the IDD driver no virtual monitor may be advertised"
         );
-        assert!(topo.displays.iter().all(|d| !d.is_virtual_idd));
+        assert!(vd.topology().displays.iter().all(|d| !d.is_virtual_idd));
     }
 
     #[cfg(windows)]
@@ -2149,8 +2371,8 @@ mod tests {
         }
 
         let primary_name = &attached[0];
-        let (w, h, hz, dpi_pct) =
-            query_win32_display_mode_and_dpi(primary_name, None, None).expect("query primary mode & DPI");
+        let (w, h, hz, dpi_pct) = query_win32_display_mode_and_dpi(primary_name, None, None)
+            .expect("query primary mode & DPI");
         let modes = list_supported_modes(primary_name);
         println!(
             "primary {primary_name}: {w}x{h} @ {hz}Hz, DPI={dpi_pct}%, advertised 32bpp modes={}",
@@ -2217,13 +2439,17 @@ mod tests {
         assert!(!mgr.is_dry_run());
 
         // Snapshot existing plain-text clipboard (if any) so we restore the user's clipboard cleanly
-        let saved_text = mgr.read_format(ClipboardFormatKind::PlainText).ok().flatten();
+        let saved_text = mgr
+            .read_format(ClipboardFormatKind::PlainText)
+            .ok()
+            .flatten();
 
         // 1. PlainText round-trip + echo suppression
         let sample_text = ClipboardPayload::PlainText(
             "PrismaDesk Win32 Clipboard Test 你好\r\nLine2\nLine3".into(),
         );
-        mgr.write_payload(&sample_text).expect("write PlainText to Win32 clipboard");
+        mgr.write_payload(&sample_text)
+            .expect("write PlainText to Win32 clipboard");
         assert_eq!(
             mgr.read_format(ClipboardFormatKind::PlainText)
                 .expect("read PlainText"),
@@ -2236,7 +2462,8 @@ mod tests {
 
         // 2. HTML Format round-trip + echo suppression
         let sample_html = ClipboardPayload::Html("<span>PrismaDesk <b>HTML</b> Sync</span>".into());
-        mgr.write_payload(&sample_html).expect("write HTML to Win32 clipboard");
+        mgr.write_payload(&sample_html)
+            .expect("write HTML to Win32 clipboard");
         assert_eq!(
             mgr.read_format(ClipboardFormatKind::Html)
                 .expect("read HTML"),
@@ -2380,7 +2607,25 @@ mod tests {
         // Verify Win32 INPUT structs stamp dwExtraInfo == PRISMA_INJECTED_MAGIC on every event kind
         #[cfg(windows)]
         {
-            let mapper = SurfaceCoordinateMapper::default();
+            let mut mapper = SurfaceCoordinateMapper::default();
+            mapper.update_from_topology(&DisplayTopology {
+                displays: vec![DisplayDescriptor {
+                    display_id: 0,
+                    name: r"\\.\DISPLAY1".into(),
+                    gpu_adapter_name: "input test adapter".into(),
+                    is_primary: true,
+                    is_virtual_idd: false,
+                    is_seamless_sandbox: false,
+                    desktop_x: 0,
+                    desktop_y: 0,
+                    width: 1920,
+                    height: 1080,
+                    refresh_hz: 60,
+                    dpi_scale_percent: 100,
+                    hdr_enabled: false,
+                }],
+                privacy_blank_screen: false,
+            });
             let extras = crate::input_power::windows_input::inspect_batch_extra_infos(
                 &mapper,
                 &[
@@ -2453,7 +2698,11 @@ mod tests {
 
         let mut packets_44k = Vec::new();
         while let Some((payload, pts)) = resampler_44k.pop_packet_bytes() {
-            assert_eq!(payload.len(), 960, "5ms @ 48kHz stereo i16 must be 960 bytes");
+            assert_eq!(
+                payload.len(),
+                960,
+                "5ms @ 48kHz stereo i16 must be 960 bytes"
+            );
             packets_44k.push((payload, pts));
         }
         assert!(
@@ -2475,7 +2724,10 @@ mod tests {
             .map(|b| i16::from_le_bytes([b[0], b[1]]).unsigned_abs())
             .max()
             .unwrap_or(0);
-        assert!(peak > 14_000, "resampled 0.5-amplitude sine peak should be ~16383, got {peak}");
+        assert!(
+            peak > 14_000,
+            "resampled 0.5-amplitude sine peak should be ~16383, got {peak}"
+        );
 
         // 3. Resample & downmix 96,000 Hz 5.1 surround (6ch) Float32 -> 48,000 Hz stereo i16
         let mut resampler_96k =
@@ -2493,15 +2745,22 @@ mod tests {
             surround_bytes.extend_from_slice(&0.0f32.to_le_bytes());
         }
         resampler_96k.push_endpoint_frames(Some(&surround_bytes), in_frames_96k + 1, 500_000);
-        let p1 = resampler_96k.pop_packet_bytes().expect("packet 1 from 96kHz 5.1");
-        let p2 = resampler_96k.pop_packet_bytes().expect("packet 2 from 96kHz 5.1");
+        let p1 = resampler_96k
+            .pop_packet_bytes()
+            .expect("packet 1 from 96kHz 5.1");
+        let p2 = resampler_96k
+            .pop_packet_bytes()
+            .expect("packet 2 from 96kHz 5.1");
         assert_eq!(p1.0.len(), 960);
         assert_eq!(p2.0.len(), 960);
         assert!(p2.1 > p1.1);
 
         // 4. VirtualSilentAudioCapturer real-time pacing + shared video/audio capture_pts_us + RequestKeyframe
         let mut silent = VirtualSilentAudioCapturer::new(AudioCaptureConfig::default());
-        let first = silent.read_next_packet().unwrap().expect("initial packet immediate");
+        let first = silent
+            .read_next_packet()
+            .unwrap()
+            .expect("initial packet immediate");
         assert!(first.capture_pts_us >= 1);
         assert!(
             silent.read_next_packet().unwrap().is_none(),
@@ -2515,8 +2774,9 @@ mod tests {
         assert!(second.capture_pts_us > first.capture_pts_us);
 
         // 5. Verify VideoShardHeader.capture_pts_us, MediaSyncClock, and non-reinitializing RequestKeyframe
-        let mut engine = HostSessionEngine::new_synthetic_rtx5070ti(HostConfig::default(), 640, 360)
-            .expect("engine");
+        let mut engine =
+            HostSessionEngine::new_synthetic_rtx5070ti(HostConfig::default(), 640, 360)
+                .expect("engine");
         let tick1 = engine.produce_media_tick().expect("tick 1");
         assert!(tick1.video_shards[0].header.capture_pts_us >= 1);
         assert!(tick1.video_shards[0].header.is_keyframe());
@@ -2557,9 +2817,12 @@ mod tests {
     fn live_windows_wasapi_capturer_drain_and_process_isolated_activation() {
         use prismadesk_proto::AudioCaptureScope;
 
-        let mut capturer =
-            crate::audio_wasapi::windows_wasapi::WasapiAudioCapturer::new(AudioCaptureConfig::default());
-        let drained = capturer.drain_packets().expect("drain_packets must succeed");
+        let mut capturer = crate::audio_wasapi::windows_wasapi::WasapiAudioCapturer::new(
+            AudioCaptureConfig::default(),
+        );
+        let drained = capturer
+            .drain_packets()
+            .expect("drain_packets must succeed");
         for pkt in &drained {
             assert_eq!(pkt.sample_rate_hz, 48_000);
             assert_eq!(pkt.channels, 2);

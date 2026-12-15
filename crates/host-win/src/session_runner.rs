@@ -19,9 +19,9 @@ use prismadesk_net::{
 use prismadesk_proto::{
     AudioCaptureScope, AudioPacket, ClipboardFormatKind, ClipboardPayload, ControlMessage,
     CursorFastUpdate, DEFAULT_SIGNALING_PORT, DEFAULT_STUN_PRIMARY_PORT,
-    DEFAULT_STUN_SECONDARY_PORT, DeviceRole, EncodeQualityMode, SeamlessClientCommand,
-    SeamlessWindowEvent, SessionViewMode, SignalingMessage, VideoFeedback, VideoTrackConfig,
-    VirtualDisplayCommand,
+    DEFAULT_STUN_SECONDARY_PORT, DeviceRole, DisplayMappingReport, DisplayMappingStatus,
+    EncodeQualityMode, SeamlessClientCommand, SeamlessWindowEvent, SessionViewMode,
+    SignalingMessage, VideoFeedback, VideoTrackConfig, VirtualDisplayCommand,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -32,9 +32,7 @@ use tracing::{debug, info, warn};
 use crate::audio_wasapi::{
     AudioCaptureBackend, AudioCaptureConfig, VirtualSilentAudioCapturer, create_best_audio_capturer,
 };
-use crate::capture_dxgi_wgc::{
-    CaptureTarget, FrameCaptureBackend, SyntheticTestCaptureBackend,
-};
+use crate::capture_dxgi_wgc::{CaptureTarget, FrameCaptureBackend, SyntheticTestCaptureBackend};
 use crate::clipboard_win::{ClipboardError, WinClipboardManager};
 use crate::encode_nvenc::{
     ClientCodecCaps, EncodedFrameOutput, EncoderError, GpuCapabilityProfile, NvencSessionConfig,
@@ -218,6 +216,8 @@ pub struct HostSessionEngine {
     gpu_profile: GpuCapabilityProfile,
     client_caps: ClientCodecCaps,
     view_mode: SessionViewMode,
+    /// A reconciled selection may deliberately be empty; legacy `None` keeps the old defaults.
+    mapped_display_ids: Option<Vec<u32>>,
     /// One track per active display. Declared before the capture backend so encoders are
     /// dropped first: NVENC must unregister the capture surface before the D3D11 device is released.
     tracks: BTreeMap<u16, TrackState>,
@@ -287,6 +287,7 @@ impl HostSessionEngine {
             view_mode: SessionViewMode::FullDesktop {
                 active_display_ids: initial_display_ids,
             },
+            mapped_display_ids: None,
             tracks: BTreeMap::new(),
             d3d11_device,
             capture,
@@ -304,7 +305,11 @@ impl HostSessionEngine {
     }
 
     /// Creates a default synthetic RTX 5070 Ti session engine for cross-platform simulation & testing.
-    pub fn new_synthetic_rtx5070ti(config: HostConfig, width: u32, height: u32) -> Result<Self, HostError> {
+    pub fn new_synthetic_rtx5070ti(
+        config: HostConfig,
+        width: u32,
+        height: u32,
+    ) -> Result<Self, HostError> {
         let gpu = GpuCapabilityProfile::rtx_5070_ti();
         let capture = Box::new(SyntheticTestCaptureBackend::new(
             width,
@@ -313,7 +318,9 @@ impl HostSessionEngine {
         ));
         // Deterministic silent audio keeps the synthetic engine reproducible on every OS;
         // the real WASAPI loopback capturer is wired in `new_platform_best`.
-        let audio = Box::new(VirtualSilentAudioCapturer::new(AudioCaptureConfig::default()));
+        let audio = Box::new(VirtualSilentAudioCapturer::new(
+            AudioCaptureConfig::default(),
+        ));
         Self::new(config, capture, audio, gpu, None)
     }
 
@@ -324,7 +331,17 @@ impl HostSessionEngine {
         let mut actions = Vec::new();
         let desired: Vec<(u32, CaptureTarget)> = match &self.view_mode {
             SessionViewMode::FullDesktop { active_display_ids } => {
-                let ids: Vec<u32> = if active_display_ids.is_empty() {
+                let ids: Vec<u32> = if let Some(allowed) = &self.mapped_display_ids {
+                    if active_display_ids.is_empty() {
+                        allowed.clone()
+                    } else {
+                        active_display_ids
+                            .iter()
+                            .copied()
+                            .filter(|id| allowed.contains(id))
+                            .collect()
+                    }
+                } else if active_display_ids.is_empty() {
                     self.virtual_display
                         .topology()
                         .displays
@@ -369,7 +386,11 @@ impl HostSessionEngine {
             let Some(disp) = self.virtual_display.find_display(display_id).cloned() else {
                 continue;
             };
-            if let Some(track) = self.tracks.values_mut().find(|t| t.display_id == display_id) {
+            if let Some(track) = self
+                .tracks
+                .values_mut()
+                .find(|t| t.display_id == display_id)
+            {
                 track.target = target;
                 let curr_cfg = track.encoder.config();
                 if curr_cfg.width != disp.width || curr_cfg.height != disp.height {
@@ -400,8 +421,10 @@ impl HostSessionEngine {
                 self.config.target_fps,
                 self.config.max_bitrate_kbps,
             );
-            let encoder =
-                create_best_encoder(cfg.clone(), self.d3d11_device.unwrap_or(std::ptr::null_mut()));
+            let encoder = create_best_encoder(
+                cfg.clone(),
+                self.d3d11_device.unwrap_or(std::ptr::null_mut()),
+            );
             info!(
                 track_id,
                 display_id,
@@ -424,21 +447,19 @@ impl HostSessionEngine {
 
         actions.extend(self.tracks.iter().map(|(track_id, track)| {
             let cfg = track.encoder.config();
-            SessionOutboundAction::Control(ControlMessage::ConfigureVideoTrack(
-                VideoTrackConfig {
-                    track_id: *track_id,
-                    target_id: track.display_id as u64,
-                    codec: cfg.codec,
-                    chroma: cfg.chroma,
-                    bit_depth: cfg.bit_depth,
-                    quality_mode: cfg.quality_mode,
-                    width: cfg.width,
-                    height: cfg.height,
-                    target_fps: cfg.target_fps,
-                    max_bitrate_kbps: cfg.max_bitrate_kbps,
-                    intra_refresh: cfg.intra_refresh,
-                },
-            ))
+            SessionOutboundAction::Control(ControlMessage::ConfigureVideoTrack(VideoTrackConfig {
+                track_id: *track_id,
+                target_id: track.display_id as u64,
+                codec: cfg.codec,
+                chroma: cfg.chroma,
+                bit_depth: cfg.bit_depth,
+                quality_mode: cfg.quality_mode,
+                width: cfg.width,
+                height: cfg.height,
+                target_fps: cfg.target_fps,
+                max_bitrate_kbps: cfg.max_bitrate_kbps,
+                intra_refresh: cfg.intra_refresh,
+            }))
         }));
         actions
     }
@@ -602,8 +623,7 @@ impl HostSessionEngine {
                             compute_salted_password_proof_sha256(expected_pw, self.session_id);
                         let unsalted = compute_password_proof_sha256(expected_pw);
                         let match_salted = constant_time_eq_32(&password_proof_sha256, &salted);
-                        let match_unsalted =
-                            constant_time_eq_32(&password_proof_sha256, &unsalted);
+                        let match_unsalted = constant_time_eq_32(&password_proof_sha256, &unsalted);
                         if self.session_id == 0 || self.allow_unsalted_auth {
                             match_salted | match_unsalted
                         } else {
@@ -625,7 +645,9 @@ impl HostSessionEngine {
                     } else {
                         "invalid access password".into()
                     },
-                    host_gpu_name: self.gpu_profile.adapter_name.clone(),
+                    host_gpu_name: prismadesk_proto::with_display_reconcile_capability(
+                        &self.gpu_profile.adapter_name,
+                    ),
                     topology: if accepted {
                         Some(self.virtual_display.topology().clone())
                     } else {
@@ -660,10 +682,10 @@ impl HostSessionEngine {
                     frame_id,
                     missing_shards,
                 } => {
-                    let found = self
-                        .retransmit_cache
-                        .lock()
-                        .lookup(track_id, frame_id, &missing_shards);
+                    let found =
+                        self.retransmit_cache
+                            .lock()
+                            .lookup(track_id, frame_id, &missing_shards);
                     debug!(
                         track_id,
                         frame_id,
@@ -687,7 +709,8 @@ impl HostSessionEngine {
                         "forwarding reference frame invalidation to NVENC"
                     );
                     if let Some(track) = self.tracks.get_mut(&track_id) {
-                        track.encoder
+                        track
+                            .encoder
                             .invalidate_reference_frames(damaged_frame_id, last_good_frame_id)?;
                     }
                 }
@@ -697,10 +720,10 @@ impl HostSessionEngine {
                     frame_id,
                     missing_shards,
                 } => {
-                    let found = self
-                        .retransmit_cache
-                        .lock()
-                        .lookup(track_id, frame_id, &missing_shards);
+                    let found =
+                        self.retransmit_cache
+                            .lock()
+                            .lookup(track_id, frame_id, &missing_shards);
                     for shard in found {
                         if shard.header.substream_id == substream_id {
                             actions.push(SessionOutboundAction::RetransmitShard(shard));
@@ -754,22 +777,24 @@ impl HostSessionEngine {
             },
             ControlMessage::SwitchViewMode(mode) => {
                 info!(?mode, "switching host session view mode");
+                self.mapped_display_ids = None;
                 self.view_mode = mode.clone();
                 match &mode {
                     SessionViewMode::FullDesktop { .. } => {
-                        let _ = self.audio.reconfigure_scope(AudioCaptureScope::SystemGlobal);
+                        let _ = self
+                            .audio
+                            .reconfigure_scope(AudioCaptureScope::SystemGlobal);
                     }
                     SessionViewMode::SeamlessApp {
                         isolate_process_audio,
                         ..
                     } => {
                         if *isolate_process_audio {
-                            if let Some(&pid) = self.seamless.tracker().tracked_pids().iter().next() {
-                                let _ = self
-                                    .audio
-                                    .reconfigure_scope(AudioCaptureScope::ProcessIsolated {
-                                        root_pid: pid,
-                                    });
+                            if let Some(&pid) = self.seamless.tracker().tracked_pids().iter().next()
+                            {
+                                let _ = self.audio.reconfigure_scope(
+                                    AudioCaptureScope::ProcessIsolated { root_pid: pid },
+                                );
                             }
                         }
                     }
@@ -781,16 +806,109 @@ impl HostSessionEngine {
                 actions.extend(self.ensure_tracks());
             }
             ControlMessage::VirtualDisplay(cmd) => {
+                let reconcile_request = match &cmd {
+                    VirtualDisplayCommand::ReconcileClientDisplays {
+                        request_id,
+                        displays,
+                        ..
+                    } => Some((*request_id, displays.clone())),
+                    _ => None,
+                };
                 let is_privacy_cmd = matches!(
                     cmd,
                     VirtualDisplayCommand::SetPrivacyMode { .. }
                         | VirtualDisplayCommand::SetPrivacyBlankPhysicalMonitors { .. }
                 );
-                let updated = self.virtual_display.apply_command(cmd)?;
+                let mut updated = match self.virtual_display.apply_command(cmd) {
+                    Ok(updated) => updated,
+                    Err(err) => {
+                        if let Some((request_id, displays)) = reconcile_request {
+                            let detail = err.to_string();
+                            self.mapped_display_ids = Some(Vec::new());
+                            actions.extend(self.ensure_tracks());
+                            actions.push(SessionOutboundAction::Control(
+                                ControlMessage::DisplayMappingReport(DisplayMappingReport::failed(
+                                    request_id, &displays, detail,
+                                )),
+                            ));
+                            return Ok(actions);
+                        }
+                        return Err(err.into());
+                    }
+                };
+                if reconcile_request.is_some() && self.d3d11_device.is_some() {
+                    let identities = self.virtual_display.idd_os_identity_snapshot();
+                    let mut refreshed = None;
+                    let mut last_error = String::new();
+                    for attempt in 0..10 {
+                        match self
+                            .capture
+                            .refresh_display_topology_with_idd_identities(&identities)
+                        {
+                            Ok(actual) => {
+                                refreshed = Some(actual);
+                                break;
+                            }
+                            Err(err) => {
+                                last_error = err.to_string();
+                                if attempt < 9 {
+                                    std::thread::sleep(std::time::Duration::from_millis(50));
+                                }
+                            }
+                        }
+                    }
+                    let Some(mut actual) = refreshed else {
+                        let _ = self.virtual_display.take_display_mapping_report();
+                        self.mapped_display_ids = Some(Vec::new());
+                        actions.extend(self.ensure_tracks());
+                        if let Some((request_id, displays)) = reconcile_request {
+                            actions.push(SessionOutboundAction::Control(
+                                ControlMessage::DisplayMappingReport(DisplayMappingReport::failed(
+                                    request_id,
+                                    &displays,
+                                    format!(
+                                        "OS display topology did not stabilize after IDD changes: {last_error}"
+                                    ),
+                                )),
+                            ));
+                        }
+                        return Ok(actions);
+                    };
+                    actual.privacy_blank_screen = updated.privacy_blank_screen;
+                    for display in &mut actual.displays {
+                        if updated.displays.iter().any(|previous| {
+                            previous.display_id == display.display_id
+                                && previous.is_seamless_sandbox
+                        }) {
+                            display.is_seamless_sandbox = true;
+                        }
+                    }
+                    self.virtual_display
+                        .revalidate_pending_display_mapping(&actual);
+                    self.virtual_display.commit_display_topology(actual.clone());
+                    updated = actual;
+                }
                 self.input.mapper_mut().update_from_topology(&updated);
                 actions.push(SessionOutboundAction::Control(
                     ControlMessage::DisplayTopologyChanged(updated),
                 ));
+                if let Some(report) = self.virtual_display.take_display_mapping_report() {
+                    let mut seen = std::collections::BTreeSet::new();
+                    self.mapped_display_ids = Some(
+                        report
+                            .entries
+                            .iter()
+                            .filter(|entry| entry.status != DisplayMappingStatus::Failed)
+                            .filter_map(|entry| entry.applied.as_ref())
+                            .filter(|display| !display.is_seamless_sandbox)
+                            .map(|display| display.display_id)
+                            .filter(|display_id| seen.insert(*display_id))
+                            .collect(),
+                    );
+                    actions.push(SessionOutboundAction::Control(
+                        ControlMessage::DisplayMappingReport(report),
+                    ));
+                }
                 if is_privacy_cmd {
                     let st = self.virtual_display.privacy_status();
                     actions.push(SessionOutboundAction::Control(
@@ -812,20 +930,18 @@ impl HostSessionEngine {
                         ..
                     }
                 );
-                let events = self
-                    .seamless
-                    .handle_command(cmd, &mut self.virtual_display);
+                let events = self.seamless.handle_command(cmd, &mut self.virtual_display);
                 for ev in events {
                     if let SeamlessWindowEvent::AppLaunchSucceeded {
                         root_process_id, ..
                     } = &ev
                     {
                         if isolate_audio_requested {
-                            let _ = self
-                                .audio
-                                .reconfigure_scope(AudioCaptureScope::ProcessIsolated {
-                                    root_pid: *root_process_id,
-                                });
+                            let _ =
+                                self.audio
+                                    .reconfigure_scope(AudioCaptureScope::ProcessIsolated {
+                                        root_pid: *root_process_id,
+                                    });
                         }
                     }
                     if let SeamlessWindowEvent::WindowCreated { meta } = &ev {
@@ -900,11 +1016,15 @@ impl HostSessionEngine {
                 new_tier,
                 probe_token,
             } => {
-                info!(?new_tier, probe_token, "client notified transport promotion");
+                info!(
+                    ?new_tier,
+                    probe_token, "client notified transport promotion"
+                );
             }
             ControlMessage::AuthResult { .. }
             | ControlMessage::RemoveVideoTrack { .. }
             | ControlMessage::DisplayTopologyChanged(_)
+            | ControlMessage::DisplayMappingReport(_)
             | ControlMessage::PrivacyModeStatus { .. }
             | ControlMessage::SeamlessEvent(_)
             | ControlMessage::ClipboardOffer { .. }
@@ -1299,7 +1419,10 @@ const PEER_SILENCE_TIMEOUT: Duration = Duration::from_secs(15);
 /// operator wins"), releasing stale duplications immediately instead of waiting for the 15 s
 /// peer-silence timeout. Sessions of *different* host devices never preempt each other.
 static ACTIVE_SESSIONS: parking_lot::Mutex<
-    std::collections::BTreeMap<String, std::collections::BTreeMap<u64, Arc<std::sync::atomic::AtomicBool>>>,
+    std::collections::BTreeMap<
+        String,
+        std::collections::BTreeMap<u64, Arc<std::sync::atomic::AtomicBool>>,
+    >,
 > = parking_lot::Mutex::new(std::collections::BTreeMap::new());
 /// `(device_id, session_id)` currently allowed to stream physical displays.
 static STREAM_OWNER: parking_lot::Mutex<std::collections::BTreeMap<String, u64>> =
@@ -1415,7 +1538,9 @@ async fn run_peer_session(
     if let Some(path) = active {
         info!(?path, "established encrypted session transport path");
     } else {
-        warn!("no initial transport path established during punch race; waiting for inbound probes");
+        warn!(
+            "no initial transport path established during punch race; waiting for inbound probes"
+        );
     }
 
     let frame_period = compute_frame_period(config.target_fps);
@@ -1597,7 +1722,10 @@ async fn run_peer_session(
     let control_result: Result<(), HostError> = async {
         loop {
             if preempted.load(std::sync::atomic::Ordering::Acquire) {
-                info!(session_id, "superseded by a newer remote session; ending session");
+                info!(
+                    session_id,
+                    "superseded by a newer remote session; ending session"
+                );
                 break;
             }
             let silence_left = liveness.silence_remaining(Instant::now());
@@ -1635,14 +1763,21 @@ async fn run_peer_session(
                         }
                     }
                     if !retransmit.is_empty()
-                        && retransmit_tx.try_send(EgressItem::Shards(retransmit)).is_err()
+                        && retransmit_tx
+                            .try_send(EgressItem::Shards(retransmit))
+                            .is_err()
                     {
-                        debug!("retransmit queue full; dropping batch (the client will NACK again)");
+                        debug!(
+                            "retransmit queue full; dropping batch (the client will NACK again)"
+                        );
                     }
                 }
                 Ok(Ok(InboundMediaEvent::PathPromoted(new_path))) => {
                     liveness.on_inbound(Instant::now());
-                    info!(?new_path, "hot-promoted session transport from Relay to Direct P2P");
+                    info!(
+                        ?new_path,
+                        "hot-promoted session transport from Relay to Direct P2P"
+                    );
                 }
                 Ok(Ok(_)) => {
                     liveness.on_inbound(Instant::now());
@@ -1659,7 +1794,10 @@ async fn run_peer_session(
                 }
                 Err(_elapsed) => {
                     if preempted.load(std::sync::atomic::Ordering::Acquire) {
-                        info!(session_id, "superseded by a newer remote session; ending session");
+                        info!(
+                            session_id,
+                            "superseded by a newer remote session; ending session"
+                        );
                         break;
                     }
                     if liveness.silence_remaining(Instant::now()).is_zero() {
@@ -1712,7 +1850,9 @@ mod tests {
             .handle_control_message(ControlMessage::Authenticate {
                 device_id: "open-client".into(),
                 password_proof_sha256: compute_salted_password_proof_sha256("anything", 42),
-                requested_mode: SessionViewMode::FullDesktop { active_display_ids: vec![0] },
+                requested_mode: SessionViewMode::FullDesktop {
+                    active_display_ids: vec![0],
+                },
             })
             .expect("open-host auth handled");
         assert!(engine.is_authenticated());

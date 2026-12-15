@@ -7,8 +7,8 @@
 use bytes::Bytes;
 use prismadesk_proto::{
     AudioCodec, AudioPacket, ChromaFormat, ClipboardFormatKind, ClipboardPayload, ColorBitDepth,
-    CursorFastUpdate, DisplayTopology, EncodeQualityMode, HostPowerCommand, InputEvent, VideoCodec,
-    VirtualDisplayCommand,
+    CursorFastUpdate, DisplayMappingReport, DisplayTopology, EncodeQualityMode, HostPowerCommand,
+    InputEvent, VideoCodec, VirtualDisplayCommand,
 };
 
 /// Decoder capabilities the connecting side advertises.
@@ -120,7 +120,12 @@ pub trait HostBackend: Send {
     fn force_keyframe(&mut self, display_id: u32);
 
     /// Asks the encoder to stop referencing `damaged_frame_id` (peer lost it).
-    fn invalidate_reference(&mut self, display_id: u32, damaged_frame_id: u32, last_good_frame_id: u32);
+    fn invalidate_reference(
+        &mut self,
+        display_id: u32,
+        damaged_frame_id: u32,
+        last_good_frame_id: u32,
+    );
 
     /// Injects remote mouse / keyboard events into the local desktop session.
     fn inject_input(&mut self, events: &[InputEvent]) -> Result<(), String>;
@@ -136,10 +141,28 @@ pub trait HostBackend: Send {
         Err("power commands are not supported on this host backend".into())
     }
 
+    /// Whether this backend can execute ReconcileClientDisplays and return a real report.
+    fn supports_display_reconciliation(&self) -> bool {
+        false
+    }
+
     /// Applies a virtual display / privacy mode / client display matching command.
-    fn apply_virtual_display(&mut self, cmd: VirtualDisplayCommand) -> Result<DisplayTopology, String> {
-        let _ = cmd;
+    fn apply_virtual_display(
+        &mut self,
+        cmd: VirtualDisplayCommand,
+    ) -> Result<DisplayTopology, String> {
+        if matches!(cmd, VirtualDisplayCommand::ReconcileClientDisplays { .. }) {
+            return Err(
+                "this host backend does not support full client-display topology reconciliation"
+                    .into(),
+            );
+        }
         Ok(self.topology())
+    }
+
+    /// Takes the report produced by the newest full-topology reconciliation, if any.
+    fn take_display_mapping_report(&mut self) -> Option<DisplayMappingReport> {
+        None
     }
 
     /// Returns `(active, curtain_monitors, physical_input_blocked, local_speakers_muted)` when
@@ -155,7 +178,10 @@ pub trait HostBackend: Send {
     }
 
     /// Reads the local host clipboard in `format` when explicitly requested by the operator.
-    fn get_clipboard(&mut self, format: ClipboardFormatKind) -> Result<Option<ClipboardPayload>, String> {
+    fn get_clipboard(
+        &mut self,
+        format: ClipboardFormatKind,
+    ) -> Result<Option<ClipboardPayload>, String> {
         let _ = format;
         Ok(None)
     }
@@ -194,7 +220,13 @@ mod tests {
     fn format_tags_match_the_wire_layout() {
         assert_eq!(format_tag(VideoCodec::Hevc, ChromaFormat::Yuv420), 2);
         assert_eq!(format_tag(VideoCodec::H264, ChromaFormat::Yuv420), 0x22);
-        assert_eq!(format_tag(VideoCodec::Av1, ChromaFormat::Yuv444Native), 0x10);
-        assert_eq!(format_tag(VideoCodec::Hevc, ChromaFormat::Yuv444DualNv12), 1);
+        assert_eq!(
+            format_tag(VideoCodec::Av1, ChromaFormat::Yuv444Native),
+            0x10
+        );
+        assert_eq!(
+            format_tag(VideoCodec::Hevc, ChromaFormat::Yuv444DualNv12),
+            1
+        );
     }
 }

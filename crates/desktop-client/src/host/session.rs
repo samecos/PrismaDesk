@@ -20,8 +20,9 @@ use prismadesk_net::{
 };
 use prismadesk_proto::{
     AudioCodec, AudioPacket, ClipboardFormatKind, ClipboardPayload, ControlMessage,
-    DisplayTopology, EncodeQualityMode, HostPowerCommand, InputEvent, SessionViewMode,
-    VideoFeedback, VideoTrackConfig, VirtualDisplayCommand,
+    DisplayMappingReport, DisplayMappingStatus, DisplayTopology, EncodeQualityMode,
+    HostPowerCommand, InputEvent, SessionViewMode, VideoFeedback, VideoTrackConfig,
+    VirtualDisplayCommand,
 };
 use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, oneshot};
@@ -72,12 +73,7 @@ fn claim_display_ownership(session_id: u64) {
 /// Removes `session_id` from the registry and frees display ownership when it was the owner.
 fn unregister_session(session_id: u64) {
     ACTIVE_SESSIONS.lock().remove(&session_id);
-    let _ = STREAM_OWNER.compare_exchange(
-        session_id,
-        0,
-        Ordering::AcqRel,
-        Ordering::Relaxed,
-    );
+    let _ = STREAM_OWNER.compare_exchange(session_id, 0, Ordering::AcqRel, Ordering::Relaxed);
 }
 
 /// Where a session's datagrams come from.
@@ -105,9 +101,17 @@ pub struct SessionParams {
 struct BackendInfo {
     name: String,
     topology: DisplayTopology,
+    supports_display_reconciliation: bool,
 }
 
-type VirtualDisplayOutcome = Result<(DisplayTopology, Option<(bool, u32, bool, bool)>), String>;
+type VirtualDisplayOutcome = Result<
+    (
+        DisplayTopology,
+        Option<(bool, u32, bool, bool)>,
+        Option<DisplayMappingReport>,
+    ),
+    String,
+>;
 
 enum MediaCmd {
     Configure {
@@ -158,6 +162,8 @@ struct CtlState {
     authenticated: bool,
     view_mode: SessionViewMode,
     topology: DisplayTopology,
+    /// `Some` distinguishes a reconciled empty selection from the legacy "all displays" default.
+    mapped_display_ids: Option<Vec<u32>>,
     caps: ClientCaps,
     /// `track_id -> display_id`.
     tracks: BTreeMap<u16, u32>,
@@ -316,6 +322,7 @@ async fn run_inner(
             active_display_ids: Vec::new(),
         },
         topology: info.topology.clone(),
+        mapped_display_ids: None,
         caps: ClientCaps::default(),
         tracks: BTreeMap::new(),
         streaming: false,
@@ -442,7 +449,10 @@ async fn handle_event(
         InboundMediaEvent::VideoShard { .. }
         | InboundMediaEvent::Audio(_)
         | InboundMediaEvent::Cursor(_) => {
-            debug!(session_id = params.session_id, "ignoring reverse media from peer");
+            debug!(
+                session_id = params.session_id,
+                "ignoring reverse media from peer"
+            );
             return Ok(());
         }
     };
@@ -487,7 +497,11 @@ async fn handle_event(
             let _ = ctl_tx.send(ControlMessage::AuthResult {
                 accepted,
                 reason,
-                host_gpu_name: info.name.clone(),
+                host_gpu_name: if info.supports_display_reconciliation {
+                    prismadesk_proto::with_display_reconcile_capability(&info.name)
+                } else {
+                    info.name.clone()
+                },
                 topology: accepted.then(|| state.topology.clone()),
             });
             if !accepted {
@@ -510,7 +524,13 @@ async fn handle_event(
                 missing_shards,
             } => {
                 let found = cache.lock().lookup(track_id, frame_id, &missing_shards);
-                debug!(track_id, frame_id, requested = missing_shards.len(), retransmitted = found.len(), "selective NACK");
+                debug!(
+                    track_id,
+                    frame_id,
+                    requested = missing_shards.len(),
+                    retransmitted = found.len(),
+                    "selective NACK"
+                );
                 for shard in found {
                     let _ = retx_tx.send(shard);
                 }
@@ -567,6 +587,7 @@ async fn handle_event(
             }
         }
         ControlMessage::SwitchViewMode(mode) => {
+            state.mapped_display_ids = None;
             state.view_mode = mode;
             sync_tracks(state, settings, media_tx, ctl_tx).await?;
         }
@@ -574,28 +595,86 @@ async fn handle_event(
             let _ = media_tx.send(MediaCmd::Power(cmd));
         }
         ControlMessage::VirtualDisplay(cmd) => {
+            let reconcile_request = match &cmd {
+                VirtualDisplayCommand::ReconcileClientDisplays {
+                    request_id,
+                    displays,
+                    ..
+                } => Some((*request_id, displays.clone())),
+                _ => None,
+            };
+            let failure_report = |detail: &str| {
+                reconcile_request.as_ref().map(|(request_id, displays)| {
+                    DisplayMappingReport::failed(*request_id, displays, detail)
+                })
+            };
             let (reply_tx, reply_rx) = oneshot::channel();
             if media_tx
                 .send(MediaCmd::VirtualDisplay {
                     cmd,
                     reply: reply_tx,
                 })
-                .is_ok()
-                && let Ok(Ok((new_topology, privacy_status))) = reply_rx.await
+                .is_err()
             {
-                state.topology = new_topology.clone();
-                let _ = ctl_tx.send(ControlMessage::DisplayTopologyChanged(new_topology));
-                if let Some((active, curtain_monitors, physical_input_blocked, local_speakers_muted)) =
-                    privacy_status
-                {
-                    let _ = ctl_tx.send(ControlMessage::PrivacyModeStatus {
+                if let Some(report) = failure_report("media thread stopped before execution") {
+                    state.mapped_display_ids = Some(Vec::new());
+                    remove_all_tracks_without_backend(state, ctl_tx);
+                    let _ = ctl_tx.send(ControlMessage::DisplayMappingReport(report));
+                }
+                warn!("media thread stopped before virtual display command");
+                return Ok(());
+            }
+            match reply_rx.await {
+                Ok(Ok((new_topology, privacy_status, mapping_report))) => {
+                    state.topology = new_topology.clone();
+                    let _ = ctl_tx.send(ControlMessage::DisplayTopologyChanged(new_topology));
+                    if let Some(report) = mapping_report {
+                        let mut seen = std::collections::BTreeSet::new();
+                        let mapped_ids = report
+                            .entries
+                            .iter()
+                            .filter(|entry| entry.status != DisplayMappingStatus::Failed)
+                            .filter_map(|entry| entry.applied.as_ref())
+                            .filter(|display| !display.is_seamless_sandbox)
+                            .map(|display| display.display_id)
+                            .filter(|display_id| seen.insert(*display_id))
+                            .collect();
+                        state.mapped_display_ids = Some(mapped_ids);
+                        let _ = ctl_tx.send(ControlMessage::DisplayMappingReport(report));
+                    }
+                    if let Some((
                         active,
                         curtain_monitors,
                         physical_input_blocked,
                         local_speakers_muted,
-                    });
+                    )) = privacy_status
+                    {
+                        let _ = ctl_tx.send(ControlMessage::PrivacyModeStatus {
+                            active,
+                            curtain_monitors,
+                            physical_input_blocked,
+                            local_speakers_muted,
+                        });
+                    }
+                    sync_tracks(state, settings, media_tx, ctl_tx).await?;
                 }
-                sync_tracks(state, settings, media_tx, ctl_tx).await?;
+                Ok(Err(err)) => {
+                    if let Some(report) = failure_report(&err) {
+                        state.mapped_display_ids = Some(Vec::new());
+                        let _ = ctl_tx.send(ControlMessage::DisplayMappingReport(report));
+                        sync_tracks(state, settings, media_tx, ctl_tx).await?;
+                    }
+                    warn!("virtual display command failed: {err}");
+                }
+                Err(err) => {
+                    let detail = err.to_string();
+                    if let Some(report) = failure_report(&detail) {
+                        state.mapped_display_ids = Some(Vec::new());
+                        remove_all_tracks_without_backend(state, ctl_tx);
+                        let _ = ctl_tx.send(ControlMessage::DisplayMappingReport(report));
+                    }
+                    warn!("virtual display command reply failed: {err}");
+                }
             }
         }
         ControlMessage::Clipboard(payload) => {
@@ -617,9 +696,23 @@ async fn handle_event(
                 channels,
             });
         }
-        other => debug!(session_id = params.session_id, ?other, "ignoring control message"),
+        other => debug!(
+            session_id = params.session_id,
+            ?other,
+            "ignoring control message"
+        ),
     }
     Ok(())
+}
+
+fn remove_all_tracks_without_backend(
+    state: &mut CtlState,
+    ctl_tx: &mpsc::UnboundedSender<ControlMessage>,
+) {
+    for track_id in state.tracks.keys().copied().collect::<Vec<_>>() {
+        let _ = ctl_tx.send(ControlMessage::RemoveVideoTrack { track_id });
+    }
+    state.tracks.clear();
 }
 
 /// Resolves which `display_id`s should be streamed for `view_mode`.
@@ -641,7 +734,7 @@ pub fn select_wanted_displays(topology: &DisplayTopology, view_mode: &SessionVie
                 .copied()
                 .filter(|id| known.contains(id))
                 .collect();
-            if picked.is_empty() {
+            if picked.is_empty() && active_display_ids.is_empty() {
                 let all_non_sandbox: Vec<u32> = topology
                     .displays
                     .iter()
@@ -669,7 +762,15 @@ async fn sync_tracks(
     media_tx: &std_mpsc::Sender<MediaCmd>,
     ctl_tx: &mpsc::UnboundedSender<ControlMessage>,
 ) -> Result<(), String> {
-    let wanted = select_wanted_displays(&state.topology, &state.view_mode);
+    let view_wanted = select_wanted_displays(&state.topology, &state.view_mode);
+    let wanted = if let Some(allowed) = &state.mapped_display_ids {
+        view_wanted
+            .into_iter()
+            .filter(|id| allowed.contains(id))
+            .collect()
+    } else {
+        view_wanted
+    };
 
     let stale: Vec<u16> = state
         .tracks
@@ -773,6 +874,7 @@ fn media_loop(
     let info = BackendInfo {
         name: backend.name(),
         topology: backend.topology(),
+        supports_display_reconciliation: backend.supports_display_reconciliation(),
     };
     if init_tx.send(Ok(info)).is_err() {
         return;
@@ -846,9 +948,10 @@ fn media_loop(
                 }
             }
             Ok(MediaCmd::VirtualDisplay { cmd, reply }) => {
-                let outcome = backend
-                    .apply_virtual_display(cmd)
-                    .map(|topo| (topo, backend.privacy_mode_status()));
+                let outcome = backend.apply_virtual_display(cmd).map(|topo| {
+                    let report = backend.take_display_mapping_report();
+                    (topo, backend.privacy_mode_status(), report)
+                });
                 let _ = reply.send(outcome);
             }
             Ok(MediaCmd::SetClipboard(payload)) => {
@@ -1073,5 +1176,16 @@ mod tests {
             },
         );
         assert_eq!(wanted, vec![0, 1, 2, 3]);
+
+        let removed_selection = select_wanted_displays(
+            &topo,
+            &SessionViewMode::FullDesktop {
+                active_display_ids: vec![999],
+            },
+        );
+        assert!(
+            removed_selection.is_empty(),
+            "an explicitly removed display must not fall back to streaming every monitor"
+        );
     }
 }

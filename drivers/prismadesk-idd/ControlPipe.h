@@ -5,7 +5,7 @@
 #include <string>
 
 // A command written by PrismaDesk's VirtualDisplayController (crates/host-win/src/virtual_display.rs)
-// to the named pipe `\\.\pipe\PrismaDeskIddControl`. One JSON object per line.
+// to the named pipe \\.\pipe\PrismaDeskIddControl. One JSON object per line.
 struct ControlCommand
 {
     enum class Kind
@@ -14,9 +14,12 @@ struct ControlCommand
         Create,
         Resize,
         Remove,
+        Capabilities,
     };
 
     Kind kind = Kind::Invalid;
+    std::string op;
+    std::uint64_t request_id = 0;
     std::uint32_t display_id = 0;
     std::uint32_t width = 0;
     std::uint32_t height = 0;
@@ -26,16 +29,39 @@ struct ControlCommand
     bool sandbox = false;
 };
 
-bool ParseControlLine(const std::string& line, ControlCommand& out);
+// A synchronous result for one command. The OS target identity is the pair returned by
+// IddCxMonitorArrival, never a DXGI output ordinal.
+struct ControlResponse
+{
+    std::uint64_t request_id = 0;
+    std::string op;
+    std::uint32_t display_id = 0;
+    bool ok = false;
+    std::string error;
+    std::uint32_t max_monitors = 0;
+    std::uint32_t active_monitors = 0;
 
-// Hosts the inbound-only named pipe `\\.\pipe\PrismaDeskIddControl` using one ordered worker
-// thread and a standby listening instance. Serializing connections preserves PrismaDesk's command
-// order (e.g. resize followed by remove) while the standby instance removes the reconnect race
-// between consecutive one-command pipe opens.
+    bool has_os_identity = false;
+    std::int32_t os_adapter_luid_high = 0;
+    std::uint32_t os_adapter_luid_low = 0;
+    std::uint32_t os_target_id = 0;
+
+    bool has_connector_index = false;
+    std::uint32_t connector_index = 0;
+    std::string container_id;
+};
+
+bool ParseControlLine(const std::string& line, ControlCommand& out);
+std::string BuildControlResponseJson(const ControlResponse& response);
+
+// Hosts the duplex named pipe \\.\pipe\PrismaDeskIddControl using one ordered worker
+// thread and a standby listening instance. Each non-empty input line receives one JSON response
+// line. Serializing commands and responses preserves PrismaDesk's ordering while the standby
+// instance removes the reconnect race between consecutive one-command pipe opens.
 class ControlPipeServer
 {
 public:
-    using Handler = std::function<void(const ControlCommand&)>;
+    using Handler = std::function<ControlResponse(const ControlCommand&)>;
 
     ControlPipeServer() = default;
     ~ControlPipeServer();

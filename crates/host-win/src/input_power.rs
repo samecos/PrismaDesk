@@ -5,8 +5,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use prismadesk_proto::{
-    DisplayTopology, HostPowerCommand, InputEvent, MouseButton, SeamlessWindowMetadata,
-    TouchPhase, WindowBounds,
+    DisplayTopology, HostPowerCommand, InputEvent, MouseButton, SeamlessWindowMetadata, TouchPhase,
+    WindowBounds,
 };
 use thiserror::Error;
 use tracing::{debug, info};
@@ -46,12 +46,15 @@ impl Default for VirtualDesktopBounds {
 #[derive(Debug, Default, Clone)]
 pub struct SurfaceCoordinateMapper {
     pub virtual_desktop: VirtualDesktopBounds,
-    /// Map of `surface_id` (display_id as u64, or seamless HWND u64) -> desktop pixel bounds.
+    /// Display surfaces are replaced atomically whenever the OS topology generation changes.
+    display_surfaces: BTreeMap<u64, WindowBounds>,
+    /// Seamless HWND surfaces have an independent lifetime and survive display reconfiguration.
     surfaces: BTreeMap<u64, WindowBounds>,
 }
 
 impl SurfaceCoordinateMapper {
     pub fn update_from_topology(&mut self, topology: &DisplayTopology) {
+        self.display_surfaces.clear();
         if topology.displays.is_empty() {
             return;
         }
@@ -65,7 +68,7 @@ impl SurfaceCoordinateMapper {
             min_y = min_y.min(d.desktop_y);
             max_x = max_x.max(d.desktop_x + d.width as i32);
             max_y = max_y.max(d.desktop_y + d.height as i32);
-            self.surfaces.insert(
+            self.display_surfaces.insert(
                 d.display_id as u64,
                 WindowBounds {
                     x: d.desktop_x,
@@ -94,16 +97,21 @@ impl SurfaceCoordinateMapper {
 
     /// Converts normalized `[0.0, 1.0]` coordinates on `surface_id` into Win32 virtual-desktop
     /// normalized `[0, 65535]` coordinates for `MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK`.
-    pub fn map_to_win32_virtual_desktop(&self, surface_id: u64, norm_x: f32, norm_y: f32) -> (i32, i32) {
+    pub fn map_to_win32_virtual_desktop(
+        &self,
+        surface_id: u64,
+        norm_x: f32,
+        norm_y: f32,
+    ) -> Option<(i32, i32)> {
         let nx = norm_x.clamp(0.0, 1.0) as f64;
         let ny = norm_y.clamp(0.0, 1.0) as f64;
 
-        let target = self.surfaces.get(&surface_id).copied().unwrap_or(WindowBounds {
-            x: self.virtual_desktop.left,
-            y: self.virtual_desktop.top,
-            width: self.virtual_desktop.width,
-            height: self.virtual_desktop.height,
-        });
+        // Never redirect input for a removed/unknown display to the whole desktop.
+        let target = self
+            .surfaces
+            .get(&surface_id)
+            .or_else(|| self.display_surfaces.get(&surface_id))
+            .copied()?;
 
         let px = target.x as f64 + nx * target.width.saturating_sub(1) as f64;
         let py = target.y as f64 + ny * target.height.saturating_sub(1) as f64;
@@ -117,7 +125,82 @@ impl SurfaceCoordinateMapper {
         let abs_y = (((py - self.virtual_desktop.top as f64) * 65535.0) / vd_h)
             .clamp(0.0, 65535.0)
             .round() as i32;
-        (abs_x, abs_y)
+        Some((abs_x, abs_y))
+    }
+}
+
+#[cfg(test)]
+mod surface_coordinate_tests {
+    use super::*;
+
+    fn display(
+        id: u32,
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+    ) -> prismadesk_proto::DisplayDescriptor {
+        prismadesk_proto::DisplayDescriptor {
+            display_id: id,
+            name: format!(r"\\.\DISPLAY{}", id + 1),
+            gpu_adapter_name: "test".into(),
+            is_primary: id == 0,
+            is_virtual_idd: false,
+            is_seamless_sandbox: false,
+            desktop_x: x,
+            desktop_y: y,
+            width,
+            height,
+            refresh_hz: 60,
+            dpi_scale_percent: 100,
+            hdr_enabled: false,
+        }
+    }
+
+    fn topology(displays: Vec<prismadesk_proto::DisplayDescriptor>) -> DisplayTopology {
+        DisplayTopology {
+            displays,
+            privacy_blank_screen: false,
+        }
+    }
+
+    #[test]
+    fn removed_and_unknown_surfaces_are_rejected_instead_of_redirected() {
+        let mut mapper = SurfaceCoordinateMapper::default();
+        mapper.update_from_topology(&topology(vec![
+            display(0, 0, 0, 1920, 1080),
+            display(1, -1280, 240, 1280, 1024),
+        ]));
+        assert!(mapper.map_to_win32_virtual_desktop(1, 0.5, 0.5).is_some());
+
+        mapper.update_from_topology(&topology(vec![display(0, 0, 0, 2560, 1440)]));
+        assert_eq!(mapper.map_to_win32_virtual_desktop(1, 0.5, 0.5), None);
+        assert_eq!(mapper.map_to_win32_virtual_desktop(99, 0.5, 0.5), None);
+        assert!(mapper.map_to_win32_virtual_desktop(0, 0.5, 0.5).is_some());
+
+        mapper.update_from_topology(&topology(Vec::new()));
+        assert_eq!(mapper.map_to_win32_virtual_desktop(0, 0.5, 0.5), None);
+    }
+
+    #[test]
+    fn heterogeneous_negative_layout_uses_the_full_desktop_bounds() {
+        let mut mapper = SurfaceCoordinateMapper::default();
+        mapper.update_from_topology(&topology(vec![
+            display(0, 0, 0, 3840, 2160),
+            display(1, -1280, -240, 1280, 1024),
+        ]));
+        assert_eq!(mapper.virtual_desktop.left, -1280);
+        assert_eq!(mapper.virtual_desktop.top, -240);
+        assert_eq!(mapper.virtual_desktop.width, 5120);
+        assert_eq!(mapper.virtual_desktop.height, 2400);
+        assert_eq!(
+            mapper.map_to_win32_virtual_desktop(1, 0.0, 0.0),
+            Some((0, 0))
+        );
+        assert_eq!(
+            mapper.map_to_win32_virtual_desktop(0, 1.0, 1.0),
+            Some((65535, 65535))
+        );
     }
 }
 
@@ -223,7 +306,11 @@ impl Win32InputInjector {
 
     /// Currently depressed mouse buttons in deterministic order.
     pub fn held_buttons(&self) -> Vec<MouseButton> {
-        self.held_buttons.iter().copied().map(MouseButton::from).collect()
+        self.held_buttons
+            .iter()
+            .copied()
+            .map(MouseButton::from)
+            .collect()
     }
 
     fn record_dry_run_event(&mut self, event: &InputEvent) {
@@ -251,8 +338,9 @@ impl Win32InputInjector {
                         self.held_keys
                             .retain(|&(s, _, ext)| !(s == *scancode && ext == *is_extended));
                     } else if *vk_code != 0 {
-                        self.held_keys
-                            .retain(|&(s, vk, ext)| !(s == 0 && vk == *vk_code && ext == *is_extended));
+                        self.held_keys.retain(|&(s, vk, ext)| {
+                            !(s == 0 && vk == *vk_code && ext == *is_extended)
+                        });
                     }
                 }
                 None
@@ -467,16 +555,16 @@ pub fn wheel_delta_to_win32(delta: f32, is_pixel_precise: bool) -> i32 {
 /// Maps `MouseButton` + `pressed` to Win32 `(mouse_flags, mouse_data)`.
 pub fn mouse_button_to_win32_flags(button: MouseButton, pressed: bool) -> (u32, u32) {
     match (button, pressed) {
-        (MouseButton::Left, true) => (0x0002, 0),    // MOUSEEVENTF_LEFTDOWN
-        (MouseButton::Left, false) => (0x0004, 0),   // MOUSEEVENTF_LEFTUP
-        (MouseButton::Right, true) => (0x0008, 0),   // MOUSEEVENTF_RIGHTDOWN
-        (MouseButton::Right, false) => (0x0010, 0),  // MOUSEEVENTF_RIGHTUP
-        (MouseButton::Middle, true) => (0x0020, 0),  // MOUSEEVENTF_MIDDLEDOWN
+        (MouseButton::Left, true) => (0x0002, 0), // MOUSEEVENTF_LEFTDOWN
+        (MouseButton::Left, false) => (0x0004, 0), // MOUSEEVENTF_LEFTUP
+        (MouseButton::Right, true) => (0x0008, 0), // MOUSEEVENTF_RIGHTDOWN
+        (MouseButton::Right, false) => (0x0010, 0), // MOUSEEVENTF_RIGHTUP
+        (MouseButton::Middle, true) => (0x0020, 0), // MOUSEEVENTF_MIDDLEDOWN
         (MouseButton::Middle, false) => (0x0040, 0), // MOUSEEVENTF_MIDDLEUP
-        (MouseButton::Back, true) => (0x0080, 1),    // MOUSEEVENTF_XDOWN, XBUTTON1
-        (MouseButton::Back, false) => (0x0100, 1),   // MOUSEEVENTF_XUP, XBUTTON1
+        (MouseButton::Back, true) => (0x0080, 1), // MOUSEEVENTF_XDOWN, XBUTTON1
+        (MouseButton::Back, false) => (0x0100, 1), // MOUSEEVENTF_XUP, XBUTTON1
         (MouseButton::Forward, true) => (0x0080, 2), // MOUSEEVENTF_XDOWN, XBUTTON2
-        (MouseButton::Forward, false) => (0x0100, 2),// MOUSEEVENTF_XUP, XBUTTON2
+        (MouseButton::Forward, false) => (0x0100, 2), // MOUSEEVENTF_XUP, XBUTTON2
     }
 }
 
@@ -491,8 +579,8 @@ pub fn touch_phase_mouse_transition(phase: TouchPhase) -> Option<bool> {
 
 #[cfg(windows)]
 pub mod windows_input {
-    use std::ffi::c_void;
     use prismadesk_proto::{InputEvent, MouseButton};
+    use std::ffi::c_void;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT,
         KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, KEYEVENTF_UNICODE,
@@ -592,8 +680,11 @@ pub mod windows_input {
                 norm_x,
                 norm_y,
             } => {
-                let (abs_x, abs_y) =
-                    mapper.map_to_win32_virtual_desktop(*surface_id, *norm_x, *norm_y);
+                let Some((abs_x, abs_y)) =
+                    mapper.map_to_win32_virtual_desktop(*surface_id, *norm_x, *norm_y)
+                else {
+                    return;
+                };
                 inputs.push(make_mouse_input(
                     abs_x,
                     abs_y,
@@ -672,8 +763,11 @@ pub mod windows_input {
                 norm_y,
                 ..
             } => {
-                let (abs_x, abs_y) =
-                    mapper.map_to_win32_virtual_desktop(*surface_id, *norm_x, *norm_y);
+                let Some((abs_x, abs_y)) =
+                    mapper.map_to_win32_virtual_desktop(*surface_id, *norm_x, *norm_y)
+                else {
+                    return;
+                };
                 inputs.push(make_mouse_input(
                     abs_x,
                     abs_y,
@@ -858,12 +952,12 @@ mod windows_power {
                 }
                 Ok(())
             }
-            HostPowerCommand::LockWorkstation => unsafe { LockWorkStation() }.map_err(|e| {
-                InputPowerError::PowerCommandFailed {
+            HostPowerCommand::LockWorkstation => {
+                unsafe { LockWorkStation() }.map_err(|e| InputPowerError::PowerCommandFailed {
                     command: "LockWorkstation".into(),
                     reason: e.to_string(),
-                }
-            }),
+                })
+            }
             HostPowerCommand::SendCtrlAltDel => {
                 // Official Windows Session 0 service API: sas.dll!SendSAS(FALSE)
                 let lib = unsafe { Library::new("sas.dll") }.map_err(|e| {

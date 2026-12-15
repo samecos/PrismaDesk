@@ -108,7 +108,7 @@ cargo run --locked --release -p prismadesk-wake-buddy -- daemon --server 主机:
 
 ### 会话与视频管线
 
-连上后双方先 `Authenticate` → `AuthResult`，再按活动显示器逐个 `ConfigureVideoTrack`；视频走 FEC 分片，反馈走 `VideoFeedback`，`capture_pts_us` 是 A/V 同步基准。宿主 `host-win` 用 DXGI Desktop Duplication 或 WGC 采集，D3D11 Compute Shader 转 YUV 4:4:4，无 NVENC 时用 Media Foundation（macOS 用 ScreenCaptureKit + VideoToolbox）。每块屏或窗口一条 `track_id`；Dual-NV12 把每个 2x2 块拆成 `substream_id` 0/1 两路 NV12，控制端在 GPU 着色器里还原 4:4:4。
+连上后双方先 `Authenticate` → `AuthResult`，再按活动显示器逐个 `ConfigureVideoTrack`；视频走 FEC 分片，反馈走 `VideoFeedback`，`capture_pts_us` 是 A/V 同步基准。启用主控拓扑映射时，`ReconcileClientDisplays` 携带每块真实屏幕的模式、DPI、刷新率和相对布局，宿主按能力执行并用 `DisplayMappingReport` 逐屏回报；新端只向声明 `DisplayReconcileV1` 的宿主发送该命令，旧宿主回退到 `MatchClientDisplays`。IDD 变更后要按 LUID/target + ContainerId 重读 OS 拓扑，采集、输入与轨道使用同一代实际描述。宿主 `host-win` 用 DXGI Desktop Duplication 或 WGC 采集，D3D11 Compute Shader 转 YUV 4:4:4，无 NVENC 时用 Media Foundation（macOS 用 ScreenCaptureKit + VideoToolbox）。每块屏或窗口一条 `track_id`；Dual-NV12 把每个 2x2 块拆成 `substream_id` 0/1 两路 NV12，控制端在 GPU 着色器里还原 4:4:4。
 
 ### 无痕 APP 与唤醒
 
@@ -128,5 +128,5 @@ cargo run --locked --release -p prismadesk-wake-buddy -- daemon --server 主机:
 - **安装脚本会改系统设置。** `scripts/install-windows-host.ps1` 的 `-EnableWol` 默认为 `$true`，会修改网卡唤醒、快速启动和防火墙；`-RegisterService` 传入的 `--signaling` 与独立宿主实际接受的 `--server` 不符。区分脚本注册的 `PrismaDeskHost` 与桌面端 `--install-service` 管理的 `PrismaDeskService`，不要把安装服务、电源操作或真实设备唤醒当常规检查。
 - **部署镜像的 Rust 版本要覆盖。** `deploy/Dockerfile` 默认 `RUST_VERSION=1.90`，低于锁文件要求；构建时用 `--build-arg RUST_VERSION=1.95`（或更高）。`deploy/serverd.env` 需要自己创建，仓库里的示例文件并不存在；Compose 映射 `8443:443`，而 `serverd` 按容器内监听端口 `443` 通告 TCP 中继，使用 TCP 回退前要对齐外部端口。
 - **README 里有几处和代码不一致。** `wake-buddy` 的实际参数是 `--server` 和 `--device-id`，不是 `--signaling` 和 `--buddy-id`；README 的 `cargo test --workspace` 会触发真机测试。以 `wake-buddy/src/main.rs` 和本文件为准。
-- **虚拟副屏依赖 IDD 驱动。** `drivers/prismadesk-idd` 是独立的驱动源码，不在 Cargo 工作区里；未安装 PrismaDesk IDD 驱动时宿主端会拒绝创建无法采集的“假显示器”，拓扑只包含真正能串流的屏幕。
+- **虚拟副屏依赖 IDD 驱动。** `drivers/prismadesk-idd` 是独立的驱动源码，不在 Cargo 工作区里；未安装 PrismaDesk IDD 驱动时宿主端会拒绝创建无法采集的“假显示器”，拓扑只包含真正能串流的屏幕。新版控制管道为双工 JSON，必须收到匹配 `request_id` 且 `ok=true` 的结果才能确认 IddCx arrival；驱动声明的每适配器资源预算为 64（不是性能保证或 Windows 硬上限），超出及 GPU/采集失败都要逐屏降级或失败，不能再写死 4×4K。
 - **Flutter 界面不等于桌面端。** 仓库没有跟踪 Flutter 平台 Runner，`client-flutter` 需要自备平台工程；显示 `Engine Preview Mode` 时是模拟数据，不要据此判断流媒体链路。

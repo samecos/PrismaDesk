@@ -3,9 +3,9 @@ use std::net::SocketAddr;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AudioCodec, ClipboardFormatKind, ClipboardPayload, DisplayTopology, InputEvent,
-    SeamlessClientCommand, SeamlessWindowEvent, SessionViewMode, VideoFeedback, VideoTrackConfig,
-    VirtualDisplayCommand,
+    AudioCodec, ClipboardFormatKind, ClipboardPayload, DisplayMappingReport, DisplayTopology,
+    InputEvent, SeamlessClientCommand, SeamlessWindowEvent, SessionViewMode, VideoFeedback,
+    VideoTrackConfig, VirtualDisplayCommand,
 };
 
 /// Detected NAT mapping behavior from dual-port STUN probing (no Tailscale required).
@@ -17,7 +17,9 @@ pub enum NatType {
     PortRestrictedCone,
     /// Symmetric NAT with measured port allocation stride (`delta` between consecutive destination mappings),
     /// enabling deterministic port prediction + controlled Birthday-Paradox hole punching!
-    Symmetric { port_stride: i16 },
+    Symmetric {
+        port_stride: i16,
+    },
     UdpBlocked,
 }
 
@@ -161,8 +163,13 @@ pub enum WebhookProvider {
 /// OS Power & Session 0 commands executed by the Windows Host System Service.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HostPowerCommand {
-    Shutdown { force: bool, delay_secs: u16 },
-    Reboot { force: bool },
+    Shutdown {
+        force: bool,
+        delay_secs: u16,
+    },
+    Reboot {
+        force: bool,
+    },
     Sleep,
     Hibernate,
     LockWorkstation,
@@ -347,6 +354,8 @@ pub enum ControlMessage {
         new_tier: TransportTier,
         probe_token: u64,
     },
+    /// Host -> Client per-display result for ReconcileClientDisplays.
+    DisplayMappingReport(DisplayMappingReport),
 }
 
 impl ControlMessage {
@@ -386,11 +395,15 @@ impl ControlMessage {
                 | Self::ClipboardOffer { .. }
                 | Self::MediaSyncClock { .. }
                 | Self::PromoteTransport { .. }
+                | Self::DisplayMappingReport(_)
         )
     }
 
     /// Returns `true` iff the Host MUST verify `session.authenticated == true` before executing this message.
     pub fn requires_authenticated_session(&self) -> bool {
-        !matches!(self, Self::Ping { .. } | Self::Pong { .. } | Self::Authenticate { .. })
+        !matches!(
+            self,
+            Self::Ping { .. } | Self::Pong { .. } | Self::Authenticate { .. }
+        )
     }
 }

@@ -23,25 +23,25 @@ use prismadesk_host::audio_wasapi::{
 use prismadesk_host::capture_dxgi_wgc::{
     CaptureTarget, FrameCaptureBackend, windows_dxgi::DxgiWgcCaptureBackend,
 };
+use prismadesk_host::clipboard_win::WinClipboardManager;
 use prismadesk_host::encode_nvenc::{
     ClientCodecCaps, GpuCapabilityProfile, NvencSessionConfig, VideoEncoderBackend,
     create_best_encoder, probe_nvenc_driver_caps,
 };
-use prismadesk_host::clipboard_win::WinClipboardManager;
 use prismadesk_host::input_power::{PowerManager, Win32InputInjector};
 use prismadesk_host::virtual_display::VirtualDisplayController;
 use prismadesk_proto::{
     AudioCodec, AudioPacket, ChromaFormat, ClipboardFormatKind, ClipboardPayload, ColorBitDepth,
-    CursorFastUpdate, DisplayDescriptor, DisplayTopology, EncodeQualityMode, HostPowerCommand,
-    InputEvent, VideoCodec, VirtualDisplayCommand,
+    CursorFastUpdate, DisplayDescriptor, DisplayMappingReport, DisplayTopology, EncodeQualityMode,
+    HostPowerCommand, InputEvent, VideoCodec, VirtualDisplayCommand,
 };
 use tracing::{info, warn};
 use windows::Win32::Foundation::{LPARAM, RECT};
-use windows::core::BOOL;
 use windows::Win32::Graphics::Gdi::{
     DEVMODEW, ENUM_CURRENT_SETTINGS, ENUM_DISPLAY_SETTINGS_FLAGS, EnumDisplayMonitors,
     EnumDisplaySettingsExW, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
 };
+use windows::core::BOOL;
 use windows::core::{Interface, PCWSTR};
 
 use super::backend::{ClientCaps, EncodedFrame, HostBackend, TrackProfile, format_tag};
@@ -114,7 +114,9 @@ impl WinBackend {
         if !PRIVACY_BLANK_ACTIVE.load(Ordering::Acquire) {
             wake_local_displays();
         }
-        if mode != "mf" && mode != "software" && let Some(hardware) = try_nvenc_path_with_wake_retry()
+        if mode != "mf"
+            && mode != "software"
+            && let Some(hardware) = try_nvenc_path_with_wake_retry()
         {
             let (dxgi, gpu, device, mut topology) = hardware;
             topology.privacy_blank_screen = PRIVACY_BLANK_ACTIVE.load(Ordering::Acquire);
@@ -226,8 +228,12 @@ fn wake_local_displays() {
     }
 }
 
-fn try_nvenc_path_with_wake_retry(
-) -> Option<(DxgiWgcCaptureBackend, GpuCapabilityProfile, *mut c_void, DisplayTopology)> {
+fn try_nvenc_path_with_wake_retry() -> Option<(
+    DxgiWgcCaptureBackend,
+    GpuCapabilityProfile,
+    *mut c_void,
+    DisplayTopology,
+)> {
     for attempt in 0..3 {
         if let Some(found) = try_nvenc_path() {
             return Some(found);
@@ -241,8 +247,12 @@ fn try_nvenc_path_with_wake_retry(
 
 /// Opens the DXGI capture backend and proves that NVENC really encodes on this GPU. Returns
 /// `None` when either step fails, in which case the caller falls back to the software path.
-fn try_nvenc_path(
-) -> Option<(DxgiWgcCaptureBackend, GpuCapabilityProfile, *mut c_void, DisplayTopology)> {
+fn try_nvenc_path() -> Option<(
+    DxgiWgcCaptureBackend,
+    GpuCapabilityProfile,
+    *mut c_void,
+    DisplayTopology,
+)> {
     let dxgi = match DxgiWgcCaptureBackend::new(0) {
         Ok(dxgi) => dxgi,
         Err(err) => {
@@ -295,10 +305,7 @@ fn try_nvenc_path(
 /// at all unless a store extension or a driver decoder is installed; H.264 is the one codec
 /// every Windows machine has a decoder for.
 fn baseline_codec(mut cfg: NvencSessionConfig, caps: &ClientCaps) -> NvencSessionConfig {
-    if !caps.supports_hevc_444_hw
-        && !caps.supports_av1_444_hw
-        && cfg.codec != VideoCodec::H264
-    {
+    if !caps.supports_hevc_444_hw && !caps.supports_av1_444_hw && cfg.codec != VideoCodec::H264 {
         if caps.supports_dual_nv12_shader && cfg.dual_nv12_mode {
             // Keep Dual-NV12 4:4:4 chroma reconstruction active while using H.264 so every
             // Windows machine hardware-decodes both substreams via built-in D3D11 MFT + HLSL CSC!
@@ -318,6 +325,10 @@ fn baseline_codec(mut cfg: NvencSessionConfig, caps: &ClientCaps) -> NvencSessio
 }
 
 impl HostBackend for WinBackend {
+    fn supports_display_reconciliation(&self) -> bool {
+        true
+    }
+
     fn name(&self) -> String {
         match self.capture {
             Capture::Dxgi(_) => format!("{} (NVENC 硬件编码)", self.gpu.adapter_name),
@@ -568,12 +579,58 @@ impl HostBackend for WinBackend {
         self.power.execute(cmd).map_err(|e| e.to_string())
     }
 
-    fn apply_virtual_display(&mut self, cmd: VirtualDisplayCommand) -> Result<DisplayTopology, String> {
+    fn apply_virtual_display(
+        &mut self,
+        cmd: VirtualDisplayCommand,
+    ) -> Result<DisplayTopology, String> {
+        let is_reconcile = matches!(&cmd, VirtualDisplayCommand::ReconcileClientDisplays { .. });
         let mut topo = self
             .virtual_display
             .apply_command(cmd)
             .map_err(|e| e.to_string())?;
         PRIVACY_BLANK_ACTIVE.store(topo.privacy_blank_screen, Ordering::Release);
+
+        if is_reconcile
+            && !self._dry_run
+            && let Capture::Dxgi(ref mut dxgi) = self.capture
+        {
+            let identities = self.virtual_display.idd_os_identity_snapshot();
+            let mut refreshed = None;
+            let mut last_error = String::new();
+            for attempt in 0..10 {
+                match dxgi.refresh_display_topology_with_idd_identities(&identities) {
+                    Ok(actual) => {
+                        refreshed = Some(actual);
+                        break;
+                    }
+                    Err(err) => {
+                        last_error = err.to_string();
+                        if attempt < 9 {
+                            std::thread::sleep(std::time::Duration::from_millis(50));
+                        }
+                    }
+                }
+            }
+            let Some(mut actual) = refreshed else {
+                let _ = self.virtual_display.take_display_mapping_report();
+                return Err(format!(
+                    "OS display topology did not stabilize after IDD changes: {last_error}"
+                ));
+            };
+            actual.privacy_blank_screen = topo.privacy_blank_screen;
+            for display in &mut actual.displays {
+                if topo.displays.iter().any(|previous| {
+                    previous.display_id == display.display_id && previous.is_seamless_sandbox
+                }) {
+                    display.is_seamless_sandbox = true;
+                }
+            }
+            self.virtual_display
+                .revalidate_pending_display_mapping(&actual);
+            self.virtual_display.commit_display_topology(actual.clone());
+            topo = actual;
+        }
+
         if let Capture::Gdi(ref mut gdi) = self.capture {
             let refreshed = gdi.refresh_displays();
             // Merge dynamically refreshed physical monitors with any active virtual IDD displays.
@@ -588,6 +645,10 @@ impl HostBackend for WinBackend {
         self.topology = topo.clone();
         self.input.mapper_mut().update_from_topology(&self.topology);
         Ok(topo)
+    }
+
+    fn take_display_mapping_report(&mut self) -> Option<DisplayMappingReport> {
+        self.virtual_display.take_display_mapping_report()
     }
 
     fn privacy_mode_status(&self) -> Option<(bool, u32, bool, bool)> {
@@ -1184,7 +1245,13 @@ struct FfmpegEncoder {
 }
 
 impl FfmpegEncoder {
-    fn spawn(ffmpeg: PathBuf, width: u32, height: u32, fps: u16, kbps: u32) -> Result<Self, String> {
+    fn spawn(
+        ffmpeg: PathBuf,
+        width: u32,
+        height: u32,
+        fps: u16,
+        kbps: u32,
+    ) -> Result<Self, String> {
         let fps = fps.clamp(15, 360);
         let kbps = kbps.clamp(500, 500_000);
         let mut child = Command::new(&ffmpeg)

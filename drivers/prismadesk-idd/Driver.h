@@ -115,17 +115,22 @@ struct MonitorSlot
     bool HasMonitor = false;
     std::shared_ptr<MonitorConfig> Config;
     IDDCX_MONITOR Monitor = nullptr;
+    bool HasOsIdentity = false;
+    LUID OsAdapterLuid = {};
+    UINT OsTargetId = 0;
 };
 
 /// Owns the IddCx adapter, the dynamic monitor table, and the control pipe listener.
 class IndirectDeviceContext
 {
 public:
-    static constexpr UINT kMaxMonitors = 8;
+    // IddCx requires a finite connector namespace. This is a deliberate driver resource budget,
+    // not a claim that Windows or every render GPU can sustain 64 arbitrary modes. Each active
+    // monitor can own a D3D11 device and a swap-chain processing thread; creation can fail earlier.
+    static constexpr UINT kMaxMonitors = 64;
 
     explicit IndirectDeviceContext(WDFDEVICE WdfDevice);
     ~IndirectDeviceContext();
-
     NTSTATUS InitAdapter();
     void FinishInit();
     NTSTATUS OnD0Entry();
@@ -137,17 +142,18 @@ public:
 private:
     void StartControlChannelLocked();
     void StopControlChannel();
-    void ApplyCommand(const ControlCommand& command, bool autoCreated = false);
-    void HandleCreate(const ControlCommand& command, bool autoCreated);
-    void HandleResize(const ControlCommand& command);
-    void HandleRemove(const ControlCommand& command);
-    bool CreateMonitorInSlot(UINT slotIndex, const std::shared_ptr<MonitorConfig>& config);
-    bool ReplaceMonitorInSlot(UINT slotIndex, const std::shared_ptr<MonitorConfig>& config);
-    void RemoveMonitorFromSlot(UINT slotIndex);
+    ControlResponse ApplyCommand(const ControlCommand& command, bool autoCreated = false);
+    ControlResponse HandleCreate(const ControlCommand& command, bool autoCreated);
+    ControlResponse HandleResize(const ControlCommand& command);
+    ControlResponse HandleRemove(const ControlCommand& command);
+    ControlResponse CreateMonitorInSlot(UINT slotIndex, const std::shared_ptr<MonitorConfig>& config);
+    ControlResponse ReplaceMonitorInSlot(UINT slotIndex, const std::shared_ptr<MonitorConfig>& config);
+    bool RemoveMonitorFromSlot(UINT slotIndex);
     void ClearSlot(UINT slotIndex);
     int FindSlotByDisplayId(UINT displayId) const;
-    int FindSoleAutoCreatedSlot() const;
-    int AllocateSlot() const;
+    int AllocateSlot();
+    UINT ActiveMonitorCount() const;
+    void FillMonitorIdentity(ControlResponse& response, UINT slotIndex) const;
     bool TryCountDisplayOutputs(UINT& outputCount);
     void EnsureDefaultMonitorIfHeadless();
 
@@ -160,6 +166,6 @@ private:
     bool m_PipeStarted = false;
     bool m_OwnsPipe = false;
     bool m_ShuttingDown = false;
-    MonitorSlot m_Slots[kMaxMonitors];
+    std::vector<MonitorSlot> m_Slots;
 };
 } // namespace PrismaDeskIdd

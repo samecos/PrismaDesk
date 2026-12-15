@@ -1,5 +1,5 @@
 //! Desktop operator cockpit: LAN/WAN device discovery, asymmetric security controls,
-//! multi-session remote desktop tabs, simultaneous 4× 4K @ 160Hz Multi-Screen Wall,
+//! multi-session remote desktop tabs, dynamic heterogeneous Multi-Screen Wall,
 //! and simultaneous multi-host input broadcast.
 
 use std::collections::BTreeMap;
@@ -13,9 +13,9 @@ use parking_lot::Mutex;
 use prismadesk_client_core::{SessionConnectionState, UiEvent};
 use prismadesk_net::DeviceIdentity;
 use prismadesk_proto::{
-    AudioCodec, ClientDisplaySpec, ClipboardFormatKind, ClipboardPayload, ClipboardPolicy,
-    ControlMessage, DEFAULT_LAN_DISCOVERY_PORT, HostPowerCommand, InputEvent, ServerClusterConfig,
-    SessionViewMode, TransportTier, VirtualDisplayCommand,
+    AudioCodec, ClipboardFormatKind, ClipboardPayload, ClipboardPolicy, ControlMessage,
+    DEFAULT_LAN_DISCOVERY_PORT, DisplayMappingReport, DisplayMappingStatus, HostPowerCommand,
+    InputEvent, ServerClusterConfig, SessionViewMode, TransportTier, VirtualDisplayCommand,
 };
 use tokio::sync::mpsc;
 use tracing::warn;
@@ -35,7 +35,6 @@ use crate::satellite_win::{
 };
 use crate::viewer::{
     self, ConnectRequest, MultiTrackSink, RemoteCursorSlot, Route, ViewerSession, ViewerSinks,
-    all_non_sandbox_display_ids,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,7 +55,7 @@ pub enum ScaleMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MonitorLayoutMode {
     /// Simultaneous Multi-Monitor Wall: renders all active remote displays live at once
-    /// (1 screen = full panel, 2 = 2×1 side-by-side, 3–4 = 2×2 4K cockpit wall, 5+ = grid).
+    /// (1 screen = full panel, 2 = 2×1 side-by-side, 3–4 = 2×2, 5+ = responsive grid).
     AllScreensWall,
     /// Focuses a single remote display `display_id` at `FitWindow` or `PixelExact1To1`.
     SingleDisplay(u32),
@@ -96,6 +95,44 @@ pub enum SystemChord {
     WinShowDesktop,
 }
 
+fn display_mapping_notice(label: &str, report: &DisplayMappingReport) -> (String, bool) {
+    if report.entries.is_empty() {
+        return (
+            format!("{label}：被控端返回了空显示映射，未启用任何远端画面"),
+            true,
+        );
+    }
+    let count = |status| {
+        report
+            .entries
+            .iter()
+            .filter(|entry| entry.status == status)
+            .count()
+    };
+    let exact = count(DisplayMappingStatus::Exact);
+    let degraded = count(DisplayMappingStatus::Degraded);
+    let failed = count(DisplayMappingStatus::Failed);
+    let details = report
+        .entries
+        .iter()
+        .filter(|entry| entry.status != DisplayMappingStatus::Exact)
+        .take(2)
+        .map(|entry| format!("屏{}：{}", entry.display_index + 1, entry.detail))
+        .collect::<Vec<_>>()
+        .join("；");
+    (
+        format!(
+            "{label}：显示映射完成，精确 {exact} / 降级 {degraded} / 失败 {failed}{}",
+            if details.is_empty() {
+                String::new()
+            } else {
+                format!("。{details}")
+            }
+        ),
+        failed > 0 || degraded > 0,
+    )
+}
+
 struct Notice {
     text: String,
     is_error: bool,
@@ -129,6 +166,7 @@ struct Viewer {
     /// Display `surface_id` most recently targeted by the pointer.
     surface_id: u64,
     last_topology_display_count: usize,
+    last_display_mapping_request_id: u64,
     privacy_mode_active: bool,
     audio_enabled: bool,
     clipboard_policy: ClipboardPolicy,
@@ -407,7 +445,10 @@ impl DesktopApp {
                 device_id: peer.beacon.device_id.clone(),
             }
         } else {
-            self.notify("无法连接：该设备未开放局域网直连，也没有配置信令服务器", true);
+            self.notify(
+                "无法连接：该设备未开放局域网直连，也没有配置信令服务器",
+                true,
+            );
             return;
         };
         let password = if peer.beacon.has_password {
@@ -428,7 +469,10 @@ impl DesktopApp {
         };
         let signaling = (!peer.signaling.trim().is_empty()).then(|| peer.signaling.as_str());
         let Some(cluster) = self.cluster_for(signaling) else {
-            self.notify("无法连接：请先在设置里配置信令服务器，或填写对方所在的服务器", true);
+            self.notify(
+                "无法连接：请先在设置里配置信令服务器，或填写对方所在的服务器",
+                true,
+            );
             return;
         };
         self.start_connect(ConnectRequest {
@@ -474,7 +518,8 @@ impl DesktopApp {
         }
         for viewer in &mut self.sessions {
             let mut held_batch = viewer.held_inputs.release_all();
-            let mut should_release = viewer.captured || self.broadcast_input || held_batch.len() > 1;
+            let mut should_release =
+                viewer.captured || self.broadcast_input || held_batch.len() > 1;
             let session = Arc::clone(&viewer.remote.session);
             uncapture_with_release(&mut should_release, |mod_batch| {
                 let mut out = std::mem::take(&mut held_batch);
@@ -607,10 +652,11 @@ impl DesktopApp {
                 self.notify("尚未收到远端多屏拓扑，请稍候重试", true);
                 return;
             };
+            let preferred_ids = viewer.remote.preferred_display_ids(&topo);
             let mut displays: Vec<_> = topo
                 .displays
                 .into_iter()
-                .filter(|d| !d.is_seamless_sandbox)
+                .filter(|d| !d.is_seamless_sandbox && preferred_ids.contains(&d.display_id))
                 .collect();
             displays.sort_by_key(|d| (d.desktop_y, d.desktop_x, d.display_id));
             let snapshots = viewer.remote.tracks.track_snapshots();
@@ -649,27 +695,41 @@ impl DesktopApp {
     }
 
     fn match_client_native_resolution(&mut self) {
-        let ppp = self.ctx.pixels_per_point().max(1.0);
-        let screen = self.ctx.input(|i| i.content_rect());
-        let phys_w = (((screen.width() * ppp).round() as u32) & !1).clamp(640, 7680);
-        let phys_h = (((screen.height() * ppp).round() as u32) & !1).clamp(480, 4320);
-        let hz = self.cfg.max_fps.clamp(24, 360);
-        let dpi_scale_percent = ((ppp * 100.0).round() as u16).clamp(100, 400);
-        let cmd = VirtualDisplayCommand::MatchClientDisplays {
-            specs: vec![ClientDisplaySpec {
-                display_index: 0,
-                width: phys_w,
-                height: phys_h,
-                refresh_hz: hz,
-                dpi_scale_percent,
-            }],
-            restore_on_disconnect: true,
-        };
-        self.send_target_control(ControlMessage::VirtualDisplay(cmd));
-        self.notify(
-            format!("已请求远端匹配本机原生规格：{phys_w}×{phys_h} @{hz}Hz ({dpi_scale_percent}% DPI)"),
-            false,
-        );
+        let mut submitted = 0usize;
+        let mut legacy = 0usize;
+        let mut errors = Vec::new();
+        if self.broadcast_input {
+            for viewer in &self.sessions {
+                match viewer::reconcile_local_displays(&viewer.remote.session) {
+                    Ok((0, _)) => legacy += 1,
+                    Ok(_) => submitted += 1,
+                    Err(err) => errors.push(format!("{}：{err}", viewer.label)),
+                }
+            }
+        } else if let Some(viewer) = self.sessions.get(self.active_session_idx) {
+            match viewer::reconcile_local_displays(&viewer.remote.session) {
+                Ok((0, _)) => legacy = 1,
+                Ok(_) => submitted = 1,
+                Err(err) => errors.push(err),
+            }
+        }
+        if submitted > 0 {
+            self.notify(
+                format!("已向 {submitted} 个会话提交本机完整显示拓扑，等待逐屏回执"),
+                false,
+            );
+        }
+        if legacy > 0 {
+            self.notify(
+                format!(
+                    "{legacy} 个会话使用旧版显示匹配协议；保留各屏模式，但无布局字段和逐屏回执"
+                ),
+                false,
+            );
+        }
+        if !errors.is_empty() {
+            self.notify(format!("显示映射请求失败：{}", errors.join("；")), true);
+        }
     }
 
     /// Drains worker results, refreshes peers and keeps every active remote session & track current.
@@ -701,7 +761,7 @@ impl DesktopApp {
                     let initial_disp_count = remote
                         .session
                         .topology()
-                        .map_or(0, |t| all_non_sandbox_display_ids(&t).len());
+                        .map_or(0, |t| remote.preferred_display_ids(&t).len());
                     let primary_surface = remote
                         .session
                         .topology()
@@ -713,27 +773,6 @@ impl DesktopApp {
                                 .map(|d| d.display_id as u64)
                         })
                         .unwrap_or(0);
-
-                    if self.cfg.match_client_resolution {
-                        let ppp = self.ctx.pixels_per_point().max(1.0);
-                        let screen = self.ctx.input(|i| i.content_rect());
-                        let phys_w = (((screen.width() * ppp).round() as u32) & !1).clamp(640, 7680);
-                        let phys_h =
-                            (((screen.height() * ppp).round() as u32) & !1).clamp(480, 4320);
-                        let _ = remote.session.send_virtual_display(
-                            VirtualDisplayCommand::MatchClientDisplays {
-                                specs: vec![ClientDisplaySpec {
-                                    display_index: 0,
-                                    width: phys_w,
-                                    height: phys_h,
-                                    refresh_hz: self.cfg.max_fps.clamp(24, 360),
-                                    dpi_scale_percent: ((ppp * 100.0).round() as u16)
-                                        .clamp(100, 400),
-                                }],
-                                restore_on_disconnect: true,
-                            },
-                        );
-                    }
 
                     self.release_captured_modifiers();
                     let av_clock = AvSyncClock::new();
@@ -761,6 +800,7 @@ impl DesktopApp {
                         last_cursor_seq_sent: (u64::MAX, 0, 0, 0, false),
                         surface_id: primary_surface,
                         last_topology_display_count: initial_disp_count,
+                        last_display_mapping_request_id: 0,
                         privacy_mode_active: false,
                         audio_enabled: self.cfg.audio_enabled,
                         clipboard_policy: self.cfg.clipboard_policy,
@@ -805,8 +845,7 @@ impl DesktopApp {
                     } else {
                         0
                     };
-                    beacon.public_key_x25519 =
-                        allow_incoming.then(|| self.identity.public_bytes());
+                    beacon.public_key_x25519 = allow_incoming.then(|| self.identity.public_bytes());
                     beacon.busy = !status.sessions.is_empty();
                 });
             }
@@ -892,9 +931,10 @@ impl DesktopApp {
                             && v.clipboard_policy != ClipboardPolicy::Disabled
                         {
                             v.allow_next_clipboard_pull = true;
-                            let _ = v.remote.session.request_remote_clipboard(
-                                ClipboardFormatKind::PlainText,
-                            );
+                            let _ = v
+                                .remote
+                                .session
+                                .request_remote_clipboard(ClipboardFormatKind::PlainText);
                         }
                     }
                     OperatorHotkeyAction::PushLocalClipboard => {
@@ -926,7 +966,7 @@ impl DesktopApp {
                                 v.layout_mode = MonitorLayoutMode::AllScreensWall;
                                 let _ = v.remote.request_all_displays();
                             } else if let Some(topo) = v.remote.session.topology() {
-                                let ids = all_non_sandbox_display_ids(&topo);
+                                let ids = v.remote.preferred_display_ids(&topo);
                                 if let Some(&did) = ids.get((slot_num as usize).saturating_sub(1)) {
                                     v.layout_mode = MonitorLayoutMode::SingleDisplay(did);
                                     v.surface_id = u64::from(did);
@@ -962,6 +1002,7 @@ impl DesktopApp {
         let session_count = self.sessions.len();
         let broadcast_now = self.broadcast_input;
         let mut satellite_key_broadcasts: Vec<InputEvent> = Vec::new();
+        let mut mapping_notices = Vec::new();
 
         for (idx, viewer) in self.sessions.iter_mut().enumerate() {
             viewer
@@ -1051,15 +1092,48 @@ impl DesktopApp {
                 }
             }
 
-            // If topology dynamically expanded while in AllScreensWall mode, ensure all monitors stream!
+            if let Some(report) = viewer.remote.session.display_mapping_report()
+                && viewer.last_display_mapping_request_id != report.request_id
+            {
+                viewer.last_display_mapping_request_id = report.request_id;
+                viewer.last_topology_display_count = report
+                    .entries
+                    .iter()
+                    .filter(|entry| entry.status != DisplayMappingStatus::Failed)
+                    .count();
+                let mapped_ids = viewer.remote.mapped_display_ids().unwrap_or_default();
+                if let MonitorLayoutMode::SingleDisplay(current) = viewer.layout_mode
+                    && !mapped_ids.contains(&current)
+                {
+                    if let Some(&replacement) = mapped_ids.first() {
+                        viewer.layout_mode = MonitorLayoutMode::SingleDisplay(replacement);
+                        viewer.surface_id = u64::from(replacement);
+                        let _ =
+                            viewer
+                                .remote
+                                .session
+                                .switch_view_mode(SessionViewMode::FullDesktop {
+                                    active_display_ids: vec![replacement],
+                                });
+                    } else {
+                        viewer.layout_mode = MonitorLayoutMode::AllScreensWall;
+                    }
+                }
+                mapping_notices.push(display_mapping_notice(&viewer.label, &report));
+            }
+
+            // Legacy mode follows OS hotplug changes. Reconciled sessions are owned by the host's
+            // mapping report and must not be expanded back to every physical output here.
             if let Some(topo) = viewer.remote.session.topology() {
                 viewer.privacy_mode_active = topo.privacy_blank_screen;
-                let non_sandbox = all_non_sandbox_display_ids(&topo);
+                let non_sandbox = viewer.remote.preferred_display_ids(&topo);
+                let count_changed = non_sandbox.len() != viewer.last_topology_display_count;
+                viewer.last_topology_display_count = non_sandbox.len();
                 if viewer.layout_mode == MonitorLayoutMode::AllScreensWall
-                    && non_sandbox.len() != viewer.last_topology_display_count
+                    && count_changed
                     && !non_sandbox.is_empty()
+                    && viewer.remote.session.display_mapping_report().is_none()
                 {
-                    viewer.last_topology_display_count = non_sandbox.len();
                     let _ = viewer
                         .remote
                         .session
@@ -1068,6 +1142,17 @@ impl DesktopApp {
                         });
                 }
             }
+
+            let live_track_ids = viewer.remote.tracks.track_ids();
+            viewer
+                .track_textures
+                .retain(|track_id, _| live_track_ids.contains(track_id));
+            viewer
+                .track_sizes
+                .retain(|track_id, _| live_track_ids.contains(track_id));
+            viewer
+                .track_rects
+                .retain(|track_id, _| live_track_ids.contains(track_id));
 
             // Upload newly decoded frames for ALL active tracks simultaneously (mipmap_mode = None)!
             let mut track_error = None;
@@ -1139,6 +1224,10 @@ impl DesktopApp {
                     _ => {}
                 }
             }
+        }
+
+        for (message, is_error) in mapping_notices {
+            self.notify(message, is_error);
         }
 
         if !satellite_key_broadcasts.is_empty() {
@@ -1445,7 +1534,7 @@ impl DesktopApp {
                     }
                 }
                 ui.label(format!(
-                    "多屏最高规格：4× 4K @ {} Hz · {} kbps/轨 · 默认全屏同显：{}",
+                    "多屏模式：按本机真实拓扑逐屏协商 · 编码上限 {} Hz · {} kbps/轨 · 默认全屏同显：{}",
                     self.cfg.max_fps,
                     self.cfg.max_bitrate_kbps,
                     if self.cfg.multi_screen_all_at_once {
@@ -1536,7 +1625,7 @@ impl DesktopApp {
             cols[1].heading("操作说明");
             cols[1].label("1. 主控机默认处于「严格单向主控」模式，只控制远端受控机，绝不被反控。");
             cols[1].label("2. 受控机可在「设置」或通过 --enable-host 开启受控模式。");
-            cols[1].label("3. 支持 4 块 4K @ 160Hz 显示器同时同屏解码渲染，鼠标落入哪块屏就精确控制哪块屏。");
+            cols[1].label("3. 显示器数量、分辨率、刷新率与 DPI 按本机真实拓扑逐屏协商；鼠标按实际屏幕精确映射。");
             cols[1].label("4. 开启「⚡ Simultaneous Broadcast」(Ctrl+Alt+Shift+B) 可同时向多台主机同步广播输入；按 Ctrl+Alt+Shift+Esc 安全释放全部修饰键并退出捕获。");
         });
         if copied_password {
@@ -1626,7 +1715,7 @@ impl DesktopApp {
             ui.strong("多屏同显、剪贴板安全策略与音频");
             ui.checkbox(
                 &mut self.draft.multi_screen_all_at_once,
-                "同时解码并同屏展示远端全部显示器（4× 4K @ 160Hz 多屏同屏墙）",
+                "同时解码并同屏展示当前会话映射的显示器（异构多屏墙）",
             );
             ui.checkbox(
                 &mut self.draft.audio_enabled,
@@ -1638,7 +1727,11 @@ impl DesktopApp {
             );
             ui.horizontal(|ui| {
                 ui.label("默认剪贴板安全策略");
-                clipboard_policy_combo(ui, "settings-clip-policy", &mut self.draft.clipboard_policy);
+                clipboard_policy_combo(
+                    ui,
+                    "settings-clip-policy",
+                    &mut self.draft.clipboard_policy,
+                );
             });
         });
         ui.add_space(6.0);
@@ -1676,7 +1769,7 @@ impl DesktopApp {
         });
         ui.add_space(6.0);
         ui.group(|ui| {
-            ui.strong("超清高刷画面（支持 4× 4K @ 160–360Hz）");
+            ui.strong("超清高刷画面（逐屏分辨率与刷新率协商）");
             ui.horizontal(|ui| {
                 ui.label("画质档位");
                 egui::ComboBox::from_id_salt("quality")
@@ -1909,20 +2002,19 @@ impl DesktopApp {
                         ScaleMode::PixelExact1To1,
                         "1:1 像素",
                     );
-                    ui.selectable_value(
-                        &mut viewer.scale_mode,
-                        ScaleMode::FitWindow,
-                        "适应窗口",
-                    );
+                    ui.selectable_value(&mut viewer.scale_mode, ScaleMode::FitWindow, "适应窗口");
 
                     // Monitor Layout Selector: Simultaneous All-Screens Wall vs Single Screen 1..N
                     let non_sandbox_displays: Vec<_> = topology
                         .as_ref()
                         .map(|t| {
+                            let preferred_ids = viewer.remote.preferred_display_ids(t);
                             let mut ds: Vec<_> = t
                                 .displays
                                 .iter()
-                                .filter(|d| !d.is_seamless_sandbox)
+                                .filter(|d| {
+                                    !d.is_seamless_sandbox && preferred_ids.contains(&d.display_id)
+                                })
                                 .cloned()
                                 .collect();
                             ds.sort_by_key(|d| (d.desktop_y, d.desktop_x, d.display_id));
@@ -2183,12 +2275,8 @@ impl DesktopApp {
 
         let viewer = &mut self.sessions[self.active_session_idx];
         let tile_specs = collect_viewer_tile_specs(viewer);
-        let placements = compute_wall_placements(
-            response.rect,
-            &tile_specs,
-            ppp,
-            viewer.scale_mode,
-        );
+        let placements =
+            compute_wall_placements(response.rect, &tile_specs, ppp, viewer.scale_mode);
 
         viewer.track_rects.clear();
         let cursor = viewer.remote.cursor.snapshot();
@@ -2211,11 +2299,7 @@ impl DesktopApp {
 
                 // Subtle frame border in multi-screen wall mode so monitor boundaries are crystal clear.
                 if multi_wall {
-                    painter.rect_filled(
-                        tile.cell_rect,
-                        2.0,
-                        egui::Color32::from_rgb(14, 17, 22),
-                    );
+                    painter.rect_filled(tile.cell_rect, 2.0, egui::Color32::from_rgb(14, 17, 22));
                     let active_tile = viewer.surface_id == tile.display_id as u64;
                     let stroke_color = if active_tile {
                         egui::Color32::from_rgb(80, 195, 255)
@@ -2295,15 +2379,14 @@ impl DesktopApp {
                         cursor_drawn = true;
                     }
                 } else {
-                    painter.rect_filled(
-                        tile.image_rect,
-                        2.0,
-                        egui::Color32::from_rgb(18, 22, 28),
-                    );
+                    painter.rect_filled(tile.image_rect, 2.0, egui::Color32::from_rgb(18, 22, 28));
                     painter.text(
                         tile.image_rect.center(),
                         egui::Align2::CENTER_CENTER,
-                        format!("显示器 {} (Track {}) 等待关键帧…", tile.display_id, tile.track_id),
+                        format!(
+                            "显示器 {} (Track {}) 等待关键帧…",
+                            tile.display_id, tile.track_id
+                        ),
                         egui::FontId::proportional(14.0),
                         egui::Color32::GRAY,
                     );
@@ -2764,6 +2847,9 @@ fn clipboard_policy_combo(ui: &mut egui::Ui, id_salt: &str, policy: &mut Clipboa
 fn collect_viewer_tile_specs(viewer: &Viewer) -> Vec<WallTileSpec> {
     let topology = viewer.remote.session.topology();
     let snapshots = viewer.remote.tracks.track_snapshots();
+    let allowed_displays = topology
+        .as_ref()
+        .map(|topo| viewer.remote.preferred_display_ids(topo));
 
     let mut tiles: Vec<WallTileSpec> = Vec::new();
     for (track_id, meta, _slot) in &snapshots {
@@ -2780,6 +2866,13 @@ fn collect_viewer_tile_specs(viewer: &Viewer) -> Vec<WallTileSpec> {
                 }
             });
 
+        if allowed_displays
+            .as_ref()
+            .is_some_and(|allowed| !allowed.contains(&target_display_id))
+        {
+            continue;
+        }
+
         if let MonitorLayoutMode::SingleDisplay(wanted_did) = viewer.layout_mode
             && target_display_id != wanted_did
             && snapshots.len() > 1
@@ -2787,9 +2880,11 @@ fn collect_viewer_tile_specs(viewer: &Viewer) -> Vec<WallTileSpec> {
             continue;
         }
 
-        let disp_desc = topology
-            .as_ref()
-            .and_then(|t| t.displays.iter().find(|d| d.display_id == target_display_id));
+        let disp_desc = topology.as_ref().and_then(|t| {
+            t.displays
+                .iter()
+                .find(|d| d.display_id == target_display_id)
+        });
         let (width, height) = viewer
             .track_sizes
             .get(track_id)
@@ -2813,7 +2908,7 @@ fn collect_viewer_tile_specs(viewer: &Viewer) -> Vec<WallTileSpec> {
 /// Computes `(cols, rows)` for `count` screens in the Multi-Screen Wall:
 /// - 1 screen -> `1×1` full panel
 /// - 2 screens -> `2×1` side-by-side
-/// - 3–4 screens -> `2×2` 4K cockpit wall
+/// - 3–4 screens -> `2×2` grid
 /// - 5+ screens -> responsive grid
 pub fn wall_grid_dimensions(count: usize) -> (usize, usize) {
     match count {
@@ -2871,8 +2966,7 @@ pub fn compute_wall_placements(
         } else {
             ScaleMode::FitWindow
         };
-        let image_rect =
-            compute_display_rect(padded_cell, spec.width, spec.height, ppp, mode);
+        let image_rect = compute_display_rect(padded_cell, spec.width, spec.height, ppp, mode);
         placements.push(WallTilePlacement {
             index,
             track_id: spec.track_id,
@@ -3107,10 +3201,7 @@ fn install_cjk_font(ctx: &egui::Context) {
             "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
         ]
     };
-    let Some(bytes) = candidates
-        .iter()
-        .find_map(|path| std::fs::read(path).ok())
-    else {
+    let Some(bytes) = candidates.iter().find_map(|path| std::fs::read(path).ok()) else {
         warn!("no system CJK font found; Chinese text may not render");
         return;
     };
@@ -3165,7 +3256,8 @@ mod tests {
             2.0,
             ScaleMode::FitWindow,
         );
-        let opts = select_texture_options((3840, 2160), Some(downscaled), 2.0, ScaleMode::FitWindow);
+        let opts =
+            select_texture_options((3840, 2160), Some(downscaled), 2.0, ScaleMode::FitWindow);
         assert_eq!(
             opts.mipmap_mode, None,
             "live 4K @ 160Hz uploads must never trigger per-frame glGenerateMipmap"
@@ -3173,7 +3265,8 @@ mod tests {
     }
 
     #[test]
-    fn four_4k_multi_screen_wall_computes_non_overlapping_2x2_tiles_and_maps_cursor_to_exact_display_id() {
+    fn four_4k_multi_screen_wall_computes_non_overlapping_2x2_tiles_and_maps_cursor_to_exact_display_id()
+     {
         let outer = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1920.0, 1080.0));
         // Provide specs out-of-order to verify spatial sorting by `(desktop_y, desktop_x)`.
         let specs = vec![
@@ -3258,7 +3351,8 @@ mod tests {
     }
 
     #[test]
-    fn simultaneous_broadcast_dispatches_chord_across_all_sessions_and_uncapture_releases_all_modifiers() {
+    fn simultaneous_broadcast_dispatches_chord_across_all_sessions_and_uncapture_releases_all_modifiers()
+     {
         let chord = build_system_chord_events(SystemChord::CtrlShiftEsc);
         assert_eq!(
             chord.len(),
@@ -3298,7 +3392,10 @@ mod tests {
             released_events = batch;
         });
         assert!(sent_while_still_captured);
-        assert!(!captured, "captured must become false after sending modifier release batch");
+        assert!(
+            !captured,
+            "captured must become false after sending modifier release batch"
+        );
         assert_eq!(
             released_events.len(),
             9,
@@ -3345,9 +3442,6 @@ mod tests {
         assert_eq!(&bgra.image.as_raw()[4..8], &[30, 20, 10, 255]);
 
         let rgba = DecodedFrame::rgba(2, 1, vec![3, 2, 1, 255, 30, 20, 10, 255]).into_ready();
-        assert_eq!(
-            &rgba.image.as_raw()[0..8],
-            &[3, 2, 1, 255, 30, 20, 10, 255]
-        );
+        assert_eq!(&rgba.image.as_raw()[0..8], &[3, 2, 1, 255, 30, 20, 10, 255]);
     }
 }

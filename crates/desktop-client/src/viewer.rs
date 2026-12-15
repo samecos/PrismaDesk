@@ -3,7 +3,7 @@
 //! decoders, capturing incoming audio packets into a bounded non-blocking queue, and collecting
 //! clipboard events according to the operator's asymmetric `ClipboardPolicy`.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -19,9 +19,10 @@ use prismadesk_client_core::{
 };
 use prismadesk_net::DeviceIdentity;
 use prismadesk_proto::{
-    AudioCodec, AudioPacket, ChromaFormat, ClipboardPayload, ControlMessage, CursorFastUpdate,
-    CursorPixelFormat, CursorShapePayload, DisplayTopology, ServerClusterConfig, SessionViewMode,
-    VideoCodec, VideoFeedback,
+    AudioCodec, AudioPacket, ChromaFormat, ClientMonitorSpec, ClipboardPayload, ControlMessage,
+    CursorFastUpdate, CursorPixelFormat, CursorShapePayload, DisplayMappingReport,
+    DisplayMappingStatus, DisplayTopology, ServerClusterConfig, SessionViewMode, VideoCodec,
+    VideoFeedback, VirtualDisplayCommand,
 };
 
 use crate::config::AppConfig;
@@ -29,6 +30,56 @@ use crate::decode::{Decoder, FrameSlot, KeyframeCallback};
 
 /// How long to wait for the host to answer `Authenticate` before giving up.
 const AUTH_WAIT: Duration = Duration::from_secs(10);
+static NEXT_DISPLAY_MAPPING_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Enumerates every real local monitor and submits the complete target topology to one host.
+pub fn reconcile_local_displays(session: &ClientSession) -> Result<(u64, usize), String> {
+    let displays = crate::local_displays::enumerate_local_displays()?
+        .into_iter()
+        .map(|display| ClientMonitorSpec {
+            display_index: display.display_index,
+            desktop_x: display.desktop_x,
+            desktop_y: display.desktop_y,
+            width: display.width,
+            height: display.height,
+            refresh_hz: display.refresh_hz,
+            dpi_scale_percent: display.dpi_scale_percent,
+            is_primary: display.is_primary,
+        })
+        .collect::<Vec<_>>();
+    let count = displays.len();
+    if session.supports_display_reconciliation() {
+        let request_id = NEXT_DISPLAY_MAPPING_REQUEST_ID.fetch_add(1, Ordering::Relaxed);
+        session
+            .send_virtual_display(VirtualDisplayCommand::ReconcileClientDisplays {
+                request_id,
+                displays,
+                restore_on_disconnect: true,
+            })
+            .map_err(|err| err.to_string())?;
+        Ok((request_id, count))
+    } else {
+        // Older hosts cannot decode the new variant. Preserve every monitor's mode, but use the
+        // legacy command and acknowledge that it has no per-display result report or layout fields.
+        let specs = displays
+            .into_iter()
+            .map(|display| prismadesk_proto::ClientDisplaySpec {
+                display_index: display.display_index,
+                width: display.width,
+                height: display.height,
+                refresh_hz: display.refresh_hz,
+                dpi_scale_percent: display.dpi_scale_percent,
+            })
+            .collect();
+        session
+            .send_virtual_display(VirtualDisplayCommand::MatchClientDisplays {
+                specs,
+                restore_on_disconnect: true,
+            })
+            .map_err(|err| err.to_string())?;
+        Ok((0, count))
+    }
+}
 
 /// Bounded capacity of the incoming `AudioPacket` queue (non-blocking `try_send`).
 pub const AUDIO_QUEUE_CAPACITY: usize = 256;
@@ -67,7 +118,14 @@ pub struct TrackMetadata {
 
 /// Spawns a per-track consumer returning `(Sender<EncodedChunk>, Arc<FrameSlot>, Option<Decoder>)`.
 pub type TrackDecoderSpawner = Arc<
-    dyn Fn(u16) -> (std_mpsc::Sender<EncodedChunk>, Arc<FrameSlot>, Option<Decoder>) + Send + Sync,
+    dyn Fn(
+            u16,
+        ) -> (
+            std_mpsc::Sender<EncodedChunk>,
+            Arc<FrameSlot>,
+            Option<Decoder>,
+        ) + Send
+        + Sync,
 >;
 
 struct TrackSink {
@@ -82,6 +140,7 @@ struct TrackSink {
 /// `FrameSlot` + `TrackMetadata` for **every** incoming `track_id` (`0..N` monitors simultaneously).
 pub struct MultiTrackSink {
     tracks: Mutex<BTreeMap<u16, TrackSink>>,
+    removed_tracks: Mutex<BTreeSet<u16>>,
     spawner: TrackDecoderSpawner,
     keyframe_cb: Arc<Mutex<Option<KeyframeCallback>>>,
 }
@@ -89,10 +148,7 @@ pub struct MultiTrackSink {
 impl MultiTrackSink {
     /// Creates a production multi-track sink that spawns a dedicated hardware/FFmpeg [`Decoder`]
     /// for every active remote display track.
-    pub fn new(
-        ffmpeg: Option<PathBuf>,
-        repaint: Option<Arc<dyn Fn() + Send + Sync>>,
-    ) -> Arc<Self> {
+    pub fn new(ffmpeg: Option<PathBuf>, repaint: Option<Arc<dyn Fn() + Send + Sync>>) -> Arc<Self> {
         let keyframe_cb: Arc<Mutex<Option<KeyframeCallback>>> = Arc::new(Mutex::new(None));
         let kf_shared = Arc::clone(&keyframe_cb);
         let spawner: TrackDecoderSpawner = Arc::new(move |_track_id| {
@@ -115,6 +171,7 @@ impl MultiTrackSink {
 
         Arc::new(Self {
             tracks: Mutex::new(BTreeMap::new()),
+            removed_tracks: Mutex::new(BTreeSet::new()),
             spawner,
             keyframe_cb,
         })
@@ -125,6 +182,7 @@ impl MultiTrackSink {
     pub fn with_spawner(spawner: TrackDecoderSpawner) -> Arc<Self> {
         Arc::new(Self {
             tracks: Mutex::new(BTreeMap::new()),
+            removed_tracks: Mutex::new(BTreeSet::new()),
             spawner,
             keyframe_cb: Arc::new(Mutex::new(None)),
         })
@@ -171,6 +229,12 @@ impl MultiTrackSink {
         let _is_sync = chunk.is_keyframe || chunk.is_intra_refresh;
 
         let tx = {
+            // Hold the tombstone lock before the map lock (the same order as remove_track) so a
+            // late frame cannot recreate a decoder while its removal is being committed.
+            let removed = self.removed_tracks.lock();
+            if removed.contains(&track_id) {
+                return;
+            }
             let mut guard = self.tracks.lock();
             let sink = guard.entry(track_id).or_insert_with(|| {
                 let (tx, slot, decoder) = (self.spawner)(track_id);
@@ -243,12 +307,20 @@ impl MultiTrackSink {
 
     #[cfg(test)]
     pub fn slot_for(&self, track_id: u16) -> Option<Arc<FrameSlot>> {
-        self.tracks.lock().get(&track_id).map(|s| Arc::clone(&s.slot))
+        self.tracks
+            .lock()
+            .get(&track_id)
+            .map(|s| Arc::clone(&s.slot))
     }
 
-    /// Removes a closed track and stops its decoder thread.
-    #[allow(dead_code)]
+    /// Allows a newly configured generation of a previously removed track.
+    pub fn allow_track(&self, track_id: u16) {
+        self.removed_tracks.lock().remove(&track_id);
+    }
+
+    /// Removes a closed track, stops its decoder thread, and rejects all late frames.
     pub fn remove_track(&self, track_id: u16) {
+        self.removed_tracks.lock().insert(track_id);
         self.tracks.lock().remove(&track_id);
     }
 }
@@ -406,7 +478,7 @@ fn decode_cursor_shape(payload: &CursorShapePayload) -> Option<DecodedCursorShap
                     let xor_bit = (xor_plane[byte_idx] >> bit) & 1;
                     let out = &mut rgba[(y * w + x) * 4..][..4];
                     match (and_bit, xor_bit) {
-                        (0, 0) => out.copy_from_slice(&[0, 0, 0, 255]),       // opaque black
+                        (0, 0) => out.copy_from_slice(&[0, 0, 0, 255]), // opaque black
                         (0, 1) => out.copy_from_slice(&[255, 255, 255, 255]), // opaque white
                         (1, 1) => out.copy_from_slice(&[255, 255, 255, 220]), // XOR I-beam highlight
                         _ => out.copy_from_slice(&[0, 0, 0, 0]),              // transparent
@@ -508,6 +580,19 @@ pub struct ViewerSession {
     pub audio_last_pts_us: Arc<AtomicU64>,
 }
 
+pub fn display_ids_from_mapping_report(report: &DisplayMappingReport) -> Vec<u32> {
+    let mut seen = std::collections::BTreeSet::new();
+    report
+        .entries
+        .iter()
+        .filter(|entry| entry.status != DisplayMappingStatus::Failed)
+        .filter_map(|entry| entry.applied.as_ref())
+        .filter(|display| !display.is_seamless_sandbox)
+        .map(|display| display.display_id)
+        .filter(|display_id| seen.insert(*display_id))
+        .collect()
+}
+
 impl ViewerSession {
     /// Drains all newly received remote clipboard payloads queued from `UiEvent::ClipboardReceived`.
     pub fn drain_clipboard(&self) -> Vec<ClipboardPayload> {
@@ -525,17 +610,29 @@ impl ViewerSession {
         out
     }
 
-    /// Requests all non-sandbox displays in `topology` simultaneously so multi-monitor hosts stream
-    /// every physical/virtual screen at once.
+    /// Returns the displays accepted by the newest topology reconciliation, in client layout order.
+    /// `Some(vec![])` is meaningful: the host answered, but none of the requested screens could map.
+    pub fn mapped_display_ids(&self) -> Option<Vec<u32>> {
+        let report = self.session.display_mapping_report()?;
+        Some(display_ids_from_mapping_report(&report))
+    }
+
+    /// Uses a reconciled session subset when present; otherwise exposes every non-sandbox display.
+    pub fn preferred_display_ids(&self, topology: &DisplayTopology) -> Vec<u32> {
+        self.mapped_display_ids()
+            .unwrap_or_else(|| all_non_sandbox_display_ids(topology))
+    }
+
+    /// Requests the active display set without re-adding physical screens excluded by reconciliation.
     pub fn request_all_displays(&self) -> Option<Vec<u32>> {
         let topo = self.session.topology()?;
-        let all_ids = all_non_sandbox_display_ids(&topo);
-        if !all_ids.is_empty() {
+        let ids = self.preferred_display_ids(&topo);
+        if !ids.is_empty() {
             let _ = self.session.switch_view_mode(SessionViewMode::FullDesktop {
-                active_display_ids: all_ids.clone(),
+                active_display_ids: ids.clone(),
             });
         }
-        Some(all_ids)
+        Some(ids)
     }
 }
 
@@ -694,11 +791,17 @@ pub async fn connect(
             SessionConnectionState::Connected => break,
             SessionConnectionState::Failed | SessionConnectionState::Disconnected => {
                 session.disconnect();
-                return Err("连接失败：对方拒绝了访问密码（请核对对方设备页显示的访问密码）或会话已结束".into());
+                return Err(
+                    "连接失败：对方拒绝了访问密码（请核对对方设备页显示的访问密码）或会话已结束"
+                        .into(),
+                );
             }
             _ if Instant::now() >= deadline => {
                 session.disconnect();
-                return Err("连接失败：对方没有响应（请确认对方已开启「受控主机模式」且地址、端口可达）".into());
+                return Err(
+                    "连接失败：对方没有响应（请确认对方已开启「受控主机模式」且地址、端口可达）"
+                        .into(),
+                );
             }
             _ => tokio::time::sleep(Duration::from_millis(50)).await,
         }
@@ -727,10 +830,37 @@ pub async fn connect(
         audio_last_pts_us,
     };
 
-    // When `multi_screen_all_at_once` is enabled, explicitly activate ALL non-sandbox displays
-    // as soon as topology is known so both `prismadesk-host` and `desktop-client` hosts stream
-    // every monitor concurrently!
-    if cfg.multi_screen_all_at_once {
+    if !cfg.multi_screen_all_at_once {
+        let primary = viewer_session.session.topology().and_then(|topology| {
+            topology
+                .displays
+                .iter()
+                .find(|display| display.is_primary && !display.is_seamless_sandbox)
+                .or_else(|| {
+                    topology
+                        .displays
+                        .iter()
+                        .find(|display| !display.is_seamless_sandbox)
+                })
+                .map(|display| display.display_id)
+        });
+        if let Some(display_id) = primary {
+            let _ = viewer_session
+                .session
+                .switch_view_mode(SessionViewMode::FullDesktop {
+                    active_display_ids: vec![display_id],
+                });
+        }
+    }
+
+    // Submit topology before any legacy all-output request. Once reconciliation is enabled the
+    // host owns the selected subset; a following SwitchViewMode(all) would otherwise undo it.
+    if cfg.match_client_resolution {
+        if let Err(err) = reconcile_local_displays(&viewer_session.session) {
+            viewer_session.session.disconnect();
+            return Err(format!("无法枚举并提交本机真实显示器拓扑：{err}"));
+        }
+    } else if cfg.multi_screen_all_at_once {
         let _ = viewer_session.request_all_displays();
     }
 
@@ -754,6 +884,7 @@ pub fn build_callbacks(
         })
     });
 
+    let track_control = Arc::clone(&tracks);
     SessionCallbacks {
         on_video_frame: Some(Arc::new(move |frame| {
             tracks.push_assembled_frame(frame);
@@ -767,6 +898,15 @@ pub fn build_callbacks(
             }
         })),
         on_ui_event: Some(Arc::new(move |event| {
+            match event {
+                UiEvent::VideoTrackConfigured { track_id } => {
+                    track_control.allow_track(track_id);
+                }
+                UiEvent::VideoTrackRemoved { track_id } => {
+                    track_control.remove_track(track_id);
+                }
+                _ => {}
+            }
             if let UiEvent::ClipboardReceived { payload } = &event {
                 let mut inbox = clipboard_inbox.lock();
                 if inbox.len() >= CLIPBOARD_QUEUE_CAPACITY {
@@ -794,8 +934,7 @@ fn describe_error(raw: &str) -> String {
     } else if raw.contains("handshake timed out")
         || raw.contains("forward-secret LAN handshake failed")
     {
-        "连接失败：对方没有响应。请确认对方已开启「受控主机模式」、与你在同一局域网，"
-            .to_string()
+        "连接失败：对方没有响应。请确认对方已开启「受控主机模式」、与你在同一局域网，".to_string()
             + "且防火墙允许 prismadesk-desktop 的 UDP 21120/21121 端口。"
     } else if raw.contains("invalid access password") || raw.contains("Authentication rejected") {
         "连接失败：对方拒绝了访问密码，请核对对方设备页显示的访问密码。".to_string()
@@ -815,7 +954,112 @@ fn now_us() -> u64 {
 mod tests {
     use super::*;
     use crate::decode::DecodedFrame;
-    use prismadesk_proto::{AudioCaptureScope, AudioCodec};
+    use prismadesk_proto::{
+        AudioCaptureScope, AudioCodec, ClientMonitorSpec, DisplayDescriptor, DisplayMappingEntry,
+    };
+
+    #[test]
+    fn mapping_report_selects_only_successful_unique_outputs_in_client_order() {
+        let spec = |display_index: u32| ClientMonitorSpec {
+            display_index,
+            desktop_x: display_index as i32 * 1920 - 1920,
+            desktop_y: 0,
+            width: 1280 + display_index * 640,
+            height: 720 + display_index * 360,
+            refresh_hz: 60 + display_index as u16 * 60,
+            dpi_scale_percent: 100 + display_index as u16 * 25,
+            is_primary: display_index == 0,
+        };
+        let applied = |display_id: u32, display_index: u32| DisplayDescriptor {
+            display_id,
+            name: format!("DISPLAY{display_id}"),
+            gpu_adapter_name: "test".into(),
+            is_primary: display_index == 0,
+            is_virtual_idd: true,
+            is_seamless_sandbox: false,
+            desktop_x: display_index as i32 * 1920 - 1920,
+            desktop_y: 0,
+            width: 1280 + display_index * 640,
+            height: 720 + display_index * 360,
+            refresh_hz: 60 + display_index as u16 * 60,
+            dpi_scale_percent: 100 + display_index as u16 * 25,
+            hdr_enabled: false,
+        };
+        let report = DisplayMappingReport {
+            request_id: 42,
+            entries: vec![
+                DisplayMappingEntry {
+                    display_index: 0,
+                    requested: spec(0),
+                    applied: Some(applied(100, 0)),
+                    status: DisplayMappingStatus::Exact,
+                    detail: String::new(),
+                },
+                DisplayMappingEntry {
+                    display_index: 1,
+                    requested: spec(1),
+                    applied: None,
+                    status: DisplayMappingStatus::Failed,
+                    detail: "driver unavailable".into(),
+                },
+                DisplayMappingEntry {
+                    display_index: 2,
+                    requested: spec(2),
+                    applied: Some(applied(101, 2)),
+                    status: DisplayMappingStatus::Degraded,
+                    detail: "closest mode".into(),
+                },
+                DisplayMappingEntry {
+                    display_index: 3,
+                    requested: spec(3),
+                    applied: Some(applied(100, 3)),
+                    status: DisplayMappingStatus::Exact,
+                    detail: "duplicate must not create two tracks".into(),
+                },
+            ],
+        };
+        assert_eq!(display_ids_from_mapping_report(&report), vec![100, 101]);
+
+        let failed = DisplayMappingReport {
+            entries: vec![report.entries[1].clone()],
+            ..report
+        };
+        assert!(display_ids_from_mapping_report(&failed).is_empty());
+    }
+
+    #[test]
+    fn removed_decoder_track_rejects_late_frames_until_reconfigured() {
+        let sink = MultiTrackSink::with_spawner(Arc::new(|_track_id| {
+            let (tx, _rx) = std_mpsc::channel::<EncodedChunk>();
+            (tx, FrameSlot::new(None), None)
+        }));
+        let chunk = EncodedChunk {
+            track_id: 7,
+            frame_id: 1,
+            bitstream: Bytes::from_static(&[0]),
+            aux_chroma_bitstream: None,
+            width: 640,
+            height: 480,
+            is_keyframe: true,
+            is_intra_refresh: false,
+            codec: VideoCodec::Hevc,
+            chroma: ChromaFormat::Yuv420,
+        };
+        sink.push_chunk(chunk.clone(), 100);
+        assert_eq!(sink.track_ids(), vec![7]);
+
+        sink.remove_track(7);
+        assert!(sink.track_ids().is_empty());
+        sink.push_chunk(chunk.clone(), 101);
+        assert!(
+            sink.track_ids().is_empty(),
+            "a late frame must not recreate a removed decoder"
+        );
+
+        sink.allow_track(7);
+        sink.push_chunk(chunk, 102);
+        assert_eq!(sink.track_ids(), vec![7]);
+    }
 
     #[test]
     fn capabilities_reflect_platform_hardware_and_360hz_ceiling() {
