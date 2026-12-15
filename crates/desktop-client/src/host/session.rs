@@ -981,7 +981,8 @@ fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
 /// static, cross-session replayable value and is rejected unless `session_id == 0` (legacy peers
 /// that cannot bind the session id).
 fn verify_password(expected: Option<&str>, proof: &[u8; 32], session_id: u64) -> bool {
-    let Some(password) = expected else {
+    // `None` or an empty string both mean the host is left open (passwordless access).
+    let Some(password) = expected.filter(|password| !password.is_empty()) else {
         return true;
     };
     let salted = direct_lan_psk(password, session_id);
@@ -1026,6 +1027,7 @@ mod tests {
         // Legacy peers that cannot bind a session id (session_id == 0) may still use it.
         assert!(verify_password(Some("s3cret"), &unsalted, 0));
         assert!(verify_password(None, &[0u8; 32], session_id));
+        assert!(verify_password(Some(""), &[0u8; 32], session_id));
     }
 
     #[test]

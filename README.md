@@ -144,7 +144,7 @@ flutter run
 | 能力 | 实现 |
 | --- | --- |
 | **非对称安全** | 默认零入站 UDP 监听、零信令宿主注册、零局域网信标广播；`ClientSession` 协议防火墙直接丢弃宿主发来的 `InputBatch` / `Power` / `VirtualDisplay` / `SeamlessCommand` / `SwitchViewMode`，并按 `ClipboardPolicy` 过滤宿主剪贴板 |
-| **显式开启被控** | `--enable-host`（或 `--smoke-host` / `--console-host` / `--install-service`）才允许被连；首次运行自动生成 8 位随机访问密码 |
+| **显式开启被控** | `--enable-host`（或 `--smoke-host` / `--console-host` / `--install-service`）才允许被连；首次运行自动生成 8 位随机访问密码，在「设备」页与「设置」页明文可见并可一键复制。允许无密码访问：在「设置」页勾选「允许无密码访问」（或清空访问密码 / 加 `--no-password`），空密码即开放连接 |
 | **全路径端到端加密隧道** | 局域网 **临时 X25519 前向安全握手**（`ChannelKind::Handshake`，空密码也不可被嗅探解密）、双栈 IPv6 直连、NAT-PMP/PCP、`PeerPunchPingAuth/PongAuth` 认证打洞、UDP 中继热备（`BindAck` 重试 + 死路自动回退）、**TCP-443 中继兜底**（UDP 被封网络；载荷仍为端到端 AEAD，端口 443 上的封装是明文 TCP 而非 TLS），4096 包抗重放窗口 |
 | **信令加密** | 配置 `cluster_key` 后，所有信令帧（注册、打洞坐标、中继票据、设备身份与 MAC）均为 ChaCha20-Poly1305 加密；服务端**拒绝明文信令** |
 | **多屏同显（原生分辨率 / 刷新率）** | 每条显示器轨道独立硬件编解码；主控端同时解码全部屏幕（2×2 驾驶舱墙），或按 `Ctrl+Alt+Shift+W` 为每块屏弹出原生 **D3D11 Flip-Model (`FLIP_DISCARD` + `ALLOW_TEARING`)** 1:1 高刷窗口；帧率上限 15–360 Hz。**虚拟副屏需要安装 PrismaDesk IDD 驱动**：未安装时宿主端拒绝创建无法采集的“假显示器”，拓扑只包含真正可流式传输的屏幕 |

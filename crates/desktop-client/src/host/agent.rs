@@ -468,7 +468,7 @@ async fn direct_loop(
                         respond_host_ephemeral_handshake_datagram(
                             &buf[..n],
                             &identity,
-                            settings.password.as_deref(),
+                            settings.password.as_deref().filter(|pw| !pw.is_empty()),
                         )
                     {
                         let _ = socket.send_to(&host_hello, src).await;

@@ -91,6 +91,14 @@ pub struct HostConfig {
     pub require_hardware_encoder: bool,
 }
 
+impl HostConfig {
+    /// Access password enforced for incoming peers. `None` (or an empty string) means the host
+    /// allows passwordless access.
+    pub fn effective_access_password(&self) -> Option<&str> {
+        self.access_password.as_deref().filter(|pw| !pw.is_empty())
+    }
+}
+
 impl Default for HostConfig {
     fn default() -> Self {
         Self {
@@ -265,7 +273,7 @@ impl HostSessionEngine {
         )));
         let power = PowerManager::new(config.dry_run_power);
 
-        let authenticated = config.access_password.is_none();
+        let authenticated = config.effective_access_password().is_none();
         let mut engine = Self {
             config,
             session_id: 0,
@@ -587,7 +595,7 @@ impl HostSessionEngine {
                 password_proof_sha256,
                 requested_mode,
             } => {
-                let accepted = match &self.config.access_password {
+                let accepted = match self.config.effective_access_password() {
                     None => true,
                     Some(expected_pw) => {
                         let salted =
@@ -1678,4 +1686,39 @@ async fn run_peer_session(
     let _ = audio_aux_task.await;
     let _ = egress_task.await;
     control_result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use prismadesk_proto::SessionViewMode;
+
+    #[test]
+    fn empty_access_password_is_treated_as_passwordless_open_host() {
+        let mut cfg = HostConfig::default();
+        assert!(cfg.effective_access_password().is_none());
+
+        cfg.access_password = Some(String::new());
+        assert!(cfg.effective_access_password().is_none());
+
+        cfg.access_password = Some("Secret99".into());
+        assert_eq!(cfg.effective_access_password(), Some("Secret99"));
+
+        cfg.access_password = Some(String::new());
+        let mut engine = HostSessionEngine::new_synthetic_rtx5070ti(cfg, 640, 360)
+            .expect("synthetic host engine");
+        engine.set_session_id(42);
+        let out = engine
+            .handle_control_message(ControlMessage::Authenticate {
+                device_id: "open-client".into(),
+                password_proof_sha256: compute_salted_password_proof_sha256("anything", 42),
+                requested_mode: SessionViewMode::FullDesktop { active_display_ids: vec![0] },
+            })
+            .expect("open-host auth handled");
+        assert!(engine.is_authenticated());
+        assert!(out.iter().any(|a| matches!(
+            a,
+            SessionOutboundAction::Control(ControlMessage::AuthResult { accepted: true, .. })
+        )));
+    }
 }

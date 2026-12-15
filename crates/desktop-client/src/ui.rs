@@ -370,6 +370,18 @@ impl DesktopApp {
         });
     }
 
+    /// Copies `text` to the system clipboard (egui plus native Windows clipboard fallback) so the
+    /// generated access password / device id can be pasted straight into the other machine.
+    fn copy_to_clipboard(&mut self, text: &str) {
+        self.ctx.copy_text(text.to_string());
+        #[cfg(windows)]
+        {
+            let _ = self
+                .os_clipboard
+                .write_payload(&ClipboardPayload::PlainText(text.to_string()));
+        }
+    }
+
     fn cluster_for(&self, signaling: Option<&str>) -> Option<ServerClusterConfig> {
         match signaling.map(str::trim).filter(|s| !s.is_empty()) {
             Some(endpoint) => ServerSettings {
@@ -434,10 +446,11 @@ impl DesktopApp {
     }
 
     fn outgoing_password(&self) -> String {
-        if self.connect_password.is_empty() {
+        let entered = self.connect_password.trim();
+        if entered.is_empty() {
             self.cfg.password.clone()
         } else {
-            self.connect_password.clone()
+            entered.to_string()
         }
     }
 
@@ -1254,11 +1267,21 @@ impl DesktopApp {
         let busy = self.connecting.is_some();
         let status = self.host_status.lock().clone();
         let has_server = self.cfg.server.to_cluster().is_some();
+        let mut copied_password = false;
         ui.columns(2, |cols| {
             cols[0].heading("附近的受控主机（被动发现）");
             cols[0].label(
                 "自动监听局域网内开放被控的 PrismaDesk 主机；主控模式下本机不会广播自身存在。",
             );
+            cols[0].horizontal(|ui| {
+                ui.label("连接密码");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.connect_password)
+                        .password(true)
+                        .hint_text("对方设备页显示的访问密码"),
+                );
+                ui.label("（留空 = 用本机访问密码）");
+            });
             cols[0].add_space(6.0);
             if self.peers.is_empty() {
                 cols[0].colored_label(egui::Color32::GRAY, "还没有发现可控制的远端主机…");
@@ -1344,9 +1367,7 @@ impl DesktopApp {
                     };
                     self.save_config();
                 }
-                ui.label("连接密码");
-                ui.add(egui::TextEdit::singleline(&mut self.connect_password).password(true));
-                ui.label("（留空 = 本机密码）");
+                ui.label("（连接时使用上方「连接密码」）");
             });
             let manual: Vec<(usize, ManualPeer)> =
                 self.cfg.manual_peers.iter().cloned().enumerate().collect();
@@ -1392,15 +1413,36 @@ impl DesktopApp {
                         egui::Color32::from_rgb(245, 195, 100),
                         "⇄ 当前模式：受控主机已开启（允许通过访问密码控制本机）",
                     );
-                    ui.label(format!("设备号：{}", self.cfg.device_id));
-                    ui.label(format!(
-                        "访问密码：{}",
-                        if self.cfg.password.is_empty() {
-                            "无（警告：任何人可连接）"
-                        } else {
-                            "已启用随机强密码保护"
+                    ui.horizontal(|ui| {
+                        ui.label(format!("设备号：{}", self.cfg.device_id));
+                        if ui.button("📋 复制设备号").clicked() {
+                            let device_id = self.cfg.device_id.clone();
+                            self.copy_to_clipboard(&device_id);
                         }
-                    ));
+                    });
+                    if self.cfg.is_passwordless() {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(245, 195, 100),
+                            "访问密码：无密码访问已开启（任何人无需密码即可连接本机）",
+                        );
+                    } else {
+                        ui.horizontal(|ui| {
+                            ui.label("访问密码：");
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(self.cfg.password.clone())
+                                        .monospace()
+                                        .strong(),
+                                )
+                                .selectable(true),
+                            );
+                            if ui.button("📋 复制密码").clicked() {
+                                let password = self.cfg.password.clone();
+                                self.copy_to_clipboard(&password);
+                                copied_password = true;
+                            }
+                        });
+                    }
                 }
                 ui.label(format!(
                     "多屏最高规格：4× 4K @ {} Hz · {} kbps/轨 · 默认全屏同显：{}",
@@ -1497,10 +1539,14 @@ impl DesktopApp {
             cols[1].label("3. 支持 4 块 4K @ 160Hz 显示器同时同屏解码渲染，鼠标落入哪块屏就精确控制哪块屏。");
             cols[1].label("4. 开启「⚡ Simultaneous Broadcast」(Ctrl+Alt+Shift+B) 可同时向多台主机同步广播输入；按 Ctrl+Alt+Shift+Esc 安全释放全部修饰键并退出捕获。");
         });
+        if copied_password {
+            self.notify("已复制访问密码到剪贴板", false);
+        }
     }
 
     fn settings_page(&mut self, ui: &mut egui::Ui) {
         ui.heading("设置");
+        let mut copied_password = false;
         ui.group(|ui| {
             ui.strong("单向控制安全模型（Matrix Asymmetric Role）");
             ui.horizontal(|ui| {
@@ -1517,7 +1563,7 @@ impl DesktopApp {
                     self.draft.enforce_controller_only();
                 }
                 if ui
-                    .selectable_label(host_mode, "⇄ 受控主机模式（允许凭密码连接本机）")
+                    .selectable_label(host_mode, "⇄ 受控主机模式（允许凭密码或无密码连接本机）")
                     .clicked()
                 {
                     self.draft.enable_hosting();
@@ -1530,15 +1576,51 @@ impl DesktopApp {
             ui.horizontal(|ui| {
                 ui.label("设备号　");
                 ui.add_enabled(false, egui::TextEdit::singleline(&mut self.draft.device_id));
+                if ui.button("📋 复制设备号").clicked() {
+                    let id = self.draft.device_id.clone();
+                    self.copy_to_clipboard(&id);
+                }
             });
             ui.horizontal(|ui| {
                 ui.label("访问密码");
-                ui.add(egui::TextEdit::singleline(&mut self.draft.password).password(true));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.draft.password)
+                        .desired_width(180.0)
+                        .hint_text("留空 = 允许无密码访问"),
+                );
+                if !self.draft.password.is_empty() {
+                    if ui.button("📋 复制密码").clicked() {
+                        let password = self.draft.password.clone();
+                        self.copy_to_clipboard(&password);
+                        copied_password = true;
+                    }
+                }
                 if ui.button("重新生成 8 位随机密码").clicked() {
                     self.draft.password = generate_random_password();
                 }
             });
+            let mut passwordless = self.draft.password.is_empty();
+            if ui
+                .checkbox(
+                    &mut passwordless,
+                    "允许无密码访问（无需访问密码；任何能访问到本机的人都能直接连接）",
+                )
+                .changed()
+            {
+                self.draft.set_passwordless(passwordless);
+            }
+            if self.draft.password.is_empty() {
+                ui.colored_label(
+                    egui::Color32::from_rgb(245, 195, 100),
+                    "当前为无密码访问：保存并在受控主机模式下启用后，对方无需输入密码即可连接本机。",
+                );
+            } else {
+                ui.label("上方「访问密码」即对方连接本机时要填的密码：可直接选中复制，或点「复制密码」。修改后点「保存并应用」生效。");
+            }
         });
+        if copied_password {
+            self.notify("已复制访问密码到剪贴板", false);
+        }
         ui.add_space(6.0);
         ui.group(|ui| {
             ui.strong("多屏同显、剪贴板安全策略与音频");
@@ -1657,7 +1739,11 @@ impl DesktopApp {
                 self.cfg = self.draft.clone();
                 self.save_config();
                 self.start_services();
-                self.notify("设置已保存并生效", false);
+                if self.cfg.is_hosting_enabled() && self.cfg.is_passwordless() {
+                    self.notify("设置已保存并生效：已开启无密码访问", false);
+                } else {
+                    self.notify("设置已保存并生效", false);
+                }
             }
             if ui.button("放弃修改").clicked() {
                 self.draft = self.cfg.clone();

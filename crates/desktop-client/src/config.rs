@@ -202,6 +202,22 @@ impl AppConfig {
         format!("{}-ctl", self.device_id)
     }
 
+    /// True when this instance accepts connections without any password (empty access password).
+    /// The access password field is the single source of truth: clearing it opens access.
+    pub fn is_passwordless(&self) -> bool {
+        self.password.is_empty()
+    }
+
+    /// Switches between passwordless open access (`true`, clears the password) and password
+    /// protection (`false`, generates an 8-character password when none is set).
+    pub fn set_passwordless(&mut self, passwordless: bool) {
+        if passwordless {
+            self.password.clear();
+        } else if self.password.is_empty() {
+            self.password = generate_random_password();
+        }
+    }
+
     /// Password peers must present; `None` when this instance is explicitly left open (`""`).
     pub fn host_password(&self) -> Option<String> {
         (!self.password.is_empty()).then(|| self.password.clone())
@@ -385,6 +401,35 @@ mod tests {
 
         let cfg2 = AppConfig::default();
         assert_ne!(cfg.password, cfg2.password, "passwords must be randomly generated");
+    }
+
+    #[test]
+    fn empty_password_means_passwordless_access_and_survives_save_load() {
+        let mut cfg = AppConfig::default();
+        assert!(!cfg.is_passwordless());
+        cfg.set_passwordless(true);
+        assert!(cfg.password.is_empty());
+        assert!(cfg.is_passwordless());
+        assert!(cfg.host_password().is_none(), "empty password must disable the password check");
+        cfg.set_passwordless(false);
+        assert!(!cfg.is_passwordless());
+        assert_eq!(cfg.password.len(), 8);
+        assert!(cfg.host_password().is_some());
+
+        // An explicitly saved empty password must load back as passwordless, never regenerated.
+        let mut open = AppConfig::default();
+        open.set_passwordless(true);
+        let dir = std::env::temp_dir().join(format!(
+            "prismadesk-config-test-{}",
+            std::process::id()
+        ));
+        let path = dir.join("client.json");
+        let _ = std::fs::remove_dir_all(&dir);
+        save(&open, &path).expect("save open config");
+        let (loaded, _) = load_or_create_at(Some(&path));
+        assert!(loaded.password.is_empty());
+        assert!(loaded.host_password().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

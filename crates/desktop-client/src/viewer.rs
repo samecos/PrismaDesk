@@ -694,11 +694,11 @@ pub async fn connect(
             SessionConnectionState::Connected => break,
             SessionConnectionState::Failed | SessionConnectionState::Disconnected => {
                 session.disconnect();
-                return Err("对方拒绝了连接（密码错误或会话已结束）".into());
+                return Err("连接失败：对方拒绝了访问密码（请核对对方设备页显示的访问密码）或会话已结束".into());
             }
             _ if Instant::now() >= deadline => {
                 session.disconnect();
-                return Err("对方没有响应（可能未开启被连、地址不可达或密码不一致）".into());
+                return Err("连接失败：对方没有响应（请确认对方已开启「受控主机模式」且地址、端口可达）".into());
             }
             _ => tokio::time::sleep(Duration::from_millis(50)).await,
         }
@@ -786,6 +786,19 @@ pub fn build_callbacks(
 fn describe_error(raw: &str) -> String {
     if raw.contains("offline") {
         format!("对方不在线（{raw}）")
+    } else if raw.contains("handshake transcript authentication failed") {
+        "连接失败：访问密码不一致。请在「连接密码」填入对方设备页显示的访问密码（可直接复制）。"
+            .to_string()
+    } else if raw.contains("host identity public key mismatch") {
+        "连接失败：对方设备身份校验失败（对方可能刚重启或发现信息已过期，请稍后重试）。".to_string()
+    } else if raw.contains("handshake timed out")
+        || raw.contains("forward-secret LAN handshake failed")
+    {
+        "连接失败：对方没有响应。请确认对方已开启「受控主机模式」、与你在同一局域网，"
+            .to_string()
+            + "且防火墙允许 prismadesk-desktop 的 UDP 21120/21121 端口。"
+    } else if raw.contains("invalid access password") || raw.contains("Authentication rejected") {
+        "连接失败：对方拒绝了访问密码，请核对对方设备页显示的访问密码。".to_string()
     } else {
         format!("连接失败：{raw}")
     }

@@ -44,6 +44,10 @@ struct Args {
     #[arg(long)]
     password: Option<String>,
 
+    /// Allow passwordless access (empty access password) for this run.
+    #[arg(long)]
+    no_password: bool,
+
     /// Override the device id for this run.
     #[arg(long)]
     device_id: Option<String>,
@@ -116,6 +120,9 @@ impl Args {
         }
         if let Some(password) = &self.password {
             cfg.password = password.clone();
+        }
+        if self.no_password {
+            cfg.password.clear();
         }
         if let Some(device_id) = &self.device_id {
             cfg.device_id = device_id.clone();
@@ -226,5 +233,16 @@ mod tests {
         smoke.apply(&mut smoke_cfg);
         assert_eq!(smoke_cfg.role_mode, RoleMode::HostOrPeer);
         assert!(smoke_cfg.is_hosting_enabled());
+
+        let mut open_cfg = config::AppConfig::default();
+        let open = Args::parse_from([
+            "prismadesk-desktop",
+            "--enable-host",
+            "--no-password",
+        ]);
+        open.apply(&mut open_cfg);
+        assert!(open_cfg.is_hosting_enabled());
+        assert!(open_cfg.is_passwordless());
+        assert!(open_cfg.host_password().is_none());
     }
 }
