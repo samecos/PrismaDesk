@@ -184,7 +184,8 @@ mod imp {
     use parking_lot::Mutex;
     use prismadesk_proto::MouseButton;
     use tracing::warn;
-    use windows::Win32::Foundation::{BOOL, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+    use windows::Win32::Foundation::{HINSTANCE, HMODULE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+    use windows::core::BOOL;
     use windows::Win32::Graphics::Direct3D::Fxc::{D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCompile};
     use windows::Win32::Graphics::Direct3D::{
         D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0,
@@ -380,7 +381,7 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
             let hwnd = HWND(self.hwnd_raw as *mut c_void);
             if !hwnd.0.is_null() {
                 unsafe {
-                    let _ = PostMessageW(hwnd, WM_SAT_WAKE, WPARAM(0), LPARAM(0));
+                    let _ = PostMessageW(Some(hwnd), WM_SAT_WAKE, WPARAM(0), LPARAM(0));
                 }
             }
         }
@@ -475,7 +476,7 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
             let hwnd = HWND(self.hwnd_raw as *mut c_void);
             if !hwnd.0.is_null() {
                 unsafe {
-                    let _ = PostMessageW(hwnd, WM_SAT_SHUTDOWN, WPARAM(0), LPARAM(0));
+                    let _ = PostMessageW(Some(hwnd), WM_SAT_SHUTDOWN, WPARAM(0), LPARAM(0));
                 }
             }
             if let Some(join) = self.join.take() {
@@ -569,7 +570,7 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
                     D3D11CreateDevice(
                         None,
                         driver,
-                        None,
+                        HMODULE::default(),
                         D3D11_CREATE_DEVICE_BGRA_SUPPORT,
                         Some(&levels),
                         D3D11_SDK_VERSION,
@@ -1026,9 +1027,9 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
                 win_y,
                 outer_w,
                 outer_h,
-                HWND(ptr::null_mut()),
                 None,
-                hinstance,
+                None,
+                Some(hinstance),
                 Some(state_ptr.cast::<c_void>()),
             )
         } {
@@ -1092,7 +1093,7 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
                 break;
             }
 
-            while unsafe { PeekMessageW(&mut msg, HWND(ptr::null_mut()), 0, 0, PM_REMOVE).as_bool() } {
+            while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() } {
                 if msg.message == WM_SAT_SHUTDOWN {
                     break 'main_loop;
                 }
@@ -1237,7 +1238,7 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
                     SetWindowLongPtrW(hwnd, GWL_STYLE, fs_style as isize);
                     let _ = SetWindowPos(
                         hwnd,
-                        HWND(ptr::null_mut()),
+                        None,
                         mi.rcMonitor.left,
                         mi.rcMonitor.top,
                         mi.rcMonitor.right - mi.rcMonitor.left,
@@ -1252,7 +1253,7 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
                 let _ = SetWindowPlacement(hwnd, &state.saved_placement);
                 let _ = SetWindowPos(
                     hwnd,
-                    HWND(ptr::null_mut()),
+                    None,
                     0,
                     0,
                     0,
@@ -1282,7 +1283,7 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
         // Trigger immediate cursor refresh if the pointer is currently inside this window.
         unsafe {
             let _ = PostMessageW(
-                hwnd,
+                Some(hwnd),
                 WM_SETCURSOR,
                 WPARAM(hwnd.0 as usize),
                 LPARAM(HTCLIENT as isize),
@@ -1312,7 +1313,7 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
             };
             let mut bits: *mut c_void = ptr::null_mut();
             let hbm_color =
-                CreateDIBSection(HDC(ptr::null_mut()), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
+                CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
                     .ok()?;
             if hbm_color.0.is_null() || bits.is_null() {
                 return None;
@@ -1395,9 +1396,9 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
                 let hit_test = (lparam.0 & 0xFFFF) as u32;
                 if hit_test == HTCLIENT {
                     if st.cursor_visible {
-                        SetCursor(st.current_cursor);
+                        SetCursor(Some(st.current_cursor));
                     } else {
-                        SetCursor(HCURSOR(ptr::null_mut()));
+                        SetCursor(None);
                     }
                     return LRESULT(1);
                 }
@@ -1585,7 +1586,7 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
         let mut monitors: Vec<LocalMonitorRect> = Vec::new();
         unsafe {
             let _ = EnumDisplayMonitors(
-                HDC(ptr::null_mut()),
+                None,
                 None,
                 Some(enum_cb),
                 LPARAM((&mut monitors as *mut Vec<LocalMonitorRect>) as isize),

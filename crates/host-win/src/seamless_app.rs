@@ -722,7 +722,8 @@ mod windows_hwnd {
     use std::ffi::c_void;
 
     use prismadesk_proto::WindowBounds;
-    use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT, TRUE, WPARAM};
+    use windows::Win32::Foundation::{HWND, LPARAM, RECT, TRUE, WPARAM};
+    use windows::core::BOOL;
     use windows::Win32::UI::HiDpi::GetDpiForWindow;
     use windows::Win32::UI::WindowsAndMessaging::{
         EnumWindows, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetForegroundWindow,
@@ -824,7 +825,7 @@ mod windows_hwnd {
         let _ = unsafe {
             SetWindowPos(
                 hwnd,
-                HWND(std::ptr::null_mut()),
+                None,
                 bounds.x,
                 bounds.y,
                 bounds.width as i32,
@@ -853,6 +854,6 @@ mod windows_hwnd {
 
     pub fn close_window(window_id: u64) {
         let hwnd = HWND(window_id as usize as *mut c_void);
-        let _ = unsafe { PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)) };
+        let _ = unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
     }
 }

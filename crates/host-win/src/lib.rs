@@ -1888,9 +1888,9 @@ mod tests {
                 96,
                 220,
                 220,
-                HWND(std::ptr::null_mut()),
                 None,
-                hinst,
+                None,
+                Some(hinst.into()),
                 None,
             )
             .expect("create bright beacon window")
@@ -1902,7 +1902,7 @@ mod tests {
 
         // Paint bright cyan (B=255, G=200, R=40) into the beacon window
         let paint_beacon = |hwnd: HWND, color: u32| unsafe {
-            let hdc = GetDC(hwnd);
+            let hdc = GetDC(Some(hwnd));
             if !hdc.is_invalid() {
                 let brush = CreateSolidBrush(COLORREF(color));
                 let rc = windows::Win32::Foundation::RECT {
@@ -1913,7 +1913,7 @@ mod tests {
                 };
                 let _ = FillRect(hdc, &rc, brush);
                 let _ = DeleteObject(HGDIOBJ(brush.0));
-                let _ = ReleaseDC(hwnd, hdc);
+                let _ = ReleaseDC(Some(hwnd), hdc);
             }
         };
         paint_beacon(beacon_hwnd, 0x00FF_C828);
@@ -1938,7 +1938,7 @@ mod tests {
         for &(raw_hwnd, affinity) in &curtains {
             assert_ne!(raw_hwnd, 0);
             assert!(
-                unsafe { IsWindow(HWND(raw_hwnd as *mut _)).as_bool() },
+                unsafe { IsWindow(Some(HWND(raw_hwnd as *mut _))).as_bool() },
                 "curtain HWND must be a live Win32 window"
             );
             assert_eq!(
@@ -1963,21 +1963,21 @@ mod tests {
                     SWP_NOSIZE, SWP_NOZORDER, TranslateMessage,
                 };
                 let mut msg = MSG::default();
-                while PeekMessageW(&mut msg, HWND(std::ptr::null_mut()), 0, 0, PM_REMOVE).as_bool()
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool()
                 {
                     let _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);
                 }
                 let _ = SetWindowPos(
                     beacon_hwnd,
-                    HWND(std::ptr::null_mut()),
+                    None,
                     if toggle { 96 } else { 100 },
                     96,
                     0,
                     0,
                     SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
                 );
-                let _ = InvalidateRect(beacon_hwnd, None, false);
+                let _ = InvalidateRect(Some(beacon_hwnd), None, false);
                 let _ = UpdateWindow(beacon_hwnd);
             }
             paint_beacon(
@@ -2021,7 +2021,7 @@ mod tests {
 
         for raw_hwnd in recorded_hwnds {
             assert!(
-                !unsafe { IsWindow(HWND(raw_hwnd as *mut _)).as_bool() },
+                !unsafe { IsWindow(Some(HWND(raw_hwnd as *mut _))).as_bool() },
                 "dropping PrivacyCurtainController must destroy every curtain HWND"
             );
         }

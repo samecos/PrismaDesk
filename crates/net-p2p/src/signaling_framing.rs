@@ -1,8 +1,7 @@
 use bytes::BytesMut;
-use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce, aead::AeadInPlace};
+use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce, aead::AeadInOut};
 use hkdf::Hkdf;
-use rand::RngCore;
-use rand::rngs::OsRng;
+use rand::Rng;
 use sha2::Sha256;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -83,7 +82,7 @@ pub async fn write_encrypted_signaling_frame<W: AsyncWrite + Unpin>(
     }
     let aead = derive_signaling_cipher(psk)?;
     let mut nonce_raw = [0u8; SIGNALING_NONCE_LEN];
-    OsRng.fill_bytes(&mut nonce_raw);
+    rand::rng().fill_bytes(&mut nonce_raw);
     let nonce = Nonce::from(nonce_raw);
 
     let inner_len = SIGNALING_NONCE_LEN + payload.len() + SIGNALING_TAG_LEN;
@@ -98,7 +97,7 @@ pub async fn write_encrypted_signaling_frame<W: AsyncWrite + Unpin>(
     frame.extend_from_slice(&payload);
 
     let tag = aead
-        .encrypt_in_place_detached(&nonce, &aad, &mut frame[ct_offset..])
+        .encrypt_inout_detached(&nonce, &aad, (&mut frame[ct_offset..]).into())
         .map_err(|_| NetError::Crypto("signaling frame AEAD encrypt failed".into()))?;
     frame.extend_from_slice(&tag);
 
@@ -136,11 +135,13 @@ pub async fn read_maybe_encrypted_signaling_frame_with_flag<R: AsyncRead + Unpin
         aad[..4].copy_from_slice(&ENCRYPTED_SIGNALING_MAGIC.to_be_bytes());
         aad[4..8].copy_from_slice(&(inner_len as u32).to_be_bytes());
 
-        let nonce = Nonce::from_slice(&raw[..SIGNALING_NONCE_LEN]);
+        let nonce = Nonce::try_from(&raw[..SIGNALING_NONCE_LEN])
+            .map_err(|_| NetError::Crypto("invalid signaling nonce length".into()))?;
         let tag_start = inner_len - SIGNALING_TAG_LEN;
-        let tag = chacha20poly1305::Tag::from_slice(&raw[tag_start..]);
+        let tag = chacha20poly1305::Tag::try_from(&raw[tag_start..])
+            .map_err(|_| NetError::Crypto("invalid signaling tag length".into()))?;
         let mut ct_buf = BytesMut::from(&raw[SIGNALING_NONCE_LEN..tag_start]);
-        aead.decrypt_in_place_detached(nonce, &aad, &mut ct_buf, tag)
+        aead.decrypt_inout_detached(&nonce, &aad, (&mut ct_buf[..]).into(), &tag)
             .map_err(|_| NetError::Crypto("encrypted signaling frame AEAD auth failed".into()))?;
 
         let msg = decode_bincode(&ct_buf)?;

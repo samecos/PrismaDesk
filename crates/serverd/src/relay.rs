@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 use bytes::{Bytes, BytesMut};
 use dashmap::DashMap;
 use parking_lot::RwLock;
-use rand::Rng;
+use rand::RngExt;
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
@@ -309,7 +309,7 @@ impl RelayManager {
     /// Pre-allocates a relay ticket with an explicit lifetime.
     pub fn allocate_with_ttl(&self, session_id: u64, ttl: Duration) -> RelayAllocation {
         let mut auth_token = [0u8; 16];
-        rand::thread_rng().fill(&mut auth_token);
+        rand::rng().fill(&mut auth_token);
         let session = Arc::new(RelaySession::new(session_id, auth_token, ttl));
         self.sessions.insert(session_id, session);
 

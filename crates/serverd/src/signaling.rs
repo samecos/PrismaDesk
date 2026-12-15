@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use dashmap::DashMap;
-use rand::Rng;
+use rand::RngExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, info, warn};
@@ -752,8 +752,8 @@ async fn handle_message(
 
             // Scope the RNG so `ThreadRng` (which is `!Send`) never crosses an await point.
             let (session_id, punch_token) = {
-                let mut rng = rand::thread_rng();
-                (rng.r#gen::<u64>() | 1, rng.r#gen::<u64>() | 1)
+                let mut rng = rand::rng();
+                (rng.random::<u64>() | 1, rng.random::<u64>() | 1)
             };
 
             let relay_ticket: Option<RelayAllocation> =
@@ -818,7 +818,7 @@ async fn handle_message(
                 )));
             }
 
-            let request_id = rand::thread_rng().r#gen::<u64>() | 1;
+            let request_id = rand::rng().random::<u64>() | 1;
             registry.add_pending_wake(PendingWake {
                 request_id,
                 requester_id: registered.clone(),

@@ -2,7 +2,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket as StdUdpSocket
 use std::time::Duration;
 
 use bytes::BytesMut;
-use rand::{Rng, RngCore};
+use rand::{Rng, RngExt};
 use tokio::net::UdpSocket;
 use tokio::time::timeout;
 
@@ -78,7 +78,7 @@ pub async fn probe_nat_pmp_gateway(
     let _ = sock.send_to(&udp_map_req, gateway_addr).await;
 
     let mut pcp_nonce = [0u8; 12];
-    rand::thread_rng().fill_bytes(&mut pcp_nonce);
+    rand::rng().fill_bytes(&mut pcp_nonce);
     let mut sent_pcp_fallback = false;
 
     let mut ext_ip: Option<IpAddr> = None;
@@ -265,8 +265,8 @@ pub async fn probe_nat_and_reflexive_candidates(
     let mut candidates = discover_local_interface_candidates(local_port);
 
     let (tx1, tx2): (u64, u64) = {
-        let mut rng = rand::thread_rng();
-        (rng.r#gen(), rng.r#gen())
+        let mut rng = rand::rng();
+        (rng.random(), rng.random())
     };
 
     let pkt1 = encode_stun_datagram(&StunProbeMessage::BindingRequest {

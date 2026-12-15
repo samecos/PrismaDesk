@@ -4,9 +4,7 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use prismadesk_net::{
-    read_maybe_encrypted_signaling_frame, write_signaling_frame, write_signaling_frame_auto,
-};
+use prismadesk_net::{read_maybe_encrypted_signaling_frame, write_signaling_frame_auto};
 use prismadesk_proto::{
     DeviceRole, EndpointCandidate, NatType, SignalingMessage, TransportTier,
 };

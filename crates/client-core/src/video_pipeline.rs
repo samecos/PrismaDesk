@@ -239,7 +239,10 @@ impl MultiTrackVideoDemuxer {
             tracks: BTreeMap::new(),
             nack_timeout: Duration::from_millis(12),
             rfi_timeout: Duration::from_millis(45),
-            dual_pair_timeout: Duration::from_millis(35),
+            // Dual-NV12 substreams arrive one after another; a large 4:4:4 keyframe can span
+            // 200+ FEC shards per substream, so allow enough time for both halves to finish
+            // assembling even on unoptimised debug builds or a busy CPU.
+            dual_pair_timeout: Duration::from_millis(250),
             frames_delivered: 0,
             fec_recovered_frames: 0,
             nacks_sent: 0,

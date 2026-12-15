@@ -4,7 +4,7 @@
 use std::ptr;
 use std::sync::OnceLock;
 
-use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
+use windows::Win32::Foundation::{HMODULE, RPC_E_CHANGED_MODE};
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0,
     D3D_FEATURE_LEVEL_11_1,
@@ -82,7 +82,7 @@ fn device_manager_with(driver: D3D_DRIVER_TYPE) -> Result<DeviceManager, String>
         D3D11CreateDevice(
             None,
             driver,
-            None,
+            HMODULE::default(),
             D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
             Some(&levels),
             D3D11_SDK_VERSION,

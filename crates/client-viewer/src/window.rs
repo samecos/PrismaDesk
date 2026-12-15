@@ -320,7 +320,7 @@ impl WindowState {
             if pressed {
                 // Keep receiving moves while a button is held, and take keyboard focus.
                 SetCapture(hwnd);
-                let _ = SetFocus(hwnd);
+                let _ = SetFocus(Some(hwnd));
             } else if self.tracker.buttons == 0 {
                 let _ = ReleaseCapture();
             }
@@ -474,7 +474,7 @@ impl ViewerWindow {
                 outer_height,
                 None,
                 None,
-                hmodule,
+                Some(hinstance),
                 Some(state_ptr as *const c_void),
             )
             .context("CreateWindowExW")?;
@@ -511,7 +511,7 @@ impl ViewerWindow {
     pub fn set_frame(&mut self, frame: DecodedFrame) {
         self.state.frame = Some(frame);
         unsafe {
-            let _ = InvalidateRect(self.hwnd, None, false);
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
             let _ = UpdateWindow(self.hwnd);
         }
     }

@@ -1,6 +1,6 @@
 import 'dart:io';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../main.dart';
 import '../models/prisma_models.dart';
@@ -257,22 +257,22 @@ class _SeamlessAnchoredWindowSurface extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     // Compute exact parent-anchored screen coordinates for transient #32768 popups & dialogs
-    double left = view.meta.bounds.x.toDouble().clamp(12, 520);
-    double top = view.meta.bounds.y.toDouble().clamp(12, 260);
+    double left = view.meta.bounds.x.toDouble().clamp(12.0, 520.0).toDouble();
+    double top = view.meta.bounds.y.toDouble().clamp(12.0, 260.0).toDouble();
     if (view.hasResolvedOwner) {
       final owner = allWindows
           .where((w) => w.meta.windowId == view.meta.ownerWindowId)
           .firstOrNull;
       if (owner != null) {
-        left = owner.meta.bounds.x.toDouble().clamp(12, 520) +
+        left = owner.meta.bounds.x.toDouble().clamp(12.0, 520.0).toDouble() +
             view.parentAnchorOffsetX;
-        top = owner.meta.bounds.y.toDouble().clamp(12, 260) +
+        top = owner.meta.bounds.y.toDouble().clamp(12.0, 260.0).toDouble() +
             view.parentAnchorOffsetY;
       }
     }
 
-    final width = view.meta.bounds.width.toDouble().clamp(180, 560);
-    final height = view.meta.bounds.height.toDouble().clamp(140, 340);
+    final width = view.meta.bounds.width.toDouble().clamp(180.0, 560.0).toDouble();
+    final height = view.meta.bounds.height.toDouble().clamp(140.0, 340.0).toDouble();
 
     return Positioned(
       left: left,

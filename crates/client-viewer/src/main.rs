@@ -16,6 +16,10 @@
 //! Scope: one display, video plus mouse and keyboard forwarding. No cursor overlay, no audio,
 //! no IME text. Ctrl+Shift+Q (or the close button) quits; every other key goes to the host.
 
+// This helper binary is only an entry-point wrapper; allow items that are only reached
+// through `main` (which test builds and some IDE analyses do not treat as a live root).
+#![allow(dead_code)]
+
 #[cfg_attr(not(windows), allow(dead_code))]
 mod decoder;
 #[cfg(windows)]

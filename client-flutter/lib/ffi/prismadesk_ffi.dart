@@ -131,64 +131,64 @@ class PrismaDeskFfi {
   })  : _lib = lib,
         _handle = handle {
     if (!isMockMode && _lib != null) {
-      _destroy = _lib!.lookupFunction<_DestroyNative, _DestroyDart>(
+      _destroy = _lib.lookupFunction<_DestroyNative, _DestroyDart>(
         'prismadesk_client_destroy',
       );
-      _freeString = _lib!.lookupFunction<_FreeStrNative, _FreeStrDart>(
+      _freeString = _lib.lookupFunction<_FreeStrNative, _FreeStrDart>(
         'prismadesk_client_free_string',
       );
-      _configureCluster = _lib!.lookupFunction<_HandleStrNative, _HandleStrDart>(
+      _configureCluster = _lib.lookupFunction<_HandleStrNative, _HandleStrDart>(
         'prismadesk_client_configure_cluster',
       );
       _probeNatJson =
-          _lib!.lookupFunction<_HandleOnlyStrNative, _HandleOnlyStrDart>(
+          _lib.lookupFunction<_HandleOnlyStrNative, _HandleOnlyStrDart>(
         'prismadesk_client_probe_nat_json',
       );
-      _connectJson = _lib!.lookupFunction<_HandleStrNative, _HandleStrDart>(
+      _connectJson = _lib.lookupFunction<_HandleStrNative, _HandleStrDart>(
         'prismadesk_client_connect_json',
       );
       _disconnect =
-          _lib!.lookupFunction<_HandleOnlyIntNative, _HandleOnlyIntDart>(
+          _lib.lookupFunction<_HandleOnlyIntNative, _HandleOnlyIntDart>(
         'prismadesk_client_disconnect',
       );
-      _triggerWakeJson = _lib!.lookupFunction<_HandleStrNative, _HandleStrDart>(
+      _triggerWakeJson = _lib.lookupFunction<_HandleStrNative, _HandleStrDart>(
         'prismadesk_client_trigger_wake_json',
       );
       _sendPowerAction =
-          _lib!.lookupFunction<_SendPowerNative, _SendPowerDart>(
+          _lib.lookupFunction<_SendPowerNative, _SendPowerDart>(
         'prismadesk_client_send_power_action',
       );
-      _sendPointer = _lib!.lookupFunction<_SendPointerNative, _SendPointerDart>(
+      _sendPointer = _lib.lookupFunction<_SendPointerNative, _SendPointerDart>(
         'prismadesk_client_send_pointer',
       );
-      _sendKey = _lib!.lookupFunction<_SendKeyNative, _SendKeyDart>(
+      _sendKey = _lib.lookupFunction<_SendKeyNative, _SendKeyDart>(
         'prismadesk_client_send_key',
       );
       _sendTouchPen =
-          _lib!.lookupFunction<_SendTouchPenNative, _SendTouchPenDart>(
+          _lib.lookupFunction<_SendTouchPenNative, _SendTouchPenDart>(
         'prismadesk_client_send_touch_pen',
       );
-      _sendUnicode = _lib!.lookupFunction<_HandleStrNative, _HandleStrDart>(
+      _sendUnicode = _lib.lookupFunction<_HandleStrNative, _HandleStrDart>(
         'prismadesk_client_send_unicode',
       );
       _virtualDisplayJson =
-          _lib!.lookupFunction<_HandleStrNative, _HandleStrDart>(
+          _lib.lookupFunction<_HandleStrNative, _HandleStrDart>(
         'prismadesk_client_virtual_display_json',
       );
       _seamlessCommandJson =
-          _lib!.lookupFunction<_HandleStrNative, _HandleStrDart>(
+          _lib.lookupFunction<_HandleStrNative, _HandleStrDart>(
         'prismadesk_client_seamless_command_json',
       );
       _getSeamlessWindowsJson =
-          _lib!.lookupFunction<_HandleOnlyStrNative, _HandleOnlyStrDart>(
+          _lib.lookupFunction<_HandleOnlyStrNative, _HandleOnlyStrDart>(
         'prismadesk_client_get_seamless_windows_json',
       );
       _getStatsJson =
-          _lib!.lookupFunction<_HandleOnlyStrNative, _HandleOnlyStrDart>(
+          _lib.lookupFunction<_HandleOnlyStrNative, _HandleOnlyStrDart>(
         'prismadesk_client_get_stats_json',
       );
       _pollUiEventJson =
-          _lib!.lookupFunction<_HandleOnlyStrNative, _HandleOnlyStrDart>(
+          _lib.lookupFunction<_HandleOnlyStrNative, _HandleOnlyStrDart>(
         'prismadesk_client_poll_ui_event_json',
       );
     }

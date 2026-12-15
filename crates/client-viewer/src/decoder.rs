@@ -5,7 +5,8 @@
 //! `ffmpeg`'s stdout into decoded frames. Encoded frames are never dropped, so the HEVC
 //! reference chain stays intact; when the decoder is slower than the network the queue (and the
 //! latency) grows, which the stats line reports as `queued`.
-
+#![allow(dead_code)]
+ 
 use std::io::{Read, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};

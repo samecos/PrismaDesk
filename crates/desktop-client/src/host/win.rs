@@ -36,7 +36,8 @@ use prismadesk_proto::{
     InputEvent, VideoCodec, VirtualDisplayCommand,
 };
 use tracing::{info, warn};
-use windows::Win32::Foundation::{BOOL, LPARAM, RECT};
+use windows::Win32::Foundation::{LPARAM, RECT};
+use windows::core::BOOL;
 use windows::Win32::Graphics::Gdi::{
     DEVMODEW, ENUM_CURRENT_SETTINGS, ENUM_DISPLAY_SETTINGS_FLAGS, EnumDisplayMonitors,
     EnumDisplaySettingsExW, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
@@ -912,7 +913,7 @@ fn enumerate_physical_gdi_monitors() -> Vec<RawEnumMonitor> {
     let mut monitors: Vec<RawEnumMonitor> = Vec::new();
     unsafe {
         let _ = EnumDisplayMonitors(
-            HDC(ptr::null_mut()),
+            None,
             None,
             Some(enum_monitor_cb),
             LPARAM(&mut monitors as *mut Vec<RawEnumMonitor> as isize),

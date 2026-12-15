@@ -839,8 +839,8 @@ mod windows_power {
                 })
             }
             HostPowerCommand::Sleep => {
-                let ok = unsafe { SetSuspendState(false, false, false) };
-                if !bool::from(ok) {
+                let ok = unsafe { SetSuspendState(0, 0, 0) };
+                if ok == 0 {
                     return Err(InputPowerError::PowerCommandFailed {
                         command: "Sleep".into(),
                         reason: "SetSuspendState(false) returned false".into(),
@@ -849,8 +849,8 @@ mod windows_power {
                 Ok(())
             }
             HostPowerCommand::Hibernate => {
-                let ok = unsafe { SetSuspendState(true, false, false) };
-                if !bool::from(ok) {
+                let ok = unsafe { SetSuspendState(1, 0, 0) };
+                if ok == 0 {
                     return Err(InputPowerError::PowerCommandFailed {
                         command: "Hibernate".into(),
                         reason: "SetSuspendState(true) returned false".into(),

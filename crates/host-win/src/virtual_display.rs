@@ -704,7 +704,6 @@ impl VirtualDisplayController {
 #[cfg(windows)]
 pub mod win32_modes {
     use tracing::{debug, info};
-    use windows::Win32::Foundation::HWND;
     use windows::Win32::Graphics::Gdi::{
         CDS_FULLSCREEN, CDS_TEST, ChangeDisplaySettingsExW, DEVMODEW, DISP_CHANGE_SUCCESSFUL,
         DISPLAY_DEVICE_ATTACHED_TO_DESKTOP, DISPLAY_DEVICEW, DM_BITSPERPEL, DM_DISPLAYFREQUENCY,
@@ -726,7 +725,7 @@ pub mod win32_modes {
             if !ok {
                 break;
             }
-            if (dd.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) != 0 {
+            if (dd.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP).0 != 0 {
                 let end = dd
                     .DeviceName
                     .iter()
@@ -851,7 +850,7 @@ pub mod win32_modes {
             ChangeDisplaySettingsExW(
                 PCWSTR(wide.as_ptr()),
                 Some(dm),
-                HWND(std::ptr::null_mut()),
+                None,
                 CDS_TEST,
                 None,
             )
@@ -868,7 +867,7 @@ pub mod win32_modes {
             ChangeDisplaySettingsExW(
                 PCWSTR(wide.as_ptr()),
                 Some(dm),
-                HWND(std::ptr::null_mut()),
+                None,
                 CDS_FULLSCREEN,
                 None,
             )

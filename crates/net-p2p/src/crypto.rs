@@ -4,12 +4,11 @@ use std::time::Duration;
 use bytes::{Bytes, BytesMut};
 use chacha20poly1305::{
     ChaCha20Poly1305, KeyInit, Nonce,
-    aead::{AeadInPlace, Payload},
+    aead::{AeadInOut, Payload},
 };
 use hkdf::Hkdf;
 use parking_lot::Mutex;
-use rand::RngCore;
-use rand::rngs::OsRng;
+use rand::Rng;
 use sha2::{Digest, Sha256};
 use tokio::net::UdpSocket;
 use x25519_dalek::{PublicKey, StaticSecret};
@@ -110,7 +109,7 @@ pub struct DeviceIdentity {
 
 impl DeviceIdentity {
     pub fn generate() -> Self {
-        let secret = StaticSecret::random_from_rng(OsRng);
+        let secret = StaticSecret::random_from_rng(&mut rand::rng());
         let public = PublicKey::from(&secret);
         Self { secret, public }
     }
@@ -358,7 +357,7 @@ impl SessionCipher {
 
         let tag = self
             .tx_aead
-            .encrypt_in_place_detached(&nonce, &aad, &mut out[body_offset..])
+            .encrypt_inout_detached(&nonce, &aad, (&mut out[body_offset..]).into())
             .map_err(|_| NetError::Crypto("AEAD seal failed".into()))?;
         out.extend_from_slice(&tag);
         Ok(out.freeze())
@@ -384,9 +383,10 @@ impl SessionCipher {
         let cipher_and_tag = &datagram[WireHeader::LEN..];
         let ct_len = cipher_and_tag.len() - Self::TAG_LEN;
         let mut buf = BytesMut::from(&cipher_and_tag[..ct_len]);
-        let tag = chacha20poly1305::Tag::from_slice(&cipher_and_tag[ct_len..]);
+        let tag = chacha20poly1305::Tag::try_from(&cipher_and_tag[ct_len..])
+            .map_err(|_| NetError::Crypto("AEAD tag length mismatch".into()))?;
         self.rx_aead
-            .decrypt_in_place_detached(&nonce, aad, &mut buf, tag)
+            .decrypt_inout_detached(&nonce, aad, (&mut buf[..]).into(), &tag)
             .map_err(|_| NetError::Crypto("AEAD authentication failed".into()))?;
 
         if !self.replay.lock().check_and_accept(header.packet_seq) {
@@ -490,7 +490,7 @@ pub fn respond_host_ephemeral_handshake_datagram(
     let host_eph = DeviceIdentity::generate();
     let ecdh_shared = host_eph.try_diffie_hellman(&client_ephemeral_pubkey)?;
     let mut host_nonce = [0u8; 16];
-    OsRng.fill_bytes(&mut host_nonce);
+    rand::rng().fill_bytes(&mut host_nonce);
 
     let host_eph_pub = host_eph.public_bytes();
     let host_id_pub = host_identity.public_bytes();
@@ -538,7 +538,7 @@ pub async fn perform_client_ephemeral_handshake(
     let client_eph = DeviceIdentity::generate();
     let client_eph_pub = client_eph.public_bytes();
     let mut client_nonce = [0u8; 16];
-    OsRng.fill_bytes(&mut client_nonce);
+    rand::rng().fill_bytes(&mut client_nonce);
 
     let hello = HandshakeMessage::ClientHello {
         session_id,

@@ -22,6 +22,8 @@ prismadesk-net = { path = "crates/net-p2p" }
 
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+# NOTE: bincode 3.0.0 on crates.io is an unmaintained tombstone release (compile_error! only);
+# 2.0.1 is the latest usable release.
 bincode = { version = "2.0", features = ["serde"] }
 bytes = { version = "1.9", features = ["serde"] }
 thiserror = "2.0"
@@ -29,13 +31,13 @@ anyhow = "1.0"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 tokio = { version = "1.43", features = ["full"] }
-chacha20poly1305 = "0.10"
-x25519-dalek = { version = "2.0", features = ["static_secrets"] }
-sha2 = "0.10"
-hkdf = "0.12"
-rand = "0.8"
+chacha20poly1305 = "0.11"
+x25519-dalek = { version = "3.0", features = ["static_secrets"] }
+sha2 = "0.11"
+hkdf = "0.13"
+rand = "0.10"
 crc32fast = "1.4"
 clap = { version = "4.5", features = ["derive", "env"] }
-socket2 = { version = "0.5", features = ["all"] }
-parking_lot = "0.12"
+socket2 = { version = "0.6", features = ["all"] }
+parking_lot = "0.13"
 dashmap = "6.1"

@@ -375,13 +375,12 @@ impl SharedGrabberContext {
 #[cfg(windows)]
 mod win_hook {
     use super::*;
-    use std::ptr;
     use std::sync::{OnceLock, mpsc};
     use std::thread::JoinHandle;
     use std::time::Duration;
 
     use tracing::warn;
-    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::Threading::GetCurrentThreadId;
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -418,7 +417,7 @@ mod win_hook {
                         let mut dummy = MSG::default();
                         let _ = PeekMessageW(
                             &mut dummy,
-                            HWND(ptr::null_mut()),
+                            None,
                             WM_USER,
                             WM_USER,
                             PM_NOREMOVE,
@@ -427,7 +426,7 @@ mod win_hook {
 
                     let hmod = unsafe { GetModuleHandleW(None).unwrap_or_default() };
                     let hhook: HHOOK = match unsafe {
-                        SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), hmod, 0)
+                        SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), Some(hmod.into()), 0)
                     } {
                         Ok(h) if !h.0.is_null() => h,
                         Ok(_) => {
@@ -446,7 +445,7 @@ mod win_hook {
 
                     let mut msg = MSG::default();
                     unsafe {
-                        while GetMessageW(&mut msg, HWND(ptr::null_mut()), 0, 0).0 > 0 {}
+                        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {}
                         if let Err(e) = UnhookWindowsHookEx(hhook) {
                             warn!(%e, "UnhookWindowsHookEx(WH_KEYBOARD_LL) failed");
                         }

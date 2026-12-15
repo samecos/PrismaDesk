@@ -268,7 +268,8 @@ mod win32_impl {
 
     use parking_lot::Mutex;
     use tracing::{debug, info, warn};
-    use windows::Win32::Foundation::{BOOL, COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
+    use windows::core::BOOL;
+    use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows::Win32::Graphics::Gdi::{
         BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, EnumDisplayMonitors, FillRect,
         GetMonitorInfoW, HBRUSH, HDC, HGDIOBJ, HMONITOR, MONITORINFO, PAINTSTRUCT,
@@ -460,7 +461,7 @@ mod win32_impl {
                         let orig = vol.GetMute().map(bool::from).unwrap_or(false);
                         self.saved_original_mute = Some(orig);
                     }
-                    match vol.SetMute(BOOL::from(true), std::ptr::null()) {
+                    match vol.SetMute(true, std::ptr::null()) {
                         Ok(()) => {
                             self.currently_muted_by_us = true;
                             info!("muted local physical speakers for Privacy Mode");
@@ -484,7 +485,7 @@ mod win32_impl {
                 && let Some(vol) = Self::open_endpoint_volume()
             {
                 unsafe {
-                    if let Err(err) = vol.SetMute(BOOL::from(false), std::ptr::null()) {
+                    if let Err(err) = vol.SetMute(false, std::ptr::null()) {
                         warn!("failed to restore local speaker mute state: {err}");
                     } else {
                         info!("restored local physical speakers to unmuted state");
@@ -553,7 +554,7 @@ mod win32_impl {
             let valid_curtains = self
                 .curtain_hwnds
                 .iter()
-                .filter(|&&h| unsafe { IsWindow(h).as_bool() })
+                .filter(|&&h| unsafe { IsWindow(Some(h)).as_bool() })
                 .count() as u32;
             let hooks_active = self.kb_hook.is_some()
                 && self.mouse_hook.is_some()
@@ -569,7 +570,7 @@ mod win32_impl {
         fn query_curtains(&self) -> Vec<(isize, u32)> {
             let mut out = Vec::with_capacity(self.curtain_hwnds.len());
             for &hwnd in &self.curtain_hwnds {
-                if unsafe { IsWindow(hwnd).as_bool() } {
+                if unsafe { IsWindow(Some(hwnd)).as_bool() } {
                     let mut affinity = 0u32;
                     let _ = unsafe { GetWindowDisplayAffinity(hwnd, &mut affinity) };
                     out.push((hwnd.0 as isize, affinity));
@@ -602,9 +603,9 @@ mod win32_impl {
                         rect.top,
                         width,
                         height,
-                        HWND(std::ptr::null_mut()),
                         None,
-                        hinstance,
+                        None,
+                        Some(hinstance.into()),
                         None,
                     )
                 };
@@ -649,7 +650,7 @@ mod win32_impl {
                     let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                     let _ = SetWindowPos(
                         hwnd,
-                        HWND_TOPMOST,
+                        Some(HWND_TOPMOST),
                         rect.left,
                         rect.top,
                         width,
@@ -673,7 +674,7 @@ mod win32_impl {
         fn destroy_curtain_windows(&mut self) {
             for hwnd in self.curtain_hwnds.drain(..) {
                 unsafe {
-                    if IsWindow(hwnd).as_bool() {
+                    if IsWindow(Some(hwnd)).as_bool() {
                         let _ = DestroyWindow(hwnd);
                     }
                 }
@@ -686,14 +687,14 @@ mod win32_impl {
 
             let hmod = unsafe { GetModuleHandleW(None).unwrap_or_default() };
             if self.kb_hook.is_none() {
-                match unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), hmod, 0) }
+                match unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), Some(hmod.into()), 0) }
                 {
                     Ok(h) => self.kb_hook = Some(h),
                     Err(err) => warn!("SetWindowsHookExW(WH_KEYBOARD_LL) failed: {err}"),
                 }
             }
             if self.mouse_hook.is_none() {
-                match unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(ll_mouse_proc), hmod, 0) } {
+                match unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(ll_mouse_proc), Some(hmod.into()), 0) } {
                     Ok(h) => self.mouse_hook = Some(h),
                     Err(err) => warn!("SetWindowsHookExW(WH_MOUSE_LL) failed: {err}"),
                 }
@@ -860,7 +861,7 @@ mod win32_impl {
         let mut rects: Vec<RECT> = Vec::new();
         unsafe {
             let _ = EnumDisplayMonitors(
-                HDC(std::ptr::null_mut()),
+                None,
                 None,
                 Some(enum_proc),
                 LPARAM(&mut rects as *mut Vec<RECT> as isize),
@@ -884,7 +885,7 @@ mod win32_impl {
         unsafe {
             let _ = PeekMessageW(
                 &mut msg,
-                HWND(std::ptr::null_mut()),
+                None,
                 WM_USER,
                 WM_USER,
                 PM_NOREMOVE,
@@ -928,7 +929,7 @@ mod win32_impl {
                 }
             }
 
-            let ret = unsafe { GetMessageW(&mut msg, HWND(std::ptr::null_mut()), 0, 0) };
+            let ret = unsafe { GetMessageW(&mut msg, None, 0, 0) };
             if ret.0 <= 0 {
                 break;
             }

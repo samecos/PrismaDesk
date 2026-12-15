@@ -389,7 +389,7 @@ pub mod windows_dxgi {
     };
     use tracing::{debug, info, warn};
     use windows::Graphics::Capture::GraphicsCaptureSession;
-    use windows::Win32::Foundation::{LUID, POINT, RECT};
+    use windows::Win32::Foundation::{HMODULE, LUID, POINT, RECT};
     use windows::Win32::Graphics::Direct3D::{
         D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
     };
@@ -412,7 +412,7 @@ pub mod windows_dxgi {
     use windows::Win32::Graphics::Gdi::{
         BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DEVMODEW, DIB_RGB_COLORS,
         DeleteDC, DeleteObject, ENUM_CURRENT_SETTINGS, ENUM_DISPLAY_SETTINGS_FLAGS,
-        EnumDisplaySettingsExW, GetDIBits, GetObjectW, HDC, HGDIOBJ, HMONITOR,
+        EnumDisplaySettingsExW, GetDIBits, GetObjectW, HGDIOBJ, HMONITOR,
         MONITOR_DEFAULTTONEAREST, MonitorFromRect,
     };
     use windows::Win32::UI::HiDpi::{
@@ -475,7 +475,7 @@ pub mod windows_dxgi {
                 let width = bm.bmWidth as u32;
                 let rows = bm.bmHeight as u32;
                 // A null HDC means "compatible with the current screen".
-                let hdc = CreateCompatibleDC(HDC(std::ptr::null_mut()));
+                let hdc = CreateCompatibleDC(None);
                 if !hdc.is_invalid() {
                     let mut bmi = BITMAPINFO::default();
                     bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
@@ -698,7 +698,7 @@ pub mod windows_dxgi {
                 D3D11CreateDevice(
                     &adapter,
                     D3D_DRIVER_TYPE_UNKNOWN,
-                    None,
+                    HMODULE::default(),
                     D3D11_CREATE_DEVICE_BGRA_SUPPORT,
                     Some(&feature_levels),
                     D3D11_SDK_VERSION,
@@ -1117,7 +1117,7 @@ pub mod windows_dxgi {
                                 D3D11CreateDevice(
                                     &adapter,
                                     D3D_DRIVER_TYPE_UNKNOWN,
-                                    None,
+                                    HMODULE::default(),
                                     D3D11_CREATE_DEVICE_BGRA_SUPPORT,
                                     Some(&feature_levels),
                                     D3D11_SDK_VERSION,

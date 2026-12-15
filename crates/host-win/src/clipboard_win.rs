@@ -1016,7 +1016,7 @@ mod win32_clip {
                 .map_err(|e| ClipboardError::Platform(format!("GlobalAlloc: {e}")))?;
             let ptr = GlobalLock(hglobal);
             if ptr.is_null() {
-                let _ = GlobalFree(hglobal);
+                let _ = GlobalFree(Some(hglobal));
                 return Err(ClipboardError::Platform("GlobalLock returned null".into()));
             }
             if !bytes.is_empty() {
@@ -1024,8 +1024,8 @@ mod win32_clip {
             }
             let _ = GlobalUnlock(hglobal);
 
-            if let Err(err) = SetClipboardData(format, HANDLE(hglobal.0)) {
-                let _ = GlobalFree(hglobal);
+            if let Err(err) = SetClipboardData(format, Some(HANDLE(hglobal.0))) {
+                let _ = GlobalFree(Some(hglobal));
                 return Err(ClipboardError::Platform(format!(
                     "SetClipboardData(fmt={format}): {err}"
                 )));

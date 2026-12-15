@@ -33,7 +33,8 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
 use windows::Win32::Media::MediaFoundation::MFCreateDXGISurfaceBuffer;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
-use windows::core::{IUnknown, Interface, VARIANT};
+use windows::Win32::System::Variant::VARIANT;
+use windows::core::{IUnknown, Interface};
 
 use super::backend::{EncodedFrame, format_tag};
 use crate::annexb::{
