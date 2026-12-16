@@ -15,16 +15,23 @@
 //!
 //! Scope: one display, video plus mouse and keyboard forwarding. No cursor overlay, no audio,
 //! no IME text. Ctrl+Shift+Q (or the close button) quits; every other key goes to the host.
+//!
+//! This is a Windows-only helper binary (`prismadesk-viewer`). On other platforms `main`
+//! prints an error and exits; use `prismadesk-desktop` on macOS. `--secs` and `--snapshot`
+//! exist for automated smoke tests.
 
 // This helper binary is only an entry-point wrapper; allow items that are only reached
 // through `main` (which test builds and some IDE analyses do not treat as a live root).
 #![allow(dead_code)]
 
+/// FFmpeg subprocess decoder and decoded-frame handoff used by the viewer.
 #[cfg_attr(not(windows), allow(dead_code))]
 mod decoder;
+/// Win32 GDI window, frame painting and input forwarding (Windows only).
 #[cfg(windows)]
 mod window;
 
+/// Prints a platform error and exits with status 1 on non-Windows targets.
 #[cfg(not(windows))]
 fn main() {
     eprintln!("prismadesk-viewer requires Windows (Win32 GDI window); use prismadesk-desktop on macOS.");
@@ -34,6 +41,8 @@ fn main() {
 #[cfg(windows)]
 use win_app::main;
 
+/// Windows entry point: connects the session, spawns decoder and stats threads, and runs the
+/// window message loop.
 #[cfg(windows)]
 mod win_app {
     use super::{decoder, window};
@@ -58,9 +67,11 @@ mod win_app {
     use crate::decoder::{Counters, FrameSlot, VideoChunk};
     use crate::window::{InputSink, ViewerWindow};
 
-/// Warn when the decoder falls this many encoded frames behind the network.
+/// Warn when the decoder falls this many encoded frames behind the network (about two
+/// seconds at 60 fps).
 const QUEUE_WARN_DEPTH: u64 = 120;
 
+/// Command-line options for `prismadesk-viewer`.
 #[derive(Debug, Parser)]
 #[command(
     name = "prismadesk-viewer",
@@ -116,6 +127,11 @@ struct Args {
     snapshot: Option<PathBuf>,
 }
 
+/// Connects to the host through the cluster (signalling, STUN and self-hosted relay).
+///
+/// Builds the codec capabilities this software decoder can handle, installs a video
+/// callback that latches the first `track_id`, counts frames and forwards primary
+/// bitstreams to the decoder channel, and waits for the session to come up.
 async fn connect(
     args: &Args,
     tx: mpsc::Sender<VideoChunk>,
@@ -128,6 +144,7 @@ async fn connect(
         relay_nodes: vec![RelayNodeConfig {
             region_name: "self-hosted".into(),
             udp_endpoint: args.relay_udp.clone(),
+            // No TCP 443 fallback endpoint for this dev viewer.
             tls443_endpoint: None,
         }],
         cluster_access_key: args.cluster_key.clone(),
@@ -147,12 +164,15 @@ async fn connect(
     let warned_aux = AtomicBool::new(false);
     let callbacks = SessionCallbacks {
         on_video_frame: Some(Arc::new(move |frame: &AssembledVideoFrame| {
+            // Latch the first track id; frames from any other track are ignored.
             let seen = track.load(Ordering::Relaxed);
             if seen == u16::MAX {
                 track.store(frame.track_id, Ordering::Relaxed);
             } else if seen != frame.track_id {
                 return; // the host opened another track; this viewer shows one display
             }
+            // Warn once if the host sends a Dual-NV12 chroma substream; this viewer cannot
+            // reconstruct it and keeps only the primary bitstream.
             if frame.aux_chroma_bitstream.is_some() && !warned_aux.swap(true, Ordering::Relaxed) {
                 warn!(
                     "ignoring Dual-NV12 chroma substream; this viewer handles single-stream video only"
@@ -167,6 +187,8 @@ async fn connect(
                 is_keyframe: frame.is_keyframe,
                 codec: frame.codec,
             };
+            // The decoder thread decrements `queue_depth` when it dequeues the chunk; undo the
+            // increment here if the channel is already closed.
             if tx.send(chunk).is_err() {
                 counters.queue_depth.fetch_sub(1, Ordering::Relaxed);
             }
@@ -174,6 +196,7 @@ async fn connect(
         ..SessionCallbacks::default()
     };
 
+    // Fresh identity per run; the viewer does not persist device credentials.
     let identity = DeviceIdentity::generate();
     ClientSession::connect_via_cluster(
         &cluster,
@@ -196,6 +219,11 @@ async fn connect(
     .with_context(|| format!("failed to connect to host '{}'", args.device_id))
 }
 
+/// Spawns a thread that logs session and pipeline statistics once per second.
+///
+/// The thread polls `stop` every 50 ms, accumulates decode FPS from the `decoded` counter,
+/// sets `ended` when the session reaches `Disconnected` or `Failed`, and warns while the
+/// decoder queue is deeper than [`QUEUE_WARN_DEPTH`] frames.
 fn spawn_stats(
     session: Arc<ClientSession>,
     counters: Arc<Counters>,
@@ -215,6 +243,8 @@ fn spawn_stats(
                 if now < next_tick {
                     continue;
                 }
+                // Advance the schedule by exactly one second so the cadence does not drift
+                // with the polling loop.
                 next_tick += Duration::from_secs(1);
                 let interval = now.duration_since(previous_tick).as_secs_f32().max(0.001);
                 previous_tick = now;
@@ -259,6 +289,12 @@ fn spawn_stats(
         .context("spawn stats thread")
 }
 
+/// Runs the viewer: parses arguments, connects, starts the decoder and stats threads, and
+/// pumps the window until it is closed, the `--secs` deadline passes, the decoder stops or
+/// the session ends.
+///
+/// On shutdown it stops the stats thread, disconnects the session, drops the window, joins
+/// the decoder thread and shuts the tokio runtime down with a 2 s timeout.
 pub(super) fn main() -> Result<()> {
     let args = Args::parse();
     tracing_subscriber::fmt()
@@ -314,6 +350,7 @@ pub(super) fn main() -> Result<()> {
     };
 
     let deadline = args.secs.map(|secs| started + Duration::from_secs(secs));
+    // The window is created lazily from the first decoded frame, which supplies its size.
     let mut viewer: Option<ViewerWindow> = None;
     let mut snapshot_pending = args.snapshot.clone();
     let mut result: Result<()> = Ok(());
@@ -324,6 +361,7 @@ pub(super) fn main() -> Result<()> {
         {
             break;
         }
+        // Wait briefly for the newest decoded frame; the rest of the loop pumps the window.
         if let Some(frame) = slot.take(Duration::from_millis(8)) {
             if viewer.is_none() {
                 let title = format!(
@@ -369,6 +407,7 @@ pub(super) fn main() -> Result<()> {
                 counters.displayed.fetch_add(1, Ordering::Relaxed);
             }
         } else if slot.is_closed() {
+            // The decoder thread closed the slot after FFmpeg failed to start or exited.
             result = Err(anyhow!(
                 "decoder stopped before the next frame; is '{}' installed and on PATH?",
                 args.ffmpeg
@@ -386,6 +425,8 @@ pub(super) fn main() -> Result<()> {
         }
     }
 
+    // Signal both background threads, disconnect the session, read the window drop counter
+    // before dropping the window, and let the decoder finish.
     stop.store(true, Ordering::Relaxed);
     let _ = stats_thread.join();
     session.disconnect();

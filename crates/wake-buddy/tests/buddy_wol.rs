@@ -1,6 +1,13 @@
-//! Integration test #4 (wake-buddy half) — a real [`WakeBuddy`] connects to a mock signaling
-//! server, receives `BuddyExecuteWol`, broadcasts an actual 102-byte Magic Packet that is
-//! captured on a local UDP listener, and reports `WakeProgressReport` back.
+//! Integration tests for the wake-buddy side of the cold-boot wake contract.
+//!
+//! The tests drive a real `WakeBuddy` against a small in-process mock signaling server
+//! (`MockServer`) and local loopback UDP/TCP listeners, so no `serverd` instance or external
+//! network is required.
+//! They cover the full WoL flow (a real 102-byte Magic Packet captured locally plus the
+//! `WakeProgressReport`), optional TCP boot probing, failure reporting for an invalid broadcast
+//! address, one-shot command retries, and the fixed-source-port UDP send path. The server half of
+//! the same contract is covered by `crates/serverd/tests/wake_flow.rs`; neither crate depends on
+//! the other.
 
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -12,12 +19,18 @@ use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::{mpsc, watch};
 
+/// Per-operation timeout for mock signaling frame reads so a missing reply fails the test promptly
+/// instead of hanging the suite.
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Placeholder target MAC address used as the Wake-on-LAN target in every test.
 const HOST_MAC: [u8; 6] = [0xAA, 0xBB, 0xCC, 0x11, 0x22, 0x33];
 
-/// Mock `prismadesk-serverd` signaling endpoint: accepts one buddy, answers `Register`, pushes a
-/// `BuddyExecuteWol`, then streams every frame the buddy sends into a channel.
+/// Mock `prismadesk-serverd` signaling endpoint for a single buddy connection.
+///
+/// Accepts one TCP connection, asserts the buddy's `Register`, answers with `RegisterAck`, pushes
+/// the supplied `BuddyExecuteWol`, then forwards every frame the buddy sends into a channel until
+/// the connection closes or the receiver is dropped.
 struct MockServer {
     addr: SocketAddr,
     frames: mpsc::Receiver<SignalingMessage>,
@@ -25,6 +38,12 @@ struct MockServer {
 }
 
 impl MockServer {
+    /// Binds an ephemeral loopback listener, spawns the mock server task, and pushes
+    /// `buddy_execute` immediately after `RegisterAck`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the listener cannot bind or its address cannot be read.
     async fn start(buddy_execute: SignalingMessage) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock server");
         let addr = listener.local_addr().expect("mock addr");
@@ -80,6 +99,11 @@ impl MockServer {
         }
     }
 
+    /// Waits up to [`IO_TIMEOUT`] for the next frame sent by the buddy.
+    ///
+    /// # Panics
+    ///
+    /// Panics if no frame arrives in time or the server task has closed the channel.
     async fn next_frame(&mut self) -> SignalingMessage {
         tokio::time::timeout(IO_TIMEOUT, self.frames.recv())
             .await
@@ -87,7 +111,11 @@ impl MockServer {
             .expect("buddy frame")
     }
 
-    /// Next frame that is not a periodic heartbeat.
+    /// Returns the next frame that is not a periodic `Heartbeat`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if no non-heartbeat frame arrives within [`IO_TIMEOUT`].
     async fn next_report(&mut self) -> SignalingMessage {
         loop {
             match self.next_frame().await {
@@ -98,6 +126,13 @@ impl MockServer {
     }
 }
 
+/// Verifies that a real `WakeBuddy` registers, handles `BuddyExecuteWol` by sending a 102-byte
+/// Magic Packet to the requested UDP endpoint, and reports `MagicPacketSent` with the formatted MAC
+/// and packet size in the detail.
+///
+/// The listener binds loopback and supplies its ephemeral port as `wol_port`, so the test checks
+/// the exact packet bytes (sync stream, MAC and full packet) as well as the report. A failure means
+/// command handling, packet construction or progress reporting regressed.
 #[tokio::test]
 async fn buddy_broadcasts_magic_packet_and_reports_progress() {
     // Local UDP listener standing in for the LAN broadcast target.
@@ -135,7 +170,7 @@ async fn buddy_broadcasts_magic_packet_and_reports_progress() {
     assert_eq!(&buf[6..12], &HOST_MAC[..]);
     assert_eq!(&buf[..len], &build_wol_magic_packet(&HOST_MAC)[..]);
 
-    // ... and the buddy must report the stage back over signaling.
+    // The buddy must also report the send stage back over signaling.
     let report = server.next_report().await;
     match report {
         SignalingMessage::WakeProgressReport {
@@ -153,6 +188,7 @@ async fn buddy_broadcasts_magic_packet_and_reports_progress() {
         other => panic!("expected WakeProgressReport, got {other:?}"),
     }
 
+    // Signal shutdown and wait for the buddy task before aborting the mock server.
     let _ = shutdown_tx.send(true);
     buddy_task
         .await
@@ -161,6 +197,12 @@ async fn buddy_broadcasts_magic_packet_and_reports_progress() {
     server.handle.abort();
 }
 
+/// Verifies that when `probe_target` is configured, the buddy reports `MagicPacketSent` followed
+/// by `LanPingResponding` once a TCP connection to the probe target succeeds.
+///
+/// A local TCP listener stands in for the freshly booted Windows Host; the WoL target is
+/// `127.0.0.1:9` and is not captured here. A failure means the boot probe did not run, did not
+/// retry, or reported the wrong stage or target detail.
 #[tokio::test]
 async fn buddy_probes_target_and_reports_lan_ping_responding() {
     // A TCP listener standing in for the freshly booted Windows Host service.
@@ -196,7 +238,7 @@ async fn buddy_probes_target_and_reports_lan_ping_responding() {
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let buddy_task = tokio::spawn(async move { buddy.serve_once(shutdown_rx).await });
 
-    // First report: Magic Packet sent (the broadcast itself goes to a black-hole port here).
+    // First report: Magic Packet sent (the WoL target is 127.0.0.1:9 and is not captured here).
     match server.next_report().await {
         SignalingMessage::WakeProgressReport { stage, .. } => {
             assert_eq!(stage, WakeStage::MagicPacketSent);
@@ -213,6 +255,7 @@ async fn buddy_probes_target_and_reports_lan_ping_responding() {
         other => panic!("expected LanPingResponding, got {other:?}"),
     }
 
+    // Signal shutdown and wait for the buddy task before aborting the mock server.
     let _ = shutdown_tx.send(true);
     buddy_task
         .await
@@ -221,6 +264,10 @@ async fn buddy_probes_target_and_reports_lan_ping_responding() {
     server.handle.abort();
 }
 
+/// Verifies that an unparsable `broadcast_ip` produces a terminal `Failed` progress report
+/// containing the offending value without leaving the buddy task hung.
+///
+/// A failure means invalid wake commands are dropped silently or crash the buddy loop.
 #[tokio::test]
 async fn buddy_reports_failure_for_invalid_broadcast_address() {
     let mut server = MockServer::start(SignalingMessage::BuddyExecuteWol {
@@ -250,6 +297,7 @@ async fn buddy_reports_failure_for_invalid_broadcast_address() {
         other => panic!("expected Failed report, got {other:?}"),
     }
 
+    // Signal shutdown and wait for the buddy task before aborting the mock server.
     let _ = shutdown_tx.send(true);
     buddy_task
         .await
@@ -258,6 +306,12 @@ async fn buddy_reports_failure_for_invalid_broadcast_address() {
     server.handle.abort();
 }
 
+/// Verifies that `execute_wol_command` sends between one and three copies of the 102-byte Magic
+/// Packet, reports `MagicPacketSent` through the supplied channel, and returns an outcome with the
+/// same stage.
+///
+/// UDP is lossy, so the test drains the listener with a short timeout and accepts 1..=3 arrivals.
+/// A failure means retry moderation or the one-shot report contract regressed.
 #[tokio::test]
 async fn one_shot_wol_command_sends_three_magic_packets() {
     let listener = UdpSocket::bind("127.0.0.1:0").await.expect("bind");
@@ -282,6 +336,7 @@ async fn one_shot_wol_command_sends_three_magic_packets() {
 
     let mut buf = vec![0u8; 2048];
     let mut received = 0;
+    // Drain all copies that arrive within a short idle window; UDP may drop a duplicate.
     while let Ok(Ok((len, _))) =
         tokio::time::timeout(Duration::from_millis(200), listener.recv_from(&mut buf)).await
     {
@@ -302,6 +357,12 @@ async fn one_shot_wol_command_sends_three_magic_packets() {
     ));
 }
 
+/// Verifies that `send_wol_magic_packet_from` works end to end with source port 0, which asks the
+/// OS for an ephemeral source port while still exercising the socket2 send path used for
+/// privileged fixed source ports.
+///
+/// The test only checks that a 102-byte packet reaches the listener, not its exact bytes. A
+/// failure means that path is broken even in the common ephemeral-source-port configuration.
 #[tokio::test]
 async fn fixed_source_port_wol_still_reaches_target() {
     let listener = UdpSocket::bind("127.0.0.1:0").await.expect("bind");

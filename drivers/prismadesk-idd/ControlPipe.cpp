@@ -1,3 +1,12 @@
+// Control-pipe implementation for the PrismaDesk IDD driver.
+//
+// Implements line-oriented JSON request parsing, response serialization and the duplex named
+// pipe server declared in ControlPipe.h. ParseControlLine and BuildControlResponseJson are
+// stateless helpers; ControlPipeServer owns one worker thread that accepts connections, serves
+// them serially and keeps a standby listening instance ready for the next client. The installed
+// Handler is invoked only on that worker thread, so commands execute in line order. All
+// file-local JSON parser types and helpers stay confined to this translation unit.
+
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -17,41 +26,70 @@
 
 namespace
 {
-constexpr wchar_t kPipeName[] = L"\\\\.\\pipe\\PrismaDeskIddControl";
+/// Size in bytes requested for the named pipe's input and output buffers.
 constexpr DWORD kPipeBufferSize = 4096;
-constexpr DWORD kConnectPollTimeoutMs = 100;
+/// Time an overlapped read or write may stay pending before the client is treated as gone.
 constexpr DWORD kReadIdleTimeoutMs = 1500;
+/// Largest unterminated line kept in memory; one more byte triggers line_too_long.
 constexpr size_t kMaxPendingLineBytes = 4096;
 
+/// Value kinds produced by FlatJsonParser; only String, Integer, Bool and Null are interpreted.
 enum class JsonType
 {
+    /// A quoted JSON string, with escapes decoded into stringValue.
     String,
+    /// An integer without fraction or exponent; its sign is tracked separately.
     Integer,
+    /// true or false, stored in boolValue.
     Bool,
+    /// JSON null.
     Null,
+    /// A nested object or array that was skipped without being interpreted.
     Other,
 };
 
+/// One parsed JSON value together with its kind.
 struct JsonValue
 {
+    /// Kind of the parsed value; Other while unset or for skipped containers.
     JsonType type = JsonType::Other;
+    /// Decoded character content for String values.
     std::string stringValue;
+    /// Magnitude for Integer values; the sign is kept in integerNegative.
     std::uint64_t integerValue = 0;
+    /// True when an Integer value was written with a leading minus sign.
     bool integerNegative = false;
+    /// Value of a Bool entry.
     bool boolValue = false;
 };
 
+/// A key/value member of a parsed top-level JSON object.
 struct JsonField
 {
+    /// Member name with string escapes decoded.
     std::string key;
+    /// Parsed member value.
     JsonValue value;
 };
 
+/// Parses one flat JSON object line into a list of fields.
+///
+/// Supports the subset used by the control pipe: string keys, string, integer, boolean and
+/// null values, and nested objects or arrays that are skipped as opaque values. Fractional
+/// and exponential numbers, unknown escape letters, truncated `\u` escapes and trailing
+/// characters after the closing brace are rejected; the four characters after `\u` are only
+/// length-checked, not validated as hex digits. The parser references the input string and is
+/// not thread-safe.
 class FlatJsonParser
 {
 public:
+    /// Creates a parser over input, which must outlive the parser.
     explicit FlatJsonParser(const std::string& input) : m_input(input) {}
 
+    /// Parses the whole input as one JSON object and appends its members to fields.
+    ///
+    /// Returns true only when the input is fully consumed after the closing brace; on failure
+    /// fields may already contain members parsed before the error.
     bool ParseObject(std::vector<JsonField>& fields)
     {
         SkipWhitespace();
@@ -105,6 +143,7 @@ public:
     }
 
 private:
+    /// Advances past JSON whitespace characters.
     void SkipWhitespace()
     {
         while (m_pos < m_input.size() &&
@@ -114,16 +153,19 @@ private:
         }
     }
 
+    /// Returns true when every input character has been consumed.
     bool AtEnd() const
     {
         return m_pos >= m_input.size();
     }
 
+    /// Returns the current character without consuming it, or a NUL byte at end of input.
     char Peek() const
     {
         return m_pos < m_input.size() ? m_input[m_pos] : '\0';
     }
 
+    /// Consumes expected if it is the current character; returns false without advancing otherwise.
     bool Consume(char expected)
     {
         if (Peek() != expected)
@@ -134,6 +176,11 @@ private:
         return true;
     }
 
+    /// Consumes a quoted JSON string and appends its decoded characters to out.
+    ///
+    /// Handles the standard single-character escapes; \u escapes must be followed by four more
+    /// characters, which are skipped and emitted as '?' because protocol strings are ASCII.
+    /// Returns false on an unterminated string, a truncated \u escape or an unknown escape.
     bool ParseString(std::string& out)
     {
         if (!Consume('"'))
@@ -166,7 +213,8 @@ private:
                 case 'r': out.push_back('\r'); break;
                 case 't': out.push_back('\t'); break;
                 case 'u':
-                    // Command strings are ASCII; consume 4 hex digits without decoding escapes.
+                    // Command strings are ASCII; skip the four code-unit characters and emit a
+                    // placeholder instead of decoding the escape.
                     if (m_pos + 4 > m_input.size())
                     {
                         return false;
@@ -186,6 +234,11 @@ private:
         return false;
     }
 
+    /// Consumes an optionally negative decimal integer within 64-bit limits.
+    ///
+    /// Negative magnitudes are limited to 2^63 and positive ones to 2^64-1; overflow, a
+    /// fractional part or an exponent suffix is rejected. The magnitude and sign are stored in
+    /// out.
     bool ParseInteger(JsonValue& out)
     {
         bool negative = false;
@@ -224,6 +277,11 @@ private:
         return true;
     }
 
+    /// Consumes a balanced run starting with open and closing at the matching close.
+    ///
+    /// Quoted strings are skipped with ParseString so delimiters inside them do not change the
+    /// nesting depth. Only the matching open/close pair is counted. Returns false if open is
+    /// missing or the input ends before balance is restored.
     bool SkipBalanced(char open, char close)
     {
         if (!Consume(open))
@@ -234,6 +292,7 @@ private:
         while (m_pos < m_input.size() && depth > 0)
         {
             char c = m_input[m_pos++];
+            // Skip quoted strings so delimiters inside them do not affect nesting.
             if (c == '"')
             {
                 --m_pos;
@@ -256,6 +315,10 @@ private:
         return depth == 0;
     }
 
+    /// Parses one JSON value: string, integer, boolean, null, or a skipped object/array.
+    ///
+    /// Sets out.type accordingly; objects and arrays are consumed without being stored and get
+    /// type Other. Returns false for any other token or malformed value.
     bool ParseValue(JsonValue& out)
     {
         char c = Peek();
@@ -301,10 +364,15 @@ private:
         return false;
     }
 
+    /// Input line being parsed; not owned and must outlive the parser.
     const std::string& m_input;
+    /// Current read offset into m_input.
     size_t m_pos = 0;
 };
 
+/// Returns the first field with the given key, or nullptr when absent.
+///
+/// Duplicate keys resolve to the first occurrence in the parsed object.
 const JsonValue* FindField(const std::vector<JsonField>& fields, const char* key)
 {
     for (const auto& field : fields)
@@ -317,6 +385,10 @@ const JsonValue* FindField(const std::vector<JsonField>& fields, const char* key
     return nullptr;
 }
 
+/// Copies the first String value stored under key into out.
+///
+/// Returns false when the key is missing or its value is not a string; out is left
+/// untouched in that case.
 bool GetString(const std::vector<JsonField>& fields, const char* key, std::string& out)
 {
     const JsonValue* value = FindField(fields, key);
@@ -328,6 +400,10 @@ bool GetString(const std::vector<JsonField>& fields, const char* key, std::strin
     return true;
 }
 
+/// Reads an unsigned 32-bit integer stored under key.
+///
+/// Returns false when the key is missing, is not an integer, is negative or exceeds
+/// 0xFFFFFFFF; out is assigned only on success.
 bool GetUInt32(const std::vector<JsonField>& fields, const char* key, std::uint32_t& out)
 {
     const JsonValue* value = FindField(fields, key);
@@ -343,6 +419,8 @@ bool GetUInt32(const std::vector<JsonField>& fields, const char* key, std::uint3
     return true;
 }
 
+/// Reads a boolean stored under key, returning defaultValue when the key is missing or its
+/// value is not a boolean.
 bool GetBool(const std::vector<JsonField>& fields, const char* key, bool defaultValue)
 {
     const JsonValue* value = FindField(fields, key);
@@ -353,6 +431,10 @@ bool GetBool(const std::vector<JsonField>& fields, const char* key, bool default
     return value->boolValue;
 }
 
+/// Reads an unsigned 64-bit integer stored under key.
+///
+/// Returns false when the key is missing, is not an integer or is negative; out is assigned
+/// only on success.
 bool GetUInt64(const std::vector<JsonField>& fields, const char* key, std::uint64_t& out)
 {
     const JsonValue* value = FindField(fields, key);
@@ -364,6 +446,13 @@ bool GetUInt64(const std::vector<JsonField>& fields, const char* key, std::uint6
     return true;
 }
 
+/// Writes one response as a newline-terminated JSON line to an overlapped pipe handle.
+///
+/// Loops until the whole line is written, resetting the completion event and issuing a fresh
+/// overlapped WriteFile for each chunk. If a write stays pending, waits for the write
+/// completion event or the stop event with the idle timeout; on stop, timeout or failure it
+/// cancels the operation, waits for its completion with GetOverlappedResult and returns false
+/// so the caller closes the connection. Runs only on the pipe worker thread.
 bool WritePipeResponse(HANDLE pipe, HANDLE ioEvent, HANDLE stopEvent, const ControlResponse& response)
 {
     std::string line = BuildControlResponseJson(response);
@@ -408,6 +497,16 @@ bool WritePipeResponse(HANDLE pipe, HANDLE ioEvent, HANDLE stopEvent, const Cont
     return true;
 }
 
+/// Processes every complete newline-terminated line in pending and writes one response each.
+///
+/// A trailing CR is stripped and empty lines are skipped without a response. Each non-empty
+/// line is parsed and dispatched to handler on the calling thread: parse failures answer
+/// "invalid_command", a missing handler answers "handler_unavailable" and exceptions answer
+/// "internal_error". Every response echoes request_id and display_id from the parsed command
+/// and falls back to the command's op string, then "invalid", when the handler left op empty.
+/// When an unterminated line grows beyond kMaxPendingLineBytes it is discarded through the
+/// next newline, discardingUntilNewline is set, and one "line_too_long" response is sent.
+/// Returns false if writing a response fails, meaning the connection should be closed.
 bool ProcessBufferedLines(
     std::string& pending,
     bool& discardingUntilNewline,
@@ -465,6 +564,8 @@ bool ProcessBufferedLines(
             response.error = "internal_error";
         }
 
+        // Echo the request identifiers and fill op defaults so parse failures and handlers
+        // that leave op empty still emit a complete response.
         response.request_id = command.request_id;
         response.display_id = command.display_id;
         if (response.op.empty())
@@ -478,6 +579,8 @@ bool ProcessBufferedLines(
     }
     if (pending.size() > kMaxPendingLineBytes)
     {
+        // Drop everything through the next newline so the oversized line cannot be split
+        // into fragments that look like commands.
         pending.clear();
         discardingUntilNewline = true;
         ControlResponse response;
@@ -488,19 +591,29 @@ bool ProcessBufferedLines(
     return true;
 }
 
+/// Handles for one named-pipe instance and its overlapped I/O state.
 struct PipeInstance
 {
+    /// Pipe handle, or INVALID_HANDLE_VALUE when the instance is empty or creation failed.
     HANDLE pipe = INVALID_HANDLE_VALUE;
+    /// Manual-reset event that receives overlapped I/O completions for this instance.
     HANDLE ioEvent = nullptr;
+    /// OVERLAPPED passed to ConnectNamedPipe and ReadFile; its address must stay stable while
+    /// a kernel operation using it is outstanding.
     OVERLAPPED overlapped = {};
+    /// True once a client is connected and the instance is ready for ReadFile.
     bool connected = false;
 
+    /// Returns true when the instance holds a usable pipe handle.
     bool IsValid() const
     {
         return pipe != INVALID_HANDLE_VALUE && pipe != nullptr;
     }
 };
 
+/// Cancels outstanding I/O, disconnects and closes a pipe instance and its I/O event.
+///
+/// Safe to call on an empty instance; the structure is reset to its default state.
 void ClosePipeInstance(PipeInstance& instance)
 {
     if (instance.IsValid())
@@ -517,6 +630,16 @@ void ClosePipeInstance(PipeInstance& instance)
 }
 } // namespace
 
+/// Parses one JSON request line into a command.
+///
+/// The line must be a flat JSON object with a string `op`. `request_id` is optional and
+/// defaults to 0, but when present it must be a non-negative 64-bit integer. `create`
+/// requires non-negative 32-bit display_id, width, height and refresh_hz, reads optional
+/// dpi_scale_percent (100 when absent or not an unsigned integer) and booleans hdr/sandbox
+/// (false when absent or not booleans). `resize` requires the same geometry fields and
+/// optional dpi_scale_percent. `remove` and `stats` require display_id; `capabilities` has no
+/// required fields. Unknown fields are parsed and ignored. Returns false on malformed JSON,
+/// an unknown op or a missing or invalid required field.
 bool ParseControlLine(const std::string& line, ControlCommand& out)
 {
     out = ControlCommand{};
@@ -574,9 +697,9 @@ bool ParseControlLine(const std::string& line, ControlCommand& out)
         }
         return true;
     }
-    if (op == "remove")
+    if (op == "remove" || op == "stats")
     {
-        out.kind = ControlCommand::Kind::Remove;
+        out.kind = op == "stats" ? ControlCommand::Kind::Stats : ControlCommand::Kind::Remove;
         return GetUInt32(fields, "display_id", out.display_id);
     }
     if (op == "capabilities")
@@ -587,6 +710,14 @@ bool ParseControlLine(const std::string& line, ControlCommand& out)
     return false;
 }
 
+/// Builds the single-line JSON response, without a trailing newline.
+///
+/// Field order is fixed: request_id, op, display_id, ok, error, max_monitors,
+/// active_monitors, has_os_identity, has_connector_index, then optionally the os_* identity
+/// fields, connector_index, container_id and stats. Optional blocks are omitted when their
+/// has_* flag is false or container_id is empty. The stats object uses the keys arrival_qpc,
+/// running, assignments, device_reuses, frames, waits, processing_us, over_250_us, failures
+/// and last_failure, the last as a decimal integer.
 std::string BuildControlResponseJson(const ControlResponse& response)
 {
     auto appendString = [](std::string& json, const std::string& value)
@@ -607,6 +738,7 @@ std::string BuildControlResponseJson(const ControlResponse& response)
             default:
                 if (c < 0x20)
                 {
+                    // Escape control characters so a response never spills onto a second line.
                     json += "\\u00";
                     json.push_back(kHex[(c >> 4) & 0x0F]);
                     json.push_back(kHex[c & 0x0F]);
@@ -650,15 +782,37 @@ std::string BuildControlResponseJson(const ControlResponse& response)
         json += ",\"container_id\":";
         appendString(json, response.container_id);
     }
+    if (response.stats)
+    {
+        const auto& s = *response.stats;
+        json += ",\"stats\":{\"arrival_qpc\":" + std::to_string(s.arrivalQpc);
+        json += ",\"running\":";
+        json += s.running ? "true" : "false";
+        json += ",\"assignments\":" + std::to_string(s.assignments);
+        json += ",\"device_reuses\":" + std::to_string(s.deviceReuses);
+        json += ",\"frames\":" + std::to_string(s.frames);
+        json += ",\"waits\":" + std::to_string(s.waits);
+        json += ",\"processing_us\":" + std::to_string(s.processingUs);
+        json += ",\"over_250_us\":" + std::to_string(s.over250Us);
+        json += ",\"failures\":" + std::to_string(s.failures);
+        json += ",\"last_failure\":" + std::to_string(s.lastFailure) + "}";
+    }
     json.push_back('}');
     return json;
 }
 
+/// Stops the worker thread before the server state is destroyed.
 ControlPipeServer::~ControlPipeServer()
 {
     Stop();
 }
 
+/// Starts the pipe server thread with the given command handler.
+///
+/// Returns true immediately when the server is already running. The handler, stop event and
+/// running flag are set before CreateThread, so the worker sees them; if CreateEventW or
+/// CreateThread fails, all partial state is released and false is returned. Pipe creation
+/// happens inside the worker and is retried there until Stop.
 bool ControlPipeServer::Start(Handler handler)
 {
     if (m_running)
@@ -687,6 +841,10 @@ bool ControlPipeServer::Start(Handler handler)
     return true;
 }
 
+/// Signals and joins the worker thread, then releases the thread and event handles.
+///
+/// Idempotent: returns immediately when no thread was started. The worker observes the stop
+/// event during accept and read waits, cancels pending I/O and closes its pipe instances.
 void ControlPipeServer::Stop()
 {
     if (!m_running && m_thread == nullptr)
@@ -716,6 +874,9 @@ void ControlPipeServer::Stop()
     m_firstInstanceCreated = false;
 }
 
+/// Thread entry point that runs WorkerLoop and logs any exception escaping it.
+///
+/// Runs WorkerLoop on the server pointer in context and returns 0 in all cases.
 unsigned long __stdcall ControlPipeServer::WorkerThread(void* context)
 {
     try
@@ -729,11 +890,27 @@ unsigned long __stdcall ControlPipeServer::WorkerThread(void* context)
     return 0;
 }
 
+/// Accepts connections on the named pipe and serves them one at a time until stopped.
+///
+/// Each instance is created duplex, byte-mode and overlapped with a 4 KiB buffer,
+/// PIPE_REJECT_REMOTE_CLIENTS and, for the first successful creation of a run,
+/// FILE_FLAG_FIRST_PIPE_INSTANCE. The SDDL grants full access to System and built-in
+/// Administrators and read/write access to Interactive users; if converting it fails, the
+/// pipe is created with a null security descriptor.
+///
+/// While one connection is served, a standby listening instance is kept open so the next
+/// client can connect without racing close and recreate. A connection ends on stop, on the
+/// idle read timeout, on end of file, on a failed read or response write, or when
+/// ProcessBufferedLines reports failure. Pending I/O is cancelled before an instance is
+/// closed, and the accept path waits for cancellation to complete before closing. The
+/// security descriptor is freed on exit.
 void ControlPipeServer::WorkerLoop()
 {
     SECURITY_ATTRIBUTES securityAttributes = {};
     securityAttributes.nLength = sizeof(securityAttributes);
     PSECURITY_DESCRIPTOR securityDescriptor = nullptr;
+    // Grant full control to System and built-in Administrators and read/write to interactive
+    // users so an unelevated host can talk to the pipe.
     if (ConvertStringSecurityDescriptorToSecurityDescriptorW(
             L"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)",
             SDDL_REVISION_1,
@@ -744,17 +921,23 @@ void ControlPipeServer::WorkerLoop()
         securityAttributes.bInheritHandle = FALSE;
     }
 
+    /// Creates one listening pipe instance with the configured name and security descriptor.
+    ///
+    /// The first successful creation of a run also sets FILE_FLAG_FIRST_PIPE_INSTANCE so no
+    /// other process can claim the pipe name first. Returns an invalid instance on failure,
+    /// releasing any handle it had already opened; the caller retries after a short wait.
     auto createInstance = [this, &securityAttributes, securityDescriptor]() -> PipeInstance
     {
         PipeInstance instance;
         DWORD openMode = PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED;
         if (!m_firstInstanceCreated)
         {
+            // Only the first instance of this run may claim the pipe name from another process.
             openMode |= FILE_FLAG_FIRST_PIPE_INSTANCE;
         }
 
         HANDLE pipe = CreateNamedPipeW(
-            kPipeName,
+            m_pipeName.c_str(),
             openMode,
             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
             PIPE_UNLIMITED_INSTANCES,
@@ -783,7 +966,7 @@ void ControlPipeServer::WorkerLoop()
     };
 
     PipeInstance pending;
-    while (m_running && WaitForSingleObject(m_stop_event, 0) == WAIT_TIMEOUT)
+    while (WaitForSingleObject(m_stop_event, 0) == WAIT_TIMEOUT)
     {
         try
         {
@@ -830,17 +1013,18 @@ void ControlPipeServer::WorkerLoop()
                 if (!pending.connected)
                 {
                     HANDLE waits[2] = {m_stop_event, pending.ioEvent};
-                    DWORD wait = WaitForMultipleObjects(2, waits, FALSE, kConnectPollTimeoutMs);
-                    if (wait == WAIT_OBJECT_0)
-                    {
-                        break;
-                    }
-                    if (wait == WAIT_TIMEOUT)
-                    {
-                        continue;
-                    }
+                    // One outstanding connect. Never reset/reuse its OVERLAPPED while
+                    // the kernel still owns it, including on shutdown or wait failure.
+                    DWORD wait = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
                     if (wait != WAIT_OBJECT_0 + 1)
                     {
+                        CancelIoEx(pending.pipe, &pending.overlapped);
+                        DWORD ignored = 0;
+                        GetOverlappedResult(pending.pipe, &pending.overlapped, &ignored, TRUE);
+                        if (wait == WAIT_OBJECT_0)
+                        {
+                            break;
+                        }
                         ClosePipeInstance(pending);
                         continue;
                     }
@@ -912,6 +1096,7 @@ void ControlPipeServer::WorkerLoop()
                 }
                 catch (...)
                 {
+                    // Drop the partial line so the next read starts from a clean buffer.
                     lineBuffer.clear();
                     discardingUntilNewline = false;
                 }

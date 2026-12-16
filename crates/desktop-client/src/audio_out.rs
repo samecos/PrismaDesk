@@ -1,9 +1,21 @@
 //! Low-latency Windows WASAPI Shared-Mode audio renderer, Virtual Headless Audio Sink fallback,
-//! and shared [`AvSyncClock`] with ±2% adaptive linear-interpolation drift resampling.
+//! and shared `AvSyncClock` with ±2% adaptive linear-interpolation drift resampling.
 //!
 //! Keeps remote audio locked within `< 15ms` of 160Hz+ video presentation without audible pitch
 //! shifts, hard-dropping stale queued audio only if lag exceeds `90ms` and applying a smooth
 //! zero-cross fade on underruns.
+//!
+//! `AudioPlayer` owns a background thread (`prisma-audio-out`) that renders stereo `[f32; 2]`
+//! frames from a bounded queue filled by `AudioPlayer::push_packet`. On Windows it first tries
+//! WASAPI shared mode in the default endpoint's mix format and falls back to a wall-clock-paced
+//! virtual sink when no render endpoint is available; non-Windows builds always use the virtual
+//! sink.
+//!
+//! A/V synchronisation is driven by the shared `AvSyncClock`: the video path records the host
+//! `capture_pts_us` of the presented frame, the audio thread records the capture timestamp of the
+//! sample currently audible after subtracting unplayed endpoint padding, and
+//! `AvSyncClock::av_skew_ms` feeds the drift resampler for gradual correction. The module is
+//! compiled unconditionally, while the `wasapi_out` submodule exists only under `#[cfg(windows)]`.
 
 #![allow(dead_code)]
 
@@ -29,14 +41,27 @@ pub const HARD_DROP_LAG_MS: f32 = 90.0;
 
 /// Thread-safe shared presentation clock correlating `AudioPacket.capture_pts_us` and
 /// `VideoFrame.capture_pts_us` across decoder, satellite SwapChains, and WASAPI audio threads.
+///
+/// Video and audio timestamps are stored independently behind `Release`/`Acquire` atomics with a
+/// companion "has sample" flag, so readers never observe a timestamp without its matching
+/// validity bit. Per-track video timestamps are kept under a mutex and the primary track is
+/// mirrored into `video_pts_us`.
 pub struct AvSyncClock {
+    /// Host `capture_pts_us` of the latest primary video frame, in microseconds.
     video_pts_us: AtomicU64,
+    /// Whether at least one primary video timestamp has been recorded.
     has_video: AtomicBool,
+    /// Track currently driving the A/V reference clock; `u16::MAX` until one is selected.
     primary_track: AtomicU16,
+    /// Latest recorded video timestamp per `track_id`.
     per_track_video_pts: Mutex<HashMap<u16, u64>>,
+    /// Effective audio playout timestamp in host capture microseconds.
     audio_pts_us: AtomicU64,
+    /// Whether at least one audio playout timestamp has been recorded.
     has_audio: AtomicBool,
+    /// Cumulative underrun events reported by the audio renderer.
     underruns: AtomicU64,
+    /// Cumulative hard-dropped audio events (renderer lag drops and queue overflow drops).
     hard_drops: AtomicU64,
 }
 
@@ -56,6 +81,7 @@ impl Default for AvSyncClock {
 }
 
 impl AvSyncClock {
+    /// Creates a new shared clock wrapped in an `Arc`.
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
     }
@@ -68,6 +94,9 @@ impl AvSyncClock {
 
     /// Records a rendered video frame's `capture_pts_us` for `track_id`, updating the primary A/V
     /// reference clock if `track_id` is the active/primary track.
+    ///
+    /// The first track to report becomes the primary track; later tracks update only their entry
+    /// in the per-track timestamp table unless they are already primary.
     pub fn record_track_video_pts(&self, track_id: u16, capture_pts_us: u64) {
         self.per_track_video_pts
             .lock()
@@ -86,6 +115,10 @@ impl AvSyncClock {
         }
     }
 
+    /// Selects the track whose video timestamps drive the A/V reference clock.
+    ///
+    /// If the track has already reported a timestamp, it is promoted to the active video clock
+    /// immediately.
     pub fn set_primary_track(&self, track_id: u16) {
         self.primary_track.store(track_id, Ordering::Relaxed);
         if let Some(&pts) = self.per_track_video_pts.lock().get(&track_id) {
@@ -95,18 +128,24 @@ impl AvSyncClock {
 
     /// Records the latest audio `capture_pts_us` written into the audio endpoint, adjusted by
     /// `unplayed_endpoint_us` (derived from `IAudioClient::GetCurrentPadding()`).
+    ///
+    /// The subtraction saturates at zero if `unplayed_endpoint_us` exceeds `written_end_pts_us`.
     pub fn record_audio_playout(&self, written_end_pts_us: u64, unplayed_endpoint_us: u64) {
         let effective = written_end_pts_us.saturating_sub(unplayed_endpoint_us);
         self.audio_pts_us.store(effective, Ordering::Release);
         self.has_audio.store(true, Ordering::Release);
     }
 
+    /// Returns the latest primary video timestamp in host capture microseconds, or `None` until a
+    /// video frame has been recorded.
     pub fn video_pts_us(&self) -> Option<u64> {
         self.has_video
             .load(Ordering::Acquire)
             .then(|| self.video_pts_us.load(Ordering::Acquire))
     }
 
+    /// Returns the latest effective audio playout timestamp in host capture microseconds, or
+    /// `None` until audio has been rendered.
     pub fn audio_pts_us(&self) -> Option<u64> {
         self.has_audio
             .load(Ordering::Acquire)
@@ -148,6 +187,10 @@ impl AvSyncClock {
         }
     }
 
+    /// Clears both validity flags, both timestamps, and the per-track timestamp table.
+    ///
+    /// The cumulative `underruns` and `hard_drops` counters and the selected primary track are
+    /// left untouched.
     pub fn reset(&self) {
         self.has_video.store(false, Ordering::Release);
         self.has_audio.store(false, Ordering::Release);
@@ -156,18 +199,22 @@ impl AvSyncClock {
         self.per_track_video_pts.lock().clear();
     }
 
+    /// Returns the cumulative number of audio underruns observed since construction.
     pub fn underruns(&self) -> u64 {
         self.underruns.load(Ordering::Relaxed)
     }
 
+    /// Returns the cumulative number of hard-dropped audio events since construction.
     pub fn hard_drops(&self) -> u64 {
         self.hard_drops.load(Ordering::Relaxed)
     }
 
+    /// Increments the cumulative underrun counter.
     fn inc_underrun(&self) {
         self.underruns.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Increments the cumulative hard-drop counter.
     fn inc_hard_drop(&self) {
         self.hard_drops.fetch_add(1, Ordering::Relaxed);
     }
@@ -176,27 +223,41 @@ impl AvSyncClock {
 /// Live audio renderer telemetry for HUD & diagnostics.
 #[derive(Debug, Clone)]
 pub struct AudioTelemetry {
+    /// Human-readable label of the active backend (for example `WASAPI Shared (...)`).
     pub backend: String,
+    /// Whether playback is running on the Virtual Headless Audio Sink instead of a real endpoint.
     pub is_headless_fallback: bool,
+    /// Sample rate of the active output endpoint in Hz.
     pub endpoint_sample_rate_hz: u32,
+    /// Channel count of the active output endpoint.
     pub endpoint_channels: u16,
+    /// Current A/V skew in milliseconds (`> 0` = audio ahead of video).
     pub av_skew_ms: f32,
+    /// Current adaptive resampling ratio in `[0.98, 1.02]`.
     pub resample_ratio: f32,
+    /// Approximate RMS amplitude of the most recently rendered block.
     pub rms_level: f32,
+    /// Duration of audio buffered in the shared queue plus the current chunk, in milliseconds.
     pub queued_ms: f32,
+    /// Number of audio packets accepted by `push_packet`.
     pub packets_received: u64,
+    /// Cumulative underrun count from the shared clock.
     pub underruns: u64,
+    /// Cumulative hard-drop count from the shared clock.
     pub hard_drops: u64,
 }
 
 struct QueuedChunk {
+    /// Sample rate of `frames` in Hz.
     sample_rate_hz: u32,
+    /// Host `capture_pts_us` of the first sample in `frames`.
     start_pts_us: u64,
     /// Interleaved stereo `[L, R]` normalized float samples in `[-1.0, 1.0]`.
     frames: Vec<[f32; 2]>,
 }
 
 impl QueuedChunk {
+    /// Returns the playback duration of this chunk rounded down to whole microseconds.
     fn duration_us(&self) -> u64 {
         if self.sample_rate_hz == 0 {
             return 0;
@@ -205,12 +266,16 @@ impl QueuedChunk {
     }
 }
 
+/// FIFO of decoded chunks waiting for the audio thread, guarded by `AudioSharedState::queue`.
 struct SharedAudioQueue {
+    /// Chunks in arrival order.
     chunks: VecDeque<QueuedChunk>,
+    /// Sum of `duration_us()` across `chunks`, maintained on every push and pop.
     total_queued_us: u64,
 }
 
 impl SharedAudioQueue {
+    /// Creates an empty queue with a small initial chunk capacity.
     fn new() -> Self {
         Self {
             chunks: VecDeque::with_capacity(32),
@@ -219,30 +284,51 @@ impl SharedAudioQueue {
     }
 }
 
+/// State shared between `AudioPlayer` handles and the background render thread.
 struct AudioSharedState {
+    /// Pending decoded audio chunks.
     queue: Mutex<SharedAudioQueue>,
+    /// Human-readable backend label exposed through telemetry.
     backend_name: Mutex<String>,
+    /// Whether the render thread is using the virtual headless sink.
     is_headless: AtomicBool,
+    /// Active endpoint sample rate in Hz.
     endpoint_rate: AtomicU32,
+    /// Active endpoint channel count.
     endpoint_channels: AtomicU16,
+    /// Linear playback volume percentage clamped to `0..=150` (`100` = unity gain).
     volume_percent: AtomicU8,
+    /// When `true`, output is silenced while the queue keeps being consumed.
     muted: AtomicBool,
+    /// `f32::to_bits()` of the most recently rendered block's RMS level.
     rms_bits: AtomicU32,
+    /// Approximate queued audio duration in microseconds.
     queued_us_atomic: AtomicU64,
+    /// Total number of packets accepted by `push_packet`.
     packets_received: AtomicU64,
 }
 
 /// Linear-interpolation stereo resampler + A/V drift compensator owned by the audio output thread.
+///
+/// Only the render thread touches it; it reads the shared queue for new chunks and the shared
+/// clock for skew targets.
 struct DriftResampler {
+    /// Chunk currently being interpolated, or `None` when the queue is drained.
     current: Option<QueuedChunk>,
+    /// Fractional frame index into `current`.
     frac_idx: f64,
+    /// Last sample of the previous chunk, used to interpolate across chunk boundaries.
     prev_sample: [f32; 2],
+    /// Most recent post-crossfade sample before volume scaling, used for click-free fades.
     last_out: [f32; 2],
+    /// Host capture timestamp of the last generated sample, if any.
     last_pts_us: Option<u64>,
+    /// Short crossfade applied after a hard drop: `(source sample, remaining frames)`.
     crossfade_from: Option<([f32; 2], u32)>,
 }
 
 impl DriftResampler {
+    /// Creates a resampler with no current chunk and zeroed history.
     fn new() -> Self {
         Self {
             current: None,
@@ -254,6 +340,8 @@ impl DriftResampler {
         }
     }
 
+    /// Returns the queued audio remaining in the shared queue plus the unread tail of the current
+    /// chunk, in microseconds.
     fn current_queued_us(&self, shared: &AudioSharedState) -> u64 {
         let q_us = shared.queue.lock().total_queued_us;
         let cur_rem_us = match &self.current {
@@ -266,8 +354,13 @@ impl DriftResampler {
         q_us + cur_rem_us
     }
 
-    /// Renders `out_frames` stereo `[L, R]` samples at `dst_rate_hz`, applying adaptive drift
+    /// Renders `out.len()` stereo `[L, R]` samples at `dst_rate_hz`, applying adaptive drift
     /// ratio, hard-dropping stale lag > `90ms`, and performing zero-cross fades on underruns.
+    ///
+    /// When `endpoint_padding_frames` is `Some`, those still-unplayed endpoint frames are counted
+    /// as unplayed audio when reporting the playout timestamp to `clock`. Rendered samples
+    /// already include the current shared volume, or silence while muted. As a side effect this
+    /// updates the shared RMS and queued-duration atomics.
     fn render_stereo(
         &mut self,
         shared: &AudioSharedState,
@@ -382,6 +475,8 @@ impl DriftResampler {
                 ];
 
                 self.frac_idx += step;
+                // Report the source timestamp of the sample just emitted, accounting for the
+                // accumulated fractional resampling position.
                 let pts_offset_us =
                     ((self.frac_idx.max(0.0) * 1_000_000.0) / f64::from(src_rate)) as u64;
                 self.last_pts_us = Some(chunk.start_pts_us.saturating_add(pts_offset_us));
@@ -467,16 +562,26 @@ impl DriftResampler {
 
 /// Low-latency audio player driving Windows WASAPI Shared-Mode (`25ms` engine buffer) with
 /// automatic Virtual Headless Audio Sink fallback.
+///
+/// `push_packet`, the volume/mute setters and the telemetry getters are safe to call from any
+/// thread; `stop` and `Drop` join the background render thread.
 pub struct AudioPlayer {
+    /// Shared A/V clock updated by the render thread.
     clock: Arc<AvSyncClock>,
+    /// State shared with the render thread (queue, volume, telemetry).
     shared: Arc<AudioSharedState>,
+    /// Set to `true` to ask the render thread to exit its loop.
     stop: Arc<AtomicBool>,
+    /// Join handle of the running render thread, taken when it is stopped.
     thread: Option<JoinHandle<()>>,
 }
 
 impl AudioPlayer {
     /// Spawns the audio renderer thread (trying Windows WASAPI Shared-Mode first and falling back
     /// automatically to the real-time Virtual Headless Audio Sink if no render endpoint exists).
+    ///
+    /// Returns immediately; on non-Windows platforms the thread starts directly on the virtual
+    /// sink.
     pub fn spawn(clock: Arc<AvSyncClock>) -> Self {
         Self::spawn_with_mode(clock, false)
     }
@@ -487,6 +592,9 @@ impl AudioPlayer {
         Self::spawn_with_mode(clock, true)
     }
 
+    /// Spawns the render thread, skipping WASAPI when `force_headless` is set.
+    ///
+    /// If spawning fails, no render thread runs and `thread` stays `None`.
     fn spawn_with_mode(clock: Arc<AvSyncClock>, force_headless: bool) -> Self {
         let shared = Arc::new(AudioSharedState {
             queue: Mutex::new(SharedAudioQueue::new()),
@@ -534,6 +642,11 @@ impl AudioPlayer {
     }
 
     /// Enqueues an incoming [`AudioPacket`] for playback.
+    ///
+    /// Only `PcmI16Lossless` packets are decoded; packets with another codec, an empty payload,
+    /// or a zero sample rate or channel count are ignored. The queue is bounded at about `250ms`
+    /// by dropping the oldest chunks (counting each as a hard drop on the shared clock). This
+    /// blocks only on the shared queue mutex.
     pub fn push_packet(&self, packet: AudioPacket) {
         if packet.payload.is_empty() || packet.sample_rate_hz == 0 || packet.channels == 0 {
             return;
@@ -573,37 +686,49 @@ impl AudioPlayer {
     }
 
     /// Sets playback volume percentage (`0..=150`, where `100` = unity gain).
+    ///
+    /// Values above `150` are clamped to `150`.
     pub fn set_volume_percent(&self, percent: u8) {
         self.shared
             .volume_percent
             .store(percent.min(150), Ordering::Relaxed);
     }
 
+    /// Returns the current volume percentage in `0..=150`.
     pub fn volume_percent(&self) -> u8 {
         self.shared.volume_percent.load(Ordering::Relaxed)
     }
 
+    /// Mutes or unmutes output without stopping consumption of the audio queue.
     pub fn set_muted(&self, muted: bool) {
         self.shared.muted.store(muted, Ordering::Relaxed);
     }
 
+    /// Toggles mute and returns the new muted state.
     pub fn toggle_mute(&self) -> bool {
         let prev = self.shared.muted.fetch_xor(true, Ordering::Relaxed);
         !prev
     }
 
+    /// Returns whether output is currently muted.
     pub fn is_muted(&self) -> bool {
         self.shared.muted.load(Ordering::Relaxed)
     }
 
+    /// Returns the approximate RMS amplitude of the most recently rendered block.
     pub fn rms_level(&self) -> f32 {
         f32::from_bits(self.shared.rms_bits.load(Ordering::Relaxed))
     }
 
+    /// Returns a reference to the shared A/V clock driven by this player.
     pub fn clock(&self) -> &Arc<AvSyncClock> {
         &self.clock
     }
 
+    /// Snapshots current renderer state, queue depth, RMS level, and shared-clock counters.
+    ///
+    /// Locks `backend_name` only to clone the label; all other fields come from relaxed atomic
+    /// loads.
     pub fn telemetry(&self) -> AudioTelemetry {
         AudioTelemetry {
             backend: self.shared.backend_name.lock().clone(),
@@ -620,6 +745,10 @@ impl AudioPlayer {
         }
     }
 
+    /// Signals the render thread to stop and joins it.
+    ///
+    /// Idempotent: after the first call the handle is `None` and later calls return immediately.
+    /// Blocks until the current render iteration (a few milliseconds) finishes.
     pub fn stop(&mut self) {
         self.stop.store(true, Ordering::Release);
         if let Some(t) = self.thread.take() {
@@ -634,6 +763,11 @@ impl Drop for AudioPlayer {
     }
 }
 
+/// Converts little-endian signed 16-bit PCM into normalized stereo `[L, R]` frames.
+///
+/// Mono input is duplicated into both channels; for multi-channel input only the first two
+/// channels are kept. A trailing odd byte is discarded. Samples are scaled by `1 / 32768`, giving
+/// values in `[-1.0, 1.0]`.
 fn decode_pcm_i16_to_stereo(payload: &[u8], channels: u8) -> Vec<[f32; 2]> {
     let ch = (channels as usize).max(1);
     let sample_count = payload.len() / 2;
@@ -660,6 +794,10 @@ fn decode_pcm_i16_to_stereo(payload: &[u8], channels: u8) -> Vec<[f32; 2]> {
 
 /// Real-time wall-clock Virtual Headless Audio Sink consuming 48kHz stereo frames at exact
 /// wall-clock pace so headless servers / CI runners maintain accurate `AvSyncClock` & `rms_level`.
+///
+/// Runs in 5ms ticks until `stop` is set and renders up to `2400` frames per tick (50ms at
+/// 48kHz) to catch up after a scheduling stall. Until the first audio packet arrives the emitted
+/// frame counter tracks wall-clock time without rendering, so no leading silence is pre-queued.
 fn run_virtual_headless_loop(
     shared: &AudioSharedState,
     clock: &AvSyncClock,
@@ -697,6 +835,7 @@ fn run_virtual_headless_loop(
     }
 }
 
+/// Windows WASAPI shared-mode renderer with endpoint mix-format conversion.
 #[cfg(windows)]
 mod wasapi_out {
     use super::*;
@@ -712,63 +851,104 @@ mod wasapi_out {
     };
     use windows::core::GUID;
 
+    /// `WAVE_FORMAT_PCM` `wFormatTag` for 16/32-bit integer PCM.
     const WAVE_FORMAT_PCM_TAG: u16 = 0x0001;
+    /// `WAVE_FORMAT_IEEE_FLOAT` `wFormatTag` for 32-bit float PCM.
     const WAVE_FORMAT_IEEE_FLOAT_TAG: u16 = 0x0003;
+    /// `WAVE_FORMAT_EXTENSIBLE` `wFormatTag`; the real encoding is carried in `SubFormat`.
     const WAVE_FORMAT_EXTENSIBLE_TAG: u16 = 0xFFFE;
 
+    /// `KSDATAFORMAT_SUBTYPE_PCM` GUID used as `WAVEFORMATEXTENSIBLE::SubFormat`.
     const SUBTYPE_PCM: GUID = GUID::from_u128(0x00000001_0000_0010_8000_00aa00389b71);
+    /// `KSDATAFORMAT_SUBTYPE_IEEE_FLOAT` GUID used as `WAVEFORMATEXTENSIBLE::SubFormat`.
     const SUBTYPE_IEEE_FLOAT: GUID = GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
 
+    /// Packed view of `WAVEFORMATEXTENSIBLE` over the header returned by `GetMixFormat`.
+    ///
+    /// `packed` removes padding assumptions so the layout matches the Win32 header exactly.
     #[repr(C, packed)]
     #[derive(Clone, Copy)]
     struct WaveFormatExtensibleRaw {
+        /// Base `WAVEFORMATEX` header including `cbSize`.
         format: WAVEFORMATEX,
+        /// Union `Samples` (`wValidBitsPerSample` or `wSamplesPerBlock`).
         samples: u16,
+        /// `dwChannelMask` speaker assignment bitmask.
         channel_mask: u32,
+        /// `SubFormat` GUID identifying PCM or IEEE float.
         sub_format: GUID,
     }
 
+    /// Sample layout of the endpoint mix format selected for conversion.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum SampleEncoding {
+        /// 32-bit IEEE float samples.
         Float32,
+        /// 16-bit signed integer PCM samples.
         Pcm16,
+        /// 32-bit signed integer PCM samples.
         Pcm32,
     }
 
+    /// Calls `CoUninitialize` on drop when this thread successfully initialized COM.
     struct ComThreadGuard(bool);
     impl Drop for ComThreadGuard {
         fn drop(&mut self) {
             if self.0 {
+                // SAFETY: the guard is only constructed with `true` when `CoInitializeEx`
+                // succeeded on this thread, and drop runs on that same thread.
                 unsafe { CoUninitialize() };
             }
         }
     }
 
+    /// Runs the WASAPI shared-mode render loop until `stop` is set or the endpoint fails.
+    ///
+    /// Returns `Err` when COM initialization, endpoint discovery, format negotiation, or
+    /// `IAudioClient::Initialize` fails, so the caller can fall back to the virtual sink. A
+    /// `GetCurrentPadding` or `GetBuffer` failure logs a warning and returns `Ok(())`, ending the
+    /// loop. `RPC_E_CHANGED_MODE` from `CoInitializeEx` is accepted because COM is already
+    /// initialized on the thread in another mode.
     pub fn run_wasapi_loop(
         shared: &AudioSharedState,
         clock: &AvSyncClock,
         stop: &AtomicBool,
     ) -> Result<(), String> {
+        // SAFETY: `CoInitializeEx` with no reserved pointer is valid on any thread; a matching
+        // `CoUninitialize` is issued by `ComThreadGuard` only when the call succeeded.
         let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
         let _com = ComThreadGuard(hr.is_ok());
         if hr.is_err() && hr != RPC_E_CHANGED_MODE {
             return Err(format!("CoInitializeEx failed: {hr:?}"));
         }
 
+        // SAFETY: COM is initialized on this thread (or was already initialized in another mode)
+        // and `MMDeviceEnumerator` is a registered system class; the returned interface is
+        // reference counted.
         let enumerator: IMMDeviceEnumerator =
             unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
                 .map_err(|e| format!("CoCreateInstance(MMDeviceEnumerator): {e}"))?;
+        // SAFETY: `enumerator` is a live COM interface for the duration of the call; `eRender` and
+        // `eConsole` select the default playback endpoint.
         let device = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }
             .map_err(|e| format!("GetDefaultAudioEndpoint(eRender): {e}"))?;
+        // SAFETY: `device` is a live interface and `None` lets WASAPI choose the implementation
+        // for the requested `IAudioClient` interface type.
         let audio_client: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None) }
             .map_err(|e| format!("IMMDevice::Activate(IAudioClient): {e}"))?;
 
+        // SAFETY: `audio_client` is live; Windows allocates the returned format with
+        // `CoTaskMemAlloc`, which is released below with `CoTaskMemFree`.
         let mix_ptr = unsafe { audio_client.GetMixFormat() }
             .map_err(|e| format!("IAudioClient::GetMixFormat: {e}"))?;
         if mix_ptr.is_null() {
             return Err("GetMixFormat returned null".into());
         }
 
+        // SAFETY: `mix_ptr` is non-null and points to a WASAPI-allocated `WAVEFORMATEX`; the
+        // extensible tail is read only after checking `cbSize >= 22`, and every read uses
+        // `read_unaligned` because the header comes from a raw pointer. `Initialize` receives that
+        // same valid format pointer, which `CoTaskMemFree` then releases exactly once.
         let (encoding, dst_rate, dst_channels, block_align) = unsafe {
             let wf = ptr::read_unaligned(mix_ptr);
             let tag = wf.wFormatTag;
@@ -811,8 +991,11 @@ mod wasapi_out {
             (enc, rate, ch.max(1), align as usize)
         };
 
+        // SAFETY: `audio_client` has been initialized and stays alive for the whole loop.
         let buffer_frames = unsafe { audio_client.GetBufferSize() }
             .map_err(|e| format!("IAudioClient::GetBufferSize: {e}"))?;
+        // SAFETY: `audio_client` has been initialized; the target type selects the
+        // `IAudioRenderClient` service interface.
         let render_client: IAudioRenderClient = unsafe { audio_client.GetService() }
             .map_err(|e| format!("IAudioClient::GetService(IAudioRenderClient): {e}"))?;
 
@@ -837,6 +1020,7 @@ mod wasapi_out {
                 std::thread::sleep(Duration::from_millis(2));
                 continue;
             }
+            // SAFETY: `audio_client` is initialized and outlives this loop iteration.
             let padding = match unsafe { audio_client.GetCurrentPadding() } {
                 Ok(p) => p,
                 Err(e) => {
@@ -852,8 +1036,13 @@ mod wasapi_out {
                 stereo_buf.resize(to_write as usize, [0.0, 0.0]);
                 resampler.render_stereo(shared, clock, dst_rate, Some(padding), &mut stereo_buf);
 
+                // SAFETY: `to_write` is capped by the free space WASAPI reports and by the buffer
+                // size; the returned pointer is valid for `to_write` frames until `ReleaseBuffer`.
                 match unsafe { render_client.GetBuffer(to_write) } {
                     Ok(dst_ptr) if !dst_ptr.is_null() => {
+                        // SAFETY: `dst_ptr` points to `to_write` frames as returned by
+                        // `GetBuffer` and `stereo_buf` was resized to `to_write` frames above.
+                        // `ReleaseBuffer` is called exactly once for the acquired buffer.
                         unsafe {
                             write_endpoint_samples(
                                 dst_ptr,
@@ -865,6 +1054,8 @@ mod wasapi_out {
                             let _ = render_client.ReleaseBuffer(to_write, 0);
                         }
                         if !started {
+                            // SAFETY: `audio_client` is initialized and started only once, after
+                            // the first buffer has been committed.
                             unsafe { audio_client.Start() }
                                 .map_err(|e| format!("IAudioClient::Start: {e}"))?;
                             started = true;
@@ -881,12 +1072,23 @@ mod wasapi_out {
             std::thread::sleep(Duration::from_millis(4));
         }
 
+        // SAFETY: `audio_client` is initialized and still alive; any stop error is ignored
+        // because the render loop is exiting.
         unsafe {
             let _ = audio_client.Stop();
         }
         Ok(())
     }
 
+    /// Writes stereo `[L, R]` frames into the WASAPI endpoint buffer in its native encoding.
+    ///
+    /// Mono endpoints receive the average of both channels, and channels beyond the first two
+    /// are zero-filled. Samples are clamped to `[-1.0, 1.0]` before integer conversion.
+    ///
+    /// # Safety
+    /// `dst_ptr` must point to at least `stereo.len() * block_align` writable bytes of a WASAPI
+    /// render buffer obtained from `GetBuffer` for at least `stereo.len()` frames, and
+    /// `block_align` and `dst_channels` must match that buffer's mix format.
     unsafe fn write_endpoint_samples(
         dst_ptr: *mut u8,
         stereo: &[[f32; 2]],

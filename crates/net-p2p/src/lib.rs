@@ -1,10 +1,41 @@
+//! Networking layer for PrismaDesk: NAT traversal, relay hot-standby, and end-to-end encrypted
+//! UDP media transport.
+//!
+//! Media and control traffic shares one UDP port behind the 28-byte `WireHeader` (a length-
+//! prefixed TCP relay carries the same frames when UDP is blocked) and is end-to-end encrypted
+//! with a [`SessionCipher`] (X25519 + HKDF-SHA256 + ChaCha20-Poly1305, with the header as AAD).
+//! Modules and their responsibilities:
+//!
+//! * [`crypto`] — session ciphers and their 4096-packet anti-replay window, ephemeral X25519
+//!   handshake helpers, MAC-authenticated hole-punch probes, and dual-stack socket address
+//!   helpers.
+//! * [`fec`] — GF(2^8) Cauchy Reed-Solomon video packetization, frame reassembly, and an
+//!   outbound shard retransmit cache.
+//! * [`punch_transport`] — [`HybridSessionTransport`], which races LAN, IPv6, UPnP/NAT-PMP,
+//!   UDP hole-punching and relay paths, promotes P2P over relay without breaking the stream,
+//!   fragments large control messages, and runs the reliable-control ack path.
+//! * [`signaling_framing`] — length-prefixed (optionally PSK-encrypted) framing for
+//!   `SignalingMessage` streams.
+//! * [`stun_nat`] — STUN probing and NAT type classification, NAT-PMP gateway discovery, local
+//!   interface candidates, STUN datagram codec, and hole-punch target expansion.
+//! * [`wol`] — Wake-on-LAN magic packet construction and MAC address parsing/formatting.
+//!
+//! Every module is re-exported at the crate root; shared failures are reported through
+//! [`NetError`].
 use thiserror::Error;
 
+/// End-to-end session cryptography: X25519/HKDF-SHA256/ChaCha20-Poly1305 ciphers, anti-replay
+/// window, ephemeral handshake helpers, punch-probe MACs, and dual-stack address utilities.
 pub mod crypto;
+/// GF(2^8) Cauchy Reed-Solomon video FEC packetizer, frame assembler, and shard retransmit cache.
 pub mod fec;
+/// Hybrid single-socket UDP/TCP P2P and relay transport ([`HybridSessionTransport`]).
 pub mod punch_transport;
+/// Length-prefixed framing and optional PSK encryption for TCP/TLS signaling streams.
 pub mod signaling_framing;
+/// STUN/NAT-PMP discovery, NAT classification, and hole-punch candidate expansion.
 pub mod stun_nat;
+/// Wake-on-LAN magic packet helpers.
 pub mod wol;
 
 pub use crypto::*;
@@ -14,26 +45,41 @@ pub use signaling_framing::*;
 pub use stun_nat::*;
 pub use wol::*;
 
+/// Errors returned by the PrismaDesk networking layer.
+///
+/// Variants wrap lower-layer failures (`Io`, `Proto`) or describe transport, crypto, replay and
+/// FEC violations.
 #[derive(Debug, Error)]
 pub enum NetError {
+    /// An OS socket or other I/O operation failed.
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+    /// A `prismadesk_proto` wire encode or decode operation failed.
     #[error("wire protocol error: {0}")]
     Proto(#[from] prismadesk_proto::ProtoError),
+    /// Key derivation, AEAD, MAC or handshake validation failed.
     #[error("crypto error: {0}")]
     Crypto(String),
+    /// An authenticated datagram was rejected by the anti-replay window; carries the offending
+    /// `packet_seq`.
     #[error("replay packet rejected: seq={0}")]
     ReplayRejected(u64),
+    /// Video FEC packetization or reassembly failed.
     #[error("FEC erasure coding error: {0}")]
     Fec(String),
+    /// The peer violated transport framing or protocol rules.
     #[error("protocol violation: {0}")]
     Protocol(String),
+    /// A MAC address string could not be parsed.
     #[error("invalid MAC address: {0}")]
     InvalidMacAddress(String),
+    /// No UDP or TCP relay path is currently active, so the datagram cannot be routed.
     #[error("no active P2P or Relay transport path available")]
     NoActiveTransportPath,
 }
 
+/// Unit and async loopback tests covering ciphers, anti-replay, FEC, NAT helpers, Wake-on-LAN,
+/// hole-punch promotion, fragmentation, and reliable control delivery.
 #[cfg(test)]
 mod tests {
     use std::net::SocketAddr;

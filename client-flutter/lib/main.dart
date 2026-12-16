@@ -1,3 +1,12 @@
+// ============================================================================
+// Entry point of the standalone Flutter PrismaDesk interface.
+//
+// `PrismaAppController` owns the single `PrismaDeskFfi` binding, polls the
+// engine UI event queue every 120 ms and holds the preview workspace data
+// (cluster configuration, hosts, displays and RemoteApp catalog). When the
+// native engine is unavailable the binding runs in mock mode and the
+// dashboard shows "Engine Preview Mode".
+// ============================================================================
 import 'dart:async';
 
 import 'package:material_ui/material_ui.dart';
@@ -9,13 +18,20 @@ import 'screens/network_relay_settings_screen.dart';
 import 'screens/remote_desktop_screen.dart';
 import 'screens/seamless_app_drawer_screen.dart';
 
+/// Initializes Flutter bindings and runs the [PrismaDeskApp] widget.
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
   runApp(const PrismaDeskApp());
 }
 
-/// Shared cross-platform controller bridging `PrismaDeskFfi` and all Flutter screens.
+/// Shared application controller bridging [PrismaDeskFfi] and all Flutter screens.
+///
+/// It is a [ChangeNotifier] listened to by the widget tree. Construction
+/// configures the native engine with the initial `clusterConfig` and starts a
+/// 120 ms periodic timer that drains UI events and updates telemetry. The
+/// host, display and RemoteApp lists start as preview data.
 class PrismaAppController extends ChangeNotifier {
+  /// Creates the controller, configures the cluster and starts the event poll timer.
   PrismaAppController() : ffi = PrismaDeskFfi.open() {
     ffi.configureCluster(clusterConfig);
     _pollTimer = Timer.periodic(
@@ -24,20 +40,33 @@ class PrismaAppController extends ChangeNotifier {
     );
   }
 
+  /// Native FFI binding, or its mock engine in preview mode.
   final PrismaDeskFfi ffi;
+  /// Periodic timer draining UI events; cancelled in `dispose`.
   Timer? _pollTimer;
 
+  /// Selected destination index: 0 dashboard, 1 network, 2 remote desktop, 3 seamless apps.
   int navIndex = 0;
+  /// Latest session telemetry snapshot; refreshed from UI events.
   SessionStats stats = SessionStats.disconnected();
+  /// Host targeted by the active remote or seamless session.
   HostProfile? activeHost;
+  /// Host display id targeted by input routing and full-desktop view mode.
   int activeDisplayId = 1;
+  /// Whether the host privacy black-screen command is currently enabled.
   bool privacyBlankScreen = false;
+  /// Flutter external texture id rendered by the desktop page, or `null` to show the preview
+  /// placeholder.
   int? nativeTextureId;
+  /// Latest NAT probe result, or `null` before the first probe.
   NatDiagnosticReport? natDiagnostics;
 
+  /// Wake progress events received for the current wake attempt.
   final List<WakeProgressEvent> wakeEvents = <WakeProgressEvent>[];
+  /// Current Seamless window tree snapshot, replaced from engine events or preview mocks.
   final List<AnchoredWindowView> seamlessWindows = <AnchoredWindowView>[];
 
+  /// Active self-hosted signaling, STUN and relay configuration sent to the engine.
   ServerClusterConfig clusterConfig = ServerClusterConfig(
     signalingEndpoint: 'prisma.home.lan:21116',
     stunPrimary: 'prisma.home.lan:21117',
@@ -65,6 +94,7 @@ class PrismaAppController extends ChangeNotifier {
     clusterAccessKey: 'prisma-private-cluster-key',
   );
 
+  /// Preview workstation list shown on the dashboard and used as session targets.
   final List<HostProfile> hosts = [
     HostProfile(
       deviceId: 'win-rtx5070ti-studio',
@@ -167,6 +197,7 @@ class PrismaAppController extends ChangeNotifier {
     ),
   ];
 
+  /// Preview catalog of launchable RemoteApps.
   final List<RemoteAppEntry> remoteApps = const [
     RemoteAppEntry(
       appId: 'adobe-photoshop',
@@ -206,22 +237,31 @@ class PrismaAppController extends ChangeNotifier {
     ),
   ];
 
+  /// Selects the destination at `idx` and notifies listeners.
   void setNavIndex(int idx) {
     navIndex = idx;
     notifyListeners();
   }
 
+  /// Replaces `clusterConfig`, pushes it to the native handle and notifies listeners.
   void updateClusterConfig(ServerClusterConfig next) {
     clusterConfig = next;
     ffi.configureCluster(next);
     notifyListeners();
   }
 
+  /// Runs the NAT probe synchronously through the FFI and stores the result.
+  ///
+  /// Blocks the calling thread while the native probe runs.
   void runNatDiagnostics() {
     natDiagnostics = ffi.probeNatDiagnostics();
     notifyListeners();
   }
 
+  /// Connects to `host` in `FullDesktop` view mode and switches to the Remote Desktop page.
+  ///
+  /// Targets the host's first display (or display 1) as `activeDisplayId`, then
+  /// refreshes `stats` from the engine.
   void connectFullDesktop(HostProfile host) {
     activeHost = host;
     activeDisplayId = host.displays.isNotEmpty ? host.displays.first.displayId : 1;
@@ -240,6 +280,10 @@ class PrismaAppController extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Connects to `host` in `SeamlessApp` launcher mode and switches to the Seamless Apps page.
+  ///
+  /// Requests the `catalog` app id with the virtual-display sandbox and
+  /// process-isolated audio flags enabled.
   void connectSeamlessLauncher(HostProfile host) {
     activeHost = host;
     ffi.connectDirectLan(
@@ -259,6 +303,7 @@ class PrismaAppController extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Disconnects the session, refreshes telemetry and clears the Seamless window list.
   void disconnectSession() {
     ffi.disconnect();
     stats = ffi.getStats();
@@ -266,6 +311,7 @@ class PrismaAppController extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Clears previous wake events and dispatches the host's wake methods.
   void triggerRemoteWake(HostProfile host) {
     wakeEvents.clear();
     notifyListeners();
@@ -275,15 +321,22 @@ class PrismaAppController extends ChangeNotifier {
     );
   }
 
+  /// Sends a one-click host power action; `force` applies to shutdown and reboot.
   void sendHostPowerAction(HostPowerAction action, {bool force = false}) {
     ffi.sendPowerAction(action, force: force);
   }
 
+  /// Sets the active display id used for input routing and full-desktop streaming.
   void selectDisplay(int displayId) {
     activeDisplayId = displayId;
     notifyListeners();
   }
 
+  /// Sends a `CreateMonitor` virtual display command and appends a matching descriptor locally.
+  ///
+  /// The new display is appended to the active host (or the first preview
+  /// host), receives the next free display id and becomes `activeDisplayId`.
+  /// `hdr` defaults to `true`; `dpiScalePercent` is a percentage such as `150`.
   void addVirtualDisplayMatchingDevice({
     required int width,
     required int height,
@@ -329,6 +382,7 @@ class PrismaAppController extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Updates the local privacy flag and sends `SetPrivacyBlankPhysicalMonitors` to the host.
   void togglePrivacyBlankScreen(bool enabled) {
     privacyBlankScreen = enabled;
     ffi.sendVirtualDisplayCommand({
@@ -337,6 +391,11 @@ class PrismaAppController extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Sends a `LaunchApp` Seamless command for `app` with the requested isolation flags.
+  ///
+  /// In mock mode a synthetic main window is appended to `seamlessWindows`
+  /// so the preview stage has something to render; with a real engine the
+  /// window tree is updated from `seamless` UI events.
   void launchSeamlessApp(
     RemoteAppEntry app, {
     required bool useVirtualDisplaySandbox,
@@ -386,6 +445,10 @@ class PrismaAppController extends ChangeNotifier {
   }
 
   /// Demonstrates a Win32 `#32768` context popup menu anchored to a parent seamless window.
+  ///
+  /// Local preview helper: it replaces any existing popup with the same
+  /// derived id (`parentWindowId + 0x5000`) and does not send a command to
+  /// the host.
   void spawnAnchoredPopupDemo(AnchoredWindowView parent) {
     final popupId = parent.meta.windowId + 0x5000;
     seamlessWindows.removeWhere((w) => w.meta.windowId == popupId);
@@ -418,6 +481,7 @@ class PrismaAppController extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Sends a `CloseWindow` command and removes the window and its owned children locally.
   void closeSeamlessWindow(int windowId) {
     ffi.sendSeamlessCommand({
       'CloseWindow': {'window_id': windowId},
@@ -428,6 +492,12 @@ class PrismaAppController extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Drains all queued UI events and applies them to controller state.
+  ///
+  /// Handles `wake_progress` (appends events and marks the target host online
+  /// on `HostServiceOnline`), `stats_updated` (replaces `stats`) and
+  /// `seamless` (fetches the window snapshot when non-empty). Any consumed
+  /// event triggers a single `notifyListeners` call, even for unhandled types.
   void _drainEventsAndRefresh() {
     var changed = false;
     while (true) {
@@ -465,6 +535,7 @@ class PrismaAppController extends ChangeNotifier {
     }
   }
 
+  /// Cancels the poll timer, destroys the native handle and disposes the notifier.
   @override
   void dispose() {
     _pollTimer?.cancel();
@@ -473,14 +544,21 @@ class PrismaAppController extends ChangeNotifier {
   }
 }
 
+/// Root widget of the standalone Flutter UI.
+///
+/// Builds the dark Material 3 theme and owns the single [PrismaAppController]
+/// shared with every screen.
 class PrismaDeskApp extends StatefulWidget {
+  /// Creates the app widget.
   const PrismaDeskApp({super.key});
 
   @override
   State<PrismaDeskApp> createState() => _PrismaDeskAppState();
 }
 
+/// Owns the [PrismaAppController] for the lifetime of [PrismaDeskApp].
 class _PrismaDeskAppState extends State<PrismaDeskApp> {
+  /// Controller created in `initState` and disposed with this state.
   late final PrismaAppController _controller;
 
   @override
@@ -530,6 +608,7 @@ class _PrismaDeskAppState extends State<PrismaDeskApp> {
       title: 'PrismaDesk',
       debugShowCheckedModeBanner: false,
       theme: theme,
+      // Rebuild the shell whenever the controller notifies listeners.
       home: AnimatedBuilder(
         animation: _controller,
         builder: (context, _) => _PrismaShell(controller: _controller),
@@ -538,14 +617,21 @@ class _PrismaDeskAppState extends State<PrismaDeskApp> {
   }
 }
 
+/// Responsive shell that switches between a navigation rail and a bottom bar.
+///
+/// Shows the page for `controller.navIndex`; wide windows (at least 900 px)
+/// use a navigation rail, narrower windows use a bottom navigation bar.
 class _PrismaShell extends StatelessWidget {
+  /// Creates the shell bound to `controller`.
   const _PrismaShell({required this.controller});
 
+  /// Shared app controller providing navigation state and page data.
   final PrismaAppController controller;
 
   @override
   Widget build(BuildContext context) {
     final isWide = MediaQuery.sizeOf(context).width >= 900;
+    // Pages are ordered to match the destination entries and `navIndex`.
     final pages = [
       DashboardScreen(controller: controller),
       NetworkRelaySettingsScreen(controller: controller),
@@ -560,6 +646,8 @@ class _PrismaShell extends StatelessWidget {
       (Icons.apps_rounded, 'Seamless Apps'),
     ];
 
+    // Wide layouts use a navigation rail; narrow layouts use a bottom bar.
+    // The brand block and extended rail appear only when width is at least 1220 px.
     if (isWide) {
       return Scaffold(
         body: Row(

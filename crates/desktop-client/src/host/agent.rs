@@ -10,6 +10,12 @@
 //!   beacon and opens the session itself; no server is involved.
 //! - **Cluster**: registration with `prismadesk-serverd`; the server pushes a `PunchCoordinate`
 //!   for every peer that asks, and both sides punch / fall back to the relay.
+//!
+//! [`HostAgent::start`] is the entry point. It spawns Tokio tasks on the supplied runtime: an
+//! event pump that applies [`HostEvent`]s to the shared [`HostStatus`], the cluster loop (when a
+//! `ServerClusterConfig` is given) and the direct-LAN listener. Each accepted connection is handed
+//! to `host::session::run` as its own task. [`HostAgent::stop`] (also called from `Drop`) sets the
+//! stop flag and aborts those tasks.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -39,23 +45,42 @@ use super::session::{
 };
 
 /// Concurrent direct-LAN sessions one instance accepts.
+///
+/// Additional handshakes and new legacy-PSK sessions are dropped until a slot frees up (closed
+/// session entries are pruned once per second).
 const MAX_DIRECT_SESSIONS: usize = 4;
+/// Interval between `Heartbeat` messages sent to the signaling server.
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
+/// Timeout for the STUN NAT probe run on a freshly bound session socket.
 const STUN_PROBE_TIMEOUT: Duration = Duration::from_millis(800);
+/// Number of hole-punch rounds passed to `start_punch_and_relay_race`.
 const HOLE_PUNCH_ROUNDS: usize = 5;
+/// Delay between hole-punch rounds.
 const HOLE_PUNCH_INTERVAL: Duration = Duration::from_millis(30);
 
+/// Events emitted by host tasks that update [`HostStatus`].
+///
+/// They are sent over an unbounded channel to the event-pump task spawned by
+/// [`HostAgent::start`], which calls `apply_event` under the status lock.
 #[derive(Debug, Clone)]
 pub enum HostEvent {
+    /// A session task started; `peer` is the initial peer hint and `via` is `lan` or `cluster`.
+    ///
+    /// Fields: `session_id` is the wire session id, `peer` a temporary label (`lan:<addr>` or the
+    /// peer device id from signaling), and `via` the transport that created the session.
     SessionStarted {
         session_id: u64,
         peer: String,
         via: &'static str,
     },
+    /// The peer passed `Authenticate`; `peer_device_id` replaces the stored session's peer label.
     SessionAuthenticated {
         session_id: u64,
         peer_device_id: String,
     },
+    /// A session task finished and should be removed from [`HostStatus::sessions`].
+    ///
+    /// `reason` is `"closed"` on a normal end or the error string that ended the session.
     SessionEnded {
         session_id: u64,
         reason: String,
@@ -65,32 +90,62 @@ pub enum HostEvent {
 /// One peer currently controlling this machine.
 #[derive(Debug, Clone)]
 pub struct InboundSession {
+    /// Wire session identifier of the inbound connection.
     pub session_id: u64,
+    /// Peer label: `lan:<addr>` for direct-LAN sessions until authentication, a peer device id
+    /// for cluster sessions, replaced by the authenticated `peer_device_id` once known.
     pub peer: String,
+    /// Transport that created the session: `lan` or `cluster`.
     pub via: &'static str,
+    /// Seconds since the Unix epoch when the session started.
     pub since_unix: u64,
 }
 
 /// Snapshot of the host side for the UI.
+///
+/// Shared as `Arc<parking_lot::Mutex<HostStatus>>` between the UI, the event pump and the
+/// signaling / direct-LAN tasks.
 #[derive(Debug, Clone, Default)]
 pub struct HostStatus {
+    /// Whether the cluster signaling registration is currently active.
     pub registered: bool,
+    /// Signaling endpoint the host registered with, if any.
     pub signaling: Option<String>,
+    /// Most recent signaling or LAN-listener error message, if any.
     pub last_error: Option<String>,
+    /// Whether the direct-LAN UDP listener is bound and running.
     pub direct_listening: bool,
+    /// Bound direct-LAN port; `0` when not listening.
     pub direct_port: u16,
+    /// NAT type detected by the latest STUN probe on a session socket, if any.
     pub nat: Option<NatType>,
+    /// Live inbound sessions.
     pub sessions: Vec<InboundSession>,
 }
 
-/// Handle to the running host tasks. Stopping it ends registration, the LAN listener and every
-/// inbound session.
+/// Handle to the running host tasks.
+///
+/// Stopping it sets the stop flag and aborts the event pump, the cluster signaling loop and the
+/// direct-LAN listener. Aborting the listener drops its session routing channels, which ends
+/// direct-LAN session tasks; cluster session tasks are detached and end on their own when the
+/// peer leaves or goes silent.
 pub struct HostAgent {
+    /// Cooperative stop flag checked by the background loops.
     stop: Arc<AtomicBool>,
+    /// Join handles aborted by `stop` (event pump, cluster loop, direct listener).
     tasks: Mutex<Vec<JoinHandle<()>>>,
 }
 
 impl HostAgent {
+    /// Starts the host lifecycle tasks on `rt` and returns a handle that stops them on drop.
+    ///
+    /// When `allow_incoming` is false (strict `ControllerOnly` mode), no task is spawned, no
+    /// socket is bound and `status` is reset to [`HostStatus::default`]. Otherwise this spawns the
+    /// event pump, the cluster signaling loop when `cluster` is `Some`, and the direct-LAN
+    /// listener on `direct_port` (`0` binds an ephemeral port).
+    ///
+    /// `identity` is the host's long-term X25519 identity used for direct-LAN handshakes and
+    /// cluster session keys; `backend` is invoked once per session on its media thread.
     #[allow(clippy::too_many_arguments)]
     pub fn start(
         rt: &tokio::runtime::Handle,
@@ -151,6 +206,9 @@ impl HostAgent {
         }
     }
 
+    /// Signals the loops to stop and aborts every spawned task.
+    ///
+    /// Idempotent: the task vector is drained, so later calls only reset the stop flag.
     pub fn stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
         for task in self.tasks.lock().drain(..) {
@@ -165,6 +223,10 @@ impl Drop for HostAgent {
     }
 }
 
+/// Applies one [`HostEvent`] to `status` under the status lock.
+///
+/// `SessionStarted` replaces an existing entry with the same session id and stamps `since_unix`;
+/// `SessionAuthenticated` updates the peer label; `SessionEnded` removes the entry.
 fn apply_event(status: &Mutex<HostStatus>, event: HostEvent) {
     let mut st = status.lock();
     match event {
@@ -196,6 +258,11 @@ fn apply_event(status: &Mutex<HostStatus>, event: HostEvent) {
     }
 }
 
+/// Keeps the cluster signaling connection alive until `stop` is set.
+///
+/// Runs `cluster_once` in a loop, recording failures in [`HostStatus`] and reconnecting with
+/// exponential backoff that starts at 2 s, doubles per attempt up to 30 s and resets to 2 s after
+/// a clean return. The wait between attempts polls `stop` every 250 ms so shutdown is prompt.
 async fn cluster_loop(
     settings: Arc<HostSettings>,
     cluster: ServerClusterConfig,
@@ -225,6 +292,20 @@ async fn cluster_loop(
     status.lock().registered = false;
 }
 
+/// Runs one signaling connection lifetime and returns when `stop` is set or the connection
+/// fails.
+///
+/// Binds a fresh UDP socket (STUN-probed when both STUN endpoints resolve), connects to
+/// `cluster.signaling_endpoint`, and sends `Register` (encrypted when the cluster has an access
+/// key) with the socket's candidates. After `RegisterAck` it exchanges `Heartbeat` messages and
+/// handles `PunchCoordinate`: each coordinate starts a cluster session that takes over the
+/// current socket, after which a fresh socket is probed and announced so the next peer can reach
+/// the host.
+///
+/// # Errors
+///
+/// Returns an error string on socket bind, TCP connect, registration rejection, session key
+/// derivation, or heartbeat / signaling read-write failure.
 async fn cluster_once(
     settings: &Arc<HostSettings>,
     cluster: &ServerClusterConfig,
@@ -364,6 +445,11 @@ async fn cluster_once(
     }
 }
 
+/// Spawns a detached task that runs the hole-punch / relay race on `transport` and then the
+/// session loop reading directly from that socket.
+///
+/// A punch failure is only logged; the session still starts and may use the relay path. The
+/// session reports itself as arriving via `cluster`.
 #[allow(clippy::too_many_arguments)]
 fn spawn_cluster_session(
     settings: Arc<HostSettings>,
@@ -407,6 +493,21 @@ fn spawn_cluster_session(
     });
 }
 
+/// Binds the direct-LAN UDP listener on `port` and routes datagrams to per-session channels.
+///
+/// `port == 0` binds an ephemeral port; the actual port is published through `status`. On bind
+/// failure the error is stored in `status.last_error` and the loop returns. The listener accepts
+/// at most [`MAX_DIRECT_SESSIONS`] concurrent sessions and works without any server:
+///
+/// - Forward-secret handshakes (`ChannelKind::Handshake`, unencrypted) are answered with a
+///   `HostHello` datagram; the cached reply is re-sent if the same `ClientHello` arrives again.
+/// - Legacy PSK sessions start on an encrypted `Control` datagram whose `session_id` is unknown;
+///   the key is derived from the host password and that session id via [`direct_lan_psk`].
+/// - Datagrams for known sessions are forwarded to the session task through the session's
+///   `DatagramSource::Fed` channel.
+///
+/// Session entries whose receiver is closed are pruned on a one-second tick, which is also where
+/// `stop` is checked. Exiting clears `status.direct_listening`.
 async fn direct_loop(
     settings: Arc<HostSettings>,
     identity: DeviceIdentity,
@@ -433,8 +534,12 @@ async fn direct_loop(
     }
     info!(port = bound_port, device_id = %settings.device_id, "direct-LAN host listener ready");
 
+    /// Routing entry for one live direct-LAN session.
     struct Entry {
+        /// Channel feeding datagrams to the session's `DatagramSource::Fed` receiver.
         tx: mpsc::UnboundedSender<(Bytes, SocketAddr)>,
+        /// Cached `HostHello` reply re-sent on duplicate `ClientHello` for this session id, or
+        /// `None` for legacy PSK sessions.
         host_hello_reply: Option<Bytes>,
     }
     let mut sessions: HashMap<u64, Entry> = HashMap::new();
@@ -554,6 +659,9 @@ async fn direct_loop(
 
 /// Binds a session socket and discovers the addresses peers can reach it on. The STUN probe must
 /// run on this socket: it is what creates the NAT mapping the peers will punch toward.
+///
+/// Without usable STUN endpoints (or when the probe fails) the NAT type stays
+/// `NatType::PortRestrictedCone` and only local interface candidates are returned.
 async fn probe_socket(
     settings: &HostSettings,
     stun: Option<(SocketAddr, SocketAddr)>,
@@ -579,6 +687,10 @@ async fn probe_socket(
     Ok((Arc::new(socket), nat, candidates))
 }
 
+/// Resolves an endpoint specification to one socket address.
+///
+/// Parses an `IP:port` literal first; otherwise resolves the host name and takes the first
+/// returned address. Returns `None` for empty input or resolution failure.
 async fn resolve(spec: &str) -> Option<SocketAddr> {
     let spec = spec.trim();
     if spec.is_empty() {
@@ -590,6 +702,7 @@ async fn resolve(spec: &str) -> Option<SocketAddr> {
     lookup_host(spec).await.ok()?.next()
 }
 
+/// Returns the current Unix time in seconds, or `0` if the clock is earlier than the epoch.
 fn now_unix() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

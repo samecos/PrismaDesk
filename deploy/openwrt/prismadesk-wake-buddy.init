@@ -10,8 +10,10 @@
 #
 # 配置：把 deploy/wake-buddy.example.env 的内容按 KEY=VALUE 写入 /etc/prismadesk.env
 
+# 开机启动顺序 / 关机顺序
 START=95
 STOP=10
+# 由 procd 托管进程，负责启动、重启与日志
 USE_PROCD=1
 
 PROG=/usr/bin/prismadesk-wake-buddy
@@ -38,6 +40,7 @@ start_service() {
     procd_close_instance
 }
 
+# reload 等价于先 stop 再 start
 reload_service() {
     stop
     start

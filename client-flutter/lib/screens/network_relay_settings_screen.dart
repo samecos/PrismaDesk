@@ -1,3 +1,8 @@
+// ============================================================================
+// Self-hosted P2P and relay cluster settings: edits the signaling, STUN and
+// cluster key fields plus the relay node list, runs the native dual-port
+// STUN NAT probe and renders its candidates.
+// ============================================================================
 import 'dart:math';
 
 import 'package:material_ui/material_ui.dart';
@@ -5,9 +10,15 @@ import 'package:material_ui/material_ui.dart';
 import '../main.dart';
 import '../models/prisma_models.dart';
 
+/// Settings page for the self-hosted signaling, STUN and relay cluster.
+///
+/// Edits a local copy of `PrismaAppController.clusterConfig`; pressing Apply
+/// Cluster Config pushes the new configuration to the native engine.
 class NetworkRelaySettingsScreen extends StatefulWidget {
+  /// Creates the settings page bound to `controller`.
   const NetworkRelaySettingsScreen({super.key, required this.controller});
 
+  /// Shared app controller providing the cluster configuration and NAT probe.
   final PrismaAppController controller;
 
   @override
@@ -15,13 +26,20 @@ class NetworkRelaySettingsScreen extends StatefulWidget {
       _NetworkRelaySettingsScreenState();
 }
 
+/// Holds the text controllers and editable relay list for [NetworkRelaySettingsScreen].
 class _NetworkRelaySettingsScreenState
     extends State<NetworkRelaySettingsScreen> {
+  /// Text controller for the primary signaling endpoint.
   late final TextEditingController _signalingCtrl;
+  /// Text controller for the primary STUN endpoint.
   late final TextEditingController _stunPrimaryCtrl;
+  /// Text controller for the secondary STUN endpoint.
   late final TextEditingController _stunSecondaryCtrl;
+  /// Text controller for the optional cluster access key (obscured input).
   late final TextEditingController _clusterKeyCtrl;
+  /// Editable copy of the configured relay nodes.
   late List<RelayNodeConfig> _relays;
+  /// Whether the simulated latency test is running; disables the test button.
   bool _testingLatency = false;
 
   @override
@@ -44,6 +62,9 @@ class _NetworkRelaySettingsScreenState
     super.dispose();
   }
 
+  /// Builds a [ServerClusterConfig] from the form fields and applies it to the controller.
+  ///
+  /// Trims whitespace from endpoints and stores an empty access key as `null`.
   void _saveClusterConfig() {
     final next = ServerClusterConfig(
       signalingEndpoint: _signalingCtrl.text.trim(),
@@ -61,9 +82,16 @@ class _NetworkRelaySettingsScreenState
     );
   }
 
+  /// Simulates a relay latency test by jittering each node's measured RTT.
+  ///
+  /// Waits 350 ms to show a testing state, then adjusts each
+  /// `RelayNodeConfig.measuredRttMs` by up to 2 ms around its current value
+  /// (default 35 ms), clamped to 1.2 to 220 ms. This is preview UI behavior
+  /// only; it does not probe the relay nodes over the network.
   Future<void> _measureRelayLatencies() async {
     setState(() => _testingLatency = true);
     await Future<void>.delayed(const Duration(milliseconds: 350));
+    // Preview-only jitter around the current RTT; no packets are sent.
     final rng = Random();
     for (final node in _relays) {
       final base = node.measuredRttMs ?? 35.0;
@@ -73,6 +101,10 @@ class _NetworkRelaySettingsScreenState
     setState(() => _testingLatency = false);
   }
 
+  /// Shows a dialog for adding a relay node and appends it to `_relays` on confirm.
+  ///
+  /// The UDP endpoint is required; the TLS-443 endpoint is stored as `null`
+  /// when left blank. The dialog starts with example Singapore values.
   Future<void> _addRelayDialog() async {
     final regionCtrl = TextEditingController(text: 'Singapore Edge Relay');
     final udpCtrl = TextEditingController(text: 'sin-relay.example.com:21119');

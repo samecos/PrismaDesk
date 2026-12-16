@@ -1,5 +1,12 @@
-//! Integration test #3 — live UDP relay session binding and end-to-end encrypted
-//! `HybridSessionTransport` forwarding (plus the TCP-443 disguised fallback bridge).
+//! Integration tests for relay session binding and forwarding through an in-process `ServerDaemon`.
+//!
+//! `ServerConfig::loopback_ephemeral()` enables the UDP relay and the TCP fallback listener on
+//! ephemeral loopback ports, so every test uses real local sockets without external network access.
+//! The suite covers UDP session binding and `BindAck` peer-bound state, byte-for-byte forwarding
+//! and per-session counters, rejection of invalid tokens, unknown sessions and unbound source
+//! addresses, end-to-end encrypted `HybridSessionTransport` traffic whose relay path wins with no
+//! direct candidates, TCP/UDP bridging over the length-prefixed fallback port, and the HTTP decoy
+//! returned to non-PrismaDesk probers.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -13,9 +20,12 @@ use prismadesk_serverd::{ServerConfig, ServerDaemon};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 
+/// Per-operation timeout for relay sockets so a missing reply fails the test promptly instead of
+/// hanging the suite.
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Builds an opaque "already encrypted" session datagram; the relay must forward it verbatim.
+/// Builds an opaque, already-encrypted `VideoShard` datagram flagged as encrypted and relayed, with
+/// an arbitrary payload that the relay must forward verbatim without decryption.
 fn fake_session_datagram(session_id: u64, seq: u64, payload: &[u8]) -> Vec<u8> {
     let header = WireHeader::new(
         ChannelKind::VideoShard,
@@ -29,6 +39,13 @@ fn fake_session_datagram(session_id: u64, seq: u64, payload: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Receives one relay control datagram, checks its `WireHeader` identifies a `RelayEnvelope` for
+/// `session_id`, and decodes the `RelayControlPacket` payload.
+///
+/// # Panics
+///
+/// Panics if no datagram arrives within [`IO_TIMEOUT`], the header is invalid or mismatched, or
+/// the payload cannot be decoded.
 async fn expect_bind_ack(socket: &UdpSocket, session_id: u64) -> RelayControlPacket {
     let mut buf = vec![0u8; 1500];
     let (len, _src) = tokio::time::timeout(IO_TIMEOUT, socket.recv_from(&mut buf))
@@ -41,6 +58,12 @@ async fn expect_bind_ack(socket: &UdpSocket, session_id: u64) -> RelayControlPac
     decode_bincode(&buf[WireHeader::LEN..len]).expect("decode BindAck")
 }
 
+/// Verifies that the UDP relay binds two peers to a pre-allocated session, reports `peer_bound`
+/// correctly on each `BindAck`, and forwards encrypted datagrams byte-for-byte in both directions
+/// while counting packets and bytes.
+///
+/// The first binder must see `peer_bound == false` and the second `true`. A failure means session
+/// slot binding, bidirectional forwarding or relay accounting regressed.
 #[tokio::test]
 async fn udp_relay_binds_two_peers_and_acks_peer_bound_state() {
     let daemon = ServerDaemon::start(ServerConfig::loopback_ephemeral())
@@ -121,6 +144,11 @@ async fn udp_relay_binds_two_peers_and_acks_peer_bound_state() {
     daemon.shutdown().await;
 }
 
+/// Verifies that the UDP relay silently drops binds with an invalid token or unknown session id and
+/// never forwards datagrams from an unbound source address.
+///
+/// Each negative case waits briefly for a reply or forwarded packet and expects silence. A failure
+/// means an unauthenticated peer could bind to or inject traffic into a relay session.
 #[tokio::test]
 async fn udp_relay_rejects_invalid_token_and_unknown_session() {
     let daemon = ServerDaemon::start(ServerConfig::loopback_ephemeral())
@@ -178,6 +206,12 @@ async fn udp_relay_rejects_invalid_token_and_unknown_session() {
     daemon.shutdown().await;
 }
 
+/// Verifies that two `HybridSessionTransport` peers using ECDH-derived `SessionCipher`s exchange
+/// control messages through a pre-allocated UDP relay when no direct path exists.
+///
+/// Both sides race with `NatType::UdpBlocked`, an empty candidate list and the relay ticket, so the
+/// relay path must win and both peers must bind before traffic flows. A failure means the relay
+/// path is not selected, end-to-end encryption/decryption fails, or control messages are lost.
 #[tokio::test]
 async fn encrypted_session_traffic_flows_through_udp_relay() {
     let daemon = ServerDaemon::start(ServerConfig::loopback_ephemeral())
@@ -278,7 +312,7 @@ async fn encrypted_session_traffic_flows_through_udp_relay() {
         other => panic!("unexpected inbound event: {other:?}"),
     }
 
-    // Host -> Client (input batch) through the relay.
+    // Host -> Client control message (`AuthResult`) through the relay.
     host.send_control(&ControlMessage::AuthResult {
         accepted: true,
         reason: "ok".to_string(),
@@ -310,6 +344,12 @@ async fn encrypted_session_traffic_flows_through_udp_relay() {
     daemon.shutdown().await;
 }
 
+/// Verifies that a TCP fallback peer and a UDP peer can bind the same relay session, exchange
+/// datagrams byte-for-byte in both directions using the fallback's `u16` length-prefixed framing,
+/// and that an HTTP prober receives only the HTTP 400 decoy.
+///
+/// A failure means mixed UDP/TCP sessions cannot communicate or the disguised fallback leaks
+/// protocol behavior to active scanners.
 #[tokio::test]
 async fn tcp_fallback_relay_bridges_with_udp_peer() {
     let daemon = ServerDaemon::start(ServerConfig::loopback_ephemeral())
@@ -336,6 +376,8 @@ async fn tcp_fallback_relay_bridges_with_udp_peer() {
     // TCP peer binds through the disguised fallback port.
     let mut tcp_peer = TcpStream::connect(relay_tcp).await.expect("connect tcp");
     tcp_peer.set_nodelay(true).expect("nodelay");
+    // The TCP fallback carries the same relay control packets and encrypted datagrams as UDP, each
+    // prefixed with a big-endian `u16` length.
     let bind = encode_bind_session(session_id, "tcp-client", ticket.auth_token);
     tcp_peer
         .write_all(&(bind.len() as u16).to_be_bytes())

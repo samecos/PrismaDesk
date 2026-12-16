@@ -1,3 +1,43 @@
+//! Hybrid P2P/relay UDP session transport built on one socket and the 28-byte `WireHeader`.
+//!
+//! [`HybridSessionTransport`] carries every PrismaDesk channel (`Control`, `VideoShard`,
+//! `AudioFrame`, `CursorFastPath`) over a single bound UDP socket, or over a `u16` big-endian
+//! length-prefixed TCP relay connection when UDP is blocked. Every media/control payload is
+//! sealed with the session's `SessionCipher` (ChaCha20-Poly1305 with the header as AAD);
+//! relayed datagrams additionally carry `FLAG_RELAYED`, and the relay only forwards ciphertext.
+//!
+//! Key mechanisms:
+//!
+//! * **Path selection and promotion.** [`HybridSessionTransport::start_punch_and_relay_race`]
+//!   installs the relay as a hot-standby path and probes peer candidates with authenticated
+//!   `PeerPunchPingAuth` datagrams. A valid `PeerPunchPingAuth` or `PeerPunchPongAuth` promotes
+//!   the sender to a direct path when it beats the current `TransportTier` (or replaces a
+//!   relayed path). Promotion swaps only the `active_path` under its lock: the packet sequence
+//!   counters, cipher replay state, fragment reassembly buffers and pending reliable-control
+//!   queue are untouched, and media/control events already decoded during the race are queued
+//!   for [`HybridSessionTransport::recv_event`], so the stream continues across the switch.
+//!   [`HybridSessionTransport::poll_maintenance`] fails a silent direct path back to the relay
+//!   while the relay ticket is still valid.
+//! * **Fragmentation.** Control, cursor and audio payloads larger than `MAX_FRAGMENT_PAYLOAD`
+//!   (1152 bytes, chosen so the sealed datagram stays under the 1360-byte safe UDP MTU) are split
+//!   into `FLAG_FRAGMENT` datagrams carrying an 8-byte `[message_id u32 | index u16 | count u16]`
+//!   header (big-endian) and reassembled by `accept_fragment`, up to
+//!   `MAX_FRAGMENTED_MESSAGE_BYTES` (8 MiB) per message. Video shards are sent whole.
+//! * **Reliable control.** [`HybridSessionTransport::send_control`] prefixes the encoded message
+//!   with a `ReliableControlHeader` (`reliable_seq`, piggybacked `cumulative_ack`) and sets
+//!   `FLAG_RELIABLE_CONTROL`; the receiver delivers messages in sequence order and answers each
+//!   with a `ControlAckPacket` (`FLAG_CONTROL_ACK`, cumulative ack plus 64-bit selective
+//!   bitmap). Unacked messages are retransmitted with capped exponential backoff until acked or
+//!   dropped after `RELIABLE_CONTROL_MAX_RETRIES` retransmissions.
+//! * **Maintenance ticks.** [`HybridSessionTransport::recv_event`] runs a maintenance tick every
+//!   80 ms while waiting for datagrams, so retransmits, relay keepalives and failback continue as
+//!   long as the receive loop is pumped; callers without a receive loop can call
+//!   [`HybridSessionTransport::poll_maintenance`] directly.
+//!
+//! Platform notes: UDP binding supports dual-stack IPv6 sockets (`IPV6_V6ONLY = false`) with
+//! IPv4-mapped addresses normalized to `SocketAddr::V4` on receive and mapped back on send, and
+//! falls back to an IPv4-only socket when IPv6 is unavailable. `RelayTls443` is plain
+//! length-prefixed TCP framing (not TLS) whose payloads remain end-to-end encrypted.
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
@@ -24,24 +64,42 @@ use crate::{
     expand_hole_punch_targets, normalize_socket_addr, send_udp_dual_stack, to_socket_target,
 };
 
+/// Snapshot of the transport path currently used for outbound datagrams.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ActivePathState {
+    /// Transport tier of the path; lower values are preferred (`LanDirect` = 0 through
+    /// `RelayTls443` = 5).
     pub tier: TransportTier,
+    /// Peer address for direct tiers, or the relay address for `RelayUdp` / `RelayTls443`,
+    /// with IPv4-mapped IPv6 addresses normalized to IPv4.
     pub remote_addr: SocketAddr,
+    /// Whether outbound datagrams traverse the self-hosted relay.
     pub is_relayed: bool,
+    /// Last measured round-trip time in microseconds, or `0` when not measured (relay paths and
+    /// promotions triggered by an inbound `PeerPunchPingAuth`).
     pub rtt_us: u64,
 }
 
+/// Decrypted inbound event produced by [`HybridSessionTransport::recv_event`].
 #[derive(Debug)]
 pub enum InboundMediaEvent {
+    /// A decoded control message. Reliable control messages arrive in reliable-sequence order;
+    /// unreliable ones are delivered as they arrive.
     Control(ControlMessage),
+    /// One decrypted video FEC shard, still to be fed to the FEC frame assembler.
     VideoShard {
+        /// Outer `WireHeader` of the decrypted datagram.
         wire: WireHeader,
+        /// Decoded `VideoShardHeader` at the start of the plaintext.
         shard_header: VideoShardHeader,
+        /// Remaining plaintext bytes after the shard header.
         payload: Bytes,
     },
+    /// A reassembled audio packet.
     Audio(AudioPacket),
+    /// A reassembled cursor update.
     Cursor(CursorFastUpdate),
+    /// The active path changed to a better direct path or failed back to the relay.
     PathPromoted(ActivePathState),
 }
 
@@ -51,21 +109,33 @@ pub enum InboundMediaEvent {
 const MAX_FRAGMENT_PAYLOAD: usize = 1152;
 /// Hard cap for a single fragmented message (8 MiB for high-DPI PNG clipboard screenshots & large catalogs).
 pub const MAX_FRAGMENTED_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
+// Fragment header layout: message_id (u32), fragment index (u16), fragment count (u16), all BE.
 const CONTROL_FRAGMENT_HEADER_LEN: usize = 8;
+// Concurrent incomplete reassemblies per transport; the oldest entry is evicted when full.
 const MAX_PENDING_CONTROL_MESSAGES: usize = 32;
+// Incomplete reassemblies older than this are purged the next time a fragment arrives.
 const CONTROL_REASSEMBLY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Reliable control retransmission parameters.
+// Base retransmission timeout; doubles per retry up to `RELIABLE_CONTROL_MAX_RTO`.
 const RELIABLE_CONTROL_INITIAL_RTO: Duration = Duration::from_millis(80);
+// Upper bound on the backed-off retransmission timeout.
 const RELIABLE_CONTROL_MAX_RTO: Duration = Duration::from_millis(400);
+// Retransmissions attempted before an unacked message is dropped from the send queue.
 const RELIABLE_CONTROL_MAX_RETRIES: u8 = 12;
+// Send-queue capacity; inserting beyond this evicts the lowest sequence number still queued.
 const MAX_INFLIGHT_RELIABLE_CONTROL: usize = 256;
+// Buffered out-of-order receive messages before the window is force-advanced.
 const MAX_OOO_RELIABLE_CONTROL: usize = 64;
+// Age of the oldest buffered out-of-order message at which the receive window is force-advanced.
 const OOO_RELIABLE_FLUSH_TIMEOUT: Duration = Duration::from_millis(300);
 
 /// Default dead-path threshold before automatically failing back from Direct P2P to Relay hot-standby.
 pub const DEFAULT_DIRECT_FAILBACK_TIMEOUT: Duration = Duration::from_millis(2500);
+// Minimum spacing between periodic UDP `BindSession` keepalives sent by `poll_maintenance`.
 const RELAY_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+// Socket buffer sizes tried in descending order by `configure_socket_buffers` until one is
+// accepted; hosts with a lower socket-buffer ceiling keep their OS default if all fail.
 const BUFFER_CANDIDATES: [usize; 6] = [
     8 * 1024 * 1024,
     7 * 1024 * 1024,
@@ -77,58 +147,113 @@ const BUFFER_CANDIDATES: [usize; 6] = [
 
 /// Incomplete fragmented message awaiting the rest of its datagrams.
 struct PendingControlMessage {
+    /// One slot per fragment index, filled as fragments arrive.
     fragments: Vec<Option<Bytes>>,
+    /// Number of fragments received so far.
     received: usize,
+    /// Total bytes accumulated so far, checked against `MAX_FRAGMENTED_MESSAGE_BYTES`.
     bytes: usize,
+    /// Instant the first fragment arrived; drives expiry and oldest-first eviction.
     first_seen: Instant,
 }
 
+/// A reliable control message kept until acknowledged or retry-exhausted.
 #[derive(Clone)]
 struct PendingReliableControl {
+    /// Encoded `ControlMessage` without the reliable header, reframed on every transmission.
     control_bytes: Bytes,
+    /// Instant of the last transmission, compared against the current RTO.
     last_sent: Instant,
+    /// Retransmission count; also selects the exponential backoff step.
     retries: u8,
 }
 
+/// Receive-side state of the in-order reliable control channel.
 #[derive(Default)]
 struct RxReliableState {
+    /// Highest reliable sequence number delivered contiguously so far.
     cumulative_ack: u32,
+    /// Buffered messages above `cumulative_ack`, keyed by sequence, with their arrival instant.
     out_of_order: BTreeMap<u32, (ControlMessage, Instant)>,
 }
 
-/// High-performance single-port dual-stack UDP socket + UDP/TCP-443 Relay hot-standby session transport.
-/// Supports seamless zero-drop promotion from Relay (`Tier 4`) to Direct P2P (`Tier 0..3`)
-/// and automatic failback to Relay if Direct P2P goes dead while a Relay ticket remains valid.
+/// Single-socket session transport with relay hot-standby and direct P2P promotion.
+///
+/// Multiplexes all channels over one shared UDP socket plus an optional length-prefixed TCP
+/// relay connection. Promotes from a relay tier (`RelayUdp` / `RelayTls443`) to a direct path
+/// (`LanDirect`..`Ipv4HolePunch`) when an authenticated punch probe arrives, and automatically
+/// fails back to a still-valid relay when a direct path goes silent (see
+/// [`Self::poll_maintenance`]).
+///
+/// All send methods take `&self` and may be called concurrently from multiple tasks; shared
+/// state is guarded by `parking_lot` locks and atomics. [`Self::recv_event`] should be driven by
+/// a single receive task, because it owns the socket's `recv_from` side and would otherwise
+/// compete with the passive `recv_from` done inside [`Self::start_punch_and_relay_race`].
+///
+/// Dropping the transport aborts the TCP relay reader and writer tasks but does not close the
+/// shared UDP socket, which stays alive while any `Arc` clone is held.
 pub struct HybridSessionTransport {
+    /// Shared bound UDP socket; all UDP sends and receives go through it.
     socket: Arc<UdpSocket>,
+    /// Session identifier placed in every `WireHeader` and bound into cipher and punch MACs.
     session_id: u64,
+    /// Local device id string sent in `BindSession` and bound into punch MACs.
     local_device_id: String,
+    /// End-to-end cipher for all media/control datagrams and punch-probe MACs.
     cipher: Arc<SessionCipher>,
+    /// Next `WireHeader::packet_seq` for sealed datagrams (starts at 1, never reused as a nonce).
     tx_seq: AtomicU64,
+    /// Next fragment `message_id` for fragmented payloads (starts at 1).
     tx_msg_id: AtomicU32,
+    /// Incomplete fragmented messages, keyed by `(channel, message_id)`.
     rx_fragments: Mutex<HashMap<(ChannelKind, u32), PendingControlMessage>>,
+    /// Currently selected outbound path; `None` until a relay ticket or direct peer installs one.
     active_path: Arc<RwLock<Option<ActivePathState>>>,
+    /// Expected punch token; probes carrying any other token are ignored.
     punch_token: u64,
+    /// Locally detected NAT type; `UdpBlocked` makes the relay race and failback prefer TCP-443.
     local_nat: RwLock<Option<NatType>>,
+    /// Relay allocation and the instant it was stored, checked against `expires_in_secs`.
     relay_ticket: RwLock<Option<(RelayAllocation, Instant)>>,
+    /// Set once a `BindAck` for this session arrives over UDP or TCP-443.
     relay_bound_ack: AtomicBool,
+    /// Latest `peer_bound` flag reported by the relay's `BindAck`.
     relay_peer_bound: AtomicBool,
+    /// Instant of the last inbound datagram that refreshed activity (verified punch probe,
+    /// matching relay `BindAck`, or decrypted channel frame) or explicit path install;
+    /// direct-path silence is measured from here.
     last_inbound_instant: Mutex<Instant>,
+    /// Instant of the last UDP `BindSession` sent or TCP relay connect; paces the keepalive.
     last_relay_keepalive: Mutex<Instant>,
+    /// Direct-path silence threshold after which `poll_maintenance` fails back to the relay.
     direct_failback_timeout: RwLock<Duration>,
     // TCP-443 disguised fallback relay state
+    /// Active TCP relay connection as `(relay_addr, outbound frame sender)`; the relay address is
+    /// also reported as the source of inbound frames from that connection.
     tcp_tx: RwLock<Option<(SocketAddr, mpsc::Sender<Bytes>)>>,
+    /// Inbound TCP relay frames forwarded by the reader task to `recv_event`.
     tcp_inbound_tx: mpsc::Sender<(Bytes, SocketAddr)>,
+    /// Receiving half of `tcp_inbound_tx`, locked while `recv_event` waits on it.
     tcp_inbound_rx: tokio::sync::Mutex<mpsc::Receiver<(Bytes, SocketAddr)>>,
+    /// Reader/writer tasks of the current TCP relay connection; aborted on replacement or drop.
     tcp_tasks: Mutex<Vec<JoinHandle<()>>>,
     // Reliable sequenced control channel state
+    /// Next reliable sequence number for `send_control` (starts at 1; receivers treat 0 as
+    /// out-of-band and deliver it immediately).
     tx_reliable_seq: AtomicU32,
+    /// Whether `tx_reliable_queue` is non-empty; lets the hot path skip locking the queue when
+    /// idle.
     has_pending_reliable: AtomicBool,
+    /// Sent messages awaiting cumulative or selective ack, keyed by reliable sequence number.
     tx_reliable_queue: Mutex<BTreeMap<u32, PendingReliableControl>>,
+    /// Receive sequence window for reliable control.
     rx_reliable: Mutex<RxReliableState>,
+    /// Events decoded outside `recv_event` (punch race, reliable reordering, aged-OOO flush)
+    /// waiting to be returned by the next call.
     ready_events: Mutex<VecDeque<InboundMediaEvent>>,
 }
 
+/// Aborts the TCP relay reader/writer tasks so they do not outlive the transport.
 impl Drop for HybridSessionTransport {
     fn drop(&mut self) {
         for task in self.tcp_tasks.get_mut().drain(..) {
@@ -138,6 +263,8 @@ impl Drop for HybridSessionTransport {
 }
 
 impl HybridSessionTransport {
+    /// Enables `SO_REUSEADDR` and applies the first accepted size from `BUFFER_CANDIDATES` to
+    /// both the receive and send socket buffers; all failures are ignored.
     fn configure_socket_buffers(sock: &Socket) {
         let _ = sock.set_reuse_address(true);
         for size in BUFFER_CANDIDATES {
@@ -152,11 +279,19 @@ impl HybridSessionTransport {
         }
     }
 
-    /// Creates a high-buffer UDP socket optimized for 4K 120-160fps 4:4:4 streaming.
+    /// Creates a high-buffer, non-blocking UDP socket optimized for 4K 120-160fps 4:4:4 streaming.
     ///
     /// macOS caps `SO_RCVBUF` / `SO_SNDBUF` below `kern.ipc.maxsockbuf` (typically ~7.1 MiB out of
     /// 8 MiB after mbuf overhead) and rejects larger values with `ENOBUFS`, leaving the socket at
     /// the tiny default buffer if we only try 8 MiB once. Try a descending ladder instead.
+    ///
+    /// An IPv6 `bind_addr` also disables `IPV6_V6ONLY` (best effort) so the socket accepts
+    /// IPv4-mapped traffic as well.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NetError::Io`] if the socket cannot be created, set non-blocking, bound, or
+    /// converted for Tokio. Buffer-size and `IPV6_V6ONLY` failures are ignored.
     pub fn bind_high_throughput_udp(bind_addr: SocketAddr) -> Result<UdpSocket, NetError> {
         let domain = if bind_addr.is_ipv6() {
             Domain::IPV6
@@ -173,6 +308,11 @@ impl HybridSessionTransport {
         Ok(UdpSocket::from_std(sock.into())?)
     }
 
+    /// Binds the high-throughput UDP socket on `0.0.0.0:port`; `port = 0` picks an ephemeral port.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NetError::Io`] if socket creation, bind, or Tokio conversion fails.
     pub fn bind_any_ipv4(port: u16) -> Result<UdpSocket, NetError> {
         Self::bind_high_throughput_udp(SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), port))
     }
@@ -180,6 +320,11 @@ impl HybridSessionTransport {
     /// Binds a dual-stack (`AF_INET6` with `IPV6_V6ONLY = false`) high-throughput UDP socket capable
     /// of reaching both `Tier 1: Ipv6Direct` and IPv4 endpoints (`::ffff:a.b.c.d`) on one port,
     /// falling back gracefully to `bind_any_ipv4(port)` if IPv6 is disabled on the host OS.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NetError::Io`] only if the IPv4 fallback bind also fails; any IPv6 attempt
+    /// error is discarded.
     pub fn bind_dual_stack(port: u16) -> Result<UdpSocket, NetError> {
         let try_v6 = (|| -> Result<UdpSocket, NetError> {
             let sock = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
@@ -196,11 +341,24 @@ impl HybridSessionTransport {
         }
     }
 
-    /// Binds an ephemeral dual-stack IPv6 + IPv4 UDP socket (`port = 0`).
+    /// Binds an ephemeral dual-stack IPv6 + IPv4 UDP socket (`port = 0`), falling back to IPv4
+    /// as described on [`Self::bind_dual_stack`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NetError::Io`] if binding fails.
     pub fn bind_dual_stack_any() -> Result<UdpSocket, NetError> {
         Self::bind_dual_stack(0)
     }
 
+    /// Creates a transport over an already-bound shared UDP socket with no active path.
+    ///
+    /// `local_device_id` is sent in relay bind requests and bound into punch-probe MACs, and
+    /// `punch_token` is the token expected on inbound punch probes. `cipher` must have been derived
+    /// for the same `session_id`. Packet and fragment sequence counters start at 1, the TCP relay
+    /// channels are allocated but no TCP connection is made, and the active path stays `None`
+    /// until [`Self::set_direct_peer`], [`Self::start_punch_and_relay_race`] or
+    /// [`Self::connect_tcp_relay`] installs one.
     pub fn new(
         socket: Arc<UdpSocket>,
         session_id: u64,
@@ -239,38 +397,57 @@ impl HybridSessionTransport {
         }
     }
 
+    /// Returns the shared UDP socket bound to this transport.
     pub fn socket(&self) -> &Arc<UdpSocket> {
         &self.socket
     }
 
+    /// Returns a copy of the current active path, or `None` if no path is installed yet.
     pub fn active_path(&self) -> Option<ActivePathState> {
         *self.active_path.read()
     }
 
+    /// Records the locally detected NAT type.
+    ///
+    /// `NatType::UdpBlocked` makes the relay race and direct-path failback prefer the TCP-443
+    /// relay when the allocation offers one.
     pub fn set_local_nat(&self, nat: NatType) {
         *self.local_nat.write() = Some(nat);
     }
 
+    /// Stores or replaces the relay allocation used by the race, keepalives and failback,
+    /// timestamping it now for local TTL checks. Does not change the active path.
     pub fn set_relay_ticket(&self, ticket: RelayAllocation) {
         *self.relay_ticket.write() = Some((ticket, Instant::now()));
     }
 
+    /// Returns `true` once a relay `BindAck` matching this session has been received over UDP or
+    /// TCP-443. [`Self::start_punch_and_relay_race`] clears the flag when it stores a ticket.
     pub fn relay_bound_ack(&self) -> bool {
         self.relay_bound_ack.load(Ordering::Acquire)
     }
 
+    /// Returns the `peer_bound` flag from the most recent relay `BindAck`, which reports whether
+    /// the relay has also bound the peer device.
     pub fn relay_peer_bound(&self) -> bool {
         self.relay_peer_bound.load(Ordering::Acquire)
     }
 
+    /// Returns how many reliable control messages are still awaiting acknowledgement.
     pub fn pending_reliable_control_count(&self) -> usize {
         self.tx_reliable_queue.lock().len()
     }
 
+    /// Sets how long a direct path may receive nothing before [`Self::poll_maintenance`] fails
+    /// back to the relay; values below 50 ms are clamped to 50 ms.
     pub fn set_direct_failback_timeout(&self, timeout: Duration) {
         *self.direct_failback_timeout.write() = timeout.max(Duration::from_millis(50));
     }
 
+    /// Installs a non-relayed path to `addr` at `tier` without a punch handshake, normalizing
+    /// IPv4-mapped IPv6 addresses and refreshing the inbound-activity timestamp.
+    ///
+    /// The path's `rtt_us` is `0`.
     pub fn set_direct_peer(&self, addr: SocketAddr, tier: TransportTier) {
         let norm = normalize_socket_addr(addr);
         *self.active_path.write() = Some(ActivePathState {
@@ -282,6 +459,8 @@ impl HybridSessionTransport {
         *self.last_inbound_instant.lock() = Instant::now();
     }
 
+    /// Returns the current Unix time in microseconds truncated to `u64`, or `0` if the clock is
+    /// set before the epoch.
     fn now_us() -> u64 {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -289,6 +468,8 @@ impl HybridSessionTransport {
             .as_micros() as u64
     }
 
+    /// Returns the stored relay allocation if its local TTL has not elapsed, where the TTL is
+    /// `max(expires_in_secs, 5)` seconds counted from [`Self::set_relay_ticket`].
     fn has_valid_relay_ticket(&self) -> Option<RelayAllocation> {
         let guard = self.relay_ticket.read();
         let (ticket, stored_at) = guard.as_ref()?;
@@ -300,6 +481,10 @@ impl HybridSessionTransport {
         }
     }
 
+    /// Encodes a relay `BindSession` request as a `WireHeader` followed by the bincode body.
+    ///
+    /// The header uses `ChannelKind::RelayEnvelope`, `FLAG_RELAYED`, `packet_seq = 0`, and the
+    /// low 32 bits of the current Unix time as its timestamp.
     fn encode_relay_bind_datagram(
         session_id: u64,
         device_id: &str,
@@ -324,11 +509,22 @@ impl HybridSessionTransport {
         Ok(raw.freeze())
     }
 
+    /// Sends one raw datagram to `target`, mapping the address for dual-stack sockets through
+    /// [`send_udp_dual_stack`].
     async fn send_udp_to(&self, payload: &[u8], target: SocketAddr) -> Result<(), NetError> {
         send_udp_dual_stack(&self.socket, payload, target).await?;
         Ok(())
     }
 
+    /// Transmits one already-sealed datagram over `path`.
+    ///
+    /// `RelayTls443` paths queue the datagram to the TCP relay writer task (awaiting channel
+    /// capacity), while all other tiers send over UDP to `path.remote_addr`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NetError::NoActiveTransportPath`] for a TCP path when no writer task is
+    /// connected or its channel has closed, and propagates UDP send errors.
     async fn send_over_path(&self, path: ActivePathState, datagram: Bytes) -> Result<(), NetError> {
         if path.tier == TransportTier::RelayTls443 {
             let tx_opt = self.tcp_tx.read().as_ref().map(|(_, tx)| tx.clone());
@@ -347,6 +543,23 @@ impl HybridSessionTransport {
     /// Connects to the disguised TCP-443 fallback relay (`relay_ticket.relay_tls_addr`), completes
     /// the `u16` big-endian length-prefixed `BindSession` / `BindAck` handshake matching
     /// `prismadesk-serverd/src/relay.rs`, and activates `TransportTier::RelayTls443`.
+    ///
+    /// The ticket is stored first. Connecting and reading the ack length and body each have a
+    /// 3-second timeout; the bind-frame writes are not bounded by a timeout. The ack must carry
+    /// `ChannelKind::RelayEnvelope`, decode as `RelayControlPacket::BindAck`, and match this
+    /// `session_id`; its `peer_bound` flag is stored. On success any previous TCP relay tasks are
+    /// aborted and replaced by a writer task (draining a 2048-frame channel, skipping frames
+    /// longer than `u16::MAX`) and a reader task (forwarding each frame into the inbound channel
+    /// tagged with the relay address). Both tasks exit silently on I/O errors or frames shorter
+    /// than `WireHeader::LEN`. Finally the active path is set to `RelayTls443` and the
+    /// inbound-activity and keepalive timestamps are refreshed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NetError::NoActiveTransportPath`] when the allocation has no `relay_tls_addr`,
+    /// [`NetError::Io`] on connect, write or read failures (timeouts map to
+    /// `io::ErrorKind::TimedOut`), and [`NetError::Protocol`] if the bind frame exceeds a `u16`
+    /// frame, the ack is truncated, carries an unexpected channel, or is not a matching `BindAck`.
     pub async fn connect_tcp_relay(
         &self,
         relay: &RelayAllocation,
@@ -481,9 +694,20 @@ impl HybridSessionTransport {
         Ok(path)
     }
 
-    /// Transmits authenticated `PeerPunchPingAuth` probes to all expanded peer candidates
-    /// WITHOUT calling `self.socket.recv_from(...)` — safe to run from background P2P promotion
-    /// tasks while `inbound_task`'s `recv_event()` owns the socket exclusively with zero stolen packets!
+    /// Transmits authenticated `PeerPunchPingAuth` probes to all expanded peer candidates.
+    ///
+    /// Targets are produced by `expand_hole_punch_targets(peer_nat, peer_candidates, 16)`;
+    /// candidates unreachable from the socket's address family are skipped. Each probe carries
+    /// `punch_token`, `local_device_id`, the candidate tier, a fresh microsecond timestamp and a
+    /// MAC from the session cipher (`compute_punch_mac`). Send failures are ignored.
+    ///
+    /// Never calls `recv_from` on the socket, so it is safe to run from background P2P promotion
+    /// tasks while another task owns receives through [`Self::recv_event`] without stealing
+    /// packets from it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error only if the local socket address cannot be read.
     pub async fn send_punch_probes_only(
         &self,
         local_device_id: &str,
@@ -520,9 +744,32 @@ impl HybridSessionTransport {
         Ok(())
     }
 
-    /// Binds Relay hot-standby session immediately (with up to 3 UDP `BindSession` retries and
-    /// automatic TCP-443 fallback when `local_nat == NatType::UdpBlocked` or UDP relay fails)
-    /// AND fires 5-tier Happy Eyeballs authenticated UDP hole-punch probes.
+    /// Installs relay hot-standby and races it against authenticated UDP hole-punch probes.
+    ///
+    /// When `relay_ticket` is `Some`, the ticket is stored and `relay_bound_ack` is cleared. If
+    /// `local_nat` is `NatType::UdpBlocked` and the ticket has a `relay_tls_addr`, a TCP-443 relay
+    /// connection is attempted first and returned immediately on success. Otherwise the active
+    /// path is set to `RelayUdp` only when no path is installed yet.
+    ///
+    /// The race runs `rounds.max(3)` rounds with a relay ticket, or `rounds.max(1)` without one.
+    /// Each round first sends a UDP `BindSession` while fewer than 3 attempts have been made and
+    /// no `BindAck` has arrived, then sends punch probes during the first `rounds.max(1)` rounds,
+    /// and waits `round_interval` (shortened to at most 30 ms for extra BindAck retry rounds).
+    /// Inbound datagrams are read directly from the socket and parsed with
+    /// [`Self::handle_raw_datagram`]; decoded media/control events are queued for
+    /// [`Self::recv_event`] so nothing is discarded during the race. The race returns early once
+    /// a non-relayed path at tier `Ipv4HolePunch` or better is active, or once there are no peer
+    /// candidates to probe and `BindAck` has arrived.
+    ///
+    /// After the rounds, if no direct path won and no UDP `BindAck` arrived, a TCP-443 relay
+    /// connection is attempted when `relay_tls_addr` is present. Malformed inbound datagrams and
+    /// failed TCP relay attempts during the race are ignored.
+    ///
+    /// Returns the active path, or `Ok(None)` only if no path at all could be installed.
+    ///
+    /// # Errors
+    ///
+    /// Propagates errors from encoding the bind request and from sending punch probes.
     pub async fn start_punch_and_relay_race(
         &self,
         peer_nat: NatType,
@@ -647,6 +894,8 @@ impl HybridSessionTransport {
         Ok(self.active_path())
     }
 
+    /// Seals `plaintext` on `channel` with `FLAG_URGENT` when `urgent` is set and sends it over
+    /// the active path.
     async fn send_encrypted_channel(
         &self,
         channel: ChannelKind,
@@ -657,6 +906,16 @@ impl HybridSessionTransport {
         self.send_encrypted_datagram(channel, flags, plaintext).await
     }
 
+    /// Seals `plaintext` into an encrypted datagram and sends it over the active path.
+    ///
+    /// Allocates the next `packet_seq`, sets `FLAG_ENCRYPTED`, adds `FLAG_RELAYED` on relayed
+    /// paths, and uses the low 32 bits of the current Unix time as the header timestamp. Every
+    /// retransmission is sealed with a fresh `packet_seq`, so ciphertexts never reuse a nonce.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NetError::NoActiveTransportPath`] when no path is installed, and propagates
+    /// cipher and send errors.
     async fn send_encrypted_datagram(
         &self,
         channel: ChannelKind,
@@ -676,6 +935,11 @@ impl HybridSessionTransport {
         self.send_over_path(path, datagram).await
     }
 
+    /// Transmits a `ControlAckPacket` with `FLAG_URGENT | FLAG_CONTROL_ACK` on the active path.
+    ///
+    /// When no active path is installed yet (for example during the punch race), the ack is sent
+    /// directly over UDP to `fallback_src`, the address the reliable control datagram arrived
+    /// from. Encoding and send failures are ignored.
     async fn send_control_ack(&self, ack: &ControlAckPacket, fallback_src: SocketAddr) {
         let Ok(body) = encode_bincode(ack) else {
             return;
@@ -705,6 +969,12 @@ impl HybridSessionTransport {
         }
     }
 
+    /// Prepends a `ReliableControlHeader` carrying `reliable_seq` and the current receive
+    /// `cumulative_ack` (piggybacked ack) to the encoded control message.
+    ///
+    /// # Errors
+    ///
+    /// Propagates bincode encoding errors from the header.
     fn build_reliable_control_payload(
         &self,
         reliable_seq: u32,
@@ -722,6 +992,23 @@ impl HybridSessionTransport {
         Ok(framed.freeze())
     }
 
+    /// Sends a control message with ordered, reliable, retransmitted delivery.
+    ///
+    /// First pumps `poll_reliable_retransmits` if an earlier message is still pending. The encoded
+    /// message is prefixed with a `ReliableControlHeader` carrying the next `reliable_seq` and the
+    /// current cumulative receive ack, then queued with zero retries; if the queue already holds
+    /// `MAX_INFLIGHT_RELIABLE_CONTROL` (256) entries, the lowest sequence number is evicted first.
+    /// The framed payload is sent on `ChannelKind::Control` with
+    /// `FLAG_URGENT | FLAG_RELIABLE_CONTROL` and is fragmented when it exceeds
+    /// `MAX_FRAGMENT_PAYLOAD`.
+    ///
+    /// The queue entry is inserted before sending, so a message whose initial send fails (for
+    /// example because no path is active yet) stays queued for retransmission once a path exists.
+    ///
+    /// # Errors
+    ///
+    /// Returns bincode encoding errors, [`NetError::Protocol`] if the framed message exceeds
+    /// `MAX_FRAGMENTED_MESSAGE_BYTES`, and send errors from the active path.
     pub async fn send_control(&self, msg: &ControlMessage) -> Result<(), NetError> {
         if self.has_pending_reliable.load(Ordering::Relaxed) {
             let _ = self.poll_reliable_retransmits().await;
@@ -756,19 +1043,36 @@ impl HybridSessionTransport {
         .await
     }
 
-    /// Sends an unflagged legacy `ChannelKind::Control` message (useful for raw compatibility tests).
+    /// Sends a control message without reliable framing, sequencing or retransmission.
+    ///
+    /// Carries only `FLAG_URGENT` (plus `FLAG_FRAGMENT` when fragmented), so the message is
+    /// delivered at most once. Useful for raw compatibility tests.
+    ///
+    /// # Errors
+    ///
+    /// Propagates encoding, size-limit and send errors like [`Self::send_control`].
     pub async fn send_control_unreliable(&self, msg: &ControlMessage) -> Result<(), NetError> {
         let body = encode_bincode(msg)?;
         self.send_fragmentable(ChannelKind::Control, true, &body)
             .await
     }
 
+    /// Sends a cursor update on `ChannelKind::CursorFastPath` as an urgent, unreliable message.
+    ///
+    /// Updates larger than `MAX_FRAGMENT_PAYLOAD` (large cursor shapes) are fragmented and
+    /// reassembled by the peer.
+    ///
+    /// # Errors
+    ///
+    /// Propagates encoding, size-limit and send errors.
     pub async fn send_cursor(&self, cursor: &CursorFastUpdate) -> Result<(), NetError> {
         let body = encode_bincode(cursor)?;
         self.send_fragmentable(ChannelKind::CursorFastPath, true, &body)
             .await
     }
 
+    /// Sets `FLAG_URGENT` when `urgent` is true and delegates to
+    /// `send_fragmentable_with_flags`.
     async fn send_fragmentable(
         &self,
         channel: ChannelKind,
@@ -780,10 +1084,23 @@ impl HybridSessionTransport {
             .await
     }
 
-    /// Sends a Control / CursorFastPath / AudioFrame payload. Payloads that fit one MTU-sized
-    /// datagram are sent directly; larger ones (app catalogs, 8 MiB PNG clipboards, cursor shape
-    /// bitmaps, >1360B lossless 48kHz PCM audio packets) are split into `FLAG_FRAGMENT` datagrams
-    /// carrying `[message_id u32 | index u16 | count u16 | chunk]` and reassembled by `accept_fragment`.
+    /// Sends a Control / CursorFastPath / AudioFrame payload, fragmenting it when needed.
+    ///
+    /// Payloads up to `MAX_FRAGMENT_PAYLOAD` are sent as a single sealed datagram. Larger ones
+    /// (app catalogs, PNG clipboards up to 8 MiB, cursor shape bitmaps, multi-channel lossless
+    /// 48 kHz PCM audio) are split into `body.len().div_ceil(MAX_FRAGMENT_PAYLOAD)` chunks. Each
+    /// chunk is sealed as a `FLAG_FRAGMENT` datagram whose plaintext is the 8-byte big-endian
+    /// `[message_id u32 | index u16 | count u16]` header followed by the chunk. The task yields to
+    /// the executor after every fourth fragment so the receiver can drain its socket buffer.
+    /// Reassembly is done by `accept_fragment`.
+    ///
+    /// A send error mid-way abandons the remaining fragments; the receiver discards the partial
+    /// message when it expires after `CONTROL_REASSEMBLY_TIMEOUT`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NetError::Protocol`] if `body` exceeds `MAX_FRAGMENTED_MESSAGE_BYTES` (8 MiB),
+    /// and propagates sealing and send errors from the active path.
     async fn send_fragmentable_with_flags(
         &self,
         channel: ChannelKind,
@@ -824,12 +1141,28 @@ impl HybridSessionTransport {
         Ok(())
     }
 
+    /// Sends an encoded `AudioPacket` on `ChannelKind::AudioFrame` as an urgent message.
+    ///
+    /// Packets larger than `MAX_FRAGMENT_PAYLOAD` are fragmented and reassembled by the peer.
+    ///
+    /// # Errors
+    ///
+    /// Propagates encoding, size-limit and send errors.
     pub async fn send_audio(&self, audio: &AudioPacket) -> Result<(), NetError> {
         let body = encode_bincode(audio)?;
         self.send_fragmentable(ChannelKind::AudioFrame, true, &body)
             .await
     }
 
+    /// Sends one encoded video FEC shard on `ChannelKind::VideoShard` without `FLAG_URGENT`.
+    ///
+    /// Writes `VideoShardHeader` followed by `shard.payload` as the plaintext of a single sealed
+    /// datagram. Shards are never fragmented; the FEC packetizer sizes each shard to fit one safe
+    /// UDP datagram (`MAX_VIDEO_SHARD_PAYLOAD`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates sealing and send errors from the active path.
     pub async fn send_video_shard(&self, shard: &EncodedVideoShard) -> Result<(), NetError> {
         let mut buf = BytesMut::with_capacity(VideoShardHeader::LEN + shard.payload.len());
         shard.header.encode(&mut buf);
@@ -838,6 +1171,18 @@ impl HybridSessionTransport {
             .await
     }
 
+    /// Retransmits due reliable control messages and drops retry-exhausted ones.
+    ///
+    /// Returns immediately when no active path is installed, leaving the queue untouched. Each
+    /// entry with `retries >= RELIABLE_CONTROL_MAX_RETRIES` (12) is removed; otherwise it is
+    /// retransmitted once the time since `last_sent` reaches the RTO
+    /// `min(80 ms * 2^min(retries, 3), 400 ms)` (80, 160, 320, then 400 ms), incrementing `retries`
+    /// and refreshing `last_sent`. At most 8 messages are retransmitted per call, in reliable
+    /// sequence order. Retransmit send failures are ignored.
+    ///
+    /// # Errors
+    ///
+    /// Always returns `Ok(())`; encode and send failures are ignored.
     async fn poll_reliable_retransmits(&self) -> Result<(), NetError> {
         if self.active_path().is_none() {
             return Ok(());
@@ -884,6 +1229,13 @@ impl HybridSessionTransport {
         Ok(())
     }
 
+    /// Force-advances the reliable-control receive window when its oldest buffered out-of-order
+    /// message has waited at least `OOO_RELIABLE_FLUSH_TIMEOUT` (300 ms).
+    ///
+    /// Sets `cumulative_ack` to the lowest buffered sequence number, delivers it and every
+    /// contiguous successor by pushing them onto the ready-event queue, and abandons still-missing
+    /// lower sequences so delivery cannot stall on a lost message. Does nothing when the
+    /// out-of-order buffer is empty or still young.
     fn flush_aged_out_of_order_control(&self) {
         let now = Instant::now();
         let mut flushed = Vec::new();
@@ -918,11 +1270,27 @@ impl HybridSessionTransport {
         }
     }
 
-    /// Runs periodic transport maintenance:
-    /// 1. Retransmits unacknowledged `FLAG_RELIABLE_CONTROL` messages.
-    /// 2. Sends periodic Relay hot-standby keepalives (`BindSession`) so NAT mappings & allocations stay live.
-    /// 3. Automatically fails back to Relay (`RelayUdp` or `RelayTls443`) if a promoted Direct P2P path
-    ///    goes silent for `> 2.5s` while a Relay ticket is still valid.
+    /// Runs periodic transport maintenance and reports a path change.
+    ///
+    /// In order:
+    /// 1. Retransmits unacknowledged `FLAG_RELIABLE_CONTROL` messages when any are queued.
+    /// 2. Flushes out-of-order reliable control messages that have aged out.
+    /// 3. If a stored relay ticket is still valid, sends a `BindSession` keepalive once at least
+    ///    `RELAY_KEEPALIVE_INTERVAL` (15 s) has passed since the last one, so NAT bindings and the
+    ///    relay allocation stay live. The keepalive goes through the TCP relay channel when one is
+    ///    connected (`try_send`, so it is dropped if the channel is full) and otherwise over UDP
+    ///    to `relay_udp_addr`. Without a valid ticket the call returns `Ok(None)` at this point.
+    /// 4. If the active path is not relayed and nothing has arrived for longer than the failback
+    ///    timeout (default 2.5 s, see [`Self::set_direct_failback_timeout`]), fails back to the
+    ///    relay: the connected TCP relay if present; else a new TCP-443 connection when
+    ///    `local_nat` is `UdpBlocked` and `relay_tls_addr` is present; else `RelayUdp` after
+    ///    sending a `BindSession`. The new path is installed, inbound activity is reset, and the
+    ///    path is returned.
+    ///
+    /// # Errors
+    ///
+    /// Propagates connection errors from the TCP-443 failback branch; other encode and send
+    /// failures are ignored.
     pub async fn poll_maintenance(&self) -> Result<Option<ActivePathState>, NetError> {
         if self.has_pending_reliable.load(Ordering::Relaxed) {
             let _ = self.poll_reliable_retransmits().await;
@@ -999,10 +1367,22 @@ impl HybridSessionTransport {
         Ok(None)
     }
 
-    /// Receives and processes the next UDP or TCP-443 Relay datagram, replying to authenticated
-    /// P2P hole-punch pings, promoting active transport from Relay to Direct P2P when a higher-priority
-    /// direct path wins, failing back to Relay if Direct P2P dies, retransmitting un-ACKed reliable
-    /// control packets, and decrypting E2EE media/control payloads.
+    /// Waits for and processes the next inbound event.
+    ///
+    /// Events already queued (from the punch race, reliable reordering, or an aged out-of-order
+    /// flush) are returned first. Otherwise performs a biased `select!` over inbound TCP relay
+    /// frames, the UDP socket, and an 80 ms timer. Each frame or datagram is passed to
+    /// [`Self::handle_raw_datagram`]; when the timer fires, [`Self::poll_maintenance`] runs and a
+    /// failback result is returned as [`InboundMediaEvent::PathPromoted`].
+    ///
+    /// Should be driven by a single task at a time; concurrent callers would compete for UDP
+    /// datagrams. Duplicate, unauthenticated, or unrecognized datagrams produce no event and the
+    /// loop continues. A 64 KiB receive buffer is allocated per call.
+    ///
+    /// # Errors
+    ///
+    /// Propagates socket I/O errors from `recv_from`, datagram decode, decryption or replay
+    /// errors from [`Self::handle_raw_datagram`], and maintenance errors.
     pub async fn recv_event(&self) -> Result<InboundMediaEvent, NetError> {
         let mut buf = vec![0u8; 65_536];
         loop {
@@ -1016,6 +1396,8 @@ impl HybridSessionTransport {
                 Tick,
             }
 
+            // Biased so queued TCP relay frames drain before UDP; the 80 ms tick bounds idle time
+            // and drives maintenance even when no datagrams arrive.
             let step = {
                 let mut tcp_rx = self.tcp_inbound_rx.lock().await;
                 tokio::select! {
@@ -1048,6 +1430,32 @@ impl HybridSessionTransport {
         }
     }
 
+    /// Dispatches one raw UDP datagram or TCP relay frame received from `raw_src`.
+    ///
+    /// The outer `WireHeader` is decoded first and its channel selects the handler:
+    ///
+    /// * `StunProbe` — `PeerPunchPingAuth` and `PeerPunchPongAuth` are accepted only when their
+    ///   `punch_token` matches and the MAC verifies against the session cipher. A valid ping
+    ///   refreshes inbound activity, answers with a signed `PeerPunchPongAuth` echoing the
+    ///   timestamp, and tries to promote the sender (with RTT `0`). A valid pong refreshes
+    ///   activity, computes the RTT from the echoed timestamp, and tries to promote. A promotion
+    ///   is returned as [`InboundMediaEvent::PathPromoted`] only when the path actually changed.
+    ///   Unparseable STUN datagrams and probes with a wrong token or MAC yield `Ok(None)`.
+    /// * `RelayEnvelope` — a body that decodes as `BindAck` with the matching `session_id` sets
+    ///   `relay_bound_ack` / `relay_peer_bound` and refreshes inbound activity. No event.
+    /// * `Handshake` — ignored; no event.
+    /// * `Control`, `VideoShard`, `AudioFrame`, `CursorFastPath` — decrypted and authenticated by
+    ///   the session cipher (replay window and AEAD), which also refreshes inbound activity.
+    ///   Control frames with `FLAG_CONTROL_ACK` update the reliable send queue and produce no
+    ///   event. `FLAG_FRAGMENT` payloads are buffered until the message is complete.
+    ///   `FLAG_RELIABLE_CONTROL` payloads go through ordered reliable delivery. Other control,
+    ///   audio and cursor payloads are bincode-decoded; video shards return their decrypted
+    ///   shard header and payload without FEC decoding.
+    ///
+    /// # Errors
+    ///
+    /// Returns errors for a malformed outer header, failed decryption or replay rejection, and
+    /// malformed decrypted payloads. Each error concerns only the datagram just read.
     pub async fn handle_raw_datagram(
         &self,
         raw: &[u8],
@@ -1215,6 +1623,13 @@ impl HybridSessionTransport {
         }
     }
 
+    /// Applies a `ControlAckPacket` to the reliable send queue.
+    ///
+    /// Removes every queued message with `seq <= ack_seq`, plus `seq = ack_seq + 1 + bit` for
+    /// each set bit in the 64-bit `selective_bitmap`. When the bitmap is non-zero, up to 4
+    /// remaining messages below the highest selectively acknowledged sequence that have not been
+    /// sent for at least 15 ms are retransmitted immediately (fast retransmit), counting as a
+    /// retry. Retransmissions are fragmented when necessary; send failures are ignored.
     async fn handle_control_ack(&self, ack: ControlAckPacket) {
         let mut fast_retransmit: Vec<(u32, Bytes)> = Vec::new();
         let now = Instant::now();
@@ -1263,6 +1678,25 @@ impl HybridSessionTransport {
         }
     }
 
+    /// Processes a `FLAG_RELIABLE_CONTROL` payload and returns the next in-order message.
+    ///
+    /// The payload is a bincode `ReliableControlHeader` followed by a bincode `ControlMessage`.
+    /// A non-zero `cumulative_ack` in the header acknowledges (removes) queued outbound messages
+    /// up to that sequence. On the receive side, sequence 0 is delivered immediately; duplicates
+    /// (`seq <= cumulative_ack` or already buffered) are dropped; the next expected sequence
+    /// advances `cumulative_ack` and drains contiguous buffered successors; later sequences are
+    /// buffered up to `MAX_OOO_RELIABLE_CONTROL` (64). When the buffer is full, the new message is
+    /// still inserted and the window is force-advanced to the lowest buffered sequence, dropping
+    /// any gap so delivery cannot stall.
+    ///
+    /// A `ControlAckPacket` carrying `cumulative_ack` and a 64-bit selective bitmap starting at
+    /// `cumulative_ack + 1` is sent to `src` (or over the active path) for every valid reliable
+    /// frame, including duplicates and out-of-order ones. The first message ready for delivery is
+    /// returned; any additional ones are queued for the next [`Self::recv_event`] call.
+    ///
+    /// # Errors
+    ///
+    /// Returns decode errors when the reliable header or the control message body is malformed.
     async fn handle_reliable_control_body(
         &self,
         body: &[u8],
@@ -1287,6 +1721,7 @@ impl HybridSessionTransport {
             let mut rx = self.rx_reliable.lock();
             let mut out = Vec::new();
 
+            // Sequence 0 is out-of-band (the sender's counter starts at 1): deliver immediately.
             if seq == 0 {
                 out.push(msg);
             } else if seq <= rx.cumulative_ack || rx.out_of_order.contains_key(&seq) {
@@ -1355,9 +1790,19 @@ impl HybridSessionTransport {
         Ok(Some(InboundMediaEvent::Control(first)))
     }
 
-    /// Reassembles a fragmented Control / CursorFastPath / AudioFrame message; returns the full
-    /// body once the last missing fragment arrives. Incomplete messages are bounded in count and
-    /// expire after 5 seconds.
+    /// Reassembles a fragmented Control / CursorFastPath / AudioFrame message.
+    ///
+    /// `plain` starts with the 8-byte big-endian header `[message_id u32 | index u16 |
+    /// count u16]` followed by the chunk. Returns `Some` with the concatenated body (in index
+    /// order) once the last missing fragment arrives, and `None` while incomplete or when the
+    /// fragment is malformed: `plain` shorter than the header, `count == 0`, `index >= count`, a
+    /// declared size above `MAX_FRAGMENTED_MESSAGE_BYTES` plus one chunk, a mismatched `count` for
+    /// an existing message, or a duplicate index.
+    ///
+    /// Pending messages are keyed by `(channel, message_id)` and bounded: entries older than
+    /// `CONTROL_REASSEMBLY_TIMEOUT` (5 s) are purged on each call, at most
+    /// `MAX_PENDING_CONTROL_MESSAGES` (32) are kept by evicting the oldest, and a message whose
+    /// accumulated bytes exceed `MAX_FRAGMENTED_MESSAGE_BYTES` is dropped.
     fn accept_fragment(&self, channel: ChannelKind, plain: &[u8]) -> Option<Bytes> {
         if plain.len() < CONTROL_FRAGMENT_HEADER_LEN {
             return None;
@@ -1421,6 +1866,12 @@ impl HybridSessionTransport {
         Some(body.freeze())
     }
 
+    /// Promotes a verified direct path to `src` at `tier` if it beats the current path.
+    ///
+    /// Replacement happens when no path is installed, the current path is relayed, or `tier` is
+    /// strictly lower (higher priority) than the current tier. A non-relayed path at the same or
+    /// a better tier is kept. Returns the installed path when it changed, otherwise `None`.
+    /// Callers refresh inbound activity before calling this.
     fn try_promote_direct_path(
         &self,
         src: SocketAddr,

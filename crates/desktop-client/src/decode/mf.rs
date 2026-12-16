@@ -3,13 +3,31 @@
 //! (`Vec<egui::Color32>`) frames out.
 //!
 //! - Uses the GPU driver's hardware MFT first (NVIDIA NVDEC, AMD AMF, Intel QSV), or Microsoft's
-//!   D3D11VA-accelerated decoder attached to a shared D3D11 device.
+//!   D3D11VA-accelerated decoder attached to a shared D3D11 device. AV1 has no in-box software
+//!   fallback here and requires a hardware MFT.
 //! - For `ChromaFormat::Yuv444DualNv12`, drives two parallel hardware MFT instances (`primary` +
 //!   `aux`) sharing one `ID3D11Device` and reconstructs 1:1 subpixel YUV 4:4:4 -> `R8G8B8A8_UNORM`
 //!   on the GPU via `D3d11ColorConverter::convert_dual_nv12_color32` (`CS_DualNv12To444Rgba`).
 //! - Reads the already-converted `R8G8B8A8_UNORM` staging surface directly into `Vec<egui::Color32>`
 //!   (`FrameSlot::publish_color32_with_meta`), eliminating the old 33.18 MB double CPU allocation
 //!   and scalar `BGRA -> RGBA` swizzle.
+//!
+//! # Lifecycle and threading
+//!
+//! `run_with_recovery` polls the receiver on one thread and creates a `Session` (and therefore all
+//! COM Media Foundation transforms) on that same decoder thread. `MfDecoder` keeps the `ComGuard`
+//! returned by `mf::start` alive for as long as its transforms exist; COM is initialized
+//! multithreaded and Media Foundation startup runs once per process. A session is bound to one
+//! `(codec, chroma, width, height)` tuple and is released before a new one is created for a stream
+//! change, so the GPU decode session is freed first. Only keyframes and intra-refresh frames can
+//! start a session.
+//!
+//! # Fallback
+//!
+//! Streams Media Foundation cannot take (chroma formats other than `Yuv420` and
+//! `Yuv444DualNv12`, missing decoders, or runtime decoder failures) are returned as
+//! `Err(Handback)` with the still-open channel and the newest keyframe seen, letting the caller
+//! continue with the FFmpeg backend without waiting for the host's next keyframe.
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
@@ -54,14 +72,20 @@ use crate::viewer::EncodedChunk;
 pub(crate) static INJECT_FAILURE_AFTER: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(u64::MAX);
 
+/// Minimum interval between keyframe requests sent while no decoder session is primed.
 const KEYFRAME_REQUEST_COOLDOWN: Duration = Duration::from_millis(250);
 
+/// Builds an error formatter that prefixes `what` to a Windows error message.
 fn fail(what: &'static str) -> impl Fn(windows::core::Error) -> String {
     move |err| format!("{what}：{err}")
 }
 
 /// Returns `true` when this Windows machine supports Media Foundation hardware video decoding +
 /// D3D11 `cs_5_0` GPU Dual-NV12 4:4:4 reconstruction (`CS_DualNv12To444Rgba`).
+///
+/// Requires Media Foundation startup, a usable D3D11 device (hardware first, WARP second) that
+/// can compile the compute shader, and either a hardware HEVC decoder MFT or the in-box Microsoft
+/// H.265/H.264 decoder MFT. The result is cached for the lifetime of the process.
 pub fn supports_d3d11_dual_nv12() -> bool {
     static CACHED: OnceLock<bool> = OnceLock::new();
     *CACHED.get_or_init(|| {
@@ -111,11 +135,15 @@ pub struct Handback {
     /// The newest keyframe of the stream that was being decoded, so the next decoder can start
     /// at once instead of waiting for the host's next keyframe.
     pub primed: Option<EncodedChunk>,
+    /// Human-readable reason Media Foundation could not continue the stream.
     pub reason: String,
 }
 
-/// Decodes with Media Foundation until the channel closes, stop is set, or the stream is one
-/// Media Foundation cannot take.
+/// Decodes with Media Foundation until the channel closes or `stop` is set.
+///
+/// Returns `Err(Handback)` when the stream is unsupported or the decoder fails; the handback
+/// keeps the channel open and carries the newest keyframe for the next backend. Equivalent to
+/// [`run_with_recovery`] without a keyframe recovery callback.
 #[allow(dead_code)]
 pub fn run(
     rx: Receiver<EncodedChunk>,
@@ -125,8 +153,14 @@ pub fn run(
     run_with_recovery(rx, slot, stop, None)
 }
 
-/// Like [`run`], with optional keyframe recovery callback when non-keyframe packets arrive before
-/// a decoder session has been primed.
+/// Like [`run`], with an optional keyframe recovery callback when non-keyframe packets arrive
+/// before a decoder session has been primed.
+///
+/// Polls `rx` with `RECV_POLL`. The newest keyframe is remembered as `primed` for a possible
+/// handback. While no session exists, a chunk that is neither a keyframe nor an intra-refresh
+/// frame triggers `on_need_keyframe(track_id, frame_id)` at most once per
+/// `KEYFRAME_REQUEST_COOLDOWN`. Decoder creation and decode errors return `Err(Handback)`
+/// immediately with the receiver and the latest primed keyframe.
 pub fn run_with_recovery(
     rx: Receiver<EncodedChunk>,
     slot: Arc<FrameSlot>,
@@ -167,7 +201,13 @@ pub fn run_with_recovery(
     }
 }
 
-/// Feeds one encoded frame. An error means Media Foundation cannot take this stream at all.
+/// Feeds one encoded frame, creating or replacing the decoder session when needed.
+///
+/// Returns `Err` with a human-readable reason when the stream chroma is unsupported or when
+/// creating or driving the decoder fails; the caller hands the channel back to the fallback. A
+/// chunk that does not match the current session (or arrives with no session) is dropped unless it
+/// is a keyframe or an intra-refresh frame. The old session is dropped before the new decoder is
+/// created so the GPU decode session is released first.
 fn feed(
     session: &mut Option<Session>,
     chunk: &EncodedChunk,
@@ -178,7 +218,7 @@ fn feed(
     }
     let current = session.as_ref().is_some_and(|s| s.matches(chunk));
     if !current {
-        // A decoder can only start on a keyframe (or intra-refresh / AV1 sequence header) carrying parameter sets.
+        // A decoder can only start on a keyframe or intra-refresh frame; other chunks are dropped.
         if !chunk.is_keyframe && !chunk.is_intra_refresh {
             return Ok(());
         }
@@ -221,14 +261,26 @@ fn unsupported(chunk: &EncodedChunk) -> Option<String> {
 
 /// One decoder session for one `(codec, chroma, width, height)` stream configuration.
 struct Session {
+    /// Media Foundation decoder owning the MFT pipes and GPU colour converter.
     decoder: MfDecoder,
+    /// Codec this session was created for.
     codec: VideoCodec,
+    /// Chroma pipeline this session was created for.
     chroma: ChromaFormat,
+    /// Stream width in pixels this session was created for.
     width: u32,
+    /// Stream height in pixels this session was created for.
     height: u32,
 }
 
 impl Session {
+    /// Creates a decoder for the chunk's codec, chroma and frame size and publishes its details to
+    /// `slot` for the toolbar and smoke logs.
+    ///
+    /// # Errors
+    ///
+    /// Returns the decoder error when no usable Media Foundation transform or D3D11 converter can
+    /// be created for the stream.
     fn new(chunk: &EncodedChunk, slot: &Arc<FrameSlot>) -> Result<Self, String> {
         let decoder = MfDecoder::new_for_chroma(chunk.codec, chunk.chroma, chunk.width, chunk.height)?;
         let pix_desc = match chunk.chroma {
@@ -249,6 +301,7 @@ impl Session {
         })
     }
 
+    /// Returns `true` when `chunk` has the same codec, chroma, width and height as this session.
     fn matches(&self, chunk: &EncodedChunk) -> bool {
         self.codec == chunk.codec
             && self.chroma == chunk.chroma
@@ -256,6 +309,7 @@ impl Session {
             && self.height == chunk.height
     }
 
+    /// Decodes one chunk with this session's decoder and publishes every decoded picture to `slot`.
     fn decode(&mut self, chunk: &EncodedChunk, slot: &Arc<FrameSlot>) -> Result<(), String> {
         self.decoder.decode_chunk(chunk, slot)
     }
@@ -267,44 +321,95 @@ impl Session {
 /// reading or copying the subresource slice, preventing the MFT from recycling that array slice.
 #[allow(dead_code)]
 enum DecodedNv12 {
+    /// NV12 texture subresource produced by a GPU-aware MFT.
+    ///
+    /// The retained sample and buffer COM objects keep the MFT from recycling the underlying
+    /// texture slice until `D3d11ColorConverter` has read it. `matrix` and `range` describe the
+    /// stream's colour signalling.
     Gpu {
+        /// COM sample owning the decoded GPU surface; kept alive until conversion finishes.
         _sample: IMFSample,
+        /// Media buffer backing the sample; kept alive for the same reason.
         _buffer: IMFMediaBuffer,
+        /// NV12 D3D11 texture holding the decoded array slice.
         texture: ID3D11Texture2D,
+        /// Array slice index inside the texture.
         subresource: u32,
+        /// Decoded surface width in pixels (may include macroblock padding).
         width: u32,
+        /// Decoded surface height in pixels (may include macroblock padding).
         height: u32,
+        /// Colour matrix signalling reported by the decoder.
         matrix: ColorMatrix,
+        /// Colour range signalling reported by the decoder.
         range: ColorRange,
     },
+    /// NV12 picture copied into system memory with a row stride in bytes.
+    ///
+    /// Bytes are laid out as the luma plane followed by the interleaved chroma plane; `matrix`
+    /// and `range` describe the stream's colour signalling.
     Cpu {
+        /// Picture width in pixels.
         width: u32,
+        /// Picture height in pixels.
         height: u32,
+        /// Row stride in bytes for both luma and chroma planes.
         stride: usize,
+        /// Packed NV12 bytes.
         nv12: Vec<u8>,
+        /// Colour matrix signalling reported by the decoder.
         matrix: ColorMatrix,
+        /// Colour range signalling reported by the decoder.
         range: ColorRange,
     },
 }
 
 /// One Media Foundation MFT transform instance (either primary substream 0 or auxiliary substream 1).
 struct MfPipe {
+    /// Friendly name of the transform, or the fixed in-box decoder label.
     name: String,
+    /// Media Foundation decoder MFT driven synchronously.
     transform: IMFTransform,
+    /// Reusable output sample for MFTs that do not provide their own samples.
     output_sample: Option<IMFSample>,
+    /// Whether output stream 0 advertises `MFT_OUTPUT_STREAM_PROVIDES_SAMPLES`.
     provides_samples: bool,
+    /// Codec of the stream fed to this pipe.
     codec: VideoCodec,
+    /// Current decoded surface width in pixels (from the output media type).
     width: u32,
+    /// Current decoded surface height in pixels (from the output media type).
     height: u32,
+    /// Colour matrix signalling used for conversion to RGB.
     matrix: ColorMatrix,
+    /// Colour range signalling used for conversion to RGB.
     range: ColorRange,
+    /// Monotonic input sample counter used to synthesize 100 ns sample timestamps.
     next_pts: i64,
+    /// Whether the transform advertised `MF_SA_D3D11_AWARE`.
     d3d11_aware: bool,
+    /// Driver registration URL of the transform; empty when it is not a hardware MFT.
     hardware_url: String,
+    /// Reusable buffer for sanitized AV1 OBU access units.
     av1_scratch: Vec<u8>,
 }
 
 impl MfPipe {
+    /// Creates and configures one decoder MFT for `codec` at `width x height` on `shared_manager`.
+    ///
+    /// Hardware MFTs registered for the codec are tried first (HEVC accepts either `HEVC` or
+    /// `H265` subtype) and attached to the caller's device manager so all pipes and the colour
+    /// converter share one `ID3D11Device`. If none is found, the in-box Microsoft H.264/H.265
+    /// decoder is created for those codecs; AV1 has no in-box fallback. The transform requests low
+    /// latency, an NV12 output type, a reusable output sample when it does not provide samples,
+    /// reads colour signalling and starts streaming. COM and Media Foundation must already be
+    /// initialized on the calling thread.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when no suitable MFT exists, the D3D11 device manager cannot be attached,
+    /// input or output media types are rejected, the output stream info cannot be queried, or the
+    /// transform fails to start streaming.
     fn new(
         codec: VideoCodec,
         width: u32,
@@ -401,6 +506,18 @@ impl MfPipe {
         })
     }
 
+    /// Feeds one encoded access unit to the MFT and returns every decoded NV12 surface.
+    ///
+    /// AV1 access units are sanitized into `av1_scratch` when they parse as low-overhead OBU
+    /// streams. Input samples carry synthetic strictly increasing timestamps at a nominal 60 fps.
+    /// When the MFT reports `MF_E_NOTACCEPTING`, pending output is drained and the input is retried
+    /// once. Returned surfaces are in decoder output order and may be GPU textures or system-memory
+    /// copies depending on the transform and device manager.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message if the access unit is too large, sample or buffer creation fails, or
+    /// `ProcessInput` or output draining reports an unexpected error.
     fn decode_surfaces(&mut self, raw_bitstream: &[u8]) -> Result<Vec<DecodedNv12>, String> {
         let bitstream: &[u8] = if self.codec == VideoCodec::Av1 {
             if av1::sanitize_stream_for_ffmpeg(raw_bitstream, &mut self.av1_scratch) {
@@ -421,6 +538,7 @@ impl MfPipe {
         }
 
         let mut produced = Vec::new();
+        // Media Foundation sample times use 100 ns units; tick inputs at a nominal 60 fps.
         let duration = 10_000_000i64 / 60;
         unsafe {
             let sample = MFCreateSample().map_err(fail("创建解码输入样本"))?;
@@ -441,6 +559,7 @@ impl MfPipe {
                 .map_err(fail("设置解码输入时间戳"))?;
             self.next_pts += 1;
 
+            // A full input queue reports NOTACCEPTING; drain pending output and retry once.
             match self.transform.ProcessInput(0, &sample, 0) {
                 Ok(()) => {}
                 Err(err) if err.code() == MF_E_NOTACCEPTING => {
@@ -456,6 +575,17 @@ impl MfPipe {
         Ok(produced)
     }
 
+    /// Drains all available output samples from the MFT until it needs more input.
+    ///
+    /// Each output sample is converted to a [`DecodedNv12`] surface and appended to `out`. A
+    /// `MF_E_TRANSFORM_STREAM_CHANGE` result renegotiates the output type and continues draining.
+    /// When the MFT does not provide its own samples, the preallocated sample is cloned into the
+    /// output buffer and ownership is taken back with `ManuallyDrop`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message for unexpected output errors, surface extraction failures, or a failed
+    /// stream-change renegotiation.
     fn drain_into(&mut self, out: &mut Vec<DecodedNv12>) -> Result<(), String> {
         loop {
             let mut buffers = [MFT_OUTPUT_DATA_BUFFER {
@@ -469,6 +599,8 @@ impl MfPipe {
             }];
             let mut status = 0u32;
             let outcome = unsafe { self.transform.ProcessOutput(0, &mut buffers, &mut status) };
+            // ProcessOutput may replace the sample pointer; take it back so the COM reference is
+            // accounted for.
             let sample = unsafe { ManuallyDrop::take(&mut buffers[0].pSample) };
             match outcome {
                 Ok(()) => {
@@ -486,6 +618,14 @@ impl MfPipe {
         Ok(())
     }
 
+    /// Selects a new NV12 output type after an `MF_E_TRANSFORM_STREAM_CHANGE`.
+    ///
+    /// Scans up to 64 available output types, applies the first NV12 type, refreshes the stored
+    /// dimensions and colour signalling, and reallocates the reusable output sample when needed.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when no NV12 output type is offered or the type is rejected.
     fn renegotiate(&mut self) -> Result<(), String> {
         let mut index = 0;
         while index < 64 {
@@ -511,6 +651,16 @@ impl MfPipe {
         Err("解码器在流变更后没有 NV12 输出类型".into())
     }
 
+    /// Extracts a decoded NV12 surface from an output sample.
+    ///
+    /// GPU-backed output (`IMFDXGIBuffer`) returns a GPU variant that retains the sample and
+    /// buffer COM references and takes ownership of the D3D11 texture reference returned by
+    /// `GetResource`. Otherwise the sample is copied from system memory.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when the sample buffer cannot be read, the GPU resource is missing, or
+    /// the system-memory copy has invalid dimensions or is too small.
     fn extract_surface(&self, sample: IMFSample) -> Result<DecodedNv12, String> {
         let buffer =
             unsafe { sample.ConvertToContiguousBuffer() }.map_err(fail("读取解码输出缓冲"))?;
@@ -546,6 +696,21 @@ impl MfPipe {
         })
     }
 
+    /// Copies a system-memory NV12 output buffer into a `Vec<u8>` plus its row stride in bytes.
+    ///
+    /// Prefers `IMF2DBuffer::Lock2D`, which exposes the real pitch; otherwise falls back to a
+    /// linear `Lock` with a stride derived from the buffer length. Width and height must be nonzero
+    /// and even.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when the dimensions are invalid, the buffer cannot be locked, or the
+    /// derived stride is smaller than the width.
+    ///
+    /// # Safety
+    ///
+    /// `buffer` must be a valid live Media Foundation buffer on a thread with COM and Media
+    /// Foundation initialized.
     unsafe fn copy_system_nv12(&self, buffer: &IMFMediaBuffer) -> Result<(usize, Vec<u8>), String> {
         let (width, height) = (self.width as usize, self.height as usize);
         if width == 0 || height == 0 || width % 2 != 0 || height % 2 != 0 {
@@ -585,6 +750,7 @@ impl MfPipe {
 
 impl Drop for MfPipe {
     fn drop(&mut self) {
+        // Best-effort teardown: ignore errors because the transform is about to be released.
         let _ = unsafe {
             self.transform
                 .ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0)
@@ -599,24 +765,38 @@ impl Drop for MfPipe {
 /// Media Foundation hardware video decoder supporting both single-stream `Yuv420` and paired
 /// Dual-NV12 4:4:4 (`Yuv444DualNv12`) reconstructed on the GPU with `D3d11ColorConverter`.
 pub struct MfDecoder {
+    /// Decoder pipe for substream 0 (or the single-stream picture for `Yuv420`).
     primary: MfPipe,
+    /// Optional second decoder pipe for Dual-NV12 substream 1, created lazily if needed.
     aux: Option<MfPipe>,
+    /// FIFO of decoded primary surfaces waiting to pair with an auxiliary surface (max 8).
     prim_queue: VecDeque<DecodedNv12>,
+    /// FIFO of decoded auxiliary surfaces waiting to pair with a primary surface (max 8).
     aux_queue: VecDeque<DecodedNv12>,
+    /// GPU compute-shader colour converter; `None` when only the CPU fixed-point path is available.
     csc: Option<D3d11ColorConverter>,
+    /// D3D11 device manager shared by every MFT pipe and the colour converter.
     device_manager: Arc<DeviceManager>,
+    /// COM initialization guard for the decoder thread, dropped after the transforms and device.
     _com: ComGuard,
+    /// Codec used to create the decoder and any lazily created auxiliary pipe.
     codec: VideoCodec,
+    /// Visible width of the last chunk, used to crop decoder-padded output.
     clean_width: u32,
+    /// Visible height of the last chunk, used to crop decoder-padded output.
     clean_height: u32,
+    /// Number of pictures published by the current decoder instance (test failure hook).
     #[cfg(test)]
     published: u64,
+    /// Fail once `published` reaches this count (test failure hook).
     #[cfg(test)]
     fail_after: u64,
 }
 
 impl MfDecoder {
     /// Creates a single-stream (`Yuv420`) Media Foundation + D3D11 hardware decoder.
+    ///
+    /// Equivalent to [`Self::new_for_chroma`] with [`ChromaFormat::Yuv420`].
     #[allow(dead_code)]
     pub fn new(codec: VideoCodec, width: u32, height: u32) -> Result<Self, String> {
         Self::new_for_chroma(codec, ChromaFormat::Yuv420, width, height)
@@ -624,6 +804,19 @@ impl MfDecoder {
 
     /// Creates a Media Foundation + D3D11 hardware decoder for either `ChromaFormat::Yuv420` or
     /// `ChromaFormat::Yuv444DualNv12` (two parallel MFT decoders sharing one `ID3D11Device`).
+    ///
+    /// Initializes COM in multithreaded mode and Media Foundation on the calling thread, stores the
+    /// `ComGuard` for the decoder lifetime, obtains the shared D3D11 device manager, enables
+    /// multithread protection on the device when supported, creates the primary MFT pipe and, for
+    /// Dual-NV12, the auxiliary pipe, then creates the compute-shader converter. For `Yuv420` a
+    /// missing compute shader only logs a warning and falls back to CPU conversion; for Dual-NV12
+    /// it is an error.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when Media Foundation cannot start, no D3D11 device manager can be
+    /// created, an MFT pipe cannot be created, or Dual-NV12 reconstruction is required but the
+    /// converter cannot be initialized.
     pub fn new_for_chroma(
         codec: VideoCodec,
         chroma: ChromaFormat,
@@ -672,23 +865,31 @@ impl MfDecoder {
         })
     }
 
+    /// Returns the friendly name of the primary decoder MFT.
     pub fn name(&self) -> &str {
         &self.primary.name
     }
 
+    /// Returns `true` when the D3D11 compute-shader converter is active for this decoder.
     pub fn has_gpu_csc(&self) -> bool {
         self.csc.is_some()
     }
 
+    /// Returns `true` when the primary transform advertises `MF_SA_D3D11_AWARE`.
     pub fn is_d3d11_aware(&self) -> bool {
         self.primary.d3d11_aware
     }
 
+    /// Returns the driver registration URL of the primary transform, or an empty string when it is
+    /// not a hardware MFT.
     pub fn hardware_url(&self) -> &str {
         &self.primary.hardware_url
     }
 
-    /// Feeds one single-stream 4:2:0 access unit and publishes every decoded picture.
+    /// Feeds one single-stream access unit and publishes every decoded picture.
+    ///
+    /// Delegates to the single-stream path with zeroed `track_id`, `frame_id` and
+    /// `capture_pts_us` metadata.
     #[allow(dead_code)]
     pub fn decode(&mut self, bitstream: &[u8], slot: &Arc<FrameSlot>) -> Result<(), String> {
         self.decode_single_with_meta(0, 0, 0, bitstream, slot)
@@ -696,6 +897,9 @@ impl MfDecoder {
 
     /// Feeds paired Dual-NV12 (`substream 0` + `substream 1`) access units, hardware-decodes both
     /// on the shared D3D11 device, and reconstructs 4:4:4 `RGBA8` via `CS_DualNv12To444Rgba`.
+    ///
+    /// Pairing is FIFO and the auxiliary pipe is created on first use if it does not exist yet.
+    /// Frames are published with zeroed `track_id`, `frame_id` and `capture_pts_us` metadata.
     #[allow(dead_code)]
     pub fn decode_dual_nv12(
         &mut self,
@@ -707,6 +911,15 @@ impl MfDecoder {
     }
 
     /// Decodes an [`EncodedChunk`] (handling both `Yuv420` and `Yuv444DualNv12`).
+    ///
+    /// Updates the visible frame size from the chunk and resolves `capture_pts_us` from the slot's
+    /// PTS hints using `(track_id, frame_id)`. When the chunk is Dual-NV12 and carries a non-empty
+    /// `aux_chroma_bitstream`, the paired dual path is used; otherwise only `bitstream` is decoded
+    /// through the primary pipe.
+    ///
+    /// # Errors
+    ///
+    /// Returns any decoder or colour-conversion error from the selected decode path.
     pub fn decode_chunk(
         &mut self,
         chunk: &EncodedChunk,
@@ -738,6 +951,16 @@ impl MfDecoder {
         )
     }
 
+    /// Decodes a single-stream bitstream and publishes each decoded surface.
+    ///
+    /// GPU surfaces are converted directly by the compute shader. CPU surfaces are uploaded into
+    /// GPU scratch slot 0 and converted by the shader when available, otherwise cropped to the
+    /// visible size and converted with the CPU fixed-point path. A GPU surface cannot be converted
+    /// without the shader and produces an error.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when decoding, GPU upload or colour conversion fails.
     fn decode_single_with_meta(
         &mut self,
         track_id: u16,
@@ -809,6 +1032,8 @@ impl MfDecoder {
                         range,
                     },
                 ) => {
+                    // The decoder may pad to macroblock alignment; crop to the chunk's
+                    // visible size.
                     let out_w = if self.clean_width > 0 {
                         self.clean_width.min(*width)
                     } else {
@@ -838,6 +1063,7 @@ impl MfDecoder {
                 }
             };
 
+            // Release the sample/texture references before handing pixels to the slot.
             drop(surf);
             slot.record_decode_us(t0.elapsed().as_micros() as u32);
             slot.publish_color32_with_meta(
@@ -859,6 +1085,19 @@ impl MfDecoder {
         Ok(())
     }
 
+    /// Decodes paired Dual-NV12 access units and publishes each reconstructed 4:4:4 picture.
+    ///
+    /// Both pipes are fed once per call, producing surfaces in decoder order. Surfaces are queued
+    /// in FIFO order with at most 8 entries per side (the oldest is dropped when full) and paired
+    /// oldest-with-oldest. With the compute shader, CPU surfaces are uploaded to GPU slots 0 and 1
+    /// and both textures are reconstructed by `convert_dual_nv12_color32`; without it only CPU
+    /// surface pairs can be reconstructed by the CPU BT.709 full-range path. The auxiliary pipe is
+    /// created on first use.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when the auxiliary pipe cannot be created, decoding fails, a GPU surface
+    /// arrives without the compute shader, or colour conversion fails.
     fn decode_dual_with_meta(
         &mut self,
         track_id: u16,
@@ -885,6 +1124,8 @@ impl MfDecoder {
             .decode_surfaces(aux_bitstream)?;
 
         for s in prim_out {
+            // Bound each queue so a pipe that temporarily produces extra surfaces cannot grow
+            // memory or latency without limit.
             if self.prim_queue.len() >= 8 {
                 self.prim_queue.pop_front();
             }
@@ -897,6 +1138,7 @@ impl MfDecoder {
             self.aux_queue.push_back(s);
         }
 
+        // Pair surfaces oldest-first; publish only when both substreams have a picture.
         while !self.prim_queue.is_empty() && !self.aux_queue.is_empty() {
             let p_surf = self.prim_queue.pop_front().unwrap();
             let a_surf = self.aux_queue.pop_front().unwrap();
@@ -1002,6 +1244,7 @@ impl MfDecoder {
                 }
             };
 
+            // Drop the input surfaces before publishing so GPU resources can return to the MFTs.
             drop(p_surf);
             drop(a_surf);
             slot.record_decode_us(t0.elapsed().as_micros() as u32);
@@ -1025,7 +1268,12 @@ impl MfDecoder {
     }
 }
 
-/// The driver URL a transform was registered with, when it is a hardware transform.
+/// Reads the UTF-16 `MFT_ENUM_HARDWARE_URL_Attribute` string, returning an empty string when the
+/// attribute is absent or not a hardware transform.
+///
+/// # Safety
+///
+/// `attributes` must be a valid Media Foundation attributes interface.
 unsafe fn hardware_url(attributes: &IMFAttributes) -> String {
     let mut buffer = [0u16; 260];
     if attributes
@@ -1041,7 +1289,14 @@ unsafe fn hardware_url(attributes: &IMFAttributes) -> String {
     String::from_utf16_lossy(&buffer[..end])
 }
 
-/// A pre-allocated output sample for transforms that do not provide their own.
+/// Creates a system-memory output sample for transforms that do not provide their own samples.
+///
+/// The NV12 buffer is sized for 16-pixel-aligned width and height (`w * h * 3 / 2` bytes), raised
+/// to at least `hint` bytes (the MFT's reported output stream size) and clamped to `u32::MAX`.
+///
+/// # Errors
+///
+/// Returns a message when the buffer or sample cannot be created or the buffer cannot be attached.
 fn output_sample(width: u32, height: u32, hint: u32) -> Result<IMFSample, String> {
     let padded = |value: u32| u64::from((value + 15) & !15);
     let size = (padded(width) * padded(height) * 3 / 2)
@@ -1055,6 +1310,17 @@ fn output_sample(width: u32, height: u32, hint: u32) -> Result<IMFSample, String
     }
 }
 
+/// Sets the MFT input media type to the compressed `subtype` at `width x height`, 60 fps
+/// progressive.
+///
+/// # Safety
+///
+/// The transform must be a valid MFT on the current thread, and any D3D11 device manager must
+/// already be attached (media types are negotiated after the device manager is set).
+///
+/// # Errors
+///
+/// Returns a message when the media type attributes cannot be set or the transform rejects it.
 unsafe fn set_input_type(
     transform: &IMFTransform,
     subtype: GUID,
@@ -1077,6 +1343,18 @@ unsafe fn set_input_type(
 }
 
 /// Asks for NV12 at the given size; when the decoder refuses, takes its own NV12 type instead.
+///
+/// The preferred type sets progressive interlace, `width x height` and `MF_MT_DEFAULT_STRIDE` to
+/// `width` (top-down, unpadded rows). If that is rejected, up to 64 offered output types are
+/// scanned for an NV12 subtype.
+///
+/// # Safety
+///
+/// The transform must be a valid MFT on the current thread with its input type already set.
+///
+/// # Errors
+///
+/// Returns a message when no NV12 output type is accepted.
 unsafe fn set_output_type(transform: &IMFTransform, width: u32, height: u32) -> Result<(), String> {
     let output = MFCreateMediaType().map_err(fail("创建解码输出媒体类型"))?;
     output
@@ -1106,10 +1384,17 @@ unsafe fn set_output_type(transform: &IMFTransform, width: u32, height: u32) -> 
     Err("解码器不接受 NV12 输出类型".into())
 }
 
+/// Returns the colour matrix and range to use for converting decoded NV12 to RGB.
+///
 /// PrismaDesk hosts (NVENC / AMF / QSV / VideoToolbox / MfEncoder) always encode in ITU-R BT.709;
-/// Microsoft's H.264 MFT synthesizes a spurious `BT.601` tag on `< 720p` streams (e.g. small
-/// Seamless RemoteApp windows) when SPS omits VUI, so we lock the matrix to `Bt709` and read the
-/// stream's signaled nominal range (`Wide` = Full, otherwise Limited).
+/// Microsoft's H.264 MFT synthesizes a spurious `BT.601` tag on `< 720p` streams (for example
+/// small Seamless RemoteApp windows) when the SPS omits VUI, so the matrix is locked to `Bt709`
+/// and only the stream's signalled nominal range is honoured (`Wide` = Full, otherwise Limited).
+/// A missing output type or range attribute falls back to BT.709 limited range.
+///
+/// # Safety
+///
+/// The transform must be a valid MFT on the current thread with its output type set.
 unsafe fn colour_of(transform: &IMFTransform) -> (ColorMatrix, ColorRange) {
     let Ok(media_type) = transform.GetOutputCurrentType(0) else {
         return (ColorMatrix::Bt709, ColorRange::Limited);
@@ -1413,6 +1698,8 @@ mod tests {
         assert!(br[0] > 215 && br[1] > 215 && br[2] > 215, "BR expected White, got {br:?}");
     }
 
+    /// Generates a deterministic RGBA test frame with constant red and horizontal/vertical
+    /// gradients.
     fn pattern(width: usize, height: usize) -> Vec<u8> {
         let mut frame = Vec::with_capacity(width * height * 4);
         for y in 0..height {
@@ -1428,6 +1715,8 @@ mod tests {
         frame
     }
 
+    /// Round-trips a synthetic pattern through `MfEncoder` and `MfDecoder` and asserts low mean
+    /// absolute RGB error.
     fn roundtrip(label: &str, width: u32, height: u32) {
         let source = pattern(width as usize, height as usize);
         let mut encoder = match MfEncoder::new(width, height, 30, 6_000, 1) {
@@ -1511,6 +1800,7 @@ mod tests {
         assert!((sum[2] as f64 / count) < 12.0);
     }
 
+    /// Serializes tests that mutate the process-wide `INJECT_FAILURE_AFTER` hook.
     static FAILURE_HOOK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
@@ -1520,6 +1810,7 @@ mod tests {
         roundtrip("decoder", 640, 360);
     }
 
+    /// Builds a 640x360 H.264 test chunk on track 1 with frame id 1.
     fn chunk(bitstream: &[u8], is_keyframe: bool, chroma: ChromaFormat) -> EncodedChunk {
         EncodedChunk {
             track_id: 1,

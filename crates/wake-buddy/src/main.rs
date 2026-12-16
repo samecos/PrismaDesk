@@ -11,6 +11,11 @@
 //! prismadesk-wake-buddy webhook --provider home-assistant \
 //!     --url http://homeassistant.local:8123 --entity switch.pc --bearer TOKEN --power-cycle
 //! ```
+//!
+//! The daemon runs on a single-threaded tokio runtime and stops on Ctrl+C. The heartbeat,
+//! boot-probe timeout and webhook timeout are clamped to at least one second; the
+//! power-cycle delay is used as given. An error from any subcommand makes the process exit
+//! with a non-zero status.
 
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -27,6 +32,7 @@ use prismadesk_wake_buddy::{
     send_wol_magic_packet_from,
 };
 
+/// Command-line options for `prismadesk-wake-buddy`.
 #[derive(Debug, Parser)]
 #[command(
     name = "prismadesk-wake-buddy",
@@ -38,10 +44,12 @@ struct Cli {
     #[arg(long, global = true, env = "RUST_LOG", default_value = "info")]
     log: String,
 
+    /// Subcommand to run.
     #[command(subcommand)]
     command: Command,
 }
 
+/// Subcommands exposed by the CLI.
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Persistent daemon connected to `prismadesk-serverd`.
@@ -133,15 +141,20 @@ enum Command {
     Selftest,
 }
 
+/// CLI spelling of the smart-plug providers understood by [`WebhookProvider`].
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum ProviderArg {
+    /// HomeAssistant REST API (`/api/services/switch/...`).
     HomeAssistant,
+    /// MQTT broker HTTP bridge.
     MqttBridge,
+    /// Generic JSON POST endpoint.
     Generic,
 }
 
 impl From<ProviderArg> for WebhookProvider {
     fn from(value: ProviderArg) -> Self {
+        // Map each CLI variant onto its `prismadesk-proto` counterpart.
         match value {
             ProviderArg::HomeAssistant => WebhookProvider::HomeAssistantRest,
             ProviderArg::MqttBridge => WebhookProvider::MqttBrokerHttpBridge,
@@ -150,12 +163,14 @@ impl From<ProviderArg> for WebhookProvider {
     }
 }
 
+/// Parses the CLI, initializes tracing and runs the selected subcommand.
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
 
     tracing_subscriber::fmt()
         .with_env_filter(
+            // `RUST_LOG` takes precedence; otherwise use `--log` (default `info`).
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(cli.log.clone())),
         )
         .with_target(false)
@@ -173,6 +188,8 @@ async fn main() -> Result<()> {
             wol_source_port,
             power_cycle_delay_secs,
         } => {
+            // Heartbeat and timeouts must be at least one second; the power-cycle delay is
+            // left as given because zero is valid.
             let config = BuddyConfig {
                 server_endpoint: server,
                 device_id,
@@ -188,6 +205,7 @@ async fn main() -> Result<()> {
 
             let buddy = WakeBuddy::new(config);
             let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+            // Forward Ctrl+C to the daemon loop through the watch channel.
             tokio::spawn(async move {
                 if tokio::signal::ctrl_c().await.is_ok() {
                     let _ = shutdown_tx.send(true);

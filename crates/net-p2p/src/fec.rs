@@ -1,3 +1,15 @@
+//! GF(2^8) Cauchy Reed-Solomon FEC sharding and frame reassembly for video.
+//!
+//! [`FecVideoPacketizer`] splits an encoded frame into MTU-sized data shards and generates
+//! systematic parity shards over GF(2^8) (primitive polynomial `0x11d`), so the receiver can
+//! recover lost shards without a retransmission round trip. [`FecFrameAssembler`] collects
+//! shards per `(track_id, substream_id, frame_id)` and reconstructs the frame once every FEC
+//! block has enough shards. [`OutboundShardRetransmitCache`] keeps a bounded host-side ring of
+//! recently transmitted shards for `SelectiveNack` / `SelectiveNackSubstream` replies.
+//!
+//! Frames larger than one block are split into independent blocks of at most
+//! [`MAX_FEC_BLOCK_DATA_SHARDS`] data shards each; shard indices stay frame-wide and unique (see
+//! [`FecVideoPacketizer`]).
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use bytes::{Bytes, BytesMut};
@@ -6,6 +18,8 @@ use prismadesk_proto::{MAX_SAFE_UDP_MTU, VideoShardHeader, WireHeader};
 use crate::NetError;
 
 /// Usable video payload per UDP shard after outer `WireHeader` (28B), AEAD tag (16B), and `VideoShardHeader`.
+///
+/// With [`MAX_SAFE_UDP_MTU`] = 1360 and a 34-byte `VideoShardHeader` this is 1282 bytes.
 pub const MAX_VIDEO_SHARD_PAYLOAD: usize =
     MAX_SAFE_UDP_MTU - WireHeader::LEN - 16 - VideoShardHeader::LEN;
 
@@ -18,11 +32,17 @@ pub const MAX_FEC_BLOCK_PARITY_SHARDS: usize = 32;
 /// Precomputed GF(2^8) tables (`x^8 + x^4 + x^3 + x^2 + 1`, primitive poly `0x11d`)
 /// for fast systematic Cauchy Reed-Solomon erasure coding.
 struct Gf256Tables {
+    /// Antilog table: `exp[log(a) + log(b)] = a * b` for non-zero `a`, `b`. The 255 entries are
+    /// duplicated so the sum of two logs (at most 508) indexes the table without modular reduction.
     exp: [u8; 512],
+    /// Discrete log table indexed by field element; `log[0]` stays `0` and is never read because
+    /// `mul` handles zero operands explicitly.
     log: [u8; 256],
 }
 
 impl Gf256Tables {
+    /// Builds the antilog/log tables at compile time using generator `2` and reduction
+    /// polynomial `0x11d` (`x^8 + x^4 + x^3 + x^2 + 1`).
     const fn build() -> Self {
         let mut exp = [0u8; 512];
         let mut log = [0u8; 256];
@@ -43,6 +63,7 @@ impl Gf256Tables {
         Self { exp, log }
     }
 
+    /// Multiplies two GF(2^8) elements via table lookups; returns `0` when either operand is `0`.
     #[inline]
     fn mul(&self, a: u8, b: u8) -> u8 {
         if a == 0 || b == 0 {
@@ -53,6 +74,10 @@ impl Gf256Tables {
         }
     }
 
+    /// Returns the multiplicative inverse of `a` in GF(2^8).
+    ///
+    /// `a` must be non-zero; in debug builds a zero input trips `debug_assert!`, while release
+    /// builds return `exp[255]` (the inverse computation for `log[0] == 0`).
     #[inline]
     fn inv(&self, a: u8) -> u8 {
         debug_assert!(a != 0);
@@ -60,9 +85,13 @@ impl Gf256Tables {
     }
 }
 
+/// Shared compile-time GF(2^8) lookup tables used by all FEC encoding and decoding.
 static GF256: Gf256Tables = Gf256Tables::build();
 
 /// Cauchy coefficient `1 / (x_p ^ y_d)` in GF(2^8), guaranteed invertible for `data_shards + parity_shards <= 255`.
+///
+/// `x_p = data_shards + parity_idx` places parity row coordinates after all data coordinates and
+/// `y_d = data_idx` selects the data shard, so `x_p ^ y_d` is non-zero throughout a valid block.
 #[inline]
 fn cauchy_coeff(parity_idx: usize, data_idx: usize, data_shards: usize) -> u8 {
     let x = (data_shards + parity_idx) as u8;
@@ -70,9 +99,13 @@ fn cauchy_coeff(parity_idx: usize, data_idx: usize, data_shards: usize) -> u8 {
     GF256.inv(x ^ y)
 }
 
+/// One encoded data or parity shard, ready to be sent with its `VideoShardHeader`.
 #[derive(Debug, Clone)]
 pub struct EncodedVideoShard {
+    /// Header describing the shard's position, flags and frame metadata.
     pub header: VideoShardHeader,
+    /// Shard bytes: data shards carry `header.payload_len` meaningful bytes followed by zero
+    /// padding up to the uniform shard size; parity shards are always the full shard size.
     pub payload: Bytes,
 }
 
@@ -84,11 +117,17 @@ pub struct EncodedVideoShard {
 /// indices stay unique across the frame: data shard `i` of block `b` is `b * block_data + i`,
 /// parity shard `p` of block `b` is `frame_data_shards + b * MAX_FEC_BLOCK_PARITY_SHARDS + p`.
 pub struct FecVideoPacketizer {
+    /// Maximum payload bytes per data shard, set to [`MAX_VIDEO_SHARD_PAYLOAD`].
     max_shard_payload: usize,
+    /// Parity overhead as a percentage of data shards, clamped to `0..=50` at construction.
     fec_overhead_percent: u8,
 }
 
 impl FecVideoPacketizer {
+    /// Creates a packetizer with the given parity overhead percentage.
+    ///
+    /// Values above `50` are clamped to `50`; `0` disables parity generation entirely so blocks
+    /// contain only data shards.
     pub fn new(fec_overhead_percent: u8) -> Self {
         Self {
             max_shard_payload: MAX_VIDEO_SHARD_PAYLOAD,
@@ -96,6 +135,15 @@ impl FecVideoPacketizer {
         }
     }
 
+    /// Splits a frame into data and parity shards with `capture_pts_us` set to `0`.
+    ///
+    /// Convenience wrapper around [`Self::packetize_frame_with_pts`] for callers that do not
+    /// attach a presentation timestamp.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NetError::Fec`] if the frame does not fit the shard index space accepted by
+    /// [`Self::packetize_frame_with_pts`].
     pub fn packetize_frame(
         &self,
         track_id: u16,
@@ -120,6 +168,28 @@ impl FecVideoPacketizer {
         )
     }
 
+    /// Splits a frame into data and parity shards, attaching `capture_pts_us` to every shard.
+    ///
+    /// Each data shard carries up to [`MAX_VIDEO_SHARD_PAYLOAD`] bytes; only the last data shard
+    /// of the frame may be shorter and records its byte count in `payload_len`. Data shards are
+    /// zero-padded to a uniform shard size for Reed-Solomon arithmetic. An empty frame still
+    /// produces one data shard with `payload_len == 0`.
+    ///
+    /// The frame is split into `block_count = ceil(frame_data_shards / MAX_FEC_BLOCK_DATA_SHARDS)`
+    /// GF(2^8) blocks balanced so each block has `block_data = ceil(frame_data_shards /
+    /// block_count)` data shards except possibly the last. With non-zero overhead, each block
+    /// generates `ceil(data_shards * percent / 100)` parity shards clamped to
+    /// `1..=MAX_FEC_BLOCK_PARITY_SHARDS`.
+    ///
+    /// Frame-wide `shard_index` assignment: data shards use `0..frame_data_shards`; parity shard
+    /// `p` of block `b` is `frame_data_shards + b * MAX_FEC_BLOCK_PARITY_SHARDS + p`. The last
+    /// data shard of the frame carries `FLAG_END_OF_FRAME`, and parity shards carry
+    /// `FLAG_FEC_PARITY`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NetError::Fec`] when the frame needs more than 255 FEC blocks, or when
+    /// `frame_data_shards + block_count * MAX_FEC_BLOCK_PARITY_SHARDS` exceeds `u16::MAX`.
     #[allow(clippy::too_many_arguments)]
     pub fn packetize_frame_with_pts(
         &self,
@@ -133,6 +203,8 @@ impl FecVideoPacketizer {
         capture_pts_us: u64,
         frame_bytes: &[u8],
     ) -> Result<Vec<EncodedVideoShard>, NetError> {
+        // Uniform shard size keeps data and parity shards equal-length; an empty frame
+        // yields one shard.
         let raw_len = frame_bytes.len().max(1);
         let shard_size = self.max_shard_payload.min(raw_len).max(1);
         let frame_data_shards = frame_bytes.len().div_ceil(shard_size).max(1);
@@ -144,6 +216,7 @@ impl FecVideoPacketizer {
                 "frame too large for the shard index space: {frame_data_shards} data shards in {block_count} FEC blocks"
             )));
         }
+        // Split evenly across blocks; only the final block may hold fewer than `block_data` shards.
         let block_data = frame_data_shards.div_ceil(block_count);
 
         let mut base_flags = 0u8;
@@ -182,6 +255,7 @@ impl FecVideoPacketizer {
                 padded_data.push(padded.clone());
 
                 let mut flags = base_flags;
+                // Only the final data shard of the whole frame carries the end-of-frame marker.
                 if idx + 1 == frame_data_shards {
                     flags |= VideoShardHeader::FLAG_END_OF_FRAME;
                 }
@@ -208,6 +282,7 @@ impl FecVideoPacketizer {
             }
 
             // Generate systematic Cauchy parity shards in GF(2^8) for this block
+            // Parity shard p is the XOR sum over data shards d of cauchy_coeff(p, d) * data[d].
             for p_idx in 0..parity_shards {
                 let mut parity_buf = vec![0u8; shard_size];
                 for (d_idx, d_buf) in padded_data.iter().enumerate() {
@@ -216,6 +291,7 @@ impl FecVideoPacketizer {
                         *dst_b ^= GF256.mul(coeff, src_b);
                     }
                 }
+                // Parity shards sit after all frame data indices with a fixed per-block stride.
                 out.push(EncodedVideoShard {
                     header: VideoShardHeader {
                         track_id,
@@ -245,6 +321,15 @@ impl FecVideoPacketizer {
 }
 
 /// Gaussian elimination over GF(2^8) to invert an `m x m` submatrix for erasure recovery.
+///
+/// Performs Gauss-Jordan elimination with row swaps only: for each column, the first row at or
+/// below it with a non-zero entry is swapped into the pivot position, the pivot row is scaled by
+/// the inverse of its diagonal element, and that column is XOR-ed out of every other row. In
+/// GF(2^8), subtraction is XOR.
+///
+/// # Errors
+///
+/// Returns [`NetError::Fec`] if a column has no non-zero pivot (singular matrix).
 fn invert_gf256_matrix(mut mat: Vec<Vec<u8>>) -> Result<Vec<Vec<u8>>, NetError> {
     let n = mat.len();
     let mut inv = vec![vec![0u8; n]; n];
@@ -283,16 +368,29 @@ fn invert_gf256_matrix(mut mat: Vec<Vec<u8>>) -> Result<Vec<Vec<u8>>, NetError> 
 /// One GF(256) FEC block of a frame; `received` is keyed by the shard index within the block
 /// (`0..data_shards` data, then parity).
 struct InFlightBlock {
+    /// Data shard count for this block, taken from the last received shard header.
     data_shards: usize,
+    /// Parity shard count for this block, taken from the last received shard header.
     parity_shards: usize,
+    /// Largest observed payload length in this block; recovered shards are padded to it.
     shard_size: usize,
+    /// Received shards keyed by block-local index (`0..data_shards` data, then parity); the first
+    /// copy of a duplicate index wins.
     received: BTreeMap<usize, (VideoShardHeader, Bytes)>,
+    /// Reassembled block bytes once enough shards have arrived.
     completed: Option<Bytes>,
 }
 
 impl InFlightBlock {
     /// Returns the block's data bytes once any `data_shards` distinct shards (data or parity)
     /// have arrived, recovering erasures from parity when needed.
+    ///
+    /// Returns `Ok(None)` while fewer than `data_shards` shards are present or while missing data
+    /// shards outnumber received parity shards.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NetError::Fec`] if the Cauchy submatrix for the missing shards is singular.
     fn try_complete(&mut self) -> Result<Option<Bytes>, NetError> {
         if self.received.len() < self.data_shards {
             return Ok(None);
@@ -311,11 +409,13 @@ impl InFlightBlock {
         }
 
         // Erasure recovery path: solve only for the missing data shards using received parity shards!
+        // Build an m x m system over GF(2^8) for the m missing data shards.
         let missing_data: Vec<usize> = (0..self.data_shards)
             .filter(|i| !self.received.contains_key(i))
             .collect();
         let m = missing_data.len();
 
+        // Only the first m received parity shards are needed to solve for m unknowns.
         let available_parities: Vec<usize> = (self.data_shards
             ..self.data_shards + self.parity_shards)
             .filter(|p| self.received.contains_key(p))
@@ -328,6 +428,7 @@ impl InFlightBlock {
 
         let shard_size = self.shard_size;
         // For each parity row, subtract contribution of already-known data shards
+        // (subtraction in GF(2^8) is XOR), leaving the syndrome contributed by the missing data.
         let mut rhs: Vec<Vec<u8>> = Vec::with_capacity(m);
         let mut submatrix: Vec<Vec<u8>> = Vec::with_capacity(m);
 
@@ -353,6 +454,7 @@ impl InFlightBlock {
             submatrix.push(row);
         }
 
+        // Solve inv * syndrome for the missing data shards.
         let inv = invert_gf256_matrix(submatrix)?;
         let mut recovered_map: BTreeMap<usize, Vec<u8>> = BTreeMap::new();
         for (r, &missing_d_idx) in missing_data.iter().enumerate() {
@@ -383,14 +485,20 @@ impl InFlightBlock {
     }
 }
 
+/// Reassembly state for one frame split across one or more FEC blocks.
 struct InFlightFrame {
+    /// Total data shards across all blocks of the frame.
     frame_data_shards: usize,
+    /// Data shards per block in the balanced layout (the last block may have fewer).
     block_data_shards: usize,
+    /// Per-block reassembly state in block order.
     blocks: Vec<InFlightBlock>,
+    /// `true` once every block completed and the frame was emitted.
     completed: bool,
 }
 
 impl InFlightFrame {
+    /// Allocates empty per-block state from the first received shard header.
     fn new(header: &VideoShardHeader) -> Self {
         let frame_data_shards = (header.frame_data_shards as usize).max(1);
         let block_count = (header.fec_block_count as usize).max(1);
@@ -418,6 +526,10 @@ impl InFlightFrame {
     }
 
     /// Maps a frame-wide `shard_index` to `(block, index within the block)`.
+    ///
+    /// Data indices are divided by `block_data_shards`, while parity indices past
+    /// `frame_data_shards` are divided by `MAX_FEC_BLOCK_PARITY_SHARDS` because each block
+    /// reserves a fixed parity range. Returns `None` when the index falls outside the layout.
     fn locate(&self, header: &VideoShardHeader) -> Option<(usize, usize)> {
         let idx = header.shard_index as usize;
         if header.is_parity() {
@@ -439,17 +551,22 @@ impl InFlightFrame {
 
 /// Client-side zero-stall video frame assembler with GF(2^8) erasure recovery and NACK detection.
 pub struct FecFrameAssembler {
+    /// In-flight frames keyed by `(track_id, substream_id, frame_id)`; when full, the smallest
+    /// key in this map order is evicted.
     frames: BTreeMap<(u16, u8, u32), InFlightFrame>,
+    /// Maximum number of frames tracked simultaneously, at least 4.
     max_tracked_frames: usize,
 }
 
 impl Default for FecFrameAssembler {
+    /// Creates an assembler tracking up to 32 frames.
     fn default() -> Self {
         Self::new(32)
     }
 }
 
 impl FecFrameAssembler {
+    /// Creates an assembler tracking at most `max_tracked_frames` frames, clamped to at least 4.
     pub fn new(max_tracked_frames: usize) -> Self {
         Self {
             frames: BTreeMap::new(),
@@ -459,6 +576,16 @@ impl FecFrameAssembler {
 
     /// Inserts a received video/FEC shard. Returns `Ok(Some(frame))` once every FEC block of the
     /// frame has any `data_shards` distinct shards (data or parity).
+    ///
+    /// The first shard for a new `(track_id, substream_id, frame_id)` allocates frame state; when
+    /// the table is full, the smallest key in `BTreeMap` order is evicted first. Duplicate
+    /// shards for an already received block-local index are ignored (the first copy is kept), and
+    /// shards for an already completed frame return `Ok(None)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NetError::Fec`] if the shard index falls outside the frame layout or if erasure
+    /// recovery fails for a block (for example a singular matrix).
     pub fn push_shard(
         &mut self,
         header: VideoShardHeader,
@@ -466,6 +593,7 @@ impl FecFrameAssembler {
     ) -> Result<Option<Bytes>, NetError> {
         let key = (header.track_id, header.substream_id, header.frame_id);
 
+        // BTreeMap orders by key, so the first entry is the smallest (track, substream, frame_id).
         if self.frames.len() >= self.max_tracked_frames && !self.frames.contains_key(&key) {
             if let Some(oldest) = self.frames.keys().next().cloned() {
                 self.frames.remove(&oldest);
@@ -487,6 +615,7 @@ impl FecFrameAssembler {
         let block = &mut entry.blocks[block_idx];
         block.data_shards = header.data_shards as usize;
         block.parity_shards = header.parity_shards as usize;
+        // Parity shards share the block-local index space after the data shards.
         let local_idx = if header.is_parity() {
             block.data_shards + local_idx
         } else {
@@ -527,6 +656,11 @@ impl FecFrameAssembler {
 
     /// Returns frame-wide indices of missing data shards for a partially received frame so the
     /// client can send `SelectiveNack`.
+    ///
+    /// Only blocks that have not completed are inspected, and only data shards are reported: for
+    /// each incomplete block, every absent local data index `0..expected_data_shards(block)` is
+    /// mapped to its frame-wide index `block * block_data_shards + local`. Unknown or already
+    /// completed frames return an empty vector.
     pub fn missing_data_shards(&self, track_id: u16, substream_id: u8, frame_id: u32) -> Vec<u16> {
         let Some(frame) = self.frames.get(&(track_id, substream_id, frame_id)) else {
             return Vec::new();
@@ -549,19 +683,26 @@ impl FecFrameAssembler {
     }
 }
 
+/// Retransmission cache key: `(track_id, substream_id, frame_id, shard_index)`.
 type ShardCacheKey = (u16, u8, u32, u16);
 
 /// Host-side bounded ring cache of recently transmitted shards keyed by
 /// `(track_id, substream_id, frame_id, shard_index)` for instant `SelectiveNack`
 /// and `SelectiveNackSubstream` retransmission.
 pub struct OutboundShardRetransmitCache {
+    /// Hard upper bound on cached shards, at least 64.
     max_entries: usize,
+    /// Insertion-order queue of cached keys used for FIFO eviction.
     order: VecDeque<ShardCacheKey>,
+    /// Cached shards keyed by track, substream, frame and shard index.
     shards: HashMap<ShardCacheKey, EncodedVideoShard>,
+    /// Substream IDs recorded so far; `0` is present from construction and `lookup` scans all of
+    /// them.
     seen_substreams: Vec<u8>,
 }
 
 impl OutboundShardRetransmitCache {
+    /// Creates a cache holding at most `max_entries` shards, clamped to at least 64.
     pub fn new(max_entries: usize) -> Self {
         let cap = max_entries.max(64);
         Self {
@@ -572,12 +713,18 @@ impl OutboundShardRetransmitCache {
         }
     }
 
+    /// Records every shard in `shards` into the cache, in iteration order.
     pub fn record_all(&mut self, shards: Vec<EncodedVideoShard>) {
         for shard in shards {
             self.record(shard);
         }
     }
 
+    /// Caches one shard, recording its substream and evicting the oldest inserted shard when the
+    /// cache is full.
+    ///
+    /// Updating an already cached key replaces its payload without changing its position in the
+    /// eviction order.
     pub fn record(&mut self, shard: EncodedVideoShard) {
         let key = (
             shard.header.track_id,
@@ -588,6 +735,7 @@ impl OutboundShardRetransmitCache {
         if !self.seen_substreams.contains(&shard.header.substream_id) {
             self.seen_substreams.push(shard.header.substream_id);
         }
+        // Only new keys enter the FIFO queue; overwriting an existing key refreshes it in place.
         if !self.shards.contains_key(&key) {
             if self.order.len() >= self.max_entries {
                 if let Some(evicted) = self.order.pop_front() {
@@ -600,6 +748,9 @@ impl OutboundShardRetransmitCache {
     }
 
     /// Substream-disambiguated shard lookup (`SelectiveNackSubstream`, e.g. Dual-NV12 substream 0 vs 1).
+    ///
+    /// Duplicate indices in `shard_indices` are looked up once; results are cloned shards for the
+    /// exact `(track_id, substream_id, frame_id)` in request order.
     pub fn lookup_substream(
         &self,
         track_id: u16,
@@ -620,6 +771,11 @@ impl OutboundShardRetransmitCache {
         out
     }
 
+    /// Looks up shards by `(track_id, frame_id, shard_index)` across every substream seen so
+    /// far.
+    ///
+    /// Duplicate indices in `shard_indices` are processed once; for each index, matching shards
+    /// from all recorded substreams are cloned into the result.
     pub fn lookup(&self, track_id: u16, frame_id: u32, shard_indices: &[u16]) -> Vec<EncodedVideoShard> {
         let mut out = Vec::with_capacity(shard_indices.len());
         let mut seen = HashSet::with_capacity(shard_indices.len());

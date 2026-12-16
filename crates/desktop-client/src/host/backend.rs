@@ -2,7 +2,13 @@
 //! power management, virtual displays / privacy mode, clipboard, and audio loopback.
 //!
 //! Everything above this trait (signaling, session protocol, FEC, retransmission) is shared by
-//! all platforms; Windows and macOS each provide one implementation.
+//! all platforms; Windows (`win.rs`, with the Media Foundation fallback in `win_mf.rs`) and macOS
+//! (`macos.rs`) each provide one implementation. Default trait methods cover optional
+//! capabilities so a backend that lacks a feature can leave it unimplemented.
+//!
+//! Entry point: the session loop in `host::session` creates one backend per inbound session and
+//! calls it on that session's media thread. The shared data types (`ClientCaps`, `TrackProfile`,
+//! `EncodedFrame` and the `format_tag` wire encoding) are produced or consumed there.
 
 use bytes::Bytes;
 use prismadesk_proto::{
@@ -12,17 +18,27 @@ use prismadesk_proto::{
 };
 
 /// Decoder capabilities the connecting side advertises.
+///
+/// The session starts with [`ClientCaps::default`] and replaces it when the peer sends
+/// `VideoFeedback::ClientCodecCapabilities`; backends use it in
+/// [`HostBackend::configure_track`] to choose a codec and chroma pipeline the peer can decode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ClientCaps {
+    /// Whether the peer can hardware-decode native HEVC 4:4:4.
     pub supports_hevc_444_hw: bool,
+    /// Whether the peer can hardware-decode native AV1 4:4:4.
     pub supports_av1_444_hw: bool,
+    /// Whether the peer can reconstruct 4:4:4 from the two-substream Dual-NV12 shader path.
     pub supports_dual_nv12_shader: bool,
+    /// Whether the peer can decode 10-bit HDR streams.
     pub supports_hdr10: bool,
+    /// Highest refresh rate in hertz the peer reports it can decode.
     pub max_refresh_hz: u16,
 }
 
 impl Default for ClientCaps {
-    /// Conservative until the peer states what it can decode.
+    /// Returns conservative defaults (every codec feature disabled, `max_refresh_hz` 160) until
+    /// the peer states what it can decode.
     fn default() -> Self {
         Self {
             supports_hevc_444_hw: false,
@@ -35,26 +51,44 @@ impl Default for ClientCaps {
 }
 
 /// What one display's encoder is configured to produce; sent to the peer as `VideoTrackConfig`.
+///
+/// Returned by [`HostBackend::configure_track`] after the backend has applied its own limit
+/// checks, so the values here are the negotiated profile rather than the raw request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TrackProfile {
+    /// Video codec selected for this track.
     pub codec: VideoCodec,
+    /// Chroma pipeline the encoder produces.
     pub chroma: ChromaFormat,
+    /// Color bit depth and dynamic-range class of the encoded stream.
     pub bit_depth: ColorBitDepth,
+    /// Quality / rate-control mode requested for this track.
     pub quality_mode: EncodeQualityMode,
+    /// Encoded frame width in pixels.
     pub width: u32,
+    /// Encoded frame height in pixels.
     pub height: u32,
+    /// Configured frame rate in frames per second (after any backend clamping).
     pub target_fps: u16,
+    /// Bitrate ceiling in kbit/s.
     pub max_bitrate_kbps: u32,
+    /// Whether the encoder emits periodic intra-refresh updates instead of relying only on full
+    /// keyframes.
     pub intra_refresh: bool,
 }
 
 /// One encoded frame of one display. Dual-NV12 produces two of these (substream 0 and 1).
 #[derive(Debug, Clone)]
 pub struct EncodedFrame {
+    /// Dual-NV12 substream index (`0` or `1`); `0` for single-stream formats.
     pub substream_id: u8,
+    /// Frame identifier within the track; video feedback refers to frames by this id.
     pub frame_id: u32,
+    /// Whether this frame is an independently decodable keyframe.
     pub is_keyframe: bool,
+    /// Whether this frame carries an intra-refresh update instead of a full keyframe.
     pub is_intra_refresh: bool,
+    /// Host-side encode duration in microseconds.
     pub host_encode_us: u32,
     /// `(codec << 4) | chroma` as carried in `VideoShardHeader::format_tag`.
     pub format_tag: u16,
@@ -62,7 +96,12 @@ pub struct EncodedFrame {
     pub bitstream: Bytes,
 }
 
-/// Wire `format_tag` for a codec / chroma pair.
+/// Encodes a codec / chroma pair into the wire `format_tag`.
+///
+/// The high nibble holds the codec code (`Hevc` = 0, `Av1` = 1, `H264` = 2) and the low nibble
+/// the chroma code (`Yuv444Native` = 0, `Yuv444DualNv12` = 1, `Yuv420` = 2,
+/// `LosslessDirtyTile` = 3), matching `VideoShardHeader::format_tag`. The layout is pinned by
+/// the `format_tags_match_the_wire_layout` test in this module.
 pub fn format_tag(codec: VideoCodec, chroma: ChromaFormat) -> u16 {
     let c: u16 = match codec {
         VideoCodec::Hevc => 0,
@@ -80,17 +119,36 @@ pub fn format_tag(codec: VideoCodec, chroma: ChromaFormat) -> u16 {
 
 /// Capture + encode + input + host control boundary for the machine this client runs on.
 ///
-/// All methods run on one dedicated media thread, so implementations need not be `Sync` and may
-/// keep thread-affine GPU / COM objects.
+/// All methods run on one dedicated media thread (`prisma-media-<session_id>` in
+/// `host::session`), so implementations need not be `Sync` and may keep thread-affine GPU / COM
+/// objects.
+///
+/// Methods with default implementations represent optional capabilities; the defaults report
+/// "not supported" or do nothing.
 pub trait HostBackend: Send {
-    /// Human-readable encoder / GPU name shown on the connecting side.
+    /// Returns the human-readable encoder / GPU name shown on the connecting side.
+    ///
+    /// The session forwards this string as `AuthResult.host_gpu_name`; when
+    /// [`Self::supports_display_reconciliation`] is true the session tags it with the
+    /// `DisplayReconcileV1` capability marker.
     fn name(&self) -> String;
 
-    /// Displays that can be streamed.
+    /// Returns the displays that can currently be streamed.
+    ///
+    /// Called once at session startup for `AuthResult`; later changes arrive through
+    /// [`Self::apply_virtual_display`].
     fn topology(&self) -> DisplayTopology;
 
     /// Creates the encoder for `display_id`, or reconfigures it when it already exists.
-    /// `caps` is what the peer can decode; the result is what was actually chosen.
+    ///
+    /// `caps` is what the peer can decode; the returned [`TrackProfile`] is what was actually
+    /// chosen and is forwarded to the peer in `ConfigureVideoTrack`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a backend-specific error message when `display_id` is unknown or the encoder
+    /// cannot be created or reconfigured (for example missing capture permission or an
+    /// unsupported mode).
     fn configure_track(
         &mut self,
         display_id: u32,
@@ -100,18 +158,29 @@ pub trait HostBackend: Send {
         max_bitrate_kbps: u32,
     ) -> Result<TrackProfile, String>;
 
-    /// Drops the encoder of `display_id`.
+    /// Drops the encoder and capture resources of `display_id`, if any.
     fn close_track(&mut self, display_id: u32);
 
-    /// Captures the newest frame of `display_id` and encodes it. An empty result means the
-    /// screen did not change within `timeout_ms`.
+    /// Captures the newest frame of `display_id` and encodes it.
+    ///
+    /// Waits up to `timeout_ms` for a new frame; an empty result means the screen did not change
+    /// within that timeout. Implementations may ignore the timeout and poll without blocking
+    /// (macOS does, because capture is callback-driven).
+    ///
+    /// # Errors
+    ///
+    /// Returns a backend-specific error message when capture or encode fails; repeated failures
+    /// eventually end the session in `host::session`.
     fn capture_and_encode(
         &mut self,
         display_id: u32,
         timeout_ms: u32,
     ) -> Result<Vec<EncodedFrame>, String>;
 
-    /// Takes the newest 0ms fast-path cursor update for `display_id`, if any.
+    /// Takes the newest 0 ms fast-path cursor update for `display_id`, if any.
+    ///
+    /// The default implementation returns `None` for backends that do not send cursor updates
+    /// separately from the video frame.
     fn take_cursor(&mut self, _display_id: u32) -> Option<CursorFastUpdate> {
         None
     }
@@ -120,6 +189,9 @@ pub trait HostBackend: Send {
     fn force_keyframe(&mut self, display_id: u32);
 
     /// Asks the encoder to stop referencing `damaged_frame_id` (peer lost it).
+    ///
+    /// `last_good_frame_id` is the newest frame the peer confirmed receiving. Backends without
+    /// reference invalidation may fall back to [`Self::force_keyframe`].
     fn invalidate_reference(
         &mut self,
         display_id: u32,
@@ -128,25 +200,51 @@ pub trait HostBackend: Send {
     );
 
     /// Injects remote mouse / keyboard events into the local desktop session.
+    ///
+    /// # Errors
+    ///
+    /// Returns a backend-specific error message when the platform cannot post an event batch.
     fn inject_input(&mut self, events: &[InputEvent]) -> Result<(), String>;
 
-    /// How many input events have been injected so far (diagnostics).
+    /// Returns how many input events have been injected so far (diagnostics).
+    ///
+    /// The default implementation returns `0` for backends that do not count events.
     fn injected_input_count(&self) -> u64 {
         0
     }
 
-    /// Executes an authenticated OS power / SAS command (`SendCtrlAltDel`, `LockWorkstation`, etc.).
+    /// Executes an authenticated OS power / SAS command (`SendCtrlAltDel`, `LockWorkstation`,
+    /// etc.).
+    ///
+    /// The default implementation rejects every command as unsupported.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error message when the command is unsupported or the OS rejects it.
     fn execute_power(&mut self, cmd: HostPowerCommand) -> Result<(), String> {
         let _ = cmd;
         Err("power commands are not supported on this host backend".into())
     }
 
-    /// Whether this backend can execute ReconcileClientDisplays and return a real report.
+    /// Returns whether this backend can execute `ReconcileClientDisplays` and return a real
+    /// report.
+    ///
+    /// When true, the session tags [`Self::name`] with the `DisplayReconcileV1` capability so
+    /// controllers know to send `ReconcileClientDisplays` instead of the legacy
+    /// `MatchClientDisplays`. The default is `false`.
     fn supports_display_reconciliation(&self) -> bool {
         false
     }
 
     /// Applies a virtual display / privacy mode / client display matching command.
+    ///
+    /// Returns the display topology after the command. The default implementation returns the
+    /// current [`Self::topology`] unchanged for every command except `ReconcileClientDisplays`,
+    /// which it rejects.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error message when the command is unsupported or the platform rejects it.
     fn apply_virtual_display(
         &mut self,
         cmd: VirtualDisplayCommand,
@@ -161,23 +259,41 @@ pub trait HostBackend: Send {
     }
 
     /// Takes the report produced by the newest full-topology reconciliation, if any.
+    ///
+    /// The session calls this right after a successful [`Self::apply_virtual_display`] command;
+    /// the default returns `None`.
     fn take_display_mapping_report(&mut self) -> Option<DisplayMappingReport> {
         None
     }
 
     /// Returns `(active, curtain_monitors, physical_input_blocked, local_speakers_muted)` when
     /// privacy mode status reporting is supported.
+    ///
+    /// The default returns `None`, which tells the session not to send `PrivacyModeStatus`.
     fn privacy_mode_status(&self) -> Option<(bool, u32, bool, bool)> {
         None
     }
 
     /// Writes `payload` to the local host clipboard on request from the authenticated operator.
+    ///
+    /// The default implementation accepts and discards the payload.
+    ///
+    /// # Errors
+    ///
+    /// Returns a backend-specific error message when the clipboard cannot be updated.
     fn set_clipboard(&mut self, payload: ClipboardPayload) -> Result<(), String> {
         let _ = payload;
         Ok(())
     }
 
     /// Reads the local host clipboard in `format` when explicitly requested by the operator.
+    ///
+    /// `Ok(None)` means the clipboard holds no data in the requested format. The default
+    /// implementation always returns `Ok(None)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a backend-specific error message when the clipboard cannot be read.
     fn get_clipboard(
         &mut self,
         format: ClipboardFormatKind,
@@ -188,6 +304,10 @@ pub trait HostBackend: Send {
 
     /// Polls for new local host clipboard changes (`(sequence, formats, byte_len, payload)`),
     /// suppressing self-writes so no echo loop occurs.
+    ///
+    /// `sequence` is the platform clipboard sequence number, `formats` the available formats,
+    /// `byte_len` the payload size advertised in `ClipboardOffer`, and `payload` the data sent as
+    /// `Clipboard`. The default returns `None`.
     fn poll_clipboard_change(
         &mut self,
     ) -> Option<(u64, Vec<ClipboardFormatKind>, u64, ClipboardPayload)> {
@@ -195,6 +315,14 @@ pub trait HostBackend: Send {
     }
 
     /// Configures or mutes/unmutes host audio loopback capture.
+    ///
+    /// `enabled` turns capture on or off; `codec`, `sample_rate_hz` and `channels` select the
+    /// packet encoding and format. The default does nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns a backend-specific error message when the audio capture device cannot be
+    /// configured.
     fn configure_audio(
         &mut self,
         enabled: bool,
@@ -207,6 +335,9 @@ pub trait HostBackend: Send {
     }
 
     /// Polls the next captured host audio packet, if available.
+    ///
+    /// The session stamps packets whose `capture_pts_us` is `0` with its own monotonic clock.
+    /// The default returns `None`.
     fn poll_audio(&mut self) -> Option<AudioPacket> {
         None
     }

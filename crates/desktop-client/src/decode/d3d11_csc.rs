@@ -9,6 +9,18 @@
 //!    paired primary (`substream 0`) + auxiliary (`substream 1`) NV12 surfaces, matching
 //!    `native-render/win-d3d11/PrismaWinChroma444.hlsl` and
 //!    `crates/host-win/shaders/bgra_to_dual_nv12.hlsl`.
+//!
+//! The converter is created by the controller's Media Foundation decoder path and owned by the
+//! decoder worker thread. Output is always `DXGI_FORMAT_R8G8B8A8_UNORM`, either kept in the
+//! reusable GPU UAV texture exposed by [`D3d11ColorConverter::gpu_rgba_texture`] or copied
+//! through a staging texture into `Vec<egui::Color32>` by
+//[`D3d11ColorConverter::readback_color32`].
+//!
+//! Input planes can come from any `DXGI_FORMAT_NV12` texture: surfaces with
+//! `D3D11_BIND_SHADER_RESOURCE` are viewed directly through `R8_UNORM`/`R8G8_UNORM` plane SRVs,
+//! while decoder-only pool surfaces are copied by subresource slice into a size-matched scratch
+//! texture first. Single-NV12 conversion honours the caller's colour matrix and range; Dual-NV12
+//! reconstruction is fixed to BT.709 full range.
 
 #![allow(dead_code)]
 
@@ -36,24 +48,45 @@ use windows::core::{Interface, PCSTR};
 
 use crate::pixel::{ColorMatrix, ColorRange};
 
+/// Shader `g_color_mode` value for BT.709 full-range input.
 const COLOR_MODE_BT709_FULL: u32 = 0;
+/// Shader `g_color_mode` value for BT.709 limited-range input.
 const COLOR_MODE_BT709_LIMITED: u32 = 1;
+/// Shader `g_color_mode` value for BT.601 full-range input.
 const COLOR_MODE_BT601_FULL: u32 = 2;
+/// Shader `g_color_mode` value for BT.601 limited-range input.
 const COLOR_MODE_BT601_LIMITED: u32 = 3;
 
+/// `#[repr(C)]` constant buffer layout mirrored by the shader's `CscParams` cbuffer (`b0`).
+///
+/// All sizes are in pixels. The three padding words match the shader's `g_pad0`..`g_pad2` fields
+/// and pad the struct to 32 bytes.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 struct CscParams {
+    /// Destination width in texels written by the dispatch.
     out_width: u32,
+    /// Destination height in texels written by the dispatch.
     out_height: u32,
+    /// Luma plane width, used by the shader to clamp Dual-NV12 subpixel reads at the edge.
     luma_width: u32,
+    /// Luma plane height, used by the shader to clamp Dual-NV12 subpixel reads at the edge.
     luma_height: u32,
+    /// Encoded matrix/range selector (`COLOR_MODE_*`).
     color_mode: u32,
+    /// Padding word mirroring `g_pad0` in the shader.
     _pad0: u32,
+    /// Padding word mirroring `g_pad1` in the shader.
     _pad1: u32,
+    /// Padding word mirroring `g_pad2` in the shader.
     _pad2: u32,
 }
 
+/// HLSL source compiled at runtime into `cs_5_0` bytecode.
+///
+/// `CS_SingleNv12ToRgba` reads the luma plane from `t0` and the interleaved UV plane from `t1`;
+/// `CS_DualNv12To444Rgba` reads primary Y/UV from `t0`/`t1` and auxiliary Y/UV from
+/// `t2`/`t3`. Both use 16x16 thread groups and write the RGBA8 result to the `u0` UAV.
 const HLSL_CSC_SOURCE: &str = r#"
 cbuffer CscParams : register(b0) {
     uint g_out_width;
@@ -156,33 +189,62 @@ void CS_DualNv12To444Rgba(uint3 dtid : SV_DispatchThreadID) {
 
 /// Cached persistent `DXGI_FORMAT_NV12` texture with `D3D11_BIND_SHADER_RESOURCE` + pre-built
 /// `R8_UNORM` and `R8G8_UNORM` SRVs, used when an MFT decoder pool surface only carries
-/// `D3D11_BIND_DECODER` without `D3D11_BIND_SHADER_RESOURCE`.
+/// `D3D11_BIND_DECODER` without `D3D11_BIND_SHADER_RESOURCE` (or direct plane SRV creation
+/// fails).
+///
+/// The same scratch texture also backs CPU NV12 uploads from
+/// [`D3d11ColorConverter::upload_cpu_nv12_to_gpu`]; the texture is only recreated when the
+/// requested dimensions change.
 struct Nv12Scratch {
+    /// Width in pixels the scratch texture was created for.
     width: u32,
+    /// Height in pixels the scratch texture was created for.
     height: u32,
+    /// Default-usage NV12 texture with `D3D11_BIND_SHADER_RESOURCE`.
     texture: ID3D11Texture2D,
+    /// `R8_UNORM` array SRV viewing the luma plane.
     srv_y: ID3D11ShaderResourceView,
+    /// `R8G8_UNORM` array SRV viewing the interleaved chroma plane.
     srv_uv: ID3D11ShaderResourceView,
 }
 
 /// Cached GPU UAV output texture + CPU-readable staging texture for `DXGI_FORMAT_R8G8B8A8_UNORM`.
 struct RgbaOutputSurface {
+    /// Output width in pixels.
     width: u32,
+    /// Output height in pixels.
     height: u32,
+    /// Default-usage RGBA8 texture bound as the compute shader output.
     gpu_tex: ID3D11Texture2D,
+    /// Texture2D UAV wrapping `gpu_tex` at `u0`.
     uav: ID3D11UnorderedAccessView,
+    /// Staging texture with `D3D11_CPU_ACCESS_READ` used for CPU readback.
     staging_tex: ID3D11Texture2D,
 }
 
 /// Runtime-compiled D3D11 compute shader converter for single-NV12 4:2:0 and Dual-NV12 4:4:4.
+///
+/// Owns the D3D11 device reference, its immediate context, both compiled compute shaders, the
+/// dynamic constant buffer, lazily sized NV12 scratch textures, and the cached RGBA8 output
+/// surface. All conversions run on the immediate context and are synchronous with respect to the
+/// CPU at the staging readback; the converter itself is expected to be driven from one worker
+/// thread at a time.
 pub struct D3d11ColorConverter {
+    /// Device the shaders, textures, and constant buffer were created on.
     device: ID3D11Device,
+    /// Immediate context used for uploads, copies, dispatches, and readbacks.
     context: ID3D11DeviceContext,
+    /// Compute shader compiled from `CS_SingleNv12ToRgba`.
     cs_single: ID3D11ComputeShader,
+    /// Compute shader compiled from `CS_DualNv12To444Rgba`.
     cs_dual: ID3D11ComputeShader,
+    /// Dynamic constant buffer holding `CscParams` for the next dispatch.
     params_cb: ID3D11Buffer,
+    /// Persistent NV12 scratch textures: slot `0` is primary, slot `1` is the Dual-NV12 aux.
     nv12_scratch: [Option<Nv12Scratch>; 2],
+    /// Cached RGBA8 output surface sized to the most recent dispatch.
     output: Option<RgbaOutputSurface>,
+    /// Reusable tightly packed NV12 buffer for CPU uploads with non-contiguous strides.
     cpu_pack_scratch: Vec<u8>,
 }
 
@@ -192,12 +254,24 @@ unsafe impl Send for D3d11ColorConverter {}
 
 impl D3d11ColorConverter {
     /// Compiles `CS_SingleNv12ToRgba` and `CS_DualNv12To444Rgba` (`cs_5_0`) on `device`.
+    ///
+    /// Enables D3D11 multithread protection when `device` exposes `ID3D11Multithread`, clones the
+    /// immediate context, and creates the reusable dynamic constant buffer.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the immediate context or constant buffer cannot be created, or when
+    /// either compute shader fails to compile or be instantiated.
     pub fn new(device: &ID3D11Device) -> Result<Self, String> {
         if let Ok(mt) = device.cast::<ID3D11Multithread>() {
+            // SAFETY: `mt` is a live COM interface obtained from `device`; the call only toggles
+            // the device's internal multithread protection flag.
             unsafe {
                 let _ = mt.SetMultithreadProtected(true);
             }
         }
+        // SAFETY: `device` is a live `ID3D11Device`; `GetImmediateContext` returns a new
+        // reference to its immediate context.
         let context = unsafe { device.GetImmediateContext() }
             .map_err(|e| format!("GetImmediateContext failed: {e}"))?;
 
@@ -213,6 +287,8 @@ impl D3d11ColorConverter {
             StructureByteStride: 0,
         };
         let mut params_cb: Option<ID3D11Buffer> = None;
+        // SAFETY: `cb_desc` is a fully initialized constant-buffer descriptor and `params_cb` is
+        // a valid out pointer; `CscParams` matches the shader's cbuffer size.
         unsafe { device.CreateBuffer(&cb_desc, None, Some(&mut params_cb)) }
             .map_err(|e| format!("CreateBuffer(CscParams) failed: {e}"))?;
         let params_cb =
@@ -230,11 +306,16 @@ impl D3d11ColorConverter {
         })
     }
 
+    /// Returns the `ID3D11Device` this converter was created on.
     pub fn device(&self) -> &ID3D11Device {
         &self.device
     }
 
     /// Returns the most recently rendered GPU `DXGI_FORMAT_R8G8B8A8_UNORM` texture (`(width, height, &tex)`).
+    ///
+    /// The texture is owned by this converter and overwritten by the next dispatch, so callers
+    /// must finish any GPU reads before dispatching again. Returns `None` before the first
+    /// successful dispatch.
     pub fn gpu_rgba_texture(&self) -> Option<(u32, u32, &ID3D11Texture2D)> {
         self.output
             .as_ref()
@@ -243,6 +324,17 @@ impl D3d11ColorConverter {
 
     /// Dispatches `CS_SingleNv12ToRgba` on the GPU without CPU staging readback, leaving the
     /// converted `DXGI_FORMAT_R8G8B8A8_UNORM` frame in `self.gpu_rgba_texture()`.
+    ///
+    /// `nv12_tex` must be a `DXGI_FORMAT_NV12` texture; `subresource` selects the array/mip slice
+    /// and is copied into slot-0 scratch when the surface cannot be bound directly.
+    /// `clean_width`/`clean_height` clamp the output to the visible aperture (`0` means the full
+    /// plane size, otherwise the value is clamped to the luma plane dimensions). Returns the
+    /// output `(width, height)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the input is not an even-sized NV12 texture, the output surface
+    /// cannot be created, or the constant buffer cannot be mapped.
     pub fn dispatch_single_nv12_gpu(
         &mut self,
         nv12_tex: &ID3D11Texture2D,
@@ -280,6 +372,14 @@ impl D3d11ColorConverter {
 
     /// Dispatches `CS_SingleNv12ToRgba` on the GPU and reads back `DXGI_FORMAT_R8G8B8A8_UNORM`
     /// directly into `Vec<egui::Color32>` with zero intermediate byte allocation or CPU swizzle.
+    ///
+    /// Combines [`Self::dispatch_single_nv12_gpu`] with [`Self::readback_color32`]; the readback
+    /// blocks until the staging texture has been mapped. Returns `(width, height, pixels)` with
+    /// `pixels.len() == width * height`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates errors from the dispatch and from the staging readback.
     pub fn convert_single_nv12_color32(
         &mut self,
         nv12_tex: &ID3D11Texture2D,
@@ -303,6 +403,15 @@ impl D3d11ColorConverter {
 
     /// Dispatches `CS_DualNv12To444Rgba` on the GPU (`primary` = substream 0, `aux` = substream 1)
     /// to reconstruct 1:1 subpixel BT.709 Full-Range 4:4:4 `R8G8B8A8_UNORM` in VRAM.
+    ///
+    /// Both surfaces must be `DXGI_FORMAT_NV12`. The luma dimensions used by the shader are the
+    /// component-wise minimum of the two planes, and `clean_width`/`clean_height` clamp the
+    /// output aperture (`0` selects the full luma plane). Returns the output `(width, height)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when either input is not an even-sized NV12 texture, the output surface
+    /// cannot be created, or the constant buffer cannot be mapped.
     pub fn dispatch_dual_nv12_gpu(
         &mut self,
         primary_tex: &ID3D11Texture2D,
@@ -352,6 +461,13 @@ impl D3d11ColorConverter {
     }
 
     /// Dispatches `CS_DualNv12To444Rgba` on the GPU and reads back directly into `Vec<egui::Color32>`.
+    ///
+    /// Combines [`Self::dispatch_dual_nv12_gpu`] with [`Self::readback_color32`]. Returns
+    /// `(width, height, pixels)` with `pixels.len() == width * height`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates errors from the dispatch and from the staging readback.
     pub fn convert_dual_nv12_color32(
         &mut self,
         primary_tex: &ID3D11Texture2D,
@@ -375,6 +491,18 @@ impl D3d11ColorConverter {
 
     /// Uploads a system-memory NV12 frame into scratch slot `slot_idx` (`0` = primary, `1` = aux)
     /// and returns a cloned handle to the persistent GPU `ID3D11Texture2D`.
+    ///
+    /// `width` and `height` must be non-zero and even. Luma is `height` rows of `width` bytes and
+    /// chroma is `height / 2` rows of `width` bytes. When both strides equal `width` and
+    /// `chroma` starts immediately after the luma plane, the frame is uploaded with one
+    /// `UpdateSubresource` call; otherwise rows are repacked into `cpu_pack_scratch` first.
+    /// The returned handle is a new reference to the slot texture, which the converter reuses
+    /// until the slot is resized for different dimensions.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the dimensions are zero or odd, or when the scratch texture cannot
+    /// be created.
     pub fn upload_cpu_nv12_to_gpu(
         &mut self,
         slot_idx: usize,
@@ -400,7 +528,12 @@ impl D3d11ColorConverter {
         if luma_stride == w && chroma_stride == w && ptr::eq(luma.as_ptr().wrapping_add(w * h), chroma.as_ptr()) {
             // Contiguous tightly packed NV12 buffer: upload in zero-pack single call.
             let total = w * h * 3 / 2;
+            // SAFETY: the pointer check above confirms the chroma plane follows the luma plane
+            // with no gap, so the caller-provided contiguous NV12 buffer holds `total`
+            // initialized bytes (full luma plane plus `h / 2` chroma rows).
             let full = unsafe { std::slice::from_raw_parts(luma.as_ptr(), total) };
+            // SAFETY: `tex` is a live default-usage NV12 texture owned by `self`, and `full`
+            // matches its `width x height` NV12 upload footprint.
             unsafe {
                 self.context.UpdateSubresource(
                     &tex,
@@ -423,6 +556,9 @@ impl D3d11ColorConverter {
                 self.cpu_pack_scratch
                     .extend_from_slice(&chroma[row * chroma_stride..row * chroma_stride + w]);
             }
+            // SAFETY: `tex` is a live default-usage NV12 texture and `cpu_pack_scratch` holds
+            // `h` packed luma rows followed by `h / 2` packed chroma rows, matching the NV12
+            // subresource layout expected by `UpdateSubresource`.
             unsafe {
                 self.context.UpdateSubresource(
                     &tex,
@@ -440,6 +576,15 @@ impl D3d11ColorConverter {
     /// Binds `R8_UNORM` + `R8G8_UNORM` SRVs directly on `src_tex` if `D3D11_BIND_SHADER_RESOURCE`
     /// is present on the surface; otherwise copies the `subresource` slice on-GPU via
     /// `CopySubresourceRegion` into cached `nv12_scratch[slot_idx]` and returns its cached SRVs.
+    ///
+    /// Returns the NV12 plane `(width, height, srv_y, srv_uv)` to dispatch with. `slot_idx`
+    /// chooses which scratch texture backs the copy path (`0` = primary, `1` = aux), and
+    /// `subresource` is decoded as `array_slice * MipLevels + mip_slice`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the texture is not `DXGI_FORMAT_NV12`, has zero or odd dimensions,
+    /// or when the scratch texture cannot be created for the copy path.
     fn bind_or_copy_nv12_srvs(
         &mut self,
         slot_idx: usize,
@@ -454,7 +599,10 @@ impl D3d11ColorConverter {
         ),
         String,
     > {
+        // SAFETY: `D3D11_TEXTURE2D_DESC` is a plain-old-data struct; zero-initializing it before
+        // `GetDesc` fills every field is valid.
         let mut desc: D3D11_TEXTURE2D_DESC = unsafe { mem::zeroed() };
+        // SAFETY: `src_tex` is a live texture and `desc` is a valid out pointer.
         unsafe { src_tex.GetDesc(&mut desc) };
         if desc.Format != DXGI_FORMAT_NV12 {
             return Err(format!(
@@ -489,6 +637,9 @@ impl D3d11ColorConverter {
         let scratch = self.nv12_scratch[slot_idx]
             .as_ref()
             .expect("NV12 scratch allocated");
+        // SAFETY: `scratch.texture` is a live NV12 texture with the same dimensions as
+        // `src_tex`, and `subresource` is the caller-supplied valid subresource index of
+        // `src_tex`.
         unsafe {
             self.context.CopySubresourceRegion(
                 &scratch.texture,
@@ -509,6 +660,12 @@ impl D3d11ColorConverter {
         ))
     }
 
+    /// Ensures `nv12_scratch[slot_idx]` exists at `width x height`, recreating its texture and
+    /// luma/chroma SRVs when the slot is empty or the dimensions changed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the NV12 texture or either plane SRV cannot be created.
     fn ensure_nv12_scratch(&mut self, slot_idx: usize, width: u32, height: u32) -> Result<(), String> {
         let matches = self.nv12_scratch[slot_idx]
             .as_ref()
@@ -533,6 +690,8 @@ impl D3d11ColorConverter {
             MiscFlags: 0,
         };
         let mut tex: Option<ID3D11Texture2D> = None;
+        // SAFETY: `desc` is a fully initialized texture descriptor and `tex` is a valid out
+        // pointer; `self.device` is a live device.
         unsafe { self.device.CreateTexture2D(&desc, None, Some(&mut tex)) }
             .map_err(|e| format!("CreateTexture2D(NV12 scratch {width}x{height}) failed: {e}"))?;
         let texture = tex.ok_or_else(|| "CreateTexture2D(NV12 scratch) returned None".to_string())?;
@@ -549,6 +708,12 @@ impl D3d11ColorConverter {
         Ok(())
     }
 
+    /// Ensures the cached RGBA8 output surface matches `width x height`, recreating the GPU
+    /// texture, its UAV, and the CPU-readable staging texture when the size changed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when any of the textures or the UAV cannot be created.
     fn ensure_output(&mut self, width: u32, height: u32) -> Result<(), String> {
         let matches = self
             .output
@@ -574,6 +739,8 @@ impl D3d11ColorConverter {
             MiscFlags: 0,
         };
         let mut gpu_tex: Option<ID3D11Texture2D> = None;
+        // SAFETY: `gpu_desc` is a fully initialized texture descriptor and `gpu_tex` is a valid
+        // out pointer; `self.device` is a live device.
         unsafe { self.device.CreateTexture2D(&gpu_desc, None, Some(&mut gpu_tex)) }
             .map_err(|e| format!("CreateTexture2D(RGBA UAV {width}x{height}) failed: {e}"))?;
         let gpu_tex =
@@ -587,6 +754,8 @@ impl D3d11ColorConverter {
             },
         };
         let mut uav: Option<ID3D11UnorderedAccessView> = None;
+        // SAFETY: `gpu_tex` was created with `D3D11_BIND_UNORDERED_ACCESS`, `uav_desc` describes
+        // a Texture2D UAV with a compatible format, and `uav` is a valid out pointer.
         unsafe {
             self.device
                 .CreateUnorderedAccessView(&gpu_tex, Some(&uav_desc), Some(&mut uav))
@@ -610,6 +779,8 @@ impl D3d11ColorConverter {
             MiscFlags: 0,
         };
         let mut staging_tex: Option<ID3D11Texture2D> = None;
+        // SAFETY: `staging_desc` is a fully initialized CPU-readable staging descriptor and
+        // `staging_tex` is a valid out pointer; `self.device` is a live device.
         unsafe {
             self.device
                 .CreateTexture2D(&staging_desc, None, Some(&mut staging_tex))
@@ -628,7 +799,14 @@ impl D3d11ColorConverter {
         Ok(())
     }
 
+    /// Uploads `params` into the dynamic constant buffer with `D3D11_MAP_WRITE_DISCARD`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the constant buffer cannot be mapped.
     fn update_params(&self, params: &CscParams) -> Result<(), String> {
+        // SAFETY: `params_cb` is a dynamic constant buffer owned by this converter; `Map`
+        // returns a writable pointer valid until `Unmap`, and `CscParams` is `#[repr(C)]` Copy.
         unsafe {
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             self.context
@@ -642,6 +820,8 @@ impl D3d11ColorConverter {
         Ok(())
     }
 
+    /// Binds `shader`, the constant buffer, `srvs`, and `uav`, dispatches 16x16 thread groups
+    /// covering `out_w x out_h`, then unbinds the UAV and SRV slots to avoid resource hazards.
     fn dispatch_shader(
         &self,
         shader: &ID3D11ComputeShader,
@@ -650,6 +830,9 @@ impl D3d11ColorConverter {
         out_w: u32,
         out_h: u32,
     ) {
+        // SAFETY: all bound resources are live D3D11 objects owned by `self` or borrowed by the
+        // caller, the SRV/UAV slots match the shader's declared registers, and the dispatch grid
+        // covers every output texel at most once.
         unsafe {
             self.context.CSSetShader(shader, None);
             let cbs = [Some(self.params_cb.clone())];
@@ -674,6 +857,14 @@ impl D3d11ColorConverter {
 
     /// Copies the GPU `R8G8B8A8_UNORM` output texture into the staging surface and reads it
     /// directly into a single `Vec<egui::Color32>` with zero intermediate byte allocation.
+    ///
+    /// Blocks the calling thread until the copy completes and the staging texture is mapped.
+    /// `out_w` and `out_h` must not exceed the dimensions of the current output surface.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when no output surface has been allocated, the pixel dimensions overflow,
+    /// the staging map fails, or the mapped pointer/pitch is invalid.
     pub fn readback_color32(&self, out_w: u32, out_h: u32) -> Result<Vec<egui::Color32>, String> {
         let out_surf = self
             .output
@@ -688,6 +879,9 @@ impl D3d11ColorConverter {
             .checked_mul(4)
             .ok_or_else(|| format!("row byte overflow for {out_w}x{out_h}"))?;
 
+        // SAFETY: `out_surf` is live and both textures share the same format and dimensions;
+        // the staging texture is unmapped before returning, and the mapped pointer and row pitch
+        // are validated before any copy.
         unsafe {
             self.context
                 .CopyResource(&out_surf.staging_tex, &out_surf.gpu_tex);
@@ -727,6 +921,7 @@ impl D3d11ColorConverter {
     }
 }
 
+/// Clamps a requested clean-aperture dimension to `tex_dim`, treating `0` as "no crop".
 fn resolve_clean_dim(clean: u32, tex_dim: u32) -> u32 {
     if clean > 0 {
         clean.min(tex_dim)
@@ -735,6 +930,7 @@ fn resolve_clean_dim(clean: u32, tex_dim: u32) -> u32 {
     }
 }
 
+/// Encodes a `ColorMatrix` and `ColorRange` pair into the shader's `g_color_mode` value.
 fn encode_color_mode(matrix: ColorMatrix, range: ColorRange) -> u32 {
     match (matrix, range) {
         (ColorMatrix::Bt709, ColorRange::Full) => COLOR_MODE_BT709_FULL,
@@ -744,6 +940,14 @@ fn encode_color_mode(matrix: ColorMatrix, range: ColorRange) -> u32 {
     }
 }
 
+/// Creates a single-slice `Texture2DArray` SRV viewing one plane of an NV12 texture.
+///
+/// `format` selects the plane (`R8_UNORM` for luma, `R8G8_UNORM` for chroma); `mip_slice` and
+/// `array_slice` select the subresource slice to expose.
+///
+/// # Errors
+///
+/// Returns an error when SRV creation fails or returns null.
 fn create_nv12_plane_srv(
     device: &ID3D11Device,
     texture: &ID3D11Texture2D,
@@ -764,14 +968,28 @@ fn create_nv12_plane_srv(
         },
     };
     let mut srv: Option<ID3D11ShaderResourceView> = None;
+    // SAFETY: `texture` is a live NV12 texture, `srv_desc` is a fully initialized view descriptor,
+    // and `srv` is a valid out pointer.
     unsafe { device.CreateShaderResourceView(texture, Some(&srv_desc), Some(&mut srv)) }
         .map_err(|e| format!("CreateShaderResourceView({format:?}, slice={array_slice}) failed: {e}"))?;
     srv.ok_or_else(|| "CreateShaderResourceView returned None".to_string())
 }
 
+/// Compiles the `entry_nul` entry point from `HLSL_CSC_SOURCE` as `cs_5_0` and creates a compute
+/// shader on `device`.
+///
+/// `entry_nul` must be a NUL-terminated entry-point name. On compile failure the `D3DCompile`
+/// error blob is included in the returned message.
+///
+/// # Errors
+///
+/// Returns an error when `D3DCompile` fails, no bytecode blob is produced, or compute shader
+/// creation fails.
 fn compile_cs(device: &ID3D11Device, entry_nul: &'static str) -> Result<ID3D11ComputeShader, String> {
     let mut code_blob: Option<ID3DBlob> = None;
     let mut err_blob: Option<ID3DBlob> = None;
+    // SAFETY: the HLSL source and NUL-terminated entry/target strings are static and valid for
+    // the call, and both blob out pointers are valid.
     let hr = unsafe {
         D3DCompile(
             HLSL_CSC_SOURCE.as_ptr().cast::<c_void>(),
@@ -791,6 +1009,8 @@ fn compile_cs(device: &ID3D11Device, entry_nul: &'static str) -> Result<ID3D11Co
         let detail = err_blob
             .as_ref()
             .map(|b| unsafe {
+                // SAFETY: `b` is a live error blob; its buffer pointer/size describe initialized
+                // UTF-8/ASCII compiler diagnostics valid for the lifetime of the blob.
                 let slice = std::slice::from_raw_parts(
                     b.GetBufferPointer().cast::<u8>(),
                     b.GetBufferSize(),
@@ -804,15 +1024,22 @@ fn compile_cs(device: &ID3D11Device, entry_nul: &'static str) -> Result<ID3D11Co
         ));
     }
     let blob = code_blob.ok_or_else(|| "D3DCompile succeeded without bytecode blob".to_string())?;
+    // SAFETY: `blob` is a live bytecode blob; its buffer pointer/size describe initialized
+    // bytecode valid until `blob` is dropped.
     let bytecode = unsafe {
         std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize())
     };
     let mut shader: Option<ID3D11ComputeShader> = None;
+    // SAFETY: `bytecode` is the compiler-produced `cs_5_0` bytecode for `device`, and `shader` is
+    // a valid out pointer.
     unsafe { device.CreateComputeShader(bytecode, None, Some(&mut shader)) }
         .map_err(|e| format!("CreateComputeShader failed: {e}"))?;
     shader.ok_or_else(|| "CreateComputeShader returned None".to_string())
 }
 
+/// D3D11 shader compilation, subpixel reconstruction, aperture crop, and 4K dispatch benchmarks.
+///
+/// These tests require a live D3D11 device and only compile on Windows.
 #[cfg(test)]
 mod tests {
     use super::*;

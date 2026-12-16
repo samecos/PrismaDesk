@@ -1,5 +1,12 @@
 //! Minimal Win32 GDI window that paints the newest decoded BGRA frame and forwards mouse and
 //! keyboard input to the host.
+//!
+//! The window is created and pumped on one thread and owns no background thread. It
+//! letterboxes the picture to preserve aspect ratio and uses the same `content_rect` mapping
+//! for painting and pointer coordinates, so a click lands on the pixel it shows. Key
+//! messages are consumed instead of reaching `DefWindowProc`, so local shortcuts do not fire
+//! as a side effect; `InputTracker` suppresses injected echoes when the viewer shares a
+//! desktop with the host.
 
 use std::collections::BTreeSet;
 use std::ffi::c_void;
@@ -36,15 +43,25 @@ use windows::core::{PCWSTR, w};
 
 use crate::decoder::DecodedFrame;
 
+/// Virtual-key code for `Q`, used with Ctrl and Shift to quit locally.
 const VK_Q: u16 = 0x51;
+/// Virtual-key code for the generic Shift key.
 const VK_SHIFT: u16 = 0x10;
+/// Virtual-key code for the generic Control key.
 const VK_CONTROL: u16 = 0x11;
+/// Virtual-key code for the left Shift key.
 const VK_LSHIFT: u16 = 0xA0;
+/// Virtual-key code for the right Shift key.
 const VK_RSHIFT: u16 = 0xA1;
+/// Virtual-key code for the left Control key.
 const VK_LCONTROL: u16 = 0xA2;
+/// Virtual-key code for the right Control key.
 const VK_RCONTROL: u16 = 0xA3;
+/// Wheel delta units in one notch (`WM_MOUSEWHEEL` high word).
 const WHEEL_DELTA: i32 = 120;
+/// Low-word wParam value identifying the first extra mouse button (`XBUTTON1`).
 const XBUTTON1: u16 = 0x0001;
+/// Low-word wParam value identifying the second extra mouse button (`XBUTTON2`).
 const XBUTTON2: u16 = 0x0002;
 
 /// Where forwarded input goes: the live client session in the viewer, a no-op in tests.
@@ -53,13 +70,18 @@ pub type InputSink = Arc<dyn Fn(Vec<InputEvent>) + Send + Sync>;
 /// A keyboard key as Windows reports it in `WM_KEYDOWN` / `WM_KEYUP`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct KeyId {
+    /// Scan code from lParam bits 16..23.
     scancode: u16,
+    /// Virtual-key code from `wParam`.
     vk: u16,
+    /// Extended-key flag from lParam bit 24.
     extended: bool,
 }
 
 /// Reads the key identity and the auto-repeat flag out of a key message.
 fn key_from_message(wparam: WPARAM, lparam: LPARAM) -> (KeyId, bool) {
+    // lParam bits 16..23 hold the scan code, bit 24 the extended-key flag and bit 30 the
+    // previous key state (set on auto-repeat).
     let raw = lparam.0 as u32;
     let key = KeyId {
         scancode: ((raw >> 16) & 0xFF) as u16,
@@ -71,6 +93,7 @@ fn key_from_message(wparam: WPARAM, lparam: LPARAM) -> (KeyId, bool) {
 
 /// Signed client-area coordinates carried by a mouse message.
 fn lparam_point(lparam: LPARAM) -> (i32, i32) {
+    // Low word is signed x, high word is signed y.
     let raw = lparam.0 as u32;
     (
         (raw & 0xFFFF) as i16 as i32,
@@ -80,9 +103,12 @@ fn lparam_point(lparam: LPARAM) -> (i32, i32) {
 
 /// Wheel movement in notches (one notch is `WHEEL_DELTA`).
 fn wheel_notches(wparam: WPARAM) -> f32 {
+    // High word is a signed wheel delta measured in WHEEL_DELTA units.
     (((wparam.0 >> 16) & 0xFFFF) as i16 as i32) as f32 / WHEEL_DELTA as f32
 }
 
+/// Returns the [`MouseButton`] for a button message, or `None` for other messages and
+/// unknown X-button ids.
 fn button_from_message(msg: u32, wparam: WPARAM) -> Option<MouseButton> {
     match msg {
         WM_LBUTTONDOWN | WM_LBUTTONUP => Some(MouseButton::Left),
@@ -97,6 +123,7 @@ fn button_from_message(msg: u32, wparam: WPARAM) -> Option<MouseButton> {
     }
 }
 
+/// Returns `true` when `msg` is a button-down message.
 fn is_button_down(msg: u32) -> bool {
     matches!(
         msg,
@@ -104,6 +131,7 @@ fn is_button_down(msg: u32) -> bool {
     )
 }
 
+/// Returns the bit in [`InputTracker`]'s button mask that represents `button`.
 fn button_bit(button: MouseButton) -> u8 {
     match button {
         MouseButton::Left => 1,
@@ -114,6 +142,7 @@ fn button_bit(button: MouseButton) -> u8 {
     }
 }
 
+/// Every supported mouse button, used to expand a held-button bit mask back into events.
 const ALL_BUTTONS: [MouseButton; 5] = [
     MouseButton::Left,
     MouseButton::Right,
@@ -130,7 +159,9 @@ const ALL_BUTTONS: [MouseButton; 5] = [
 /// held are therefore dropped instead of being forwarded again.
 #[derive(Default)]
 struct InputTracker {
+    /// Keys currently believed to be held on the host.
     keys: BTreeSet<KeyId>,
+    /// Bit mask (from [`button_bit`]) of mouse buttons believed to be held.
     buttons: u8,
 }
 
@@ -186,7 +217,7 @@ impl InputTracker {
     }
 }
 
-/// Button-up events for the buttons in `mask`.
+/// Returns mouse-button release events for every button set in `mask`.
 fn released_buttons(surface_id: u64, mask: u8) -> Vec<InputEvent> {
     ALL_BUTTONS
         .into_iter()
@@ -202,6 +233,8 @@ fn released_buttons(surface_id: u64, mask: u8) -> Vec<InputEvent> {
 /// Letterboxed rectangle `(x, y, width, height)` that shows a `src_width` x `src_height`
 /// picture inside a `client_width` x `client_height` area without distortion. Painting and
 /// pointer mapping both use it, so a click lands where the picture shows it.
+///
+/// The rectangle is centered and at least 1 pixel wide and high.
 fn content_rect(
     client_width: i32,
     client_height: i32,
@@ -221,6 +254,9 @@ fn content_rect(
 }
 
 /// Normalized `[0.0, 1.0]` position of a client-area point inside `rect`, clamped to it.
+///
+/// Points in a letterbox bar or outside the window (while the mouse is captured) clamp to
+/// the nearest edge of the picture.
 fn normalize_in_rect(x: i32, y: i32, rect: (i32, i32, i32, i32)) -> (f32, f32) {
     let (rect_x, rect_y, width, height) = rect;
     let norm_x = (x - rect_x) as f32 / width.max(1) as f32;
@@ -231,19 +267,27 @@ fn normalize_in_rect(x: i32, y: i32, rect: (i32, i32, i32, i32)) -> (f32, f32) {
 /// A resizable window showing one remote display and sending input to it. Closing it (the
 /// close button or Ctrl+Shift+Q) ends the viewer.
 pub struct ViewerWindow {
+    /// Handle of the registered Win32 window.
     hwnd: HWND,
+    /// State reachable from the window procedure through `GWLP_USERDATA`.
     state: Box<WindowState>,
 }
 
+/// Per-window state shared between the public methods and the window procedure.
 struct WindowState {
+    /// Most recent decoded frame, painted on `WM_PAINT`.
     frame: Option<DecodedFrame>,
+    /// Callback that forwards batches of input events to the session.
     sink: InputSink,
     /// Host surface that receives pointer input (the display ID).
     surface_id: u64,
     /// Newest pointer position, sent once per message-pump pass instead of per move message.
     pending_pointer: Option<(f32, f32)>,
+    /// Keys and buttons believed to be held, used to drop echo events.
     tracker: InputTracker,
+    /// Whether Control is currently held locally.
     ctrl_down: bool,
+    /// Whether Shift is currently held locally.
     shift_down: bool,
     /// Presses and releases that came back from the host's own injection and were dropped.
     echoes_dropped: u64,
@@ -276,6 +320,8 @@ impl WindowState {
         }
     }
 
+    /// Maps a mouse message's client coordinates to normalized `[0, 1]` coordinates inside
+    /// the letterboxed picture; returns `None` until the first frame is known.
     fn pointer_norm(&self, hwnd: HWND, lparam: LPARAM) -> Option<(f32, f32)> {
         let frame = self.frame.as_ref()?;
         let (x, y) = lparam_point(lparam);
@@ -285,6 +331,8 @@ impl WindowState {
             right: 0,
             bottom: 0,
         };
+        // SAFETY: `hwnd` is a live window handle owned by the viewer and `client` is a valid
+        // writable RECT.
         unsafe {
             let _ = GetClientRect(hwnd, &mut client);
         }
@@ -297,6 +345,8 @@ impl WindowState {
         Some(normalize_in_rect(x, y, rect))
     }
 
+    /// Handles a mouse-button message, dropping echoes and sending the queued pointer
+    /// position in the same batch as the button event; updates mouse capture and focus.
     fn on_button(&mut self, hwnd: HWND, button: MouseButton, pressed: bool) {
         let forward = if pressed {
             self.tracker.button_down(button)
@@ -316,6 +366,8 @@ impl WindowState {
             pressed,
         });
         self.send(events);
+        // SAFETY: `hwnd` is the live viewer window and these input/capture calls run on the
+        // UI thread that owns it.
         unsafe {
             if pressed {
                 // Keep receiving moves while a button is held, and take keyboard focus.
@@ -327,6 +379,7 @@ impl WindowState {
         }
     }
 
+    /// Sends any queued pointer position together with a wheel event in notch units.
     fn on_wheel(&mut self, delta_x: f32, delta_y: f32) {
         let mut events: Vec<InputEvent> = self.take_pointer().into_iter().collect();
         events.push(InputEvent::MouseWheel {
@@ -338,6 +391,8 @@ impl WindowState {
         self.send(events);
     }
 
+    /// Updates modifier state, handles Ctrl+Shift+Q as a local quit, filters echoes and
+    /// forwards other keys with their scan code, virtual key and extended flag.
     fn on_key(&mut self, hwnd: HWND, wparam: WPARAM, lparam: LPARAM, pressed: bool) {
         let (key, is_repeat) = key_from_message(wparam, lparam);
         match key.vk {
@@ -347,6 +402,7 @@ impl WindowState {
         }
         if pressed && key.vk == VK_Q && self.ctrl_down && self.shift_down {
             // Local quit. WM_DESTROY releases Ctrl and Shift on the host.
+            // SAFETY: `hwnd` is the live viewer window and this runs on its owning thread.
             unsafe {
                 let _ = DestroyWindow(hwnd);
             }
@@ -399,6 +455,13 @@ impl WindowState {
 impl ViewerWindow {
     /// Creates the window sized for a `src_width` x `src_height` picture, scaled down to fit
     /// the screen. Must be called on the thread that pumps the messages.
+    ///
+    /// The outer window is centered on the primary screen and shown immediately.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the arrow cursor cannot be loaded, the window class cannot be
+    /// registered, or `CreateWindowExW` fails.
     pub fn create(
         title: &str,
         src_width: u32,
@@ -409,6 +472,8 @@ impl ViewerWindow {
         // SAFETY: plain Win32 calls on the calling thread. `state` outlives the window because
         // `Drop` destroys the window before the Box is freed.
         unsafe {
+            // Opt into per-monitor v2 DPI awareness so Windows does not bitmap-scale the
+            // window; failure (for example when it is already set) is ignored.
             let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
             let hmodule = GetModuleHandleW(None).context("GetModuleHandleW")?;
             let hinstance = HINSTANCE(hmodule.0);
@@ -448,6 +513,7 @@ impl ViewerWindow {
             );
             let outer_width = rect.right - rect.left;
             let outer_height = rect.bottom - rect.top;
+            // Center the outer window on the primary screen.
             let x = ((GetSystemMetrics(SM_CXSCREEN) - outer_width) / 2).max(0);
             let y = ((GetSystemMetrics(SM_CYSCREEN) - outer_height) / 2).max(0);
 
@@ -496,6 +562,7 @@ impl ViewerWindow {
             right: 0,
             bottom: 0,
         };
+        // SAFETY: `self.hwnd` is a live window handle and `rect` is a valid writable RECT.
         unsafe {
             let _ = GetWindowRect(self.hwnd, &mut rect);
         }
@@ -510,6 +577,8 @@ impl ViewerWindow {
     /// Stores the frame as the picture to paint and repaints the window.
     pub fn set_frame(&mut self, frame: DecodedFrame) {
         self.state.frame = Some(frame);
+        // SAFETY: `self.hwnd` is a live window handle; invalidating and updating it with no
+        // region repaints the whole client area on the owning thread.
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd), None, false);
             let _ = UpdateWindow(self.hwnd);
@@ -519,6 +588,8 @@ impl ViewerWindow {
     /// Processes pending window messages and sends any queued pointer move; returns `false`
     /// once the window has been closed.
     pub fn pump(&mut self) -> bool {
+        // SAFETY: `msg` is a valid writable MSG; `PeekMessageW` with a null window and the
+        // calling thread's queue is safe from the UI thread.
         unsafe {
             let mut msg = MSG {
                 hwnd: HWND::default(),
@@ -545,6 +616,8 @@ impl ViewerWindow {
 impl Drop for ViewerWindow {
     fn drop(&mut self) {
         if !self.hwnd.0.is_null() {
+            // SAFETY: `self.hwnd` is a non-null window handle owned by this window; destroying
+            // it here also runs `WM_DESTROY` while `self.state` is still alive.
             unsafe {
                 let _ = DestroyWindow(self.hwnd);
             }
@@ -552,12 +625,27 @@ impl Drop for ViewerWindow {
     }
 }
 
+/// Window procedure for the viewer window.
+///
+/// `WM_NCCREATE` stores the `WindowState` pointer in `GWLP_USERDATA`; every other message
+/// reads it back. Key messages are consumed (returning `0`) so Windows does not act on them
+/// locally, focus loss releases everything held, capture loss releases mouse buttons, and
+/// `WM_DESTROY` releases everything before posting the quit message.
+///
+/// # Safety
+///
+/// Called by Windows only, with `hwnd` a window created by [`ViewerWindow::create`] and
+/// `GWLP_USERDATA` either unset or holding a valid pointer to the `WindowState` that
+/// outlives the window.
 unsafe extern "system" fn wnd_proc(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    // SAFETY: Windows dispatches this procedure for a live window with a valid HWND; the
+    // `WM_NCCREATE` create struct and the stored `WindowState` pointer are valid for the
+    // lifetime of the window because `Drop` destroys the window before freeing the state.
     unsafe {
         if msg == WM_NCCREATE {
             let create = &*(lparam.0 as *const CREATESTRUCTW);
@@ -627,7 +715,15 @@ unsafe extern "system" fn wnd_proc(
     }
 }
 
+/// Paints the current frame into the window's client area, letterboxed with black bars.
+///
+/// # Safety
+///
+/// Must be called from the window's owning thread with a valid `hwnd` and the
+/// `WindowState` stored for that window.
 unsafe fn paint(hwnd: HWND, state: &WindowState) {
+    // SAFETY: called from the window procedure on the owning thread with a valid HWND; the
+    // GDI calls use handles and the pixel buffer that stay alive for the duration of the call.
     unsafe {
         let mut paint_struct = PAINTSTRUCT::default();
         let hdc = BeginPaint(hwnd, &mut paint_struct);
@@ -686,7 +782,9 @@ unsafe fn paint(hwnd: HWND, state: &WindowState) {
 
 /// Largest 1:1 client size that still fits 85% of the primary screen.
 fn fit_client_size(src_width: u32, src_height: u32) -> (i32, i32) {
+    // SAFETY: `GetSystemMetrics` takes no pointers or handles and has no preconditions.
     let screen_width = unsafe { GetSystemMetrics(SM_CXSCREEN) }.max(1);
+    // SAFETY: `GetSystemMetrics` takes no pointers or handles and has no preconditions.
     let screen_height = unsafe { GetSystemMetrics(SM_CYSCREEN) }.max(1);
     let max_width = screen_width * 85 / 100;
     let max_height = screen_height * 85 / 100;
@@ -700,6 +798,10 @@ fn fit_client_size(src_width: u32, src_height: u32) -> (i32, i32) {
 }
 
 /// Writes a decoded frame as a 32-bit bottom-up BMP (what GDI calls BI_RGB).
+///
+/// # Errors
+///
+/// Returns an I/O error if the file cannot be written.
 pub fn write_bmp(path: &Path, frame: &DecodedFrame) -> std::io::Result<()> {
     std::fs::write(path, encode_bmp(frame))
 }
@@ -710,6 +812,7 @@ fn encode_bmp(frame: &DecodedFrame) -> Vec<u8> {
     const INFO_HEADER: usize = 40;
     let row_bytes = frame.width as usize * 4;
     let image_bytes = row_bytes * frame.height as usize;
+    // BITMAPFILEHEADER (14 bytes) followed by BITMAPINFOHEADER (40 bytes), little-endian.
     let mut out = Vec::with_capacity(FILE_HEADER + INFO_HEADER + image_bytes);
     out.extend_from_slice(b"BM");
     out.extend_from_slice(&((FILE_HEADER + INFO_HEADER + image_bytes) as u32).to_le_bytes());
@@ -726,12 +829,15 @@ fn encode_bmp(frame: &DecodedFrame) -> Vec<u8> {
     out.extend_from_slice(&0i32.to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes());
+    // BMP rows are stored bottom-up while the decoded buffer is top-down, so copy rows in
+    // reverse order.
     for row in (0..frame.height as usize).rev() {
         out.extend_from_slice(&frame.pixels[row * row_bytes..(row + 1) * row_bytes]);
     }
     out
 }
 
+/// Unit tests for geometry, input decoding, echo suppression and BMP encoding.
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -755,6 +861,7 @@ mod tests {
             0,
         )
         .expect("create viewer window");
+        // SAFETY: `window.hwnd` is a live window handle created on this test thread.
         unsafe {
             let _ = ShowWindow(window.hwnd, SW_HIDE);
         }

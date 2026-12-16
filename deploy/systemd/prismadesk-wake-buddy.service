@@ -7,7 +7,10 @@ Wants=network-online.target
 [Service]
 Type=simple
 # 按实际部署路径修改（OpenWrt 上通常是 /usr/bin/prismadesk-wake-buddy）
+# daemon 子命令的地址、设备号等参数由环境变量提供（PRISMA_SERVER、PRISMA_BUDDY_ID 等，
+# 见 crates/wake-buddy/src/main.rs），默认连 127.0.0.1:21116。
 ExecStart=/usr/local/bin/prismadesk-wake-buddy daemon
+# `-` 前缀：环境文件不存在时照常启动。
 EnvironmentFile=-/etc/prismadesk/wake-buddy.env
 Restart=always
 RestartSec=5

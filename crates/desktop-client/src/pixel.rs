@@ -3,16 +3,27 @@
 //!
 //! The coefficients follow the standard 8-bit fixed-point forms of BT.601 / BT.709 for limited and
 //! full range, matching FFmpeg's `swscale` and the D3D11/Metal compute shaders within rounding.
+//!
+//! Packed frames are top-down with 4 bytes per pixel (`B,G,R,A` for BGRA, `R,G,B,A` for RGBA);
+//! NV12 and Dual-NV12 planes are 8-bit with an explicit byte row stride in the unpacking helpers.
+//! `bgra_to_nv12` and `rgba_to_dual_nv12_bt709_full` require even dimensions, while the
+//! unpacking helpers accept an odd width by reusing the chroma pair of the final even column. The
+//! module compiles on all platforms but only the tests exercise it outside Windows, hence the
+//! `dead_code` allowances below.
 
 #![cfg_attr(not(windows), allow(dead_code))]
 #![allow(dead_code)]
 
+/// Y'CbCr luma/chroma coefficient set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ColorMatrix {
+    /// ITU-R BT.601 coefficients, used by standard-definition video.
     Bt601,
+    /// ITU-R BT.709 coefficients, used by high-definition video.
     Bt709,
 }
 
+/// Value range of 8-bit Y'CbCr samples.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ColorRange {
     /// 16..=235 luma, 16..=240 chroma (the default for video).
@@ -23,14 +34,20 @@ pub enum ColorRange {
 
 /// RGB -> Y'CbCr coefficients scaled by 256, plus the offsets added after the shift.
 struct RgbToYuv {
+    /// Luma coefficients for R, G and B, scaled by 256.
     y: [i32; 3],
+    /// Cb (U) coefficients for R, G and B, scaled by 256.
     u: [i32; 3],
+    /// Cr (V) coefficients for R, G and B, scaled by 256.
     v: [i32; 3],
+    /// Offset added to luma after shifting (16 for limited range, 0 for full range).
     y_offset: i32,
+    /// Offset added to both chroma channels after shifting (always 128).
     uv_offset: i32,
 }
 
 impl RgbToYuv {
+    /// Selects the fixed-point coefficient table for `matrix` and `range`.
     const fn new(matrix: ColorMatrix, range: ColorRange) -> Self {
         match (matrix, range) {
             (ColorMatrix::Bt709, ColorRange::Limited) => Self {
@@ -65,6 +82,10 @@ impl RgbToYuv {
         }
     }
 
+    /// Converts one RGB triplet to `(Y, Cb, Cr)` bytes.
+    ///
+    /// Each channel is multiplied by its scaled coefficient, rounded with a `+128` bias, shifted
+    /// right by 8, offset into the target range and clamped to `0..=255`.
     #[inline(always)]
     fn convert(&self, r: i32, g: i32, b: i32) -> (u8, u8, u8) {
         let y = ((self.y[0] * r + self.y[1] * g + self.y[2] * b + 128) >> 8) + self.y_offset;
@@ -80,15 +101,22 @@ impl RgbToYuv {
 
 /// Y'CbCr -> RGB coefficients scaled by 256.
 struct YuvToRgb {
+    /// Luma multiplier (scaled by 256): 298 for limited range, 256 for full range.
     y_scale: i32,
+    /// Luma offset subtracted before scaling (16 for limited range, 0 for full range).
     y_offset: i32,
+    /// Cr coefficient added to red, scaled by 256.
     r_cr: i32,
+    /// Cb coefficient subtracted from green, scaled by 256.
     g_cb: i32,
+    /// Cr coefficient subtracted from green, scaled by 256.
     g_cr: i32,
+    /// Cb coefficient added to blue, scaled by 256.
     b_cb: i32,
 }
 
 impl YuvToRgb {
+    /// Builds the inverse coefficient set for `matrix` and `range`.
     const fn new(matrix: ColorMatrix, range: ColorRange) -> Self {
         // Limited range stores chroma scaled by 224/255, so its coefficients are larger.
         let (y_scale, y_offset, r_cr, g_cb, g_cr, b_cb) = match (matrix, range) {
@@ -107,6 +135,10 @@ impl YuvToRgb {
         }
     }
 
+    /// Computes the pre-shifted R, G and B chroma contributions from raw Cb/Cr bytes.
+    ///
+    /// Chroma is centred on 128 and each term already includes the `+128` rounding bias used
+    /// before the final `>> 8`.
     #[inline(always)]
     fn chroma_biases(&self, cb_raw: u8, cr_raw: u8) -> (i32, i32, i32) {
         let cb = i32::from(cb_raw) - 128;
@@ -118,6 +150,7 @@ impl YuvToRgb {
         )
     }
 
+    /// Combines one raw luma byte with the chroma biases into clamped `(R, G, B)` bytes.
     #[inline(always)]
     fn luma_with_biases(&self, y_raw: u8, r_bias: i32, g_bias: i32, b_bias: i32) -> (u8, u8, u8) {
         let luma = (i32::from(y_raw) - self.y_offset) * self.y_scale;
@@ -134,6 +167,17 @@ impl YuvToRgb {
 
 /// Packs a tightly packed top-down BGRA frame into NV12: `width * height` luma bytes followed by
 /// `width * height / 2` interleaved Cb/Cr bytes. `width` and `height` must be even.
+///
+/// Input pixels are 4 bytes each in `B, G, R, A` order; alpha is ignored. Each luma sample is
+/// converted per pixel, and each chroma pair is the rounded average of the Cb/Cr values of the
+/// 2x2 luma block (the UV plane stores Cb then Cr at even/odd column offsets of each row, so a
+/// chroma row is `width` bytes long). The output buffer is cleared and resized to
+/// `width * height * 3 / 2` bytes.
+///
+/// # Panics
+///
+/// Panics when `width` or `height` is odd, or when `bgra` holds fewer than
+/// `width * height * 4` bytes.
 pub fn bgra_to_nv12(
     bgra: &[u8],
     width: usize,
@@ -190,6 +234,18 @@ pub fn bgra_to_nv12(
 }
 
 /// Fast 2-pixel-pair fixed-point expansion of an NV12 picture into tightly packed top-down BGRA.
+///
+/// `luma_stride` and `chroma_stride` are the byte row pitches of the planes and may exceed
+/// `width` (padding bytes are skipped). The chroma plane is interleaved Cb/Cr, one pair per 2x2
+/// luma block; with an odd `width` the final pixel reuses the chroma pair of the preceding even
+/// column. Pixels are written in `B, G, R, A` order with alpha fixed to 255. The output buffer is
+/// cleared and resized to `width * height * 4` bytes; a zero width or height clears it and
+/// returns.
+///
+/// # Panics
+///
+/// Panics when the planes are too small for the given strides and dimensions. Heights are
+/// expected to be even.
 pub fn nv12_to_bgra(
     luma: &[u8],
     luma_stride: usize,
@@ -255,6 +311,16 @@ pub fn nv12_to_bgra(
 }
 
 /// Fast 2-pixel-pair fixed-point expansion of an NV12 picture into tightly packed top-down RGBA8.
+///
+/// Accepts the same plane layout and strides as [`nv12_to_bgra`] and handles odd widths the same
+/// way, but writes pixels in `R, G, B, A` order with alpha fixed to 255. The output buffer is
+/// cleared and resized to `width * height * 4` bytes; a zero width or height clears it and
+/// returns.
+///
+/// # Panics
+///
+/// Panics when the planes are too small for the given strides and dimensions. Heights are
+/// expected to be even.
 pub fn nv12_to_rgba(
     luma: &[u8],
     luma_stride: usize,
@@ -321,6 +387,14 @@ pub fn nv12_to_rgba(
 
 /// Converts NV12 directly into a single `Vec<egui::Color32>` with zero intermediate byte buffer
 /// allocation or BGRA->RGBA swizzle pass (used as the fast software-MFT fallback).
+///
+/// The same plane and stride conventions as [`nv12_to_bgra`] apply. The result is row-major with
+/// `width * height` entries and every pixel opaque (alpha 255); if `width * height` is zero
+/// (using saturating multiplication) the returned vector is empty.
+///
+/// # Panics
+///
+/// Panics when either plane is too small for the given strides and dimensions.
 pub fn nv12_to_color32(
     luma: &[u8],
     luma_stride: usize,
@@ -383,6 +457,23 @@ pub fn nv12_to_color32(
 
 /// Packs an RGBA8 frame into Dual-NV12 (`primary_nv12` + `aux_nv12`) in BT.709 Full-Range using
 /// the exact 2x2 parity layout of `crates/host-win/shaders/bgra_to_dual_nv12.hlsl`.
+///
+/// `rgba` is tightly packed top-down RGBA8 (`R, G, B, A`, alpha ignored) and both dimensions
+/// must be even. Conversion uses floating-point BT.709 full-range coefficients and rounds to
+/// nearest. Both outputs are cleared and resized to `width * height * 3 / 2` bytes; luma planes
+/// have a row pitch of `width` bytes and chroma rows interleave Cb/Cr every two columns.
+///
+/// Each 2x2 pixel block is split by parity:
+/// - `substream_id` 0 (`primary_nv12`): full-resolution luma of all four pixels, plus the
+///   Cb/Cr pair of the top-left pixel `(even_x, even_y)` in the UV plane.
+/// - `substream_id` 1 (`aux_nv12`): Cb/Cr pairs of the other three pixels packed into the luma
+///   plane — top-right `(odd_x, even_y)` in the first luma row, bottom-left `(even_x, odd_y)`
+///   in the second — and the bottom-right `(odd_x, odd_y)` pair in the UV plane.
+///
+/// # Panics
+///
+/// Panics when `width` or `height` is odd, or when `rgba` holds fewer than
+/// `width * height * 4` bytes.
 pub fn rgba_to_dual_nv12_bt709_full(
     rgba: &[u8],
     width: usize,
@@ -455,7 +546,22 @@ pub fn rgba_to_dual_nv12_bt709_full(
     }
 }
 
-/// CPU fallback reconstruction of Dual-NV12 (`primary` + `aux`) BT.709 Full-Range into `Vec<egui::Color32>`.
+/// CPU fallback reconstruction of Dual-NV12 (`primary` + `aux`) BT.709 Full-Range into
+/// `Vec<egui::Color32>`.
+///
+/// Inverse of [`rgba_to_dual_nv12_bt709_full`]. Every pixel takes its luma from `prim_y`; its
+/// Cb/Cr pair comes from the source selected by the 2x2 parity `((py & 1) << 1) | (px & 1)`:
+/// 0 (top-left) from `prim_uv`, 1 (top-right) from the block's top row in `aux_y`, 2
+/// (bottom-left) from the block's bottom row in `aux_y`, and 3 (bottom-right) from
+/// `aux_uv`. Each plane has its own byte row stride. Reads from `aux_y` clamp their column to
+/// `width - 1` and row to `height - 1`, so odd dimensions stay in bounds; `prim_uv` and
+/// `aux_uv` are read at the block's even column and the following byte. The output is row-major
+/// with `width * height` opaque `Color32` entries (alpha 255); zero width or height returns an
+/// empty vector.
+///
+/// # Panics
+///
+/// Panics when any plane slice is shorter than its stride and the sampled rows require.
 pub fn dual_nv12_to_color32_bt709_full(
     prim_y: &[u8],
     prim_y_stride: usize,

@@ -1,3 +1,18 @@
+//! Device identity, session key agreement, AEAD sealing and anti-replay protection.
+//!
+//! Media and control datagrams are encrypted end-to-end with `ChaCha20-Poly1305`. The 28-byte
+//! `WireHeader` is authenticated as AEAD additional data (AAD) and the nonce is derived from
+//! the header's `session_id` and `packet_seq`. Keys are derived with HKDF-SHA256 from either a
+//! static X25519 ECDH shared secret ([`SessionCipher::from_ecdh`]) or the ephemeral handshake
+//! ([`perform_client_ephemeral_handshake`] / [`respond_host_ephemeral_handshake`]), which also
+//! mixes in the optional access password.
+//!
+//! Traffic is split by direction: both peers expand a client-to-host and a host-to-client key
+//! from the same shared secret, and `is_initiator` selects which becomes TX and which becomes RX.
+//! The receiver keeps a 4096-packet sliding anti-replay bitmap (`ReplayWindow`).
+//!
+//! This module also contains helpers for dual-stack UDP sockets (IPv4 and IPv4-mapped IPv6
+//! addresses) shared by the transport and NAT traversal code.
 use std::net::{IpAddr, SocketAddr, SocketAddrV6};
 use std::time::Duration;
 
@@ -24,20 +39,34 @@ pub const REPLAY_WINDOW_WORDS: usize = 64;
 /// Sliding anti-replay window capacity in packets (sized for 4K 160Hz multi-block bursts & P2P promotion).
 pub const REPLAY_WINDOW_SIZE: u64 = (REPLAY_WINDOW_WORDS * 64) as u64;
 
-/// Constant-time byte slice equality check.
+/// Compares two byte slices without data-dependent early exit.
+///
+/// Returns `true` only when the lengths match and every byte of `a` equals the corresponding
+/// byte of `b`. The loop always runs `a.len()` iterations: bytes past the end of `b` read as
+/// `0xFF`, and the length difference and accumulated XOR difference are both passed through
+/// `std::hint::black_box` so the compiler cannot turn the check into a short-circuiting
+/// comparison. Running time therefore depends on the length of `a` but not on where (or whether)
+/// the contents differ.
 #[inline]
 pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     let len_diff = a.len() ^ b.len();
     let mut byte_diff = 0u8;
     for i in 0..a.len() {
+        // Out-of-range bytes on the shorter side fold in as 0xFF so the tail still differs.
         let rhs = b.get(i).copied().unwrap_or(0xFF);
         byte_diff |= a[i] ^ rhs;
     }
+    // black_box prevents the optimizer from branching on an intermediate mismatch.
     (std::hint::black_box(len_diff) | (std::hint::black_box(byte_diff) as usize)) == 0
 }
 
-/// RFC 2104 HMAC-SHA256 over a 32-byte key.
+/// Computes RFC 2104 HMAC-SHA256 with a fixed 32-byte key.
+///
+/// The 32-byte key is shorter than the 64-byte SHA-256 block size, so it is zero-padded by
+/// XOR-ing it into the first 32 bytes of the `0x36` inner and `0x5C` outer pads; the key itself
+/// is never hashed first. Returns the full 32-byte MAC.
 pub(crate) fn hmac_sha256(key: &[u8; 32], data: &[u8]) -> [u8; 32] {
+    // SHA-256 block size in bytes; keys shorter than this are padded with zero bytes.
     const BLOCK_LEN: usize = 64;
     let mut ipad = [0x36u8; BLOCK_LEN];
     let mut opad = [0x5Cu8; BLOCK_LEN];
@@ -58,6 +87,9 @@ pub(crate) fn hmac_sha256(key: &[u8; 32], data: &[u8]) -> [u8; 32] {
 }
 
 /// Normalizes IPv4-mapped IPv6 addresses (`[::ffff:a.b.c.d]:port`) back into `SocketAddr::V4`.
+///
+/// Plain IPv4 addresses pass through unchanged, and native IPv6 addresses (including loopback
+/// and unspecified) are returned as-is.
 pub fn normalize_socket_addr(addr: SocketAddr) -> SocketAddr {
     match addr {
         SocketAddr::V6(v6) => match v6.ip().to_ipv4_mapped() {
@@ -70,6 +102,9 @@ pub fn normalize_socket_addr(addr: SocketAddr) -> SocketAddr {
 
 /// Converts a target `SocketAddr` into the address family required by a bound UDP socket
 /// (mapping IPv4 destinations to `::ffff:a.b.c.d` on dual-stack `AF_INET6` sockets).
+///
+/// `target` is normalized first, so a mapped IPv6 target on an IPv4 socket is treated as IPv4.
+/// Returns `None` only when the socket is IPv4-only and the target is a native IPv6 address.
 pub fn to_socket_target(socket_is_v6: bool, target: SocketAddr) -> Option<SocketAddr> {
     let norm = normalize_socket_addr(target);
     match (socket_is_v6, norm) {
@@ -86,6 +121,14 @@ pub fn to_socket_target(socket_is_v6: bool, target: SocketAddr) -> Option<Socket
 }
 
 /// Sends a UDP datagram seamlessly across either an IPv4 socket or a dual-stack IPv6 socket.
+///
+/// The destination is resolved with [`to_socket_target`] using the socket's own address family.
+/// Returns the number of bytes written, which is the payload length on success.
+///
+/// # Errors
+///
+/// Returns [`NetError::Protocol`] if `socket` is IPv4-only and `target` is a native IPv6 address,
+/// and I/O errors from reading the local address or sending the datagram.
 pub async fn send_udp_dual_stack(
     socket: &UdpSocket,
     payload: &[u8],
@@ -101,34 +144,49 @@ pub async fn send_udp_dual_stack(
 }
 
 /// Persistent or ephemeral X25519 device identity for end-to-end encrypted P2P & Relayed sessions.
+///
+/// A persistent identity is rebuilt from stored secret bytes with
+/// [`DeviceIdentity::from_secret_bytes`]; ephemeral identities are created with
+/// [`DeviceIdentity::generate`] for each handshake or session. Cloning copies both keys.
 #[derive(Clone)]
 pub struct DeviceIdentity {
+    /// X25519 private key used for Diffie-Hellman exchanges.
     secret: StaticSecret,
+    /// Public key computed from `secret`.
     public: PublicKey,
 }
 
 impl DeviceIdentity {
+    /// Generates a new random X25519 identity using `rand::rng()`.
     pub fn generate() -> Self {
         let secret = StaticSecret::random_from_rng(&mut rand::rng());
         let public = PublicKey::from(&secret);
         Self { secret, public }
     }
 
+    /// Rebuilds an identity from a stored 32-byte X25519 secret key, deriving its public key.
     pub fn from_secret_bytes(bytes: [u8; 32]) -> Self {
         let secret = StaticSecret::from(bytes);
         let public = PublicKey::from(&secret);
         Self { secret, public }
     }
 
+    /// Exposes the raw 32-byte X25519 secret key so callers can persist it; this value must not
+    /// be logged or included in diagnostics.
     pub fn secret_bytes(&self) -> [u8; 32] {
         self.secret.to_bytes()
     }
 
+    /// Returns the 32-byte X25519 public key.
     pub fn public_bytes(&self) -> [u8; 32] {
         self.public.to_bytes()
     }
 
     /// Performs X25519 ECDH and rejects low-order / non-contributory public keys.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NetError::Crypto`] when the derived shared secret is all zeros / non-contributory.
     pub fn try_diffie_hellman(&self, peer_public: &[u8; 32]) -> Result<[u8; 32], NetError> {
         let peer_pk = PublicKey::from(*peer_public);
         let shared = self.secret.diffie_hellman(&peer_pk);
@@ -140,6 +198,8 @@ impl DeviceIdentity {
         Ok(shared.to_bytes())
     }
 
+    /// Computes the raw X25519 shared secret without the contributory-key check performed by
+    /// [`Self::try_diffie_hellman`].
     pub fn diffie_hellman(&self, peer_public: &[u8; 32]) -> [u8; 32] {
         let peer_pk = PublicKey::from(*peer_public);
         self.secret.diffie_hellman(&peer_pk).to_bytes()
@@ -150,12 +210,17 @@ impl DeviceIdentity {
 /// and seamless Relay -> Direct P2P path promotion.
 #[derive(Debug)]
 struct ReplayWindow {
+    /// Highest sequence number accepted so far; only meaningful when `initialized` is `true`.
     highest_seq: u64,
+    /// Accepted-packet bitmap: bit `d` of word `d / 64` represents `highest_seq - d`, so bit 0
+    /// of `bitmap[0]` marks `highest_seq` itself.
     bitmap: [u64; REPLAY_WINDOW_WORDS],
+    /// `false` until the first packet is accepted; the first sequence number is always accepted.
     initialized: bool,
 }
 
 impl Default for ReplayWindow {
+    /// Creates a window that has not accepted any packet yet.
     fn default() -> Self {
         Self {
             highest_seq: 0,
@@ -166,6 +231,11 @@ impl Default for ReplayWindow {
 }
 
 impl ReplayWindow {
+    /// Slides the window forward by `shift` sequence numbers, zero-filling the freed low bits.
+    ///
+    /// A shift of at least `REPLAY_WINDOW_SIZE` clears the whole bitmap. Because bit 0 of
+    /// `bitmap[0]` tracks the newest packet, moving forward shifts existing bits toward higher
+    /// word and bit indices (toward the older end of the window).
     fn shift_left(&mut self, shift: u64) {
         if shift >= REPLAY_WINDOW_SIZE {
             self.bitmap = [0u64; REPLAY_WINDOW_WORDS];
@@ -198,8 +268,15 @@ impl ReplayWindow {
         }
     }
 
+    /// Checks `seq` against the sliding window and records it when it is new.
+    ///
+    /// Returns `true` for the first packet ever seen, for any packet newer than `highest_seq`
+    /// (advancing the window and discarding entries that fall out of range), and for unseen
+    /// packets within `REPLAY_WINDOW_SIZE` of the highest. Duplicates and packets older than the
+    /// window return `false` without mutating the window.
     fn check_and_accept(&mut self, seq: u64) -> bool {
         if !self.initialized {
+            // Anchor the window at the first sequence number and mark it received.
             self.initialized = true;
             self.highest_seq = seq;
             self.bitmap = [0u64; REPLAY_WINDOW_WORDS];
@@ -230,21 +307,42 @@ impl ReplayWindow {
 }
 
 /// Directional AEAD session cipher (`ChaCha20-Poly1305`).
-/// Even when routed through a self-hosted Relay node, the Relay cannot decrypt video, audio, or input.
+///
+/// Each side keeps separate transmit and receive ciphers keyed from the same X25519 shared secret
+/// in opposite directions, plus a punch-authentication subkey. Even when routed through a
+/// self-hosted Relay node, the Relay cannot decrypt video, audio, or input.
+///
+/// The receive side owns a `ReplayWindow` behind a `parking_lot::Mutex`, so
+/// [`SessionCipher::open_datagram`] can be called concurrently (for example from multiple socket
+/// tasks) and serializes only the replay check.
 pub struct SessionCipher {
+    /// Session identifier bound into the nonce and authenticated header.
     session_id: u64,
+    /// AEAD cipher for outbound datagrams.
     tx_aead: ChaCha20Poly1305,
+    /// AEAD cipher for inbound datagrams.
     rx_aead: ChaCha20Poly1305,
+    /// Subkey used by [`Self::compute_punch_mac`] to authenticate hole-punch probes.
     punch_auth_key: [u8; 32],
+    /// Sliding anti-replay window for received `packet_seq` values.
     replay: Mutex<ReplayWindow>,
 }
 
 impl SessionCipher {
+    /// Length in bytes of the detached Poly1305 authentication tag appended to sealed payloads.
     pub const TAG_LEN: usize = 16;
 
     /// Derives directional TX/RX keys from X25519 ECDH shared secret and `session_id`,
     /// rejecting non-contributory / low-order X25519 public keys.
     /// `is_initiator` must be `true` on the Controller Client and `false` on the Windows Host.
+    ///
+    /// The shared secret is expanded via [`Self::from_shared_secret`]; the initiator transmits
+    /// with the `prismadesk-v1-client-to-host` key and receives with
+    /// `prismadesk-v1-host-to-client`, and the responder uses the reverse mapping.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NetError::Crypto`] if `peer_public` is non-contributory or HKDF expansion fails.
     pub fn from_ecdh(
         identity: &DeviceIdentity,
         peer_public: &[u8; 32],
@@ -265,11 +363,23 @@ impl SessionCipher {
         Self::from_ecdh(identity, peer_public, session_id, is_initiator)
     }
 
+    /// Expands a 32-byte shared secret into directional AEAD keys using HKDF-SHA256.
+    ///
+    /// `session_id` is encoded big-endian and used as the HKDF salt, and three 32-byte keys are
+    /// expanded: `prismadesk-v1-client-to-host`, `prismadesk-v1-host-to-client` (mapped to TX/RX
+    /// according to `is_initiator`) and `prismadesk-v1-punch-auth-mac` for
+    /// [`Self::compute_punch_mac`]. The receive direction starts with an empty anti-replay window.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NetError::Crypto`] if any HKDF expansion fails.
     pub fn from_shared_secret(
         shared_secret: &[u8; 32],
         session_id: u64,
         is_initiator: bool,
     ) -> Result<Self, NetError> {
+        // The session ID is the HKDF salt so identical ECDH secrets never share keys across
+        // sessions.
         let salt = session_id.to_be_bytes();
         let hk = Hkdf::<Sha256>::new(Some(&salt), shared_secret);
         let mut c2h_key = [0u8; 32];
@@ -299,6 +409,11 @@ impl SessionCipher {
 
     /// Computes a 128-bit keyed HMAC-SHA256 tag over a dedicated HKDF punch-authentication subkey,
     /// cryptographically proving possession of the session key on `PeerPunchPingAuth` / `PeerPunchPongAuth`.
+    ///
+    /// The MAC input is, in order: the ASCII domain separator `prismadesk-v1-punch-mac`, the
+    /// big-endian `session_id` and `punch_token` (`u64` each), `device_id.len()` as a big-endian
+    /// `u32` followed by the UTF-8 bytes of `device_id`, `tier` as one byte, and the big-endian
+    /// microsecond timestamp `ts_us` (`u64`). The first 16 bytes of the digest are returned.
     pub fn compute_punch_mac(
         &self,
         session_id: u64,
@@ -323,6 +438,9 @@ impl SessionCipher {
     }
 
     /// Verifies a `PeerPunchPingAuth` / `PeerPunchPongAuth` MAC in constant time.
+    ///
+    /// Recomputes the expected tag with [`Self::compute_punch_mac`] and compares it against
+    /// `candidate_mac` using `constant_time_eq`.
     pub fn verify_punch_mac(
         &self,
         session_id: u64,
@@ -336,15 +454,33 @@ impl SessionCipher {
         constant_time_eq(&expected, candidate_mac)
     }
 
+    /// Builds the 12-byte AEAD nonce from the session ID and packet sequence number.
+    ///
+    /// Layout: the low 32 bits of `session_id` big-endian followed by the full `packet_seq`
+    /// big-endian, so each sequence number within a session yields a distinct nonce as long as
+    /// sequence numbers are not reused.
     fn make_nonce(session_id: u64, packet_seq: u64) -> Nonce {
         let mut raw = [0u8; 12];
+        // Only the low 32 bits of the session ID fit in the nonce prefix; the sequence fills
+        // the rest.
         raw[0..4].copy_from_slice(&(session_id as u32).to_be_bytes());
         raw[4..12].copy_from_slice(&packet_seq.to_be_bytes());
         Nonce::from(raw)
     }
 
     /// Encrypts `plaintext` with `WireHeader` authenticated as AEAD AAD, outputting `[WireHeader | Ciphertext | Tag]`.
+    ///
+    /// `header.session_id` is overwritten with this session's ID and `FLAG_ENCRYPTED` is set before
+    /// the 28-byte header is serialized as AAD, so both fields are authenticated. The nonce is
+    /// built from the resulting header's `session_id` and `packet_seq`. The body is encrypted in
+    /// place in the output buffer and the detached 16-byte tag is appended.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NetError::Crypto`] if AEAD sealing fails.
     pub fn seal_datagram(&self, mut header: WireHeader, plaintext: &[u8]) -> Result<Bytes, NetError> {
+        // Bind the session and encrypted-flag bits into the authenticated header before AAD
+        // hashing.
         header.session_id = self.session_id;
         header.flags |= WireHeader::FLAG_ENCRYPTED;
         let aad = header.to_bytes();
@@ -364,6 +500,18 @@ impl SessionCipher {
     }
 
     /// Verifies anti-replay window + AEAD authentication tag and returns `(WireHeader, Plaintext)`.
+    ///
+    /// The header must carry this session's `session_id` and the encrypted flag. The raw 28-byte
+    /// header slice is passed as AAD and the nonce uses the header's `packet_seq`. AEAD
+    /// verification runs before the replay window is checked, so unauthenticated datagrams never
+    /// mutate replay state; the mutex is only held for the bitmap check/update.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NetError::Proto`] if the wire header cannot be decoded, [`NetError::Crypto`] for a
+    /// truncated datagram, session mismatch, missing encryption flag, or failed tag, and
+    /// [`NetError::ReplayRejected`] with the sequence number for duplicates or packets outside the
+    /// 4096-packet window.
     pub fn open_datagram(&self, datagram: &[u8]) -> Result<(WireHeader, Bytes), NetError> {
         if datagram.len() < WireHeader::LEN + Self::TAG_LEN {
             return Err(NetError::Crypto(
@@ -389,6 +537,8 @@ impl SessionCipher {
             .decrypt_inout_detached(&nonce, aad, (&mut buf[..]).into(), &tag)
             .map_err(|_| NetError::Crypto("AEAD authentication failed".into()))?;
 
+        // Record the sequence only after the tag authenticates, so forged traffic cannot
+        // advance it.
         if !self.replay.lock().check_and_accept(header.packet_seq) {
             return Err(NetError::ReplayRejected(header.packet_seq));
         }
@@ -398,6 +548,15 @@ impl SessionCipher {
 }
 
 /// Encodes an unencrypted `HandshakeMessage` inside a `ChannelKind::Handshake` `WireHeader` datagram.
+///
+/// The header is built with zero flags, the given `session_id`, `packet_seq = 0` and
+/// `timestamp_us = 0`; the bincode-encoded message follows the 28-byte header. Handshake
+/// messages are not AEAD-sealed because session keys are still being derived; the `HostHello`
+/// transcript tag provides authentication instead.
+///
+/// # Errors
+///
+/// Returns [`NetError::Proto`] if the message cannot be bincode-encoded.
 pub fn encode_handshake_datagram(
     session_id: u64,
     msg: &HandshakeMessage,
@@ -411,6 +570,13 @@ pub fn encode_handshake_datagram(
 }
 
 /// Decodes a `ChannelKind::Handshake` wire datagram.
+///
+/// Returns the decoded header and the bincode-decoded handshake message that follows it.
+///
+/// # Errors
+///
+/// Returns [`NetError::Proto`] if the `WireHeader` or body cannot be decoded, and
+/// [`NetError::Protocol`] if the header's channel is not `ChannelKind::Handshake`.
 pub fn decode_handshake_datagram(raw: &[u8]) -> Result<(WireHeader, HandshakeMessage), NetError> {
     let hdr = WireHeader::decode(raw)?;
     if hdr.channel != ChannelKind::Handshake {
@@ -420,6 +586,25 @@ pub fn decode_handshake_datagram(raw: &[u8]) -> Result<(WireHeader, HandshakeMes
     Ok((hdr, msg))
 }
 
+/// Derives the ephemeral handshake session keys and transcript authentication tag.
+///
+/// Builds a transcript of the ASCII label `prismadesk-v1-ephemeral-handshake`, the big-endian
+/// `session_id`, the client ephemeral public key, the host ephemeral public key, the host
+/// identity public key, the client nonce and the host nonce. The HKDF input key material is the
+/// 32-byte ECDH shared secret concatenated with
+/// `SHA-256(password)` (the hash of the empty string when no password is configured), salted
+/// with `SHA-256(transcript)`. HKDF-SHA256 expands two 32-byte values:
+///
+/// * `prismadesk-v1-hs-transcript-key`, used to compute `transcript_tag =
+///   HMAC-SHA256(transcript_key, transcript)`, which proves both peers saw the same handshake
+///   transcript.
+/// * `prismadesk-v1-hs-session-secret`, passed to [`SessionCipher::from_shared_secret`] with the
+///   same `session_id` and `is_initiator`.
+///
+/// # Errors
+///
+/// Returns [`NetError::Crypto`] if HKDF expansion fails or session key derivation rejects the
+/// master secret.
 #[allow(clippy::too_many_arguments)]
 fn derive_ephemeral_handshake_keys(
     ecdh_shared: &[u8; 32],
@@ -441,6 +626,8 @@ fn derive_ephemeral_handshake_keys(
     transcript.extend_from_slice(client_nonce);
     transcript.extend_from_slice(host_nonce);
 
+    // A missing password hashes as SHA-256("") so passwordless sessions still bind a
+    // deterministic IKM.
     let pw_bytes = password.unwrap_or("").as_bytes();
     let pw_hash: [u8; 32] = Sha256::digest(pw_bytes).into();
 
@@ -465,6 +652,16 @@ fn derive_ephemeral_handshake_keys(
 
 /// Processes a single `ClientHello` handshake datagram on the Host, generating a fresh ephemeral
 /// X25519 keypair and returning `(SessionCipher, session_id, encoded_host_hello_datagram)`.
+///
+/// Rejects a zero `session_id` and non-contributory client ephemeral keys. The returned datagram
+/// is an encoded `HandshakeMessage::HostHello` carrying a random 16-byte host nonce, the host's
+/// ephemeral and identity public keys, and the transcript tag.
+///
+/// # Errors
+///
+/// Returns [`NetError::Protocol`] if the datagram is not a `ClientHello` or has a zero session ID,
+/// [`NetError::Crypto`] if key agreement or derivation fails, and [`NetError::Proto`] on decode
+/// or encode failures.
 pub fn respond_host_ephemeral_handshake_datagram(
     raw_client_hello: &[u8],
     host_identity: &DeviceIdentity,
@@ -521,6 +718,21 @@ pub fn respond_host_ephemeral_handshake_datagram(
 /// Performs an ephemeral X25519 forward-secret client handshake over UDP (`ChannelKind::Handshake`),
 /// returning `(SessionCipher, host_identity_pubkey)`.
 /// Protects Direct-LAN and P2P sessions against passive sniffing even when `password` is empty.
+///
+/// Sends `ClientHello` and waits for a matching `HostHello`, retrying within
+/// `handshake_timeout` (raised to at least 50 ms) at a retry step of `budget / 3` clamped to
+/// 40–250 ms. Non-handshake, malformed, non-`HostHello` and wrong-session datagrams are ignored.
+/// When `expected_host_pubkey` is supplied, the host identity key is compared in constant time
+/// before key derivation; the returned transcript tag is also verified in constant time.
+///
+/// This function reads directly from `socket` and discards datagrams that are not handshake
+/// replies while it runs.
+///
+/// # Errors
+///
+/// Returns [`NetError::Protocol`] for a zero `session_id` or timeout, [`NetError::Crypto`] for a
+/// host identity mismatch, non-contributory ephemeral key, or transcript tag mismatch, and I/O
+/// errors from the socket.
 pub async fn perform_client_ephemeral_handshake(
     socket: &UdpSocket,
     host_addr: SocketAddr,
@@ -553,6 +765,7 @@ pub async fn perform_client_ephemeral_handshake(
     let mut buf = [0u8; 2048];
 
     while tokio::time::Instant::now() < deadline {
+        // Resend ClientHello once per retry step; every attempt shares the same overall deadline.
         send_udp_dual_stack(socket, &hello_pkt, host_addr).await?;
         let attempt_end = (tokio::time::Instant::now() + retry_step).min(deadline);
 
@@ -617,6 +830,16 @@ pub async fn perform_client_ephemeral_handshake(
 
 /// Waits for an incoming `HandshakeMessage::ClientHello` on `socket`, replies with `HostHello`,
 /// and returns `(SessionCipher, session_id, client_addr)`.
+///
+/// The timeout is raised to at least 50 ms. Incoming datagrams that fail to decode or are not a
+/// valid `ClientHello` are skipped; a cryptographic failure (for example a non-contributory
+/// client key) aborts immediately. The source address is normalized before it is returned and
+/// used as the reply destination, so IPv4-mapped IPv6 peers are reported as IPv4.
+///
+/// # Errors
+///
+/// Returns [`NetError::Crypto`] on handshake cryptographic failure, [`NetError::Protocol`] if the
+/// timeout expires without a valid `ClientHello`, and I/O errors from the socket.
 pub async fn respond_host_ephemeral_handshake(
     socket: &UdpSocket,
     host_identity: &DeviceIdentity,
@@ -650,6 +873,6 @@ pub async fn respond_host_ephemeral_handshake(
     ))
 }
 
-/// unused import guard
+/// Unused type alias kept so the `Payload` import stays referenced under `#[allow(dead_code)]`.
 #[allow(dead_code)]
 type _PayloadRef<'a> = Payload<'a, 'a>;

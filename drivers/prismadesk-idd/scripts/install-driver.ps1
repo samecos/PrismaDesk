@@ -1,7 +1,43 @@
-# Installs the signed PrismaDesk IDD driver package as a root-enumerated display device.
-#
-# Run from an elevated (Administrator) PowerShell:
-#   .\drivers\prismadesk-idd\scripts\install-driver.ps1
+<#
+.SYNOPSIS
+Installs the signed PrismaDesk IDD driver package as a root-enumerated display device.
+
+.DESCRIPTION
+Uses devcon.exe from the Windows Driver Kit to create the root-enumerated device
+Root\PrismaDeskIddDriver and install the staged INF (devcon install) on first use, or to
+update the existing device with the new package (devcon update). After devcon returns, the
+script waits up to 15 seconds for a matching display device to report Status OK, then up to
+10 seconds for the control pipe \\.\pipe\PrismaDeskIddControl to appear.
+
+System changes: this script modifies device and driver state on the machine (it creates or
+updates a root display device and registers the driver package). It does not trust
+certificates or change test signing; the catalog must already be signed and acceptable to
+the machine's signing policy, otherwise the device cannot start. Run from an elevated
+(Administrator) PowerShell.
+
+Prerequisites: Administrator rights; Windows Driver Kit 10.0.26100 devcon.exe; a signed
+staging directory from build-driver.ps1 and sign-driver.ps1 containing
+PrismaDeskIddDriver.inf, PrismaDeskIddDriver.dll and PrismaDeskIddDriver.cat.
+
+.PARAMETER StagingDir
+Directory containing the staged driver package. Relative paths are resolved against the
+current directory. Defaults to drivers\prismadesk-idd\out\staging.
+
+.EXAMPLE
+.\drivers\prismadesk-idd\scripts\install-driver.ps1
+
+Installs the driver from the default staging directory, or updates an existing device.
+
+.EXAMPLE
+.\drivers\prismadesk-idd\scripts\install-driver.ps1 -StagingDir .\out\staging-exp
+
+Installs or updates the driver from .\out\staging-exp.
+
+.NOTES
+Run sign-driver.ps1 before this script. A devcon exit code of 2 is reported as a warning
+that a reboot was requested. The driver writes its log to
+C:\ProgramData\PrismaDesk\idd-driver.log.
+#>
 
 [CmdletBinding()]
 param(
@@ -47,6 +83,7 @@ function Find-KitTool {
             continue
         }
         foreach ($relative in $RelativePatterns) {
+            # Sort descending by full path to prefer the newest Windows Kits version.
             $found = @(Get-ChildItem -Path (Join-Path $root $relative) -File -ErrorAction SilentlyContinue |
                 Sort-Object FullName -Descending | Select-Object -First 1)
             if ($found.Count -gt 0) {
@@ -90,6 +127,7 @@ if (-not (Test-Path $catPath)) {
     throw "catalog not found: $catPath. Run sign-driver.ps1 first."
 }
 
+# devcon comes from the Windows Driver Kit; installation, update and removal use it.
 $devcon = Find-KitTool -Name 'devcon.exe' -RelativePatterns @(
     'Tools\*\x64\devcon.exe',
     'Tools\x64\devcon.exe',
@@ -99,6 +137,7 @@ if (-not $devcon) {
     throw 'devcon.exe not found under Windows Kits\10\Tools. Install the Windows Driver Kit 10.0.26100.'
 }
 
+# First install creates the root device; an existing device is updated in place.
 $existing = @(Get-PrismaDeskDevices)
 if ($existing.Count -eq 0) {
     Write-Host "[1/2] Creating root device '$hardwareId' and installing driver..."
@@ -118,6 +157,7 @@ elseif ($devconExit -ne 0) {
     throw "devcon $($devconArgs[0]) failed with exit code $devconExit. Check that the catalog is signed and that test signing/Secure Boot are configured for development packages."
 }
 
+# Wait up to 15 seconds for Windows to bind the driver and report the device as OK.
 $deadline = (Get-Date).AddSeconds(15)
 $readyDevices = @()
 do {
@@ -135,6 +175,7 @@ if ($readyDevices.Count -eq 0) {
     throw "device appeared but is not in OK state: $details"
 }
 
+# The driver creates its control pipe once the device starts; poll the explicit pipe name.
 $pipeReady = $false
 $deadline = (Get-Date).AddSeconds(10)
 do {
@@ -147,6 +188,7 @@ do {
         }
     }
     catch {
+        # The pipe namespace may be unreadable briefly while the device starts.
     }
     Start-Sleep -Milliseconds 500
 } while ((Get-Date) -lt $deadline)

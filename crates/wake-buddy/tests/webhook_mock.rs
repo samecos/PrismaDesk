@@ -1,4 +1,12 @@
-//! Smart-plug / HomeAssistant / MQTT-bridge webhook executor against a mock local HTTP server.
+//! Integration tests for the wake-buddy smart-plug webhook executor against a local mock HTTP
+//! server.
+//!
+//! `MockHttpServer` binds an ephemeral loopback port, captures each raw HTTP request, and answers
+//! with a fixed status line and `{}` JSON body. The suite covers the HomeAssistant REST turn-on
+//! request shape (bearer token, path, body, exact `Content-Length`), power-cycle ordering
+//! (`turn_off` then `turn_on` after the delay), MQTT-bridge and generic JSON payloads, surfacing
+//! non-2xx statuses as `WebhookError::Status`, and rejecting `https` URLs. No external network
+//! access is required.
 
 use std::time::Duration;
 
@@ -11,9 +19,14 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 
-/// One captured HTTP request (`method path` + headers + body).
+/// One captured HTTP request (`method path` + headers + body), decoded lossily as UTF-8 with the
+/// original header casing preserved.
 type CapturedRequest = String;
 
+/// Local HTTP/1.1 mock server that captures one raw request per accepted connection.
+///
+/// The accept loop handles each connection on its own task, reads until the full request body
+/// arrives, sends the fixed status line with a `{}` JSON body, and closes the socket.
 struct MockHttpServer {
     addr: std::net::SocketAddr,
     requests: mpsc::Receiver<CapturedRequest>,
@@ -21,6 +34,12 @@ struct MockHttpServer {
 }
 
 impl MockHttpServer {
+    /// Binds an ephemeral loopback listener that answers every request with `status_line` and a
+    /// `{}` JSON body.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the listener cannot bind or its address cannot be read.
     async fn start(status_line: &'static str) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock http");
         let addr = listener.local_addr().expect("addr");
@@ -55,10 +74,16 @@ impl MockHttpServer {
         }
     }
 
+    /// Returns the mock server's base URL (`http://<addr>`) without a trailing slash.
     fn base_url(&self) -> String {
         format!("http://{}", self.addr)
     }
 
+    /// Waits up to five seconds for the next captured raw HTTP request.
+    ///
+    /// # Panics
+    ///
+    /// Panics if no request arrives in time or the capture channel is closed.
     async fn next_request(&mut self) -> CapturedRequest {
         tokio::time::timeout(Duration::from_secs(5), self.requests.recv())
             .await
@@ -67,6 +92,13 @@ impl MockHttpServer {
     }
 }
 
+/// Reads one HTTP/1.1 request from `stream` until the header block and the declared
+/// `Content-Length` body have arrived (or the peer closes), returning the raw request decoded
+/// lossily as UTF-8.
+///
+/// # Panics
+///
+/// Panics if reading from the socket fails.
 async fn read_request(stream: &mut TcpStream) -> String {
     let mut raw = Vec::new();
     let mut chunk = [0u8; 1024];
@@ -77,6 +109,8 @@ async fn read_request(stream: &mut TcpStream) -> String {
         }
         raw.extend_from_slice(&chunk[..n]);
 
+        // Stop once the header block and the declared body length have both arrived, so the
+        // captured request includes the JSON body.
         if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
             let head = String::from_utf8_lossy(&raw[..pos]).to_ascii_lowercase();
             let content_length = head
@@ -92,6 +126,12 @@ async fn read_request(stream: &mut TcpStream) -> String {
     String::from_utf8_lossy(&raw).to_string()
 }
 
+/// Verifies that a HomeAssistant REST turn-on posts to `/api/services/switch/turn_on` with the
+/// bearer token and `{"entity_id":...}` body, declares the exact body length, and reports status
+/// 200.
+///
+/// The base URL includes a trailing slash to pin slash trimming. A failure means the HomeAssistant
+/// URL, authorization header, body or `Content-Length` changed.
 #[tokio::test]
 async fn home_assistant_turn_on_uses_bearer_and_entity_body() {
     let mut server = MockHttpServer::start("HTTP/1.1 200 OK").await;
@@ -126,6 +166,11 @@ async fn home_assistant_turn_on_uses_bearer_and_entity_body() {
     server.handle.abort();
 }
 
+/// Verifies that `power_cycle_if_needed` first turns the plug off and then back on, returning both
+/// calls in order and issuing matching HTTP requests.
+///
+/// The test passes a 20 ms delay between legs so the sequence finishes quickly. A failure means
+/// power-cycle recovery skips a leg, reorders them, or reports a different call list than it sent.
 #[tokio::test]
 async fn power_cycle_turns_off_then_on() {
     let mut server = MockHttpServer::start("HTTP/1.1 200 OK").await;
@@ -154,6 +199,11 @@ async fn power_cycle_turns_off_then_on() {
     server.handle.abort();
 }
 
+/// Verifies that the MQTT HTTP bridge posts `{"topic":...,"payload":"ON"}` to its endpoint
+/// unchanged and that the generic provider posts `{"entity_id":...,"action":"turn_on"}`.
+///
+/// Both requests target a mock replying `202 Accepted`, so any 2xx status is accepted and surfaced
+/// in the call list. A failure means one provider's URL or JSON schema regressed.
 #[tokio::test]
 async fn mqtt_bridge_and_generic_providers_post_expected_json() {
     let mut server = MockHttpServer::start("HTTP/1.1 202 Accepted").await;
@@ -191,6 +241,11 @@ async fn mqtt_bridge_and_generic_providers_post_expected_json() {
     server.handle.abort();
 }
 
+/// Verifies that a non-2xx plug response is returned as `WebhookError::Status` carrying the HTTP
+/// status code instead of being treated as success.
+///
+/// The mock answers `401 Unauthorized`; a failure means callers could not distinguish rejected
+/// credentials or failed plug commands from success.
 #[tokio::test]
 async fn non_2xx_status_is_surfaced_as_error() {
     let server = MockHttpServer::start("HTTP/1.1 401 Unauthorized").await;
@@ -213,6 +268,11 @@ async fn non_2xx_status_is_surfaced_as_error() {
     server.handle.abort();
 }
 
+/// Verifies that `http_post_json` rejects an `https://` URL up front with
+/// `WebhookError::UnsupportedScheme("https")` without attempting a connection.
+///
+/// A failure means the dependency-free HTTP client either tries unsupported TLS or reports a
+/// misleading I/O error for secure endpoints.
 #[tokio::test]
 async fn https_endpoints_are_rejected_with_a_clear_error() {
     let err = http_post_json(

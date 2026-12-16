@@ -1,3 +1,8 @@
+// ============================================================================
+// Seamless RemoteApp launcher and window-host stage: searches the preview app
+// catalog, launches apps with sandbox and audio-isolation flags, and renders
+// tracked host windows together with their parent-anchored transient popups.
+// ============================================================================
 import 'dart:io';
 
 import 'package:material_ui/material_ui.dart';
@@ -5,9 +10,16 @@ import 'package:material_ui/material_ui.dart';
 import '../main.dart';
 import '../models/prisma_models.dart';
 
+/// Seamless RemoteApp page with an app launcher and borderless window stage.
+///
+/// The launcher filters `PrismaAppController.remoteApps` by search text and
+/// launches entries through the controller; the stage renders
+/// `PrismaAppController.seamlessWindows` as positioned window surfaces.
 class SeamlessAppDrawerScreen extends StatefulWidget {
+  /// Creates the Seamless Apps page bound to `controller`.
   const SeamlessAppDrawerScreen({super.key, required this.controller});
 
+  /// Shared app controller providing the app catalog, window list and actions.
   final PrismaAppController controller;
 
   @override
@@ -15,16 +27,25 @@ class SeamlessAppDrawerScreen extends StatefulWidget {
       _SeamlessAppDrawerScreenState();
 }
 
+/// Holds search and isolation toggles for [SeamlessAppDrawerScreen].
 class _SeamlessAppDrawerScreenState extends State<SeamlessAppDrawerScreen> {
+  /// Current search text used to filter apps by name or category.
   String _searchQuery = '';
+  /// Whether launched apps request an IDD virtual-display sandbox.
   bool _useVirtualSandbox = true;
+  /// Whether launched apps request process-isolated WASAPI audio capture.
   bool _isolateProcessAudio = true;
 
+  /// Whether the current platform is treated as a desktop multi-window host.
+  ///
+  /// Only used to choose the header chip label; mobile and tablet platforms use
+  /// the adaptive stage label.
   bool get _isDesktopHost =>
       Platform.isMacOS || Platform.isWindows || Platform.isLinux;
 
   @override
   Widget build(BuildContext context) {
+    // Filter the catalog case-insensitively by display name or category.
     final filteredApps = widget.controller.remoteApps
         .where(
           (app) =>
@@ -241,7 +262,13 @@ class _SeamlessAppDrawerScreenState extends State<SeamlessAppDrawerScreen> {
   }
 }
 
+/// Positioned preview surface for one tracked Seamless window.
+///
+/// Renders a child window at coordinates derived from its owner window and
+/// anchor offsets when `AnchoredWindowView.hasResolvedOwner` is true, otherwise
+/// from its own bounds clamped to the stage.
 class _SeamlessAnchoredWindowSurface extends StatelessWidget {
+  /// Creates the surface for `view` within the `allWindows` snapshot.
   const _SeamlessAnchoredWindowSurface({
     required this.view,
     required this.allWindows,
@@ -249,14 +276,19 @@ class _SeamlessAnchoredWindowSurface extends StatelessWidget {
     required this.onClose,
   });
 
+  /// Window view rendered by this surface.
   final AnchoredWindowView view;
+  /// All windows in the snapshot, used to resolve the owner window.
   final List<AnchoredWindowView> allWindows;
+  /// Called when the user asks to spawn a demo anchored popup for this window.
   final VoidCallback onSpawnPopup;
+  /// Called when the user closes this window.
   final VoidCallback onClose;
 
   @override
   Widget build(BuildContext context) {
-    // Compute exact parent-anchored screen coordinates for transient #32768 popups & dialogs
+    // Owner-anchored windows are positioned from the owner's clamped bounds plus
+    // the anchor offset; standalone windows use their own clamped bounds.
     double left = view.meta.bounds.x.toDouble().clamp(12.0, 520.0).toDouble();
     double top = view.meta.bounds.y.toDouble().clamp(12.0, 260.0).toDouble();
     if (view.hasResolvedOwner) {
@@ -271,6 +303,7 @@ class _SeamlessAnchoredWindowSurface extends StatelessWidget {
       }
     }
 
+    // Clamp preview surface geometry to fixed ranges so windows stay inside the stage.
     final width = view.meta.bounds.width.toDouble().clamp(180.0, 560.0).toDouble();
     final height = view.meta.bounds.height.toDouble().clamp(140.0, 340.0).toDouble();
 

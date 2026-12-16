@@ -7,6 +7,13 @@
 //! 5. Full E2EE session over `RelayTls443` (TCP fallback when `NatType::UdpBlocked`) + >2KB 48kHz lossless PCM audio fragmentation
 //! 6. Full E2EE session over `RelayUdp` -> seamless zero-drop promotion to `Ipv4HolePunch` under continuous
 //!    zero-FEC video shard + control streaming (`send_punch_probes_only`, ZERO stolen packets) + dead-P2P failback!
+//!
+//! Everything runs in-process on loopback: UDP peers use
+//`HybridSessionTransport::bind_dual_stack_any()`
+//! and talk over `127.0.0.1`, while `serverd` starts with `ServerConfig::loopback_ephemeral()` so
+//! signaling, STUN and relay bind free ephemeral ports. The suite does not touch a real desktop,
+//! capture device, clipboard, or audio hardware; sessions are driven through `ClientSession` and
+//! raw `HybridSessionTransport` peers on the host side.
 
 use std::collections::HashSet;
 use std::ffi::CString;
@@ -42,6 +49,10 @@ use prismadesk_proto::{
 };
 use prismadesk_serverd::{ServerConfig, ServerDaemon};
 
+/// Builds a single-display 4K topology used by the simulated hosts in this suite.
+///
+/// The primary display is a 3840x2160 160 Hz panel with HDR and 150% DPI, which is enough to
+/// exercise display-id routing and topology propagation without a real capture device.
 fn sample_topology() -> DisplayTopology {
     DisplayTopology {
         displays: vec![DisplayDescriptor {
@@ -63,9 +74,15 @@ fn sample_topology() -> DisplayTopology {
     }
 }
 
-/// 1 & 2. Proves 4096-packet anti-replay window handles 500-shard out-of-order 4K bursts AND
-/// `ClientSession::connect_direct_lan` establishes forward-secret ephemeral X25519 E2EE with an empty password,
-/// while rejecting all-zero / low-order X25519 keys.
+/// Verifies the 4096-packet anti-replay window and the ephemeral direct-LAN handshake.
+///
+/// Part A checks that `SessionCipher::try_from_ecdh` rejects all-zero and low-order (order-2)
+/// X25519 keys, then seals 500 shards and feeds them to the receiver out of order: all must open,
+/// later duplicates must fail with `NetError::ReplayRejected`, and after jumping to sequence 5000
+/// only sequences within 4095 of it remain acceptable. Part B runs the host-side
+/// `respond_host_ephemeral_handshake` and `ClientSession::connect_direct_lan` over loopback
+/// UDP with an empty password and asserts the session reaches `Connected`. A failure in either
+/// part means replay protection, key validation, or forward-secret negotiation regressed.
 #[tokio::test]
 async fn anti_replay_4096_burst_and_ephemeral_forward_secret_direct_lan_handshake() {
     // Part A: 4096-packet sliding window under 500-shard out-of-order 4K burst
@@ -112,7 +129,8 @@ async fn anti_replay_4096_burst_and_ephemeral_forward_secret_direct_lan_handshak
             Err(NetError::ReplayRejected(r)) if r == *seq
         ));
     }
-    // Jump ahead past 4096 window -> seq 1..10 are >4096 old, while unreceived seq 4500 (diff < 4096) succeeds
+    // Jump to seq 5000 past the window: unseen seq 4500 (500 behind) must still open, while
+    // unseen seq 900 (4100 behind) must be rejected as older than 4096 packets.
     let pkt_5000 = tx_cipher
         .seal_datagram(WireHeader::new(ChannelKind::VideoShard, 0, sid, 5000, 0), b"5000")
         .unwrap();
@@ -205,6 +223,7 @@ async fn anti_replay_4096_burst_and_ephemeral_forward_secret_direct_lan_handshak
     .expect("Direct LAN ephemeral handshake connect");
 
     let _host_tx = host_task.await.unwrap();
+    // Poll up to about a second for the client task to process `AuthResult` and reach Connected.
     for _ in 0..50 {
         if session.stats().state == SessionConnectionState::Connected {
             break;
@@ -216,12 +235,17 @@ async fn anti_replay_4096_burst_and_ephemeral_forward_secret_direct_lan_handshak
     session.disconnect();
 }
 
-/// 3. Proves the strict asymmetric protocol firewall blocks reverse Host -> Client commands
-/// (`InputBatch`, `Power`, `VirtualDisplay`, `SeamlessCommand`, `SwitchViewMode`, `AudioConfig`, `ClipboardRequest`),
-/// enforces `ClipboardPolicy` (`Disabled`, `ClientToHostOnly`, `ExplicitPullFromHost`, `Bidirectional`),
-/// sanitizes `DroppedFileMeta::relative_path`, handles 2.2 MiB PNG clipboards (>1 MiB), forwards
-/// `ClipboardOffer` & `PrivacyModeStatus`, propagates `capture_pts_us`, enforces the 32-track cap,
-/// emits `SelectiveNackSubstream`, and exposes the new C-FFI clipboard APIs.
+/// Verifies the asymmetric protocol firewall, clipboard policies, multi-track demuxing and C-FFI
+/// clipboard exports.
+///
+/// The client side is a `ClientSession::from_established_transport` over a pair of in-memory
+/// loopback transports with a simulated host. The test sends reverse `InputBatch`, `Power`,
+/// `VirtualDisplay`, `SeamlessCommand` and `AudioConfig` commands and asserts all five are
+/// rejected while `PrivacyModeStatus` is delivered; walks `ClientToHostOnly`,
+/// `ExplicitPullFromHost` (including the one-shot pull permit) and `Bidirectional`; checks path
+/// sanitization, a 2.2 MiB PNG reassembly under the 8 MiB cap, `capture_pts_us` propagation, track
+/// removal, the 32-track flood cap and `SelectiveNackSubstream`. Any failure means one of those
+/// guard rails or pipeline behaviors changed.
 #[tokio::test]
 async fn asymmetric_firewall_clipboard_policies_multi_track_pts_and_ffi() {
     let session_id = 0x5555_AAAA_7777_BBBB;
@@ -343,6 +367,8 @@ async fn asymmetric_firewall_clipboard_policies_multi_track_pts_and_ffi() {
     .await
     .unwrap();
 
+    // Poll up to about a second until the firewall rejects all five commands and the allowed
+    // status barrier shows up as a UI event.
     for _ in 0..50 {
         if session.rejected_reverse_command_count() == 5
             && ui_events
@@ -641,6 +667,13 @@ async fn asymmetric_firewall_clipboard_policies_multi_track_pts_and_ffi() {
     session.disconnect();
 }
 
+/// Verifies the C-FFI clipboard policy setter and text-send export map policy into error codes.
+///
+/// A freshly created handle has no session. With policy `Disabled` (numeric `0`) the send is
+/// rejected by the policy check with `PRISMA_ERR_INTERNAL`, while with
+/// `ExplicitPullFromHost` (numeric `2`) it passes the policy check and returns
+/// `PRISMA_ERR_NOT_CONNECTED` because no session is attached. A mismatch means the FFI error
+/// mapping or the policy validation order changed.
 #[test]
 fn ffi_clipboard_policy_and_send_clipboard_text_exports() {
     let ffi_dev = CString::new("ffi-sec-client").unwrap();
@@ -665,8 +698,14 @@ fn ffi_clipboard_policy_and_send_clipboard_text_exports() {
     prismadesk_client_destroy(ffi_handle);
 }
 
-/// 4. Proves `serverd` blocks `device_id` hijacking by a different X25519 key while allowing
-/// same-key reconnects, AND proves multi-relay RTT ranking selects the fastest relay node.
+/// Verifies `serverd` device-id hijack protection and multi-relay RTT ranking.
+///
+/// A legitimate host registers a device id with its X25519 key; a second connection claiming the
+/// same id with a different key must receive a rejected `RegisterAck` carrying
+/// `"device_id already registered by another identity key"` and must not replace the stored key.
+/// The client then ranks an unreachable relay node and a live local TCP listener with a 120 ms
+/// probe timeout and expects the live listener first with an RTT below the timeout. A failure
+/// points at identity binding or the relay ranking probe.
 #[tokio::test]
 async fn serverd_blocks_device_id_hijack_and_client_ranks_multi_relay_rtt() {
     let daemon = ServerDaemon::start(ServerConfig::loopback_ephemeral())
@@ -769,9 +808,16 @@ async fn serverd_blocks_device_id_hijack_and_client_ranks_multi_relay_rtt() {
     daemon.shutdown().await;
 }
 
-/// 5a & 6. Proves full E2EE session traffic (Auth, Video Shards with PTS, Control, AND >2KB 48kHz
-/// lossless PCM fragmented Audio) flows end-to-end over `TransportTier::RelayTls443` (TCP-443 fallback)
-/// when the Client is on a `NatType::UdpBlocked` network!
+/// Verifies a full E2EE session over the TCP-443 relay fallback when client UDP is blocked.
+///
+/// The cluster's STUN endpoints point at a bound but silent UDP socket, so the client classifies
+/// its NAT as `NatType::UdpBlocked` even though `prefer_relay_standby` is false; the host
+/// registers with the cluster key and listens on `RelayUdp` while `serverd` bridges the
+/// client's `RelayTls443` stream. The host streams one 9,000-byte AV1 4:4:4 frame and a
+/// 6,400-byte 48 kHz lossless PCM packet, and the test asserts the active tier is
+/// `RelayTls443`, the frame keeps its `capture_pts_us` and size, and the audio payload arrives
+/// byte-for-byte. A failure points at relay fallback selection, TCP/UDP bridging, audio
+/// fragmentation, or PTS propagation.
 #[tokio::test]
 async fn full_e2ee_session_and_large_48khz_audio_over_tcp443_relay_when_udp_blocked() {
     let mut srv_cfg = ServerConfig::loopback_ephemeral();
@@ -956,6 +1002,7 @@ async fn full_e2ee_session_and_large_48khz_audio_over_tcp443_relay_when_udp_bloc
     .await
     .expect("UdpBlocked client must connect via RelayTls443 fallback");
 
+    // Poll up to 2.5 s for the session state, the video callback and the audio callback.
     for _ in 0..100 {
         if session.stats().state == SessionConnectionState::Connected
             && got_frames.load(Ordering::SeqCst) >= 1
@@ -983,10 +1030,14 @@ async fn full_e2ee_session_and_large_48khz_audio_over_tcp443_relay_when_udp_bloc
     daemon.shutdown().await;
 }
 
-/// 5b. Proves `RelayUdp` hot-standby starts streaming immediately AND seamlessly promotes to
-/// `TransportTier::Ipv4HolePunch` via `send_punch_probes_only` under continuous zero-FEC multi-shard
-/// video + control streaming with **ZERO stolen or dropped packets**, plus automatic failback to
-/// `RelayUdp` if the promoted Direct P2P path goes silent!
+/// Verifies live promotion from `RelayUdp` to `Ipv4HolePunch` and automatic failback.
+///
+/// Both peers start on `RelayUdp` with a ticket from the in-process daemon. While the host sends
+/// 40 four-shard frames with zero FEC parity and 10 seamless events, the client calls
+/// `send_punch_probes_only` and the host punches on frame 12; the test asserts the session
+/// promotes to `TransportTier::Ipv4HolePunch` without losing any frame or control event, which
+/// would fail if the probe path stole even one shard. It then aborts the host receive task and
+/// shortens the direct failback timeout so the session must fall back to `RelayUdp`.
 #[tokio::test]
 async fn relay_udp_promotes_to_ipv4_hole_punch_with_zero_dropped_packets_and_fails_back_on_dead_p2p()
 {

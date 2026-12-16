@@ -13,6 +13,18 @@
 //!
 //! It never injects input or power commands, so it cannot move the host's real cursor or
 //! shut the host down.
+//!
+//! Options: `--server`, `--stun-primary`, `--stun-secondary`, `--relay-udp`, `--cluster-key`,
+//! `--device-id`, `--client-id`, `--client-name`, `--password`, `--secs` (default 10),
+//! `--request-catalog`, `--client-420-only`, `--all-displays` and `--dump-bitstream <path>`.
+//! The three boolean flags may be written without a value. By default the client advertises the
+//! default 4:4:4-capable capabilities; `--client-420-only` makes it advertise only a 4:2:0
+//! decoder so the host negotiates Dual-NV12. Without `--all-displays` the session asks only for
+//! display 0.
+//!
+//! The example prints telemetry once per second plus a final summary, and exits with an error
+//! when no cursor fast-path update arrives during the run. Zero video frames only produce a
+//! warning, because a static desktop legitimately yields no frames.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -31,6 +43,11 @@ use prismadesk_proto::{
     SessionViewMode,
 };
 
+/// Parses `--key value` arguments and bare boolean flags into a map.
+///
+/// The flags `request-catalog`, `client-420-only` and `all-displays` are stored with the value
+/// `"true"`; every other argument must be followed by a value. Returns an error for a
+/// non-`--` argument or a value that is missing.
 fn parse_args() -> Result<HashMap<String, String>> {
     let mut map = HashMap::new();
     let mut args = std::env::args().skip(1);
@@ -38,6 +55,7 @@ fn parse_args() -> Result<HashMap<String, String>> {
         let Some(key) = arg.strip_prefix("--") else {
             bail!("unexpected argument: {arg}");
         };
+        // Bare flags consume no following argument; all other options take a value.
         if key == "request-catalog" || key == "client-420-only" || key == "all-displays" {
             map.insert(key.to_string(), "true".into());
             continue;
@@ -88,6 +106,7 @@ async fn main() -> Result<()> {
     let last_frame: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let bitstream_dump: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
 
+    // Callbacks update the live counters and remember the latest frame and cursor for the summary.
     let callbacks = SessionCallbacks {
         on_video_frame: Some(Arc::new({
             let frames = Arc::clone(&frames);
@@ -178,7 +197,8 @@ async fn main() -> Result<()> {
         on_ui_event: None,
     };
 
-    // A 4:2:0-only client makes the host negotiate Dual-NV12 (two 4:2:0 substreams).
+    // A 4:2:0-only client makes the host negotiate Dual-NV12 (two 4:2:0 substreams); otherwise
+    // the default capabilities advertise 4:4:4 support.
     let capabilities = if args.contains_key("client-420-only") {
         ClientCodecCapabilitiesSpec {
             supports_hevc_444_hw: false,
@@ -211,6 +231,7 @@ async fn main() -> Result<()> {
                 },
             },
             capabilities,
+            // Keep a relay bound as a standby path while punching so the session can fall back.
             prefer_relay_standby: true,
         },
         Arc::clone(&store),
@@ -226,6 +247,7 @@ async fn main() -> Result<()> {
             .context("request app catalog")?;
     }
 
+    // Print a telemetry line once per second until `--secs` has elapsed.
     let deadline = Instant::now() + Duration::from_secs(secs);
     while Instant::now() < deadline {
         tokio::time::sleep(Duration::from_secs(1)).await;
@@ -312,6 +334,8 @@ async fn main() -> Result<()> {
             "warning: no desktop change detected during the run (static desktop), so there were no video frames"
         );
     }
+    // A missing cursor fast-path update means the session never delivered live updates, so treat
+    // it as a failed smoke run; an unchanged desktop is allowed to yield no frames.
     if cursors.load(Ordering::SeqCst) == 0 {
         bail!("no cursor fast-path updates received");
     }

@@ -1,10 +1,22 @@
 //! Windows host backend.
 //!
-//! Primary path: DXGI Desktop Duplication + NVENC from `prismadesk-host`, zero-copy. When the
+//! Primary path: DXGI/WGC capture plus NVENC from `prismadesk-host`. When the
 //! machine has no usable NVENC (AMD / Intel / virtual GPU) it falls back to per-monitor GDI screen
 //! capture (enumerating every physical monitor with its native resolution and real refresh rate)
 //! and Media Foundation H.264 / FFmpeg x264 encoding, so any x86-64 Windows machine can still be
 //! controlled across all monitors simultaneously.
+//!
+//! Entry point: `WinBackend::new`, which selects the capture and encoder path once per host
+//! session; `WinBackend` then implements [`HostBackend`]. The backend owns thread-affine GPU,
+//! GDI, COM and audio objects and must be created and driven on the session media thread.
+//! Every display in the topology is addressed by its `display_id` / `track_id`; GDI encoders
+//! produce a single H.264 4:2:0 substream 0, while NVENC tracks may emit two Dual-NV12
+//! substreams.
+//!
+//! Diagnostics: `PRISMADESK_DRY_RUN_INPUT` suppresses real input, power, clipboard and audio
+//! side effects, and `PRISMADESK_HOST_BACKEND=nvenc | mf | software` forces the encoder path.
+//! `PRIVACY_BLANK_ACTIVE` is process-wide so a backend created while privacy blanking is active
+//! neither wakes the physical displays nor clears the privacy flag.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
@@ -53,14 +65,21 @@ use crate::decode::find_ffmpeg;
 /// never accidentally wake the blanked physical panels.
 static PRIVACY_BLANK_ACTIVE: AtomicBool = AtomicBool::new(false);
 
+/// Active screen capture path of a [`WinBackend`].
 enum Capture {
+    /// DXGI/WGC capture from `prismadesk-host`; used with the NVENC hardware encoder.
     Dxgi(Box<DxgiWgcCaptureBackend>),
+    /// Per-monitor GDI `BitBlt` capture; used with the Media Foundation or FFmpeg encoder.
     Gdi(GdiCapture),
 }
 
+/// Per-display encoder kept in the `WinBackend::tracks` map, keyed by `display_id`.
 enum Track {
+    /// NVENC hardware encoder used with the DXGI capture path.
     Nvenc(Box<dyn VideoEncoderBackend>),
+    /// External ffmpeg `libx264` process used when Media Foundation is unavailable.
     Ffmpeg(FfmpegEncoder),
+    /// Media Foundation H.264 transform, normally the system software encoder.
     Mf(MfEncoder),
 }
 
@@ -73,23 +92,46 @@ enum SoftwareEncoder {
     Ffmpeg,
 }
 
+/// Windows implementation of [`HostBackend`].
+///
+/// Created once per host session on the session media thread and never shared: it owns
+/// thread-affine GPU, GDI, COM and audio objects. Capture and encoding use the DXGI + NVENC
+/// path when a hardware encoder is usable, and otherwise fall back to per-monitor GDI capture
+/// with Media Foundation or FFmpeg encoding. Input, power, clipboard, audio and
+/// virtual-display commands are delegated to the `prismadesk-host` modules.
 pub struct WinBackend {
+    /// Active capture path, fixed at construction.
     capture: Capture,
+    /// GPU capability profile used to negotiate NVENC sessions.
     gpu: GpuCapabilityProfile,
     /// D3D11 device of the DXGI capture backend; only read on the media thread.
     d3d11_device: *mut c_void,
+    /// Current display topology; replaced by `apply_virtual_display`.
     topology: DisplayTopology,
+    /// Owns IDD virtual displays, privacy blanking and display-mapping reconciliation.
     virtual_display: VirtualDisplayController,
+    /// Software encoder selected at construction for the GDI capture path.
     software: SoftwareEncoder,
+    /// Encoders by `display_id`, created by `configure_track` and dropped by `close_track`.
     tracks: BTreeMap<u32, Track>,
+    /// Newest cursor update per `display_id` received alongside a captured frame.
     latest_cursor: BTreeMap<u32, CursorFastUpdate>,
+    /// Displays whose next encoded frame must be a keyframe.
     force_keyframe: BTreeSet<u32>,
+    /// Local mouse / keyboard injector, or a recorder when dry-run input is enabled.
     input: Win32InputInjector,
+    /// Local power / SAS command executor, in dry-run mode as set by `PowerManager::new`.
     power: PowerManager,
+    /// Local host clipboard bridge.
     clipboard: WinClipboardManager,
+    /// Audio loopback capturer; `None` when disabled or in dry-run mode.
     audio: Option<Box<dyn AudioCaptureBackend>>,
+    /// Whether audio capture is enabled for this session.
     audio_enabled: bool,
+    /// True when `PRISMADESK_DRY_RUN_INPUT` was set; checked before DXGI topology refreshes
+    /// after IDD changes so dry-run sessions do not poll the real desktop.
     _dry_run: bool,
+    /// Resolved ffmpeg executable path, used only by the FFmpeg software encoder.
     ffmpeg: Option<PathBuf>,
 }
 
@@ -99,6 +141,23 @@ pub struct WinBackend {
 unsafe impl Send for WinBackend {}
 
 impl WinBackend {
+    /// Creates the Windows backend and selects the capture / encode path.
+    ///
+    /// `ffmpeg` is the configured ffmpeg path or name and is resolved up front. Diagnostics:
+    /// `PRISMADESK_DRY_RUN_INPUT` records input events and disables audio capture, clipboard
+    /// writes and power execution, and `PRISMADESK_HOST_BACKEND=nvenc | mf | software` forces a
+    /// capture / encoder combination.
+    ///
+    /// Physical displays are woken from DPMS standby first unless host privacy blanking is
+    /// active. The DXGI + NVENC path is tried first (up to three attempts); if it is unavailable
+    /// or forced off, per-monitor GDI capture is used with the system Media Foundation encoder,
+    /// and with external ffmpeg only when Media Foundation is unavailable.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when no NVENC path is usable and neither Media Foundation nor a found
+    /// ffmpeg binary can encode, or when GDI capture cannot open the desktop or find any
+    /// display to capture.
     pub fn new(ffmpeg: &str) -> Result<Self, String> {
         let ffmpeg = find_ffmpeg(ffmpeg);
         // Diagnostics / testing: record input events instead of injecting them; force a capture /
@@ -195,6 +254,11 @@ impl WinBackend {
         })
     }
 
+    /// Looks up the descriptor of `display_id` in the current topology.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when no display with that id exists.
     fn display(&self, display_id: u32) -> Result<&DisplayDescriptor, String> {
         self.topology
             .displays
@@ -206,6 +270,11 @@ impl WinBackend {
 
 /// Wakes physical monitors from DPMS standby when an incoming remote session starts,
 /// UNLESS host privacy blanking is active.
+///
+/// Requests display and system availability from the calling thread via
+/// `SetThreadExecutionState` and injects a zero-delta mouse move. Returns without touching
+/// power state while `PRIVACY_BLANK_ACTIVE` is set, so reconnecting never wakes displays that
+/// a privacy curtain has blanked.
 fn wake_local_displays() {
     if PRIVACY_BLANK_ACTIVE.load(Ordering::Acquire) {
         return;
@@ -222,12 +291,18 @@ fn wake_local_displays() {
     const ES_DISPLAY_REQUIRED: u32 = 0x0000_0002;
     const ES_CONTINUOUS: u32 = 0x8000_0000;
     const MOUSEEVENTF_MOVE: u32 = 0x0001;
+    // SAFETY: both functions are plain Win32 calls with no pointers or handle ownership; the
+    // declared signatures match the platform ABI and the flags are valid execution-state bits.
     unsafe {
         let _ = SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED);
         mouse_event(MOUSEEVENTF_MOVE, 0, 0, 0, 0);
     }
 }
 
+/// Tries the DXGI + NVENC path up to three times, sleeping 250 ms between attempts.
+///
+/// The retry gives a display adapter woken from standby time to bring up DXGI capture and an
+/// NVENC session; returns the first success, or `None` once all three attempts have failed.
 fn try_nvenc_path_with_wake_retry() -> Option<(
     DxgiWgcCaptureBackend,
     GpuCapabilityProfile,
@@ -247,6 +322,11 @@ fn try_nvenc_path_with_wake_retry() -> Option<(
 
 /// Opens the DXGI capture backend and proves that NVENC really encodes on this GPU. Returns
 /// `None` when either step fails, in which case the caller falls back to the software path.
+///
+/// The GPU is described by the adapter name of the first display that mentions NVIDIA
+/// (falling back to the first display), enriched with probed NVENC driver capabilities. A
+/// trial `VisualLossless444` session is negotiated at the primary display size, 60 fps and
+/// 20_000 kbit/s, and the path is only accepted when the created encoder reports hardware.
 fn try_nvenc_path() -> Option<(
     DxgiWgcCaptureBackend,
     GpuCapabilityProfile,
@@ -300,10 +380,14 @@ fn try_nvenc_path() -> Option<(
     Some((dxgi, gpu, device, topology))
 }
 
-/// A client that cannot decode native 4:4:4 gets H.264 4:2:0. The capability flags only say
-/// whether a client takes 4:4:4, and a Windows client without ffmpeg cannot decode HEVC or AV1
-/// at all unless a store extension or a driver decoder is installed; H.264 is the one codec
-/// every Windows machine has a decoder for.
+/// Downgrades the negotiated codec when the peer cannot decode native HEVC / AV1 4:4:4.
+///
+/// A Windows client without ffmpeg cannot decode HEVC or AV1 at all unless a store
+/// extension or a driver decoder is installed; H.264 is the one codec every Windows machine
+/// has a decoder for. When the peer supports the Dual-NV12 shader and dual-NV12 mode is
+/// active, only the codec is switched to H.264 so 4:4:4 chroma reconstruction stays active;
+/// otherwise, when the peer lacks the Dual-NV12 shader, the stream falls back to plain
+/// H.264 4:2:0 (`chroma_format_idc = 1`, dual-NV12 disabled).
 fn baseline_codec(mut cfg: NvencSessionConfig, caps: &ClientCaps) -> NvencSessionConfig {
     if !caps.supports_hevc_444_hw && !caps.supports_av1_444_hw && cfg.codec != VideoCodec::H264 {
         if caps.supports_dual_nv12_shader && cfg.dual_nv12_mode {
@@ -325,10 +409,16 @@ fn baseline_codec(mut cfg: NvencSessionConfig, caps: &ClientCaps) -> NvencSessio
 }
 
 impl HostBackend for WinBackend {
+    /// Returns `true`: this backend supports full `ReconcileClientDisplays` requests and
+    /// records a display-mapping report for them.
     fn supports_display_reconciliation(&self) -> bool {
         true
     }
 
+    /// Returns the backend name shown on the connecting side.
+    ///
+    /// The NVENC path includes the GPU adapter name; the GDI path names the selected
+    /// software encoder.
     fn name(&self) -> String {
         match self.capture {
             Capture::Dxgi(_) => format!("{} (NVENC 硬件编码)", self.gpu.adapter_name),
@@ -339,10 +429,25 @@ impl HostBackend for WinBackend {
         }
     }
 
+    /// Returns a clone of the current display topology.
     fn topology(&self) -> DisplayTopology {
         self.topology.clone()
     }
 
+    /// Creates or reconfigures the encoder for `display_id`.
+    ///
+    /// `target_fps` is clamped to `15..=360` and `max_bitrate_kbps` to `1_000..=500_000`. On the
+    /// DXGI path the negotiated NVENC configuration passes through [`baseline_codec`] and is
+    /// applied to the existing encoder when one exists, otherwise a new hardware encoder is
+    /// created and must report itself as hardware. On the GDI path the surface is resized if
+    /// needed and a fresh Media Foundation or FFmpeg encoder is started for the display (its
+    /// first frame is an IDR), replacing any previous encoder.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `display_id` is unknown, when the hardware encoder cannot be
+    /// created or reconfigured, when Media Foundation rejects the stream parameters, or when
+    /// the FFmpeg encoder is selected but no ffmpeg binary was found.
     fn configure_track(
         &mut self,
         display_id: u32,
@@ -450,6 +555,8 @@ impl HostBackend for WinBackend {
         }
     }
 
+    /// Drops the encoder and any pending keyframe request for `display_id`, and releases its
+    /// GDI surface when the backend is on the GDI path.
     fn close_track(&mut self, display_id: u32) {
         self.tracks.remove(&display_id);
         self.force_keyframe.remove(&display_id);
@@ -458,6 +565,20 @@ impl HostBackend for WinBackend {
         }
     }
 
+    /// Captures the newest frame of `display_id` and encodes it.
+    ///
+    /// A pending keyframe request is consumed for this call. On the DXGI path capture waits up
+    /// to `timeout_ms`; a timeout with no new frame still moves any pending cursor update into
+    /// `latest_cursor` and returns an empty vector. Cursor updates attached to a captured frame
+    /// are buffered the same way. `host_encode_us` is the larger of the measured encode time
+    /// and the value reported by the encoder. On the GDI path a keyframe request is forwarded
+    /// to the Media Foundation encoder (restarting it if the transform refuses to force one) or
+    /// restarts the FFmpeg process.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the display has no encoder, capture times out with an error, or
+    /// the encoder rejects the frame.
     fn capture_and_encode(
         &mut self,
         display_id: u32,
@@ -524,6 +645,10 @@ impl HostBackend for WinBackend {
         }
     }
 
+    /// Takes the newest fast-path cursor update for `display_id`, if any.
+    ///
+    /// A cursor update buffered with a captured frame wins over the DXGI backend's own queue.
+    /// The GDI path has no cursor capture and always returns `None`.
     fn take_cursor(&mut self, display_id: u32) -> Option<CursorFastUpdate> {
         if let Some(cur) = self.latest_cursor.remove(&display_id) {
             return Some(cur);
@@ -534,10 +659,18 @@ impl HostBackend for WinBackend {
         }
     }
 
+    /// Schedules the next encoded frame of `display_id` to be a keyframe.
     fn force_keyframe(&mut self, display_id: u32) {
         self.force_keyframe.insert(display_id);
     }
 
+    /// Handles a peer loss report for `display_id`.
+    ///
+    /// Without a previous good frame (`last_good_frame_id == 0`) the next frame is forced to be
+    /// a keyframe. NVENC tracks ask the encoder to drop the damaged reference frames and fall
+    /// back to a forced keyframe when that fails; software encoders cannot drop a single
+    /// reference, so they force a keyframe instead (the next frame after an encoder restart is
+    /// an IDR).
     fn invalidate_reference(
         &mut self,
         display_id: u32,
@@ -564,6 +697,11 @@ impl HostBackend for WinBackend {
         }
     }
 
+    /// Injects a batch of remote input events into the local desktop session.
+    ///
+    /// # Errors
+    ///
+    /// Returns the injector error as a string (in dry-run mode the events are only recorded).
     fn inject_input(&mut self, events: &[InputEvent]) -> Result<(), String> {
         self.input
             .inject_batch(events)
@@ -571,14 +709,36 @@ impl HostBackend for WinBackend {
             .map_err(|e| e.to_string())
     }
 
+    /// Returns how many input events have been injected (or recorded in dry-run mode).
     fn injected_input_count(&self) -> u64 {
         self.input.injected_count()
     }
 
+    /// Executes a host power / SAS command against the local Windows session.
+    ///
+    /// # Errors
+    ///
+    /// Returns the `PowerManager` error as a string.
     fn execute_power(&mut self, cmd: HostPowerCommand) -> Result<(), String> {
         self.power.execute(cmd).map_err(|e| e.to_string())
     }
 
+    /// Applies a virtual-display, privacy-mode or client-display-topology command.
+    ///
+    /// Updates the process-wide privacy blank flag from the resulting topology. For
+    /// `ReconcileClientDisplays` on the DXGI path outside dry-run mode, the OS topology is
+    /// re-read with the IDD identities from the controller: up to ten attempts with 50 ms
+    /// pauses, discarding the pending mapping report on failure. The privacy flag and
+    /// seamless-sandbox markers are carried over into the refreshed topology, the pending
+    /// display-mapping entries are revalidated against it and it is committed to the virtual
+    /// display controller. On the GDI path the physical monitors are re-enumerated and merged
+    /// with any active virtual IDD displays without duplicating ids. The input mapper is
+    /// always updated to the new topology.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the command is rejected by the virtual display controller, or
+    /// when the OS topology does not stabilize within the retry window after IDD changes.
     fn apply_virtual_display(
         &mut self,
         cmd: VirtualDisplayCommand,
@@ -647,10 +807,16 @@ impl HostBackend for WinBackend {
         Ok(topo)
     }
 
+    /// Takes the report produced by the newest full-topology reconciliation, if any.
     fn take_display_mapping_report(&mut self) -> Option<DisplayMappingReport> {
         self.virtual_display.take_display_mapping_report()
     }
 
+    /// Reports privacy mode status as `(active, curtain_monitors, input_blocked, speakers_muted)`.
+    ///
+    /// The curtain count is the number of non-virtual physical displays while blanking is
+    /// active and zero otherwise; physical input is reported as blocked exactly when blanking
+    /// is active, and local speakers are never reported as muted here.
     fn privacy_mode_status(&self) -> Option<(bool, u32, bool, bool)> {
         let active = self.topology.privacy_blank_screen;
         let phys_count = self
@@ -662,12 +828,22 @@ impl HostBackend for WinBackend {
         Some((active, if active { phys_count } else { 0 }, active, false))
     }
 
+    /// Writes `payload` to the local host clipboard.
+    ///
+    /// # Errors
+    ///
+    /// Returns the clipboard manager error as a string.
     fn set_clipboard(&mut self, payload: ClipboardPayload) -> Result<(), String> {
         self.clipboard
             .write_payload(&payload)
             .map_err(|e| e.to_string())
     }
 
+    /// Reads the local host clipboard in `format`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the clipboard manager error as a string.
     fn get_clipboard(
         &mut self,
         format: ClipboardFormatKind,
@@ -677,6 +853,7 @@ impl HostBackend for WinBackend {
             .map_err(|e| e.to_string())
     }
 
+    /// Polls for a local clipboard change, returning `(sequence, formats, byte_len, payload)`.
     fn poll_clipboard_change(
         &mut self,
     ) -> Option<(u64, Vec<ClipboardFormatKind>, u64, ClipboardPayload)> {
@@ -684,6 +861,11 @@ impl HostBackend for WinBackend {
         Some((ch.sequence, ch.formats, ch.byte_len, ch.payload))
     }
 
+    /// Enables or disables host audio loopback capture.
+    ///
+    /// When enabled a fresh capturer is created with `sample_rate_hz` clamped to
+    /// `8_000..=96_000` and `channels` clamped to `1..=8`; when disabled the capturer is
+    /// dropped. This implementation has no failure path and always returns `Ok(())`.
     fn configure_audio(
         &mut self,
         enabled: bool,
@@ -706,6 +888,9 @@ impl HostBackend for WinBackend {
         Ok(())
     }
 
+    /// Polls the next captured audio packet, if audio is enabled and a packet is ready.
+    ///
+    /// Capture read errors are swallowed and reported as `None` for that call.
     fn poll_audio(&mut self) -> Option<AudioPacket> {
         if !self.audio_enabled {
             return None;
@@ -718,42 +903,71 @@ impl HostBackend for WinBackend {
 // Per-Monitor GDI Screen Capture (EnumDisplayMonitors + GetMonitorInfoW + EnumDisplaySettingsExW)
 // ---------------------------------------------------------------------------------------------
 
+/// Win32 `BITMAPINFOHEADER` layout passed to `CreateDIBSection`.
 #[repr(C)]
 struct BitmapInfoHeader {
+    /// Size of this header in bytes (`BITMAPINFOHEADER`).
     size: u32,
+    /// Bitmap width in pixels.
     width: i32,
+    /// Bitmap height in pixels; negative for a top-down DIB.
     height: i32,
+    /// Number of colour planes, always 1 for 32-bit DIBs.
     planes: u16,
+    /// Bits per pixel, 32 here (BGRA).
     bit_count: u16,
+    /// Compression format, `BI_RGB` for uncompressed pixels.
     compression: u32,
+    /// Image size for compressed formats; 0 for `BI_RGB`.
     size_image: u32,
+    /// Horizontal resolution in pixels per metre, 0 when unused.
     x_pels_per_meter: i32,
+    /// Vertical resolution in pixels per metre, 0 when unused.
     y_pels_per_meter: i32,
+    /// Number of palette entries used, 0 for true colour.
     clr_used: u32,
+    /// Number of palette entries required, 0 for true colour.
     clr_important: u32,
 }
 
+/// Win32 `BITMAPINFO` header plus one placeholder colour entry, as required by the layout.
 #[repr(C)]
 struct BitmapInfo {
+    /// Bitmap format description.
     header: BitmapInfoHeader,
+    /// Single palette entry; unused for 32-bit `BI_RGB` DIBs.
     colors: [u32; 1],
 }
 
+/// `GetSystemMetrics` index for the virtual screen's left edge.
 const SM_XVIRTUALSCREEN: i32 = 76;
+/// `GetSystemMetrics` index for the virtual screen's top edge.
 const SM_YVIRTUALSCREEN: i32 = 77;
+/// `GetSystemMetrics` index for the virtual screen's width.
 const SM_CXVIRTUALSCREEN: i32 = 78;
+/// `GetSystemMetrics` index for the virtual screen's height.
 const SM_CYVIRTUALSCREEN: i32 = 79;
+/// GDI raster operation copying source pixels directly to the destination (`SRCCOPY`).
 const SRCCOPY: u32 = 0x00CC_0020;
+/// GDI raster operation including layered windows (`CAPTUREBLT`).
 const CAPTUREBLT: u32 = 0x4000_0000;
+/// `OpenInputDesktop` access right requesting desktop switch permission.
 const DESKTOP_SWITCHDESKTOP: u32 = 0x0100;
+/// `OpenInputDesktop` and `OpenDesktop` generic-all access mask.
 const GENERIC_ALL: u32 = 0x1000_0000;
+/// `GetSystemMetrics` index telling whether the session is a Remote Desktop session.
 const SM_REMOTESESSION: i32 = 0x1000;
+/// `CreateDIBSection` compression value for uncompressed RGB data.
 const BI_RGB: u32 = 0;
+/// `CreateDIBSection` colour-use flag for direct RGB values.
 const DIB_RGB_COLORS: u32 = 0;
+/// `MONITORINFO::dwFlags` bit marking the primary monitor.
 const MONITORINFOF_PRIMARY_FLAG: u32 = 1;
 /// `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2`: capture and inject in physical pixels.
 const DPI_AWARENESS_PER_MONITOR_V2: isize = -4;
 
+// Win32 functions imported directly here so the GDI fallback does not depend on extra wrapper
+// modules; handles and desktop names are passed as raw pointer-sized values.
 #[link(name = "user32")]
 unsafe extern "system" {
     fn GetDC(hwnd: *mut c_void) -> *mut c_void;
@@ -792,18 +1006,40 @@ unsafe extern "system" {
     fn DeleteDC(hdc: *mut c_void) -> i32;
 }
 
+/// Owned off-screen 32-bit top-down DIB and memory DC backing one monitor's GDI capture.
+///
+/// Created and dropped only on the media thread. `mem_dc` has `bitmap` selected, and
+/// `previous` remembers the object to restore before the bitmap is deleted.
 struct GdiMonitorSurface {
+    /// Memory device context used for `BitBlt` and `CreateDIBSection`.
     mem_dc: *mut c_void,
+    /// DIB section handle created on `mem_dc`; deleted in `Drop`.
     bitmap: *mut c_void,
+    /// Object that was selected into `mem_dc` before `bitmap`; restored in `Drop`.
     previous: *mut c_void,
+    /// Pointer to the DIB pixel memory, `width * height * 4` bytes of top-down BGRA.
     bits: *mut u8,
+    /// Desktop x coordinate of the monitor's top-left corner (the `BitBlt` source x).
     origin_x: i32,
+    /// Desktop y coordinate of the monitor's top-left corner (the `BitBlt` source y).
     origin_y: i32,
+    /// Even surface width in pixels.
     width: i32,
+    /// Even surface height in pixels.
     height: i32,
 }
 
 impl GdiMonitorSurface {
+    /// Creates a top-down 32-bit `BI_RGB` DIB surface for a monitor at `(origin_x, origin_y)`.
+    ///
+    /// `width` and `height` are rounded down to even values because the H.264 4:2:0 encoders
+    /// need even dimensions; the negative DIB height requests top-down rows.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the rounded size is smaller than 2x2, or when
+    /// `CreateCompatibleDC` or `CreateDIBSection` fails. The memory DC is released if DIB
+    /// creation fails.
     fn new(
         screen_dc: *mut c_void,
         origin_x: i32,
@@ -816,6 +1052,10 @@ impl GdiMonitorSurface {
         if width < 2 || height < 2 {
             return Err(format!("无效显示器尺寸：{width}x{height}"));
         }
+        // SAFETY: `screen_dc` is a live desktop DC owned by the caller; all structures passed
+        // to GDI are fully initialised, returned handles are checked for null before use, and
+        // the created DC is cleaned up on every error path. The DIB memory stays mapped until
+        // the bitmap is deleted in `Drop`.
         unsafe {
             let mem_dc = CreateCompatibleDC(screen_dc);
             if mem_dc.is_null() {
@@ -861,6 +1101,9 @@ impl GdiMonitorSurface {
 
 impl Drop for GdiMonitorSurface {
     fn drop(&mut self) {
+        // SAFETY: restores the previous object first so the owned bitmap is not selected into
+        // the DC when it is deleted, then deletes the bitmap and the DC; all handles were
+        // created by this surface and are no longer used afterwards.
         unsafe {
             SelectObject(self.mem_dc, self.previous);
             DeleteObject(self.bitmap);
@@ -869,28 +1112,52 @@ impl Drop for GdiMonitorSurface {
     }
 }
 
+/// Raw per-monitor data collected by `EnumDisplayMonitors` before it becomes a
+/// `DisplayDescriptor`.
 #[derive(Clone)]
 struct RawEnumMonitor {
+    /// Device name from `MONITORINFOEXW::szDevice` (for example `\\.\DISPLAY1`), possibly empty.
     device_name: String,
+    /// Whether the monitor reports `MONITORINFOF_PRIMARY`.
     is_primary: bool,
+    /// Desktop x of the monitor's top-left corner, from the current DEVMODE when available.
     desktop_x: i32,
+    /// Desktop y of the monitor's top-left corner, from the current DEVMODE when available.
     desktop_y: i32,
+    /// Current mode pixel width rounded down to even, at least 16.
     width: u32,
+    /// Current mode pixel height rounded down to even, at least 16.
     height: u32,
+    /// Refresh rate in Hz clamped to `15..=360`, or 60 when the mode reports none.
     refresh_hz: u16,
+    /// DPI scale percentage derived from the mode width over the monitor rect width, clamped
+    /// to `100..=400`.
     dpi_scale_percent: u16,
 }
 
+/// Enumerates the display monitors currently attached to the desktop.
+///
+/// Each monitor's current mode is read with `EnumDisplaySettingsExW(ENUM_CURRENT_SETTINGS)`;
+/// when that fails or reports a size below 16 pixels, the `GetMonitorInfoW` rectangle is used
+/// instead with 60 Hz and 100 % scale. Monitors whose even-rounded size is below 16x16 are
+/// skipped. The result is sorted primary first, then top-to-bottom, left-to-right.
 fn enumerate_physical_gdi_monitors() -> Vec<RawEnumMonitor> {
+    // SAFETY: the callback matches the `MONITORENUMPROC` ABI and is only invoked
+    // synchronously by `EnumDisplayMonitors` below while `lparam` points to the live `Vec`.
     unsafe extern "system" fn enum_monitor_cb(
         hmon: HMONITOR,
         _hdc: HDC,
         _lprect: *mut RECT,
         lparam: LPARAM,
     ) -> BOOL {
+        // SAFETY: `lparam` is the `&mut Vec<RawEnumMonitor>` passed below; it outlives the
+        // synchronous enumeration and the callback is not called concurrently.
         let out = unsafe { &mut *(lparam.0 as *mut Vec<RawEnumMonitor>) };
         let mut mi_ex = MONITORINFOEXW::default();
         mi_ex.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+        // SAFETY: `hmon` is a valid monitor handle supplied by Windows and `mi_ex` has its
+        // `cbSize` set; the cast to `*mut MONITORINFO` is valid because `MONITORINFOEXW`
+        // starts with `MONITORINFO`, and the structure stays alive for the call.
         let ok = unsafe {
             GetMonitorInfoW(
                 hmon,
@@ -916,6 +1183,8 @@ fn enumerate_physical_gdi_monitors() -> Vec<RawEnumMonitor> {
             dmSize: std::mem::size_of::<DEVMODEW>() as u16,
             ..Default::default()
         };
+        // SAFETY: `mi_ex.szDevice` is the NUL-terminated UTF-16 device name of this monitor
+        // and `devmode` has `dmSize` initialised; the call fills `devmode` for the current mode.
         let has_mode = unsafe {
             EnumDisplaySettingsExW(
                 PCWSTR(mi_ex.szDevice.as_ptr()),
@@ -928,6 +1197,8 @@ fn enumerate_physical_gdi_monitors() -> Vec<RawEnumMonitor> {
 
         let (desktop_x, desktop_y, raw_w, raw_h, refresh_hz, dpi_scale_percent) =
             if has_mode && devmode.dmPelsWidth >= 16 && devmode.dmPelsHeight >= 16 {
+                // SAFETY: `has_mode` is true, so `EnumDisplaySettingsExW` filled `devmode`
+                // for the current display mode and the anonymous union holds the position.
                 let pos = unsafe { devmode.Anonymous1.Anonymous2.dmPosition };
                 let hz = if devmode.dmDisplayFrequency > 1 {
                     devmode.dmDisplayFrequency.clamp(15, 360) as u16
@@ -972,6 +1243,9 @@ fn enumerate_physical_gdi_monitors() -> Vec<RawEnumMonitor> {
     }
 
     let mut monitors: Vec<RawEnumMonitor> = Vec::new();
+    // SAFETY: `EnumDisplayMonitors` invokes the callback synchronously on this thread while
+    // `monitors` stays alive and exclusively borrowed; the callback is an `extern "system"` fn
+    // with the expected signature.
     unsafe {
         let _ = EnumDisplayMonitors(
             None,
@@ -987,9 +1261,13 @@ fn enumerate_physical_gdi_monitors() -> Vec<RawEnumMonitor> {
 
 /// Captures each physical monitor individually into its own top-down BGRA DIB surface.
 struct GdiCapture {
+    /// Adapter / encoder description recorded in every `DisplayDescriptor`.
     adapter_name: String,
+    /// Desktop DC from `GetDC(null)`, re-obtained after desktop switches and released in `Drop`.
     screen_dc: *mut c_void,
+    /// Cached display descriptors from the last `refresh_displays` call.
     displays: Vec<DisplayDescriptor>,
+    /// One DIB surface per `display_id`; created lazily by `capture_display` if missing.
     surfaces: BTreeMap<u32, GdiMonitorSurface>,
 }
 
@@ -997,7 +1275,19 @@ struct GdiCapture {
 unsafe impl Send for GdiCapture {}
 
 impl GdiCapture {
+    /// Creates the desktop DC and captures the initial display layout and surfaces.
+    ///
+    /// The process is made per-monitor DPI aware (v2) so capture and coordinate mapping use
+    /// physical pixels.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `GetDC` fails, when no display is present or the session has no
+    /// captureable desktop, or when a monitor surface cannot be created.
     fn new(adapter_name: &str) -> Result<Self, String> {
+        // SAFETY: `SetProcessDpiAwarenessContext` and `GetDC(null)` are plain Win32 calls; the
+        // returned DC is null-checked and stored in `this` whose `Drop` releases it. On the
+        // early error path below the DC is released before being nulled.
         unsafe {
             let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_PER_MONITOR_V2);
             let screen_dc = GetDC(ptr::null_mut());
@@ -1033,6 +1323,10 @@ impl GdiCapture {
     /// `dmDisplayFrequency` refresh rate (`EnumDisplayMonitors` + `GetMonitorInfoW` +
     /// `EnumDisplaySettingsExW(ENUM_CURRENT_SETTINGS)`), falling back to virtual-screen metrics
     /// only if no physical monitor handle is returned.
+    ///
+    /// Display ids are the enumeration indices; an empty device name becomes a numbered label,
+    /// and the first display is forced primary if none is flagged. Cached `displays` are
+    /// replaced with the new list.
     fn refresh_displays(&mut self) -> DisplayTopology {
         let enumerated = enumerate_physical_gdi_monitors();
         let mut displays = Vec::new();
@@ -1062,6 +1356,7 @@ impl GdiCapture {
                 });
             }
         } else {
+            // SAFETY: `GetSystemMetrics` takes only integer indices and returns plain values.
             unsafe {
                 let origin_x = GetSystemMetrics(SM_XVIRTUALSCREEN);
                 let origin_y = GetSystemMetrics(SM_YVIRTUALSCREEN);
@@ -1098,6 +1393,7 @@ impl GdiCapture {
         }
     }
 
+    /// Returns a clone of the cached display list with the current privacy blank flag.
     fn topology(&self) -> DisplayTopology {
         DisplayTopology {
             displays: self.displays.clone(),
@@ -1105,6 +1401,14 @@ impl GdiCapture {
         }
     }
 
+    /// Ensures the surface for `display_id` exists with the given even-rounded size and origin.
+    ///
+    /// An existing surface of the same size is reused and only its desktop origin is updated;
+    /// otherwise a new surface is created and replaces the old one.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the new DIB surface cannot be created.
     fn ensure_surface(
         &mut self,
         display_id: u32,
@@ -1127,10 +1431,25 @@ impl GdiCapture {
         Ok(())
     }
 
+    /// Drops the surface of `display_id`, releasing its GDI objects.
     fn remove_surface(&mut self, display_id: u32) {
         self.surfaces.remove(&display_id);
     }
 
+    /// Copies the desktop region of `display_id` into its DIB surface.
+    ///
+    /// Returns the raw BGRA pixels as a top-down slice of `width * height * 4` bytes. The
+    /// surface is created on demand from the cached display list if it is missing. The copy is
+    /// a `BitBlt` with `SRCCOPY | CAPTUREBLT`. When the first attempt fails, the calling thread
+    /// is switched to the current input desktop and `screen_dc` is re-obtained once before
+    /// retrying, covering desktop transitions such as UAC prompts, lock/unlock and `tscon`
+    /// console reattach.
+    ///
+    /// # Errors
+    ///
+    /// Returns a Chinese user-visible error when no surface exists for `display_id` or when
+    /// capture still fails after the desktop rebind (for example a disconnected RDP session,
+    /// a UAC prompt or the lock screen leaves no accessible desktop).
     fn capture_display(&mut self, display_id: u32) -> Result<&[u8], String> {
         if !self.surfaces.contains_key(&display_id) {
             if let Some(d) = self
@@ -1159,6 +1478,8 @@ impl GdiCapture {
             surface.mem_dc,
         );
 
+        // SAFETY: `mem_dc`, `self.screen_dc` and the destination DIB are live GDI objects; the
+        // destination rectangle lies inside the DIB sized by `ensure_surface`.
         let mut ok = unsafe {
             BitBlt(
                 mem_dc,
@@ -1175,6 +1496,9 @@ impl GdiCapture {
         if ok == 0 {
             // Re-bind the active input desktop and refresh `screen_dc` in case a desktop transition
             // (UAC, lock/unlock, or `tscon` console reattach) invalidated the cached HDC.
+            // SAFETY: the desktop handle returned by `OpenInputDesktop` is null-checked before
+            // use, closed immediately after the thread is attached, and the cached DC is
+            // released before being replaced with a fresh null-checked `GetDC`.
             unsafe {
                 let desk = OpenInputDesktop(0, 0, GENERIC_ALL | DESKTOP_SWITCHDESKTOP);
                 if desk.is_null() {
@@ -1218,8 +1542,11 @@ impl GdiCapture {
 
 impl Drop for GdiCapture {
     fn drop(&mut self) {
+        // Release surfaces first so their memory DCs and bitmaps are gone before the desktop DC.
         self.surfaces.clear();
         if !self.screen_dc.is_null() {
+            // SAFETY: `screen_dc` was obtained from `GetDC(null)` (a null HWND) and has not
+            // been released yet because nulling it always accompanies `ReleaseDC`.
             unsafe {
                 ReleaseDC(ptr::null_mut(), self.screen_dc);
             }
@@ -1232,19 +1559,45 @@ impl Drop for GdiCapture {
 // ---------------------------------------------------------------------------------------------
 
 /// Raw BGRA frames in, Annex-B H.264 access units out.
+///
+/// Runs an external ffmpeg process with `libx264` (ultrafast, zero latency, no B-frames). A
+/// reader thread drains its stdout through an `AccessUnitSplitter` and sends completed
+/// access units together with their keyframe flag over a channel; `encode` drains that
+/// channel without blocking and assigns `frame_id`s in output order.
 struct FfmpegEncoder {
+    /// Path of the resolved ffmpeg executable, kept to restart the process.
     ffmpeg: PathBuf,
+    /// The ffmpeg child process; killed and reaped in `shutdown` if it does not exit alone.
     child: Child,
+    /// Pipe to ffmpeg's stdin, which receives raw BGRA frames.
     stdin: ChildStdin,
+    /// Completed access units `(Annex-B bitstream, is_keyframe)` from the reader thread.
     frames: std_mpsc::Receiver<(Bytes, bool)>,
+    /// Frame width in pixels.
     width: u32,
+    /// Frame height in pixels.
     height: u32,
+    /// Frame rate in frames per second, clamped to `15..=360` when spawned.
     fps: u16,
+    /// Target bitrate in kbit/s, clamped to `500..=500_000` when spawned.
     kbps: u32,
+    /// Frame id assigned to the next access unit taken from `frames`.
     next_frame_id: u32,
 }
 
 impl FfmpegEncoder {
+    /// Spawns ffmpeg encoding raw BGRA from stdin to Annex-B H.264 on stdout.
+    ///
+    /// `fps` is clamped to `15..=360` and `kbps` to `500..=500_000`. The GOP and minimum
+    /// keyframe interval are both one second (`fps`), scenecut is disabled, and SPS/PPS are
+    /// repeated on every IDR so a decoder can join at any keyframe. A named reader thread
+    /// (`prisma-x264-reader`) splits stdout into access units using an `AccessUnitSplitter`.
+    /// ffmpeg's stderr is inherited by the host process.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the ffmpeg process cannot be started or the reader thread cannot
+    /// be spawned.
     fn spawn(
         ffmpeg: PathBuf,
         width: u32,
@@ -1346,6 +1699,11 @@ impl FfmpegEncoder {
         })
     }
 
+    /// Restarts the ffmpeg process so the next frame is an IDR, keeping the frame id counter.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the replacement process cannot be started.
     fn restart(&mut self) -> Result<(), String> {
         self.shutdown();
         let fresh = Self::spawn(
@@ -1362,6 +1720,16 @@ impl FfmpegEncoder {
     }
 
     /// Feeds one BGRA frame and returns every access unit that became complete.
+    ///
+    /// Writes the whole frame to ffmpeg's stdin (blocking until the pipe accepts it), then
+    /// drains the reader channel without blocking. Each returned frame uses substream 0,
+    /// H.264 4:2:0, a wrapping `frame_id`, and the elapsed write time as `host_encode_us`.
+    /// Because output is read asynchronously, a frame may be returned a call or more after it
+    /// was written.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when writing to ffmpeg's stdin fails (the process has exited).
     fn encode(&mut self, pixels: &[u8]) -> Result<Vec<EncodedFrame>, String> {
         let started = Instant::now();
         self.stdin
@@ -1384,8 +1752,12 @@ impl FfmpegEncoder {
         Ok(out)
     }
 
+    /// Flushes pending input and stops the ffmpeg process.
+    ///
+    /// Waits up to 300 ms (polling every 10 ms) for ffmpeg to exit on its own, then kills and
+    /// reaps it. Safe to call from `Drop` and before a restart.
     fn shutdown(&mut self) {
-        // Closing stdin lets FFmpeg finish and exit; kill only if it does not.
+        // Give ffmpeg a short chance to exit after the last input; kill it if it does not.
         let _ = self.stdin.flush();
         let deadline = Instant::now() + Duration::from_millis(300);
         loop {
@@ -1403,6 +1775,7 @@ impl FfmpegEncoder {
 }
 
 impl Drop for FfmpegEncoder {
+    /// Stops the ffmpeg child process.
     fn drop(&mut self) {
         self.shutdown();
     }
@@ -1412,6 +1785,8 @@ impl Drop for FfmpegEncoder {
 mod tests {
     use super::*;
 
+    /// Checks monitor enumeration geometry and Hz, and that `wake_local_displays` keeps
+    /// `PRIVACY_BLANK_ACTIVE` set while privacy blanking is active.
     #[test]
     fn gdi_enumerates_physical_monitors_with_native_resolution_and_refresh_rate() {
         let monitors = enumerate_physical_gdi_monitors();

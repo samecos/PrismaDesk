@@ -1,0 +1,326 @@
+// Offline tests for the user-mode parts of the PrismaDesk IDD driver.
+//
+// With no arguments main runs the frame pump tests (FramePump.h) and the control pipe protocol
+// and server tests (ControlPipe.cpp). A mode argument runs RenderDevice tests instead:
+// "--gpu" checks device sharing and retirement, while "--independent" and "--pooled" measure
+// process and GPU memory for four outputs in a fresh process. The suite compiles
+// ControlPipe.cpp directly and replaces PrismaIddLog with a test logger, so nothing requires
+// an installed driver, WDF, display topology changes or desktop capture.
+
+#include "ControlPipe.h"
+#include "Log.h"
+#include "RenderDevice.h"
+#include <psapi.h>
+
+#include <algorithm>
+#include <array>
+#include <cstdio>
+#include <cstdlib>
+#include <thread>
+
+using namespace PrismaDeskIdd;
+using Microsoft::WRL::ComPtr;
+
+/// Test replacement for PrismaIddLog that keeps test output out of the installed driver's log.
+///
+/// Prints one line to stderr for each call so logging from the code under test is visible;
+/// the tests report their own failures with Check.
+void PrismaIddLog(const char* format, ...) { std::fprintf(stderr, "unexpected log: %s\n", format); }
+
+/// Fails the test process when ok is false.
+///
+/// Reports the caller's description and the current thread's last Win32 error to stderr,
+/// then exits with status 1.
+static void Check(bool ok, const char* what)
+{
+    if (!ok)
+    {
+        std::fprintf(stderr, "FAIL: %s (last error %lu)\n", what, GetLastError());
+        std::exit(1);
+    }
+}
+
+/// Verifies PumpFrames around the new-frame event and the frame counters.
+///
+/// Covers the initial idle wait with no timer-driven retries, 1000 synthetic handoffs that
+/// complete one frame each (printing latency percentiles), stop winning when signalled
+/// together with a frame event, a busy chain draining its in-flight frame before stopping,
+/// and acquire versus finish failures in the FrameStats snapshot.
+static void TestPump()
+{
+    HANDLE stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    HANDLE ready = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    HANDLE done = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    Check(stop && ready && done, "create events");
+    FrameStats stats;
+    std::atomic<bool> stopping{false};
+    std::atomic<unsigned> calls{0};
+    std::atomic<bool> queued{false};
+    std::atomic<std::uint64_t> completedAt{0};
+    std::thread worker([&] {
+        HRESULT hr = PumpFrames(stop, ready, stopping, stats,
+            [&] { ++calls; return queued.exchange(false) ? S_OK : E_PENDING; },
+            [&] { completedAt.store(FrameClock()); SetEvent(done); return S_OK; });
+        Check(hr == S_OK, "idle stop");
+    });
+    // Wait for the worker thread to enter its first wait.
+    for (int i = 0; i < 2000 && !stats.waits.load(); ++i)
+    {
+        Sleep(1);
+    }
+    Check(stats.waits.load() == 1, "initial acquisition");
+    // Run the former idle timeout alongside the production loop on the same clock.
+    HANDLE events[] = {ready, stop};
+    unsigned retries = 0;
+    const auto start = GetTickCount64();
+    while (GetTickCount64() - start < 1000)
+    {
+        Check(WaitForMultipleObjects(2, events, FALSE, 16) == WAIT_TIMEOUT, "old wait timeout");
+        ++retries;
+    }
+    Check(calls.load() == 1, "no timer retries while idle");
+    std::printf("Idle retries in %llu ms: 16ms timer=%u, event loop=%u\n",
+                GetTickCount64() - start, retries, calls.load() - 1);
+
+    std::vector<std::uint64_t> latency;
+    for (unsigned i = 0; i < 1000; ++i)
+    {
+        const auto signal = FrameClock();
+        queued.store(true);
+        SetEvent(ready);
+        Check(WaitForSingleObject(done, 2000) == WAIT_OBJECT_0, "frame completed after signal");
+        latency.push_back(completedAt.load() - signal);
+    }
+    stopping.store(true);
+    SetEvent(stop);
+    worker.join();
+    Check(stats.Snapshot().frames == latency.size(), "one finish per success");
+    std::sort(latency.begin(), latency.end());
+    LARGE_INTEGER frequency;
+    QueryPerformanceFrequency(&frequency);
+    std::printf("Synthetic handoff, 1000 samples (us): p50=%.2f p95=%.2f p99=%.2f\n",
+                latency[499] * 1e6 / frequency.QuadPart, latency[949] * 1e6 / frequency.QuadPart,
+                latency[989] * 1e6 / frequency.QuadPart);
+
+    stopping.store(false);
+    SetEvent(ready);
+    FrameStats race;
+    Check(PumpFrames(stop, ready, stopping, race, [] { return E_PENDING; }, [] { return E_FAIL; }) == S_OK &&
+          race.Snapshot().waits == 1, "simultaneously signaled stop wins");
+    // Clear both events so the next case stops only through the stopping flag.
+    ResetEvent(stop);
+    ResetEvent(ready);
+    unsigned count = 0;
+    Check(PumpFrames(stop, ready, stopping, race,
+        [&] { if (++count == 10000) stopping.store(true); return S_OK; },
+        [] { return S_OK; }) == S_OK && race.Snapshot().frames == 10000, "busy stop finishes in-flight frame");
+    stopping.store(false);
+    Check(PumpFrames(stop, ready, stopping, race, [] { return E_FAIL; }, [] { return E_ABORT; }) == E_FAIL,
+          "acquire failure");
+    Check(PumpFrames(stop, ready, stopping, race, [] { return S_OK; }, [] { return E_ABORT; }) == E_ABORT &&
+          race.Snapshot().frames == 10000, "finish failure not counted");
+    CloseHandle(stop);
+    CloseHandle(ready);
+    CloseHandle(done);
+}
+
+/// Verifies JSON command parsing and ControlPipeServer connection handling.
+///
+/// Checks that `stats` rejects a missing or negative display_id, then starts a server on a
+/// process-unique pipe and performs 25 sequential one-request connections, each confirming
+/// that the response echoes request_id, op and the frame counters. The last iteration stops
+/// the server with the client connection still open; the test then restarts it and stops it
+/// while a connect is pending.
+static void TestControlPipe()
+{
+    ControlCommand cmd;
+    Check(!ParseControlLine(R"({"op":"stats"})", cmd), "stats needs an id");
+    Check(!ParseControlLine(R"({"op":"stats","display_id":-1})", cmd), "reject negative id");
+    const auto name = LR"(\\.\pipe\PrismaDeskIddTests-)" + std::to_wstring(GetCurrentProcessId());
+    ControlPipeServer server(name);
+    FrameStats stats;
+    // Record one reused assignment, one completed frame and one failure to observe in stats.
+    stats.Assigned(true);
+    stats.Completed(0);
+    stats.Failed(E_FAIL);
+    // Handler checks the parsed command fields and returns the snapshot prepared above.
+    auto handler = [&](const ControlCommand& command)
+    {
+        Check(command.kind == ControlCommand::Kind::Stats && command.display_id == 51, "parse stats");
+        ControlResponse reply;
+        reply.ok = true;
+        reply.stats = stats.Snapshot();
+        return reply;
+    };
+    Check(server.Start(handler), "pipe start");
+    Sleep(350); // idle longer than three former connect timeouts
+    // Reconnect for every request, as one-command clients do, while the server stays up.
+    for (int i = 0; i < 25; ++i)
+    {
+        HANDLE client = INVALID_HANDLE_VALUE;
+        for (int n = 0; n < 200 && client == INVALID_HANDLE_VALUE; ++n)
+        {
+            client = CreateFileW(name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+            if (client == INVALID_HANDLE_VALUE) Sleep(5);
+        }
+        Check(client != INVALID_HANDLE_VALUE, "test pipe open");
+        const std::string request = "{\"op\":\"stats\",\"display_id\":51,\"request_id\":987}\n";
+        DWORD bytes = 0;
+        Check(WriteFile(client, request.data(), static_cast<DWORD>(request.size()), &bytes, nullptr) &&
+              bytes == request.size(), "stats request");
+        char buf[2048];
+        Check(ReadFile(client, buf, sizeof(buf), &bytes, nullptr) && bytes > 0, "stats response");
+        const std::string response(buf, bytes);
+        for (auto field : {"\"request_id\":987", "\"op\":\"stats\"", "\"frames\":1", "\"failures\":1",
+                           "\"device_reuses\":1", "\"ok\":true", "}}\n"})
+        {
+            Check(response.find(field) != std::string::npos, field);
+        }
+        if (i == 24) server.Stop(); // pending read
+        CloseHandle(client);
+    }
+    // Restart and stop with no client connected so shutdown covers a pending connect.
+    Check(server.Start(handler), "pipe restart");
+    Sleep(50);
+    server.Stop(); // pending connect
+    std::puts("Pipe: 25 reconnects, stats, stop and restart passed");
+}
+
+/// Creates four RenderDevice handles either independently or through RenderDevicePool.
+///
+/// When share is true every Acquire must reuse the same pooled device; otherwise each entry
+/// is a distinct initialized D3D11 device. Fails the test on any creation error or when the
+/// expected sharing state is not observed.
+static auto CreateFour(LUID luid, bool share)
+{
+    std::array<std::shared_ptr<RenderDevice>, 4> live;
+    RenderDevicePool pool;
+    for (auto& monitor : live)
+    {
+        if (share)
+        {
+            bool reused;
+            Check(SUCCEEDED(pool.Acquire(luid, monitor, reused)), "pooled device");
+        }
+        else
+        {
+            monitor = std::make_shared<RenderDevice>(luid);
+            Check(SUCCEEDED(monitor->Init()), "independent device");
+        }
+    }
+    Check((live.front() == live.back()) == share, "expected device count");
+    return live;
+}
+
+/// Returns the process's private memory usage in MiB from GetProcessMemoryInfo.
+///
+/// Fails the test when the query fails.
+static double PrivateMiB()
+{
+    PROCESS_MEMORY_COUNTERS_EX memory{};
+    Check(GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&memory),
+                               sizeof(memory)) != FALSE, "process memory");
+    return memory.PrivateUsage / 1048576.0;
+}
+
+/// Exercises RenderDevicePool sharing and measures device memory or creation time.
+///
+/// Uses the first adapter returned by IDXGIFactory1::EnumAdapters1. In "--independent" or
+/// "--pooled" mode it creates four devices of that kind, measures the process private-memory
+/// and DXGI local-memory deltas after a short sleep, prints them and returns. In any other
+/// mode (for example "--gpu") it verifies that eight concurrent Acquire calls on one LUID
+/// reuse a single device, that another LUID gets another device, that a retired device is
+/// replaced, and that the pool retains no strong reference, then prints median init times
+/// for four outputs, shared versus independent.
+static void TestDevices(const std::string& mode)
+{
+    ComPtr<IDXGIFactory1> factory;
+    Check(SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))), "DXGI factory");
+    ComPtr<IDXGIAdapter1> adapter;
+    DXGI_ADAPTER_DESC1 desc{};
+    Check(SUCCEEDED(factory->EnumAdapters1(0, &adapter)) && SUCCEEDED(adapter->GetDesc1(&desc)), "DXGI adapter");
+    if (mode == "--independent" || mode == "--pooled")
+    {
+        // Run each case in a fresh process. Measure device overhead only, without
+        // desktop images, IddCx swap chains or encoder buffers.
+        ComPtr<IDXGIAdapter3> ext;
+        Check(SUCCEEDED(adapter.As(&ext)), "DXGI 1.4 adapter");
+        auto localMiB = [&] {
+            DXGI_QUERY_VIDEO_MEMORY_INFO info{};
+            Check(SUCCEEDED(ext->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info)), "local GPU memory");
+            return info.CurrentUsage / 1048576.0;
+        };
+        const double localBefore = localMiB();
+        const double privateBefore = PrivateMiB();
+        auto live = CreateFour(desc.AdapterLuid, mode == "--pooled");
+        Sleep(70);
+        std::printf("%s %zu outputs: private=%.3f MiB, GPU local=%.3f MiB\n",
+                    mode.c_str(), live.size(), PrivateMiB() - privateBefore, localMiB() - localBefore);
+        return;
+    }
+    RenderDevicePool pool;
+    std::shared_ptr<RenderDevice> base;
+    bool reused;
+    Check(SUCCEEDED(pool.Acquire(desc.AdapterLuid, base, reused)) && !reused, "device create");
+    // Concurrent users on the same adapter LUID must all receive the same pooled device.
+    std::vector<std::thread> workers;
+    for (int i = 0; i < 8; ++i)
+    {
+        workers.emplace_back([&] {
+            bool hit;
+            std::shared_ptr<RenderDevice> next;
+            Check(SUCCEEDED(pool.Acquire(desc.AdapterLuid, next, hit)) && hit && next == base, "same GPU reuse");
+        });
+    }
+    for (auto& worker : workers) worker.join();
+    // A different adapter LUID must never reuse the existing device.
+    LUID other = desc.AdapterLuid;
+    other.HighPart ^= 1;
+    std::shared_ptr<RenderDevice> next;
+    pool.Acquire(other, next, reused);
+    Check(!reused && next != base, "different LUID");
+    // Marking the shared device retired forces the next Acquire to build a replacement.
+    base->retired.store(true);
+    Check(SUCCEEDED(pool.Acquire(desc.AdapterLuid, next, reused)) && !reused && next != base, "replace retired device");
+    std::weak_ptr<RenderDevice> weak = next;
+    next.reset();
+    Check(weak.expired(), "no idle device held");
+    std::printf("D3D11 vendor=0x%04x: 8 concurrent users reused one device, retirement passed\n", desc.VendorId);
+
+    // Alternate creation order on a warmed-up GPU. Keep all four references alive
+    // through the measurement, just like four simultaneous monitor assignments.
+    base.reset();
+    LARGE_INTEGER frequency;
+    QueryPerformanceFrequency(&frequency);
+    std::array<std::uint64_t, 7> independent{}, pooled{};
+    for (size_t i = 0; i < pooled.size(); ++i)
+    {
+        for (bool share : {i % 2 == 0, i % 2 != 0})
+        {
+            const auto start = FrameClock();
+            const auto live = CreateFour(desc.AdapterLuid, share);
+            (share ? pooled : independent)[i] = FrameClock() - start;
+        }
+    }
+    std::sort(independent.begin(), independent.end());
+    std::sort(pooled.begin(), pooled.end());
+    std::printf("D3D11 init for 4 outputs, median of 7 (ms): independent=%.2f, pooled=%.2f\n",
+                independent[3] * 1000.0 / frequency.QuadPart, pooled[3] * 1000.0 / frequency.QuadPart);
+}
+
+/// Runs the default pump and control pipe tests, or one RenderDevice test mode.
+///
+/// With no arguments it runs TestPump then TestControlPipe. Otherwise argv[1] is passed to
+/// TestDevices ("--gpu", "--independent" or "--pooled").
+int main(int argc, char** argv)
+{
+    if (argc == 1)
+    {
+        TestPump();
+        TestControlPipe();
+    }
+    else
+    {
+        TestDevices(argv[1]);
+    }
+}

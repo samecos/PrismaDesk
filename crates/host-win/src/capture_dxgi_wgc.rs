@@ -1,6 +1,14 @@
-//! Zero-copy DXGI Desktop Duplication, WGC Seamless Window capture, multi-monitor enumeration,
-//! decoupled Hardware Cursor extraction with `crc32fast` shape caching, and cross-platform
-//! synthetic 4K subpixel test-pattern capture backend.
+//! Frame capture backends for the Windows host: zero-copy DXGI Desktop Duplication, WGC
+//! seamless-window target configuration, multi-monitor enumeration, decoupled hardware-cursor
+//! extraction with `crc32fast` shape caching, and a synthetic subpixel test-pattern backend.
+//!
+//! The capture thread owns a [`FrameCaptureBackend`] and polls it per track; frames expose either
+//! a borrowed GPU texture pointer (`CapturedPixelSource::GpuD3d11Texture`) or a CPU BGRA buffer.
+//! On Windows each real or IDD virtual display is identified by its monitor ContainerId and
+//! adapter LUID rather than by DXGI output ordinal, and a PrismaDesk virtual display that cannot
+//! be resolved to a validated identity is refused instead of being exposed under an ordinal id.
+//!
+//! [`capture_next_frame`]: FrameCaptureBackend::capture_next_frame
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -11,16 +19,22 @@ use prismadesk_proto::{
 };
 use thiserror::Error;
 
+/// Errors returned by a capture backend or by display identity parsing.
 #[derive(Debug, Error)]
 pub enum CaptureError {
+    /// Adapter/device creation or backend initialization failed; carries the underlying message.
     #[error("DXGI / WGC initialization failed: {0}")]
     InitFailed(String),
+    /// The requested target has no matching DXGI output or window; carries the requested target.
     #[error("capture target not found: {0:?}")]
     TargetNotFound(CaptureTarget),
+    /// The output duplication was invalidated by a mode change or desktop switch and must be
+    /// re-acquired. The Windows backend normally re-binds internally instead of returning this.
     #[error(
         "DXGI output duplication lost (mode change or UAC desktop switch); re-acquire required"
     )]
     AccessLost,
+    /// Win32 or COM call failure or an unresolved display identity; carries the formatted message.
     #[error("Win32 / COM error: {0}")]
     Platform(String),
 }
@@ -28,13 +42,21 @@ pub enum CaptureError {
 /// Logical capture source: either a full monitor (physical or IDD virtual) or a single Seamless App HWND.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CaptureTarget {
+    /// Captures a whole monitor. `display_id` is the stable logical id derived from the monitor
+    /// ContainerId, or a DXGI ordinal only for physical outputs without a usable container id.
     DesktopDisplay { display_id: u32 },
+    /// Captures one Seamless App window. `hwnd` is the raw window handle value and
+    /// `borderless_win11` requests suppressing the Windows 11 capture border.
     SeamlessWindow { hwnd: u64, borderless_win11: bool },
 }
 
-/// Decodes the canonical `GUID::to_u128()` value produced by the IDD driver's
-/// `GenerateContainerId`. The final two reserved bytes must remain zero so an unrelated GUID
-/// with a similar prefix cannot be mistaken for a PrismaDesk logical display identity.
+/// Decodes a logical display id from the canonical `GUID::to_u128()` value produced by the IDD
+/// driver's `GenerateContainerId`.
+///
+/// The upper bytes must spell the ASCII prefix `PRISMADESK` and the lowest 16 reserved bits must
+/// be zero, so an unrelated GUID with a similar prefix cannot be mistaken for a PrismaDesk
+/// display. Returns `None` for any other value; otherwise returns the 32-bit display id stored
+/// in bits 16..48.
 pub const fn prismadesk_display_id_from_container_id(container_id: u128) -> Option<u32> {
     if (container_id >> 96) as u32 != 0x5052_4953
         || ((container_id >> 80) as u16) != 0x4D41
@@ -49,7 +71,11 @@ pub const fn prismadesk_display_id_from_container_id(container_id: u128) -> Opti
 }
 
 /// Parses the canonical 8-4-4-4-12 GUID text returned in `ControlResponse.container_id`.
-/// Returns both the canonical numeric GUID and the logical driver display id.
+///
+/// Accepts upper- or lower-case hex and returns both the canonical numeric GUID and the logical
+/// driver display id decoded by [`prismadesk_display_id_from_container_id`]. Returns `None` if
+/// the text is not exactly 36 characters with hyphens at positions 8, 13, 18 and 23, contains a
+/// non-hex character, or does not carry the PrismaDesk prefix and reserved zero bits.
 pub fn parse_prismadesk_container_id(text: &str) -> Option<(u128, u32)> {
     let bytes = text.as_bytes();
     if bytes.len() != 36
@@ -83,14 +109,21 @@ pub fn parse_prismadesk_container_id(text: &str) -> Option<(u128, u32)> {
 /// against `display_id` before the identity can influence topology or capture binding.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IddOsIdentity {
+    /// Logical PrismaDesk display id reported by the driver.
     pub display_id: u32,
+    /// High 32 bits of the OS adapter LUID (`LUID::HighPart`, signed).
     pub os_adapter_luid_high: i32,
+    /// Low 32 bits of the OS adapter LUID (`LUID::LowPart`).
     pub os_adapter_luid_low: u32,
+    /// OS display target id (`DISPLAYCONFIG_PATH_TARGET_INFO.id`), not a DXGI output ordinal.
     pub os_target_id: u32,
+    /// Monitor ContainerId GUID text as returned by the driver's `ControlResponse`.
     pub container_id: String,
 }
 
 impl IddOsIdentity {
+    /// Returns the parsed ContainerId GUID only when its embedded logical display id matches
+    /// [`Self::display_id`], or `None` if the text is malformed or mismatched.
     pub fn validated_container_id(&self) -> Option<u128> {
         let (container_id, display_id) = parse_prismadesk_container_id(&self.container_id)?;
         (display_id == self.display_id).then_some(container_id)
@@ -103,6 +136,7 @@ mod display_identity_tests {
         IddOsIdentity, parse_prismadesk_container_id, prismadesk_display_id_from_container_id,
     };
 
+    /// Builds the driver-format ContainerId GUID for a logical display id in a test.
     const fn container_id(display_id: u32) -> u128 {
         (0x5052_4953_u128 << 96)
             | (0x4D41_u128 << 80)
@@ -176,10 +210,14 @@ mod display_identity_tests {
 /// Zero-copy GPU VRAM texture pointer (on Windows DXGI/WGC) or CPU BGRA buffer (for synthetic tests).
 #[derive(Debug, Clone)]
 pub enum CapturedPixelSource {
-    /// Raw `ID3D11Texture2D*` interface pointer residing in GPU VRAM (zero CPU readback).
-    /// Lifetime is owned by the capture backend's persistent staging texture until the next capture tick.
+    /// Borrowed GPU texture pointer residing in GPU VRAM (zero CPU readback).
+    ///
+    /// The pointer is only valid for the current capture tick; the texture is owned by the
+    /// capture backend's persistent texture and is overwritten by the next frame for that output.
     GpuD3d11Texture {
+        /// Raw `ID3D11Texture2D*` pointer to the persistent BGRA8 VRAM texture.
         raw_texture_ptr: usize,
+        /// Raw `ID3D11Device*` pointer that owns `raw_texture_ptr`.
         raw_device_ptr: usize,
     },
     /// Tightly packed BGRA8888 buffer (`width * height * 4` bytes) for synthetic tests & non-Windows simulation.
@@ -189,30 +227,48 @@ pub enum CapturedPixelSource {
 /// Output of one zero-copy capture cycle.
 #[derive(Debug, Clone)]
 pub struct CapturedFrame {
+    /// Target surface id: the display id for a monitor target, or the HWND for a window target.
     pub surface_id: u64,
+    /// Frame width in pixels, taken from the acquired texture descriptor.
     pub width: u32,
+    /// Frame height in pixels, taken from the acquired texture descriptor.
     pub height: u32,
+    /// Per-output frame counter, incremented on each successfully copied image.
     pub frame_seq: u64,
+    /// Capture time in microseconds since the Unix epoch, sampled after the copy is recorded.
     pub capture_timestamp_us: u64,
+    /// Regions changed since the previous frame in target pixel coordinates, used for encoder
+    /// dirty-region hints; empty when the backend cannot report them.
     pub dirty_rects: Vec<DirtyRect>,
-    /// Decoupled 0ms hardware cursor update extracted directly from DXGI metadata.
+    /// Decoupled hardware cursor update extracted directly from DXGI metadata, or `None` when the
+    /// cursor did not change with this frame.
     pub cursor_update: Option<CursorFastUpdate>,
+    /// Zero-copy GPU texture or CPU BGRA pixels for this frame.
     pub pixels: CapturedPixelSource,
 }
 
-/// Computes a deterministic 64-bit shape hash using `crc32fast` over cursor metadata + bitmap bytes
-/// so cursor bitmaps are transmitted only when the OS cursor icon actually changes!
+/// Remembers sent cursor shape hashes so cursor bitmaps are transmitted only when the OS cursor
+/// icon actually changes.
 #[derive(Debug, Default, Clone)]
 pub struct CursorShapeCache {
+    /// Hash of the most recently sent shape, echoed when an update carries no shape data.
     last_sent_hash: Option<u64>,
+    /// Recent shape hashes already transmitted; capped at 64 entries with FIFO eviction.
     cached_shape_hashes: Vec<u64>,
 }
 
 impl CursorShapeCache {
+    /// Creates an empty cache with no recorded shapes.
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Computes a deterministic 64-bit hash of a cursor shape from its format, dimensions,
+    /// hotspot and pixel bitmap.
+    ///
+    /// Two CRC32 passes are combined: the low word covers metadata plus pixels in little-endian
+    /// order, the high word covers pixels plus dimensions in big-endian order with a nonzero
+    /// initial value. A collision only suppresses a bitmap retransmission, never alters pixels.
     pub fn hash_shape(shape: &CursorShapePayload) -> u64 {
         let mut h_lo = Crc32Hasher::new();
         h_lo.update(&[shape.format as u8]);
@@ -232,8 +288,12 @@ impl CursorShapeCache {
         (hi << 32) | lo
     }
 
-    /// Builds a `CursorFastUpdate`. If `shape` hashes to the exact same icon as already sent,
-    /// `CursorFastUpdate.shape` is automatically omitted (`None`) to keep updates ~32 bytes!
+    /// Builds a `CursorFastUpdate`.
+    ///
+    /// If `new_shape` is `Some` and its hash is already in the cache, `CursorFastUpdate.shape` is
+    /// omitted (`None`) to keep updates ~32 bytes; unseen hashes are cached with FIFO eviction
+    /// beyond 64 entries and sent in full. If `new_shape` is `None`, the update reuses the last
+    /// sent hash (or `0` before any shape was sent) with no shape payload.
     pub fn build_update(
         &mut self,
         surface_id: u64,
@@ -282,6 +342,7 @@ impl CursorShapeCache {
         }
     }
 
+    /// Forgets all cached shapes so the next non-omitted update resends the bitmap.
     pub fn clear(&mut self) {
         self.last_sent_hash = None;
         self.cached_shape_hashes.clear();
@@ -290,6 +351,7 @@ impl CursorShapeCache {
 
 /// Abstract frame capture backend implemented by DXGI/WGC on Windows and synthetic 4K pattern generator for tests.
 pub trait FrameCaptureBackend: Send {
+    /// Enumerates the current displays and returns the OS topology snapshot.
     fn enumerate_displays(&self) -> Result<DisplayTopology, CaptureError>;
 
     /// Refreshes the real OS topology after IDD arrival/removal. Synthetic backends may ignore the
@@ -302,11 +364,18 @@ pub trait FrameCaptureBackend: Send {
         self.enumerate_displays()
     }
 
+    /// Waits up to `timeout_ms` milliseconds for the next frame of `target`.
+    ///
+    /// Returns `Ok(None)` when no new desktop image arrived within the timeout, when a
+    /// pointer-only update was absorbed into the cursor fast path, or when the output is
+    /// temporarily unavailable and awaiting a retry. On Windows this call blocks the calling
+    /// thread in `AcquireNextFrame`.
     fn capture_next_frame(
         &mut self,
         target: CaptureTarget,
         timeout_ms: u32,
     ) -> Result<Option<CapturedFrame>, CaptureError>;
+    /// Switches the backend to `target` and prepares its capture resources.
     fn reconfigure_target(&mut self, target: CaptureTarget) -> Result<(), CaptureError>;
 
     /// Returns a decoupled hardware-cursor update that exists without a new desktop image:
@@ -318,6 +387,8 @@ pub trait FrameCaptureBackend: Send {
     }
 }
 
+/// Returns the current wall-clock time in microseconds since the Unix epoch, or `0` if the clock
+/// is before the epoch.
 fn now_us() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -326,18 +397,28 @@ fn now_us() -> u64 {
 }
 
 /// Cross-platform synthetic 4K/custom-resolution subpixel ClearType test-pattern generator.
-/// Emits alternating 1px high-chroma RGB subpixel stripes, dirty rect metadata, and cached cursor updates
-/// so the full streaming, shader, and encoder pipeline can be tested deterministically on macOS & CI.
+///
+/// Emits alternating 1px high-chroma RGB subpixel stripes, dirty rect metadata, and cached
+/// cursor updates so the full streaming, shader, and encoder pipeline can be tested
+/// deterministically on macOS & CI without touching real displays.
 pub struct SyntheticTestCaptureBackend {
+    /// Synthetic display descriptors returned by `enumerate_displays`.
     displays: Vec<DisplayDescriptor>,
+    /// Incremented on every captured frame and used to animate the pattern.
     frame_seq: u64,
+    /// Cursor shape cache shared by all synthetic frames.
     cursor_cache: CursorShapeCache,
+    /// Target most recently selected by `capture_next_frame` or `reconfigure_target`.
     active_target: CaptureTarget,
+    /// Maximum pattern width in pixels, clamped to the target display width.
     pattern_width: u32,
+    /// Maximum pattern height in pixels, clamped to the target display height.
     pattern_height: u32,
 }
 
 impl SyntheticTestCaptureBackend {
+    /// Creates a backend with one primary display of `width` × `height`, reported as 120 Hz,
+    /// 150% DPI scaling, SDR and non-virtual.
     pub fn new(width: u32, height: u32, gpu_adapter_name: impl Into<String>) -> Self {
         let gpu = gpu_adapter_name.into();
         let primary = DisplayDescriptor {
@@ -404,11 +485,17 @@ impl SyntheticTestCaptureBackend {
         }
     }
 
+    /// Creates a single 3840 × 2160 display reporting an "NVIDIA GeForce RTX 5070 Ti" adapter,
+    /// used as a deterministic 4K reference fixture.
     pub fn new_4k_rtx5070ti() -> Self {
         Self::new(3840, 2160, "NVIDIA GeForce RTX 5070 Ti")
     }
 
-    /// Generates a compact high-contrast subpixel test pattern in BGRA8 format.
+    /// Generates a compact high-contrast subpixel test pattern in tightly packed BGRA8 format
+    /// (`width * height * 4` bytes, alpha 255).
+    ///
+    /// Each row cycles through 1px red, green, blue, white, dark and yellow bars whose phase
+    /// shifts by `frame_seq % 16` pixels, so consecutive frames differ everywhere.
     pub fn generate_subpixel_bgra(width: u32, height: u32, frame_seq: u64) -> Vec<u8> {
         let w = width as usize;
         let h = height as usize;
@@ -435,6 +522,7 @@ impl SyntheticTestCaptureBackend {
         buf
     }
 
+    /// Builds a fixed 4 × 4 synthetic RGBA8 pointer shape with a triangular lower-left mask.
     fn default_arrow_cursor() -> CursorShapePayload {
         // 4x4 synthetic RGBA8 pointer shape
         let mut pixels = vec![0u8; 4 * 4 * 4];
@@ -456,6 +544,7 @@ impl SyntheticTestCaptureBackend {
 }
 
 impl FrameCaptureBackend for SyntheticTestCaptureBackend {
+    /// Returns the synthetic display list with `privacy_blank_screen` always false.
     fn enumerate_displays(&self) -> Result<DisplayTopology, CaptureError> {
         Ok(DisplayTopology {
             displays: self.displays.clone(),
@@ -463,6 +552,12 @@ impl FrameCaptureBackend for SyntheticTestCaptureBackend {
         })
     }
 
+    /// Generates a new pattern frame immediately; `timeout_ms` is ignored.
+    ///
+    /// Display targets clamp the pattern to the selected display's size and fall back to the
+    /// first display when `display_id` is unknown. Window targets cap the frame at 1280 × 720
+    /// and use the HWND as `surface_id`. Each frame reports the full area as one dirty rect and
+    /// advances a cursor that repeats the same cached shape.
     fn capture_next_frame(
         &mut self,
         target: CaptureTarget,
@@ -521,6 +616,7 @@ impl FrameCaptureBackend for SyntheticTestCaptureBackend {
         }))
     }
 
+    /// Records `target` as the active target; synthetic capture has no other state to rebuild.
     fn reconfigure_target(&mut self, target: CaptureTarget) -> Result<(), CaptureError> {
         self.active_target = target;
         Ok(())
@@ -530,6 +626,7 @@ impl FrameCaptureBackend for SyntheticTestCaptureBackend {
 /// Configuration for Windows Graphics Capture (WGC) Seamless RemoteApp single-window capture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WgcWindowCaptureConfig {
+    /// Raw HWND value of the window to capture.
     pub hwnd: u64,
     /// On Windows 11 21H2+, disables the yellow capture border via `GraphicsCaptureSession::SetIsBorderRequired(false)`.
     pub disable_win11_yellow_border: bool,
@@ -538,7 +635,22 @@ pub struct WgcWindowCaptureConfig {
 }
 
 #[cfg(windows)]
+/// Partial-copy and cross-adapter helpers for the DXGI capture path; see the module docs.
+mod idd_copy;
+
+#[cfg(windows)]
+/// Windows DXGI Desktop Duplication capture engine and display topology enumeration.
+///
+/// The backend picks one primary D3D11 device (preferring an NVIDIA adapter) and creates an
+/// `IDXGIOutputDuplication` plus a persistent BGRA8 VRAM texture per bound display. Display
+/// identities come from QueryDisplayConfig paths, monitor ContainerIds and IDD arrival hints keyed
+/// by adapter LUID + target id, never from DXGI output ordinals once a snapshot exists.
+///
+/// Threading: the backend is `Send` but not `Sync`; all device, context and duplication access is
+/// serialized through `&mut self` on the single capture thread. COM objects are released when the
+/// enclosing structs are dropped.
 pub mod windows_dxgi {
+    use super::idd_copy::{ForeignAdapter, copy_texture, update_region};
     use std::cell::RefCell;
     use std::collections::{BTreeMap, BTreeSet};
     use std::ffi::c_void;
@@ -576,7 +688,9 @@ pub mod windows_dxgi {
         D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Device,
         ID3D11DeviceContext, ID3D11Texture2D,
     };
-    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_MODE_ROTATION_IDENTITY, DXGI_SAMPLE_DESC,
+    };
     use windows::Win32::Graphics::Dxgi::{
         CreateDXGIFactory1, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_MORE_DATA, DXGI_ERROR_WAIT_TIMEOUT,
         DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_POINTER_SHAPE_INFO,
@@ -608,17 +722,27 @@ pub mod windows_dxgi {
 
     #[link(name = "user32")]
     unsafe extern "system" {
+        /// Opens a handle to the desktop currently receiving input, or null on failure.
         fn OpenInputDesktop(flags: u32, inherit: i32, desired_access: u32) -> *mut c_void;
+        /// Assigns the given desktop to the calling thread; returns nonzero on success.
         fn SetThreadDesktop(desktop: *mut c_void) -> i32;
+        /// Closes a desktop handle opened by `OpenInputDesktop`.
         fn CloseDesktop(desktop: *mut c_void) -> i32;
     }
 
     /// Re-binds the calling thread onto the active input desktop (`WinSta0\Default` or
     /// `WinSta0\Winlogon`) so DXGI `DuplicateOutput` seamlessly follows Lock Screen, Login, and
     /// UAC transitions without disconnecting.
+    ///
+    /// Failures are ignored: if the desktop cannot be switched, duplication setup fails later with
+    /// its own error. A thread that already owns windows cannot switch desktops, so this is only
+    /// meaningful on the capture thread before it creates any window.
     fn sync_thread_to_input_desktop() {
+        // Win32 access rights: `GENERIC_ALL` and `DESKTOP_SWITCHDESKTOP` (0x0100).
         const GENERIC_ALL: u32 = 0x1000_0000;
         const DESKTOP_SWITCHDESKTOP: u32 = 0x0100;
+        // SAFETY: all arguments are plain integers/option flags; a returned descriptor is closed
+        // in the same scope and errors are ignored.
         unsafe {
             let desk = OpenInputDesktop(0, 0, GENERIC_ALL | DESKTOP_SWITCHDESKTOP);
             if !desk.is_null() {
@@ -632,6 +756,8 @@ pub mod windows_dxgi {
     /// Color cursors become RGBA8 (icon alpha, AND mask applied); classic monochrome cursors are
     /// passed through as raw AND/XOR mask rows.
     fn read_cursor_icon_shape(cursor: HCURSOR) -> Option<CursorShapePayload> {
+        // SAFETY: `cursor` comes from `GetCursorInfo` in the same thread; GDI handles returned by
+        // `GetIconInfo` are deleted before returning and all DIB buffers are sized from `bm`.
         unsafe {
             let mut icon = ICONINFO::default();
             if GetIconInfo(HICON(cursor.0), &mut icon).is_err() {
@@ -643,6 +769,7 @@ pub mod windows_dxgi {
             } else {
                 icon.hbmMask
             };
+            // SAFETY: `BITMAP` is plain old data and `size_of::<BITMAP>()` matches the buffer.
             let mut bm = BITMAP::default();
             let got = GetObjectW(
                 HGDIOBJ(source.0),
@@ -666,6 +793,8 @@ pub mod windows_dxgi {
                     bmi.bmiHeader.biCompression = 0; // BI_RGB
 
                     let mut color = vec![0u8; (width * rows * 4) as usize];
+                    // SAFETY: buffer length equals `width * rows * 4` bytes for a top-down 32bpp
+                    // DIB, and `bmi` describes exactly that geometry.
                     let color_lines = if has_color {
                         GetDIBits(
                             hdc,
@@ -683,6 +812,8 @@ pub mod windows_dxgi {
                     bmi.bmiHeader.biBitCount = 1;
                     let mask_stride = width.div_ceil(32) * 4;
                     let mut mask = vec![0u8; (mask_stride * rows) as usize];
+                    // SAFETY: the monochrome DIB needs `mask_stride * rows` bytes, matching the
+                    // buffer, and rows are 4-byte aligned per mask row as GDI requires.
                     let mask_lines = GetDIBits(
                         hdc,
                         icon.hbmMask,
@@ -745,49 +876,78 @@ pub mod windows_dxgi {
         }
     }
 
+    /// Stable identity of one DXGI output, used to detect mode/topology changes and stale bindings.
     #[derive(Clone, PartialEq, Eq)]
     struct DxgiOutputIdentity {
+        /// Logical display id (IDD ContainerId id or physical fallback ordinal).
         display_id: u32,
+        /// Adapter LUID that owns the output.
         adapter_luid: LUID,
+        /// Win32 device name such as `\\.\DISPLAY1`.
         device_name: String,
+        /// QDC monitor device interface path when it could be resolved.
         monitor_device_path: Option<String>,
+        /// Monitor device ContainerId when available.
         container_id: Option<u128>,
+        /// OS target id from the IDD arrival hints, when bound through them.
         os_target_id: Option<u32>,
+        /// True when the identity is known to belong to a PrismaDesk IDD output.
         is_prismadesk_idd: bool,
     }
 
+    /// One active display path resolved from QueryDisplayConfig.
     struct QdcMonitorPath {
+        /// Adapter LUID of the path's source (the DXGI output's adapter).
         source_adapter_luid: LUID,
+        /// GDI device name of the source, e.g. `\\.\DISPLAY1`.
         source_device_name: String,
+        /// Adapter LUID of the path's target (often the IDD's indirect adapter).
         target_adapter_luid: LUID,
+        /// OS target id (`DISPLAYCONFIG_PATH_TARGET_INFO.id`) of the path.
         target_id: u32,
+        /// Monitor device interface path reported for the target.
         monitor_device_path: String,
     }
 
+    /// Resolved QDC path for an IDD display matched from its arrival identity hint.
     struct DirectIddPath {
+        /// Logical display id claimed by the hint.
         display_id: u32,
+        /// ContainerId parsed and validated from the hint.
         container_id: u128,
+        /// OS display target id asserted by the hint.
         os_target_id: u32,
+        /// Monitor device interface path taken from the matched QDC path.
         monitor_device_path: String,
     }
 
+    /// Map key for a DXGI output: adapter LUID parts plus lower-cased GDI device name.
     type DxgiOutputKey = (i32, u32, String);
 
+    /// Result of one topology enumeration: public descriptors plus private lookup tables that
+    /// later binds use instead of DXGI ordinals.
     struct DisplayTopologySnapshot {
+        /// Public topology returned to the host.
         topology: DisplayTopology,
+        /// Stable identity per logical display id.
         identities: BTreeMap<u32, DxgiOutputIdentity>,
+        /// Desktop rectangle per logical display id, used for cursor-to-display lookup.
         rects: Vec<(u32, RECT)>,
     }
 
+    /// Converts a NUL-terminated UTF-16 Win32 buffer into a `String`, ignoring any tail after the
+    /// first NUL.
     fn wide_z(value: &[u16]) -> String {
         let end = value.iter().position(|&c| c == 0).unwrap_or(value.len());
         String::from_utf16_lossy(&value[..end])
     }
 
+    /// Compares two Win32 LUIDs by value (they do not implement `PartialEq`).
     fn same_luid(left: &LUID, right: &LUID) -> bool {
         left.HighPart == right.HighPart && left.LowPart == right.LowPart
     }
 
+    /// Builds a case-insensitive lookup key for an output on `adapter_luid` named `device_name`.
     fn output_key(adapter_luid: &LUID, device_name: &str) -> DxgiOutputKey {
         (
             adapter_luid.HighPart,
@@ -796,13 +956,20 @@ pub mod windows_dxgi {
         )
     }
 
+    /// Returns `true` when the adapter description looks like a PrismaDesk IDD adapter.
     fn is_prismadesk_adapter(gpu_name: &str) -> bool {
         gpu_name.to_ascii_lowercase().contains("prismadesk")
     }
 
+    /// Reads all active display paths from QueryDisplayConfig, resolving source and target names.
+    ///
+    /// Retries up to four times when the buffer size becomes stale because displays changed
+    /// between the size query and the data query. Returns an error string if the API fails for
+    /// another reason, times out, or a name query fails.
     fn query_display_config_paths() -> Result<Vec<QdcMonitorPath>, String> {
         let mut path_count = 0_u32;
         let mut mode_count = 0_u32;
+        // SAFETY: both out-pointers are valid stack `u32` locals for the duration of the call.
         let size_code = unsafe {
             GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count)
         };
@@ -820,6 +987,8 @@ pub mod windows_dxgi {
                 let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count as usize];
                 let mut returned_path_count = path_count;
                 let mut returned_mode_count = mode_count;
+                // SAFETY: the path and mode buffers are sized from the latest returned counts;
+                // the counts are updated by the API and the buffers are truncated afterwards.
                 let code = unsafe {
                     QueryDisplayConfig(
                         QDC_ONLY_ACTIVE_PATHS,
@@ -858,6 +1027,8 @@ pub mod windows_dxgi {
                 },
                 ..Default::default()
             };
+            // SAFETY: the header is initialized with the documented type and structure size and
+            // the buffer is a valid `DISPLAYCONFIG_SOURCE_DEVICE_NAME`.
             let source_code = unsafe { DisplayConfigGetDeviceInfo(&mut source.header) };
             if source_code != ERROR_SUCCESS.0 as i32 {
                 return Err(format!(
@@ -875,6 +1046,7 @@ pub mod windows_dxgi {
                 },
                 ..Default::default()
             };
+            // SAFETY: same contract as the source-name query above, with the target structure.
             let target_code = unsafe { DisplayConfigGetDeviceInfo(&mut target.header) };
             if target_code != ERROR_SUCCESS.0 as i32 {
                 return Err(format!(
@@ -893,6 +1065,12 @@ pub mod windows_dxgi {
         Ok(result)
     }
 
+    /// Matches each IDD arrival hint to exactly one active QDC path by target adapter LUID and
+    /// target id, keyed by the path's DXGI source output.
+    ///
+    /// Every hint must carry a ContainerId whose embedded display id matches its `display_id`;
+    /// duplicate display ids, zero or multiple path matches, or two hints claiming the same
+    /// path are all rejected, because a wrong binding would capture another monitor.
     fn build_direct_idd_paths(
         qdc_paths: &Result<Vec<QdcMonitorPath>, String>,
         hints: &[IddOsIdentity],
@@ -966,6 +1144,10 @@ pub mod windows_dxgi {
         Ok(direct)
     }
 
+    /// Finds the monitor device path whose QDC source is the given DXGI adapter LUID and GDI name.
+    ///
+    /// Returns `Ok(None)` when no path matches and an error when cloned outputs make the path
+    /// ambiguous (more than one distinct monitor path for the same source).
     fn find_monitor_path_for_dxgi_output(
         paths: &[QdcMonitorPath],
         adapter_luid: &LUID,
@@ -988,15 +1170,23 @@ pub mod windows_dxgi {
         Ok(original_path.filter(|_| !matches.is_empty()))
     }
 
+    /// RAII wrapper that destroys a SetupAPI device information set on drop.
     struct DeviceInfoSet(HDEVINFO);
 
     impl Drop for DeviceInfoSet {
         fn drop(&mut self) {
+            // SAFETY: `self.0` is the handle returned by `SetupDiGetClassDevsW` and is destroyed
+            // exactly once here.
             let _ = unsafe { SetupDiDestroyDeviceInfoList(self.0) };
         }
     }
 
+    /// Queries the `DEVPKEY_Device_ContainerId` GUID of the monitor interface with the given path.
+    ///
+    /// Returns `Ok(None)` when no present monitor interface matches the path and an error when
+    /// SetupAPI fails or the property has an unexpected type.
     fn query_monitor_container_id(monitor_device_path: &str) -> Result<Option<u128>, String> {
+        // SAFETY: returns an owned HDEVINFO (or error) that is immediately wrapped in RAII.
         let set = unsafe {
             SetupDiGetClassDevsW(
                 Some(&GUID_DEVINTERFACE_MONITOR),
@@ -1013,6 +1203,7 @@ pub mod windows_dxgi {
                 cbSize: std::mem::size_of::<SP_DEVICE_INTERFACE_DATA>() as u32,
                 ..Default::default()
             };
+            // SAFETY: `set` outlives the loop and `interface_data` has its `cbSize` initialized.
             let enumerated = unsafe {
                 SetupDiEnumDeviceInterfaces(
                     set.0,
@@ -1023,6 +1214,7 @@ pub mod windows_dxgi {
                 )
             };
             if let Err(err) = enumerated {
+                // SAFETY: `GetLastError` takes no arguments and only reads thread-local state.
                 let last_error = unsafe { GetLastError() };
                 if last_error == ERROR_NO_MORE_ITEMS {
                     break;
@@ -1033,6 +1225,7 @@ pub mod windows_dxgi {
             }
 
             let mut required_bytes = 0_u32;
+            // SAFETY: passing a null detail buffer asks only for the required byte count.
             let size_query = unsafe {
                 SetupDiGetDeviceInterfaceDetailW(
                     set.0,
@@ -1044,6 +1237,7 @@ pub mod windows_dxgi {
                 )
             };
             if let Err(err) = size_query {
+                // SAFETY: `GetLastError` takes no arguments and only reads thread-local state.
                 let last_error = unsafe { GetLastError() };
                 if last_error != ERROR_INSUFFICIENT_BUFFER {
                     return Err(format!(
@@ -1063,11 +1257,15 @@ pub mod windows_dxgi {
             let detail = storage
                 .as_mut_ptr()
                 .cast::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>();
+            // SAFETY: `storage` holds at least `header_bytes` (checked above) and is aligned for
+            // the detail header; only `cbSize` is written here.
             unsafe { (*detail).cbSize = header_bytes as u32 };
             let mut devinfo = SP_DEVINFO_DATA {
                 cbSize: std::mem::size_of::<SP_DEVINFO_DATA>() as u32,
                 ..Default::default()
             };
+            // SAFETY: `detail` points into `storage` of `required_bytes` bytes and `devinfo` has
+            // its `cbSize` set; the API writes the path NUL-terminated within the buffer.
             unsafe {
                 SetupDiGetDeviceInterfaceDetailW(
                     set.0,
@@ -1082,6 +1280,8 @@ pub mod windows_dxgi {
 
             let path_offset = std::mem::offset_of!(SP_DEVICE_INTERFACE_DETAIL_DATA_W, DevicePath);
             let path_units = (required_bytes as usize - path_offset) / 2;
+            // SAFETY: `detail` was filled by the API; `path_units` bounds the UTF-16 slice to
+            // the remaining bytes of the validated `required_bytes` buffer.
             let device_path = unsafe {
                 let pointer = std::ptr::addr_of!((*detail).DevicePath).cast::<u16>();
                 wide_z(std::slice::from_raw_parts(pointer, path_units))
@@ -1092,12 +1292,15 @@ pub mod windows_dxgi {
 
             let mut container_id = GUID::zeroed();
             let mut property_type = DEVPROP_TYPE_GUID;
+            // SAFETY: `container_id` is a live stack `GUID` and the slice spans exactly its bytes.
             let property_bytes = unsafe {
                 std::slice::from_raw_parts_mut(
                     std::ptr::addr_of_mut!(container_id).cast::<u8>(),
                     std::mem::size_of::<GUID>(),
                 )
             };
+            // SAFETY: `devinfo` belongs to `set`, `property_bytes` is a valid `GUID`-sized
+            // output buffer, and the property type is verified immediately afterwards.
             unsafe {
                 SetupDiGetDevicePropertyW(
                     set.0,
@@ -1123,6 +1326,14 @@ pub mod windows_dxgi {
         Ok(None)
     }
 
+    /// Resolves the stable identity of a DXGI output.
+    ///
+    /// An output claimed by an IDD arrival hint is verified against the monitor's current
+    /// ContainerId and refused on mismatch. Physical outputs fall back to their DXGI ordinal when
+    /// QDC/ContainerId lookup is unavailable; outputs on a PrismaDesk adapter never take that
+    /// fallback and must yield a valid IDD ContainerId.
+    ///
+    /// Returns the resolved identity or an error string describing the refusal.
     fn resolve_output_identity(
         dxgi_ordinal: u32,
         adapter_luid: LUID,
@@ -1212,13 +1423,18 @@ pub mod windows_dxgi {
 
     /// Per-session cursor fast-path state (one mouse cursor spans the whole desktop).
     struct CursorState {
+        /// Shape hash cache shared with `CursorShapeCache::build_update`.
         cache: CursorShapeCache,
+        /// True once any cursor update has been sent in this session.
         ever_sent: bool,
+        /// True once a cursor bitmap has been sent, so later updates may omit the shape.
         shape_ever_sent: bool,
+        /// Timestamp of the last emitted update in Unix-epoch microseconds.
         last_sent_us: u64,
     }
 
     impl CursorState {
+        /// Creates cursor state with no prior updates sent.
         fn new() -> Self {
             Self {
                 cache: CursorShapeCache::new(),
@@ -1231,19 +1447,143 @@ pub mod windows_dxgi {
 
     /// Independent capture state of one display.
     struct OutputCapture {
+        /// The output's DXGI duplication, acquired when the output was bound.
         duplication: IDXGIOutputDuplication,
+        /// Stable identity captured at bind time; a mismatch later marks the output stale.
         identity: DxgiOutputIdentity,
         /// Populated only when this output lives on a different DXGI adapter than `self.device`
         /// (e.g. an indirect virtual display adapter paired with an NVIDIA discrete encoder GPU).
-        foreign_adapter: Option<(ID3D11Device, ID3D11DeviceContext, Option<ID3D11Texture2D>)>,
+        foreign_adapter: Option<ForeignAdapter>,
+        /// True when partial region copies are safe for this output: it is an IDD monitor with
+        /// unrotated `DXGI_MODE_ROTATION_IDENTITY` output, so DXGI deltas match desktop pixels.
+        allow_region_copy: bool,
+        /// Size of the last successfully copied image to delta against, or `None` when the next
+        /// image must be copied in full (first frame, rotation, masked protected content, error).
+        idd_baseline: Option<(u32, u32)>,
+        /// Persistent BGRA8 VRAM texture that receives each captured frame and is exposed to the
+        /// encoder through `CapturedPixelSource::GpuD3d11Texture`.
         persistent_tex: Option<ID3D11Texture2D>,
+        /// Dimensions of `persistent_tex`, recreated when the source size changes.
         persistent_size: (u32, u32),
+        /// Frame counter for this output; starts at 0 and is incremented per copied image.
         frame_seq: u64,
+        /// Reusable scratch buffer for `GetFramePointerShape` output.
         pointer_shape_buf: Vec<u8>,
+        /// Reusable scratch buffer for `GetFrameDirtyRects` output.
         dirty_rect_buf: Vec<RECT>,
     }
 
     impl OutputCapture {
+        /// Reads the acquired frame's dirty rectangles into wire `DirtyRect` values.
+        ///
+        /// `bytes` is `DXGI_OUTDUPL_FRAME_INFO::TotalMetadataBufferSize` and bounds the buffer
+        /// passed to DXGI. Returns `None` when `bytes` is zero, the query fails, or the returned
+        /// byte count is inconsistent, or when any rectangle has negative extent.
+        fn dirty_rects(&mut self, bytes: u32) -> Option<Vec<DirtyRect>> {
+            if bytes == 0 {
+                return None;
+            }
+            let capacity = (bytes as usize).div_ceil(size_of::<RECT>());
+            self.dirty_rect_buf.resize(capacity, RECT::default());
+            let mut written = 0;
+            // SAFETY: the buffer has capacity for `bytes` rounded up to whole `RECT`s and DXGI
+            // writes at most `bytes` bytes, reported back in `written`.
+            unsafe {
+                self.duplication.GetFrameDirtyRects(
+                    bytes,
+                    self.dirty_rect_buf.as_mut_ptr(),
+                    &mut written,
+                )
+            }
+            .ok()?;
+            if written > bytes || !(written as usize).is_multiple_of(size_of::<RECT>()) {
+                return None;
+            }
+            self.dirty_rect_buf[..written as usize / size_of::<RECT>()]
+                .iter()
+                .map(|r| {
+                    Some(DirtyRect {
+                        x: r.left,
+                        y: r.top,
+                        width: r.right.checked_sub(r.left)?.try_into().ok()?,
+                        height: r.bottom.checked_sub(r.top)?.try_into().ok()?,
+                    })
+                })
+                .collect()
+        }
+
+        /// Copies the acquired desktop image into the persistent texture, fully or partially.
+        ///
+        /// A skipped or failed image clears `idd_baseline` so the next attempted copy is full.
+        /// On success the collected dirty rects are attached to the returned frame, the frame
+        /// counter increments, and `idd_baseline` is updated only when partial copies are enabled
+        /// and protected content is not masked. Runs while the frame is still acquired (before
+        /// `ReleaseFrame`).
+        fn copy_image(
+            &mut self,
+            device: &ID3D11Device,
+            context: &ID3D11DeviceContext,
+            resource: Option<IDXGIResource>,
+            info: &DXGI_OUTDUPL_FRAME_INFO,
+            surface_id: u64,
+        ) -> Result<Option<CapturedFrame>, CaptureError> {
+            // A skipped or failed image breaks the delta chain. Only a completed copy
+            // may become the next baseline, including after a resolution change.
+            let baseline = self.idd_baseline.take();
+            let Some(src) = resource.and_then(|r| r.cast::<ID3D11Texture2D>().ok()) else {
+                return Ok(None);
+            };
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            // SAFETY: `src` is a valid acquired desktop texture and `desc` is a live local.
+            unsafe { src.GetDesc(&mut desc) };
+            let size = (desc.Width, desc.Height);
+            let dirty = self.dirty_rects(info.TotalMetadataBufferSize);
+            let region = update_region(baseline, size, info, dirty.as_deref(), |moves| {
+                let mut bytes = 0;
+                // SAFETY: `moves` is a live slice sized by `update_region`, and `bytes` receives
+                // the bytes written; a short or failed read is reported back to `update_region`.
+                unsafe {
+                    self.duplication.GetFrameMoveRects(
+                        size_of_val(moves) as u32,
+                        moves.as_mut_ptr(),
+                        &mut bytes,
+                    )
+                }
+                .ok()?;
+                Some(bytes as usize)
+            });
+
+            self.ensure_texture(device, desc.Width, desc.Height)?;
+            let dst = self.persistent_tex.as_ref().expect("texture initialized");
+            if let Some(foreign) = self.foreign_adapter.as_mut() {
+                foreign.copy_to(context, &src, desc, dst, region.as_ref())?;
+            } else {
+                copy_texture(context, &src, dst, region.as_ref());
+            }
+            if self.allow_region_copy && !info.ProtectedContentMaskedOut.as_bool() {
+                self.idd_baseline = Some(size);
+            }
+            self.frame_seq += 1;
+            Ok(Some(CapturedFrame {
+                surface_id,
+                width: desc.Width,
+                height: desc.Height,
+                frame_seq: self.frame_seq,
+                capture_timestamp_us: now_us(),
+                dirty_rects: dirty.unwrap_or_default(),
+                cursor_update: None,
+                pixels: CapturedPixelSource::GpuD3d11Texture {
+                    raw_texture_ptr: dst.as_raw() as usize,
+                    raw_device_ptr: device.as_raw() as usize,
+                },
+            }))
+        }
+
+        /// Ensures `persistent_tex` exists with the given size, recreating it otherwise.
+        ///
+        /// The texture is a single-mip, single-sample `B8G8R8A8_UNORM` default-usage resource
+        /// with shader-resource binding and no CPU access, matching what the encoder expects.
+        /// Returns an error if D3D11 cannot allocate the texture.
         fn ensure_texture(
             &mut self,
             device: &ID3D11Device,
@@ -1268,6 +1608,8 @@ pub mod windows_dxgi {
                 CPUAccessFlags: 0,
                 MiscFlags: 0,
             };
+            // SAFETY: `desc` is a fully initialized texture descriptor and `t` receives the
+            // created COM texture, which is stored in `self.persistent_tex`.
             let tex = unsafe {
                 let mut t = None;
                 device
@@ -1283,12 +1625,26 @@ pub mod windows_dxgi {
         }
     }
 
-    /// Real Windows zero-copy DXGI Output Duplication capture engine: one independent
+    /// Backoff state for an output whose duplication could not be (re)bound.
+    struct OutputFailure {
+        /// Earliest instant at which the next bind attempt may run (100 ms backoff).
+        retry_at: std::time::Instant,
+        /// Instant of the last warning log, used to throttle logging to once per five seconds.
+        last_warning: std::time::Instant,
+    }
+
+    /// Real Windows DXGI Output Duplication capture engine: one independent
     /// duplication and persistent VRAM texture per display, so every output can be its own track.
     pub struct DxgiWgcCaptureBackend {
+        /// Primary D3D11 device on the encoder adapter (`primary_luid`), used for same-adapter
+        /// duplications and the persistent frame textures.
         device: ID3D11Device,
+        /// Immediate context paired with `device`, used for copies into persistent textures.
         context: ID3D11DeviceContext,
+        /// Adapter LUID of `device`; outputs on other adapters use a `ForeignAdapter`.
         primary_luid: LUID,
+        /// Bound capture state per logical display id. Duplications are created lazily by
+        /// `capture_next_frame` through `bind_dxgi_output`.
         outputs: BTreeMap<u32, OutputCapture>,
         /// Desktop rectangle per display id (from the last enumeration), for cursor surface lookup.
         display_rects: RefCell<Vec<(u32, RECT)>>,
@@ -1297,9 +1653,12 @@ pub mod windows_dxgi {
         display_identities: RefCell<BTreeMap<u32, DxgiOutputIdentity>>,
         /// Full set of successful IDD arrival identities supplied by the host controller.
         idd_os_identities: Vec<IddOsIdentity>,
-        /// Time of the last bind-failure warning per display, to keep logs readable.
-        bind_failures: BTreeMap<u32, std::time::Instant>,
+        /// A missing monitor must not re-enumerate every adapter at the stream FPS.
+        bind_failures: BTreeMap<u32, OutputFailure>,
+        /// Most recent WGC seamless-window target, cleared when a desktop target is configured.
+        /// Window capture itself is only logged/configured here, not yet implemented.
         wgc_config: Option<WgcWindowCaptureConfig>,
+        /// Cursor fast-path state shared across all displays (one cursor per desktop).
         cursor: CursorState,
         /// Cursor updates from pointer-only frames, keyed by display id.
         pending_cursors: BTreeMap<u32, CursorFastUpdate>,
@@ -1309,12 +1668,24 @@ pub mod windows_dxgi {
     unsafe impl Send for DxgiWgcCaptureBackend {}
 
     impl DxgiWgcCaptureBackend {
+        /// Creates the capture backend and attempts to bind `initial_display_id`.
+        ///
+        /// Sets per-monitor-v2 DPI awareness for the process, attaches the calling thread to the
+        /// active input desktop, selects the primary adapter (NVIDIA vendor `0x10DE` preferred,
+        /// then outputs present, then largest dedicated VRAM) and creates a D3D11 device with
+        /// feature level 11.1 or 11.0. A failed initial bind is logged and deferred to the first
+        /// `capture_next_frame` call, so construction still succeeds.
+        ///
+        /// Must be called on the thread that will own all later capture calls.
         pub fn new(initial_display_id: u32) -> Result<Self, CaptureError> {
+            // SAFETY: `SetProcessDpiAwarenessContext` takes a constant pseudo-handle and only
+            // changes process-wide DPI awareness; failure (already set) is ignored.
             let _ = unsafe {
                 SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
             };
             sync_thread_to_input_desktop();
 
+            // SAFETY: returns an owned COM factory on success; no pointers are passed in.
             let factory: IDXGIFactory1 = unsafe {
                 CreateDXGIFactory1()
                     .map_err(|e| CaptureError::InitFailed(format!("CreateDXGIFactory1: {e}")))?
@@ -1324,11 +1695,17 @@ pub mod windows_dxgi {
             // otherwise the adapter with outputs and largest VRAM, falling back to adapter 0.
             let mut best_adapter: Option<(IDXGIAdapter1, LUID, u32)> = None;
             let mut idx = 0u32;
+            // SAFETY: `EnumAdapters1` returns `Err` past the last adapter; each returned adapter
+            // is an owned COM interface kept only in `best_adapter` while scoring.
             while let Ok(candidate) = unsafe { factory.EnumAdapters1(idx) } {
+                // SAFETY: `GetDesc1` fills an owned `DXGI_ADAPTER_DESC1` value.
                 if let Ok(desc) = unsafe { candidate.GetDesc1() } {
+                    // SAFETY: probing output 0 only tests availability; the output is released
+                    // immediately on drop.
                     let has_outputs = unsafe { candidate.EnumOutputs(0) }.is_ok();
                     let is_nvidia = desc.VendorId == 0x10DE;
                     let vram_mb = (desc.DedicatedVideoMemory / (1024 * 1024)).min(0xFFFF) as u32;
+                    // Higher bits dominate: NVIDIA vendor, then outputs present, then VRAM MiB.
                     let score =
                         (u32::from(is_nvidia) << 24) | (u32::from(has_outputs) << 20) | vram_mb;
                     if best_adapter.as_ref().is_none_or(|(_, _, s)| score > *s) {
@@ -1341,11 +1718,15 @@ pub mod windows_dxgi {
             let (adapter, primary_luid) = match best_adapter {
                 Some((a, luid, _)) => (a, luid),
                 None => {
+                    // SAFETY: no adapter produced a description; retry adapter 0 and surface the
+                    // error if even that fails (no usable graphics adapter).
                     let a = unsafe {
                         factory.EnumAdapters1(0).map_err(|e| {
                             CaptureError::InitFailed(format!("EnumAdapters1(0): {e}"))
                         })?
                     };
+                    // SAFETY: `GetDesc1` fills an owned descriptor; a failure falls back to a
+                    // zeroed LUID which simply makes no output match the primary adapter.
                     let luid = unsafe { a.GetDesc1() }
                         .map(|d| d.AdapterLuid)
                         .unwrap_or_default();
@@ -1356,6 +1737,8 @@ pub mod windows_dxgi {
             let feature_levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
             let mut device: Option<ID3D11Device> = None;
             let mut context: Option<ID3D11DeviceContext> = None;
+            // SAFETY: creates a device on the selected adapter with BGRA support; the out
+            // options receive owned interfaces checked for null immediately below.
             unsafe {
                 D3D11CreateDevice(
                     &adapter,
@@ -1396,16 +1779,24 @@ pub mod windows_dxgi {
             Ok(backend)
         }
 
+        /// Returns the primary D3D11 device used for capture and VRAM frame textures.
         pub fn d3d11_device(&self) -> &ID3D11Device {
             &self.device
         }
 
+        /// Returns the immediate context paired with [`Self::d3d11_device`].
         pub fn d3d11_context(&self) -> &ID3D11DeviceContext {
             &self.context
         }
 
         /// Copies a GPU VRAM `CapturedFrame` texture into a CPU BGRA8 buffer (`width * height * 4`)
         /// via a temporary D3D11 staging texture (used by automated Win32 Privacy Curtain verification).
+        /// Copies a GPU VRAM `CapturedFrame` texture into a CPU BGRA8 buffer (`width * height * 4`
+        /// bytes) via a temporary D3D11 staging texture (used by automated Win32 Privacy Curtain
+        /// verification).
+        ///
+        /// CPU frames are cloned directly. The returned buffer strips the staging row pitch so
+        /// rows are tightly packed. Blocks on the immediate context `Map` until the copy completes.
         pub fn readback_captured_frame_bgra(
             &self,
             frame: &CapturedFrame,
@@ -1418,6 +1809,11 @@ pub mod windows_dxgi {
                     if *raw_texture_ptr == 0 {
                         return Err(CaptureError::Platform("null GPU texture pointer".into()));
                     }
+                    // SAFETY: `raw_texture_ptr` is an `ID3D11Texture2D*` borrowed from the frame's
+                    // persistent texture. `from_raw` adopts the reference without AddRef; cloning
+                    // it
+                    // AddRefs, and forgetting the borrowed copy drops only the wrapper, leaving the
+                    // frame's ownership untouched.
                     let src_tex = unsafe {
                         let borrowed = ID3D11Texture2D::from_raw(*raw_texture_ptr as *mut c_void);
                         let owned = borrowed.clone();
@@ -1440,6 +1836,8 @@ pub mod windows_dxgi {
                         MiscFlags: 0,
                     };
                     let mut staging = None;
+                    // SAFETY: `sdesc` describes a valid staging texture and `staging` receives the
+                    // owned COM texture.
                     unsafe {
                         self.device
                             .CreateTexture2D(&sdesc, None, Some(&mut staging))
@@ -1448,10 +1846,13 @@ pub mod windows_dxgi {
                     let staging = staging.ok_or_else(|| {
                         CaptureError::Platform("null readback staging texture".into())
                     })?;
+                    // SAFETY: both textures are live on the same device and have equal size/format.
                     unsafe {
                         self.context.CopyResource(&staging, &src_tex);
                     }
                     let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                    // SAFETY: the staging texture is CPU-readable and unmapped; `Map` blocks until
+                    // the GPU copy completes.
                     unsafe {
                         self.context
                             .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
@@ -1463,10 +1864,13 @@ pub mod windows_dxgi {
                     let base = mapped.pData as *const u8;
                     let mut bgra = Vec::with_capacity(row_bytes * (frame.height as usize));
                     for y in 0..(frame.height as usize) {
+                        // SAFETY: `base` points to a `height * pitch` byte mapped staging image
+                        // with `RowPitch >= width * 4`, so each row slice stays inside the mapping.
                         let row =
                             unsafe { std::slice::from_raw_parts(base.add(y * pitch), row_bytes) };
                         bgra.extend_from_slice(row);
                     }
+                    // SAFETY: matches the successful `Map` above on the same staging texture.
                     unsafe {
                         self.context.Unmap(&staging, 0);
                     }
@@ -1476,8 +1880,14 @@ pub mod windows_dxgi {
         }
     }
 
-    /// Queries real physical pixel resolution, native refresh rate (`Hz`, supporting 160Hz–360Hz+),
-    /// and effective per-monitor DPI scale (`100`–`500`%) for a Win32 display device (e.g. `\\.\DISPLAY1`).
+    /// Queries real physical pixel resolution, refresh rate (`Hz`) and effective per-monitor DPI
+    /// scale (`100`–`500`%) for a Win32 display device (e.g. `\\.\DISPLAY1`).
+    ///
+    /// Uses `EnumDisplaySettingsExW` current settings, falling back to `fallback_rect` when that
+    /// fails (and returning `None` if both are unavailable). Refresh rate defaults to 60 Hz when
+    /// the device reports a non-positive value and is capped at 1000 Hz. DPI comes from
+    /// `GetDpiForMonitor` on `monitor_hint` or the monitor nearest `fallback_rect`, rounded to the
+    /// nearest percent and clamped to 100–500; it is 100 when the query fails.
     pub fn query_win32_display_mode_and_dpi(
         device_name: &str,
         fallback_rect: Option<RECT>,
@@ -1491,6 +1901,7 @@ pub mod windows_dxgi {
             dmSize: std::mem::size_of::<DEVMODEW>() as u16,
             ..Default::default()
         };
+        // SAFETY: `wide_name` is NUL-terminated for the call and `dm` has `dmSize` initialized.
         let ok = unsafe {
             EnumDisplaySettingsExW(
                 PCWSTR(wide_name.as_ptr()),
@@ -1505,6 +1916,8 @@ pub mod windows_dxgi {
         }
 
         let (pos_x, pos_y) = if ok {
+            // SAFETY: the `DEVMODEW` union member was populated by the successful settings query
+            // and `dmPosition` is the active arm for display settings.
             unsafe {
                 let p = dm.Anonymous1.Anonymous2.dmPosition;
                 (p.x, p.y)
@@ -1543,15 +1956,18 @@ pub mod windows_dxgi {
         });
         let hmon = match monitor_hint {
             Some(m) if !m.is_invalid() => m,
+            // SAFETY: `probe_rect` is a live local `RECT`; the call returns a monitor handle.
             _ => unsafe { MonitorFromRect(&probe_rect, MONITOR_DEFAULTTONEAREST) },
         };
 
         let mut dpi_x = 96u32;
         let mut dpi_y = 96u32;
+        // SAFETY: `hmon` was validated non-null above and both DPI out-pointers are stack locals.
         let dpi_scale_percent = if !hmon.is_invalid()
             && unsafe { GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) }.is_ok()
             && dpi_x > 0
         {
+            // Effective DPI is pixels per inch with 96 = 100%; +48 rounds to nearest percent.
             ((dpi_x * 100 + 48) / 96).clamp(100, 500) as u16
         } else {
             100
@@ -1565,10 +1981,17 @@ pub mod windows_dxgi {
         /// packet re-synchronizes position and shape without waiting for the mouse to move.
         const KEEPALIVE_INTERVAL_US: u64 = 250_000;
 
+        /// Returns `true` when at least [`Self::KEEPALIVE_INTERVAL_US`] has elapsed since the
+        /// last emitted cursor update.
         fn keepalive_due(&self) -> bool {
             now_us().saturating_sub(self.last_sent_us) >= Self::KEEPALIVE_INTERVAL_US
         }
 
+        /// Records that an update is being emitted and builds it through the shape cache.
+        ///
+        /// Marks `ever_sent`, and `shape_ever_sent` when `shape` is `Some`, then refreshes
+        /// `last_sent_us` so the keepalive timer restarts. A `Some` shape that was already sent
+        /// is omitted from the returned update by the cache.
         fn finish(
             &mut self,
             surface_id: u64,
@@ -1599,6 +2022,8 @@ pub mod windows_dxgi {
                 buf.resize(capacity, 0);
                 let mut shape_info = DXGI_OUTDUPL_POINTER_SHAPE_INFO::default();
                 let mut required = 0u32;
+                // SAFETY: `buf` is resized to `capacity` bytes and `shape_info`/`required` are
+                // live locals; at most one retry occurs after growing the buffer.
                 let res = unsafe {
                     dupl.GetFramePointerShape(
                         buf.len() as u32,
@@ -1623,6 +2048,9 @@ pub mod windows_dxgi {
                         };
                         let width = shape_info.Width as u16;
                         let height = shape_info.Height as u16;
+                        // DXGI 1bpp pointers store AND and XOR rows stacked, so height covers
+                        // both halves and each row is padded to 32-bit words; color pointers are
+                        // width * height 32bpp pixels.
                         let expected = match format {
                             CursorPixelFormat::MonochromeAndXor => {
                                 ((width as usize + 31) / 32) * 4 * (height as usize) * 2
@@ -1657,6 +2085,8 @@ pub mod windows_dxgi {
                         });
                     }
                     Err(err) if err.code() == DXGI_ERROR_MORE_DATA => {
+                        // DXGI reported the required size in `required`; grow at least 2x and
+                        // retry once.
                         capacity = (required as usize).max(capacity * 2);
                     }
                     Err(err) => {
@@ -1674,6 +2104,7 @@ pub mod windows_dxgi {
             with_shape: bool,
         ) -> Option<(i32, i32, bool, Option<CursorShapePayload>)> {
             let mut pos = POINT::default();
+            // SAFETY: `pos` is a live local receiving the screen-space cursor position.
             if unsafe { GetCursorPos(&mut pos) }.is_err() {
                 return None;
             }
@@ -1683,6 +2114,7 @@ pub mod windows_dxgi {
                 hCursor: HCURSOR(std::ptr::null_mut()),
                 ptScreenPos: POINT::default(),
             };
+            // SAFETY: `info.cbSize` is set as the API requires; `CURSOR_SHOWING` is bit 0 of flags.
             let visible = unsafe { GetCursorInfo(&mut info) }.is_ok()
                 && (info.flags.0 & CURSOR_SHOWING.0) != 0;
             let shape = if with_shape && !info.hCursor.is_invalid() {
@@ -1694,6 +2126,11 @@ pub mod windows_dxgi {
         }
 
         /// Builds the cursor fast-path update for one acquired DXGI frame.
+        ///
+        /// Prefers DXGI frame metadata when `LastMouseUpdateTime` is nonzero, falling back to a
+        /// Win32 cursor read only for the first shape of the session. On desktop targets it also
+        /// emits an initial or 4 Hz keepalive update from Win32 when the frame metadata reports no
+        /// mouse update. Returns `None` when nothing needs to be sent.
         fn extract(
             &mut self,
             dupl: &IDXGIOutputDuplication,
@@ -1731,6 +2168,9 @@ pub mod windows_dxgi {
 
     impl DxgiWgcCaptureBackend {
         /// Configures Win11 borderless WGC capture parameters for a single Seamless RemoteApp window.
+        ///
+        /// Only records `cfg` and logs whether `GraphicsCaptureSession` is supported; no capture
+        /// session is created yet, and the call always returns `Ok(())`.
         pub fn configure_wgc_window(
             &mut self,
             cfg: WgcWindowCaptureConfig,
@@ -1746,9 +2186,17 @@ pub mod windows_dxgi {
             Ok(())
         }
 
+        /// Enumerates adapters, outputs and identities into a snapshot without mutating `self`.
+        ///
+        /// Every output identity is resolved through [`resolve_output_identity`]; duplicate
+        /// logical display ids are rejected so two outputs can never route to the same track.
+        /// Physical displays get `is_virtual_idd` when the identity is an IDD or the adapter name
+        /// contains "Indirect"/"IddSample". Missing QDC/ContainerId data only degrades physical
+        /// outputs; PrismaDesk adapter outputs fail the enumeration instead.
         fn collect_display_topology_snapshot(
             &self,
         ) -> Result<DisplayTopologySnapshot, CaptureError> {
+            // SAFETY: returns an owned COM factory on success; no pointers are passed in.
             let factory: IDXGIFactory1 = unsafe {
                 CreateDXGIFactory1()
                     .map_err(|e| CaptureError::Platform(format!("CreateDXGIFactory1: {e}")))?
@@ -1764,7 +2212,10 @@ pub mod windows_dxgi {
             let mut rects = Vec::new();
             let mut dxgi_ordinal = 0_u32;
             let mut adapter_idx = 0_u32;
+            // SAFETY: stops cleanly with `Err` after the last adapter; returned adapters are
+            // owned COM references dropped at the end of each iteration.
             while let Ok(adapter) = unsafe { factory.EnumAdapters1(adapter_idx) } {
+                // SAFETY: `GetDesc1` fills an owned descriptor value.
                 let adapter_desc = unsafe { adapter.GetDesc1() }.ok();
                 let adapter_luid = adapter_desc
                     .as_ref()
@@ -1776,8 +2227,10 @@ pub mod windows_dxgi {
                     .unwrap_or_else(|| "Unknown GPU".into());
 
                 let mut output_idx = 0_u32;
+                // SAFETY: stops with `Err` at the adapter's output count; each output is owned.
                 while let Ok(output) = unsafe { adapter.EnumOutputs(output_idx) } {
                     output_idx += 1;
+                    // SAFETY: `GetDesc` fills an owned `DXGI_OUTPUT_DESC` value.
                     let Ok(desc) = (unsafe { output.GetDesc() }) else {
                         continue;
                     };
@@ -1842,6 +2295,7 @@ pub mod windows_dxgi {
             })
         }
 
+        /// Stores the snapshot's identity and rectangle tables and returns its public topology.
         fn install_display_topology_snapshot(
             &self,
             snapshot: DisplayTopologySnapshot,
@@ -1871,9 +2325,17 @@ pub mod windows_dxgi {
             identities: &[IddOsIdentity],
         ) -> Result<DisplayTopology, CaptureError> {
             self.idd_os_identities = identities.to_vec();
+            self.bind_failures.clear();
             self.refresh_display_topology()
         }
 
+        /// Creates an `IDXGIOutputDuplication` for `display_id` and stores it in `outputs`.
+        ///
+        /// Re-enumerates the topology first so a stale identity is never bound, then finds the
+        /// DXGI output matching the stored adapter LUID and device name. Outputs on other adapters
+        /// than `primary_luid` get their own D3D11 device/context wrapped in a `ForeignAdapter`
+        /// because DXGI requires the duplication device to belong to the output's adapter.
+        /// Returns an error if the identity is missing or disappears during enumeration.
         fn bind_dxgi_output(&mut self, display_id: u32) -> Result<(), CaptureError> {
             // Always re-resolve before a bind. In particular, display 100 is an IDD logical id,
             // not the 100th DXGI output, and a previous target id may have departed.
@@ -1890,20 +2352,25 @@ pub mod windows_dxgi {
                     CaptureTarget::DesktopDisplay { display_id },
                 ))?;
             sync_thread_to_input_desktop();
+            // SAFETY: returns an owned COM factory on success; no pointers are passed in.
             let factory: IDXGIFactory1 = unsafe {
                 CreateDXGIFactory1()
                     .map_err(|e| CaptureError::Platform(format!("CreateDXGIFactory1: {e}")))?
             };
 
             let mut adapter_idx = 0_u32;
+            // SAFETY: enumeration stops at the adapter count; returned interfaces are owned.
             while let Ok(adapter) = unsafe { factory.EnumAdapters1(adapter_idx) } {
+                // SAFETY: `GetDesc1` fills an owned descriptor value.
                 let adapter_luid = unsafe { adapter.GetDesc1() }
                     .map(|desc| desc.AdapterLuid)
                     .unwrap_or_default();
                 let same_adapter = same_luid(&adapter_luid, &self.primary_luid);
                 let mut output_idx = 0_u32;
+                // SAFETY: enumeration stops at the adapter's output count; outputs are owned.
                 while let Ok(output) = unsafe { adapter.EnumOutputs(output_idx) } {
                     output_idx += 1;
+                    // SAFETY: `GetDesc` fills an owned `DXGI_OUTPUT_DESC` value.
                     let Ok(desc) = (unsafe { output.GetDesc() }) else {
                         continue;
                     };
@@ -1918,6 +2385,7 @@ pub mod windows_dxgi {
                         .cast()
                         .map_err(|e| CaptureError::Platform(format!("cast IDXGIOutput1: {e}")))?;
                     let (dupl, foreign_adapter) = if same_adapter {
+                        // SAFETY: `self.device` is a live D3D11 device on this output's adapter.
                         let duplication = unsafe {
                             output1.DuplicateOutput(&self.device).map_err(|e| {
                                 CaptureError::Platform(format!(
@@ -1931,6 +2399,8 @@ pub mod windows_dxgi {
                         let feature_levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
                         let mut foreign_device: Option<ID3D11Device> = None;
                         let mut foreign_context: Option<ID3D11DeviceContext> = None;
+                        // SAFETY: creates a device on the foreign output's adapter; out
+                        // interfaces are owned and checked for null below.
                         unsafe {
                             D3D11CreateDevice(
                                 &adapter,
@@ -1955,6 +2425,8 @@ pub mod windows_dxgi {
                         let foreign_context = foreign_context.ok_or_else(|| {
                             CaptureError::Platform("null foreign ID3D11DeviceContext".into())
                         })?;
+                        // SAFETY: `foreign_device` was created on the output's adapter, as
+                        // `DuplicateOutput` requires.
                         let duplication = unsafe {
                             output1.DuplicateOutput(&foreign_device).map_err(|e| {
                                 CaptureError::Platform(format!(
@@ -1962,7 +2434,10 @@ pub mod windows_dxgi {
                                 ))
                             })?
                         };
-                        (duplication, Some((foreign_device, foreign_context, None)))
+                        (
+                            duplication,
+                            Some(ForeignAdapter::new(foreign_device, foreign_context)),
+                        )
                     };
                     debug!(
                         display_id,
@@ -1971,12 +2446,17 @@ pub mod windows_dxgi {
                         same_adapter,
                         "bound IDXGIOutputDuplication by stable display identity"
                     );
+                    // SAFETY: `dupl` is a live duplication; `GetDesc` returns an owned descriptor.
+                    let allow_region_copy = identity.is_prismadesk_idd
+                        && unsafe { dupl.GetDesc() }.Rotation == DXGI_MODE_ROTATION_IDENTITY;
                     self.outputs.insert(
                         display_id,
                         OutputCapture {
                             duplication: dupl,
                             identity: identity.clone(),
                             foreign_adapter,
+                            allow_region_copy,
+                            idd_baseline: None,
                             persistent_tex: None,
                             persistent_size: (0, 0),
                             frame_seq: 0,
@@ -1984,7 +2464,6 @@ pub mod windows_dxgi {
                             dirty_rect_buf: Vec::new(),
                         },
                     );
-                    self.bind_failures.remove(&display_id);
                     return Ok(());
                 }
                 adapter_idx += 1;
@@ -1996,26 +2475,39 @@ pub mod windows_dxgi {
             )))
         }
 
-        /// Logs an output that cannot be duplicated at most once every 5 seconds per display.
+        /// Records a failed bind for `display_id`, delaying the next retry by 100 ms.
+        ///
+        /// Logs a warning at most once per five seconds per display, independently of the retry
+        /// backoff, so a missing monitor neither re-enumerates every tick nor floods the log.
         fn note_bind_failure(&mut self, display_id: u32, err: &CaptureError) {
             let now = std::time::Instant::now();
-            let recently_logged = self
-                .bind_failures
-                .get(&display_id)
-                .is_some_and(|at| now.duration_since(*at).as_secs() < 5);
-            if !recently_logged {
-                warn!(display_id, "DXGI output unavailable: {err}");
-                self.bind_failures.insert(display_id, now);
+            let retry_at = now + std::time::Duration::from_millis(100);
+            if let Some(failure) = self.bind_failures.get_mut(&display_id) {
+                failure.retry_at = retry_at;
+                if now.duration_since(failure.last_warning).as_secs() < 5 {
+                    return;
+                }
             }
+            warn!(display_id, "DXGI output unavailable: {err}");
+            self.bind_failures.insert(
+                display_id,
+                OutputFailure {
+                    retry_at,
+                    last_warning: now,
+                },
+            );
         }
     }
 
     impl FrameCaptureBackend for DxgiWgcCaptureBackend {
+        /// Enumerates displays and installs the resulting lookup tables; bound outputs whose
+        /// identity changed are not pruned here (only `refresh_display_topology` does that).
         fn enumerate_displays(&self) -> Result<DisplayTopology, CaptureError> {
             let snapshot = self.collect_display_topology_snapshot()?;
             Ok(self.install_display_topology_snapshot(snapshot))
         }
 
+        /// Forwards to the inherent method so the IDD hints and topology are refreshed together.
         fn refresh_display_topology_with_idd_identities(
             &mut self,
             identities: &[IddOsIdentity],
@@ -2023,6 +2515,13 @@ pub mod windows_dxgi {
             DxgiWgcCaptureBackend::refresh_display_topology_with_idd_identities(self, identities)
         }
 
+        /// Acquires and copies the next frame for `target`, re-binding outputs lazily.
+        ///
+        /// Prunes a bound output whose identity no longer matches the latest topology, honors the
+        /// 100 ms bind backoff, and treats `DXGI_ERROR_WAIT_TIMEOUT` as a static desktop (cursor
+        /// keepalive only) and `DXGI_ERROR_ACCESS_LOST` as a dropped duplication to re-bind on the
+        /// next call. A pointer-only image is skipped while keeping the paired `ReleaseFrame`.
+        /// Window targets currently use display 0 with the HWND as `surface_id`.
         fn capture_next_frame(
             &mut self,
             target: CaptureTarget,
@@ -2044,6 +2543,13 @@ pub mod windows_dxgi {
                 self.pending_cursors.remove(&display_id);
             }
             if !self.outputs.contains_key(&display_id) {
+                if self
+                    .bind_failures
+                    .get(&display_id)
+                    .is_some_and(|failure| std::time::Instant::now() < failure.retry_at)
+                {
+                    return Ok(None);
+                }
                 if let Err(err) = self.bind_dxgi_output(display_id) {
                     self.note_bind_failure(display_id, &err);
                     return Ok(None);
@@ -2056,6 +2562,7 @@ pub mod windows_dxgi {
                 context,
                 cursor,
                 pending_cursors,
+                bind_failures,
                 ..
             } = self;
             let Some(out) = outputs.get_mut(&display_id) else {
@@ -2065,6 +2572,8 @@ pub mod windows_dxgi {
             let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
             let mut desktop_res: Option<IDXGIResource> = None;
 
+            // SAFETY: `out.duplication` is a live duplication and the frame-info/resource
+            // out-parameters are live locals; a successful acquisition is always released below.
             let acquire_res = unsafe {
                 out.duplication
                     .AcquireNextFrame(timeout_ms, &mut frame_info, &mut desktop_res)
@@ -2088,43 +2597,16 @@ pub mod windows_dxgi {
                 if err.code() == DXGI_ERROR_ACCESS_LOST {
                     // Mode change / UAC desktop switch: drop this duplication; the next tick re-binds.
                     outputs.remove(&display_id);
+                    pending_cursors.remove(&display_id);
                     debug!(display_id, "DXGI output duplication lost; will re-bind");
                     return Ok(None);
                 }
+                out.idd_baseline = None;
                 return Err(CaptureError::Platform(format!(
                     "AcquireNextFrame(display {display_id}): {err}"
                 )));
             }
 
-            // Extract dirty rects directly from DXGI metadata
-            let mut dirty_rects = Vec::new();
-            if frame_info.TotalMetadataBufferSize > 0 {
-                let needed_rects =
-                    (frame_info.TotalMetadataBufferSize as usize) / std::mem::size_of::<RECT>() + 1;
-                out.dirty_rect_buf.resize(needed_rects, RECT::default());
-                let mut required_bytes = 0u32;
-                let ok = unsafe {
-                    out.duplication.GetFrameDirtyRects(
-                        (out.dirty_rect_buf.len() * std::mem::size_of::<RECT>()) as u32,
-                        out.dirty_rect_buf.as_mut_ptr(),
-                        &mut required_bytes,
-                    )
-                };
-                if ok.is_ok() {
-                    let count = (required_bytes as usize) / std::mem::size_of::<RECT>();
-                    for r in &out.dirty_rect_buf[..count] {
-                        dirty_rects.push(DirtyRect {
-                            x: r.left,
-                            y: r.top,
-                            width: (r.right - r.left).max(0) as u32,
-                            height: (r.bottom - r.top).max(0) as u32,
-                        });
-                    }
-                }
-            }
-
-            // Decoupled hardware cursor: event-driven on pointer updates, plus the initial
-            // state and a 4 Hz keepalive while the pointer is idle.
             let cursor_update = cursor.extract(
                 &out.duplication,
                 &frame_info,
@@ -2133,106 +2615,45 @@ pub mod windows_dxgi {
                 &mut out.pointer_shape_buf,
             );
 
-            // GPU-to-GPU zero-copy clone of the acquired desktop texture into this output's
-            // persistent VRAM texture. Per DXGI docs, `AcquireNextFrame` still populates
-            // `desktop_res` on pointer-only updates (`LastPresentTime == 0`), in which case the
-            // surface has no new desktop image (and is blank right after `DuplicateOutput`).
-            let mut out_frame = None;
-            let has_desktop_image = frame_info.LastPresentTime != 0;
-            if has_desktop_image && let Some(res) = desktop_res {
-                if let Ok(src_tex) = res.cast::<ID3D11Texture2D>() {
-                    let mut desc = D3D11_TEXTURE2D_DESC::default();
-                    unsafe { src_tex.GetDesc(&mut desc) };
-                    out.ensure_texture(device, desc.Width, desc.Height)?;
-                    let mut copied_ok = false;
-                    if let Some((f_dev, f_ctx, staging_slot)) = out.foreign_adapter.as_mut() {
-                        // Cross-adapter transfer (e.g. indirect virtual display -> NVIDIA NVENC GPU).
-                        let need_staging = staging_slot.as_ref().is_none_or(|st| {
-                            let mut sd = D3D11_TEXTURE2D_DESC::default();
-                            unsafe { st.GetDesc(&mut sd) };
-                            sd.Width != desc.Width || sd.Height != desc.Height
-                        });
-                        if need_staging {
-                            let sdesc = D3D11_TEXTURE2D_DESC {
-                                Width: desc.Width,
-                                Height: desc.Height,
-                                MipLevels: 1,
-                                ArraySize: 1,
-                                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                                SampleDesc: DXGI_SAMPLE_DESC {
-                                    Count: 1,
-                                    Quality: 0,
-                                },
-                                Usage: D3D11_USAGE_STAGING,
-                                BindFlags: 0,
-                                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-                                MiscFlags: 0,
-                            };
-                            let mut new_st = None;
-                            if unsafe { f_dev.CreateTexture2D(&sdesc, None, Some(&mut new_st)) }
-                                .is_ok()
-                            {
-                                *staging_slot = new_st;
-                            }
-                        }
-                        if let (Some(staging), Some(dst_tex)) =
-                            (staging_slot.as_ref(), out.persistent_tex.as_ref())
-                        {
-                            unsafe {
-                                f_ctx.CopyResource(staging, &src_tex);
-                                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-                                if f_ctx
-                                    .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
-                                    .is_ok()
-                                {
-                                    context.UpdateSubresource(
-                                        dst_tex,
-                                        0,
-                                        None,
-                                        mapped.pData,
-                                        mapped.RowPitch,
-                                        mapped.RowPitch * desc.Height,
-                                    );
-                                    f_ctx.Unmap(staging, 0);
-                                    copied_ok = true;
-                                }
-                            }
-                        }
-                    } else if let Some(dst_tex) = out.persistent_tex.as_ref() {
-                        unsafe {
-                            context.CopyResource(dst_tex, &src_tex);
-                        }
-                        copied_ok = true;
-                    }
-                    if copied_ok && let Some(dst_tex) = out.persistent_tex.as_ref() {
-                        out.frame_seq += 1;
-                        out_frame = Some(CapturedFrame {
-                            surface_id,
-                            width: desc.Width,
-                            height: desc.Height,
-                            frame_seq: out.frame_seq,
-                            capture_timestamp_us: now_us(),
-                            dirty_rects,
-                            cursor_update: cursor_update.clone(),
-                            pixels: CapturedPixelSource::GpuD3d11Texture {
-                                raw_texture_ptr: dst_tex.as_raw() as usize,
-                                raw_device_ptr: device.as_raw() as usize,
-                            },
-                        });
-                    }
-                }
+            // A pointer-only acquisition carries no new desktop image. Keep the cached
+            // pixels and always pair a successful AcquireNextFrame with ReleaseFrame,
+            // including when allocating or mapping a texture failed.
+            let copied = if frame_info.LastPresentTime == 0 {
+                Ok(None)
+            } else {
+                out.copy_image(device, context, desktop_res, &frame_info, surface_id)
+            };
+            // SAFETY: every successful `AcquireNextFrame` must be released exactly once, even
+            // when copying failed; `out` is still in `outputs` here.
+            if let Err(err) = unsafe { out.duplication.ReleaseFrame() } {
+                // A failed release leaves the duplication unusable; drop it and re-bind later.
+                outputs.remove(&display_id);
+                pending_cursors.remove(&display_id);
+                debug!(display_id, "DXGI release failed, will re-bind: {err}");
+                return Ok(None);
             }
-
-            let _ = unsafe { out.duplication.ReleaseFrame() };
-            if out_frame.is_none() {
-                if let Some(cursor) = cursor_update {
-                    // Pointer-only frame (desktop image unchanged): keep it for `take_cursor_update`.
-                    pending_cursors.insert(display_id, cursor);
+            let mut frame = match copied {
+                Err(err) if out.identity.is_prismadesk_idd || out.foreign_adapter.is_some() => {
+                    // A failed staging allocation/map invalidates just this output.
+                    // Re-bind and require a full initial image before using deltas again.
+                    outputs.remove(&display_id);
+                    pending_cursors.remove(&display_id);
+                    self.note_bind_failure(display_id, &err);
+                    return Ok(None);
                 }
+                other => other?,
+            };
+            if let Some(image) = frame.as_mut() {
+                bind_failures.remove(&display_id);
+                image.cursor_update = cursor_update;
+            } else if let Some(cursor) = cursor_update {
+                pending_cursors.insert(display_id, cursor);
             }
-            Ok(out_frame)
+            Ok(frame)
         }
 
+        /// Clears any WGC window config for desktop targets and binds the requested output; for
+        /// window targets it records the WGC config without binding a DXGI output.
         fn reconfigure_target(&mut self, target: CaptureTarget) -> Result<(), CaptureError> {
             match target {
                 CaptureTarget::DesktopDisplay { display_id } => {
@@ -2250,6 +2671,9 @@ pub mod windows_dxgi {
             }
         }
 
+        /// Returns a pending cursor update queued by a pointer-only frame, otherwise emits an
+        /// initial or 4 Hz Win32-sampled keepalive and assigns it to the display under the pointer
+        /// (falling back to `surface_id` when the point lies outside known display rectangles).
         fn take_cursor_update(&mut self, surface_id: u64) -> Option<CursorFastUpdate> {
             let display_id = surface_id as u32;
             if let Some(pending) = self.pending_cursors.remove(&display_id) {

@@ -1,9 +1,16 @@
-//! Local mouse / keyboard events -> `InputEvent` for the remote machine, plus [`HeldInputTracker`]
+//! Local mouse / keyboard events -> `InputEvent` for the remote machine, plus `HeldInputTracker`
 //! fail-safe zero-stuck-key tracking across focus loss, capture release, and display switches.
 //!
 //! Keys are sent as Windows virtual-key code plus PS/2 set-1 scancode, which is what
 //! `prismadesk-host` injects with `SendInput`; the macOS host maps the same pair to macOS key
 //! codes. Text produced by an input method goes through `UnicodeText` instead of key presses.
+//!
+//! `translate` converts a batch of `egui` events into remote input events for one surface:
+//! pointer coordinates are normalised to `0.0..=1.0` relative to the remote picture rectangle
+//! (`rect`) and stamped with `surface_id`; pointer events outside the rectangle are ignored
+//! while key events are translated regardless of pointer position. `HeldInputTracker` wraps
+//! `translate` in `HeldInputTracker::translate_tracked` and can emit a balanced release
+//! sequence via `HeldInputTracker::release_all` when focus or capture is lost.
 
 use std::collections::BTreeMap;
 
@@ -11,20 +18,33 @@ use egui::{Event, ImeEvent, Key, PointerButton, Pos2, Rect};
 use prismadesk_proto::{InputEvent, MouseButton};
 
 /// A key in the form the host injects.
+///
+/// Both `vk` (Windows virtual-key code) and `scancode` (PS/2 set-1 make code) are carried
+/// because Windows injects with `SendInput` while the macOS host translates the same pair to its
+/// own key codes. `extended` marks keys that use the `0xE0` prefix on PS/2 hardware.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WinKey {
+    /// Windows virtual-key code (for example `0x41` for `A`).
     pub vk: u16,
+    /// PS/2 set-1 make code without the `0xE0` prefix.
     pub scancode: u16,
+    /// Whether the key requires the `0xE0` extended prefix.
     pub extended: bool,
 }
 
 /// Remembers the last pointer position so wheel events can be tied to the image area.
 #[derive(Debug, Default)]
 pub struct PointerTracker {
+    /// Last pointer position in `egui` screen coordinates, cleared by `Event::PointerGone`.
     last_pos: Option<Pos2>,
 }
 
 impl PointerTracker {
+    /// Returns the position recorded by the most recent pointer event, or `None` when no event
+    /// has been seen or the pointer left the window.
+    ///
+    /// The position may lie outside the remote picture rectangle; callers compare it with the
+    /// rect to decide whether wheel input belongs to the remote surface.
     pub fn last_position(&self) -> Option<Pos2> {
         self.last_pos
     }
@@ -42,12 +62,19 @@ pub struct HeldInputTracker {
 }
 
 impl HeldInputTracker {
+    /// Creates an empty tracker; equivalent to `HeldInputTracker::default()`.
     #[allow(dead_code)]
     pub fn new() -> Self {
         Self::default()
     }
 
     /// Observes one outgoing [`InputEvent`] and updates held key/button state.
+    ///
+    /// Presses add the key or button, releases remove it, and [`InputEvent::ReleaseAllKeys`]
+    /// clears everything. Key releases that do not match a recorded `(scancode, is_extended)`
+    /// entry fall back to removing every key with the same non-zero virtual-key code, covering
+    /// layout or scancode mismatches. Button presses are stored in press order and duplicates are
+    /// ignored. Other event kinds are ignored.
     pub fn observe(&mut self, event: &InputEvent) {
         match *event {
             InputEvent::KeyboardKey {
@@ -93,7 +120,9 @@ impl HeldInputTracker {
         }
     }
 
-    /// Observes a slice of outgoing [`InputEvent`]s.
+    /// Observes a slice of outgoing [`InputEvent`]s in order.
+    ///
+    /// Equivalent to calling [`Self::observe`] for each event.
     #[allow(dead_code)]
     pub fn observe_batch(&mut self, events: &[InputEvent]) {
         for ev in events {
@@ -101,16 +130,19 @@ impl HeldInputTracker {
         }
     }
 
+    /// Returns the number of currently depressed keys.
     #[allow(dead_code)]
     pub fn held_key_count(&self) -> usize {
         self.held_keys.len()
     }
 
+    /// Returns the number of currently depressed mouse buttons.
     #[allow(dead_code)]
     pub fn held_button_count(&self) -> usize {
         self.held_buttons.len()
     }
 
+    /// Returns `true` when no key or mouse button is currently held.
     #[allow(dead_code)]
     pub fn is_empty(&self) -> bool {
         self.held_keys.is_empty() && self.held_buttons.is_empty()
@@ -118,6 +150,11 @@ impl HeldInputTracker {
 
     /// Drains all currently held mouse buttons and keyboard keys (releasing non-modifier keys
     /// before modifier keys `Shift/Ctrl/Alt/Win`), followed by [`InputEvent::ReleaseAllKeys`].
+    ///
+    /// Buttons are released first in press order, then keys with regular keys sorted by
+    /// `(scancode, extended)` before modifiers, then the final `ReleaseAllKeys` sentinel. The
+    /// tracker is empty afterwards; calling this on an empty tracker still returns one
+    /// `ReleaseAllKeys` event.
     #[allow(dead_code)]
     pub fn release_all(&mut self) -> Vec<InputEvent> {
         let mut out =
@@ -151,7 +188,11 @@ impl HeldInputTracker {
         out
     }
 
-    /// Translates `egui` events via [`translate`] and automatically records every emitted event.
+    /// Translates `egui` events via [`translate`] and automatically records every emitted
+    /// event.
+    ///
+    /// The returned vector is exactly what [`translate`] produced; it is also fed through
+    /// [`Self::observe_batch`] so the tracker reflects presses and releases in the batch.
     #[allow(dead_code)]
     pub fn translate_tracked(
         &mut self,
@@ -166,6 +207,10 @@ impl HeldInputTracker {
     }
 }
 
+/// Returns `true` for virtual-key codes of Shift, Ctrl, Alt and the left/right Windows keys.
+///
+/// Covers the generic `0x10..=0x12` range, `0x5B`/`0x5C` (left/right Super) and the
+/// left/right modifier codes `0xA0..=0xA5`.
 #[inline]
 fn is_modifier_vk(vk: u16) -> bool {
     matches!(
@@ -175,6 +220,12 @@ fn is_modifier_vk(vk: u16) -> bool {
 }
 
 /// Maps an egui key to `(virtual-key, PS/2 set-1 scancode, extended)`.
+///
+/// Keys with no physical PC equivalent return `None` (the catch-all arm), so callers can skip
+/// them. Shifted character keys (`Colon`, `Exclamationmark`, ...) reuse the physical key of
+/// their unshifted counterpart; dedicated Copy/Cut/Paste keys map to the physical C/X/V keys.
+/// F13..=F24 use VK `0x7C..=0x87` with non-extended scancodes `0x64..=0x6F`, and right-hand
+/// modifiers, navigation keys and Super use `extended = true`.
 pub fn win32_key(key: Key) -> Option<WinKey> {
     use Key::*;
     let (vk, scancode, extended) = match key {
@@ -301,6 +352,9 @@ pub fn win32_key(key: Key) -> Option<WinKey> {
 }
 
 /// Synthesizes a complete remote `Ctrl + <letter>` chord (`Ctrl down -> key down -> key up -> Ctrl up`).
+///
+/// The modifier is the left Control key (virtual key `0xA2`, scancode `0x1D`, non-extended).
+/// Returns `None` when `letter` has no physical mapping in [`win32_key`].
 #[allow(dead_code)]
 pub fn ctrl_letter_chord(letter: Key) -> Option<[InputEvent; 4]> {
     let win = win32_key(letter)?;
@@ -332,21 +386,42 @@ pub fn ctrl_letter_chord(letter: Key) -> Option<[InputEvent; 4]> {
     ])
 }
 
+/// Returns the four events for a remote `Ctrl+C` copy chord (see [`ctrl_letter_chord`]).
+///
+/// # Panics
+///
+/// Panics if `Key::C` has no key mapping, which cannot happen for the fixed table in
+/// [`win32_key`].
 #[allow(dead_code)]
 pub fn copy_chord_events() -> [InputEvent; 4] {
     ctrl_letter_chord(Key::C).expect("Key::C mapped")
 }
 
+/// Returns the four events for a remote `Ctrl+X` cut chord (see [`ctrl_letter_chord`]).
+///
+/// # Panics
+///
+/// Panics if `Key::X` has no key mapping, which cannot happen for the fixed table in
+/// [`win32_key`].
 #[allow(dead_code)]
 pub fn cut_chord_events() -> [InputEvent; 4] {
     ctrl_letter_chord(Key::X).expect("Key::X mapped")
 }
 
+/// Returns the four events for a remote `Ctrl+V` paste chord (see [`ctrl_letter_chord`]).
+///
+/// # Panics
+///
+/// Panics if `Key::V` has no key mapping, which cannot happen for the fixed table in
+/// [`win32_key`].
 #[allow(dead_code)]
 pub fn paste_chord_events() -> [InputEvent; 4] {
     ctrl_letter_chord(Key::V).expect("Key::V mapped")
 }
 
+/// Maps an `egui` pointer button to the protocol mouse button.
+///
+/// `Extra1` maps to Back and `Extra2` to Forward.
 fn mouse_button(button: PointerButton) -> MouseButton {
     match button {
         PointerButton::Primary => MouseButton::Left,
@@ -357,6 +432,10 @@ fn mouse_button(button: PointerButton) -> MouseButton {
     }
 }
 
+/// Converts `pos` into picture-relative coordinates in `0.0..=1.0`.
+///
+/// A zero-sized rectangle axis yields `0.0` instead of dividing by zero, and results are clamped
+/// to `0.0..=1.0` so positions outside `rect` stay inside the remote surface.
 fn normalized(rect: Rect, pos: Pos2) -> (f32, f32) {
     let size = rect.size();
     let x = if size.x > 0.0 {
@@ -376,6 +455,16 @@ fn normalized(rect: Rect, pos: Pos2) -> (f32, f32) {
 ///
 /// Pointer events outside `rect` are ignored so the surrounding UI stays usable; key events are
 /// converted wherever they happen, because the caller only passes them while input is captured.
+///
+/// Pointer moves update the tracker and, when inside `rect`, emit
+/// [`InputEvent::MouseMoveAbsolute`] with normalised coordinates and `surface_id`. Button
+/// events inside `rect` emit that move first and then [`InputEvent::MouseButton`];
+/// `PointerGone` clears the tracker position. Wheel events are only emitted while the last
+/// known pointer position lies inside `rect`, pass `delta_x` and `delta_y` through unchanged,
+/// and set `is_pixel_precise` for pixel (`Point`) units. Key events prefer `physical_key`
+/// over the layout-dependent `key` and emit [`InputEvent::KeyboardKey`] with no repeat
+/// filtering. Non-empty IME commits become [`InputEvent::UnicodeText`]; `Event::Text` and all
+/// other events are ignored. Output order follows input order.
 pub fn translate(
     events: &[Event],
     rect: Rect,

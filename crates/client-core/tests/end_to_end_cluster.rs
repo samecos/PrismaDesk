@@ -1,3 +1,19 @@
+//! Self-hosted cluster end-to-end test: signaling, remote wake, live host streaming and
+//! virtual displays.
+//!
+//! Starts a real `prismadesk-serverd` (`ServerDaemon`), a real `WakeBuddy`, a real
+//! `HostRuntime` and a client `ClientSession`, all in one process on loopback ephemeral ports.
+//! The test asserts that a powered-off host reports `ClientError::PeerOffline` with the
+//! registered wake buddy, executes a wake plan combining a LAN WoL request through the buddy and
+//! a Home Assistant smart-plug webhook (checking the 102-byte magic packet and one webhook hit),
+//! boots the host, and verifies a client session with 4:4:4/HDR capabilities connects over
+//! direct P2P (not relayed) with video frames, cursor updates, a cursor bitmap and audio. It
+//! then requests an IDD virtual display (asserting it is added only if the driver really creates
+//! it) and a seamless app catalog.
+//!
+//! This test is not #[ignore]d. It runs the real host capture and audio paths, and on Windows
+//! plays an inaudible looping tone through `winmm` so WASAPI loopback produces packets. Run it
+//! only where touching the real desktop and default audio endpoint is acceptable.
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -21,26 +37,44 @@ use prismadesk_wake_buddy::{BuddyConfig, WakeBuddy};
 
 #[cfg(windows)]
 mod host_audio_probe {
+    //! Windows-only audio helper that keeps an endpoint rendering for the live-session check.
+    //!
+    //! Plays a generated -72 dBFS tone through `winmm` so WASAPI loopback on the host has
+    //! packets to deliver while the test is running.
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt;
     use std::path::PathBuf;
 
+    /// `winmm` flag that plays the sound asynchronously and returns immediately.
     const SND_ASYNC: u32 = 0x0001;
+    /// `winmm` flag that restarts the sound continuously until stopped.
     const SND_LOOP: u32 = 0x0008;
+    /// `winmm` flag that treats the sound argument as a file path, not a resource name.
     const SND_FILENAME: u32 = 0x0002_0000;
 
     #[link(name = "winmm")]
     unsafe extern "system" {
+        /// `winmm` entry point that starts or stops waveform playback for this process.
+        ///
+        /// The helper only uses it to start the generated WAV asynchronously and looped, and to
+        /// stop playback by passing a null sound pointer with zero flags.
         fn PlaySoundW(pszSound: *const u16, hmod: *mut c_void, fdwSound: u32) -> i32;
     }
 
     /// Keeps an inaudible tone looping until dropped.
+    ///
+    /// Dropping the guard stops playback and deletes the temporary WAV file written by
+    /// `write_tone_wav`.
     pub struct ToneGuard {
+        /// Path of the temporary WAV file removed on drop.
         path: PathBuf,
     }
 
     impl Drop for ToneGuard {
+        /// Stops playback and deletes the temporary WAV file.
         fn drop(&mut self) {
+            // SAFETY: Both pointer arguments are null so `PlaySoundW` dereferences nothing; zero
+            // flags stop the looping sound previously started by `start`.
             unsafe { PlaySoundW(std::ptr::null(), std::ptr::null_mut(), 0) };
             let _ = std::fs::remove_file(&self.path);
         }
@@ -51,6 +85,8 @@ mod host_audio_probe {
     /// Windows WASAPI loopback delivers packets only while the endpoint is rendering, so a silent
     /// host emits no audio at all. Without this the live-session audio assertion would depend on
     /// whatever the user happens to be playing.
+    ///
+    /// Returns `None` when the WAV cannot be written or `PlaySoundW` fails.
     pub fn start() -> Option<ToneGuard> {
         let path = write_tone_wav()?;
         let wide: Vec<u16> = path
@@ -58,6 +94,8 @@ mod host_audio_probe {
             .encode_wide()
             .chain(std::iter::once(0))
             .collect();
+        // SAFETY: `wide` is a NUL-terminated UTF-16 buffer that stays alive for the call and
+        // `hmod` is null as required with `SND_FILENAME`.
         let ok = unsafe {
             PlaySoundW(
                 wide.as_ptr(),
@@ -68,6 +106,10 @@ mod host_audio_probe {
         (ok != 0).then_some(ToneGuard { path })
     }
 
+    /// Writes a 1-second 48 kHz mono 16-bit PCM WAV holding a 440 Hz tone at amplitude 8.
+    ///
+    /// The file is placed in the system temp directory and named with the current process id so
+    /// concurrent runs do not collide. Returns `None` if the file cannot be written.
     fn write_tone_wav() -> Option<PathBuf> {
         let sample_rate: u32 = 48_000;
         let samples: u32 = sample_rate; // 1 second, looped by PlaySound
@@ -96,6 +138,14 @@ mod host_audio_probe {
     }
 }
 
+/// Verifies the full self-hosted cluster flow from cold boot through remote wake to streaming.
+///
+/// The daemon, wake buddy, host runtime and client all run as tasks in this process on loopback
+/// ephemeral ports. The test wakes a powered-off host
+/// through the registered wake buddy and a local webhook listener, then connects a client and
+/// asserts direct (non-relayed) 4:4:4/HDR video, cursor updates including a bitmap, and audio; it
+/// also requests an IDD virtual display and the seamless app catalog. A failure points at one of
+/// those stages of cluster wiring, wake orchestration, or media delivery.
 #[tokio::test]
 async fn full_cluster_cold_boot_wake_then_rtx5070ti_444_streaming_virtual_display_and_seamless_apps()
 {
@@ -132,6 +182,7 @@ async fn full_cluster_cold_boot_wake_then_rtx5070ti_444_streaming_virtual_displa
         })
     };
 
+    // Poll up to about 600 ms for the buddy's asynchronous registration to land in serverd.
     // Wait briefly for Wake-Buddy to register with serverd
     for _ in 0..30 {
         if daemon.status().online_wake_buddies.len() == 1 {
@@ -184,7 +235,8 @@ async fn full_cluster_cold_boot_wake_then_rtx5070ti_444_streaming_virtual_displa
         other => panic!("expected PeerOffline, got {other:?}"),
     }
 
-    // 4. Trigger 3-in-1 Remote Power-On (Wake-Buddy LAN WoL + HomeAssistant Smart-Plug Webhook)
+    // 4. Trigger remote power-on: Wake-Buddy LAN WoL plus the Home Assistant smart-plug webhook.
+    // The plan runs both methods; the packet and webhook are captured on loopback listeners.
     let wol_sniffer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let wol_sniffer_port = wol_sniffer.local_addr().unwrap().port();
     let host_mac = parse_mac_address("A0:B1:C2:D3:E4:F5").unwrap();
@@ -247,6 +299,7 @@ async fn full_cluster_cold_boot_wake_then_rtx5070ti_444_streaming_virtual_displa
     .await
     .expect("Wake-Buddy must broadcast WoL packet")
     .unwrap();
+    // A WoL magic packet is 6 bytes of 0xFF followed by 16 copies of the 6-byte MAC: 102 bytes.
     assert_eq!(wol_len, 102);
     assert_eq!(&captured_wol[..102], &build_wol_magic_packet(&host_mac)[..]);
     assert_eq!(ha_hits.load(Ordering::SeqCst), 1);
@@ -268,6 +321,7 @@ async fn full_cluster_cold_boot_wake_then_rtx5070ti_444_streaming_virtual_displa
         fec_overhead_percent: 20,
         retransmit_cache_size: 1024,
         service_mode: true,
+        // Keep power commands as no-ops so this simulated host never powers off the test machine.
         dry_run_power: true,
         require_hardware_encoder: false,
     }));
@@ -278,6 +332,7 @@ async fn full_cluster_cold_boot_wake_then_rtx5070ti_444_streaming_virtual_displa
         })
     };
 
+    // Poll up to 2 s for the host runtime to register online in serverd.
     // Wait until Host registers online in serverd
     for _ in 0..80 {
         if daemon.registry().is_online("win-rtx5070ti") {
@@ -344,6 +399,7 @@ async fn full_cluster_cold_boot_wake_then_rtx5070ti_444_streaming_virtual_displa
     .await
     .expect("client must punch P2P and connect to RTX 5070 Ti host");
 
+    // Poll up to 5 s for AuthResult, live 4:4:4 frames, cursor updates and audio.
     // Wait for AuthResult + live 4:4:4 frames + cursor + audio
     for _ in 0..200 {
         if session.stats().state == SessionConnectionState::Connected

@@ -1,6 +1,6 @@
 # PrismaDesk IDD 驱动（Windows 虚拟显示器）
 
-这是一个最小可用的 UMDF 2 + IddCx 间接显示驱动，用于给无物理显示器的被控端创建可被 DXGI Desktop Duplication 采集的虚拟显示器，并通过命名管道接受 PrismaDesk 宿主端的创建、调整尺寸和移除命令。
+这是一个 UMDF 2 + IddCx 间接显示驱动。PrismaDesk 宿主通过命名管道管理虚拟屏，通过 DXGI Desktop Duplication 采集画面。驱动本身不做读回、缩放或视频编码。
 
 参考并复用了 Microsoft `Windows-driver-samples` 中 `IddSampleDriver` 的 IddCx / SwapChain 框架（MIT License）。
 
@@ -12,6 +12,7 @@
 
   ```json
   {"op":"capabilities","request_id":41}
+  {"op":"stats","request_id":45,"display_id":100}
   {"op":"create","request_id":42,"display_id":100,"width":2560,"height":1440,"refresh_hz":120,"dpi_scale_percent":100,"hdr":false,"sandbox":false}
   {"op":"resize","request_id":43,"display_id":100,"width":1920,"height":1080,"refresh_hz":60,"dpi_scale_percent":100}
   {"op":"remove","request_id":44,"display_id":100}
@@ -46,7 +47,7 @@
 
 - 常见错误码包括 `invalid_command`、`line_too_long`、`adapter_not_ready`、`invalid_geometry`、`monitor_limit`、`display_not_found`、`iddcx_monitor_create_failed`、`iddcx_monitor_arrival_failed`、`iddcx_monitor_departure_failed` 和 `internal_error`。具体 NTSTATUS 仍写入驱动日志，失败应答不伪造 OS 目标身份。
 - 每块屏独立支持 640x480 到 7680x4320、24Hz 到 360Hz 的任意合法组合，不依赖 EDID 像素时钟，也不存在固定“4×4K”模板。
-- 驱动启动时如果没有发现任何其他显示输出，会自动创建一块 `1920x1080@60`、`display_id=0` 的默认虚拟屏。宿主后续必须显式使用该逻辑 ID 操作它，而不是使用 DXGI ordinal。
+- 驱动只在成功枚举且显示输出数为零时自动创建 `1920x1080@60`、`display_id=0` 的默认虚拟屏。[Session 0 下 EnumOutputs 可能不可用](https://learn.microsoft.com/en-us/windows/win32/api/dxgi/nf-dxgi-idxgiadapter-enumoutputs)，此时保留显式创建路径。
 - 控制管道仍由单个工作线程串行处理，带 1.5 秒空闲 I/O 超时；首个实例使用 `FILE_FLAG_FIRST_PIPE_INSTANCE`，模式包含 `PIPE_REJECT_REMOTE_CLIENTS`。
 - 设备 D0Entry/D0Exit 启动/停止控制管道；成功移除虚拟屏时调用 `IddCxMonitorDeparture`，不得再次 `WdfObjectDelete` 同一个 monitor 对象。
 - 运行日志写入 `C:\ProgramData\PrismaDesk\idd-driver.log`，同时输出到 `OutputDebugStringA`。
@@ -58,18 +59,68 @@
 - [IDDCX_ADAPTER_CAPS](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/iddcx/ns-iddcx-iddcx_adapter_caps)
 - [IDDCX_MONITOR_INFO / ConnectorIndex](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/iddcx/ns-iddcx-iddcx_monitor_info)
 
-本驱动将 `MaxMonitorsSupported` 声明为 **64 个虚拟连接器/适配器**。这是有意的驱动资源预算：每个活动显示器可能持有一个 D3D11 设备和一个 SwapChain 消费线程，不能接受本地管道客户端无上限地增长这些资源。它不是 Microsoft 公布的 Windows 硬上限，也不代表任何 GPU 都能以任意模式流畅运行 64 屏；实际创建可能更早因 IddCx、WDF、D3D11、渲染 GPU 或内存资源失败。宿主应先查询 `capabilities`，并以每条命令的真实失败应答降级。
+本驱动将 `MaxMonitorsSupported` 声明为 **64 个虚拟连接器/适配器**。每块活动屏仍独占交换链、缓冲区和消费线程。同一适配器内，渲染 LUID 相同的活动屏共享 D3D11 设备。实际可用屏数取决于 IddCx、WDF、GPU 和内存资源。宿主应先查询 `capabilities`，再按逐屏应答降级。
 
 显示器表使用 `std::vector<MonitorSlot>`，创建时复用空槽或按需追加，删除时清空槽位而不移动其他槽的 `ConnectorIndex`。容量判断与 IddCx 声明使用同一个 `kMaxMonitors`，不会再出现固定 8 项数组与能力声明脱节。
 
 `OsAdapterLuid + OsTargetId` 是 IddCx 官方提供给配套应用的身份通道；Microsoft 特别说明驱动不应依赖 `ConnectorIndex` 到 `OsTargetId` 的内部映射：[IDARG_OUT_MONITORARRIVAL](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/iddcx/ns-iddcx-idarg_out_monitorarrival)。该身份对应**某次 arrival**，resize 的热插拔/回滚可能改变目标标识，宿主必须重新枚举。驱动不生成、不猜测也不返回 DXGI ordinal。
 
+## 性能目标和验证
+
+[ToDesk 性能页](https://www.todesk.com/special_superperformance.html)列出 8K、360 FPS、4:4:4 和低于 3 ms 的端到端延迟。这里单独验收驱动和采集阶段。模式上限不能直接换算成客户端帧率。驱动内计时不包含编码、网络、解码和显示。
+
+| 场景 | 验收目标 | 验证方式 |
+| --- | --- | --- |
+| 静止桌面 | 等待期间 0 次定时重试 | 帧泵收到 `E_PENDING` 后只等[可用帧事件](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/iddcx/ns-iddcx-idarg_in_setswapchain)或停止事件。管道连接也由事件唤醒。 |
+| 同卡多屏 | 每个有效渲染 LUID 复用一个设备 | 设备池只保存弱引用。最后一条链结束后释放设备。设备被移除或绑定失败时，后续分配重新创建。 |
+| 连续更新 | 稳态 99% 以上的成功帧处理耗时不超过 250 µs | 在装有新版驱动的测试机上采样。另查失败数、重新分配次数和实际更新率。 |
+| 文本、窗口移动 | 局部复制与整帧复制的 BGRA 逐字节一致 | 用非对齐宽度、4K 和 8K 离屏图，分别验证同设备复制和经暂存纹理上传。 |
+
+多显卡主机只有一张 NVIDIA 硬件显卡时，驱动在首屏接入前按宿主 NVENC 偏好设置[渲染适配器提示](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/iddcx/nf-iddcx-iddcxadaptersetrenderadapter)。每条链仍以 Windows 实际指定的 LUID 为准。双显卡笔记本的独显功耗需要实机测量。
+
+宿主只对身份已确认、未旋转的 PrismaDesk 输出启用局部复制。宿主从[当前 DXGI 桌面图](https://learn.microsoft.com/en-us/windows/win32/direct3ddxgi/desktop-dup-api)读取脏矩形和移动目标的外接矩形。没有上一帧、尺寸变化、受保护内容被遮盖、元数据异常、移动矩形超过 32 个或外接矩形占半屏以上时走整帧。仅光标变化时保留已有画面。复制失败会使旧图失效。再次绑定同一输出失败时，宿主间隔 100 ms 重试。显式刷新 IDD 身份后可立即重试。
+
+### 离屏测试
+
+在仓库根目录运行以下命令。第一条只需要 MSVC 和 Windows SDK，管道使用进程专属名称。第二条附加真实 D3D11 设备创建测试。最后一条运行独立的合成纹理测试。它们均不需要安装驱动或捕获用户桌面。
+
+```powershell
+.\drivers\prismadesk-idd\scripts\test-driver.ps1
+.\drivers\prismadesk-idd\scripts\test-driver.ps1 -Gpu
+cargo test --locked -p prismadesk-host --lib -- capture_dxgi_wgc:: display_reconciler::tests:: idd_client::tests::
+cargo test --locked --release -p prismadesk-host --lib capture_dxgi_wgc::idd_copy::tests::offscreen_idd_pixels_and_transfer_time -- --ignored --exact --nocapture
+```
+
+4K 测试交替复制整帧和 192×64 小块。每条路径预热 10 次，计时 100 次，包含一次同步单像素读回。暂存测试创建两个 D3D11 设备，它们可以位于同一张显卡上。全屏游戏或视频仍然需要整帧复制。
+
+`-Gpu` 还会在两个新进程中分别测试四路独立设备和四路共享设备。输出的内存增量来自进程 `PrivateUsage` 和 DXGI 本地内存段 `CurrentUsage`。这里没有创建真实交换链，也不含每屏的图像和编码缓冲区。
+
+### 真机只读统计
+
+对已创建的逻辑屏执行以下命令。每次查询只读一次应答，随后立即断开连接，采样间隔内不占用管道。
+
+```powershell
+.\drivers\prismadesk-idd\scripts\measure-driver.ps1 -DisplayId 100 -Seconds 30
+```
+
+`stats` 的计数从本次 arrival 开始。未知屏返回 `display_not_found`。脚本校验请求和显示器身份，遇到 `arrival_qpc` 变化时丢弃整段采样。各计数独立读取，采样边界上可能相差一帧。宜使用较长的采样窗口。
+
+| 应答中 `stats` 的字段 | 含义 |
+| --- | --- |
+| `running`、`assignments`、`device_reuses` | 当前交换链是否工作、已分配次数及其中的设备复用次数 |
+| `frames`、`waits` | 成功完成的帧数及进入事件等待的次数。桌面静止时可以没有新帧。 |
+| `processing_us`、`over_250_us` | 从成功取帧调用开始到报告完成的累计微秒数，以及超过 250 µs 的帧数。排除等待时间。 |
+| `failures`、`last_failure` | 设备或处理失败次数及最近一次 HRESULT。热插拔期间应结合重新分配次数判断。 |
+
+建议分别测静态文字、连续滚动和全屏运动，逐屏记录实际分辨率、刷新率、帧数和超时比例。单独验证 1080p 高刷、4K 120 Hz 和 8K 低刷。另用两端一致的输入和画面标记测量端到端延迟。
+
 ## 文件
 
 - `Driver.h` / `Driver.cpp`：IddCx 适配器、动态显示器表、模式回调、SwapChain 消费线程。
+- `FramePump.h`、`RenderDevice.h` / `RenderDevice.cpp`：帧事件、耗时计数和 D3D11 设备复用。
 - `ControlPipe.h` / `ControlPipe.cpp`：命名管道服务端（单线程串行处理 + 备用监听实例）和 JSON 行解析。
 - `Log.h` / `Log.cpp`：文件日志和调试输出。
-- `PrismaDeskIddDriver.inf`：UMDF + IddCx 安装信息。
+- `PrismaDeskIddDriver.inf`：UMDF + IddCx 安装信息。1.0.1.0 起直接从 [Driver Store](https://learn.microsoft.com/en-us/windows-hardware/drivers/develop/run-from-driver-store) 加载 DLL。
 - `PrismaDeskIddDriver.vcxproj`：Visual Studio 驱动工程（x64）。
 - `scripts/`：`build-driver.ps1`、`sign-driver.ps1`、`install-driver.ps1`、`uninstall-driver.ps1`。
 
@@ -185,11 +236,11 @@ $pipe.Dispose()
 
 ## 宿主集成注意点 / 已知限制
 
-1. **宿主代码必须同步升级读写路径。** 当前历史客户端只以 write 方式打开管道；与本驱动配套时应改为 read/write，维护 `request_id` 关联，并等待匹配且 `ok=true` 的应答后再更新 `DisplayTopology`。`create`、`resize`、`remove` 的失败都不能被忽略。
+1. **同时更新驱动和宿主。** 设备复用和等待逻辑在驱动内。局部复制在 `crates/host-win/src/capture_dxgi_wgc/idd_copy.rs`，桌面端与独立宿主共用。新客户端必须等待匹配且 `ok=true` 的管道应答，并核实 OS 身份后再使用该屏。
 2. **不要再用 DXGI ordinal 当 `display_id`。** 首选直接用 `DISPLAYCONFIG_PATH_TARGET_INFO.adapterId`（LUID 高低两部分）与 `id` 匹配应答中的 `OsAdapterLuid/OsTargetId`。需要跨 arrival 关联时，用 `QueryDisplayConfig` + `DisplayConfigGetDeviceInfo` 取得 target 的 `DevicePath`，再通过 CfgMgr/SetupAPI 查询 monitor 的 `ContainerId`，与应答的 `container_id` 对照。枚举序号只可用于本次遍历，不可持久化。
 3. **resize 是热插拔。** 宿主的 Desktop Duplication 必须容忍 `ACCESS_LOST` 并重新绑定。新模式 arrival 失败时驱动会尝试恢复旧模式，但应答仍为 `ok=false`，且恢复后的 target 也可能重新枚举；旧模式 departure 失败时则直接中止替换，避免可能重复接入。任何替换失败后都应重新 QueryDisplayConfig，而不是沿用旧 ordinal/target。`ok=true` 仅证明 IddCx 已接受 arrival，不等于 SwapChain/DXGI 采集已经就绪。
 4. **按真实能力失败降级。** `monitor_limit` 表示本 IDD 适配器 64 个连接器的明确预算已耗尽；其他 `iddcx_*_failed` 或资源异常也必须减少虚拟屏或改用已有真实输出。不得预先按 4 屏、4K 或同质化分辨率拒绝合法请求，也不得在失败后继续通告一个无法采集的逻辑屏。
 5. `dpi_scale_percent` 和 `hdr` 目前只记录在驱动配置中，未实现 Windows DPI 物理尺寸推导或 HDR10 元数据输出。
 6. 管道 DACL 允许交互式登录用户（`IU`）读写，以便普通桌面权限的 PrismaDesk 宿主使用；阻止了远程客户端和首个实例抢占，但同一交互用户仍可访问该本地管道。
 7. 没有 EDID，Windows 会显示为通用显示器，无法反映真实厂商/序列号信息。
-8. 本次纵向改造只覆盖驱动侧。零显示器会话启动、主控异构模式上报、宿主拓扑提交和采集端稳定身份绑定仍需在对应宿主模块落地并做真机验证。
+8. 离屏基准不能覆盖真机的热插拔、跨物理 GPU 传输、桌面合成和双机串流。

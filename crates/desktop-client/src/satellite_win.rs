@@ -6,6 +6,33 @@
 //! `DXGI_PRESENT_ALLOW_TEARING` when `IDXGIFactory5` reports tearing support) for zero-judder
 //! 160Hz / 240Hz / 360Hz presentation, 0ms hardware `HCURSOR` rendering (`CreateIconIndirect`),
 //! and per-screen `surface_id`-tagged mouse & keyboard capture.
+//!
+//! # Role
+//!
+//! This module backs the desktop client's "native multi-screen satellite windows" mode: instead
+//! of drawing remote video inside the egui viewer panel, `ui.rs` creates a
+//! `SatelliteWindowManager` and calls `SatelliteWindowManager::sync_topology` to pop one
+//! borderless-capable OS window per remote display. Each window owns a D3D11 device, a flip-model
+//! SwapChain and a dedicated message-loop thread. Decoded RGBA frames from the client-core video
+//! pipeline arrive through the `RgbaFrameSink` returned by
+//! `SatelliteWindowManager::make_frame_sink` (or the explicit `present_rgba*` methods), and
+//! local mouse/keyboard input in a satellite window is reported back as
+//! `SatelliteInputEvent` values on the channel supplied to `SatelliteWindowManager::new`.
+//!
+//! # Threading and state
+//!
+//! All Win32 window state (HWND, `WNDPROC` state, D3D11 device/context and SwapChain) is owned by
+//! the window's own thread, created in `imp::SatelliteWindowWorker::spawn`. Other threads
+//! communicate with it through an `Arc`-shared mailbox of atomics, a single-slot latest-frame
+//! slot, a command vector and a condition variable; `PostMessageW` with module-private
+//! `WM_APP` messages wakes the loop. Cursor bitmaps and frames are copied into the mailbox, so
+//! callers never need to keep the source buffers alive.
+//!
+//! # Platform support
+//!
+//! On Windows the module compiles `imp` and creates real HWNDs and D3D11 SwapChains. On other
+//! platforms `imp` is not compiled and `SatelliteWindowManager` degrades to a stub that
+//! reports no monitors, no active windows and accepts presentation calls as no-ops.
 
 #![allow(dead_code)]
 
@@ -20,15 +47,22 @@ use crate::decode::{RgbaFrameSink, RgbaFrameView};
 /// Specification for one remote display satellite window.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SatelliteDisplaySpec {
+    /// Remote display identifier; also used as the window's map key and `surface_id` source.
     pub display_id: u32,
+    /// Media track carrying this display's video stream.
     pub track_id: u16,
+    /// Human-readable remote display name from the topology descriptor.
     pub name: String,
+    /// Native frame width in pixels, at least 1.
     pub width: u32,
+    /// Native frame height in pixels, at least 1.
     pub height: u32,
+    /// Remote display refresh rate in hertz, at least 60.
     pub refresh_hz: u16,
 }
 
 impl SatelliteDisplaySpec {
+    /// Returns the OS window title shown for this satellite window.
     pub fn window_title(&self) -> String {
         format!(
             "PrismaDesk Screen #{} — {}x{} @ {}Hz",
@@ -36,6 +70,8 @@ impl SatelliteDisplaySpec {
         )
     }
 
+    /// Builds a spec from a signaling `DisplayDescriptor`, clamping invalid dimensions and refresh
+    /// rates to the minimum accepted values (1x1 at 60 Hz).
     pub fn from_descriptor(desc: &DisplayDescriptor, track_id: u16) -> Self {
         Self {
             display_id: desc.display_id,
@@ -51,51 +87,76 @@ impl SatelliteDisplaySpec {
 /// Decoded RGBA8888 cursor shape bitmap for hardware Win32 `HCURSOR` creation.
 #[derive(Debug, Clone)]
 pub struct SatelliteCursorBitmap {
+    /// Cursor width in pixels.
     pub width: u16,
+    /// Cursor height in pixels.
     pub height: u16,
+    /// Hotspot X offset in pixels, clamped to `width - 1` before use.
     pub hotspot_x: u16,
+    /// Hotspot Y offset in pixels, clamped to `height - 1` before use.
     pub hotspot_y: u16,
+    /// Row-major RGBA8 pixels, `width * height * 4` bytes.
     pub rgba: Vec<u8>,
 }
 
 /// Fast-path cursor update routed to the matching satellite window.
 #[derive(Debug, Clone)]
 pub struct SatelliteCursorUpdate {
+    /// Target surface identifier; cast to `u32` to find the satellite window by display ID.
     pub surface_id: u64,
+    /// Cursor X position reported by the host, passed through for diagnostics only.
     pub x: i32,
+    /// Cursor Y position reported by the host, passed through for diagnostics only.
     pub y: i32,
+    /// Whether the OS cursor should be shown while over the client area.
     pub visible: bool,
+    /// Hash identifying `shape` in the per-window `HCURSOR` cache.
     pub shape_hash: u64,
+    /// New cursor bitmap, if the shape changed; `None` reuses the cached cursor for
+    /// `shape_hash` (or leaves the current cursor untouched if it is not cached).
     pub shape: Option<SatelliteCursorBitmap>,
 }
 
 /// Local physical monitor geometry discovered via `EnumDisplayMonitors`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LocalMonitorRect {
+    /// Left edge of the full monitor rectangle in virtual-screen pixels.
     pub left: i32,
+    /// Top edge of the full monitor rectangle in virtual-screen pixels.
     pub top: i32,
+    /// Right edge of the full monitor rectangle in virtual-screen pixels (exclusive).
     pub right: i32,
+    /// Bottom edge of the full monitor rectangle in virtual-screen pixels (exclusive).
     pub bottom: i32,
+    /// Left edge of the monitor work area (excluding taskbar and app bars).
     pub work_left: i32,
+    /// Top edge of the monitor work area.
     pub work_top: i32,
+    /// Right edge of the monitor work area (exclusive).
     pub work_right: i32,
+    /// Bottom edge of the monitor work area (exclusive).
     pub work_bottom: i32,
+    /// Whether Windows reports this monitor as the primary monitor.
     pub is_primary: bool,
 }
 
 impl LocalMonitorRect {
+    /// Returns the full monitor width in pixels, clamped to at least 1.
     pub fn width(&self) -> u32 {
         (self.right - self.left).max(1) as u32
     }
 
+    /// Returns the full monitor height in pixels, clamped to at least 1.
     pub fn height(&self) -> u32 {
         (self.bottom - self.top).max(1) as u32
     }
 
+    /// Returns the work-area width in pixels, clamped to at least 1.
     pub fn work_width(&self) -> u32 {
         (self.work_right - self.work_left).max(1) as u32
     }
 
+    /// Returns the work-area height in pixels, clamped to at least 1.
     pub fn work_height(&self) -> u32 {
         (self.work_bottom - self.work_top).max(1) as u32
     }
@@ -105,32 +166,50 @@ impl LocalMonitorRect {
 #[derive(Debug, Clone, PartialEq)]
 pub enum SatelliteInputEvent {
     /// Mouse move / button / wheel / scancode tagged with `surface_id` (`display_id as u64`).
+    /// `surface_id` duplicates the target surface stored inside `event` for quick routing.
     Input { surface_id: u64, event: InputEvent },
-    /// User toggled borderless fullscreen (`F11`) on a satellite window.
+    /// User toggled borderless fullscreen (`F11`) on a satellite window; `display_id` is the
+    /// window's display and `fullscreen` is the new state.
     FullscreenToggled { display_id: u32, fullscreen: bool },
-    /// User closed a satellite window.
+    /// User closed a satellite window (`WM_CLOSE`); the window thread then exits and the
+    /// manager should drop the worker via `close_window(display_id)`.
     WindowClosed { display_id: u32 },
-    /// Focus entered or left a satellite window.
+    /// Focus entered (`focused = true`) or left (`focused = false`) a satellite window.
     FocusChanged { display_id: u32, focused: bool },
 }
 
 /// Live DXGI SwapChain presentation telemetry for a satellite window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SwapChainTelemetry {
+    /// Remote display identifier this snapshot describes.
     pub display_id: u32,
+    /// Current client-area width in pixels.
     pub window_width: u32,
+    /// Current client-area height in pixels.
     pub window_height: u32,
+    /// Width of the most recently presented frame in pixels.
     pub frame_width: u32,
+    /// Height of the most recently presented frame in pixels.
     pub frame_height: u32,
+    /// Whether the SwapChain was created with `ALLOW_TEARING` (unlocked presentation).
     pub allow_tearing: bool,
+    /// Always `true`; the presenter only ever creates `DXGI_SWAP_EFFECT_FLIP_DISCARD` chains.
     pub swap_effect_flip_discard: bool,
+    /// Whether the last frame took the direct 1:1 `CopyResource` path (no shader scaling).
     pub direct_copy_1to1: bool,
+    /// Whether the window is currently in borderless fullscreen.
     pub fullscreen: bool,
+    /// Cumulative count of successfully presented frames.
     pub frames_presented: u64,
+    /// Capture timestamp in microseconds of the last presented frame (0 until the first frame).
     pub last_capture_pts_us: u64,
 }
 
 /// Computes an aspect-preserving `(x, y, width, height)` viewport inside `(win_w, win_h)`.
+///
+/// The frame is centered and letterboxed/pillarboxed within the client area; all values are in
+/// client pixels as `f32`. Returns the full client rectangle when the window and frame sizes match
+/// exactly, and clamps zero dimensions to 1 to avoid degenerate div-by-zero math.
 pub fn compute_aspect_viewport(win_w: u32, win_h: u32, frame_w: u32, frame_h: u32) -> (f32, f32, f32, f32) {
     let ww = win_w.max(1) as f32;
     let wh = win_h.max(1) as f32;
@@ -150,6 +229,10 @@ pub fn compute_aspect_viewport(win_w: u32, win_h: u32, frame_w: u32, frame_h: u3
 
 /// Maps client-area pixel `(px, py)` against an aspect-preserved viewport `(vx, vy, vw, vh)` into
 /// normalized `[0.0, 1.0]` coordinates (`None` when outside letterbox/pillarbox video bounds).
+///
+/// Returns `None` for a degenerate viewport, and also for points outside the viewport unless
+/// `clamp_outside` is `true`, in which case out-of-bounds points are clamped to the nearest edge
+/// (used while a mouse button is held so drags keep reporting inside the remote screen).
 pub fn normalize_viewport_point(
     px: i32,
     py: i32,
@@ -171,6 +254,11 @@ pub fn normalize_viewport_point(
 }
 
 #[cfg(windows)]
+/// Windows implementation of the native satellite window manager.
+///
+/// Each satellite window runs a dedicated thread that owns the HWND, its `WNDPROC` state and a
+/// `D3d11FlipPresenter`. Producers on other threads submit frames, commands and stop signals
+/// through `Arc`-shared state and wake the window thread with a posted message.
 mod imp {
     use super::*;
     use std::ffi::c_void;
@@ -240,17 +328,25 @@ mod imp {
     };
     use windows::core::{Interface, PCSTR, PCWSTR};
 
+    /// Posted to a satellite HWND after a frame or command is queued in the mailbox.
     const WM_SAT_WAKE: u32 = WM_APP + 0x51;
+    /// Posted to a satellite HWND to ask its message loop to exit and clean up.
     const WM_SAT_SHUTDOWN: u32 = WM_APP + 0x52;
 
+    /// Guards one-time `RegisterClassExW` registration of the shared satellite window class.
     static REGISTER_SATELLITE_CLASS: Once = Once::new();
 
+    /// NUL-terminated UTF-16 name of the shared satellite window class.
     const SATELLITE_CLASS_NAME: &[u16] = &[
         b'P' as u16, b'r' as u16, b'i' as u16, b's' as u16, b'm' as u16, b'a' as u16,
         b'D' as u16, b'e' as u16, b's' as u16, b'k' as u16, b'S' as u16, b'a' as u16,
         b't' as u16, b'W' as u16, b'n' as u16, b'd' as u16, 0,
     ];
 
+    /// HLSL source for the fallback aspect-preserving blit (fullscreen triangle + texture sample).
+    ///
+    /// Only used when the SwapChain size differs from the frame size; the 1:1 path copies the
+    /// source texture directly instead.
     const QUAD_HLSL: &str = r#"
 struct VsOut {
     float4 pos : SV_Position;
@@ -273,50 +369,93 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
 }
 "#;
 
+    /// One decoded RGBA8 frame waiting to be uploaded and presented by the window thread.
     struct PendingFrame {
+        /// Frame width in pixels.
         width: u32,
+        /// Frame height in pixels.
         height: u32,
+        /// Capture presentation timestamp in microseconds, forwarded to telemetry (0 = unknown).
         capture_pts_us: u64,
+        /// Packed RGBA8 pixels, `width * height * 4` bytes; the `Vec` is recycled between frames.
         rgba: Vec<u8>,
     }
 
+    /// Control commands queued from the manager thread for the window thread to drain.
     enum WindowCmd {
+        /// Updates the window title/track metadata if the new spec differs from the current one.
         UpdateSpec(SatelliteDisplaySpec),
+        /// Toggles borderless fullscreen and reports the result via `FullscreenToggled`.
         ToggleFullscreen,
+        /// Shows or hides the window without activating it (or unminimizing on show).
         SetVisible(bool),
+        /// Applies a new hardware cursor shape/visibility update.
         UpdateCursor(SatelliteCursorUpdate),
     }
 
+    /// Lock-free telemetry shared between the window thread and any thread holding the worker.
     struct SharedTelemetry {
+        /// Current client-area width in pixels.
         window_width: AtomicU32,
+        /// Current client-area height in pixels.
         window_height: AtomicU32,
+        /// Width of the last presented frame in pixels.
         frame_width: AtomicU32,
+        /// Height of the last presented frame in pixels.
         frame_height: AtomicU32,
+        /// Whether tearing was enabled on the SwapChain.
         allow_tearing: AtomicBool,
+        /// Whether the last present used the direct 1:1 `CopyResource` path.
         direct_copy_1to1: AtomicBool,
+        /// Current borderless-fullscreen state.
         fullscreen: AtomicBool,
+        /// Cumulative number of frames presented; also the sequence number waited on by blocking
+        /// presenters.
         frames_presented: AtomicU64,
+        /// Capture timestamp in microseconds of the last presented frame.
         last_capture_pts_us: AtomicU64,
+        /// Set once the window thread has begun teardown; presenters fail fast after this.
         closed: AtomicBool,
     }
 
+    /// Shared channel between the manager and a satellite window's thread.
+    ///
+    /// The window thread polls `latest_frame` and `cmds` each loop iteration and is woken by
+    /// `PostMessageW(WM_SAT_WAKE)`; lock ordering is never nested between the two mutexes.
     struct SharedFrameMailbox {
+        /// Single-slot most-recent frame; a newer frame replaces an unconsumed older one.
         latest_frame: Mutex<Option<PendingFrame>>,
+        /// Pending control commands drained in FIFO order by the window thread.
         cmds: Mutex<Vec<WindowCmd>>,
+        /// Signaled after each successful present and on teardown to release blocking presenters.
         present_done: std::sync::Condvar,
+        /// Holds the last presented frame sequence number, paired with `present_done`.
         present_lock: std::sync::Mutex<u64>,
+        /// Lock-free presentation telemetry.
         telem: SharedTelemetry,
     }
 
+    /// Handle to one running satellite window thread and its shared state.
     struct SatelliteWindowWorker {
+        /// Remote display identifier this worker serves.
         display_id: u32,
+        /// Raw `HWND` value used to post messages from other threads without sending `HWND`
+        /// (which is not `Send`). The window is destroyed before the thread exits.
         hwnd_raw: isize,
+        /// Shared mailbox and telemetry for the window.
         mailbox: Arc<SharedFrameMailbox>,
+        /// Cooperative shutdown flag checked by the window thread every loop iteration.
         stop: Arc<AtomicBool>,
+        /// Join handle of the window thread; taken by `shutdown`.
         join: Option<JoinHandle<()>>,
     }
 
     impl SatelliteWindowWorker {
+        /// Spawns the satellite window thread and waits up to 5 seconds for its HWND.
+        ///
+        /// Returns an error if the thread cannot be spawned, the creation handshake times out, or
+        /// window/D3D11 initialization fails on the window thread. The returned worker owns the
+        /// thread handle and shuts the window down on drop.
         fn spawn(
             spec: SatelliteDisplaySpec,
             monitor_slot: usize,
@@ -377,15 +516,28 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
             })
         }
 
+        /// Posts `WM_SAT_WAKE` to the window thread so it re-checks the mailbox.
+        ///
+        /// Posting is asynchronous and safe from any thread; failure (for example a window that
+        /// was already destroyed) is ignored because the window thread also polls on a 1 ms timer.
         fn wake(&self) {
             let hwnd = HWND(self.hwnd_raw as *mut c_void);
             if !hwnd.0.is_null() {
+                // SAFETY: `hwnd_raw` came from `CreateWindowExW` on the window thread; posting a
+                // message to a possibly-destroyed HWND is harmless and returns an error.
                 unsafe {
                     let _ = PostMessageW(Some(hwnd), WM_SAT_WAKE, WPARAM(0), LPARAM(0));
                 }
             }
         }
 
+        /// Copies an RGBA8 frame into the mailbox and wakes the window thread to present it.
+        ///
+        /// The buffer is copied (and the previous frame's allocation reused when possible), so
+        /// `rgba` may be dropped as soon as this returns. Fails fast if the window is closed or
+        /// the buffer is shorter than `width * height * 4` bytes. When `wait_for_present` is
+        /// `true`, blocks until the frame sequence reaches this frame's sequence number, the
+        /// window closes, or a 2 second timeout expires; the timeout is not an error.
         fn present_rgba_sync(
             &self,
             width: u32,
@@ -449,11 +601,17 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
             Ok(())
         }
 
+        /// Queues a control command in the mailbox and wakes the window thread.
         fn send_cmd(&self, cmd: WindowCmd) {
             self.mailbox.cmds.lock().push(cmd);
             self.wake();
         }
 
+        /// Returns a consistent-enough snapshot of the window's presentation telemetry.
+        ///
+        /// Each field is loaded independently with relaxed ordering (acquire for the counters), so
+        /// fields may reflect slightly different instants; `swap_effect_flip_discard` is always
+        /// reported as `true` because the presenter never creates any other SwapChain effect.
         fn telemetry(&self) -> SwapChainTelemetry {
             let t = &self.mailbox.telem;
             SwapChainTelemetry {
@@ -471,21 +629,30 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
             }
         }
 
+        /// Signals the window thread to exit, posts `WM_SAT_SHUTDOWN`, and joins it.
+        ///
+        /// Blocks until the window thread has destroyed its window and D3D11 resources. Safe to
+        /// call more than once; `join` is only present on the first call.
         fn shutdown(&mut self) {
             self.stop.store(true, Ordering::Release);
             let hwnd = HWND(self.hwnd_raw as *mut c_void);
             if !hwnd.0.is_null() {
+                // SAFETY: same HWND ownership reasoning as `wake`; a failed post is tolerated
+                // because the `stop` flag also terminates the loop.
                 unsafe {
                     let _ = PostMessageW(Some(hwnd), WM_SAT_SHUTDOWN, WPARAM(0), LPARAM(0));
                 }
             }
             if let Some(join) = self.join.take() {
+                // The window thread is not the current thread: only the manager calls shutdown,
+                // and the thread never touches its own `SatelliteWindowWorker`.
                 let _ = join.join();
             }
         }
     }
 
     impl Drop for SatelliteWindowWorker {
+        /// Ensures the window thread is joined when the last manager reference is dropped.
         fn drop(&mut self) {
             self.shutdown();
         }
@@ -493,27 +660,48 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
 
     /// Mutable per-HWND state owned strictly by the window's thread and referenced via `GWLP_USERDATA`.
     struct WndProcState {
+        /// Remote display identifier for emitted events and window updates.
         display_id: u32,
+        /// Surface identifier sent with input events; always `display_id as u64`.
         surface_id: u64,
+        /// Channel delivering input/focus/fullscreen/close events to the desktop client.
         input_tx: Sender<SatelliteInputEvent>,
+        /// Current client-area width in pixels, updated from `WM_SIZE`.
         client_w: u32,
+        /// Current client-area height in pixels, updated from `WM_SIZE`.
         client_h: u32,
+        /// Width of the last received frame in pixels (0 until the first frame).
         frame_w: u32,
+        /// Height of the last received frame in pixels (0 until the first frame).
         frame_h: u32,
+        /// Aspect-preserved video rectangle inside the client area as `(x, y, w, h)`.
         viewport: (f32, f32, f32, f32),
+        /// Set by `WM_SIZE` and consumed by the message loop to resize the SwapChain.
         resized_dirty: bool,
+        /// Set by `F11` or `WindowCmd::ToggleFullscreen` and consumed by the message loop.
         toggle_fullscreen_req: bool,
+        /// Set by `WM_CLOSE`; the message loop uses it to break and tear down.
         close_req: bool,
+        /// Current borderless-fullscreen state.
         fullscreen: bool,
+        /// Window placement saved when entering borderless fullscreen, restored on exit.
         saved_placement: WINDOWPLACEMENT,
+        /// Bitmask of pressed mouse buttons that currently hold `SetCapture`.
         buttons_mask: u8,
+        /// Whether the OS cursor should be shown over the client area.
         cursor_visible: bool,
+        /// `HCURSOR` currently selected on `WM_SETCURSOR`.
         current_cursor: HCURSOR,
+        /// Shared stock arrow cursor used as the fallback and default.
         default_arrow: HCURSOR,
+        /// Shape-hash to owned `HCURSOR` cache; entries are destroyed on eviction/teardown.
         cursor_cache: HashMap<u64, HCURSOR>,
     }
 
     impl WndProcState {
+        /// Recomputes the letterboxed video viewport from the client size and current frame size.
+        ///
+        /// Falls back to the client size for the frame aspect before the first frame arrives.
         fn recompute_viewport(&mut self) {
             let fw = if self.frame_w > 0 {
                 self.frame_w
@@ -529,9 +717,14 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
                 compute_aspect_viewport(self.client_w.max(1), self.client_h.max(1), fw, fh);
         }
 
+        /// Destroys every cached `HCURSOR` (they are owned by this window) and resets the current
+        /// cursor to the default arrow.
         fn destroy_cached_cursors(&mut self) {
             for (_, hcur) in self.cursor_cache.drain() {
                 if !hcur.0.is_null() {
+                    // SAFETY: each cached handle was created by `CreateIconIndirect` in
+                    // `create_win32_hcursor` and is not selected into any window class or
+                    // currently displayed cursor after this point.
                     unsafe {
                         let _ = DestroyIcon(HICON(hcur.0));
                     }
@@ -541,22 +734,44 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
         }
     }
 
+    /// D3D11 device plus DXGI flip-model SwapChain presenter bound to one HWND.
+    ///
+    /// All COM objects are used only from the owning window thread (the immediate context is not
+    /// thread-safe); the presenter is created and dropped on that thread.
     struct D3d11FlipPresenter {
+        /// D3D11 device with BGRA support.
         device: ID3D11Device,
+        /// Immediate device context used for uploads, rendering and copies.
         context: ID3D11DeviceContext,
+        /// Flip-discard SwapChain bound to the satellite HWND.
         swapchain: IDXGISwapChain1,
+        /// Render target view for the current back buffer, rebuilt after resize.
         rtv: Option<ID3D11RenderTargetView>,
+        /// Fullscreen-triangle vertex shader.
         vs: ID3D11VertexShader,
+        /// RGBA blit pixel shader.
         ps: ID3D11PixelShader,
+        /// Linear-clamp sampler paired with `ps`.
         sampler: ID3D11SamplerState,
+        /// Frame staging texture cached as `(width, height, texture, SRV)` and recreated on size
+        /// change.
         frame_tex: Option<(u32, u32, ID3D11Texture2D, ID3D11ShaderResourceView)>,
+        /// Current SwapChain buffer width in pixels.
         sc_width: u32,
+        /// Current SwapChain buffer height in pixels.
         sc_height: u32,
+        /// Flags passed when creating and resizing the SwapChain (`ALLOW_TEARING` or 0).
         swapchain_flags: u32,
+        /// Whether unlocked tearing presentation is enabled.
         allow_tearing: bool,
     }
 
     impl D3d11FlipPresenter {
+        /// Creates the D3D11 device, flip-discard SwapChain, shaders and sampler for `hwnd`.
+        ///
+        /// Tries the hardware driver first and falls back to the WARP software rasterizer when
+        /// hardware device creation fails. Tearing is enabled only if `IDXGIFactory5` reports
+        /// support; Alt+Enter handling is suppressed so fullscreen is controlled solely by `F11`.
         fn new(hwnd: HWND, init_w: u32, init_h: u32) -> Result<Self, String> {
             let width = init_w.max(1);
             let height = init_h.max(1);
@@ -566,6 +781,8 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
 
             let mut last_err = String::new();
             for driver in [D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP] {
+                // SAFETY: no adapter or software module handle is supplied, the feature-level array
+                // outlives the call, and the out pointers refer to stack locals.
                 let res = unsafe {
                     D3D11CreateDevice(
                         None,
@@ -591,13 +808,18 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
             let dxgi_dev: IDXGIDevice = device
                 .cast()
                 .map_err(|e| format!("cast IDXGIDevice: {e}"))?;
+            // SAFETY: both calls are COM getters on live interfaces owned by `dxgi_dev`/`adapter`
+            // and the returned interfaces are immediately wrapped by `windows` smart pointers.
             let adapter: IDXGIAdapter = unsafe { dxgi_dev.GetAdapter() }
                 .map_err(|e| format!("IDXGIDevice::GetAdapter: {e}"))?;
+            // SAFETY: see above; `GetParent` returns a new reference to the creating factory.
             let factory2: IDXGIFactory2 = unsafe { adapter.GetParent() }
                 .map_err(|e| format!("IDXGIAdapter::GetParent(IDXGIFactory2): {e}"))?;
 
             let allow_tearing = if let Ok(factory5) = factory2.cast::<IDXGIFactory5>() {
                 let mut allow = BOOL(0);
+                // SAFETY: the feature data buffer points to a live `BOOL` and its byte size matches
+                // what `CheckFeatureSupport` expects for `DXGI_FEATURE_PRESENT_ALLOW_TEARING`.
                 let ok = unsafe {
                     factory5.CheckFeatureSupport(
                         DXGI_FEATURE_PRESENT_ALLOW_TEARING,
@@ -633,23 +855,30 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
                 Flags: swapchain_flags,
             };
 
+            // SAFETY: `device` and `hwnd` are live and owned by the window thread, and the
+            // descriptor is fully initialized on the stack.
             let swapchain = unsafe {
                 factory2.CreateSwapChainForHwnd(&device, hwnd, &sc_desc, None, None)
             }
             .map_err(|e| format!("CreateSwapChainForHwnd(FLIP_DISCARD) failed: {e}"))?;
 
+            // SAFETY: Both handles belong to this thread; suppressing the automatic Alt+Enter
+            // fullscreen lets our own borderless fullscreen state stay authoritative.
             unsafe {
                 let _ = factory2.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
             }
 
             let vs_blob = compile_hlsl("VS_FullscreenTri\0", "vs_5_0\0")?;
             let ps_blob = compile_hlsl("PS_BlitRgba\0", "ps_5_0\0")?;
+            // SAFETY: the blobs are live fixed-size byte buffers and the slices are only used
+            // before `vs_blob`/`ps_blob` are dropped at the end of `new`.
             let vs_bytes = unsafe {
                 std::slice::from_raw_parts(
                     vs_blob.GetBufferPointer().cast::<u8>(),
                     vs_blob.GetBufferSize(),
                 )
             };
+            // SAFETY: same as `vs_bytes`.
             let ps_bytes = unsafe {
                 std::slice::from_raw_parts(
                     ps_blob.GetBufferPointer().cast::<u8>(),
@@ -658,9 +887,13 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
             };
 
             let mut vs: Option<ID3D11VertexShader> = None;
+            // SAFETY: `vs_bytes` is a valid compiled shader bytecode slice and `vs` is a live
+            // local.
             unsafe { device.CreateVertexShader(vs_bytes, None, Some(&mut vs)) }
                 .map_err(|e| format!("CreateVertexShader: {e}"))?;
             let mut ps: Option<ID3D11PixelShader> = None;
+            // SAFETY: `ps_bytes` is a valid compiled shader bytecode slice and `ps` is a live
+            // local.
             unsafe { device.CreatePixelShader(ps_bytes, None, Some(&mut ps)) }
                 .map_err(|e| format!("CreatePixelShader: {e}"))?;
 
@@ -677,6 +910,7 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
                 MaxLOD: f32::MAX,
             };
             let mut sampler: Option<ID3D11SamplerState> = None;
+            // SAFETY: `samp_desc` is fully initialized on the stack and lives for the call.
             unsafe { device.CreateSamplerState(&samp_desc, Some(&mut sampler)) }
                 .map_err(|e| format!("CreateSamplerState: {e}"))?;
 
@@ -698,11 +932,16 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
             Ok(presenter)
         }
 
+        /// Recreates the back-buffer render target view, releasing the old one first so the
+        /// SwapChain can later be resized.
         fn rebuild_rtv(&mut self) -> Result<(), String> {
             self.rtv = None;
+            // SAFETY: buffer index 0 exists for the two-buffer SwapChain and the returned
+            // texture is a new reference bound to `backbuf`.
             let backbuf: ID3D11Texture2D = unsafe { self.swapchain.GetBuffer(0) }
                 .map_err(|e| format!("IDXGISwapChain1::GetBuffer(0): {e}"))?;
             let mut rtv: Option<ID3D11RenderTargetView> = None;
+            // SAFETY: `backbuf` lives for the call and `rtv` is a live local out pointer.
             unsafe {
                 self.device
                     .CreateRenderTargetView(&backbuf, None, Some(&mut rtv))
@@ -712,6 +951,8 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
             Ok(())
         }
 
+        /// Resizes the SwapChain buffers to at least `1x1` when the client area changes,
+        /// preserving the tearing flag, and rebuilds the render target view.
         fn resize(&mut self, new_w: u32, new_h: u32) -> Result<(), String> {
             let w = new_w.max(1);
             let h = new_h.max(1);
@@ -719,6 +960,9 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
                 return Ok(());
             }
             self.rtv = None;
+            // SAFETY: the render target binding is cleared and `rtv` dropped before
+            // `ResizeBuffers`, satisfying DXGI's requirement that no back-buffer views are live;
+            // the SwapChain is owned by this thread and `BufferCount` matches creation (2).
             unsafe {
                 self.context.OMSetRenderTargets(None, None);
                 self.swapchain.ResizeBuffers(
@@ -735,6 +979,8 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
             self.rebuild_rtv()
         }
 
+        /// Ensures the cached staging texture matches `w x h`, creating the `R8G8B8A8_UNORM`
+        /// texture and its shader resource view on first use or when the frame size changes.
         fn ensure_frame_tex(&mut self, w: u32, h: u32) -> Result<(), String> {
             if self
                 .frame_tex
@@ -759,6 +1005,8 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
                 MiscFlags: 0,
             };
             let mut tex: Option<ID3D11Texture2D> = None;
+            // SAFETY: `desc` is fully initialized and lives for the call; no initial data is
+            // passed.
             unsafe { self.device.CreateTexture2D(&desc, None, Some(&mut tex)) }
                 .map_err(|e| format!("CreateTexture2D(frame {w}x{h}): {e}"))?;
             let tex = tex.unwrap();
@@ -774,6 +1022,8 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
                 },
             };
             let mut srv: Option<ID3D11ShaderResourceView> = None;
+            // SAFETY: `tex` is a live texture created above and `srv_desc` is fully initialized on
+            // the stack for the duration of the call.
             unsafe {
                 self.device
                     .CreateShaderResourceView(&tex, Some(&srv_desc), Some(&mut srv))
@@ -787,10 +1037,16 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
         /// Uploads `rgba` (`w x h`) and presents on the Flip-Model SwapChain (`SyncInterval = 0`).
         /// Returns `Ok(true)` when presented via direct 1:1 `CopyResource`, or `Ok(false)` when
         /// rendered via the aspect-preserving textured quad.
+        ///
+        /// Presents with `DXGI_PRESENT_ALLOW_TEARING` when supported, otherwise with no flags.
+        /// Fails if the upload/present COM call reports an error.
         fn upload_and_present(&mut self, w: u32, h: u32, rgba: &[u8]) -> Result<bool, String> {
             self.ensure_frame_tex(w, h)?;
             let (_, _, src_tex, src_srv) = self.frame_tex.as_ref().unwrap().clone();
 
+            // SAFETY: `rgba` is caller-guaranteed to hold at least `w * h * 4` bytes, row pitch
+            // `w * 4` matches the `R8G8B8A8_UNORM` texture, and the texture is DEFAULT usage so
+            // a non-zero depth pitch is accepted. The clones keep the texture alive.
             unsafe {
                 self.context.UpdateSubresource(
                     &src_tex,
@@ -804,8 +1060,11 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
 
             let direct_1to1 = self.sc_width == w && self.sc_height == h;
             if direct_1to1 {
+                // SAFETY: buffer 0 is valid and the returned texture is held by `backbuf`.
                 let backbuf: ID3D11Texture2D = unsafe { self.swapchain.GetBuffer(0) }
                     .map_err(|e| format!("GetBuffer(0) for 1:1 CopyResource: {e}"))?;
+                // SAFETY: both textures are `R8G8B8A8_UNORM` with identical `w x h` dimensions
+                // (the `direct_1to1` condition) and are owned by this thread's device.
                 unsafe {
                     self.context.CopyResource(&backbuf, &src_tex);
                 }
@@ -824,6 +1083,9 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
                     MinDepth: 0.0,
                     MaxDepth: 1.0,
                 }];
+                // SAFETY: all pipeline objects live in `self`, the viewport/view arrays and
+                // color are valid for the duration of each call, and the render target view is
+                // unbound again before this block ends so `ResizeBuffers` can proceed later.
                 unsafe {
                     self.context
                         .ClearRenderTargetView(&rtv, &[0.0, 0.0, 0.0, 1.0]);
@@ -851,6 +1113,9 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
             } else {
                 DXGI_PRESENT(0)
             };
+            // SAFETY: `Present` is called on the owning window thread; `SyncInterval = 0` with
+            // `ALLOW_TEARING` requires the SwapChain to have been created with that flag, which
+            // `allow_tearing` mirrors.
             let hr = unsafe { self.swapchain.Present(0, flags) };
             if hr.is_err() {
                 return Err(format!("IDXGISwapChain1::Present(0) failed: {hr:?}"));
@@ -859,9 +1124,14 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
         }
     }
 
+    /// Compiles [`QUAD_HLSL`] for one NUL-terminated entry point and shader target, returning the
+    /// bytecode blob or an error string that includes any D3D compiler diagnostic message.
     fn compile_hlsl(entry_nul: &'static str, target_nul: &'static str) -> Result<ID3DBlob, String> {
         let mut blob: Option<ID3DBlob> = None;
         let mut err_blob: Option<ID3DBlob> = None;
+        // SAFETY: all string arguments are NUL-terminated and live for the call (`QUAD_HLSL` is
+        // a `'static` literal, the name is a static byte string, and the caller guarantees the
+        // entry/target strings are NUL-terminated), and the two blob out pointers are live locals.
         let res = unsafe {
             D3DCompile(
                 QUAD_HLSL.as_ptr().cast::<c_void>(),
@@ -878,6 +1148,8 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
             )
         };
         if let Err(e) = res {
+            // SAFETY: `b` is a live compiler diagnostic blob; the slice is only borrowed for the
+            // duration of the `from_utf8_lossy` copy into an owned `String`.
             let msg = err_blob
                 .as_ref()
                 .map(|b| unsafe {
@@ -893,6 +1165,14 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
         blob.ok_or_else(|| "D3DCompile returned no blob".to_string())
     }
 
+    /// Entry point of a satellite window thread: creates the window and presenter, then runs the
+    /// message and presentation loop until shutdown.
+    ///
+    /// Sets per-monitor DPI awareness for this thread, registers the shared window class once,
+    /// places the window on `monitor_slot % monitor_count` (or a synthetic 1920x1080 monitor when
+    /// enumeration is empty), reports the HWND or startup error on `ready_tx`, and owns the
+    /// `WndProcState` heap allocation until teardown. Teardown marks telemetry closed, wakes
+    /// blocking presenters, drops the presenter and cached cursors, and destroys the HWND.
     #[allow(clippy::too_many_arguments)]
     fn window_thread_main(
         mut spec: SatelliteDisplaySpec,
@@ -904,14 +1184,22 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
         stop: Arc<AtomicBool>,
         ready_tx: mpsc::SyncSender<Result<isize, String>>,
     ) {
+        // SAFETY: `SetThreadDpiAwarenessContext` only changes the calling thread's DPI awareness
+        // and returns the previous context, which is discarded.
         unsafe {
             let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         }
 
+        // SAFETY: passing `None` requests the handle of the current executable module.
         let hmod = unsafe { GetModuleHandleW(None).unwrap_or_default() };
         let hinstance = HINSTANCE(hmod.0);
+        // SAFETY: `IDC_ARROW` is a shared stock system resource and `None` is accepted for the
+        // module instance; a null fallback is tolerated by `WNDCLASSEXW`/`SetCursor`.
         let default_arrow = unsafe { LoadCursorW(None, IDC_ARROW).unwrap_or_default() };
 
+        // SAFETY: The class is registered at most once per process, uses the static UTF-16 class
+        // name and the live module handle, and its window procedure is `extern "system"`. A
+        // duplicate registration error is ignored; existing windows keep using the class.
         REGISTER_SATELLITE_CLASS.call_once(|| unsafe {
             let wc = WNDCLASSEXW {
                 cbSize: mem::size_of::<WNDCLASSEXW>() as u32,
@@ -980,6 +1268,7 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
                     right: cw as i32,
                     bottom: ch as i32,
                 };
+                // SAFETY: `rc` is a live stack `RECT` initialized with the desired client size.
                 unsafe {
                     let _ = AdjustWindowRectEx(&mut rc, WS_OVERLAPPEDWINDOW, false, WS_EX_APPWINDOW);
                 }
@@ -1017,6 +1306,9 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
         let title_w = to_utf16_nul(&spec.window_title());
         let state_ptr: *mut WndProcState = &mut *wnd_state;
 
+        // SAFETY: `state_ptr` points to the heap-allocated `WndProcState` that outlives the
+        // window, and it is passed through `lpCreateParams` so `WM_NCCREATE` can store it in
+        // `GWLP_USERDATA`; `title_w` and the class name are NUL-terminated and outlive the call.
         let hwnd = match unsafe {
             CreateWindowExW(
                 ex_style,
@@ -1045,12 +1337,15 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
         };
 
         if show_window {
+            // SAFETY: `hwnd` was just created on this thread; `SW_SHOWNOACTIVATE` avoids stealing
+            // focus from the main viewer window when a satellite window pops up.
             unsafe {
                 let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             }
         }
 
         let mut client_rc = RECT::default();
+        // SAFETY: `hwnd` is live and `client_rc` is a valid out pointer on the stack.
         if unsafe { GetClientRect(hwnd, &mut client_rc) }.is_ok() {
             let cw = (client_rc.right - client_rc.left).max(1) as u32;
             let ch = (client_rc.bottom - client_rc.top).max(1) as u32;
@@ -1062,6 +1357,8 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
         let mut presenter = match D3d11FlipPresenter::new(hwnd, wnd_state.client_w, wnd_state.client_h) {
             Ok(p) => p,
             Err(e) => {
+                // SAFETY: `hwnd` is live on this thread; clearing `GWLP_USERDATA` before
+                // `DestroyWindow` prevents any later message from dereferencing `wnd_state`.
                 unsafe {
                     SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                     let _ = DestroyWindow(hwnd);
@@ -1086,17 +1383,24 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
 
         let _ = ready_tx.send(Ok(hwnd.0 as isize));
 
-        // Dedicated low-latency Win32 message + D3D11 Flip-Model presentation loop.
+        // Dedicated low-latency Win32 message + D3D11 Flip-Model presentation loop. It never
+        // blocks in `GetMessageW`; instead it drains messages with `PeekMessageW`, presents the
+        // latest frame if any, and otherwise sleeps 1 ms so input latency stays bounded.
         let mut msg = MSG::default();
         'main_loop: loop {
             if stop.load(Ordering::Acquire) {
                 break;
             }
 
+            // SAFETY: `msg` is a live stack `MSG` and this thread owns the window being pumped;
+            // messages for other windows of this thread (none are created here) would also be
+            // dispatched, which is harmless.
             while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() } {
                 if msg.message == WM_SAT_SHUTDOWN {
                     break 'main_loop;
                 }
+                // SAFETY: `msg` was populated by `PeekMessageW` above; `DispatchMessageW` sends
+                // it to the window procedure and input translation does not require extra state.
                 unsafe {
                     let _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);
@@ -1107,7 +1411,8 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
                 break;
             }
 
-            // Drain control commands
+            // Drain control commands. Commands are applied before presenting so a resize or
+            // cursor update takes effect for the frame handled in this iteration.
             let cmds: Vec<WindowCmd> = mailbox.cmds.lock().drain(..).collect();
             for cmd in cmds {
                 match cmd {
@@ -1115,6 +1420,8 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
                         if new_spec != spec {
                             spec = new_spec;
                             let new_title = to_utf16_nul(&spec.window_title());
+                            // SAFETY: `hwnd` is live on this thread and `new_title` is a
+                            // NUL-terminated UTF-16 buffer alive for the duration of the call.
                             unsafe {
                                 let _ = SetWindowTextW(hwnd, PCWSTR(new_title.as_ptr()));
                             }
@@ -1123,6 +1430,7 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
                     WindowCmd::ToggleFullscreen => {
                         wnd_state.toggle_fullscreen_req = true;
                     }
+                    // SAFETY: `hwnd` is live on this thread; hiding a window does not destroy it.
                     WindowCmd::SetVisible(vis) => unsafe {
                         let _ = ShowWindow(hwnd, if vis { SW_SHOW } else { SW_HIDE });
                     },
@@ -1203,10 +1511,15 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
                 }
             } else {
                 // Sleep briefly until woken by `PostMessageW(WM_SAT_WAKE)` or OS input message.
+                // The short sleep bounds wake-up latency when a message is not dispatched
+                // promptly (for example while the desktop is busy).
                 std::thread::sleep(Duration::from_millis(1));
             }
         }
 
+        // Teardown order matters: flag closed before waking waiters so blocking presenters stop
+        // waiting, then release GPU resources (Allowing Drop of the SwapChain) and finally
+        // destroy the window after detaching `WndProcState` from `GWLP_USERDATA`.
         mailbox.telem.closed.store(true, Ordering::Release);
         if let Ok(guard) = mailbox.present_lock.lock() {
             let _ = &*guard;
@@ -1214,13 +1527,24 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
         }
         drop(presenter);
         wnd_state.destroy_cached_cursors();
+        // SAFETY: this thread owns `hwnd`; clearing `GWLP_USERDATA` prevents messages generated
+        // during `DestroyWindow` from reaching the soon-to-be-dropped `WndProcState`.
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             let _ = DestroyWindow(hwnd);
         }
     }
 
+    /// Toggles the window between borderless fullscreen on its current monitor and its previous
+    /// overlapped placement.
+    ///
+    /// Entering fullscreen saves the current placement, swaps `WS_OVERLAPPEDWINDOW` for
+    /// `WS_POPUP | WS_VISIBLE` and stretches the window over the monitor rectangle; leaving
+    /// restores `WS_OVERLAPPEDWINDOW` and reapplies the saved placement. Runs on the window
+    /// thread; does not change focus (`SWP_NOACTIVATE`).
     fn toggle_borderless_fullscreen(hwnd: HWND, state: &mut WndProcState) {
+        // SAFETY: All calls operate on this thread's live `hwnd` and stack `WINDOWPLACEMENT`/
+        // `MONITORINFO` structs whose `length`/`cbSize` fields are initialized before use.
         unsafe {
             if !state.fullscreen {
                 state.saved_placement.length = mem::size_of::<WINDOWPLACEMENT>() as u32;
@@ -1232,10 +1556,14 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
                     ..Default::default()
                 };
                 if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+                    // `GWL_STYLE` uses signed `isize` storage; truncating the low 32 bits to
+                    // clear/replace style flags is the standard Win32 pattern.
                     let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
                     let fs_style =
                         (style & !(WS_OVERLAPPEDWINDOW.0)) | WS_POPUP.0 | WS_VISIBLE.0;
                     SetWindowLongPtrW(hwnd, GWL_STYLE, fs_style as isize);
+                    // `SWP_FRAMECHANGED` makes Windows recalculate the client area for the new
+                    // style; coordinates are the monitor rectangle in virtual-screen pixels.
                     let _ = SetWindowPos(
                         hwnd,
                         None,
@@ -1251,6 +1579,8 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
                 let style = (WS_OVERLAPPEDWINDOW | WS_VISIBLE).0;
                 SetWindowLongPtrW(hwnd, GWL_STYLE, style as isize);
                 let _ = SetWindowPlacement(hwnd, &state.saved_placement);
+                // `SetWindowPlacement` restores position/size for the new style; this extra
+                // pass forces the non-client frame to recalculate (`SWP_FRAMECHANGED`).
                 let _ = SetWindowPos(
                     hwnd,
                     None,
@@ -1265,6 +1595,12 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
         }
     }
 
+    /// Applies a cursor shape/visibility update to the window's cached `HCURSOR` state and asks
+    /// the window to repaint its cursor immediately.
+    ///
+    /// Caches up to 64 cursors keyed by `shape_hash`; reaching the limit destroys all cached
+    /// handles before inserting the new one. The posted `WM_SETCURSOR` with `HTCLIENT` forces
+    /// `SetCursor` to run again even if the mouse has not moved.
     fn apply_cursor_update(hwnd: HWND, state: &mut WndProcState, cur: SatelliteCursorUpdate) {
         state.cursor_visible = cur.visible;
         if let Some(bmp) = cur.shape {
@@ -1281,6 +1617,8 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
             state.current_cursor = cached;
         }
         // Trigger immediate cursor refresh if the pointer is currently inside this window.
+        // SAFETY: `hwnd` is live and posting `WM_SETCURSOR` with `HTCLIENT` simply re-runs the
+        // window procedure's cursor selection; failure is ignored.
         unsafe {
             let _ = PostMessageW(
                 Some(hwnd),
@@ -1292,12 +1630,20 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
     }
 
     /// Creates a native 0ms OS hardware `HCURSOR` from an RGBA8 cursor bitmap via `CreateIconIndirect`.
+    ///
+    /// Returns `None` when the dimensions are zero, the RGBA buffer is too short, or Win32
+    /// resource creation fails. The caller owns the returned cursor and must destroy it with
+    /// `DestroyIcon`. The temporary color/mask bitmaps are deleted before returning.
     fn create_win32_hcursor(bmp: &SatelliteCursorBitmap) -> Option<HCURSOR> {
         let w = bmp.width as usize;
         let h = bmp.height as usize;
         if w == 0 || h == 0 || bmp.rgba.len() < w.checked_mul(h)?.checked_mul(4)? {
             return None;
         }
+        // SAFETY: All GDI structs are initialized on the stack, `bits` points to a DIB section
+        // created by `CreateDIBSection` and is written only for `w * h * 4` BGRA bytes, and
+        // every GDI object created here is deleted before returning (the returned HCURSOR is a
+        // separate handle returned by `CreateIconIndirect`).
         unsafe {
             let bmi = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
@@ -1358,6 +1704,20 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
         }
     }
 
+    /// Window procedure for all satellite windows.
+    ///
+    /// Stores the `WndProcState` pointer passed via `CREATESTRUCTW::lpCreateParams` in
+    /// `GWLP_USERDATA` during `WM_NCCREATE`, then forwards input to `input_tx` as
+    /// [`SatelliteInputEvent`] values and records window-state requests on `WndProcState` for the
+    /// message loop to consume. Pointer positions are normalized against the letterboxed viewport
+    /// and tagged with the window's `surface_id`. Unmodified `F11` is intercepted as a
+    /// fullscreen toggle instead of being forwarded to the remote host.
+    ///
+    /// # Safety
+    ///
+    /// Called by Win32 on the thread that owns `hwnd`. `GWLP_USERDATA` must either be null or
+    /// point to a live `WndProcState` allocated on the heap by `window_thread_main`; the state is
+    /// only cleared right before the window is destroyed.
     unsafe extern "system" fn satellite_wnd_proc(
         hwnd: HWND,
         msg: u32,
@@ -1380,8 +1740,12 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
         let st = &mut *ptr;
 
         match msg {
+            // Claim the background was erased without painting to avoid flicker while the
+            // SwapChain presents frames.
             WM_ERASEBKGND => LRESULT(1),
             WM_SIZE => {
+                // `WM_SIZE` packs the new client width and height into the low/high 16 bits of
+                // `lParam`; ignore zero/minimized sizes and only flag real changes.
                 let cw = (lparam.0 as u32) & 0xFFFF;
                 let ch = ((lparam.0 as u32) >> 16) & 0xFFFF;
                 if cw > 0 && ch > 0 && (cw != st.client_w || ch != st.client_h) {
@@ -1437,6 +1801,9 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
             }
             WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP | WM_MBUTTONDOWN
             | WM_MBUTTONUP | WM_XBUTTONDOWN | WM_XBUTTONUP => {
+                // Each button owns one bit in `buttons_mask`; mouse capture is taken on the
+                // first press and released when the last button goes up so drags outside the
+                // client area still deliver `WM_MOUSEMOVE`.
                 let (button, bit, pressed) = match msg {
                     WM_LBUTTONDOWN => (MouseButton::Left, 1u8 << 0, true),
                     WM_LBUTTONUP => (MouseButton::Left, 1u8 << 0, false),
@@ -1445,6 +1812,8 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
                     WM_MBUTTONDOWN => (MouseButton::Middle, 1u8 << 2, true),
                     WM_MBUTTONUP => (MouseButton::Middle, 1u8 << 2, false),
                     WM_XBUTTONDOWN | WM_XBUTTONUP => {
+                        // `XBUTTON2` (value 2) is the Forward button; `XBUTTON1` (and any
+                        // unexpected value) maps to Back.
                         let xbtn = ((wparam.0 >> 16) & 0xFFFF) as u16;
                         let is_down = msg == WM_XBUTTONDOWN;
                         if xbtn == 2 {
@@ -1488,6 +1857,8 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
                 LRESULT(0)
             }
             WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
+                // The high word of `wParam` is a signed multiple of `WHEEL_DELTA` (120), converted
+                // here to wheel notches reported as a non-pixel-precise scroll.
                 let raw_delta = ((wparam.0 >> 16) as i16) as f32 / 120.0;
                 let (delta_x, delta_y) = if msg == WM_MOUSEHWHEEL {
                     (raw_delta, 0.0)
@@ -1507,6 +1878,8 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
             }
             WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP => {
                 let pressed = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+                // Bit 30 of `lParam` is the previous key state; requiring `pressed && !was_down`
+                // stops auto-repeat keystrokes from toggling fullscreen repeatedly.
                 let was_down = ((lparam.0 >> 30) & 1) != 0;
                 let vk_code = (wparam.0 & 0xFFFF) as u16;
                 let scancode = ((lparam.0 >> 16) & 0xFF) as u16;
@@ -1537,6 +1910,8 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
                 LRESULT(0)
             }
             WM_CLOSE => {
+                // Defer destruction to the message loop (which breaks on `close_req` and runs
+                // the full teardown path); notify the manager so it can drop the closed worker.
                 st.close_req = true;
                 let _ = st.input_tx.send(SatelliteInputEvent::WindowClosed {
                     display_id: st.display_id,
@@ -1548,6 +1923,10 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
         }
     }
 
+    /// Extracts signed `(x, y)` client coordinates from the `lParam` of a mouse message.
+    ///
+    /// Each coordinate occupies the low/high 16 bits and must be sign-extended because client
+    /// coordinates can be negative while the mouse is captured outside the window.
     #[inline]
     fn unpack_point(lparam: LPARAM) -> (i32, i32) {
         let x = (lparam.0 & 0xFFFF) as i16 as i32;
@@ -1555,7 +1934,18 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
         (x, y)
     }
 
+    /// Enumerates active local physical monitors via `EnumDisplayMonitors`, sorted by
+    /// `(left, top)` in virtual-screen coordinates.
+    ///
+    /// Returns an empty vector if Win32 enumeration yields no monitors or fails.
     pub fn enumerate_local_monitors_win32() -> Vec<LocalMonitorRect> {
+        /// `EnumDisplayMonitors` callback that appends one [`LocalMonitorRect`] per monitor.
+        ///
+        /// # Safety
+        ///
+        /// `lparam` must be a valid pointer to a `Vec<LocalMonitorRect>` that is not aliased
+        /// during the enumeration; it is passed by `enumerate_local_monitors_win32` and lives
+        /// for the whole call.
         unsafe extern "system" fn enum_cb(
             hmon: HMONITOR,
             _hdc: HDC,
@@ -1584,6 +1974,8 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
         }
 
         let mut monitors: Vec<LocalMonitorRect> = Vec::new();
+        // SAFETY: `monitors` is a live stack Vec whose address is passed as `lParam` only for the
+        // duration of the synchronous enumeration and is not otherwise borrowed.
         unsafe {
             let _ = EnumDisplayMonitors(
                 None,
@@ -1596,18 +1988,23 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
         monitors
     }
 
+    /// Encodes `s` as NUL-terminated UTF-16 for Win32 wide-string APIs.
     fn to_utf16_nul(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
     /// Multi-monitor native Win32 D3D11 Flip-Model satellite window manager.
     pub struct InnerManager {
+        /// Cloned into each spawned satellite window for event delivery.
         input_tx: Sender<SatelliteInputEvent>,
+        /// Open satellite windows keyed by remote `display_id`.
         windows: HashMap<u32, Arc<SatelliteWindowWorker>>,
+        /// Whether windows created from now on are shown immediately.
         show_windows: bool,
     }
 
     impl InnerManager {
+        /// Creates an empty manager whose windows are shown on creation.
         pub fn new(input_tx: Sender<SatelliteInputEvent>) -> Self {
             Self {
                 input_tx,
@@ -1616,10 +2013,17 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
             }
         }
 
+        /// Sets whether windows spawned after this call become visible immediately.
+        ///
+        /// Existing windows are unaffected.
         pub fn set_show_windows(&mut self, show: bool) {
             self.show_windows = show;
         }
 
+        /// Creates a satellite window for `spec.display_id` or updates it if one is still open.
+        ///
+        /// If an entry exists and is not closed, only the spec/title update is queued; otherwise
+        /// the stale entry is dropped and a new window thread is spawned on `monitor_slot`.
         pub fn open_or_update_window(
             &mut self,
             spec: SatelliteDisplaySpec,
@@ -1644,6 +2048,10 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
             Ok(())
         }
 
+        /// Forwards a frame to the worker for `display_id` without removing it from the map.
+        ///
+        /// Returns an error if no window is open for `display_id` or if the worker rejects the
+        /// frame (closed window, invalid buffer size, or placement error).
         pub fn present_rgba(
             &self,
             display_id: u32,
@@ -1660,9 +2068,16 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
             worker.present_rgba_sync(width, height, rgba, capture_pts_us, wait_for_present)
         }
 
+        /// Returns a frame sink that asynchronously presents frames to `display_id`'s worker.
+        ///
+        /// The sink holds an `Arc` to the worker, keeping it alive (and its window thread
+        /// running) even if the manager drops its map entry, until the sink itself is dropped.
+        /// Returns `None` if no window is open for `display_id`.
         pub fn make_frame_sink(&self, display_id: u32) -> Option<RgbaFrameSink> {
             let worker = self.windows.get(&display_id)?.clone();
             Some(Arc::new(move |view: RgbaFrameView<'_>| {
+                // The sink signature has no error channel; present failures (for example while the
+                // window is closing) are intentionally dropped here.
                 let _ = worker.present_rgba_sync(
                     view.width,
                     view.height,
@@ -1673,6 +2088,9 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
             }))
         }
 
+        /// Queues a cursor update for the window matching `cursor.surface_id` (cast to `u32`).
+        ///
+        /// Updates for unknown displays are silently ignored.
         pub fn update_cursor(&self, cursor: SatelliteCursorUpdate) {
             let did = cursor.surface_id as u32;
             if let Some(worker) = self.windows.get(&did) {
@@ -1680,18 +2098,25 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
             }
         }
 
+        /// Queues a borderless-fullscreen toggle for `display_id`; ignored if not open.
         pub fn toggle_fullscreen(&self, display_id: u32) {
             if let Some(worker) = self.windows.get(&display_id) {
                 worker.send_cmd(WindowCmd::ToggleFullscreen);
             }
         }
 
+        /// Queues a show/hide request for `display_id`; ignored if not open.
         pub fn set_visible(&self, display_id: u32, visible: bool) {
             if let Some(worker) = self.windows.get(&display_id) {
                 worker.send_cmd(WindowCmd::SetVisible(visible));
             }
         }
 
+        /// Removes `display_id` from the map and shuts its window down if no other references
+        /// remain.
+        ///
+        /// If an outstanding [`RgbaFrameSink`] still holds the worker, shutdown is deferred until
+        /// that sink is dropped (its `Drop` impl joins the window thread).
         pub fn close_window(&mut self, display_id: u32) {
             if let Some(worker) = self.windows.remove(&display_id)
                 && let Ok(mut owned) = Arc::try_unwrap(worker)
@@ -1700,6 +2125,7 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
             }
         }
 
+        /// Requests shutdown of every open satellite window and clears the map.
         pub fn close_all(&mut self) {
             let ids: Vec<u32> = self.windows.keys().copied().collect();
             for id in ids {
@@ -1707,10 +2133,13 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
             }
         }
 
+        /// Returns a telemetry snapshot for `display_id`, or `None` if no such window is mapped.
         pub fn telemetry(&self, display_id: u32) -> Option<SwapChainTelemetry> {
             self.windows.get(&display_id).map(|w| w.telemetry())
         }
 
+        /// Returns the display IDs of mapped windows whose threads have not begun teardown,
+        /// sorted ascending.
         pub fn active_display_ids(&self) -> Vec<u32> {
             let mut ids: Vec<u32> = self
                 .windows
@@ -1725,14 +2154,24 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
 }
 
 /// Manages one native Win32 D3D11 Flip-Model SwapChain satellite window per remote display.
+///
+/// This is the platform-neutral facade used by the desktop client UI. It forwards to the Windows
+/// implementation when compiled on Windows and to no-op stubs elsewhere. Dropping the manager
+/// closes every open satellite window.
 pub struct SatelliteWindowManager {
+    /// Windows-only implementation state.
     #[cfg(windows)]
     inner: imp::InnerManager,
+    /// Placeholder that keeps the input channel type in the non-Windows build.
     #[cfg(not(windows))]
     _input_tx: Sender<SatelliteInputEvent>,
 }
 
 impl SatelliteWindowManager {
+    /// Creates a manager that emits window events on `input_tx`.
+    ///
+    /// No windows are created until [`SatelliteWindowManager::open_or_update_window`] or
+    /// [`SatelliteWindowManager::sync_topology`] is called.
     pub fn new(input_tx: Sender<SatelliteInputEvent>) -> Self {
         Self {
             #[cfg(windows)]
@@ -1750,7 +2189,9 @@ impl SatelliteWindowManager {
         let _ = show;
     }
 
-    /// Enumerates all active local physical monitors sorted left-to-right.
+    /// Enumerates all active local physical monitors sorted by `(left, top)` position.
+    ///
+    /// Returns an empty vector on non-Windows platforms.
     pub fn enumerate_local_monitors() -> Vec<LocalMonitorRect> {
         #[cfg(windows)]
         {
@@ -1763,6 +2204,11 @@ impl SatelliteWindowManager {
     }
 
     /// Spawns or updates a native satellite window for `spec`, placing it on `monitor_slot`.
+    ///
+    /// `monitor_slot` is reduced modulo the local monitor count. When `borderless_fullscreen` is
+    /// `true` the new window covers its target monitor without a frame; otherwise it is created
+    /// as a centered overlapped window sized to its work area. On non-Windows platforms this is a
+    /// no-op that returns `Ok(())`.
     pub fn open_or_update_window(
         &mut self,
         spec: SatelliteDisplaySpec,
@@ -1783,6 +2229,11 @@ impl SatelliteWindowManager {
 
     /// Synchronizes open satellite windows against a multi-monitor `DisplayDescriptor` list,
     /// spreading windows across all available local physical monitors.
+    ///
+    /// Closes any active window whose `display_id` is absent from `displays`, then creates or
+    /// updates one window per descriptor in slice order, using the slice index as `monitor_slot`
+    /// and `track_for_display(display_id)` as the track ID. Returns the first window-creation
+    /// error encountered; windows already opened in this call are left open.
     pub fn sync_topology(
         &mut self,
         displays: &[DisplayDescriptor],
@@ -1804,6 +2255,10 @@ impl SatelliteWindowManager {
     }
 
     /// Asynchronously queues a decoded `RGBA8` frame for unlocked Flip-Model SwapChain presentation.
+    ///
+    /// The frame is copied into the window's mailbox, replacing any not-yet-presented frame.
+    /// Returns an error if no window is open for `display_id` or the buffer is invalid; on
+    /// non-Windows platforms this is a no-op returning `Ok(())`.
     pub fn present_rgba(
         &self,
         display_id: u32,
@@ -1825,6 +2280,10 @@ impl SatelliteWindowManager {
     }
 
     /// Presents a decoded `RGBA8` frame and waits for `IDXGISwapChain1::Present(0)` completion.
+    ///
+    /// Blocks up to 2 seconds for the window thread to present this frame, returning early if the
+    /// window closes; a wait timeout still returns `Ok(())`. See
+    /// [`SatelliteWindowManager::present_rgba`] for error conditions and non-Windows behavior.
     pub fn present_rgba_blocking(
         &self,
         display_id: u32,
@@ -1845,7 +2304,11 @@ impl SatelliteWindowManager {
         }
     }
 
-    /// Returns a zero-copy [`RgbaFrameSink`] wired directly to `display_id`'s Flip-Model SwapChain.
+    /// Returns an [`RgbaFrameSink`] that forwards frames asynchronously to `display_id`'s
+    /// Flip-Model SwapChain.
+    ///
+    /// Each call copies the frame bytes into the window's mailbox and never blocks on present.
+    /// Returns `None` if no window is open for `display_id` or on non-Windows platforms.
     pub fn make_frame_sink(&self, display_id: u32) -> Option<RgbaFrameSink> {
         #[cfg(windows)]
         {
@@ -1859,6 +2322,9 @@ impl SatelliteWindowManager {
     }
 
     /// Updates hardware `HCURSOR` shape/visibility on the matching satellite window at 0ms lag.
+    ///
+    /// The window is selected by `cursor.surface_id as u32`; unknown surfaces are ignored, as is
+    /// this call on non-Windows platforms.
     pub fn update_cursor(&self, cursor: SatelliteCursorUpdate) {
         #[cfg(windows)]
         self.inner.update_cursor(cursor);
@@ -1867,6 +2333,10 @@ impl SatelliteWindowManager {
     }
 
     /// Toggles borderless fullscreen (`F11`) on `display_id`.
+    ///
+    /// The change is applied asynchronously on the window thread and echoed back through
+    /// [`SatelliteInputEvent::FullscreenToggled`]; ignored if `display_id` is not open or on
+    /// non-Windows platforms.
     pub fn toggle_fullscreen(&self, display_id: u32) {
         #[cfg(windows)]
         self.inner.toggle_fullscreen(display_id);
@@ -1874,6 +2344,10 @@ impl SatelliteWindowManager {
         let _ = display_id;
     }
 
+    /// Asks the window for `display_id` to show or hide itself.
+    ///
+    /// Applied asynchronously on the window thread; ignored if `display_id` is not open or on
+    /// non-Windows platforms.
     pub fn set_visible(&self, display_id: u32, visible: bool) {
         #[cfg(windows)]
         self.inner.set_visible(display_id, visible);
@@ -1881,6 +2355,10 @@ impl SatelliteWindowManager {
         let _ = (display_id, visible);
     }
 
+    /// Removes `display_id`'s window from the manager and shuts it down once unreferenced.
+    ///
+    /// Any outstanding [`RgbaFrameSink`] keeps the window thread alive until the sink is dropped.
+    /// No-op if `display_id` is not open or on non-Windows platforms.
     pub fn close_window(&mut self, display_id: u32) {
         #[cfg(windows)]
         self.inner.close_window(display_id);
@@ -1888,11 +2366,15 @@ impl SatelliteWindowManager {
         let _ = display_id;
     }
 
+    /// Closes every satellite window managed by this instance.
     pub fn close_all(&mut self) {
         #[cfg(windows)]
         self.inner.close_all();
     }
 
+    /// Returns a presentation telemetry snapshot for `display_id`.
+    ///
+    /// Returns `None` if no window is open for that display or on non-Windows platforms.
     pub fn telemetry(&self, display_id: u32) -> Option<SwapChainTelemetry> {
         #[cfg(windows)]
         {
@@ -1905,6 +2387,10 @@ impl SatelliteWindowManager {
         }
     }
 
+    /// Returns the display IDs of open satellite windows that have not started closing, sorted
+    /// ascending.
+    ///
+    /// Always returns an empty vector on non-Windows platforms.
     pub fn active_display_ids(&self) -> Vec<u32> {
         #[cfg(windows)]
         {
@@ -1918,6 +2404,7 @@ impl SatelliteWindowManager {
 }
 
 impl Drop for SatelliteWindowManager {
+    /// Closes all remaining satellite windows and joins their threads.
     fn drop(&mut self) {
         self.close_all();
     }

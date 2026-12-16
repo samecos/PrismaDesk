@@ -4,13 +4,31 @@
 //!
 //! * Device registry — online `WindowsHost` / `ControllerClient` / `LanWakeBuddy` peers with an
 //!   async push channel, last heartbeat, X25519 public key, NAT type, endpoint candidates and MAC
-//!   addresses; last-seen metadata is retained for offline hosts.
+//!   addresses; last-seen metadata is retained for offline devices.
 //! * **Simultaneous hole-punch coordination** — a `ConnectRequest` makes the server push
 //!   `PunchCoordinate` to *both* peers at the same instant (plus an optional pre-allocated relay
 //!   ticket) so their UDP punch bursts cross the NATs within the same millisecond.
 //! * **Cold-boot wake orchestration** — dispatches `BuddyExecuteWol` to an always-on LAN
 //!   `prismadesk-wake-buddy`, blasts WAN-direct WoL itself, and relays `WakeProgressReport`s back
 //!   to the waiting client (emitting `HostServiceOnline` automatically once the host registers).
+//!
+//! # Connection and security model
+//!
+//! Each accepted TCP connection is framed as length-prefixed bincode `SignalingMessage`s using
+//! the helpers in `prismadesk_net::signaling_framing`. The connection starts with no device
+//! identity; a successful `Register` binds it to one `device_id`, and later messages must name
+//! that registered ID. A device ID that is currently online with an open channel cannot be taken
+//! over by a different X25519 identity key.
+//!
+//! When a cluster key is configured, every inbound frame must be encrypted with the key (derived
+//! into a ChaCha20-Poly1305 key by the framing layer); cleartext frames close the connection.
+//! Outbound frames are encrypted once an encrypted inbound frame has been observed, and are
+//! otherwise sent in cleartext (only possible on unkeyed deployments).
+//!
+//! Server-originated messages (`RegisterAck`, `HeartbeatAck`, `PunchCoordinate`,
+//! `PeerOffline`, `BuddyExecuteWol`) are rejected if a client sends them. The server never sees
+//! media: payload confidentiality is provided end-to-end by the peers' session encryption; the
+//! server only exchanges public keys, candidates and relay tickets.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -41,8 +59,17 @@ const PUSH_QUEUE_DEPTH: usize = 512;
 const PUSH_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Maximum lifetime of a pending cold-boot wake entry before automatic TTL cleanup.
+///
+/// Applied by [`PeerRegistry::add_pending_wake`] and the heartbeat reaper's call to
+/// [`PeerRegistry::prune_stale`].
 pub const PENDING_WAKE_TTL: Duration = Duration::from_secs(120);
 
+/// Compares two byte strings without short-circuiting on the first mismatch.
+///
+/// A length mismatch sets `len_diff`, and bytes missing from `actual` are compared against a
+/// `0xFF` sentinel so the loop always runs over the whole of `expected`. `black_box` keeps the
+/// compiler from folding the accumulators into a branchy comparison. Used for cluster-key and
+/// identity-key checks where timing side channels would matter.
 #[inline]
 fn constant_time_bytes_eq(expected: &[u8], actual: &[u8]) -> bool {
     let len_diff = expected.len() ^ actual.len();
@@ -51,34 +78,57 @@ fn constant_time_bytes_eq(expected: &[u8], actual: &[u8]) -> bool {
         let rhs = actual.get(i).copied().unwrap_or(0xFF);
         byte_diff |= expected[i] ^ rhs;
     }
+    // Only the combined result is tested, after both accumulators have been read.
     (std::hint::black_box(len_diff) | (std::hint::black_box(byte_diff) as usize)) == 0
 }
 
+/// Errors produced while handling a signaling connection.
 #[derive(Debug, thiserror::Error)]
 pub enum SignalingError {
+    /// A message that requires registration arrived before a successful `Register`; the payload
+    /// names the offending message kind.
     #[error("device must send Register before {0}")]
     NotRegistered(&'static str),
+    /// Underlying socket read/write or DNS failure.
     #[error("i/o error: {0}")]
     Io(#[from] std::io::Error),
+    /// Signaling framing, decoding or WoL packet error from `prismadesk_net`.
     #[error("net error: {0}")]
     Net(#[from] NetError),
+    /// Malformed message, mismatched device ID, forbidden target or server-only message.
     #[error("protocol error: {0}")]
     Protocol(String),
 }
 
 /// A connected, registered device.
 pub struct RegisteredPeer {
+    /// Unique signaling connection identifier that owns this registration.
+    ///
+    /// Used by [`PeerRegistry::unregister`] so that a stale connection cannot remove a newer
+    /// registration for the same `device_id`.
     pub conn_id: u64,
+    /// Stable device identifier chosen by the client and used as the registry key.
     pub device_id: String,
+    /// Human-readable device name shown to operators.
     pub device_name: String,
+    /// Device role controlling which messages and targeting rules apply.
     pub role: DeviceRole,
+    /// Long-term X25519 public key used to defend the device ID against impersonation.
     pub public_key_x25519: [u8; 32],
+    /// TCP source address observed by the server for this signaling connection.
     pub observed_addr: SocketAddr,
+    /// NAT type last reported by the device (in `Register`, `Heartbeat` or `ConnectRequest`).
     pub nat_type: NatType,
+    /// Candidate endpoints advertised by the device for hole punching.
     pub candidates: Vec<EndpointCandidate>,
+    /// MAC addresses of the host's NICs, used to pick LAN wake targets; normally empty for
+    /// devices that are not hosts.
     pub host_mac_addrs: Vec<[u8; 6]>,
+    /// Monotonic instant of the last heartbeat or registry refresh, used for staleness pruning.
     pub last_heartbeat: Instant,
+    /// Wall-clock millisecond timestamp matching `last_heartbeat`, shared with peers.
     pub last_heartbeat_unix_ms: u64,
+    /// Bounded per-connection outbound frame queue consumed by the writer task.
     pub tx: mpsc::Sender<SignalingMessage>,
 }
 
@@ -100,50 +150,90 @@ impl RegisteredPeer {
 }
 
 /// Immutable view of a registered peer.
+///
+/// Cloned out of the registry so a `ConnectRequest` can push coordinates without holding a
+/// `DashMap` guard across an await point.
 #[derive(Debug, Clone)]
 pub struct PeerSnapshot {
+    /// Device identifier of the target.
     pub device_id: String,
+    /// Human-readable device name.
     pub device_name: String,
+    /// Device role; [`DeviceRole::ControllerClient`] targets are rejected.
     pub role: DeviceRole,
+    /// Long-term X25519 public key handed to the connecting peer.
     pub public_key_x25519: [u8; 32],
+    /// NAT type reported by the target.
     pub nat_type: NatType,
+    /// Candidate endpoints reported by the target.
     pub candidates: Vec<EndpointCandidate>,
+    /// Host NIC MAC addresses, used by wake orchestration.
     pub host_mac_addrs: Vec<[u8; 6]>,
+    /// Last observed TCP source address of the target's signaling connection.
     pub observed_addr: SocketAddr,
+    /// Wall-clock millisecond timestamp of the last heartbeat or refresh.
     pub last_heartbeat_unix_ms: u64,
 }
 
 /// Last-seen metadata retained for a device that is currently offline.
+///
+/// Created by [`PeerRegistry::unregister`] and removed when the device registers again. The
+/// stored last-seen time answers `PeerOffline`; the remaining fields are exposed through
+/// [`PeerRegistry::offline_record`].
 #[derive(Debug, Clone)]
 pub struct OfflineRecord {
+    /// Device identifier.
     pub device_id: String,
+    /// Human-readable device name.
     pub device_name: String,
+    /// Device role.
     pub role: DeviceRole,
+    /// Last known NAT type.
     pub nat_type: NatType,
+    /// Last known candidate endpoints.
     pub candidates: Vec<EndpointCandidate>,
+    /// Last known host NIC MAC addresses.
     pub host_mac_addrs: Vec<[u8; 6]>,
+    /// Wall-clock seconds since the Unix epoch when the device disconnected.
     pub last_seen_unix_secs: u64,
 }
 
 /// A cold-boot wake request awaiting progress reports.
+///
+/// Removed when a terminal stage (`HostServiceOnline` or `Failed`) is reported, when the target
+/// host registers, or after [`PENDING_WAKE_TTL`].
 #[derive(Debug, Clone)]
 pub struct PendingWake {
+    /// Random (odd) request identifier correlating progress reports.
     pub request_id: u64,
+    /// Device ID of the client that issued `WakeHostRequest`.
     pub requester_id: String,
+    /// Device ID of the host being woken.
     pub target_device_id: String,
+    /// Instant the request was recorded, used for TTL pruning.
     pub created_at: Instant,
 }
 
 /// Central device registry shared by every signaling connection.
+///
+/// All maps are concurrent `DashMap`s keyed by `device_id` (online/offline) or `request_id`
+/// (pending wakes). Methods take no async locks and never hold a map guard across an await; the
+/// only await is [`PeerRegistry::push`], which clones the sender first.
 pub struct PeerRegistry {
+    // Currently connected devices, keyed by device_id.
     online: DashMap<String, RegisteredPeer>,
+    // Last-seen metadata for disconnected devices, keyed by device_id.
     offline: DashMap<String, OfflineRecord>,
+    // Wake requests tracking progress reports, keyed by request_id.
     pending_wakes: DashMap<u64, PendingWake>,
+    // Optional deployment access key; `None` disables both Register gating and frame encryption.
     cluster_key: Option<String>,
+    // Monotonic connection identifier source, starting at 1.
     next_conn_id: AtomicU64,
 }
 
 impl PeerRegistry {
+    /// Creates an empty registry, optionally enforcing `cluster_key` on registration.
     pub fn new(cluster_key: Option<String>) -> Self {
         Self {
             online: DashMap::new(),
@@ -154,11 +244,18 @@ impl PeerRegistry {
         }
     }
 
+    /// Returns the configured cluster key, if signaling is keyed.
+    ///
+    /// Callers use this to decide whether to reject cleartext frames and to encrypt outbound
+    /// frames; the key itself is only passed to the framing helpers.
     pub fn cluster_key(&self) -> Option<&str> {
         self.cluster_key.as_deref()
     }
 
     /// `true` when no cluster key is configured, or when `provided` matches it in constant time.
+    ///
+    /// A configured key requires the caller to supply a matching value; an empty or missing
+    /// value is rejected and comparison uses `constant_time_bytes_eq`.
     pub fn verify_cluster_key(&self, provided: Option<&str>) -> bool {
         match (&self.cluster_key, provided) {
             (None, _) => true,
@@ -169,6 +266,7 @@ impl PeerRegistry {
         }
     }
 
+    /// Allocates the next unique signaling connection identifier (monotonic, starting at 1).
     pub fn next_conn_id(&self) -> u64 {
         self.next_conn_id.fetch_add(1, Ordering::Relaxed)
     }
@@ -177,11 +275,23 @@ impl PeerRegistry {
     /// rejects an imposter `Register` if `device_id` is currently online with a different
     /// `public_key_x25519` and an open signaling channel (`!existing.tx.is_closed()`),
     /// while allowing the *same* `public_key_x25519` to reconnect and replace its stale socket.
+    ///
+    /// The occupied check is atomic per `device_id` via the `DashMap` entry API, so two
+    /// concurrent registrations cannot both pass the identity check. A previous offline record
+    /// for the device is removed on success.
+    ///
+    /// # Errors
+    ///
+    /// Returns a static reason string when a different identity key owns the device ID on a live
+    /// signaling channel.
     pub fn try_register(&self, peer: RegisteredPeer) -> Result<(), &'static str> {
         let device_id = peer.device_id.clone();
+        // Hold the shard lock across check-and-insert so the identity decision is atomic.
         match self.online.entry(device_id.clone()) {
             dashmap::mapref::entry::Entry::Occupied(mut occ) => {
                 let existing = occ.get();
+                // Reconnects with the same key are allowed; a closed old channel is treated as
+                // stale and also allows replacement by a different key.
                 let same_identity = constant_time_bytes_eq(
                     &existing.public_key_x25519,
                     &peer.public_key_x25519,
@@ -216,6 +326,10 @@ impl PeerRegistry {
     }
 
     /// Inserts (or replaces) an online peer.
+    ///
+    /// Unlike [`PeerRegistry::try_register`], this performs no identity-key check and silently
+    /// overwrites any existing registration for `peer.device_id`. It also clears any offline
+    /// record for the device.
     pub fn register(&self, peer: RegisteredPeer) {
         info!(
             device_id = %peer.device_id,
@@ -230,6 +344,11 @@ impl PeerRegistry {
     }
 
     /// Removes a peer if (and only if) it is still owned by `conn_id`, remembering its metadata.
+    ///
+    /// The connection-ownership check prevents a stale connection's cleanup from deleting a
+    /// newer registration that replaced it. On removal, the peer's metadata is moved into the
+    /// offline table with the current wall-clock time; if the device re-registered between the
+    /// check and the removal, the newer entry is removed instead (last writer wins).
     pub fn unregister(&self, device_id: &str, conn_id: u64) {
         let removed = match self.online.get(device_id) {
             Some(entry) if entry.conn_id == conn_id => true,
@@ -255,7 +374,7 @@ impl PeerRegistry {
         }
     }
 
-    /// Snapshot of an online peer.
+    /// Snapshot of an online peer, or `None` when the device is offline or unknown.
     pub fn snapshot(&self, device_id: &str) -> Option<PeerSnapshot> {
         self.online.get(device_id).map(|peer| peer.snapshot())
     }
@@ -265,12 +384,14 @@ impl PeerRegistry {
         self.online.contains_key(device_id)
     }
 
-    /// Number of online devices.
+    /// Number of currently online devices (all roles).
     pub fn online_count(&self) -> usize {
         self.online.len()
     }
 
-    /// Device IDs of every online `LanWakeBuddy`.
+    /// Device IDs of every online `LanWakeBuddy`, sorted lexicographically.
+    ///
+    /// Also attached to `PeerOffline` responses for offline targets.
     pub fn online_wake_buddies(&self) -> Vec<String> {
         let mut ids: Vec<String> = self
             .online
@@ -283,6 +404,9 @@ impl PeerRegistry {
     }
 
     /// Last-seen unix timestamp (seconds) for a device that is currently offline.
+    ///
+    /// Returns `None` when the device has no offline record (for example, a device that was
+    /// never seen or is currently online).
     pub fn last_seen_unix_secs(&self, device_id: &str) -> Option<u64> {
         self.offline.get(device_id).map(|r| r.last_seen_unix_secs)
     }
@@ -293,6 +417,10 @@ impl PeerRegistry {
     }
 
     /// Refreshes heartbeat timestamp / NAT / candidates. Returns `false` when unknown.
+    ///
+    /// Called by `Heartbeat` and also by `ConnectRequest` to keep the registry view of the
+    /// requester's NAT type and candidates fresh. Updates both the monotonic heartbeat instant
+    /// and the wall-clock millisecond timestamp.
     pub fn update_heartbeat(
         &self,
         device_id: &str,
@@ -312,6 +440,11 @@ impl PeerRegistry {
     }
 
     /// Pushes a frame to an online peer. Returns `false` when the peer is gone or congested.
+    ///
+    /// Waits at most `PUSH_TIMEOUT` for space in the peer's bounded queue; if the target is
+    /// offline, its channel is closed, or the queue stays full for the whole timeout, the frame
+    /// is dropped and `false` is returned. The sender is cloned out of the map before awaiting
+    /// so no `DashMap` guard is held across the await.
     pub async fn push(&self, device_id: &str, msg: SignalingMessage) -> bool {
         let tx = match self.online.get(device_id) {
             Some(peer) => peer.tx.clone(),
@@ -334,6 +467,10 @@ impl PeerRegistry {
     }
 
     /// Records a wake request so progress reports can be routed back to the requester.
+    ///
+    /// Before inserting, prunes entries older than [`PENDING_WAKE_TTL`] (only when the map is
+    /// non-empty) so abandoned requests do not accumulate. An existing entry with the same
+    /// `request_id` is replaced.
     pub fn add_pending_wake(&self, wake: PendingWake) {
         if !self.pending_wakes.is_empty() {
             let _ = self.prune_expired_wakes(PENDING_WAKE_TTL);
@@ -342,6 +479,8 @@ impl PeerRegistry {
     }
 
     /// Removes pending cold-boot wake requests older than `ttl` so memory never grows unboundedly.
+    ///
+    /// Entries whose age is less than or equal to `ttl` are kept; returns the number removed.
     pub fn prune_expired_wakes(&self, ttl: Duration) -> usize {
         let before = self.pending_wakes.len();
         self.pending_wakes
@@ -355,6 +494,9 @@ impl PeerRegistry {
     }
 
     /// Removes and returns every pending wake targeting `target_device_id`.
+    ///
+    /// The matching IDs are collected first and then removed one by one, so it is not a single
+    /// atomic snapshot with concurrent insertions.
     pub fn take_pending_wakes_for_target(&self, target_device_id: &str) -> Vec<PendingWake> {
         let ids: Vec<u64> = self
             .pending_wakes
@@ -373,6 +515,11 @@ impl PeerRegistry {
     }
 
     /// Demotes peers that stopped sending heartbeats and expires old pending wakes; returns the demoted device ids.
+    ///
+    /// Online peers whose `last_heartbeat` is older than `timeout` are unregistered through
+    /// [`PeerRegistry::unregister`], which moves them into the offline table. Pending wakes are
+    /// pruned with [`PENDING_WAKE_TTL`] regardless of `timeout`. The returned list is the
+    /// snapshot of stale device IDs before demotion.
     pub fn prune_stale(&self, timeout: Duration) -> Vec<String> {
         let _ = self.prune_expired_wakes(PENDING_WAKE_TTL);
         let stale: Vec<String> = self
@@ -383,6 +530,7 @@ impl PeerRegistry {
             .collect();
 
         for device_id in &stale {
+            // Look up the connection that timed out so only that owner is demoted.
             let conn_id = match self.online.get(device_id) {
                 Some(peer) => peer.conn_id,
                 None => continue,
@@ -394,6 +542,7 @@ impl PeerRegistry {
     }
 }
 
+/// Current wall-clock time in milliseconds since the Unix epoch (0 if the clock is before it).
 fn unix_now_millis() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -401,11 +550,19 @@ fn unix_now_millis() -> u64 {
         .as_millis() as u64
 }
 
+/// Current wall-clock time in whole seconds since the Unix epoch.
 fn unix_now_secs() -> u64 {
     unix_now_millis() / 1000
 }
 
 /// `true` when a relay hot-standby ticket must be allocated for this NAT pair.
+///
+/// A ticket is allocated when the requester explicitly asks for relay standby, when either side
+/// is `UdpBlocked`, or when both sides are hostile (each is `UdpBlocked` or `Symmetric`, since
+/// two symmetric NATs cannot reliably punch through each other). A symmetric NAT paired with a
+/// cone NAT or open internet relies on port-stride prediction and gets no standby ticket unless
+/// requested. (The first branch already catches `UdpBlocked`, so the closure's `UdpBlocked`
+/// arm is redundant but kept for clarity.)
 pub fn requires_relay_standby(requester: NatType, host: NatType, prefer_relay: bool) -> bool {
     if prefer_relay
         || matches!(requester, NatType::UdpBlocked)
@@ -423,6 +580,12 @@ pub fn requires_relay_standby(requester: NatType, host: NatType, prefer_relay: b
 }
 
 /// Accept loop for the signaling listener.
+///
+/// Each accepted connection disables Nagle's algorithm (`TCP_NODELAY`) because signaling frames
+/// are latency-sensitive, then runs `handle_connection` in its own task. Accept errors are
+/// logged and retried after a 50 ms pause. The task returns when the shutdown watch flips to
+/// `true` or its sender is dropped; existing connections observe the same shutdown watch and
+/// terminate on their own.
 pub async fn run_signaling_server(
     listener: TcpListener,
     registry: Arc<PeerRegistry>,
@@ -459,6 +622,11 @@ pub async fn run_signaling_server(
 }
 
 /// Background task demoting peers whose heartbeats stopped.
+///
+/// Every `interval` (clamped to at least 10 ms), calls [`PeerRegistry::prune_stale`] with
+/// `timeout`, which also prunes expired pending wakes. Uses `MissedTickBehavior::Delay` to
+/// avoid catch-up bursts after runtime pauses. Returns when the shutdown watch flips to `true`
+/// or its sender is dropped.
 pub async fn run_heartbeat_reaper(
     registry: Arc<PeerRegistry>,
     timeout: Duration,
@@ -484,18 +652,36 @@ pub async fn run_heartbeat_reaper(
     }
 }
 
+/// Mutable per-connection state tracked while handling signaling frames.
 struct ConnState {
+    /// Unique connection identifier assigned by the registry.
     conn_id: u64,
+    /// Device ID this connection registered as, if any.
     device_id: Option<String>,
+    /// TCP address of the peer; reported to clients as `observed_ip`.
     peer_addr: SocketAddr,
+    /// Push queue to the connection's writer task.
     tx: mpsc::Sender<SignalingMessage>,
 }
 
+/// Outcome of handling one signaling frame.
 enum ConnAction {
+    /// Keep the connection open for more frames.
     Continue,
+    /// Close the connection after the current frame.
     Close,
 }
 
+/// Reads and dispatches signaling frames for one TCP connection until it closes or shuts down.
+///
+/// The socket is split into a reader loop and a writer task connected by a bounded
+/// [`PUSH_QUEUE_DEPTH`] frame queue. Inbound frames are decoded with
+/// `read_maybe_encrypted_signaling_frame_with_flag`; on a keyed cluster, any cleartext frame
+/// terminates the connection. Once an encrypted inbound frame has been seen, the shared
+/// `conn_encrypted` flag is latched so the writer task encrypts outbound frames too.
+///
+/// On exit, a registered device ID is unregistered (moving it to the offline table) and the
+/// queue sender is dropped so the writer task finishes before this function returns.
 async fn handle_connection(
     stream: TcpStream,
     peer_addr: SocketAddr,
@@ -506,8 +692,10 @@ async fn handle_connection(
     let conn_id = registry.next_conn_id();
     let (mut reader, mut writer) = stream.into_split();
     let (tx, mut rx) = mpsc::channel::<SignalingMessage>(PUSH_QUEUE_DEPTH);
+    // Latched to `true` once an encrypted inbound frame is seen; shared with the writer task.
     let conn_encrypted = Arc::new(AtomicBool::new(false));
     let writer_encrypted = Arc::clone(&conn_encrypted);
+    // Snapshot of the cluster key used to encrypt outbound frames; `None` means cleartext mode.
     let writer_psk = registry.cluster_key().map(|s| s.to_string());
 
     let writer_task = tokio::spawn(async move {
@@ -516,6 +704,8 @@ async fn handle_connection(
                 if let Some(psk) = writer_psk.as_deref() {
                     write_encrypted_signaling_frame(&mut writer, &msg, psk).await
                 } else {
+                    // No key configured: the cluster never sends encrypted frames in this mode,
+                    // so fall back to plaintext framing.
                     write_signaling_frame(&mut writer, &msg).await
                 }
             } else {
@@ -553,6 +743,8 @@ async fn handle_connection(
                 break;
             }
         };
+        // Latch encryption for all future outbound frames once the peer speaks encrypted
+        // framing (Acquire/Release pairing with the writer task's load).
         if was_encrypted {
             conn_encrypted.store(true, Ordering::Release);
         } else if registry.cluster_key().is_some() {
@@ -572,14 +764,29 @@ async fn handle_connection(
         }
     }
 
+    // Only demote the registration if this connection still owns it.
     if let Some(device_id) = state.device_id.clone() {
         registry.unregister(&device_id, conn_id);
     }
+    // Release the state's sender clone and the local sender so the writer task sees the channel
+    // close and exits; await it so the write half is fully dropped before returning.
     drop(state);
     drop(tx);
     let _ = writer_task.await;
 }
 
+/// Handles one client-originated signaling message and updates connection/registry state.
+///
+/// Registration binds the connection to a single `device_id`; subsequent messages must refer to
+/// that same ID or return [`SignalingError::Protocol`]. Rejected `Register` attempts receive a
+/// negative `RegisterAck` and close the connection. Server-originated message kinds are always
+/// rejected.
+///
+/// # Errors
+///
+/// Returns [`SignalingError::NotRegistered`] when a message arrives before `Register`,
+/// [`SignalingError::Protocol`] for mismatched IDs, forbidden targets, server-only messages or a
+/// closed push queue, and [`SignalingError`] I/O/network errors from WoL dispatch.
 async fn handle_message(
     msg: SignalingMessage,
     state: &mut ConnState,
@@ -597,6 +804,8 @@ async fn handle_message(
             candidates,
             host_mac_addrs,
         } => {
+            // Gate registration on the cluster key (constant-time comparison; always passes when
+            // no key is configured). The negative ack is sent before closing the connection.
             if !registry.verify_cluster_key(cluster_key.as_deref()) {
                 warn!(%device_id, observed = %state.peer_addr, "rejected Register: invalid cluster key");
                 state
@@ -634,6 +843,8 @@ async fn handle_message(
                 tx: state.tx.clone(),
             };
 
+            // `try_register` atomically enforces the X25519 identity-key ownership rule for
+            // an online device ID.
             if let Err(reason) = registry.try_register(candidate_peer) {
                 warn!(
                     %device_id,
@@ -664,6 +875,8 @@ async fn handle_message(
                 .await
                 .map_err(|_| SignalingError::Protocol("push channel closed".into()))?;
 
+            // A host coming online may be the target of a pending cold-boot wake; notify every
+            // waiting requester that the host service is online.
             if role == DeviceRole::WindowsHost {
                 notify_woken_host_online(&device_id, registry).await;
             }
@@ -676,6 +889,8 @@ async fn handle_message(
             candidates,
             nat_type,
         } => {
+            // Heartbeats must come from the device ID this connection registered as; the
+            // message cannot refresh another device's liveness or candidates.
             let registered = state.device_id.clone().ok_or(SignalingError::NotRegistered(
                 "Heartbeat",
             ))?;
@@ -703,6 +918,8 @@ async fn handle_message(
             requester_candidates,
             prefer_relay_standby,
         } => {
+            // Only the connection's own registered ID may issue connect requests, so a client
+            // cannot make the server push coordinates to peers on another device's behalf.
             let registered = state.device_id.clone().ok_or(SignalingError::NotRegistered(
                 "ConnectRequest",
             ))?;
@@ -751,11 +968,14 @@ async fn handle_message(
             }
 
             // Scope the RNG so `ThreadRng` (which is `!Send`) never crosses an await point.
+            // The low bit is forced so session IDs and punch tokens are odd and thus non-zero.
             let (session_id, punch_token) = {
                 let mut rng = rand::rng();
                 (rng.random::<u64>() | 1, rng.random::<u64>() | 1)
             };
 
+            // Only hostile NAT pairs (or an explicit request) get a pre-allocated relay ticket;
+            // the ticket is also the fallback path if hole punching fails.
             let relay_ticket: Option<RelayAllocation> =
                 if requires_relay_standby(requester_nat, host.nat_type, prefer_relay_standby) {
                     Some(relay.allocate(session_id))
@@ -791,6 +1011,8 @@ async fn handle_message(
                 relay_ticket,
             };
 
+            // Delivery failures are tolerated: a pre-allocated ticket is not revoked here and
+            // simply expires if unused.
             let pushed_requester = registry.push(&registered, to_requester).await;
             let pushed_host = registry.push(&target_device_id, to_host).await;
             if !pushed_requester || !pushed_host {
@@ -818,6 +1040,8 @@ async fn handle_message(
                 )));
             }
 
+            // Odd request id so it is never zero; recorded before dispatch so progress reports
+            // produced during this handler can already be routed back.
             let request_id = rand::rng().random::<u64>() | 1;
             registry.add_pending_wake(PendingWake {
                 request_id,
@@ -842,6 +1066,8 @@ async fn handle_message(
                         broadcast_ip,
                         wol_port,
                     } => {
+                        // The LAN helper must be connected; otherwise report failure for this
+                        // method and continue with any remaining methods.
                         if !registry.is_online(&buddy_device_id) {
                             report(
                                 registry,
@@ -900,6 +1126,8 @@ async fn handle_message(
                         port,
                         target_mac,
                     } => {
+                        // WAN-direct WoL: the server itself resolves the DDNS host and sends a
+                        // single Magic Packet to the first resolved address.
                         let mac = format_mac_address(&target_mac);
                         match resolve_and_blast_wol(&ddns_host, port, &target_mac).await {
                             Ok(addr) => {
@@ -956,11 +1184,16 @@ async fn handle_message(
             stage,
             detail,
         } => {
+            // Remove the entry first so a terminal report is processed exactly once; unknown
+            // request IDs (already completed or expired) are ignored without closing the socket.
             let Some(pending) = registry.take_pending_wake(request_id) else {
                 debug!(request_id, "progress report for unknown wake request");
                 return Ok(ConnAction::Continue);
             };
 
+            // Non-terminal stages keep the wake request alive for subsequent reports; terminal
+            // stages (`HostServiceOnline` or `Failed`) drop it. Forward the report to the
+            // original requester regardless of whether it is still online.
             let terminal = matches!(stage, WakeStage::HostServiceOnline | WakeStage::Failed);
             let requester = pending.requester_id.clone();
             if !terminal {
@@ -992,6 +1225,9 @@ async fn handle_message(
     }
 }
 
+/// Logs a wake progress event and pushes a `WakeProgressReport` to the requester.
+///
+/// Delivery failures are ignored (`push` returns `false`); progress reports are best-effort.
 async fn report(
     registry: &Arc<PeerRegistry>,
     requester_id: &str,
@@ -1014,6 +1250,10 @@ async fn report(
         .await;
 }
 
+/// Completes every pending wake targeting a host that has just registered as online.
+///
+/// Takes the matching pending wakes and pushes a terminal `HostServiceOnline` report to each
+/// requester. Called on every `WindowsHost` registration.
 async fn notify_woken_host_online(device_id: &str, registry: &Arc<PeerRegistry>) {
     for pending in registry.take_pending_wakes_for_target(device_id) {
         info!(
@@ -1038,6 +1278,14 @@ async fn notify_woken_host_online(device_id: &str, registry: &Arc<PeerRegistry>)
 
 /// Resolves `ddns_host:port` and blasts a 102-byte Magic Packet from the server itself
 /// (Strategy 2: WAN-direct WoL through a router port-forward + static ARP binding).
+///
+/// Only the first address returned by DNS resolution is used; the server does not retry other
+/// A/AAAA records or resend the packet.
+///
+/// # Errors
+///
+/// Returns [`SignalingError::Io`] if DNS resolution fails, [`SignalingError::Protocol`] if the
+/// host resolves to no addresses, and [`SignalingError::Net`] if sending the Magic Packet fails.
 pub async fn resolve_and_blast_wol(
     ddns_host: &str,
     port: u16,

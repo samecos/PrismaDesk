@@ -1,9 +1,41 @@
-# Builds the PrismaDesk IDD driver with MSBuild + WDK and stages PrismaDeskIddDriver.dll/.inf.
-#
-#   .\drivers\prismadesk-idd\scripts\build-driver.ps1
-#   .\drivers\prismadesk-idd\scripts\build-driver.ps1 -Configuration Debug
-#
-# Requires Visual Studio with the C++ driver toolset and Windows Driver Kit 10.0.26100.
+<#
+.SYNOPSIS
+Builds the PrismaDesk IDD driver with MSBuild + WDK and stages PrismaDeskIddDriver.dll/.inf.
+
+.DESCRIPTION
+Rebuilds PrismaDeskIddDriver.vcxproj for x64 in the selected configuration, then recreates
+the staging directory and copies PrismaDeskIddDriver.dll and PrismaDeskIddDriver.inf into
+it for signing.
+
+This script only writes build output under drivers\prismadesk-idd\out (or -StagingDir); it
+does not install or sign the driver, modify the driver store or certificate stores, change
+test signing or alter display topology, and it does not require Administrator rights. An
+existing staging directory is deleted and recreated.
+
+Requires Visual Studio with the C++ driver toolset (MSBuild) and Windows Driver Kit
+10.0.26100 providing um\iddcx\*\IddCx.h.
+
+.PARAMETER Configuration
+Build configuration to compile, Debug or Release. Defaults to Release.
+
+.PARAMETER StagingDir
+Directory that receives the staged PrismaDeskIddDriver.dll and PrismaDeskIddDriver.inf.
+Relative paths are resolved against the current directory. Defaults to
+drivers\prismadesk-idd\out\staging.
+
+.EXAMPLE
+.\drivers\prismadesk-idd\scripts\build-driver.ps1
+
+Builds Release and stages the driver package in out\staging.
+
+.EXAMPLE
+.\drivers\prismadesk-idd\scripts\build-driver.ps1 -Configuration Debug
+
+Builds Debug and stages the driver package in out\staging.
+
+.NOTES
+Does not sign the package; run sign-driver.ps1 afterwards. No Administrator rights required.
+#>
 
 [CmdletBinding()]
 param(
@@ -35,6 +67,7 @@ function Find-WdkIddCxHeader {
         if (-not (Test-Path $root)) {
             continue
         }
+        # Sort descending by full path to prefer the newest installed Windows Kits version.
         $found = @(Get-ChildItem -Path (Join-Path $root '*\um\iddcx\*\IddCx.h') -File -ErrorAction SilentlyContinue |
             Sort-Object FullName -Descending | Select-Object -First 1)
         if ($found.Count -gt 0) {
@@ -121,6 +154,7 @@ if (-not $msbuild) {
     throw 'MSBuild not found. Install Visual Studio with the C++ driver workload.'
 }
 
+# Load the Visual Studio x64 environment when available so MSBuild sees the driver toolset.
 $devShell = Find-VsDevShell
 if ($devShell) {
     Write-Host "[1/2] Loading Visual Studio dev environment ($($devShell.InstallPath))"
@@ -128,6 +162,7 @@ if ($devShell) {
     Enter-VsDevShell -VsInstallPath $devShell.InstallPath -SkipAutomaticLocation -DevCmdArguments '-arch=amd64 -host_arch=amd64' | Out-Null
 }
 
+# Remember the start time so the DLL search below ignores output from earlier builds.
 $buildStart = Get-Date
 Write-Host "[1/2] Building $Configuration|x64..."
 & $msbuild $project /nologo /t:Rebuild "/p:Configuration=$Configuration" /p:Platform=x64
@@ -135,6 +170,7 @@ if ($LASTEXITCODE -ne 0) {
     throw "MSBuild failed with exit code $LASTEXITCODE"
 }
 
+# Pick the DLL written by this build, excluding any copy already in the staging directory.
 $dllCandidates = @(Get-ChildItem -Path $driverDir -Recurse -Filter 'PrismaDeskIddDriver.dll' -File -ErrorAction SilentlyContinue |
     Where-Object {
         $_.LastWriteTime -ge $buildStart.AddSeconds(-5) -and
@@ -145,6 +181,7 @@ if ($dllCandidates.Count -eq 0) {
 }
 $builtDll = $dllCandidates | Sort-Object LastWriteTime -Descending | Select-Object -First 1
 
+# Recreate staging so stale files, including an old catalog, are removed before copying.
 if (Test-Path $StagingDir) {
     Remove-Item -Path $StagingDir -Recurse -Force
 }

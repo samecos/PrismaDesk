@@ -1,35 +1,78 @@
-//! Duplex client for the PrismaDesk IDD control pipe.
+//! Duplex client for the PrismaDesk IDD (Indirect Display Driver) virtual-display control pipe.
+//!
+//! `send_command` writes one newline-terminated JSON request to the driver's control pipe and,
+//! when the driver exposes the duplex pipe, blocks waiting for a newline-terminated JSON result.
+//! The result must parse as `IddControlResponse`, carry `ok = true`, and match the request's
+//! `request_id`, `op` and `display_id`; the wait is bounded by a 3 second deadline and a 16 KiB
+//! response cap. Any failure is returned as an error string.
 //!
 //! New drivers acknowledge the actual IddCx result. A legacy write-only driver can only be
-//! reported as `AcceptedUnverified`; pipe I/O success is never treated as monitor arrival.
+//! reported as `IddCommandOutcome::AcceptedUnverified`; pipe I/O success is never treated as
+//! monitor arrival.
+//!
+//! On non-Windows targets `send_command` only returns an error, because the control pipe is a
+//! Windows named pipe.
 
 use serde::Deserialize;
 
+/// JSON result returned by the PrismaDesk IDD control pipe for a single command.
+///
+/// Every field is optional in the JSON payload because the struct is `#[serde(default)]`;
+/// missing fields fall back to zero or empty values.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct IddControlResponse {
+    /// Request identifier echoed by the driver; `0` means the driver did not report one.
     pub request_id: u64,
+    /// Operation name echoed from the request (for example `create` or `resize`).
     pub op: String,
+    /// Display identifier the command applied to; checked against the request's `display_id`.
     pub display_id: u32,
+    /// Whether the driver applied the command; `false` makes [`parse_control_response`] fail.
     pub ok: bool,
+    /// Driver error message when `ok` is `false`; empty otherwise.
     pub error: String,
+    /// Maximum number of monitors the driver reports it can create on this adapter.
     pub max_monitors: u32,
+    /// Number of virtual monitors currently active in the driver.
     pub active_monitors: u32,
+    /// Whether the driver resolved an OS identity (adapter LUID and target id) for the display.
     pub has_os_identity: bool,
+    /// High 32 bits (signed `LONG`) of the OS adapter LUID.
     pub os_adapter_luid_high: i32,
+    /// Low 32 bits of the OS adapter LUID.
     pub os_adapter_luid_low: u32,
+    /// OS display target identifier paired with the adapter LUID.
     pub os_target_id: u32,
+    /// Whether the driver reported a connector index.
     pub has_connector_index: bool,
+    /// Driver connector index of the virtual monitor; meaningful when `has_connector_index` is
+    /// `true`.
     pub connector_index: u32,
+    /// ContainerId string reported by the driver for the virtual display.
     pub container_id: String,
 }
 
+/// Outcome of sending a command to the IDD control pipe.
+///
+/// Only [`IddCommandOutcome::Applied`] carries a driver-confirmed result. Callers must not treat
+/// [`IddCommandOutcome::AcceptedUnverified`] as proof that a monitor arrived in the OS topology.
 #[derive(Debug, Clone)]
 pub enum IddCommandOutcome {
+    /// The driver returned a result that matched the request and reported `ok = true`.
     Applied(IddControlResponse),
+    /// The command was written to a legacy write-only pipe that has no result channel.
+    ///
+    /// The OS monitor-arrival result is unverified; a write alone must not be reported as a
+    /// present display.
     AcceptedUnverified,
 }
 
+/// Verifies that `response` belongs to the request identified by `expected_op` and
+/// `expected_display_id`.
+///
+/// An empty `expected_op` skips the operation-name check. Returns an error string describing the
+/// first mismatch.
 fn validate_response_identity(
     response: &IddControlResponse,
     expected_op: &str,
@@ -50,12 +93,26 @@ fn validate_response_identity(
     Ok(())
 }
 
+/// Parses one JSON response line from the IDD control pipe and validates it against
+/// `expected_request_id`.
+///
+/// Surrounding whitespace is trimmed before parsing. When either `expected_request_id` or the
+/// response `request_id` is `0`, the stale-response check is skipped because legacy drivers may
+/// omit the field. A response with `ok = false` becomes an error that uses the driver's `error`
+/// text when non-empty and a generic message otherwise.
+///
+/// # Errors
+///
+/// Returns an error string when the line is not valid JSON for [`IddControlResponse`], when a
+/// non-zero response `request_id` does not match `expected_request_id`, or when `ok` is `false`.
 pub fn parse_control_response(
     line: &str,
     expected_request_id: u64,
 ) -> Result<IddControlResponse, String> {
     let response: IddControlResponse =
         serde_json::from_str(line.trim()).map_err(|err| format!("invalid IDD response: {err}"))?;
+    // Zero on either side means "unspecified": legacy drivers may omit request_id and callers may
+    // not track one.
     if expected_request_id != 0
         && response.request_id != 0
         && response.request_id != expected_request_id
@@ -75,6 +132,22 @@ pub fn parse_control_response(
     Ok(response)
 }
 
+/// Sends one JSON command object over the IDD control pipe and waits for the driver's result.
+///
+/// `payload` must be a JSON object; the function clones it, inserts `request_id`, and writes the
+/// object followed by a newline. It extracts `op` and `display_id` from the request so the result
+/// can be checked against them (operation name and display id).
+///
+/// If the pipe cannot be opened read/write, the function falls back to opening it write-only for
+/// legacy drivers and returns [`IddCommandOutcome::AcceptedUnverified`]. Otherwise it blocks,
+/// polling with `PeekNamedPipe` every 10 ms, until a newline-terminated result arrives, the driver
+/// closes the pipe, the 16 KiB buffer limit is exceeded, or the 3 second deadline expires.
+///
+/// # Errors
+///
+/// Returns an error string when the payload is not a JSON object, the pipe cannot be opened or
+/// written, the response is not UTF-8 or exceeds 16 KiB, the driver closes the pipe without a
+/// result, the deadline expires, or response validation fails.
 #[cfg(windows)]
 pub fn send_command(
     pipe_path: &str,
@@ -87,6 +160,7 @@ pub fn send_command(
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::System::Pipes::PeekNamedPipe;
 
+    // The driver expects a request object; clone it so the caller's payload is not mutated.
     let mut object = payload
         .as_object()
         .cloned()
@@ -127,6 +201,8 @@ pub fn send_command(
         .and_then(|_| pipe.flush())
         .map_err(|err| format!("write IDD command: {err}"))?;
 
+    // Poll instead of blocking on read so the wait can honour the 3 second deadline even if the
+    // driver never replies. Responses are one newline-terminated JSON object per request.
     let deadline = Instant::now() + Duration::from_secs(3);
     let mut response = Vec::with_capacity(1024);
     let mut chunk = [0u8; 1024];
@@ -146,6 +222,8 @@ pub fn send_command(
         }
 
         let mut available = 0u32;
+        // SAFETY: `pipe` owns a live pipe handle for the whole loop, the peek buffer arguments are
+        // optional (`None` with length 0), and `available` is a valid out-parameter for the call.
         unsafe {
             PeekNamedPipe(
                 HANDLE(pipe.as_raw_handle()),
@@ -171,6 +249,11 @@ pub fn send_command(
     }
 }
 
+/// Returns an error because the PrismaDesk IDD control pipe only exists on Windows.
+///
+/// # Errors
+///
+/// Always returns an error string on non-Windows targets.
 #[cfg(not(windows))]
 pub fn send_command(
     _pipe_path: &str,

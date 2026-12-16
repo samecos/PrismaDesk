@@ -3,16 +3,23 @@
 #
 # Run this on a Mac with the Rust toolchain and Xcode Command Line Tools; the Apple SDK and
 # the system frameworks (ScreenCaptureKit, VideoToolbox, Metal, CoreGraphics) only exist there.
+#
+# The result is ad-hoc signed (`codesign --sign -`): there is no Developer ID identity and no
+# notarization. Info.plist declares LSMinimumSystemVersion 13.0 and carries
+# NSScreenCaptureUsageDescription, because a Mac acting as the controlled machine has to be
+# granted Screen Recording permission.
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 export PATH="/opt/homebrew/opt/rustup/bin:/opt/homebrew/bin:${HOME}/.cargo/bin:${PATH}"
 cd "${ROOT_DIR}"
 
+# Best effort: the target is usually installed already, and a failure here is not fatal.
 rustup target add aarch64-apple-darwin >/dev/null 2>&1 || true
 cargo build --release -p prismadesk-desktop --target aarch64-apple-darwin
 
 BIN="${ROOT_DIR}/target/aarch64-apple-darwin/release/prismadesk-desktop"
+# Ad-hoc sign the bare binary before it is copied into the bundle.
 codesign --force --sign - "${BIN}"
 echo "[OK] ${BIN}"
 
@@ -53,5 +60,6 @@ cat > "${APP_DIR}/Contents/Info.plist" <<'PLIST'
 </dict>
 </plist>
 PLIST
+# Sign the finished bundle, including the nested executable.
 codesign --force --deep --sign - "${APP_DIR}"
 echo "[OK] ${APP_DIR}"

@@ -1,10 +1,16 @@
-//! Integration test #4 (server half) — offline host discovery, LAN wake-buddy dispatch,
-//! progress forwarding, WAN-direct WoL blast, and automatic `HostServiceOnline` notification.
+//! Integration tests for the server half of the cold-boot wake contract.
+//!
+//! Every test starts `ServerDaemon` with `ServerConfig::loopback_ephemeral()` and connects minimal
+//! cleartext TCP signaling peers; WAN-direct tests add a loopback UDP listener. The suite covers
+//! `PeerOffline` responses (including registered wake buddies and missing last-seen metadata),
+//! LAN wake-buddy dispatch and progress forwarding, server-blasted WAN-direct Magic Packets,
+//! failure reports for an offline buddy and server-unsupported smart-plug webhooks, automatic
+//! `HostServiceOnline` completion when the woken host registers, and retention of offline last-seen
+//! metadata.
 //!
 //! The wake-buddy half of the same contract lives in
 //! `crates/wake-buddy/tests/buddy_wol.rs` (which links a real `WakeBuddy` against a mock
 //! signaling server), because neither crate may depend on the other.
-
 use std::net::SocketAddr;
 use std::time::Duration;
 
@@ -16,14 +22,25 @@ use prismadesk_serverd::{ServerConfig, ServerDaemon};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpStream, UdpSocket};
 
+/// Per-operation timeout for signaling reads and writes so a stalled socket fails the test
+/// promptly instead of hanging the suite.
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Minimal cleartext TCP signaling client used by the server-side wake tests.
+///
+/// Each test registers fresh peers against its own loopback daemon using fixed placeholder key,
+/// NAT and MAC metadata.
 struct TestPeer {
     reader: OwnedReadHalf,
     writer: OwnedWriteHalf,
 }
 
 impl TestPeer {
+    /// Connects an unencrypted signaling peer to `addr`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the TCP connection fails or `TCP_NODELAY` cannot be set.
     async fn connect(addr: SocketAddr) -> Self {
         let stream = TcpStream::connect(addr).await.expect("connect signaling");
         stream.set_nodelay(true).expect("nodelay");
@@ -31,6 +48,11 @@ impl TestPeer {
         Self { reader, writer }
     }
 
+    /// Sends one signaling frame and waits up to [`IO_TIMEOUT`] for the write to finish.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the write times out or fails.
     async fn send(&mut self, msg: &SignalingMessage) {
         tokio::time::timeout(IO_TIMEOUT, write_signaling_frame(&mut self.writer, msg))
             .await
@@ -38,6 +60,11 @@ impl TestPeer {
             .expect("write frame");
     }
 
+    /// Reads one signaling frame, waiting at most [`IO_TIMEOUT`] for the server.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the read times out or fails.
     async fn recv(&mut self) -> SignalingMessage {
         tokio::time::timeout(IO_TIMEOUT, read_signaling_frame(&mut self.reader))
             .await
@@ -45,6 +72,12 @@ impl TestPeer {
             .expect("read frame")
     }
 
+    /// Sends a cleartext `Register` with placeholder key material and waits for a successful
+    /// `RegisterAck`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the registration is rejected or the reply is not a `RegisterAck`.
     async fn register(&mut self, device_id: &str, role: DeviceRole) {
         self.send(&SignalingMessage::Register {
             device_id: device_id.to_string(),
@@ -64,8 +97,13 @@ impl TestPeer {
     }
 }
 
+/// Placeholder target MAC address used as the Wake-on-LAN target in every test.
 const HOST_MAC: [u8; 6] = [0xAA, 0xBB, 0xCC, 0x11, 0x22, 0x33];
 
+/// Verifies that a request for an unknown host returns `PeerOffline` with no last-seen timestamp
+/// and the sorted list of online `LanWakeBuddy` device IDs.
+///
+/// A failure means clients cannot discover a LAN wake buddy when the target host is offline.
 #[tokio::test]
 async fn offline_host_reports_peer_offline_and_lists_online_wake_buddies() {
     let daemon = ServerDaemon::start(ServerConfig::loopback_ephemeral())
@@ -106,6 +144,12 @@ async fn offline_host_reports_peer_offline_and_lists_online_wake_buddies() {
     daemon.shutdown().await;
 }
 
+/// Verifies the full LAN wake orchestration: `WakeHostRequest` dispatches `BuddyExecuteWol` to
+/// the selected buddy and reports `MagicPacketSent` to the requester, the buddy's own progress
+/// report is forwarded back to the requester, and host registration emits a terminal
+/// `HostServiceOnline` report and clears the pending wake.
+///
+/// A failure means the wake request state machine or progress routing is broken.
 #[tokio::test]
 async fn wake_request_dispatches_to_buddy_and_host_online_completes_it() {
     let daemon = ServerDaemon::start(ServerConfig::loopback_ephemeral())
@@ -214,6 +258,11 @@ async fn wake_request_dispatches_to_buddy_and_host_online_completes_it() {
     daemon.shutdown().await;
 }
 
+/// Verifies that a `WakeMethod::WanDirectWol` request makes the server send a 102-byte Magic
+/// Packet directly to the supplied DDNS host and port and report `MagicPacketSent`.
+///
+/// A local UDP listener stands in for a port-forwarded router endpoint. A failure means WAN-direct
+/// wake does not reach the target or reports the wrong progress detail.
 #[tokio::test]
 async fn wan_direct_wol_is_blasted_by_the_server_itself() {
     let daemon = ServerDaemon::start(ServerConfig::loopback_ephemeral())
@@ -260,6 +309,13 @@ async fn wan_direct_wol_is_blasted_by_the_server_itself() {
     daemon.shutdown().await;
 }
 
+/// Verifies that an offline wake buddy and a server-unsupported smart-plug webhook method both
+/// produce terminal `WakeStage::Failed` reports for the requester instead of stalling it.
+///
+/// `serverd` deliberately owns no HTTP client, so `SmartPlugWebhook` fails with a detail naming
+/// the entity or topic. The test collects two failure reports and checks that one names the
+/// missing buddy and the other names the smart-plug entity. A failure means wake methods that
+/// cannot run leave the client waiting or report the wrong cause.
 #[tokio::test]
 async fn offline_buddy_and_smart_plug_report_failures_without_stalling() {
     let daemon = ServerDaemon::start(ServerConfig::loopback_ephemeral())
@@ -310,6 +366,11 @@ async fn offline_buddy_and_smart_plug_report_failures_without_stalling() {
     daemon.shutdown().await;
 }
 
+/// Verifies that after a host disconnects, the registry retains its role and a non-zero last-seen
+/// timestamp in the offline record.
+///
+/// The socket is dropped and the test polls until the server observes EOF. A failure means offline
+/// metadata is lost on disconnect, so `PeerOffline` could not report when the host was last seen.
 #[tokio::test]
 async fn last_seen_metadata_is_retained_for_disconnected_hosts() {
     let daemon = ServerDaemon::start(ServerConfig::loopback_ephemeral())

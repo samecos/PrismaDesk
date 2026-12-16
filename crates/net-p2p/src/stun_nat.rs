@@ -1,3 +1,15 @@
+//! STUN binding probes and NAT traversal candidate discovery.
+//!
+//! [`probe_nat_and_reflexive_candidates`] sends `StunProbeMessage::BindingRequest` datagrams from
+//! the caller's P2P UDP socket to a primary and a secondary STUN endpoint to learn the
+//! NAT-mapped public address for each destination, derives a `NatType` (including the port
+//! stride of symmetric NAT), and concurrently probes the local gateway with NAT-PMP / PCP to
+//! obtain a `TransportTier::UpnpMapped` candidate. Local interface candidates
+//! (`TransportTier::LanDirect` and `TransportTier::Ipv6Direct`) are discovered by asking the OS
+//! routing table which source address an outbound UDP socket would use.
+//!
+//! [`expand_hole_punch_targets`] turns a remote symmetric NAT's measured stride into predicted
+//! hole-punch ports. Probe datagrams use `ChannelKind::StunProbe` headers and are not encrypted.
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket as StdUdpSocket};
 use std::time::Duration;
 
@@ -18,6 +30,12 @@ pub const NAT_PMP_PORT: u16 = 5351;
 /// Hard timeout for local gateway NAT-PMP / PCP probe so non-NAT-PMP networks never stall.
 pub const NAT_PMP_PROBE_TIMEOUT: Duration = Duration::from_millis(120);
 
+/// Returns the preferred outbound IPv4 address by connecting a UDP socket to a documentation
+/// address (`198.51.100.1:80`, TEST-NET-2).
+///
+/// UDP `connect` only selects a route and source address through the OS routing table and sends
+/// no packets. Returns `None` when the socket cannot be created or connected, or when the chosen
+/// address is loopback or unspecified.
 fn discover_preferred_lan_ipv4() -> Option<Ipv4Addr> {
     let probe4 = StdUdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
     probe4.connect(("198.51.100.1", 80)).ok()?;
@@ -27,6 +45,11 @@ fn discover_preferred_lan_ipv4() -> Option<Ipv4Addr> {
     }
 }
 
+/// Infers candidate default-gateway IPv4 addresses (`.1` and `.254` in the same /24) for a
+/// private (RFC 1918) or CGNAT (`100.64.0.0/10`) local address.
+///
+/// Returns an empty vector for other address ranges. The local address itself is never included,
+/// and `.254` is skipped when it duplicates `.1`.
 fn infer_default_gateways(local_ip: Ipv4Addr) -> Vec<Ipv4Addr> {
     let oct = local_ip.octets();
     let is_private_or_cgnat = local_ip.is_private() || (oct[0] == 100 && (64..=127).contains(&oct[1]));
@@ -47,6 +70,20 @@ fn infer_default_gateways(local_ip: Ipv4Addr) -> Vec<Ipv4Addr> {
 
 /// Probes a specific NAT-PMP / PCP gateway (`gateway_addr`, typically `<router_ip>:5351`) to map
 /// `internal_port` (UDP) and discover a `TransportTier::UpnpMapped` public candidate within `probe_timeout`.
+///
+/// The timeout is `probe_timeout` clamped to 15–120 ms. A fresh wildcard-bound UDP socket is used
+/// for the exchange: it sends a NAT-PMP external-address request (opcode 0) and a UDP mapping
+/// request (opcode 1) for `internal_port` with `lifetime_secs`, falling back once to a PCP v2 MAP
+/// request if the gateway answers UNSUPP_VERSION (result code 1). Replies are accepted only from
+/// the gateway's IP address (after IPv4-mapped normalization) and parsed as NAT-PMP external
+/// address, NAT-PMP UDP mapping, or PCP MAP responses. Returns a `TransportTier::UpnpMapped`
+/// candidate with priority 850 once both a public IP and mapped port are known; a successful PCP
+/// response returns immediately.
+///
+/// # Errors
+///
+/// Propagates only UDP socket bind failures; send failures are ignored, and receive timeouts or
+/// errors end the probe loop, returning `Ok(None)` if no mapping was completed.
 pub async fn probe_nat_pmp_gateway(
     gateway_addr: SocketAddr,
     local_client_ip: Option<Ipv4Addr>,
@@ -66,6 +103,9 @@ pub async fn probe_nat_pmp_gateway(
     let sock = UdpSocket::bind(bind_addr).await?;
 
     // 1. Send RFC 6886 NAT-PMP External Address Request (opcode 0) + UDP Map Request (opcode 1)
+    // The external-address request is the 2-byte header [version=0, opcode=0].
+    // UDP Map Request layout (12 bytes): [version=0][opcode=1][reserved: 2B]
+    // [internal port: u16 BE][suggested external port: u16 BE][lifetime: u32 BE].
     let ext_addr_req = [0u8, 0u8];
     let mut udp_map_req = [0u8; 12];
     udp_map_req[0] = 0; // version 0 (NAT-PMP)
@@ -109,6 +149,10 @@ pub async fn probe_nat_pmp_gateway(
             if result_code == 1 {
                 sent_pcp_fallback = true;
                 let client_v4 = local_client_ip.unwrap_or(Ipv4Addr::UNSPECIFIED);
+                // PCP MAP request (60 bytes): [version=2][opcode=1][reserved: 2B][lifetime: u32 BE]
+                // [client IP: IPv4-mapped 16B][nonce: 12B][protocol=17 UDP][reserved: 3B]
+                // [internal port: u16 BE][suggested external port: u16 BE]
+                // [suggested external IP: 16B].
                 let mut pcp_req = [0u8; 60];
                 pcp_req[0] = 2; // PCP v2
                 pcp_req[1] = 1; // MAP opcode
@@ -125,6 +169,7 @@ pub async fn probe_nat_pmp_gateway(
         }
 
         // Parse NAT-PMP External Address Response (12 bytes, version 0, opcode 128)
+        // Result code is bytes 2..4 (0 = success); the external IPv4 address is bytes 8..12.
         if n >= 12 && pkt[0] == 0 && pkt[1] == 128 && u16::from_be_bytes([pkt[2], pkt[3]]) == 0 {
             let v4 = Ipv4Addr::new(pkt[8], pkt[9], pkt[10], pkt[11]);
             if !v4.is_unspecified() && !v4.is_loopback() {
@@ -132,6 +177,7 @@ pub async fn probe_nat_pmp_gateway(
             }
         }
         // Parse NAT-PMP UDP Mapping Response (16 bytes, version 0, opcode 129)
+        // Bytes 8..10 echo the internal port, 10..12 hold the mapped port, 12..16 the lifetime.
         else if n >= 16 && pkt[0] == 0 && pkt[1] == 129 && u16::from_be_bytes([pkt[2], pkt[3]]) == 0
         {
             let resp_internal = u16::from_be_bytes([pkt[8], pkt[9]]);
@@ -142,6 +188,8 @@ pub async fn probe_nat_pmp_gateway(
             }
         }
         // Parse RFC 6887 PCP v2 MAP Response (60 bytes, version 2, opcode 0x81, result 0)
+        // Nonce (bytes 24..36) must match; bytes 42..44 hold the assigned port and 44..60 the
+        // external address as IPv4-mapped IPv6 or native IPv6.
         else if n >= 60 && pkt[0] == 2 && pkt[1] == 0x81 && pkt[3] == 0 {
             if pkt[24..36] == pcp_nonce && u16::from_be_bytes([pkt[40], pkt[41]]) == internal_port {
                 let mapped_port = u16::from_be_bytes([pkt[42], pkt[43]]);
@@ -178,6 +226,11 @@ pub async fn probe_nat_pmp_gateway(
 }
 
 /// Best-effort bounded (`<= 120ms`) NAT-PMP / PCP discovery against the inferred default LAN gateway.
+///
+/// Discovers the preferred LAN IPv4 address, derives candidate gateways with
+/// `infer_default_gateways`, and probes each on [`NAT_PMP_PORT`] (`5351`) with a 3600-second
+/// mapping lifetime and a budget of `probe_timeout` capped at [`NAT_PMP_PROBE_TIMEOUT`]. Returns
+/// the first candidate found, or `None` when no local IPv4 address exists or no gateway answers.
 pub async fn try_discover_nat_pmp_candidate(
     internal_port: u16,
     probe_timeout: Duration,
@@ -198,6 +251,11 @@ pub async fn try_discover_nat_pmp_candidate(
 
 /// Discovers local LAN IPv4 (`TransportTier::LanDirect`) and Global Unicast IPv6 (`TransportTier::Ipv6Direct`)
 /// candidates without external Tailscale/VPN dependencies.
+///
+/// Both addresses come from asking the OS routing table which source address an outbound UDP
+/// socket would use (no packets are sent). The IPv4 candidate has priority 1000 and is skipped
+/// for loopback or unspecified results; the IPv6 candidate has priority 900 and is included only
+/// when it is not loopback, unspecified, link-local or unique-local.
 pub fn discover_local_interface_candidates(local_bound_port: u16) -> Vec<EndpointCandidate> {
     let mut candidates = Vec::new();
 
@@ -234,6 +292,13 @@ pub fn discover_local_interface_candidates(local_bound_port: u16) -> Vec<Endpoin
 }
 
 /// Encodes an unencrypted `StunProbeMessage` inside a `ChannelKind::StunProbe` `WireHeader` datagram.
+///
+/// The header is built with zero flags, `session_id = 0`, `packet_seq = 0` and
+/// `timestamp_us = 0`, followed by the bincode-encoded message.
+///
+/// # Errors
+///
+/// Returns `NetError::Proto` if the message cannot be bincode-encoded.
 pub fn encode_stun_datagram(msg: &StunProbeMessage) -> Result<BytesMut, NetError> {
     let body = encode_bincode(msg)?;
     let hdr = WireHeader::new(ChannelKind::StunProbe, 0, 0, 0, 0);
@@ -243,6 +308,12 @@ pub fn encode_stun_datagram(msg: &StunProbeMessage) -> Result<BytesMut, NetError
     Ok(buf)
 }
 
+/// Decodes a `ChannelKind::StunProbe` datagram into its `StunProbeMessage`.
+///
+/// # Errors
+///
+/// Returns `NetError::Proto` if the `WireHeader` or bincode body cannot be decoded, and
+/// `NetError::Protocol` if the header channel is not `ChannelKind::StunProbe`.
 pub fn decode_stun_datagram(raw: &[u8]) -> Result<StunProbeMessage, NetError> {
     let hdr = WireHeader::decode(raw)?;
     if hdr.channel != ChannelKind::StunProbe {
@@ -254,6 +325,27 @@ pub fn decode_stun_datagram(raw: &[u8]) -> Result<StunProbeMessage, NetError> {
 /// Performs Dual-Port STUN probing (with up to 3 automatic retries on UDP packet loss) AND
 /// concurrent bounded (`<=120ms`) NAT-PMP / PCP router mapping discovery on the caller's P2P `UdpSocket`.
 /// Accurately distinguishes OpenInternet, Cone NAT, and Symmetric NAT (including exact `port_stride` delta!).
+///
+/// Starts from local interface candidates for the socket's local port, then sends two
+/// `BindingRequest`s with random `transaction_id`s from `socket` to `stun_primary` and
+/// `stun_secondary`. Each endpoint is retried while unanswered, up to 3 attempts with a retry
+/// step of `probe_timeout / 3` clamped to 15–250 ms within the overall `probe_timeout`.
+/// Responses are matched by transaction ID and their `mapped_addr` is normalized. NAT-PMP / PCP
+/// discovery runs concurrently with a budget of `min(probe_timeout, NAT_PMP_PROBE_TIMEOUT)`.
+///
+/// Classification: no responses yields `NatType::UdpBlocked`; a single response adds an
+/// `Ipv4HolePunch` candidate with priority 700 and yields `PortRestrictedCone`; both responses
+/// add the primary mapping with priority 750 and yield `OpenInternet` when that mapping equals a
+/// discovered `LanDirect` address, `PortRestrictedCone` when both mapped ports match, and
+/// `NatType::Symmetric { port_stride }` otherwise, where `port_stride` is
+/// `secondary_port - primary_port` clamped to `-1024..=1024` (with zero replaced by 1).
+/// `FullCone` and `RestrictedCone` are not produced here. Candidates are sorted by descending
+/// priority, and consecutive duplicates with the same address and tier are removed.
+///
+/// # Errors
+///
+/// Returns I/O errors from reading the local socket address or errors encoding the STUN
+/// requests.
 pub async fn probe_nat_and_reflexive_candidates(
     socket: &UdpSocket,
     stun_primary: SocketAddr,
@@ -264,6 +356,7 @@ pub async fn probe_nat_and_reflexive_candidates(
     let local_port = socket.local_addr()?.port();
     let mut candidates = discover_local_interface_candidates(local_port);
 
+    // Random per-probe transaction IDs pair each response with the endpoint that was probed.
     let (tx1, tx2): (u64, u64) = {
         let mut rng = rand::rng();
         (rng.random(), rng.random())
@@ -283,6 +376,7 @@ pub async fn probe_nat_and_reflexive_candidates(
         let mut mapped2: Option<SocketAddr> = None;
         let mut buf = [0u8; 1500];
 
+        // Retry unanswered probes up to 3 times, each attempt bounded by a clamped retry step.
         let max_attempts = 3usize;
         let retry_interval = (probe_timeout / max_attempts as u32)
             .min(Duration::from_millis(250))
@@ -344,6 +438,7 @@ pub async fn probe_nat_and_reflexive_candidates(
         candidates.push(upnp_cand);
     }
 
+    // Classify the NAT from which endpoints answered and whether their mapped ports match.
     let nat_type = match (mapped1, mapped2) {
         (None, None) => NatType::UdpBlocked,
         (Some(m1), None) | (None, Some(m1)) => {
@@ -368,6 +463,8 @@ pub async fn probe_nat_and_reflexive_candidates(
             } else if m1.port() == m2.port() {
                 NatType::PortRestrictedCone
             } else {
+                // Ports differ in this branch, so the clamped difference is non-zero; the guard is
+                // defensive.
                 let stride = (m2.port() as i32 - m1.port() as i32).clamp(-1024, 1024) as i16;
                 NatType::Symmetric {
                     port_stride: if stride == 0 { 1 } else { stride },
@@ -382,6 +479,13 @@ pub async fn probe_nat_and_reflexive_candidates(
 }
 
 /// Expands peer candidates with deterministic Symmetric-NAT port predictions when `peer_nat` is `Symmetric`.
+///
+/// Starts from a clone of `peer_candidates`. When `peer_nat` is
+/// `NatType::Symmetric { port_stride }`, each `TransportTier::Ipv4HolePunch` candidate generates
+/// predictions `base_port + k * step` for `k = 1..=min(max_symmetric_predictions, 24)` (a zero
+/// stride is treated as 1), keeping only ports in `1024..=65535` with priority
+/// `base.priority.saturating_sub(k)`. Results are sorted by tier ascending then priority
+/// descending, and consecutive entries with the same address are deduplicated.
 pub fn expand_hole_punch_targets(
     peer_nat: NatType,
     peer_candidates: &[EndpointCandidate],
@@ -395,9 +499,12 @@ pub fn expand_hole_punch_targets(
             .iter()
             .filter(|c| c.tier == TransportTier::Ipv4HolePunch)
         {
+            // Predict the next ports the peer's symmetric NAT is expected to allocate
+            // along its stride.
             let base_port = base.addr.port() as i32;
             for k in 1..=max_symmetric_predictions.min(24) as i32 {
                 let predicted = base_port + k * step;
+                // Skip predicted ports outside the unprivileged range.
                 if (1024..=65535).contains(&predicted) {
                     targets.push(EndpointCandidate {
                         tier: TransportTier::Ipv4HolePunch,

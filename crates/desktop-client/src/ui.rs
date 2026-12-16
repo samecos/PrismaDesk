@@ -1,6 +1,25 @@
-//! Desktop operator cockpit: LAN/WAN device discovery, asymmetric security controls,
-//! multi-session remote desktop tabs, dynamic heterogeneous Multi-Screen Wall,
-//! and simultaneous multi-host input broadcast.
+//! Desktop operator cockpit built on `egui`/`eframe`.
+//!
+//! The module renders three pages: the device page (passive LAN discovery and manual WAN
+//! peers), the settings page (asymmetric role, security, quality and signaling configuration),
+//! and the remote page (multi-session tabs, heterogeneous Multi-Screen Wall and simultaneous
+//! multi-host input broadcast).
+//!
+//! Connection flow: `connect_to_lan_peer` and `connect_to_manual_peer` build a `ConnectRequest`
+//! and send it through `cmd_tx` to a background tokio task that calls `viewer::connect`, which
+//! routes to `ClientSession::connect_direct_lan` or `connect_via_cluster`. Connected sessions
+//! arrive back on `evt_rx` and are stored in `DesktopApp::sessions`, one `Viewer` per remote
+//! host.
+//!
+//! By default the app runs in `RoleMode::ControllerOnly`: no inbound listener, no signaling
+//! host registration and no LAN beacon broadcast, while LAN discovery packets are still
+//! received passively. Hosting is enabled only when the configuration combines
+//! `RoleMode::HostOrPeer` with `allow_incoming` (`--enable-host`, `--smoke-host`,
+//! `--console-host`, `--install-service` or the settings page).
+//!
+//! Platform support: the UI itself is cross-platform; native D3D11 satellite windows, the
+//! Windows service integration and the Windows clipboard manager are `#[cfg(windows)]`, while
+//! CJK font lookup and clipboard fallbacks differ per OS.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -37,13 +56,18 @@ use crate::viewer::{
     self, ConnectRequest, MultiTrackSink, RemoteCursorSlot, Route, ViewerSession, ViewerSinks,
 };
 
+/// Top-level page selected in the cockpit navigation bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Page {
+    /// Discovered LAN hosts plus manually added cross-network peers.
     Devices,
+    /// Editable configuration draft for role, security, quality and signaling.
     Settings,
+    /// Active remote-control sessions; only reachable while at least one session exists.
     Remote,
 }
 
+/// How a remote screen image is sized inside its tile or panel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScaleMode {
     /// Fit inside the available tile/panel while preserving aspect ratio and snapping to Retina pixels.
@@ -52,6 +76,7 @@ pub enum ScaleMode {
     PixelExact1To1,
 }
 
+/// Which remote displays a session renders in the remote page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MonitorLayoutMode {
     /// Simultaneous Multi-Monitor Wall: renders all active remote displays live at once
@@ -64,37 +89,60 @@ pub enum MonitorLayoutMode {
 /// Geometry input for placing one remote screen tile in the Multi-Screen Wall.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WallTileSpec {
+    /// Video track id carrying this display.
     pub track_id: u16,
+    /// Host display id that the tiles are matched against for pointer routing.
     pub display_id: u32,
+    /// Virtual-desktop X origin of the display on the host, used for spatial ordering.
     pub desktop_x: i32,
+    /// Virtual-desktop Y origin of the display on the host, used for spatial ordering.
     pub desktop_y: i32,
+    /// Display width in remote pixels.
     pub width: u32,
+    /// Display height in remote pixels.
     pub height: u32,
+    /// Display refresh rate in hertz, shown in the per-tile overlay badge.
     pub refresh_hz: u16,
 }
 
 /// Computed screen rectangle for one remote monitor tile inside the Multi-Screen Wall.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct WallTilePlacement {
+    /// Position of the tile in the spatially sorted order, starting at zero.
     pub index: usize,
+    /// Video track id rendered into this tile.
     pub track_id: u16,
+    /// Host display id rendered into this tile.
     pub display_id: u32,
+    /// Grid cell belonging to the tile, already shrunk by the gutter when applicable.
     pub cell_rect: egui::Rect,
+    /// Retina-snapped rectangle where the remote image is drawn inside `cell_rect`.
     pub image_rect: egui::Rect,
+    /// Display width in remote pixels.
     pub width: u32,
+    /// Display height in remote pixels.
     pub height: u32,
+    /// Display refresh rate in hertz.
     pub refresh_hz: u16,
 }
 
 /// Quick-send system chords supported from the remote toolbar and broadcast mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SystemChord {
+    /// `Alt+Tab` task switcher.
     AltTab,
+    /// A single tap of the left Windows/Super key.
     WindowsKey,
+    /// `Ctrl+Shift+Esc` to open Task Manager directly.
     CtrlShiftEsc,
+    /// `Win+D` to show the host desktop.
     WinShowDesktop,
 }
 
+/// Builds the user-facing notice for a host display-mapping report.
+///
+/// Returns the message and whether it should be shown as an error: an empty report or any
+/// degraded/failed entry marks the notice as an error.
 fn display_mapping_notice(label: &str, report: &DisplayMappingReport) -> (String, bool) {
     if report.entries.is_empty() {
         return (
@@ -133,81 +181,129 @@ fn display_mapping_notice(label: &str, report: &DisplayMappingReport) -> (String
     )
 }
 
+/// Transient banner message shown under the top bar; expires after eight seconds.
 struct Notice {
+    /// Text displayed to the operator.
     text: String,
+    /// Selects the red error color instead of the green success color.
     is_error: bool,
+    /// Creation timestamp used by `poll` to expire the notice.
     at: Instant,
 }
 
 /// One active remote-control session inside the multi-session operator cockpit.
 struct Viewer {
+    /// Underlying session with its video tracks, audio packets, clipboard queue and cursor slot.
     remote: ViewerSession,
+    /// Cached remote cursor texture and the shape hash it was uploaded for.
     cursor_texture: Option<(u64, egui::TextureHandle)>,
+    /// Display name (peer name or device id) shown in tabs and status lines.
     label: String,
+    /// Human-readable description of the route used to reach this host.
     route: String,
     /// Per-track live GPU textures (`mipmap_mode: None` for zero-stall 4K @ 160Hz uploads).
     track_textures: BTreeMap<u16, egui::TextureHandle>,
+    /// Last decoded frame dimensions in remote pixels per `track_id`.
     track_sizes: BTreeMap<u16, (u32, u32)>,
     /// Latest rendered `(display_id, image_rect)` per `track_id`, used for exact multi-screen pointer hit-testing.
     track_rects: BTreeMap<u16, (u32, egui::Rect)>,
+    /// Current Multi-Screen Wall vs single-display selection for this session.
     layout_mode: MonitorLayoutMode,
+    /// Scale mode applied when only a single tile is shown.
     scale_mode: ScaleMode,
     /// Keyboard and pointer inside remote screen tiles are forwarded to the remote host(s).
     captured: bool,
+    /// Last local pointer position and pressed buttons, used by `input::translate`.
     pointer: PointerTracker,
+    /// Inputs currently held down on the remote host, released on uncapture or disconnect.
     held_inputs: HeldInputTracker,
     /// Low-latency WASAPI / virtual audio renderer + adaptive `AvSyncClock` (`< 15ms` A/V lock).
     audio_player: AudioPlayer,
     /// Native Win32 D3D11 Flip-Model (`FLIP_DISCARD` + `ALLOW_TEARING`) per-monitor 4K 160Hz+ windows.
     satellites: SatelliteWindowManager,
+    /// Input and window-lifecycle events sent back by the native satellite windows.
     satellites_rx: std_mpsc::Receiver<SatelliteInputEvent>,
+    /// Whether native satellite windows are currently open for this session.
     satellites_open: bool,
+    /// Last cursor tuple `(surface_id, x, y, shape_hash, visible)` forwarded to satellite windows.
     last_cursor_seq_sent: (u64, i32, i32, u64, bool),
     /// Display `surface_id` most recently targeted by the pointer.
     surface_id: u64,
+    /// Last non-sandbox display count seen in the host topology, used to detect legacy hotplug.
     last_topology_display_count: usize,
+    /// Request id of the last display-mapping report already announced to the operator.
     last_display_mapping_request_id: u64,
+    /// Mirrors the host's `privacy_blank_screen` topology flag for the toolbar toggle.
     privacy_mode_active: bool,
+    /// Whether remote audio playback is enabled for this session.
     audio_enabled: bool,
+    /// Clipboard policy enforced on incoming remote clipboard payloads.
     clipboard_policy: ClipboardPolicy,
+    /// Grants exactly one incoming remote clipboard payload for explicit-pull mode.
     allow_next_clipboard_pull: bool,
+    /// Character count of the last plain-text clipboard received from the host, for tooltips.
     last_clipboard_chars: Option<usize>,
+    /// Local timestamp of the last decoded frame, shown as frame staleness in tile badges.
     last_frame_at: Option<Instant>,
 }
 
+/// Result sent by the background connection task to the UI thread.
 enum WorkerEvent {
+    /// A connection attempt succeeded.
     Connected {
+        /// Established remote session.
         remote: ViewerSession,
+        /// Display label from the originating `ConnectRequest`.
         label: String,
+        /// Human-readable route description captured before connecting.
         route: String,
     },
+    /// A connection attempt failed with the given error message.
     Failed(String),
 }
 
+/// Root `eframe::App` state for the desktop operator cockpit.
 pub struct DesktopApp {
+    /// Active configuration, replaced from `draft` when the settings page is saved.
     cfg: AppConfig,
+    /// Path of `client.json` used by `save_config`.
     cfg_path: PathBuf,
     /// Editable copy shown on the settings page.
     draft: AppConfig,
+    /// Local device identity (X25519 key pair) shared with the background connect task.
     identity: DeviceIdentity,
+    /// Multi-threaded tokio runtime hosting the background connection worker.
     runtime: tokio::runtime::Runtime,
+    /// egui context cloned into the worker for asynchronous repaint requests.
     ctx: egui::Context,
+    /// Shared snapshot of the host agent written by the agent and read by the UI.
     host_status: Arc<Mutex<HostStatus>>,
+    /// Running host agent, when not delegated to the Windows system service.
     agent: Option<HostAgent>,
+    /// Running LAN discovery announcer/listener.
     discovery: Option<Discovery>,
+    /// Recently seen LAN peers, refreshed at most every 500 ms in `poll`.
     peers: Vec<DiscoveredPeer>,
+    /// Timestamp of the last peer list refresh.
     last_refresh: Option<Instant>,
     /// Multi-session cockpit: supports 1 or multiple simultaneous remote host sessions.
     sessions: Vec<Viewer>,
+    /// Index into `sessions` of the session shown on the remote page.
     active_session_idx: usize,
     /// Simultaneous Broadcast Mode (`Ctrl+Alt+Shift+B`): dispatches keyboard, chords, IME, and
     /// clipboard paste across ALL connected sessions in parallel.
     broadcast_input: bool,
+    /// Label of the in-flight connection attempt, shown while the worker connects.
     connecting: Option<String>,
+    /// Most recent status or error banner.
     notice: Option<Notice>,
+    /// Currently selected top-level page.
     page: Page,
+    /// Channel carrying `(ConnectRequest, config snapshot)` to the background worker.
     cmd_tx: mpsc::UnboundedSender<(ConnectRequest, AppConfig)>,
+    /// Channel receiving completed connection attempts from the background worker.
     evt_rx: std_mpsc::Receiver<WorkerEvent>,
+    /// Input fields for adding a manual cross-network peer on the devices page.
     new_peer: ManualPeer,
     /// Password used for outgoing connections; empty = this machine's own password.
     connect_password: String,
@@ -215,6 +311,7 @@ pub struct DesktopApp {
     last_local_clipboard: String,
     /// Low-level `WH_KEYBOARD_LL` system chord grabber (`Alt+Tab`, `Win+*`, operator chords).
     chord_grabber: Option<SystemChordGrabber>,
+    /// Native Windows clipboard manager used for image/HTML clipboard formats and change polling.
     #[cfg(windows)]
     os_clipboard: prismadesk_host::clipboard_win::WinClipboardManager,
     /// True on Windows when `PrismaDeskService` (Session-0 unattended console host) is active.
@@ -222,7 +319,12 @@ pub struct DesktopApp {
 }
 
 impl DesktopApp {
-    /// `startup_target` opens a remote-desktop session right after launch (the `--connect` flag).
+    /// Creates the cockpit, builds the tokio runtime and connection worker, starts host and LAN
+    /// discovery services, and optionally connects to `startup_target` (the `--connect` flag).
+    ///
+    /// # Panics
+    ///
+    /// Panics if the tokio runtime cannot be built.
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         cfg: AppConfig,
@@ -242,6 +344,8 @@ impl DesktopApp {
 
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<(ConnectRequest, AppConfig)>();
         let (evt_tx, evt_rx) = std_mpsc::channel::<WorkerEvent>();
+        // One long-lived task owns all blocking connect attempts in FIFO order; the UI never
+        // blocks on networking and receives results as `WorkerEvent` values on `evt_rx`.
         {
             let identity = identity.clone();
             let ctx = ctx.clone();
@@ -325,6 +429,9 @@ impl DesktopApp {
     }
 
     /// Connects to a command-line target: "lan:IP:PORT" or a device id through the server.
+    ///
+    /// Resolves the route with `viewer::route_for` and queues a `ConnectRequest` carrying the
+    /// outgoing password and the raw target as its label. Route errors become error notices.
     fn connect_target(&mut self, target: &str) {
         match viewer::route_for(&self.cfg, target) {
             Ok(route) => {
@@ -339,8 +446,13 @@ impl DesktopApp {
         }
     }
 
-    /// (Re)starts the host side (only if explicitly opted into `HostOrPeer`) and LAN discovery.
-    /// In `ControllerOnly` mode, zero inbound ports are opened and LAN discovery runs passively.
+    /// Stops and restarts the host agent and LAN discovery from the current configuration.
+    ///
+    /// The host agent is always constructed with `allow_incoming = cfg.is_hosting_enabled()`,
+    /// so `ControllerOnly` mode opens no inbound port and registers no signaling host. When the
+    /// Windows system service is running, the in-process agent is skipped, beacon announcing is
+    /// disabled and discovery failure is not reported. In controller-only mode discovery still
+    /// listens passively for other hosts' beacons.
     fn start_services(&mut self) {
         if let Some(agent) = self.agent.take() {
             agent.stop();
@@ -362,6 +474,7 @@ impl DesktopApp {
 
         let allow_incoming = self.cfg.is_hosting_enabled();
         let cluster = self.cfg.server.to_cluster();
+        // The Windows service runs its own Session-0 host; avoid a second listener in-process.
         if !self.windows_service_running {
             self.agent = Some(HostAgent::start(
                 self.runtime.handle(),
@@ -400,6 +513,7 @@ impl DesktopApp {
         }
     }
 
+    /// Replaces the visible notice banner with `text`; `is_error` selects the error styling.
     fn notify(&mut self, text: impl Into<String>, is_error: bool) {
         self.notice = Some(Notice {
             text: text.into(),
@@ -420,6 +534,11 @@ impl DesktopApp {
         }
     }
 
+    /// Resolves the signaling cluster to use for a peer.
+    ///
+    /// A non-empty `signaling` endpoint overrides the configured server address while reusing
+    /// this machine's cluster key; otherwise the configured server cluster is used as-is.
+    /// Returns `None` when neither source yields a usable cluster.
     fn cluster_for(&self, signaling: Option<&str>) -> Option<ServerClusterConfig> {
         match signaling.map(str::trim).filter(|s| !s.is_empty()) {
             Some(endpoint) => ServerSettings {
@@ -432,6 +551,12 @@ impl DesktopApp {
         }
     }
 
+    /// Connects to a host discovered through a LAN discovery beacon.
+    ///
+    /// Prefers a direct UDP route when the beacon advertises a direct listener port; otherwise
+    /// falls back to the signaling cluster named in the beacon (or the locally configured one)
+    /// when present. If neither is available an error notice is shown and nothing is queued.
+    /// The operator-entered password is sent only when the beacon reports password protection.
     fn connect_to_lan_peer(&mut self, peer: &DiscoveredPeer) {
         let route = if let Some(addr) = peer.direct_addr() {
             Route::Lan {
@@ -451,6 +576,8 @@ impl DesktopApp {
             );
             return;
         };
+        // A beacon without password protection connects with an empty password, allowing the
+        // host's passwordless access mode without falling back to this machine's own password.
         let password = if peer.beacon.has_password {
             self.outgoing_password()
         } else {
@@ -463,6 +590,11 @@ impl DesktopApp {
         });
     }
 
+    /// Connects to a saved cross-network peer at `index` in `cfg.manual_peers`.
+    ///
+    /// Manual peers always use the signaling cluster route; a non-empty peer signaling endpoint
+    /// overrides this machine's configured server address. Missing peers are ignored, and an
+    /// error notice is shown when no cluster can be resolved.
     fn connect_to_manual_peer(&mut self, index: usize) {
         let Some(peer) = self.cfg.manual_peers.get(index).cloned() else {
             return;
@@ -489,6 +621,10 @@ impl DesktopApp {
         });
     }
 
+    /// Returns the password used for outgoing connections.
+    ///
+    /// Uses the trimmed operator-entered password when present, otherwise falls back to this
+    /// machine's own configured access password (an empty password stays empty).
     fn outgoing_password(&self) -> String {
         let entered = self.connect_password.trim();
         if entered.is_empty() {
@@ -498,6 +634,11 @@ impl DesktopApp {
         }
     }
 
+    /// Queues a connection request for the background worker.
+    ///
+    /// Ignores the request while another attempt is in flight. Before queuing it releases any
+    /// captured modifiers so they cannot stick on an existing remote host, then records the
+    /// request label for the progress indicator. A closed worker channel becomes an error notice.
     fn start_connect(&mut self, request: ConnectRequest) {
         if self.connecting.is_some() {
             return;
@@ -510,8 +651,12 @@ impl DesktopApp {
         }
     }
 
-    /// Releases all depressed modifier keys + held buttons + `InputEvent::ReleaseAllKeys` BEFORE
-    /// uncapturing so `Ctrl` / `Alt` / `Shift` / `Win` NEVER stick on any remote host.
+    /// Releases held inputs and modifiers on every session and uncaptures them.
+    ///
+    /// Disables low-level chord grabbing, emits the held-input batch plus
+    /// `build_modifier_release_batch` (all eight modifier key-ups and
+    /// `InputEvent::ReleaseAllKeys`) BEFORE setting `captured = false` so `Ctrl` / `Alt` /
+    /// `Shift` / `Win` never stick on any remote host.
     fn release_captured_modifiers(&mut self) {
         if let Some(grabber) = &self.chord_grabber {
             grabber.set_grab_enabled(false);
@@ -530,6 +675,11 @@ impl DesktopApp {
         }
     }
 
+    /// Disconnects and removes the session at `idx`.
+    ///
+    /// Releases modifiers if the session was captured, drops the viewer (which stops its audio
+    /// player and satellite windows) and clamps `active_session_idx`. Leaving the last session
+    /// switches the remote page back to the devices page.
     fn disconnect_session(&mut self, idx: usize) {
         if idx >= self.sessions.len() {
             return;
@@ -552,6 +702,7 @@ impl DesktopApp {
         }
     }
 
+    /// Releases captured modifiers and disconnects every session, returning to the devices page.
     fn disconnect_all(&mut self) {
         self.release_captured_modifiers();
         for viewer in self.sessions.drain(..) {
@@ -565,6 +716,9 @@ impl DesktopApp {
 
     /// Sends a control message to the active session, or broadcasts across ALL connected sessions
     /// when `self.broadcast_input` is active.
+    ///
+    /// Send errors are ignored because a session that has stopped accepting messages is detected
+    /// and dropped on a later `poll` pass.
     fn send_target_control(&self, msg: ControlMessage) {
         if self.broadcast_input {
             for v in &self.sessions {
@@ -575,12 +729,19 @@ impl DesktopApp {
         }
     }
 
-    /// Dispatches a system chord or power command across the active session (or all sessions in Broadcast Mode).
+    /// Dispatches a system chord as an `InputBatch` control message across the active session
+    /// (or all sessions in Broadcast Mode).
     fn trigger_system_chord(&self, chord: SystemChord) {
         let batch = build_system_chord_events(chord);
         self.send_target_control(ControlMessage::InputBatch(batch));
     }
 
+    /// Pushes the local OS clipboard to the active session (or all sessions in Broadcast Mode).
+    ///
+    /// The active session's clipboard policy gates the action when it is `Disabled`. On Windows
+    /// the native clipboard manager is tried in image PNG, plain text, then HTML order; other
+    /// platforms fall back to `read_os_clipboard_text` and finally `last_local_clipboard`.
+    /// An error notice is shown when the policy is off or the clipboard is empty.
     fn push_local_clipboard_to_targets(&mut self) {
         let policy = self
             .sessions
@@ -636,6 +797,12 @@ impl DesktopApp {
         self.notify(format!("已推送本地剪贴板到 {count} 台远端主机"), false);
     }
 
+    /// Opens or closes native D3D11 satellite windows for the active session.
+    ///
+    /// Opening requires a received host topology; it picks non-sandbox preferred displays sorted
+    /// by virtual-desktop position, creates one satellite window per display and swaps each
+    /// track slot's RGBA sink to the matching window. Closing clears the RGBA sinks and closes
+    /// all windows, returning rendering to the embedded Multi-Screen Wall.
     fn toggle_active_satellite_windows(&mut self) {
         let Some(viewer) = self.sessions.get_mut(self.active_session_idx) else {
             return;
@@ -694,6 +861,11 @@ impl DesktopApp {
         }
     }
 
+    /// Sends this machine's display topology to the active session (or all sessions in
+    /// Broadcast Mode) via `viewer::reconcile_local_displays`.
+    ///
+    /// Reports submitted sessions, legacy-protocol sessions (zero request id returned) and any
+    /// per-session failures as notices.
     fn match_client_native_resolution(&mut self) {
         let mut submitted = 0usize;
         let mut legacy = 0usize;
@@ -733,6 +905,11 @@ impl DesktopApp {
     }
 
     /// Drains worker results, refreshes peers and keeps every active remote session & track current.
+    ///
+    /// Runs once per UI frame from `eframe::App::ui`. It also syncs the low-level chord grabber,
+    /// dispatches grabbed keys and operator hotkey actions, polls the Windows clipboard, enforces
+    /// per-session clipboard policy, feeds audio packets, uploads decoded video textures and
+    /// drops sessions whose decoder or connection failed.
     fn poll(&mut self) {
         while let Ok(event) = self.evt_rx.try_recv() {
             self.connecting = None;
@@ -815,6 +992,8 @@ impl DesktopApp {
             }
         }
 
+        // Throttle discovery/host status polling to twice per second; also pick up the Windows
+        // service transitioning between running and stopped without a restart.
         let refresh_due = self
             .last_refresh
             .is_none_or(|at| at.elapsed() >= Duration::from_millis(500));
@@ -1230,6 +1409,8 @@ impl DesktopApp {
             self.notify(message, is_error);
         }
 
+        // Satellite keystrokes gathered in Broadcast Mode are forwarded only after the session
+        // loop, once the per-session mutable borrow has ended.
         if !satellite_key_broadcasts.is_empty() {
             for viewer in &mut self.sessions {
                 viewer.held_inputs.observe_batch(&satellite_key_broadcasts);
@@ -1252,6 +1433,7 @@ impl DesktopApp {
             }
         }
 
+        // Remove failed sessions newest-first so earlier captured indices stay valid.
         for (idx, reason) in dropped_sessions.into_iter().rev() {
             self.disconnect_session(idx);
             self.notify(reason, true);
@@ -1266,6 +1448,8 @@ impl DesktopApp {
         }
     }
 
+    /// Draws the persistent header: role badge, page tabs, host/signaling status, notices,
+    /// connection progress and a shortcut back to the remote page.
     fn top_bar(&mut self, ui: &mut egui::Ui) {
         let status = self.host_status.lock().clone();
         let prev_page = self.page;
@@ -1324,6 +1508,7 @@ impl DesktopApp {
                 ));
             });
         });
+        // Leaving the remote page drops input capture immediately so keys do not stick.
         if prev_page == Page::Remote && self.page != Page::Remote {
             self.release_captured_modifiers();
         }
@@ -1352,6 +1537,11 @@ impl DesktopApp {
         ui.separator();
     }
 
+    /// Draws the devices page: passive LAN discovery list, manual cross-network peer form and
+    /// local role/security summary.
+    ///
+    /// Adding or removing manual peers mutates `cfg.manual_peers` and saves `client.json`
+    /// immediately; connection buttons call `connect_to_lan_peer` / `connect_to_manual_peer`.
     fn devices_page(&mut self, ui: &mut egui::Ui) {
         let busy = self.connecting.is_some();
         let status = self.host_status.lock().clone();
@@ -1633,6 +1823,11 @@ impl DesktopApp {
         }
     }
 
+    /// Draws the settings page, editing a copy in `draft`.
+    ///
+    /// "Save and apply" commits `draft` to `cfg`, persists `client.json` and restarts services;
+    /// "Discard changes" reloads `draft` from `cfg`. Role buttons toggle between strict
+    /// controller-only mode and hosting mode using `enforce_controller_only` / `enable_hosting`.
     fn settings_page(&mut self, ui: &mut egui::Ui) {
         ui.heading("设置");
         let mut copied_password = false;
@@ -1845,6 +2040,7 @@ impl DesktopApp {
         });
     }
 
+    /// Persists `cfg` to `cfg_path` and resynchronizes `draft`; save failures become error notices.
     fn save_config(&mut self) {
         if let Err(err) = config::save(&self.cfg, &self.cfg_path) {
             self.notify(format!("保存配置失败：{err}"), true);
@@ -1852,6 +2048,13 @@ impl DesktopApp {
         self.draft = self.cfg.clone();
     }
 
+    /// Draws the remote-control page for the active session.
+    ///
+    /// Rows 1–3 hold session tabs and broadcast toggle, telemetry and layout/scale controls, and
+    /// host actions (privacy mode, resolution matching, satellite windows, audio, clipboard and
+    /// system chords). The remainder is the Multi-Screen Wall canvas: it computes tile
+    /// placements, updates `track_rects` for pointer hit-testing and paints each decoded track
+    /// texture, the remote cursor and the per-screen status badge.
     fn remote_page(&mut self, ui: &mut egui::Ui) {
         if self.sessions.is_empty() {
             ui.label("当前没有远程连接");
@@ -2459,6 +2662,8 @@ impl DesktopApp {
 }
 
 impl eframe::App for DesktopApp {
+    /// Polls worker/discovery state, draws the top bar and selected page, and schedules the next
+    /// repaint in 250 ms so status and telemetry keep updating without user input.
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll();
         egui::CentralPanel::default().show(ui, |ui| {
@@ -2473,6 +2678,11 @@ impl eframe::App for DesktopApp {
         self.ctx.request_repaint_after(Duration::from_millis(250));
     }
 
+    /// Intercepts raw input before egui processes it to capture the remote keyboard and pointer.
+    ///
+    /// Handles OS focus loss, the global `Ctrl+Alt+Shift+B` broadcast toggle and
+    /// `Ctrl+Alt+Shift+Escape` uncapture hotkeys, first-click capture inside a screen tile,
+    /// per-tile pointer translation, keyboard/IME forwarding and OS paste synthesis.
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
         // 1. If the window loses OS focus while captured, immediately release all modifiers on
         //    all sessions BEFORE uncapturing so no modifier can get stuck on any remote host!
@@ -2616,6 +2826,7 @@ impl eframe::App for DesktopApp {
                     }
                 }
                 egui::Event::PointerGone => {
+                    // PointerGone carries no position; reuse the current active surface.
                     let dummy_rect = egui::Rect::ZERO;
                     let _ = input::translate(
                         std::slice::from_ref(event),
@@ -2626,6 +2837,8 @@ impl eframe::App for DesktopApp {
                     false
                 }
                 egui::Event::Key { .. } | egui::Event::Text(_) | egui::Event::Ime(_) => {
+                    // Keyboard events have no tile coordinate; `input::translate` only needs a
+                    // non-degenerate rect and routes them to `active_surface`.
                     let dummy_rect =
                         egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(100.0, 100.0));
                     let translated = input::translate(
@@ -2708,8 +2921,11 @@ impl eframe::App for DesktopApp {
     }
 }
 
-/// Pure multi-session broadcast dispatcher: dispatches `batch` simultaneously to ALL `session_count`
-/// sessions when `broadcast == true`, or strictly to `active_idx` when `broadcast == false`.
+/// Dispatches an input batch to all sessions or strictly to the active session.
+///
+/// Pure helper shared by the pointer, keyboard and system-chord paths: when `broadcast` is
+/// true `send_fn` is called for every session in ascending index order, otherwise only for
+/// `active_idx` when it is in range. Does nothing for an empty batch or zero sessions.
 pub fn dispatch_input_to_sinks(
     session_count: usize,
     active_idx: usize,
@@ -2729,9 +2945,12 @@ pub fn dispatch_input_to_sinks(
     }
 }
 
-/// Builds the fail-safe modifier key-up batch (`ControlLeft`, `ControlRight`, `AltLeft`, `AltRight`,
-/// `ShiftLeft`, `ShiftRight`, `SuperLeft`, `SuperRight` + `InputEvent::ReleaseAllKeys`) sent BEFORE
-/// uncapturing input so modifiers never stick on the remote host.
+/// Builds the fail-safe modifier key-up batch sent before uncapturing input.
+///
+/// Contains key-up events for `ControlLeft`, `ControlRight`, `AltLeft`, `AltRight`,
+/// `ShiftLeft`, `ShiftRight`, `SuperLeft` and `SuperRight` (keys without a Win32 mapping are
+/// skipped), followed by `InputEvent::ReleaseAllKeys`, so modifiers never stick on the remote
+/// host.
 pub fn build_modifier_release_batch() -> Vec<InputEvent> {
     use egui::Key;
     let modifiers = [
@@ -2760,6 +2979,9 @@ pub fn build_modifier_release_batch() -> Vec<InputEvent> {
 }
 
 /// Uncaptures a session safely by emitting `build_modifier_release_batch()` BEFORE setting `*captured = false`.
+///
+/// `send_fn` is invoked only when `*captured` was true, and `*captured` is cleared after
+/// `send_fn` returns so the release batch is sent while the session is still marked captured.
 pub fn uncapture_with_release(captured: &mut bool, mut send_fn: impl FnMut(Vec<InputEvent>)) {
     if *captured {
         send_fn(build_modifier_release_batch());
@@ -2768,6 +2990,9 @@ pub fn uncapture_with_release(captured: &mut bool, mut send_fn: impl FnMut(Vec<I
 }
 
 /// Builds a complete key-down + key-up `InputEvent` sequence for a system chord.
+///
+/// Keys are pressed in chord order and released in reverse order; any key without a Win32
+/// mapping is skipped.
 pub fn build_system_chord_events(chord: SystemChord) -> Vec<InputEvent> {
     use egui::Key;
     let keys: &[Key] = match chord {
@@ -2801,6 +3026,8 @@ pub fn build_system_chord_events(chord: SystemChord) -> Vec<InputEvent> {
 }
 
 /// Formats the encrypted transport route tier badge shown in the remote control bar.
+///
+/// `None` renders the negotiating placeholder; every `Some(tier)` appends ` E2EE`.
 pub fn format_route_tier_badge(tier: Option<TransportTier>) -> &'static str {
     match tier {
         Some(TransportTier::LanDirect) => "LanDirect E2EE",
@@ -2813,6 +3040,9 @@ pub fn format_route_tier_badge(tier: Option<TransportTier>) -> &'static str {
     }
 }
 
+/// Draws a combo box for choosing the clipboard policy of the settings draft or a live session.
+///
+/// `id_salt` keeps multiple combo boxes on different pages/rows distinct to egui.
 fn clipboard_policy_combo(ui: &mut egui::Ui, id_salt: &str, policy: &mut ClipboardPolicy) {
     let text = match *policy {
         ClipboardPolicy::Bidirectional => "📋 Bidirectional",
@@ -2844,6 +3074,10 @@ fn clipboard_policy_combo(ui: &mut egui::Ui, id_salt: &str, policy: &mut Clipboa
 
 /// Collects the active tile specifications for `viewer` based on its `MonitorLayoutMode`,
 /// live decoded tracks, and host `DisplayTopology`.
+///
+/// Tracks whose display is not in `preferred_display_ids` are skipped, and in
+/// `SingleDisplay` mode with multiple tracks only the selected display is kept. Without a host
+/// topology, display geometry falls back to 3840×2160 @ 160 Hz tiles placed side by side.
 fn collect_viewer_tile_specs(viewer: &Viewer) -> Vec<WallTileSpec> {
     let topology = viewer.remote.session.topology();
     let snapshots = viewer.remote.tracks.track_snapshots();
@@ -2905,11 +3139,13 @@ fn collect_viewer_tile_specs(viewer: &Viewer) -> Vec<WallTileSpec> {
     tiles
 }
 
-/// Computes `(cols, rows)` for `count` screens in the Multi-Screen Wall:
+/// Computes `(cols, rows)` for `count` screens in the Multi-Screen Wall.
+///
+/// - 0 screens -> `(0, 0)`
 /// - 1 screen -> `1×1` full panel
 /// - 2 screens -> `2×1` side-by-side
 /// - 3–4 screens -> `2×2` grid
-/// - 5+ screens -> responsive grid
+/// - 5+ screens -> responsive near-square grid
 pub fn wall_grid_dimensions(count: usize) -> (usize, usize) {
     match count {
         0 => (0, 0),
@@ -2926,6 +3162,10 @@ pub fn wall_grid_dimensions(count: usize) -> (usize, usize) {
 
 /// Computes non-overlapping, Retina pixel-snapped screen tile rectangles ordered by remote
 /// `(desktop_y, desktop_x, display_id, track_id)`.
+///
+/// Multi-tile walls shrink each cell by a 2 pt gutter and always fit tiles with
+/// `ScaleMode::FitWindow`; a single tile uses `single_scale_mode`. Returns an empty vector
+/// for empty specs or a non-positive outer size.
 pub fn compute_wall_placements(
     outer: egui::Rect,
     specs: &[WallTileSpec],
@@ -2997,6 +3237,10 @@ pub fn compute_wall_layout(
 
 /// Maps a local window pointer coordinate `pos` to `(track_id, surface_id, tile_rect, norm_x, norm_y)`
 /// for whichever screen tile contains `pos`.
+///
+/// `surface_id` is the display id widened to `u64`; `norm_x` and `norm_y` are clamped to
+/// `0.0..=1.0` and default to 0 for zero-sized rects. Returns `None` when no tile contains
+/// `pos`.
 pub fn map_pointer_to_tile(
     track_rects: &BTreeMap<u16, (u32, egui::Rect)>,
     pos: egui::Pos2,
@@ -3021,6 +3265,10 @@ pub fn map_pointer_to_tile(
 }
 
 /// Reads plain text from the operator's local OS clipboard (for `"📤 Push Local"`).
+///
+/// On Windows reads `CF_UNICODETEXT` directly through the Win32 clipboard API (capped at
+/// 1 MiB); on macOS shells out to `pbpaste`; other platforms return `None`. Empty text or
+/// clipboard access failures become `None`.
 fn read_os_clipboard_text() -> Option<String> {
     #[cfg(windows)]
     {
@@ -3030,6 +3278,10 @@ fn read_os_clipboard_text() -> Option<String> {
         };
         use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
         const CF_UNICODETEXT_FMT: u32 = 13;
+        // SAFETY: `OpenClipboard` is paired with `CloseClipboard` on every path; the clipboard
+        // handle is checked non-null before `GlobalLock`, the slice length comes from
+        // `GlobalSize` (capped at 1 MiB), the pointer is checked before `GlobalUnlock`, and the
+        // UTF-16 slice is only used while the clipboard remains open and locked.
         unsafe {
             if IsClipboardFormatAvailable(CF_UNICODETEXT_FMT).is_err() {
                 return None;
@@ -3076,6 +3328,9 @@ fn read_os_clipboard_text() -> Option<String> {
 }
 
 /// Translates low-level Windows capture disconnect codes into actionable user guidance.
+///
+/// Details mentioning `BitBlt` gain advice to install the background Windows service for
+/// lock-screen/UAC capture; all other details are returned unchanged.
 fn humanize_disconnect_reason(detail: &str) -> String {
     if detail.contains("BitBlt") {
         format!(
@@ -3117,6 +3372,10 @@ fn snap_rect_to_physical_pixels(rect: egui::Rect, ppp: f32) -> egui::Rect {
 }
 
 /// Computes the target display rectangle for `(width, height)` inside `outer` on a Retina screen.
+///
+/// `PixelExact1To1` centers an exact physical-pixel-sized rect when it fits (within 0.5 pt),
+/// otherwise falls back to aspect-fit; zero dimensions return `outer`. The result is always
+/// snapped to physical pixel boundaries.
 fn compute_display_rect(
     outer: egui::Rect,
     width: u32,
@@ -3179,6 +3438,10 @@ fn select_texture_options(
 }
 
 /// egui's built-in fonts have no CJK glyphs; add the system font so Chinese labels render.
+///
+/// Tries known Windows, macOS or Linux CJK font paths in order, appends the first readable font
+/// to both proportional and monospace families, and logs a warning without changing fonts when
+/// none is found.
 fn install_cjk_font(ctx: &egui::Context) {
     let candidates: &[&str] = if cfg!(windows) {
         &[
@@ -3220,6 +3483,7 @@ fn install_cjk_font(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
+/// Unit tests for layout geometry, wall placement, input dispatch and modifier release.
 #[cfg(test)]
 mod tests {
     use super::*;

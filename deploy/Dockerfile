@@ -8,6 +8,8 @@
 # Both runtime images are Debian-slim based, run as a non-root user and contain a single
 # stripped static-ish Rust binary.
 
+# NOTE: the 1.90 default is older than Cargo.lock requires (the pinned egui 0.38 and
+# parking_lot 0.13 need Rust 1.95+). Build with `--build-arg RUST_VERSION=1.95` or newer.
 ARG RUST_VERSION=1.90
 ARG DEBIAN_RELEASE=bookworm
 
@@ -48,6 +50,8 @@ RUN apt-get update \
 COPY --from=builder /src/target/release/prismadesk-serverd /usr/local/bin/prismadesk-serverd
 
 # Allow the non-root user to bind the TCP-443 disguised fallback relay port.
+# Port 443 is only a disguise here: the TCP fallback carries the same end-to-end encrypted
+# payloads over plain TCP and does not provide TLS.
 RUN setcap 'cap_net_bind_service=+ep' /usr/local/bin/prismadesk-serverd
 
 USER prismadesk
@@ -88,6 +92,8 @@ COPY --from=builder /src/target/release/prismadesk-wake-buddy /usr/local/bin/pri
 
 USER prismadesk
 
+# Daemon arguments come from these variables (see crates/wake-buddy/src/main.rs); override
+# PRISMA_SERVER and PRISMA_BUDDY_ID for the real deployment.
 ENV PRISMA_SERVER=127.0.0.1:21116 \
     PRISMA_BUDDY_ID=wake-buddy \
     PRISMA_BUDDY_NAME="PrismaDesk Wake-Buddy" \

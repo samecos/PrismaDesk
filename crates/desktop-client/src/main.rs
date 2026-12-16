@@ -1,28 +1,61 @@
 //! PrismaDesk desktop client: asymmetric operator cockpit (`ControllerOnly` by default)
 //! with optional opt-in host mode (`--enable-host` / `--smoke-host` / Windows service).
+//!
+//! This is the binary entry point. `main` parses the command-line arguments, loads (or creates)
+//! the per-user `client.json` configuration, applies the CLI overrides for this run, and then
+//! dispatches either a window-less smoke mode or the egui UI. Command-line flags override the
+//! configuration file only for the current run; the loaded file is not rewritten by the
+//! window-less modes, except `--install-service`, which saves the effective configuration before
+//! registering the service.
+//!
+//! Hosting is opt-in: `--enable-host`, `--smoke-host`, `--console-host` and `--install-service`
+//! enable it (`RoleMode::HostOrPeer` with `allow_incoming = true`), while `--controller-only`
+//! forces `RoleMode::ControllerOnly`. If both kinds of flag are passed, `--controller-only` is
+//! applied last and wins.
+//!
+//! Platform support: the UI, configuration and viewer are cross-platform. The Windows service
+//! flags and their handlers, the Media Foundation module (`mf`) and the service supervisor are
+//! compiled only on Windows.
 
 // The macOS backend is one FFI layer whose unsafe functions call other unsafe functions
 // throughout; each of them documents its own preconditions.
 #![allow(unsafe_op_in_unsafe_fn)]
 
+/// Annex-B / AVCC NAL unit conversions shared by the decoders and the macOS encoder.
 mod annexb;
+/// Windows WASAPI audio renderer, headless fallback and A/V sync clock.
 mod audio_out;
+/// Pure-Rust AV1 OBU parsing and bitstream sanitizers.
 mod av1;
+/// Persistent client settings: identity, role mode, password, server and peers.
 mod config;
+/// Multi-track video decoding for the connecting side.
 mod decode;
+/// Passive/active UDP broadcast LAN discovery on port 21120.
 mod discovery;
+/// Embedded host agent used when the desktop client is opted into hosting.
 mod host;
+/// Low-level keyboard hook and operator chord handling.
 mod hotkey_grab;
+/// Local mouse and keyboard event capture for remote input.
 mod input;
+/// Native local-display enumeration used when reconciling the host topology.
 mod local_displays;
+/// Shared Media Foundation start-up, device manager and hardware transform lookup.
 #[cfg(windows)]
 mod mf;
+/// CPU pixel-format conversion helpers (BGRA/RGBA to NV12/Dual-NV12).
 mod pixel;
+/// Native D3D11 Flip-Model satellite windows for multi-screen viewing.
 mod satellite_win;
+/// Windows Session-0 service installation, SCM dispatcher and console-host supervisor.
 #[cfg(windows)]
 mod service_win;
+/// Window-less smoke-test modes for builds validated without a desktop session.
 mod smoke;
+/// egui/eframe operator cockpit.
 mod ui;
+/// Connecting-side session setup, decoder demultiplexing and input forwarding.
 mod viewer;
 
 use std::path::PathBuf;
@@ -30,6 +63,12 @@ use std::path::PathBuf;
 use clap::Parser;
 use tracing_subscriber::EnvFilter;
 
+/// Command-line arguments accepted by the desktop client.
+///
+/// Every override is collected into an `Args` value and applied to the loaded configuration by
+/// `Args::apply`; the clap field docs also serve as the `--help` text. `--smoke-connect`
+/// takes precedence over launching the UI, and `--smoke-host` takes precedence over
+/// `--smoke-connect`.
 #[derive(Debug, Parser)]
 #[command(
     name = "prismadesk-desktop",
@@ -118,6 +157,13 @@ struct Args {
 }
 
 impl Args {
+    /// Applies the command-line overrides in place on `cfg`.
+    ///
+    /// Each `Some` override replaces the corresponding configuration field. `--no-password`
+    /// clears the access password (passwordless access). `--controller-only` is applied after
+    /// the host-enabling flags, so it wins when both are present. The `console_host` and
+    /// `install_service` flags also enable hosting on Windows, where the service must run with
+    /// inbound hosting available.
     fn apply(&self, cfg: &mut config::AppConfig) {
         if let Some(server) = &self.server {
             cfg.server.signaling = server.clone();
@@ -150,11 +196,24 @@ impl Args {
             cfg.enable_hosting();
         }
         if self.controller_only {
+            // Applied last so an explicit strict-operator flag overrides any host-enabling flag.
             cfg.enforce_controller_only();
         }
     }
 }
 
+/// Runs the desktop client.
+///
+/// Initializes logging (`RUST_LOG`, defaulting to `info`), parses the CLI, loads and updates
+/// the configuration, and dispatches to the Windows service handlers, the smoke modes, or the
+/// egui event loop. The native window is fixed to an initial 1280x800 size with an 860x560
+/// minimum.
+///
+/// # Errors
+///
+/// Returns an error when a Windows service operation fails, a smoke mode fails, or
+/// `eframe::run_native` fails. Missing or unreadable configuration is handled by falling back to
+/// defaults rather than failing.
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -169,6 +228,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(windows)]
     {
         if args.install_service {
+            // Persist the effective configuration (including the CLI overrides) so the service
+            // and the active-console host worker read the same settings.
             let _ = config::save(&cfg, &cfg_path);
             service_win::install_and_start(&cfg_path)?;
             println!("PrismaDeskService installed and running.");
@@ -188,6 +249,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    // Smoke modes are mutually exclusive and checked before starting the UI.
     if let Some(secs) = args.smoke_host {
         return smoke::host(cfg, secs);
     }
@@ -205,6 +267,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "PrismaDesk",
         options,
         Box::new(move |cc| {
+            // `--connect` is handed to the UI so it can open the session once the app exists.
             Ok(Box::new(ui::DesktopApp::new(
                 cc,
                 cfg,

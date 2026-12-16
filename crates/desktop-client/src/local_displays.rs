@@ -1,29 +1,67 @@
 //! Native local-display enumeration, independent of egui and encoder constraints.
 //!
-//! Widths and heights are the current pixel dimensions reported by each platform. They are
-//! deliberately not rounded to even dimensions; any encoder-specific adjustment belongs to
-//! capability negotiation.
+//! `enumerate_local_displays` is the crate-internal entry point; the connecting side calls it
+//! when building the local monitor list for host display reconciliation. Widths and heights are
+//! the current pixel dimensions reported by each platform. They are deliberately not rounded to
+//! even dimensions; any encoder-specific adjustment belongs to capability negotiation.
+//!
+//! Supported platforms are Windows (`EnumDisplayMonitors` / `EnumDisplaySettingsExW` /
+//! `GetDpiForMonitor`) and macOS (`CGGetActiveDisplayList`); other targets return an error.
+//! Positions are in desktop virtual-screen pixel coordinates and may be negative for monitors
+//! placed left of or above the primary display. Refresh rates are whole hertz. The DPI field is a
+//! percentage where 100 means 96 DPI; macOS reports a neutral 100 because CoreGraphics does not
+//! expose a comparable per-display UI scale here.
 
+/// One active local display with its geometry, mode and scaling.
+///
+/// Values come from the platform implementation and are normalized by `normalize_displays`, so
+/// `display_index` is contiguous from zero in primary-first spatial order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalDisplay {
+    /// Zero-based contiguous index assigned after primary-first spatial ordering.
     pub display_index: u32,
+    /// Left edge in desktop virtual-screen pixel coordinates; may be negative.
     pub desktop_x: i32,
+    /// Top edge in desktop virtual-screen pixel coordinates; may be negative.
     pub desktop_y: i32,
+    /// Current pixel width as reported by the OS; not rounded to even dimensions.
     pub width: u32,
+    /// Current pixel height as reported by the OS; not rounded to even dimensions.
     pub height: u32,
+    /// Current refresh rate in whole hertz.
     pub refresh_hz: u16,
+    /// UI scaling as a percentage where 100 means 96 DPI (for example 125 for 120 DPI).
+    ///
+    /// macOS reports a neutral 100 because CoreGraphics does not expose a comparable per-display
+    /// scale here.
     pub dpi_scale_percent: u16,
+    /// True for the OS primary display, which sorts before every other display.
     pub is_primary: bool,
 }
 
 /// Enumerates active local displays using native OS APIs.
 ///
-/// The returned displays are ordered primary-first, then top-to-bottom and left-to-right.
-/// `display_index` is assigned contiguously from zero after that ordering.
+/// The returned displays are ordered primary-first, then top-to-bottom (`desktop_y`) and
+/// left-to-right (`desktop_x`); `display_index` is assigned contiguously from zero after that
+/// ordering, and ties keep OS enumeration order.
+///
+/// # Errors
+///
+/// Returns an error when no active display is found, when a platform API fails, or on platforms
+/// other than Windows and macOS.
 pub fn enumerate_local_displays() -> Result<Vec<LocalDisplay>, String> {
     imp::enumerate()
 }
 
+/// Sorts displays into primary-first spatial order, reindexes them and rejects an empty list.
+///
+/// `display_index` is overwritten with each display's new position. The sort is stable, so
+/// displays with identical `(is_primary, desktop_y, desktop_x)` keys keep the order the OS
+/// returned.
+///
+/// # Errors
+///
+/// Returns an error when `displays` is empty or the number of displays does not fit in `u32`.
 fn normalize_displays(mut displays: Vec<LocalDisplay>) -> Result<Vec<LocalDisplay>, String> {
     if displays.is_empty() {
         return Err("no active local displays were found".to_string());
@@ -38,6 +76,7 @@ fn normalize_displays(mut displays: Vec<LocalDisplay>) -> Result<Vec<LocalDispla
     Ok(displays)
 }
 
+/// Windows implementation using GDI monitor enumeration and per-monitor effective DPI.
 #[cfg(windows)]
 mod imp {
     use std::mem::size_of;
@@ -53,11 +92,20 @@ mod imp {
 
     use super::{LocalDisplay, normalize_displays};
 
+    /// State shared with the `EnumDisplayMonitors` callback during one enumeration pass.
     struct EnumState {
+        /// Displays collected so far, in OS enumeration order.
         displays: Vec<LocalDisplay>,
+        /// First callback error; stops enumeration via a `false` callback return.
         error: Option<String>,
     }
 
+    /// Enumerates monitors with `EnumDisplayMonitors` and normalizes the collected list.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first callback error, or an error when `EnumDisplayMonitors` fails, reports
+    /// no displays, or normalization fails.
     pub(super) fn enumerate() -> Result<Vec<LocalDisplay>, String> {
         let mut state = EnumState {
             displays: Vec::new(),
@@ -82,6 +130,10 @@ mod imp {
         normalize_displays(state.displays)
     }
 
+    /// Callback invoked by `EnumDisplayMonitors` for each active monitor.
+    ///
+    /// Appends the queried monitor to `EnumState`; returning `false` stops enumeration and
+    /// records the first error.
     unsafe extern "system" fn enum_monitor_callback(
         monitor: HMONITOR,
         _hdc: HDC,
@@ -104,6 +156,17 @@ mod imp {
         }
     }
 
+    /// Reads geometry, current mode, refresh rate, effective DPI and primary flag for a monitor.
+    ///
+    /// # Safety
+    ///
+    /// `monitor` must be a valid `HMONITOR` handle from the current monitor enumeration.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `GetMonitorInfoW`, `EnumDisplaySettingsExW` or `GetDpiForMonitor`
+    /// fails, when the current mode is zero-sized or reports a refresh rate of 0 or 1 Hz, or when
+    /// the DPI is zero or a reported value does not fit its field.
     unsafe fn query_monitor(monitor: HMONITOR) -> Result<LocalDisplay, String> {
         let mut info = MONITORINFOEXW::default();
         info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
@@ -151,6 +214,7 @@ mod imp {
                 "{device_name} reported an invalid zero-sized current display mode"
             ));
         }
+        // 0 and 1 Hz are sentinel values meaning the current mode did not report a usable rate.
         if mode.dmDisplayFrequency <= 1 {
             return Err(format!(
                 "{device_name} did not report its current refresh rate"
@@ -171,6 +235,7 @@ mod imp {
         if dpi_x == 0 {
             return Err(format!("{device_name} reported an invalid zero DPI"));
         }
+        // Convert DPI to a percentage of 96 DPI, rounded half up: (dpi * 100 + 48) / 96.
         let dpi_scale_percent = u16::try_from((u64::from(dpi_x) * 100 + 48) / 96)
             .map_err(|_| format!("{device_name} reported an out-of-range DPI value: {dpi_x}"))?;
 
@@ -190,6 +255,7 @@ mod imp {
     }
 }
 
+/// macOS implementation using CoreGraphics display APIs.
 #[cfg(target_os = "macos")]
 mod imp {
     use std::ptr;
@@ -201,6 +267,12 @@ mod imp {
 
     use super::{LocalDisplay, normalize_displays};
 
+    /// Enumerates active displays with `CGGetActiveDisplayList` and normalizes the result.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when CoreGraphics reports a failure, a display cannot be queried, or the
+    /// topology changes between the count query and the fetch.
     pub(super) fn enumerate() -> Result<Vec<LocalDisplay>, String> {
         let mut display_count = 0_u32;
         // SAFETY: a null list with max_displays == 0 asks CoreGraphics for the required count;
@@ -216,6 +288,8 @@ mod imp {
         check_cg_status(unsafe {
             CGGetActiveDisplayList(display_count, display_ids.as_mut_ptr(), &mut returned_count)
         })?;
+        // The topology can change between the two calls; reject a count larger than the buffer
+        // instead of treating it as valid.
         if returned_count as usize > display_ids.len() {
             return Err(
                 "the active display topology changed during CoreGraphics enumeration; retry"
@@ -232,6 +306,7 @@ mod imp {
         normalize_displays(displays)
     }
 
+    /// Converts a CoreGraphics error status into `Ok(())` or a descriptive error.
     fn check_cg_status(status: CGError) -> Result<(), String> {
         if status == CGError::Success {
             Ok(())
@@ -243,12 +318,22 @@ mod imp {
         }
     }
 
+    /// Reads geometry, current mode, refresh rate and primary flag for one CoreGraphics display.
+    ///
+    /// `main_display` is the `CGMainDisplayID` value used to mark the primary display.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the display has no current mode, reports a non-finite, non-positive
+    /// or out-of-range refresh rate, or reports a zero or oversized pixel dimension.
     fn query_display(display_id: u32, main_display: u32) -> Result<LocalDisplay, String> {
         let bounds = CGDisplayBounds(display_id);
         let mode = CGDisplayCopyDisplayMode(display_id).ok_or_else(|| {
             format!("CGDisplayCopyDisplayMode returned no current mode for display {display_id}")
         })?;
 
+        // Prefer the mode's pixel dimensions; fall back to the display pixel accessors when the
+        // mode reports zero.
         let pixel_width = CGDisplayMode::pixel_width(Some(&mode));
         let pixel_height = CGDisplayMode::pixel_height(Some(&mode));
         let width = checked_dimension(
@@ -270,6 +355,8 @@ mod imp {
             "height",
         )?;
 
+        // The refresh rate is a float in hertz; reject non-finite, non-positive or values that
+        // round outside `u16`, then round to whole hertz.
         let raw_refresh_hz = CGDisplayMode::refresh_rate(Some(&mode));
         if !raw_refresh_hz.is_finite()
             || raw_refresh_hz <= 0.0
@@ -302,6 +389,7 @@ mod imp {
         })
     }
 
+    /// Converts a pixel dimension to `u32`, rejecting zero and values that do not fit.
     fn checked_dimension(value: usize, display_id: u32, axis: &str) -> Result<u32, String> {
         let value = u32::try_from(value)
             .map_err(|_| format!("display {display_id} reported an out-of-range pixel {axis}"))?;
@@ -314,10 +402,12 @@ mod imp {
     }
 }
 
+/// Fallback implementation for unsupported platforms, always reporting an error.
 #[cfg(not(any(windows, target_os = "macos")))]
 mod imp {
     use super::LocalDisplay;
 
+    /// Returns an error because local display enumeration is unavailable on this platform.
     pub(super) fn enumerate() -> Result<Vec<LocalDisplay>, String> {
         Err("local display enumeration is supported only on Windows and macOS".to_string())
     }
@@ -327,6 +417,7 @@ mod imp {
 mod tests {
     use super::{LocalDisplay, normalize_displays};
 
+    /// Builds a test `LocalDisplay` from explicit fields.
     fn display(
         display_index: u32,
         desktop_x: i32,
@@ -349,6 +440,7 @@ mod tests {
         }
     }
 
+    /// Asserts `normalized` equals the selected `input` entries with reindexed `display_index`.
     fn assert_order_and_indices(
         input: &[LocalDisplay],
         normalized: &[LocalDisplay],

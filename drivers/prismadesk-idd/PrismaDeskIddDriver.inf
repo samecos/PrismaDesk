@@ -10,7 +10,7 @@ Class = Display
 ClassVer = 2.0
 Provider=%ManufacturerName%
 CatalogFile=PrismaDeskIddDriver.cat
-DriverVer=12/15/2026,1.0.0.0
+DriverVer=12/15/2026,1.0.1.0
 
 [Manufacturer]
 %ManufacturerName%=Standard,NTamd64.10.0...22000
@@ -52,11 +52,11 @@ UmdfKernelModeClientPolicy = AllowKernelModeClients
 
 [PrismaDeskIddDriver_Install]
 UmdfLibraryVersion=2.25.0
-ServiceBinary=%12%\UMDF\PrismaDeskIddDriver.dll
+ServiceBinary=%13%\PrismaDeskIddDriver.dll
 UmdfExtensions = IddCx0102
 
 [DestinationDirs]
-UMDriverCopy=12,UMDF
+UMDriverCopy=13
 
 [UMDriverCopy]
 PrismaDeskIddDriver.dll

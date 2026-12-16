@@ -1,11 +1,24 @@
-//! Real Win32 OS Clipboard Synchronization Engine (`WinClipboardManager`):
-//! - `CF_UNICODETEXT` <-> `ClipboardPayload::PlainText(String)` (UTF-16LE + NUL, CRLF/LF preserved)
-//! - Registered `"HTML Format"` (`CF_HTML`) <-> `ClipboardPayload::Html(String)`
-//! - Registered `"PNG"` format AND `CF_DIB` (32-bit / 24-bit BMP DIB <-> pure-Rust RFC-compliant
-//!   PNG encoder/decoder using `crc32fast` + Adler-32 + RFC 1951 DEFLATE) <-> `ClipboardPayload::ImagePng(Vec<u8>)`
-//! - Short retry backoff on `OpenClipboard(None)` when another process briefly holds the clipboard lock
-//! - `GetClipboardSequenceNumber()` + `last_written_seq` + SHA-256 content digest echo-suppression so
-//!   writing remote clipboard data to the local OS clipboard NEVER triggers an echo-back loop!
+//! Win32 clipboard synchronization between the host OS clipboard and remote controllers.
+//!
+//! [`WinClipboardManager`] is the entry point. It maps supported OS clipboard formats to and from
+//! `ClipboardPayload` values:
+//! - `CF_UNICODETEXT` <-> `ClipboardPayload::PlainText(String)` (UTF-16LE with a trailing NUL).
+//! - Registered `"HTML Format"` (`CF_HTML`) <-> `ClipboardPayload::Html(String)`.
+//! - Registered `"PNG"` format and `CF_DIB` <-> `ClipboardPayload::ImagePng(Vec<u8>)`, converted
+//!   by a self-contained PNG encoder/decoder using `crc32fast` and RFC 1951 DEFLATE.
+//! - `ClipboardPayload::FileDropOffer` is never read from or written to the OS clipboard.
+//!
+//! Invariants:
+//! - Every OS clipboard access is serialized through one `OpenClipboard(None)` lock with short
+//!   retry backoff, because other Windows processes may hold the clipboard briefly.
+//! - Payloads larger than [`MAX_CLIPBOARD_SYNC_BYTES`] are rejected with
+//!   [`ClipboardError::PayloadTooLarge`]; raw Win32 clipboard blobs are capped at four times that
+//!   limit before decoding.
+//! - Echo suppression combines the Win32 sequence number (`last_written_seq`) and a SHA-256
+//!   content digest (`last_written_hash`), so writing remote data to the local clipboard never
+//!   bounces back to the controller.
+//! - On non-Windows targets the manager operates only in `dry_run` mode backed by an in-memory
+//slot.
 
 use crc32fast::Hasher as Crc32Hasher;
 use prismadesk_proto::{ClipboardFormatKind, ClipboardPayload};
@@ -13,18 +26,30 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 /// Maximum clipboard payload size synchronized automatically (16 MiB).
+///
+/// The limit is measured in payload bytes with [`clipboard_payload_byte_len`]; `poll_change` drops
+/// payloads whose length is zero or above this value, and the read/write paths return
+/// [`ClipboardError::PayloadTooLarge`] for it. Raw Win32 clipboard blobs are allowed up to four
+/// times this size before decoding.
 pub const MAX_CLIPBOARD_SYNC_BYTES: usize = 16 * 1024 * 1024;
 
+/// The 8-byte PNG file signature (`\x89PNG\r\n\x1a\n`) checked before accepting or decoding PNG
+/// data.
 const PNG_SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
 
+/// Errors returned by clipboard reads, writes, and payload conversions.
 #[derive(Debug, Error)]
 pub enum ClipboardError {
+    /// The clipboard lock could not be acquired after all backoff retries.
     #[error("Win32 OpenClipboard failed after retries (clipboard locked by another process)")]
     OpenBusy,
+    /// A payload or raw clipboard block exceeded the configured safety limit (byte count inside).
     #[error("clipboard payload exceeds {MAX_CLIPBOARD_SYNC_BYTES} byte safety limit ({0} bytes)")]
     PayloadTooLarge(usize),
+    /// PNG or DIB data was malformed, unsupported, or failed to encode (reason inside).
     #[error("invalid PNG/DIB image data: {0}")]
     InvalidImage(String),
+    /// A Win32 clipboard API call failed (formatted error message inside).
     #[error("Win32 clipboard API error: {0}")]
     Platform(String),
 }
@@ -32,13 +57,21 @@ pub enum ClipboardError {
 /// Snapshot emitted when the local user copies new data onto the host OS clipboard.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClipboardChange {
+    /// OS clipboard sequence number after the change (or the simulated one in `dry_run` mode).
     pub sequence: u64,
+    /// Formats advertised by the clipboard, ordered `PlainText`, `Html`, `ImagePng`.
     pub formats: Vec<ClipboardFormatKind>,
+    /// Size of `payload` in bytes as reported by [`clipboard_payload_byte_len`].
     pub byte_len: u64,
+    /// The selected payload converted from the clipboard contents.
     pub payload: ClipboardPayload,
 }
 
 /// Computes a domain-separated SHA-256 digest of a `ClipboardPayload` for echo-loop suppression.
+///
+/// The first byte tags the payload variant (`0x01` text, `0x02` HTML, `0x03` PNG, `0x04` file
+/// drop offer) so different variants with identical bytes do not collide. File-drop offers hash the
+/// transfer id and each file's relative path and size in big-endian order, without separators.
 pub fn hash_clipboard_payload(payload: &ClipboardPayload) -> [u8; 32] {
     let mut hasher = Sha256::new();
     match payload {
@@ -66,6 +99,10 @@ pub fn hash_clipboard_payload(payload: &ClipboardPayload) -> [u8; 32] {
     hasher.finalize().into()
 }
 
+/// Returns the logical payload size in bytes used for [`MAX_CLIPBOARD_SYNC_BYTES`] checks.
+///
+/// Text, HTML, and PNG payloads report their buffer length; a file-drop offer reports the sum of
+/// relative-path lengths plus 8 bytes per file for the size field.
 pub fn clipboard_payload_byte_len(payload: &ClipboardPayload) -> usize {
     match payload {
         ClipboardPayload::PlainText(s) => s.len(),
@@ -83,6 +120,11 @@ pub fn clipboard_payload_byte_len(payload: &ClipboardPayload) -> usize {
 
 /// Wraps an HTML fragment in a standard Win32 `CF_HTML` (`"HTML Format"`) UTF-8 header + NUL byte
 /// so browsers, Office, and rich editors on Windows paste formatted HTML natively.
+///
+/// Input that already looks like a `CF_HTML` envelope (starts with `Version:` and contains
+/// `StartHTML:`) is returned unchanged except for an added trailing NUL byte when missing.
+/// Otherwise a `Version:0.9` header with 10-digit byte offsets is emitted, followed by the
+/// fragment wrapped in `<html><body><!--StartFragment-->...<!--EndFragment--></body></html>`.
 pub fn wrap_cf_html_fragment(html: &str) -> Vec<u8> {
     if html.starts_with("Version:") && html.contains("StartHTML:") {
         let mut out = html.as_bytes().to_vec();
@@ -108,6 +150,11 @@ pub fn wrap_cf_html_fragment(html: &str) -> Vec<u8> {
 }
 
 /// Extracts the inner HTML fragment from a Win32 `"HTML Format"` (`CF_HTML`) buffer.
+///
+/// Truncates at the first NUL byte, then prefers the byte range given by `StartFragment:` and
+/// `EndFragment:` when both are in bounds, ordered, and valid UTF-8. If those offsets are missing
+/// or invalid it falls back to the text between `<!--StartFragment-->` and
+/// `<!--EndFragment-->`, and finally to the whole decoded buffer.
 pub fn unwrap_cf_html_fragment(raw: &[u8]) -> String {
     let trimmed = match raw.iter().position(|&b| b == 0) {
         Some(nul) => &raw[..nul],
@@ -146,6 +193,10 @@ pub fn unwrap_cf_html_fragment(raw: &[u8]) -> String {
 // Pure-Rust PNG <-> RGBA8 <-> Win32 `CF_DIB` Codec (Zero Extra Dependencies)
 // ============================================================================
 
+/// Computes the zlib Adler-32 checksum of `data`.
+///
+/// The input is processed in 5550-byte chunks, the RFC 1950 `NMAX` bound that keeps the partial
+/// sums from overflowing 32 bits before each modulo reduction.
 fn adler32(data: &[u8]) -> u32 {
     const MOD_ADLER: u32 = 65_521;
     let mut a: u32 = 1;
@@ -161,6 +212,7 @@ fn adler32(data: &[u8]) -> u32 {
     (b << 16) | a
 }
 
+/// Appends one PNG chunk (big-endian length, 4-byte type, data, CRC-32 of type + data) to `out`.
 fn write_png_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]) {
     out.extend_from_slice(&(data.len() as u32).to_be_bytes());
     out.extend_from_slice(chunk_type);
@@ -173,6 +225,14 @@ fn write_png_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]) {
 
 /// Encodes top-down 8-bit RGBA pixels (`width * height * 4` bytes) into a standard-compliant PNG
 /// using stored zlib/DEFLATE blocks (`CMF=0x78, FLG=0x01`), Adler-32, and `crc32fast` chunk CRCs.
+///
+/// Every scanline is written with filter type 0 (None). Stored DEFLATE blocks hold at most 65,535
+/// bytes each, and only `IHDR`, one `IDAT`, and `IEND` chunks are emitted.
+///
+/// # Errors
+///
+/// Returns [`ClipboardError::InvalidImage`] when the dimensions overflow, either dimension is
+/// zero, or `rgba.len()` is not exactly `width * height * 4`.
 pub fn encode_rgba_to_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, ClipboardError> {
     let expected = (width as usize)
         .checked_mul(height as usize)
@@ -231,16 +291,23 @@ pub fn encode_rgba_to_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8
     Ok(png)
 }
 
-/// Minimal RFC 1951 DEFLATE decompressor (supports stored `BTYPE=00`, fixed Huffman `BTYPE=01`,
-/// and dynamic Huffman `BTYPE=10`) for decoding PNG `IDAT` streams into `CF_DIB`.
+/// Little-endian bit reader over a raw DEFLATE stream, used by [`inflate_zlib`].
+///
+/// Bytes are loaded into a 64-bit buffer least-significant-bit first, matching the bit order
+/// defined by RFC 1951.
 struct BitReader<'a> {
+    /// Raw DEFLATE payload without the zlib header and trailer.
     data: &'a [u8],
+    /// Index of the next unread byte in `data`.
     byte_pos: usize,
+    /// Buffered bits; the next bit to read is the least-significant bit.
     bit_buf: u64,
+    /// Number of valid bits currently held in `bit_buf`.
     bit_cnt: u32,
 }
 
 impl<'a> BitReader<'a> {
+    /// Creates a reader positioned at the first bit of `data`.
     fn new(data: &'a [u8]) -> Self {
         Self {
             data,
@@ -250,6 +317,7 @@ impl<'a> BitReader<'a> {
         }
     }
 
+    /// Refills `bit_buf` until it holds at least `n` bits or `data` is exhausted.
     fn ensure_bits(&mut self, n: u32) {
         while self.bit_cnt < n && self.byte_pos < self.data.len() {
             self.bit_buf |= (self.data[self.byte_pos] as u64) << self.bit_cnt;
@@ -258,6 +326,8 @@ impl<'a> BitReader<'a> {
         }
     }
 
+    /// Reads `n` bits (fewer than 64) LSB-first and returns them as an unsigned value, or `None`
+    /// when the stream ends first.
     fn read_bits(&mut self, n: u32) -> Option<u32> {
         if n == 0 {
             return Some(0);
@@ -272,12 +342,14 @@ impl<'a> BitReader<'a> {
         Some(val)
     }
 
+    /// Discards the remaining bits of the current byte so the next read starts on a byte boundary.
     fn align_to_byte(&mut self) {
         let drop_bits = self.bit_cnt % 8;
         self.bit_buf >>= drop_bits;
         self.bit_cnt -= drop_bits;
     }
 
+    /// Reads a 16-bit little-endian integer by combining two 8-bit reads.
     fn read_u16_le(&mut self) -> Option<u16> {
         let lo = self.read_bits(8)? as u16;
         let hi = self.read_bits(8)? as u16;
@@ -285,12 +357,18 @@ impl<'a> BitReader<'a> {
     }
 }
 
+/// Canonical Huffman decoding table for a DEFLATE literal/length, distance, or code-length code.
 struct HuffmanTable {
+    /// Number of symbols assigned each code length, indexed by length `1..=15` (index 0 unused).
     counts: [u16; 16],
+    /// Symbols ordered by code length and then by symbol value.
     symbols: Vec<u16>,
 }
 
 impl HuffmanTable {
+    /// Builds the canonical table from per-symbol code lengths; length 0 marks an unused symbol.
+    ///
+    /// Returns `None` if any length is 16 or greater.
     fn build(lengths: &[u8]) -> Option<Self> {
         let mut counts = [0u16; 16];
         let mut total = 0usize;
@@ -320,6 +398,8 @@ impl HuffmanTable {
         Some(Self { counts, symbols })
     }
 
+    /// Decodes one symbol from `br` one bit at a time (code lengths 1 to 15), or returns `None`
+    /// on end of input or an invalid code.
     fn decode(&self, br: &mut BitReader<'_>) -> Option<u16> {
         let mut code = 0i32;
         let mut first = 0i32;
@@ -339,6 +419,11 @@ impl HuffmanTable {
     }
 }
 
+/// Minimal RFC 1951 DEFLATE decompressor for zlib streams, with stored (`BTYPE=00`), fixed
+/// Huffman (`BTYPE=01`), and dynamic Huffman (`BTYPE=10`) blocks.
+///
+/// Validates the zlib header (deflate method, header checksum, optional preset dictionary) and the
+/// trailing Adler-32 checksum, and rejects output larger than `max_out` bytes.
 fn inflate_zlib(zlib: &[u8], max_out: usize) -> Option<Vec<u8>> {
     if zlib.len() < 6 {
         return None;
@@ -489,6 +574,7 @@ fn inflate_zlib(zlib: &[u8], max_out: usize) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// PNG Paeth filter predictor over bytes `a` (left), `b` (above), and `c` (upper-left).
 fn paeth_predictor(a: u8, b: u8, c: u8) -> u8 {
     let p = a as i32 + b as i32 - c as i32;
     let pa = (p - a as i32).abs();
@@ -505,6 +591,11 @@ fn paeth_predictor(a: u8, b: u8, c: u8) -> u8 {
 
 /// Decodes an 8-bit non-interlaced RGBA (`color_type == 6`), RGB (`2`), GrayA (`4`), or Gray (`0`)
 /// PNG into top-down RGBA8 (`(width, height, rgba_bytes)`).
+///
+/// Concatenates all `IDAT` chunks, inflates them, and reverses all five PNG row filters. Returns
+/// `None` for a missing signature or `IHDR`, unsupported bit depth or color type, a raw scanline
+/// size above four times [`MAX_CLIPBOARD_SYNC_BYTES`], inflated size mismatch, or corrupted data.
+/// Chunk CRCs are not verified.
 pub fn decode_png_to_rgba(png: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     if png.len() < 33 || png[..8] != PNG_SIGNATURE {
         return None;
@@ -621,6 +712,10 @@ pub fn decode_png_to_rgba(png: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
 
 /// Converts top-down RGBA8 pixels into a Win32 `CF_DIB` buffer (40-byte `BITMAPINFOHEADER` +
 /// bottom-up 32-bit BGRA rows).
+///
+/// Rows are stored bottom-up as 32-bit `BI_RGB` pixels, which need no padding because each pixel
+/// is four bytes wide. Returns `None` when either dimension is zero, the byte count overflows, or
+/// `rgba.len()` does not match `width * height * 4`.
 pub fn rgba_to_cf_dib(width: u32, height: u32, rgba: &[u8]) -> Option<Vec<u8>> {
     let px_bytes = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
     if width == 0 || height == 0 || rgba.len() != px_bytes {
@@ -652,6 +747,11 @@ pub fn rgba_to_cf_dib(width: u32, height: u32, rgba: &[u8]) -> Option<Vec<u8>> {
 
 /// Converts a Win32 `CF_DIB` buffer (24-bit or 32-bit, bottom-up or top-down, `BI_RGB` or `BI_BITFIELDS`)
 /// into top-down RGBA8 pixels.
+///
+/// Supports `BITMAPINFOHEADER` and larger headers, negative height for top-down rows, 4-byte
+/// padded scanlines, and skips the three color masks that follow a 40-byte header when
+/// `BI_BITFIELDS` is set. A 32-bit image whose alpha byte is zero everywhere is treated as opaque
+/// (`0xFF`), matching GDI `BitBlt` behavior. Returns `None` for malformed or unsupported headers.
 pub fn cf_dib_to_rgba(dib: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     if dib.len() < 40 {
         return None;
@@ -735,12 +835,22 @@ pub fn cf_dib_to_rgba(dib: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
 // ============================================================================
 
 /// Stateful Win32 OS clipboard manager with echo-loop suppression and optional `dry_run` isolation.
+///
+/// One instance is owned per host session and used from a single thread; the type is not
+/// internally synchronized. On Windows it talks to the real OS clipboard; in `dry_run` mode
+/// (forced on non-Windows targets) it keeps one in-memory payload slot instead.
 pub struct WinClipboardManager {
+    /// When true, reads and writes use the in-memory `dry_run_slot` instead of the OS clipboard.
     dry_run: bool,
+    /// Most recent clipboard sequence number already observed by `poll_change`.
     last_observed_seq: u32,
+    /// Sequence number observed right after the last `write_payload`, used to skip its echo.
     last_written_seq: Option<u32>,
+    /// SHA-256 digest of the last written payload, used to suppress content-identical echoes.
     last_written_hash: Option<[u8; 32]>,
+    /// In-memory clipboard stand-in used while `dry_run` is true.
     dry_run_slot: Option<ClipboardPayload>,
+    /// Wrapping simulated clipboard sequence number for `dry_run` mode; 0 means "empty".
     dry_run_seq: u32,
 }
 
@@ -751,6 +861,11 @@ impl Default for WinClipboardManager {
 }
 
 impl WinClipboardManager {
+    /// Creates a manager whose baseline sequence number matches the current OS clipboard.
+    ///
+    /// The baseline prevents already-present host clipboard contents from being reported by
+    /// `poll_change` on startup; an explicit `read_format` can still fetch them on demand. On
+    /// non-Windows targets `dry_run` is forced on.
     pub fn new() -> Self {
         let initial_seq = Self::os_sequence_number();
         Self {
@@ -766,11 +881,16 @@ impl WinClipboardManager {
         }
     }
 
+    /// Sets `dry_run` mode and returns the updated manager, forcing it on for non-Windows targets.
     pub fn with_dry_run(mut self, dry_run: bool) -> Self {
         self.dry_run = dry_run || !cfg!(windows);
         self
     }
 
+    /// Enables or disables `dry_run` mode, forcing it on for non-Windows targets.
+    ///
+    /// Turning `dry_run` off re-baselines `last_observed_seq` to the current OS sequence number so
+    /// clipboard changes made while dry-run was active are not emitted afterwards.
     pub fn set_dry_run(&mut self, dry_run: bool) {
         self.dry_run = dry_run || !cfg!(windows);
         if !self.dry_run {
@@ -778,16 +898,20 @@ impl WinClipboardManager {
         }
     }
 
+    /// Returns whether the manager is operating in `dry_run` mode.
     pub fn is_dry_run(&self) -> bool {
         self.dry_run
     }
 
+    /// Returns the OS clipboard sequence number recorded after the last `write_payload`.
     pub fn last_written_seq(&self) -> Option<u32> {
         self.last_written_seq
     }
 
+    /// Returns the Win32 clipboard sequence number, or `0` on non-Windows targets.
     fn os_sequence_number() -> u32 {
         #[cfg(windows)]
+        // SAFETY: `GetClipboardSequenceNumber` takes no arguments and has no safety preconditions.
         unsafe {
             windows::Win32::System::DataExchange::GetClipboardSequenceNumber()
         }
@@ -798,6 +922,9 @@ impl WinClipboardManager {
     }
 
     /// Simulates a local host clipboard copy in `dry_run` mode (for cross-platform unit tests).
+    ///
+    /// Increments `dry_run_seq` (skipping 0 by clamping to 1) and stores `payload` in the
+    /// in-memory slot so the next `poll_change` reports it. The real OS clipboard is not touched.
     pub fn simulate_local_copy_dry_run(&mut self, payload: ClipboardPayload) {
         self.dry_run_seq = self.dry_run_seq.wrapping_add(1).max(1);
         self.dry_run_slot = Some(payload);
@@ -805,6 +932,11 @@ impl WinClipboardManager {
 
     /// Writes a remote `ClipboardPayload` onto the local Windows OS clipboard and records its
     /// post-write sequence number + SHA-256 content hash so `poll_change()` will never echo it back.
+    ///
+    /// Returns [`ClipboardError::PayloadTooLarge`] when [`clipboard_payload_byte_len`] exceeds
+    /// [`MAX_CLIPBOARD_SYNC_BYTES`], or the underlying Win32 clipboard error. In `dry_run` mode
+    /// the payload is only stored in memory and the simulated sequence/hash are recorded. In the
+    /// real Win32 path a `FileDropOffer` still empties the OS clipboard but writes no format.
     pub fn write_payload(&mut self, payload: &ClipboardPayload) -> Result<(), ClipboardError> {
         let len = clipboard_payload_byte_len(payload);
         if len > MAX_CLIPBOARD_SYNC_BYTES {
@@ -835,6 +967,10 @@ impl WinClipboardManager {
     }
 
     /// Reads a specific requested `ClipboardFormatKind` from the current host clipboard.
+    ///
+    /// Returns `Ok(None)` when the requested format is not present. In `dry_run` mode only the
+    /// stored slot is consulted, and only for `PlainText`, `Html`, and `ImagePng`; a stored
+    /// `FileDropOffer` always yields `Ok(None)`.
     pub fn read_format(
         &self,
         format: ClipboardFormatKind,
@@ -868,6 +1004,12 @@ impl WinClipboardManager {
 
     /// Polls `GetClipboardSequenceNumber()` in O(1) and returns `Some(ClipboardChange)` iff the
     /// local OS clipboard changed to new content NOT written by `write_payload`.
+    ///
+    /// Echo suppression has two stages: a sequence number equal to the last observed one is
+    /// skipped, and a change whose sequence number or content digest matches the last remote write
+    /// is ignored. A genuine local change clears the recorded digest so the user can later re-copy
+    /// the same content locally. Payloads whose byte length is zero or above
+    /// [`MAX_CLIPBOARD_SYNC_BYTES`] are ignored. Returns `None` on non-Windows targets.
     pub fn poll_change(&mut self) -> Option<ClipboardChange> {
         if self.dry_run {
             if self.dry_run_seq == 0 || self.dry_run_seq == self.last_observed_seq {
@@ -940,6 +1082,11 @@ impl WinClipboardManager {
 
 #[cfg(windows)]
 mod win32_clip {
+    //! Windows-only Win32 clipboard backend used by the parent module's `WinClipboardManager`.
+    //!
+    //! Functions that access clipboard data require the calling thread to hold the clipboard lock
+    //! opened with `OpenClipboard(None)`; `ClipboardLockGuard` acquires it with bounded retries.
+
     use std::sync::OnceLock;
     use std::time::Duration;
 
@@ -960,36 +1107,51 @@ mod win32_clip {
         wrap_cf_html_fragment,
     };
 
+    /// Win32 `CF_DIB` clipboard format id (device-independent bitmap).
     const CF_DIB_FMT: u32 = 8;
+    /// Win32 `CF_UNICODETEXT` clipboard format id (UTF-16LE text with a NUL terminator).
     const CF_UNICODETEXT_FMT: u32 = 13;
 
+    /// Returns the lazily registered format id for `"HTML Format"` (`CF_HTML`), cached for the
+    /// lifetime of the process.
     fn html_clipboard_format() -> u32 {
         static FMT: OnceLock<u32> = OnceLock::new();
         *FMT.get_or_init(|| {
             let wide: Vec<u16> = "HTML Format\0".encode_utf16().collect();
+            // SAFETY: `wide` is a NUL-terminated UTF-16 buffer alive for the duration of the call.
             unsafe { RegisterClipboardFormatW(PCWSTR(wide.as_ptr())) }
         })
     }
 
+    /// Returns the lazily registered format id for `"PNG"`, cached for the lifetime of the process.
     fn png_clipboard_format() -> u32 {
         static FMT: OnceLock<u32> = OnceLock::new();
         *FMT.get_or_init(|| {
             let wide: Vec<u16> = "PNG\0".encode_utf16().collect();
+            // SAFETY: `wide` is a NUL-terminated UTF-16 buffer alive for the duration of the call.
             unsafe { RegisterClipboardFormatW(PCWSTR(wide.as_ptr())) }
         })
     }
 
+    /// RAII guard for the thread-owned `OpenClipboard(None)` lock; closes it on drop.
     struct ClipboardLockGuard;
 
     impl ClipboardLockGuard {
+        /// Opens the clipboard with bounded retries, sleeping 1, 2, 4, 8, 15 and 25 ms between
+        /// attempts and making one final attempt afterwards.
+        ///
+        /// Blocks the calling thread for up to about 55 ms of sleeps when another process holds
+        /// the clipboard, then returns [`ClipboardError::OpenBusy`] if every attempt fails.
         fn open_with_backoff() -> Result<Self, ClipboardError> {
             const BACKOFF_MS: [u64; 6] = [1, 2, 4, 8, 15, 25];
             for &wait_ms in &BACKOFF_MS {
+                // SAFETY: `OpenClipboard(None)` has no pointer arguments and no preconditions.
                 if unsafe { OpenClipboard(None) }.is_ok() {
                     return Ok(Self);
                 }
                 std::thread::sleep(Duration::from_millis(wait_ms));
             }
+            // SAFETY: `OpenClipboard(None)` has no pointer arguments and no preconditions.
             if unsafe { OpenClipboard(None) }.is_ok() {
                 return Ok(Self);
             }
@@ -999,18 +1161,27 @@ mod win32_clip {
 
     impl Drop for ClipboardLockGuard {
         fn drop(&mut self) {
+            // SAFETY: the guard exists only while this thread owns the open clipboard.
             unsafe {
                 let _ = CloseClipboard();
             }
         }
     }
 
+    /// Allocates a moveable global-memory block, copies `bytes` into it, and hands it to
+    /// `SetClipboardData(format, ...)`.
+    ///
+    /// The caller must already hold the clipboard lock. A zero format id (failed registration)
+    /// returns [`ClipboardError::Platform`]. On success `SetClipboardData` takes ownership of the
+    /// block; on failure or unlock error the block is freed here.
     fn set_raw_clipboard_bytes(format: u32, bytes: &[u8]) -> Result<(), ClipboardError> {
         if format == 0 {
             return Err(ClipboardError::Platform(
                 "invalid clipboard format id 0".into(),
             ));
         }
+        // SAFETY: the allocated HGLOBAL is locked, filled within its `bytes.len()` bounds, and
+        // transferred or freed on every path; the caller holds the clipboard lock.
         unsafe {
             let hglobal = GlobalAlloc(GMEM_MOVEABLE, bytes.len().max(1))
                 .map_err(|e| ClipboardError::Platform(format!("GlobalAlloc: {e}")))?;
@@ -1034,10 +1205,19 @@ mod win32_clip {
         Ok(())
     }
 
+    /// Copies the raw bytes of clipboard `format` into a `Vec`, or returns `Ok(None)` if the
+    /// format is absent, its handle is null, or the block is empty or cannot be locked.
+    ///
+    /// The caller must already hold the clipboard lock. Blocks larger than four times
+    /// [`MAX_CLIPBOARD_SYNC_BYTES`] are rejected with [`ClipboardError::PayloadTooLarge`] before
+    /// copying; returned bytes include any trailing global-allocator padding.
     fn get_raw_clipboard_bytes(format: u32) -> Result<Option<Vec<u8>>, ClipboardError> {
+        // SAFETY: `IsClipboardFormatAvailable` only reads the format id `format`.
         if format == 0 || unsafe { IsClipboardFormatAvailable(format) }.is_err() {
             return Ok(None);
         }
+        // SAFETY: the caller holds the clipboard lock, so the returned handle stays valid; the
+        // size is checked before dereferencing and GlobalLock/GlobalUnlock are paired.
         unsafe {
             let Ok(handle) = GetClipboardData(format) else {
                 return Ok(None);
@@ -1064,8 +1244,17 @@ mod win32_clip {
         }
     }
 
+    /// Replaces the OS clipboard contents with `payload`.
+    ///
+    /// Acquires the clipboard lock and empties the clipboard, then writes the formats for the
+    /// payload: `PlainText` as `CF_UNICODETEXT` (UTF-16LE + NUL); `Html` as `"HTML Format"` plus
+    /// a plain UTF-16 fallback; `ImagePng` as `"PNG"` plus a synthesized `CF_DIB` when the PNG
+    /// decodes; `FileDropOffer` writes nothing after the clear. Returns an error if the clipboard
+    /// stays busy, if `EmptyClipboard` or the primary `SetClipboardData` fails, or if an
+    /// `ImagePng` payload lacks the PNG signature.
     pub fn write_os_clipboard(payload: &ClipboardPayload) -> Result<(), ClipboardError> {
         let _guard = ClipboardLockGuard::open_with_backoff()?;
+        // SAFETY: `_guard` holds the clipboard lock on this thread until the function returns.
         unsafe {
             EmptyClipboard()
                 .map_err(|e| ClipboardError::Platform(format!("EmptyClipboard: {e}")))?;
@@ -1074,6 +1263,8 @@ mod win32_clip {
         match payload {
             ClipboardPayload::PlainText(text) => {
                 let utf16: Vec<u16> = text.encode_utf16().chain(std::iter::once(0u16)).collect();
+                // SAFETY: `utf16` is alive and its bytes are valid until `set_raw_clipboard_bytes`
+                // copies them into the clipboard block.
                 let raw = unsafe {
                     std::slice::from_raw_parts(utf16.as_ptr() as *const u8, utf16.len() * 2)
                 };
@@ -1084,6 +1275,8 @@ mod win32_clip {
                 set_raw_clipboard_bytes(html_clipboard_format(), &cf_html)?;
                 // Also expose plain UTF-16 fallback so plain-text editors can paste too
                 let utf16: Vec<u16> = html.encode_utf16().chain(std::iter::once(0u16)).collect();
+                // SAFETY: `utf16` is alive and its bytes are valid until `set_raw_clipboard_bytes`
+                // copies them into the clipboard block.
                 let raw = unsafe {
                     std::slice::from_raw_parts(utf16.as_ptr() as *const u8, utf16.len() * 2)
                 };
@@ -1109,6 +1302,9 @@ mod win32_clip {
         Ok(())
     }
 
+    /// Decodes UTF-16LE clipboard data into a string, stopping at the first NUL code unit.
+    ///
+    /// An odd trailing byte is ignored and invalid surrogate pairs are replaced lossily.
     fn decode_unicode_bytes(raw: &[u8]) -> String {
         let u16_len = raw.len() / 2;
         let mut units = Vec::with_capacity(u16_len);
@@ -1122,6 +1318,11 @@ mod win32_clip {
         String::from_utf16_lossy(&units)
     }
 
+    /// Reads and converts `format` while the caller already holds the clipboard lock.
+    ///
+    /// Enforces [`MAX_CLIPBOARD_SYNC_BYTES`] on the decoded payload. For images the `"PNG"` format
+    /// is preferred and trimmed to the end of its `IEND` chunk; otherwise `CF_DIB` is decoded to
+    /// RGBA and re-encoded as PNG.
     fn read_locked_format(
         format: ClipboardFormatKind,
     ) -> Result<Option<ClipboardPayload>, ClipboardError> {
@@ -1174,6 +1375,8 @@ mod win32_clip {
         }
     }
 
+    /// Scans PNG chunks and returns the byte offset just past the `IEND` chunk, or `None` if the
+    /// buffer is malformed or lacks `IEND`.
     fn find_png_iend_end(png: &[u8]) -> Option<usize> {
         if png.len() < 8 || png[..8] != PNG_SIGNATURE {
             return None;
@@ -1194,6 +1397,9 @@ mod win32_clip {
         None
     }
 
+    /// Opens the OS clipboard with backoff and reads one `format`.
+    ///
+    /// Blocks the calling thread for the retry backoff while another process holds the clipboard.
     pub fn read_os_clipboard_format(
         format: ClipboardFormatKind,
     ) -> Result<Option<ClipboardPayload>, ClipboardError> {
@@ -1201,13 +1407,24 @@ mod win32_clip {
         read_locked_format(format)
     }
 
+    /// Opens the OS clipboard with backoff and reads the best available payload for automatic
+    /// synchronization.
+    ///
+    /// Returns the advertised formats in `PlainText`, `Html`, `ImagePng` order together with the
+    /// chosen payload, or `Ok(None)` when no supported format is present or readable. An image is
+    /// preferred when the clipboard has an image but no text; otherwise text is preferred, then
+    /// HTML, then images.
     pub fn read_os_best_payload()
     -> Result<Option<(Vec<ClipboardFormatKind>, ClipboardPayload)>, ClipboardError> {
         let _guard = ClipboardLockGuard::open_with_backoff()?;
         let mut formats = Vec::new();
+        // SAFETY: `IsClipboardFormatAvailable` only reads clipboard format availability.
         let has_png = unsafe { IsClipboardFormatAvailable(png_clipboard_format()) }.is_ok()
+            // SAFETY: `IsClipboardFormatAvailable` only reads clipboard format availability.
             || unsafe { IsClipboardFormatAvailable(CF_DIB_FMT) }.is_ok();
+        // SAFETY: `IsClipboardFormatAvailable` only reads clipboard format availability.
         let has_html = unsafe { IsClipboardFormatAvailable(html_clipboard_format()) }.is_ok();
+        // SAFETY: `IsClipboardFormatAvailable` only reads clipboard format availability.
         let has_text = unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT_FMT) }.is_ok();
 
         if has_text {

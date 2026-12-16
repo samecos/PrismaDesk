@@ -6,6 +6,21 @@
 //! `'420v'`, `'420f'`, `'444v'`, `'444f'`, `'x420'`, `'xf20'`, `'x444'`, `'xf44'`), converts to
 //! tightly packed `RGBA8` in a single Metal compute pass, and reads back from a reusable
 //! `StorageModeShared` buffer.
+//!
+//! The entry point is [`MetalConverter`]: [`MetalConverter::new`] creates the default Metal
+//! device, command queue, `CVMetalTextureCache`, and the pipelines compiled from the embedded
+//! MSL source, and each `convert_*` method dispatches one kernel per frame (except single-plane
+//! buffers, which fall back to a CPU copy if Metal texture binding fails). A conversion commits a
+//! command buffer and waits for GPU completion (`waitUntilCompleted`) before copying pixels out
+//! of the shared output buffer, so the returned data is always synchronized with the CPU. Created
+//! `CVMetalTexture` wrappers are released when the conversion finishes, and the texture cache is
+//! flushed afterwards so CoreVideo can recycle the source IOSurface.
+//!
+//! Plane count selects the kernel: zero planes use single-plane `bgra_to_rgba`, two planes use a
+//! bi-planar kernel, and three planes use a tri-planar kernel. 4:4:4 planes are read 1:1, while
+//! 4:2:0/4:2:2 chroma is sampled with normalized bilinear filtering. Matrix and range are taken
+//! from the `CVImageBuffer` YCbCr matrix attachment and the FourCC full-range marker, falling
+//! back to [`ColorHint`].
 
 #![allow(non_upper_case_globals)]
 
@@ -35,11 +50,16 @@ use objc2_metal::{
 
 use crate::pixel::{ColorMatrix, ColorRange};
 
-/// Caller-supplied fallback color metadata used when the `CVImageBuffer` does not carry
-/// explicit YCbCr matrix attachments or full-range FourCC signaling.
+/// Fallback colour metadata supplied by the caller when the `CVImageBuffer` carries no explicit
+/// YCbCr matrix attachment or full-range FourCC marker.
+///
+/// [`Default`] selects BT.709 limited range.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ColorHint {
+    /// Fallback colour matrix used when the image carries no recognized
+    /// `kCVImageBufferYCbCrMatrixKey` attachment.
     pub matrix: ColorMatrix,
+    /// Fallback range used when the FourCC carries no `'f'` full-range marker.
     pub range: ColorRange,
 }
 
@@ -52,26 +72,48 @@ impl Default for ColorHint {
     }
 }
 
+/// Shader `color_mode` value for BT.709 full range.
 const COLOR_MODE_BT709_FULL: u32 = 0;
+/// Shader `color_mode` value for BT.709 limited range.
 const COLOR_MODE_BT709_LIMITED: u32 = 1;
+/// Shader `color_mode` value for BT.601 full range.
 const COLOR_MODE_BT601_FULL: u32 = 2;
+/// Shader `color_mode` value for BT.601 limited range.
 const COLOR_MODE_BT601_LIMITED: u32 = 3;
+/// Shader `color_mode` value for BT.2020 full range.
 const COLOR_MODE_BT2020_FULL: u32 = 4;
+/// Shader `color_mode` value for BT.2020 limited range.
 const COLOR_MODE_BT2020_LIMITED: u32 = 5;
 
+/// `#[repr(C)]` uniform block shared with the shader's `ConvertUniforms` struct.
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct ConvertUniforms {
+    /// Output width in pixels.
     out_width: u32,
+    /// Output height in pixels.
     out_height: u32,
+    /// Luma plane width, used to derive normalized chroma sample coordinates.
     luma_width: u32,
+    /// Luma plane height, used to derive normalized chroma sample coordinates.
     luma_height: u32,
+    /// Encoded matrix/range selector (`COLOR_MODE_*`).
     color_mode: u32,
+    /// `0` for 8-bit UNORM planes, `1` for 10-bit MSB-aligned samples in 16-bit UNORM planes.
     is_10bit: u32,
+    /// Padding word mirroring `_pad0` in the shader.
     _pad0: u32,
+    /// Padding word mirroring `_pad1` in the shader.
     _pad1: u32,
 }
 
+/// Embedded Metal Shading Language source compiled when [`MetalConverter::new`] runs.
+///
+/// Defines six compute kernels: `biplanar_420_to_rgba`, `biplanar_444_to_rgba`,
+/// `triplanar_444_to_rgba`, `triplanar_420_to_rgba`, `dual_nv12_to_rgba` (exact 2x2 parity
+/// reconstruction of 4:4:4 chroma from the Dual-NV12 substream pair), and `bgra_to_rgba`.
+/// Textures bind to `texture(0..n)`, the output pixel buffer binds to `buffer(0)`, and
+/// `ConvertUniforms` is passed inline through `setBytes` at `buffer(1)`.
 const MSL_SOURCE: &str = r#"
 #include <metal_stdlib>
 using namespace metal;
@@ -293,21 +335,37 @@ kernel void bgra_to_rgba(
 /// Retained `CVMetalTexture` paired with its underlying `MTLTexture`.
 /// Holding `_cv_tex` prevents CoreVideo from recycling the IOSurface plane before GPU completion.
 struct BoundPlane {
+    /// CoreVideo texture wrapper from which `mtl_tex` was obtained.
     _cv_tex: CFRetained<CVMetalTexture>,
+    /// Metal texture view into the IOSurface plane bound to the compute encoder.
     mtl_tex: Retained<ProtocolObject<dyn MTLTexture>>,
 }
 
 /// Reusable Metal compute converter that turns `CVImageBuffer` frames into tightly packed `RGBA8`.
+///
+/// Holds the system default Metal device, a single command queue, the `CVMetalTextureCache` used
+/// to wrap IOSurface planes, the prebuilt compute pipelines, and a lazily grown shared output
+/// buffer that is reused across frames.
 pub struct MetalConverter {
+    /// System default Metal device that owns the pipelines and buffers.
     device: Retained<ProtocolObject<dyn MTLDevice>>,
+    /// Command queue that creates and submits one command buffer per conversion.
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
+    /// CoreVideo cache wrapping `CVImageBuffer` planes as Metal textures.
     texture_cache: CFRetained<CVMetalTextureCache>,
+    /// Pipeline running `biplanar_420_to_rgba` for 2-plane 4:2:0 / 4:2:2 sources.
     pipe_biplanar_420: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    /// Pipeline running `biplanar_444_to_rgba` for 2-plane 1:1 chroma sources.
     pipe_biplanar_444: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    /// Pipeline running `triplanar_444_to_rgba` for 3-plane 1:1 chroma sources.
     pipe_triplanar_444: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    /// Pipeline running `triplanar_420_to_rgba` for 3-plane 4:2:0 / 4:2:2 sources.
     pipe_triplanar_420: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    /// Pipeline running `dual_nv12_to_rgba` for Dual-NV12 4:4:4 reconstruction.
     pipe_dual_nv12: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    /// Pipeline running `bgra_to_rgba` for single-plane 32BGRA/32RGBA sources.
     pipe_bgra: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    /// Reusable `StorageModeShared` RGBA8 output buffer, grown on demand.
     output_buf: Option<Retained<ProtocolObject<dyn MTLBuffer>>>,
 }
 
@@ -318,6 +376,15 @@ unsafe impl Send for MetalConverter {}
 
 impl MetalConverter {
     /// Initializes Metal device, command queue, compiled compute pipelines, and `CVMetalTextureCache`.
+    ///
+    /// Compiles the embedded MSL source once and builds a compute pipeline for each of the six
+    /// kernel entry points inside an autorelease pool.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when no system default Metal device is available, the queue or shader
+    /// library cannot be created, any kernel pipeline fails to build, or texture cache creation
+    /// fails.
     pub fn new() -> Result<Self, String> {
         autoreleasepool(|_| {
             let device = MTLCreateSystemDefaultDevice()
@@ -339,6 +406,8 @@ impl MetalConverter {
             let pipe_bgra = build_pipeline(&device, &library, "bgra_to_rgba")?;
 
             let mut cache_ptr: *mut CVMetalTextureCache = ptr::null_mut();
+            // SAFETY: `device` is a live Metal device and `cache_ptr` is a valid out pointer that
+            // is checked for null before being adopted below.
             let status = unsafe {
                 CVMetalTextureCache::create(
                     None,
@@ -353,6 +422,8 @@ impl MetalConverter {
                     "CVMetalTextureCacheCreate failed (CVReturn {status})"
                 ));
             }
+            // SAFETY: the cache was created successfully and `cache_ptr` was checked non-null, so
+            // it is an owned CoreVideo reference that `CFRetained` can take over.
             let texture_cache = unsafe { CFRetained::from_raw(NonNull::new_unchecked(cache_ptr)) };
 
             Ok(Self {
@@ -372,6 +443,15 @@ impl MetalConverter {
 
     /// Converts a single `CVImageBuffer` (bi-planar 4:2:0 / 4:2:2 / 4:4:4, 8-bit or 10/16-bit,
     /// compressed or uncompressed, tri-planar, or 32BGRA/32RGBA) into tightly packed `RGBA8`.
+    ///
+    /// Returns a newly allocated buffer of `out_width * out_height * 4` bytes with opaque alpha.
+    /// `clean_width`/`clean_height` clamp the output aperture, with `0` selecting the full
+    /// buffer dimension.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for empty output dimensions, unsupported pixel formats or plane counts,
+    /// invalid plane sizes, output-size overflow, or Metal binding and dispatch failures.
     #[allow(dead_code)]
     pub fn convert_single(
         &mut self,
@@ -386,6 +466,15 @@ impl MetalConverter {
     }
 
     /// Like [`Self::convert_single`], writing the tightly packed `RGBA8` pixels into `out`.
+    ///
+    /// `out` is cleared and resized to `out_width * out_height * 4` bytes. The plane count selects
+    /// the path: `0` uses single-plane handling, `2` bi-planar kernels, `3` tri-planar kernels,
+    /// and any other count is rejected.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::convert_single`], plus CPU copy errors from the
+    /// single-plane fallback.
     #[allow(dead_code)]
     pub fn convert_single_into(
         &mut self,
@@ -532,6 +621,14 @@ impl MetalConverter {
 
     /// Reconstructs exact full-resolution 4:4:4 `RGBA8` from a Dual-NV12 `(primary, aux)`
     /// `CVImageBuffer` pair encoded in BT.709 Full-Range.
+    ///
+    /// Both buffers must be bi-planar. Output dimensions are the component-wise minimum of the two
+    /// luma planes, clamped by `clean_width`/`clean_height` (`0` = no crop).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when either buffer has fewer than two planes, any plane has zero size,
+    /// the output dimensions are empty, or Metal binding and dispatch fail.
     #[allow(dead_code)]
     pub fn convert_dual_nv12(
         &mut self,
@@ -546,6 +643,13 @@ impl MetalConverter {
     }
 
     /// Like [`Self::convert_dual_nv12`], writing tightly packed `RGBA8` pixels into `out`.
+    ///
+    /// `out` is cleared and replaced with `out_width * out_height * 4` bytes copied from the
+    /// shared Metal output buffer after the compute command buffer completes.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::convert_dual_nv12`].
     #[allow(dead_code)]
     pub fn convert_dual_nv12_into(
         &mut self,
@@ -635,6 +739,17 @@ impl MetalConverter {
         })
     }
 
+    /// Handles zero-plane `CVImageBuffer`s: maps `32BGRA`/`32RGBA` (including lossless and
+    /// lossy compressed BGRA variants) through the `bgra_to_rgba` kernel.
+    ///
+    /// If binding the Metal texture fails for an uncompressed `32BGRA`/`32RGBA` buffer, falls
+    /// back to [`copy_cpu_rgba_or_bgra`]; compressed variants return the Metal error instead
+    /// because their pixels are not CPU-readable.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for unsupported single-plane pixel formats or when both the Metal and CPU
+    /// paths fail.
     #[allow(clippy::too_many_arguments)]
     fn convert_single_plane(
         &mut self,
@@ -697,6 +812,15 @@ impl MetalConverter {
         }
     }
 
+    /// Grows the reusable shared output buffer so it can hold at least `byte_len` bytes.
+    ///
+    /// The buffer is reallocated only when it is missing or smaller than requested. Because it is
+    /// `StorageModeShared`, the compute paths copy results directly from its contents after the
+    /// command buffer completes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `MTLDevice::newBufferWithLength_options` returns nil.
     fn ensure_output_buffer(&mut self, byte_len: usize) -> Result<(), String> {
         let needs_alloc = match &self.output_buf {
             Some(buf) => buf.length() < byte_len,
@@ -713,6 +837,16 @@ impl MetalConverter {
         Ok(())
     }
 
+    /// Wraps `plane_index` of `image` as a Metal texture with `pixel_format` and dimensions
+    /// `width x height` through this converter's `CVMetalTextureCache`.
+    ///
+    /// The returned [`BoundPlane`] keeps the `CVMetalTexture` alive so the underlying IOSurface
+    /// plane remains valid while the compute encoder reads it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when texture cache creation fails or the resulting `CVMetalTexture` does
+    /// not expose an `MTLTexture`.
     fn bind_plane(
         &self,
         image: &CVImageBuffer,
@@ -722,6 +856,8 @@ impl MetalConverter {
         plane_index: usize,
     ) -> Result<BoundPlane, String> {
         let mut cv_tex_ptr: *mut CVMetalTexture = ptr::null_mut();
+        // SAFETY: `image` and `self.texture_cache` are live CoreVideo objects and `cv_tex_ptr` is
+        // a valid out pointer that is checked for null before adoption below.
         let status = unsafe {
             CVMetalTextureCache::create_texture_from_image(
                 None,
@@ -741,6 +877,8 @@ impl MetalConverter {
                  ({width}x{height}, fmt={pixel_format:?}): CVReturn {status}"
             ));
         }
+        // SAFETY: the texture was created successfully and `cv_tex_ptr` was checked non-null, so
+        // it is an owned CoreVideo reference that `CFRetained` can take over.
         let cv_tex = unsafe { CFRetained::from_raw(NonNull::new_unchecked(cv_tex_ptr)) };
         let mtl_tex = CVMetalTextureGetTexture(&cv_tex).ok_or_else(|| {
             format!("CVMetalTextureGetTexture returned nil for plane {plane_index}")
@@ -751,6 +889,16 @@ impl MetalConverter {
         })
     }
 
+    /// Encodes `pipeline` over `textures` with `uniforms`, waits for GPU completion, and copies
+    /// `byte_len` output bytes from the shared buffer into `out`.
+    ///
+    /// Dispatches 16x16 thread groups covering `out_w x out_h` and leaves `out` untouched if the
+    /// command buffer reports `MTLCommandBufferStatus::Error`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the output buffer is missing, the command buffer or compute encoder
+    /// cannot be created, or the GPU command buffer fails.
     #[allow(clippy::too_many_arguments)]
     fn run_compute(
         &self,
@@ -776,10 +924,14 @@ impl MetalConverter {
 
         encoder.setComputePipelineState(pipeline);
         for (idx, tex) in textures.iter().enumerate() {
+            // SAFETY: `tex` is a live Metal texture and `idx` is the shader's texture binding index
+            // for this slot.
             unsafe {
                 encoder.setTexture_atIndex(Some(*tex), idx);
             }
         }
+        // SAFETY: `out_buf` is a live Metal buffer, and `setBytes` copies `ConvertUniforms`
+        // inline into the command buffer so the stack value need not outlive encoding.
         unsafe {
             encoder.setBuffer_offset_atIndex(Some(&**out_buf), 0, 0);
             encoder.setBytes_length_atIndex(
@@ -817,6 +969,9 @@ impl MetalConverter {
 
         out.clear();
         out.reserve(byte_len);
+        // SAFETY: the command buffer completed successfully and `out_buf` is at least `byte_len`
+        // bytes long (guaranteed by `ensure_output_buffer`); `out` has capacity for `byte_len`
+        // bytes and the source region is fully initialized by the compute shader.
         unsafe {
             ptr::copy_nonoverlapping(
                 out_buf.contents().as_ptr().cast::<u8>().cast_const(),
@@ -829,6 +984,14 @@ impl MetalConverter {
     }
 
     /// Zero-intermediate-copy Metal CSC directly into a 4-byte-aligned `Vec<egui::Color32>`.
+    ///
+    /// Uses `Self::dispatch_single_only` for the fast path. When the clean dimensions yield
+    /// zero pixels it falls back to [`Self::convert_single_into`] and converts the temporary byte
+    /// buffer through `DecodedFrame_bytes_to_color32`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when conversion fails on the direct path and its fallback.
     pub fn convert_single_color32(
         &mut self,
         image: &CVImageBuffer,
@@ -847,6 +1010,16 @@ impl MetalConverter {
     }
 
     /// Zero-intermediate-copy Metal Dual-NV12 4:4:4 reconstruction directly into `Vec<egui::Color32>`.
+    ///
+    /// Requires both buffers to be bi-planar with non-zero plane dimensions. The output aperture
+    /// is clamped by `clean_width`/`clean_height` as in [`Self::convert_dual_nv12`], the
+    /// `dual_nv12_to_rgba` kernel runs in BT.709 full range, and the shared output buffer is copied
+    /// into the returned vector after GPU completion.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when either buffer has fewer than two planes, plane dimensions are
+    /// invalid, the pixel count overflows, or Metal binding and dispatch fail.
     pub fn convert_dual_nv12_color32(
         &mut self,
         primary: &CVImageBuffer,
@@ -914,6 +1087,15 @@ impl MetalConverter {
         })
     }
 
+    /// Metal-only conversion path for [`Self::convert_single_color32`].
+    ///
+    /// Two-plane buffers are dispatched directly through the bi-planar kernels; any other plane
+    /// count falls back to [`Self::convert_single_into`] followed by byte-to-color conversion.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on empty output dimensions, size overflow, Metal failures, or fallback
+    /// conversion failures.
     fn dispatch_single_only(
         &mut self,
         image: &CVImageBuffer,
@@ -980,6 +1162,16 @@ impl MetalConverter {
         })
     }
 
+    /// Encodes `pipeline` over `textures` with `uniforms`, waits for GPU completion, and returns
+    /// `pixel_count` pixels copied from the shared output buffer as `Vec<egui::Color32>`.
+    ///
+    /// Uses 16x16 thread groups; `pixel_count * 4` bytes must fit in the output buffer allocated
+    /// by `ensure_output_buffer`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the output buffer is missing, the command buffer or compute encoder
+    /// cannot be created, or the GPU command buffer fails.
     fn run_compute_color32(
         &self,
         pipeline: &ProtocolObject<dyn MTLComputePipelineState>,
@@ -1003,10 +1195,14 @@ impl MetalConverter {
 
         encoder.setComputePipelineState(pipeline);
         for (idx, tex) in textures.iter().enumerate() {
+            // SAFETY: `tex` is a live Metal texture and `idx` is the shader's texture binding index
+            // for this slot.
             unsafe {
                 encoder.setTexture_atIndex(Some(*tex), idx);
             }
         }
+        // SAFETY: `out_buf` is a live Metal buffer, and `setBytes` copies `ConvertUniforms`
+        // inline into the command buffer so the stack value need not outlive encoding.
         unsafe {
             encoder.setBuffer_offset_atIndex(Some(&**out_buf), 0, 0);
             encoder.setBytes_length_atIndex(
@@ -1043,6 +1239,9 @@ impl MetalConverter {
         }
 
         let mut out = Vec::<egui::Color32>::with_capacity(pixel_count);
+        // SAFETY: the command buffer completed successfully, the output buffer holds at least
+        // `pixel_count * 4` bytes, `out` has capacity for `pixel_count` elements, and every byte
+        // read was initialized by the compute shader.
         unsafe {
             ptr::copy_nonoverlapping(
                 out_buf.contents().as_ptr().cast::<u8>().cast_const(),
@@ -1055,11 +1254,17 @@ impl MetalConverter {
     }
 }
 
+/// Copies `bytes.len() / 4` 4-byte RGBA pixels from `bytes` into a `Vec<egui::Color32>`.
+///
+/// Any trailing bytes that do not form a complete pixel are ignored. The name is kept for
+/// compatibility with callers that pass `DecodedFrame` pixel buffers.
 #[allow(non_snake_case)]
 fn DecodedFrame_bytes_to_color32(bytes: &[u8]) -> Vec<egui::Color32> {
     let count = bytes.len() / 4;
     let mut out = Vec::<egui::Color32>::with_capacity(count);
     if count > 0 {
+        // SAFETY: `Vec::with_capacity(count)` reserves room for `count` 4-byte `Color32`
+        // values, and the source slice has at least `count * 4` initialized bytes.
         unsafe {
             ptr::copy_nonoverlapping(bytes.as_ptr(), out.as_mut_ptr().cast::<u8>(), count * 4);
             out.set_len(count);
@@ -1068,6 +1273,11 @@ fn DecodedFrame_bytes_to_color32(bytes: &[u8]) -> Vec<egui::Color32> {
     out
 }
 
+/// Looks up `fn_name` in `library` and builds a Metal compute pipeline state.
+///
+/// # Errors
+///
+/// Returns an error when the function is not present in the library or pipeline creation fails.
 fn build_pipeline(
     device: &ProtocolObject<dyn MTLDevice>,
     library: &ProtocolObject<dyn MTLLibrary>,
@@ -1082,6 +1292,11 @@ fn build_pipeline(
         .map_err(|err| format!("failed to build Metal compute pipeline '{fn_name}': {err}"))
 }
 
+/// Computes the byte length of an RGBA8 frame (`width * height * 4`), rejecting overflow.
+///
+/// # Errors
+///
+/// Returns an error when the byte length does not fit in `usize`.
 #[inline]
 fn checked_rgba_bytes(width: usize, height: usize) -> Result<usize, String> {
     width
@@ -1106,6 +1321,10 @@ fn is_16bit_fourcc(pf: u32) -> bool {
     is_10bit_fourcc(pf) || (bytes[0] == b's' && (bytes[1] == b'v' || bytes[1] == b'4'))
 }
 
+/// Returns the luma and chroma `MTLPixelFormat`s for a bi-planar FourCC.
+///
+/// 10-bit MSB-aligned and 16-bit formats map to `R16Unorm`/`RG16Unorm`; 8-bit formats map to
+/// `R8Unorm`/`RG8Unorm`.
 #[inline]
 fn biplanar_metal_formats(pf: u32) -> (MTLPixelFormat, MTLPixelFormat) {
     if is_16bit_fourcc(pf) {
@@ -1115,11 +1334,14 @@ fn biplanar_metal_formats(pf: u32) -> (MTLPixelFormat, MTLPixelFormat) {
     }
 }
 
+/// Returns `true` when any byte of the big-endian FourCC is `'f'`, CoreVideo's full-range marker
+/// (for example `'420f'`, `'444f'`, or `'xf20'`).
 #[inline]
 fn fourcc_is_full_range(pf: u32) -> bool {
     pf.to_be_bytes().contains(&b'f')
 }
 
+/// Formats a FourCC as its ASCII glyphs when all bytes are printable ASCII, otherwise as hex.
 fn fourcc_string(pf: u32) -> String {
     let bytes = pf.to_be_bytes();
     if bytes.iter().all(|b| b.is_ascii_graphic() || *b == b' ') {
@@ -1131,6 +1353,11 @@ fn fourcc_string(pf: u32) -> String {
 
 /// Determines the shader `color_mode` from `CVImageBuffer` attachments, pixel-format FourCC,
 /// and the caller's [`ColorHint`].
+///
+/// Range is forced to full when the FourCC contains `'f'`, otherwise `hint.range` is used. The
+/// matrix comes from the `kCVImageBufferYCbCrMatrixKey` attachment when it equals BT.601, BT.709,
+/// or BT.2020; any other attachment falls through to `hint.matrix`. BT.2020 can only be selected
+/// through the attachment because [`ColorMatrix`] has no BT.2020 variant.
 fn detect_color_mode(image: &CVImageBuffer, pf: u32, hint: ColorHint) -> u32 {
     let range = if fourcc_is_full_range(pf) {
         ColorRange::Full
@@ -1138,8 +1365,12 @@ fn detect_color_mode(image: &CVImageBuffer, pf: u32, hint: ColorHint) -> u32 {
         hint.range
     };
 
+    // SAFETY: `image` is a live `CVImageBuffer`; the key is a static CoreVideo attachment key and
+    // the final argument is documented as unused (null).
     let matrix_val = unsafe { image.attachment(kCVImageBufferYCbCrMatrixKey, ptr::null_mut()) };
     if let Some(val) = matrix_val {
+        // SAFETY: these CoreVideo matrix constants are immutable `CFString` references valid for
+        // the lifetime of the process.
         let m601: &CFType = unsafe { kCVImageBufferYCbCrMatrix_ITU_R_601_4 };
         let m709: &CFType = unsafe { kCVImageBufferYCbCrMatrix_ITU_R_709_2 };
         let m2020: &CFType = unsafe { kCVImageBufferYCbCrMatrix_ITU_R_2020 };
@@ -1171,6 +1402,16 @@ fn detect_color_mode(image: &CVImageBuffer, pf: u32, hint: ColorHint) -> u32 {
     }
 }
 
+/// Copies a single-plane 32BGRA/32RGBA pixel buffer on the CPU into `out` as tightly packed
+/// opaque RGBA8, swapping red and blue when `swap_rb` is true.
+///
+/// The pixel buffer is locked read-only for the copy and always unlocked before returning. The
+/// caller has already clamped `out_w`/`out_h` to the buffer dimensions.
+///
+/// # Errors
+///
+/// Returns an error when locking the base address fails, the base address is null, or the
+/// bytes-per-row is smaller than `out_w * 4`.
 fn copy_cpu_rgba_or_bgra(
     image: &CVImageBuffer,
     out_w: usize,
@@ -1178,6 +1419,8 @@ fn copy_cpu_rgba_or_bgra(
     swap_rb: bool,
     out: &mut Vec<u8>,
 ) -> Result<(), String> {
+    // SAFETY: `image` is a live pixel buffer; read-only locking of its base address is valid and
+    // the returned status is checked before any pixel access.
     let lock_status = unsafe { CVPixelBufferLockBaseAddress(image, CVPixelBufferLockFlags::ReadOnly) };
     if lock_status != kCVReturnSuccess {
         return Err(format!(
@@ -1202,6 +1445,9 @@ fn copy_cpu_rgba_or_bgra(
         out.resize(byte_len, 0);
 
         for y in 0..out_h {
+            // SAFETY: the base address was locked, `stride >= row_bytes` was checked above, and
+            // the caller clamped `out_h` to the buffer height so each row lies inside the locked
+            // image plane.
             let src_row = unsafe { std::slice::from_raw_parts(base.add(y * stride), row_bytes) };
             let dst_row = &mut out[y * row_bytes..(y + 1) * row_bytes];
             if swap_rb {
@@ -1221,12 +1467,17 @@ fn copy_cpu_rgba_or_bgra(
         Ok(())
     })();
 
+    // SAFETY: the buffer was locked read-only above; unlocking the same live pixel buffer with
+    // the matching flag is valid exactly once per lock.
     unsafe {
         CVPixelBufferUnlockBaseAddress(image, CVPixelBufferLockFlags::ReadOnly);
     }
     result
 }
 
+/// Metal shader reconstruction, crop, and colour-matrix tests on IOSurface-backed pixel buffers.
+///
+/// These tests require a Metal device and only compile on macOS.
 #[cfg(test)]
 mod tests {
     use super::*;

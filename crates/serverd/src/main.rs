@@ -1,5 +1,13 @@
 //! `prismadesk-serverd` — self-hosted PrismaDesk rendezvous server (no Tailscale required).
 //!
+//! Single binary that runs the signaling coordinator (TCP `:21116`), dual-port STUN responder
+//! (UDP `:21117` / `:21118`), UDP relay (UDP `:21119`) and, when configured, the TCP fallback
+//! relay (typically `:443`). The server only helps peers discover addresses and relays
+//! end-to-end-encrypted datagrams; it never holds session keys or sees plaintext media.
+//!
+//! Every flag also accepts an environment-variable fallback (mostly `PRISMA_*`, with `--log`
+//! reading `RUST_LOG`). Example deployment:
+//!
 //! ```text
 //! prismadesk-serverd \
 //!   --signaling-bind 0.0.0.0:21116 \
@@ -8,8 +16,11 @@
 //!   --relay-udp-bind 0.0.0.0:21119 \
 //!   --relay-tcp-bind 0.0.0.0:8443 \
 //!   --public-relay-ip 203.0.113.10 \
-//!   --cluster-key my-private-key
+//!   --cluster-key <deployment-access-key>
 //! ```
+//!
+//! When `--cluster-key` is set, clients must present it on `Register` and signaling frames are
+//! carried ChaCha20-Poly1305 encrypted with a key derived from it.
 
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
@@ -21,6 +32,7 @@ use tracing_subscriber::EnvFilter;
 
 use prismadesk_serverd::{ServerConfig, ServerDaemon};
 
+/// Command-line arguments parsed by `clap` (with environment-variable fallbacks).
 #[derive(Debug, Parser)]
 #[command(
     name = "prismadesk-serverd",
@@ -99,10 +111,21 @@ struct Args {
     status_interval_secs: u64,
 }
 
+/// Entry point: parses arguments, initializes logging, starts the daemon and waits for Ctrl+C.
+///
+/// The `--status-file` writer, when requested, runs in a detached background task owned by the
+/// Tokio runtime rather than by [`ServerDaemon::shutdown`], so it also stops when the process
+/// exits.
+///
+/// # Errors
+///
+/// Returns an error when any listener cannot be bound or the Ctrl+C handler cannot be installed.
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
 
+    // Prefer a valid `RUST_LOG` environment filter when present; otherwise fall back to the
+    // already-resolved `--log` value.
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env()
@@ -111,6 +134,8 @@ async fn main() -> Result<()> {
         .with_target(false)
         .init();
 
+    // Clamp the externally supplied timers to avoid zero-second TTL/timeout values; the reap
+    // intervals are fixed at 5 s (relay allocations) and 15 s (heartbeats).
     let config = ServerConfig {
         signaling_bind: args.signaling_bind,
         stun_primary_bind: args.stun_primary_bind,
@@ -139,6 +164,7 @@ async fn main() -> Result<()> {
         "prismadesk-serverd ready (Ctrl+C to stop)"
     );
 
+    // The status writer task is detached from the daemon handle and lives until process exit.
     if let Some(path) = args.status_file {
         let interval = Duration::from_secs(args.status_interval_secs.max(1));
         daemon.spawn_status_file_writer(path.clone(), interval);

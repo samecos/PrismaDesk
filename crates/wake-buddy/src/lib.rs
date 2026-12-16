@@ -10,6 +10,10 @@
 //! 4. exposes a dependency-free async HTTP/1.1 client ([`webhook`]) for smart-plug / HomeAssistant
 //!    / MQTT-bridge power control, including `power_cycle_if_needed` for frozen hosts whose BIOS
 //!    has "Restore on AC Power Loss" enabled.
+//!
+//! The binary in `main.rs` wraps this library as the `daemon`, `wol`, `webhook` and `selftest`
+//! subcommands. Only tokio TCP/UDP and `socket2` are used for networking, so the crate stays
+//! small enough for router and NAS deployments.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
@@ -29,20 +33,26 @@ use prismadesk_proto::{
     encode_bincode,
 };
 
+/// Dependency-free async HTTP/1.1 client for smart-plug, HomeAssistant and MQTT-bridge
+/// webhooks.
 pub mod webhook;
 
+/// Re-exports the smart-plug webhook types, URL parser and executor helpers.
 pub use webhook::{
     WebhookCall, WebhookError, execute_smart_plug_webhook, execute_smart_plug_webhook_with_timeout,
     http_post_json, parse_http_url,
 };
 
-/// Outbound signaling queue depth.
+/// Capacity of the outbound signalling queue between session logic and the socket writer.
 const PUSH_QUEUE_DEPTH: usize = 128;
 
 /// Default heartbeat cadence (well below the server's 90 s staleness timeout).
 pub const DEFAULT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(20);
 
 /// Runtime configuration for a [`WakeBuddy`].
+///
+/// Defaults target a local serverd on `127.0.0.1:21116` with a 20 s heartbeat, a 2 s to 30 s
+/// reconnect backoff, a 45 s boot-probe timeout and a 5 s smart-plug power-cycle delay.
 #[derive(Debug, Clone)]
 pub struct BuddyConfig {
     /// `host:port` of the `prismadesk-serverd` signaling endpoint.
@@ -89,29 +99,41 @@ impl Default for BuddyConfig {
 }
 
 /// A `BuddyExecuteWol` instruction decoded into an owned command.
+///
+/// Serverd forwards it from a controller that asked this buddy to wake a host.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BuddyWolCommand {
+    /// Correlation id echoed in every [`SignalingMessage::WakeProgressReport`].
     pub request_id: u64,
+    /// Signaling device id of the host being woken.
     pub target_device_id: String,
+    /// Six-byte MAC address placed in the Magic Packet.
     pub target_mac: [u8; 6],
+    /// Broadcast address literal the Magic Packet is sent to.
     pub broadcast_ip: String,
+    /// UDP destination port of the Magic Packet (conventionally 9).
     pub wol_port: u16,
 }
 
 /// Final result of executing a [`BuddyWolCommand`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WakeOutcome {
+    /// Last stage reached, matching the final progress report.
     pub stage: WakeStage,
+    /// Human-readable description of what happened, also sent in the final report.
     pub detail: String,
 }
 
 /// The wake-buddy daemon.
 pub struct WakeBuddy {
+    /// Runtime settings supplied by the caller.
     config: BuddyConfig,
+    /// X25519 identity generated when the daemon starts; it is not persisted across runs.
     identity: DeviceIdentity,
 }
 
 impl WakeBuddy {
+    /// Creates a buddy with the given configuration and a fresh X25519 device identity.
     pub fn new(config: BuddyConfig) -> Self {
         Self {
             config,
@@ -119,10 +141,12 @@ impl WakeBuddy {
         }
     }
 
+    /// Returns the configuration this buddy was created with.
     pub fn config(&self) -> &BuddyConfig {
         &self.config
     }
 
+    /// Returns the configured device id advertised during registration.
     pub fn device_id(&self) -> &str {
         &self.config.device_id
     }
@@ -132,7 +156,14 @@ impl WakeBuddy {
         self.identity.public_bytes()
     }
 
-    /// Persistent daemon loop: connect, serve, reconnect with exponential backoff.
+    /// Runs the persistent daemon loop: connect, serve, and reconnect with exponential
+    /// backoff.
+    ///
+    /// A clean disconnect resets the backoff to `reconnect_delay`; a failed connection keeps
+    /// the current delay. After each attempt the loop sleeps for the delay (interruptible by
+    /// `shutdown`) and then doubles it, clamped to at least 200 ms and at most
+    /// `max_reconnect_delay` (also floored at 200 ms). Returns `Ok(())` once `shutdown` is
+    /// `true` or its sender is dropped.
     pub async fn run(&self, mut shutdown: watch::Receiver<bool>) -> Result<()> {
         let mut backoff = self.config.reconnect_delay;
         loop {
@@ -164,15 +195,23 @@ impl WakeBuddy {
         }
     }
 
-    /// Connects once, registers, and serves until the connection drops or `shutdown` fires.
+    /// Connects once, registers and serves until the connection drops or `shutdown` fires.
+    ///
+    /// The stream is split into a read half driven by the session loop and a write half owned
+    /// by a spawned writer task that serializes outbound signalling frames from a bounded
+    /// channel (`PUSH_QUEUE_DEPTH` slots). The writer task exits on the first write error or
+    /// when every sender is dropped, and is awaited before this function returns.
     pub async fn serve_once(&self, mut shutdown: watch::Receiver<bool>) -> Result<()> {
         let stream = TcpStream::connect(&self.config.server_endpoint)
             .await
             .with_context(|| format!("connect to serverd {}", self.config.server_endpoint))?;
+        // Signalling frames are small and latency-sensitive, so disable Nagle.
         let _ = stream.set_nodelay(true);
         let (mut reader, mut writer) = stream.into_split();
 
         let (tx, mut rx) = mpsc::channel::<SignalingMessage>(PUSH_QUEUE_DEPTH);
+        // One writer task owns the write half so frames from concurrent handlers never
+        // interleave; it stops on the first write error or when all senders are dropped.
         let writer_key = self.config.cluster_key.clone();
         let writer_task = tokio::spawn(async move {
             while let Some(msg) = rx.recv().await {
@@ -192,6 +231,13 @@ impl WakeBuddy {
         result
     }
 
+    /// Registers this device with serverd, then drives heartbeats and inbound messages.
+    ///
+    /// Sends [`SignalingMessage::Register`] with the buddy role and X25519 key, requires an
+    /// accepting [`SignalingMessage::RegisterAck`], and then loops over shutdown requests,
+    /// periodic [`SignalingMessage::Heartbeat`] frames (the first fires one interval after
+    /// registration) and inbound frames read from `reader`. Generic over `R` so callers and
+    /// tests can supply any async reader.
     async fn serve_session<R>(
         &self,
         reader: &mut R,
@@ -201,6 +247,8 @@ impl WakeBuddy {
     where
         R: tokio::io::AsyncRead + Unpin,
     {
+        // The buddy never hosts sessions, so it advertises no host MAC addresses and reports
+        // `OpenInternet`.
         tx.send(SignalingMessage::Register {
             device_id: self.config.device_id.clone(),
             device_name: self.config.device_name.clone(),
@@ -231,6 +279,8 @@ impl WakeBuddy {
             other => bail!("unexpected reply to Register: {other:?}"),
         }
 
+        // First tick fires one interval after registration; `Delay` avoids a burst of
+        // catch-up heartbeats after a stall on the read loop.
         let mut heartbeat = tokio::time::interval_at(
             tokio::time::Instant::now() + self.config.heartbeat_interval,
             self.config.heartbeat_interval,
@@ -261,6 +311,11 @@ impl WakeBuddy {
         }
     }
 
+    /// Handles one signalling frame from serverd.
+    ///
+    /// `BuddyExecuteWol` is handed to a spawned task so the read loop keeps sending heartbeats
+    /// while the Magic Packet and optional boot probe run; other messages are logged and
+    /// ignored.
     async fn handle_message(
         &self,
         msg: SignalingMessage,
@@ -302,6 +357,9 @@ impl WakeBuddy {
     }
 
     /// Executes one WoL command (exposed for tests and one-shot CLI use).
+    ///
+    /// Delegates to [`execute_wol_command`] with this buddy's configuration; every stage is
+    /// also sent through `tx` as a [`SignalingMessage::WakeProgressReport`].
     pub async fn execute_wol(
         &self,
         command: BuddyWolCommand,
@@ -312,6 +370,11 @@ impl WakeBuddy {
 }
 
 /// Broadcasts the Magic Packet and reports progress back through `report`.
+///
+/// Sends a 102-byte Magic Packet three times to `broadcast_ip:wol_port` (from
+/// `wol_source_port` when configured), reports [`WakeStage::MagicPacketSent`], and then
+/// probes `probe_target` when one is configured. Failures are reported as
+/// [`WakeStage::Failed`] and returned in the outcome rather than as an error.
 pub async fn execute_wol_command(
     config: &BuddyConfig,
     command: BuddyWolCommand,
@@ -334,6 +397,8 @@ pub async fn execute_wol_command(
     };
     let target = SocketAddr::new(target_ip, command.wol_port);
 
+    // A fixed source port is only needed when a router filter drops WoL sent from ephemeral
+    // ports.
     let send_result = match config.wol_source_port {
         Some(source_port) => {
             send_wol_magic_packet_from(&command.target_mac, target, source_port).await
@@ -371,6 +436,11 @@ pub async fn execute_wol_command(
     }
 }
 
+/// Tests whether the host accepts TCP connections until the configured probe timeout.
+///
+/// Each attempt has a 2 s connect timeout and attempts are spaced 750 ms apart. A
+/// successful connect reports [`WakeStage::LanPingResponding`]; reaching the deadline
+/// reports [`WakeStage::Failed`].
 async fn probe_host_boot(
     config: &BuddyConfig,
     command: &BuddyWolCommand,
@@ -382,6 +452,8 @@ async fn probe_host_boot(
     let mut attempt = 0u32;
     loop {
         attempt += 1;
+        // Short connect timeout per attempt so a refused or unreachable probe retries
+        // quickly until the overall deadline.
         match tokio::time::timeout(Duration::from_secs(2), TcpStream::connect(probe)).await {
             Ok(Ok(_stream)) => {
                 let detail = format!("host answered TCP probe on {probe} after {attempt} attempt(s)");
@@ -412,6 +484,9 @@ async fn probe_host_boot(
     }
 }
 
+/// Sends one [`SignalingMessage::WakeProgressReport`] back to serverd and logs the stage.
+///
+/// A closed send channel is logged as a warning and otherwise ignored.
 async fn send_report(
     report: &mpsc::Sender<SignalingMessage>,
     command: &BuddyWolCommand,
@@ -441,6 +516,13 @@ async fn send_report(
 
 /// Sends a Magic Packet from a **fixed UDP source port** (some routers only forward WoL that
 /// originates from a privileged port such as 9).
+///
+/// The packet is sent three times with a 15 ms gap between the first two sends.
+///
+/// # Errors
+///
+/// Returns a [`NetError`] if the UDP socket cannot be created, configured, bound or used
+/// to send.
 pub async fn send_wol_magic_packet_from(
     mac: &[u8; 6],
     target: SocketAddr,
@@ -454,6 +536,8 @@ pub async fn send_wol_magic_packet_from(
         Domain::IPV4
     };
     let socket = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
+    // Tokio requires a non-blocking socket; broadcast and address reuse allow sending to
+    // the LAN broadcast address and rebinding the fixed source port.
     socket.set_broadcast(true)?;
     socket.set_reuse_address(true)?;
     socket.set_nonblocking(true)?;
@@ -466,6 +550,7 @@ pub async fn send_wol_magic_packet_from(
 
     let udp = tokio::net::UdpSocket::from_std(socket.into())?;
     let packet = build_wol_magic_packet(mac);
+    // UDP Magic Packets are unacknowledged, so send three copies with a small gap.
     for i in 0..3 {
         udp.send_to(&packet, target).await?;
         if i < 2 {
@@ -475,24 +560,33 @@ pub async fn send_wol_magic_packet_from(
     Ok(())
 }
 
-/// Encodes a [`SignalingMessage`] with the same bincode configuration used on the wire.
+/// Encodes a [`SignalingMessage`] with the same standard bincode configuration used on the
+/// wire.
 ///
-/// Exposed for diagnostics (`prismadesk-wake-buddy decode-frame`) and integration tests that
-/// need to inspect captured frames.
+/// The result has no length prefix. Exposed for diagnostics and integration tests that need
+/// to inspect or construct captured frames.
 pub fn encode_signaling_payload(msg: &SignalingMessage) -> Result<Vec<u8>, NetError> {
     Ok(bincode::serde::encode_to_vec(msg, bincode::config::standard())
         .map_err(|err| NetError::Protocol(err.to_string()))?)
 }
 
 /// Decodes a [`SignalingMessage`] from a raw bincode payload (no length prefix).
+///
+/// Trailing bytes after the decoded message are ignored.
 pub fn decode_signaling_payload(raw: &[u8]) -> Result<SignalingMessage, NetError> {
     let (msg, _consumed) = bincode::serde::decode_from_slice(raw, bincode::config::standard())
         .map_err(|err| NetError::Protocol(err.to_string()))?;
     Ok(msg)
 }
 
-/// Round-trips a [`StunProbeMessage`] through the shared protocol helpers (used by the
-/// `--selftest` path to assert the linked protocol version matches the server).
+/// Round-trips a [`StunProbeMessage`] through the shared protocol helpers.
+///
+/// Used by the `selftest` subcommand to assert that the linked protocol encoding matches
+/// the server.
+///
+/// # Errors
+///
+/// Returns an error if encoding, decoding or the round-trip comparison fails.
 pub fn protocol_selftest() -> Result<()> {
     let probe = StunProbeMessage::BindingRequest {
         transaction_id: 1,
@@ -506,6 +600,7 @@ pub fn protocol_selftest() -> Result<()> {
     Ok(())
 }
 
+/// Unit tests for config defaults, signalling payload helpers and the protocol self-test.
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -4,6 +4,11 @@
 //! OpenWrt router or a Raspberry Pi. Only plain `http://` endpoints are supported (TLS would
 //! require a crypto stack); put a local reverse proxy in front of a TLS-only endpoint, or use the
 //! HomeAssistant / MQTT HTTP bridges that are reachable over plain HTTP on the LAN.
+//!
+//! Requests are HTTP/1.1 with `Connection: close` and a JSON body. The timeout applies to the
+//! connect, write and each response read separately. Non-2xx statuses are not errors at this
+//! layer; [`execute_smart_plug_webhook_with_timeout`] checks them and returns
+//! [`WebhookError::Status`].
 
 use std::time::Duration;
 
@@ -15,23 +20,31 @@ use tracing::{debug, warn};
 
 use prismadesk_proto::WebhookProvider;
 
-/// Default per-request timeout.
+/// Default per-request timeout used by [`execute_smart_plug_webhook`].
 pub const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_secs(8);
 
+/// Errors returned while parsing URLs, sending webhook requests or checking responses.
 #[derive(Debug, thiserror::Error)]
 pub enum WebhookError {
+    /// The URL scheme is not `http`.
     #[error("unsupported URL scheme `{0}` (only plain http:// is supported by the dependency-free client)")]
     UnsupportedScheme(String),
+    /// The URL is missing a scheme, authority or valid port.
     #[error("invalid URL: {0}")]
     InvalidUrl(String),
+    /// Socket creation, connection, write or read failed.
     #[error("i/o error: {0}")]
     Io(#[from] std::io::Error),
+    /// One connect, write or read step exceeded the configured timeout.
     #[error("request timed out after {0:?}")]
     Timeout(Duration),
+    /// The response lacked a header terminator or a parseable status line.
     #[error("malformed HTTP response: {0}")]
     MalformedResponse(String),
+    /// The server answered with a non-2xx status.
     #[error("remote returned HTTP {status}: {body}")]
     Status { status: u16, body: String },
+    /// JSON serialization or deserialization failed.
     #[error("json error: {0}")]
     Json(#[from] serde_json::Error),
 }
@@ -39,9 +52,13 @@ pub enum WebhookError {
 /// A parsed `http://host[:port]/path` URL.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedUrl {
+    /// Lower-cased scheme; always `http` for a parsed URL.
     pub scheme: String,
+    /// Host name or IPv4 address, or the bare address of an IPv6 literal without brackets.
     pub host: String,
+    /// TCP port; defaults to 80 when the URL omits it.
     pub port: u16,
+    /// Request path starting with `/`; defaults to `/`.
     pub path: String,
 }
 
@@ -55,13 +72,25 @@ impl ParsedUrl {
         }
     }
 
-    /// `SocketAddr` candidate (DNS resolution is performed lazily by `TcpStream::connect`).
+    /// Returns the `host:port` string passed to `TcpStream::connect`.
+    ///
+    /// DNS resolution happens inside `TcpStream::connect`. An IPv6 literal is returned without
+    /// brackets.
     pub fn connect_target(&self) -> String {
         format!("{}:{}", self.host, self.port)
     }
 }
 
 /// Parses an absolute `http://` URL.
+///
+/// Leading and trailing whitespace is trimmed, the scheme is matched case-insensitively and
+/// must be `http`. The port defaults to 80, the path to `/`, and bracketed IPv6 literals are
+/// accepted. Query strings and fragments are kept as part of the path.
+///
+/// # Errors
+///
+/// Returns [`WebhookError::UnsupportedScheme`] for any other scheme and
+/// [`WebhookError::InvalidUrl`] when the authority, port or brackets are malformed.
 pub fn parse_http_url(url: &str) -> Result<ParsedUrl, WebhookError> {
     let trimmed = url.trim();
     let (scheme, rest) = match trimmed.split_once("://") {
@@ -123,21 +152,39 @@ pub fn parse_http_url(url: &str) -> Result<ParsedUrl, WebhookError> {
 /// Minimal HTTP response.
 #[derive(Debug, Clone)]
 pub struct HttpResponse {
+    /// Three-digit HTTP status code.
     pub status: u16,
+    /// Reason phrase from the status line; empty when the server omits it.
     pub reason: String,
+    /// Response body decoded as lossy UTF-8.
     pub body: String,
 }
 
 /// One webhook invocation (kept for progress reporting / tests).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WebhookCall {
+    /// HTTP method; always `POST`.
     pub method: &'static str,
+    /// Request URL that was called.
     pub url: String,
+    /// JSON request body that was sent.
     pub body: String,
+    /// HTTP status returned by the endpoint.
     pub status: u16,
 }
 
 /// Performs a `POST` with a JSON body and returns the parsed response.
+///
+/// Sends an HTTP/1.1 request with `Host`, `User-Agent`, `Content-Type: application/json`,
+/// `Content-Length`, an optional `Authorization: Bearer` header and `Connection: close`,
+/// then reads the response until EOF or the advertised `Content-Length` is satisfied. A
+/// non-2xx response is returned as a normal [`HttpResponse`], not as an error.
+///
+/// # Errors
+///
+/// Returns a URL error, an I/O error from the socket, [`WebhookError::Timeout`] when any
+/// individual connect/write/read step exceeds `timeout`, or
+/// [`WebhookError::MalformedResponse`] when the response cannot be parsed.
 pub async fn http_post_json(
     url: &str,
     bearer_token: Option<&str>,
@@ -146,6 +193,7 @@ pub async fn http_post_json(
 ) -> Result<HttpResponse, WebhookError> {
     let parsed = parse_http_url(url)?;
 
+    // Assemble the whole request in memory; `Content-Length` counts the UTF-8 body bytes.
     let mut request = BytesMut::with_capacity(256 + json_body.len());
     request.put_slice(b"POST ");
     request.put_slice(parsed.path.as_bytes());
@@ -164,6 +212,7 @@ pub async fn http_post_json(
 
     debug!(url, body = json_body, "smart-plug webhook POST");
 
+    // Each phase gets its own timeout budget rather than one shared deadline.
     let mut stream = tokio::time::timeout(timeout, TcpStream::connect(parsed.connect_target()))
         .await
         .map_err(|_| WebhookError::Timeout(timeout))??;
@@ -196,6 +245,8 @@ async fn read_http_response(
         }
         raw.extend_from_slice(&chunk[..read]);
 
+        // Once the headers are complete, stop as soon as `Content-Length` bytes of body have
+        // arrived; otherwise keep reading until the server closes the connection.
         if let Some(header_end) = find_header_end(&raw) {
             let head = String::from_utf8_lossy(&raw[..header_end]).to_ascii_lowercase();
             if let Some(len) = head
@@ -212,10 +263,20 @@ async fn read_http_response(
     Ok(raw)
 }
 
+/// Returns the byte offset of the first `\r\n\r\n` header terminator in `raw`.
 fn find_header_end(raw: &[u8]) -> Option<usize> {
     raw.windows(4).position(|w| w == b"\r\n\r\n")
 }
 
+/// Parses the status line and splits the header block from the body of a raw response.
+///
+/// The HTTP version token is ignored and the reason phrase is optional; the body is
+/// everything after the header terminator, decoded as lossy UTF-8.
+///
+/// # Errors
+///
+/// Returns [`WebhookError::MalformedResponse`] when the header terminator or status line is
+/// missing or the status code is not a number.
 fn parse_http_response(raw: &[u8]) -> Result<HttpResponse, WebhookError> {
     let header_end = find_header_end(raw)
         .ok_or_else(|| WebhookError::MalformedResponse("missing header terminator".into()))?;
@@ -243,26 +304,35 @@ fn parse_http_response(raw: &[u8]) -> Result<HttpResponse, WebhookError> {
     })
 }
 
+/// JSON body for the HomeAssistant `switch.turn_on` / `switch.turn_off` services.
 #[derive(Serialize)]
 struct HomeAssistantBody<'a> {
+    /// Entity id of the switch to control.
     entity_id: &'a str,
 }
 
+/// JSON body for an MQTT broker HTTP bridge.
 #[derive(Serialize)]
 struct MqttBridgeBody<'a> {
+    /// MQTT topic that carries the power state.
     topic: &'a str,
+    /// Payload string, `ON` or `OFF`.
     payload: &'a str,
 }
 
+/// JSON body for a generic JSON POST webhook.
 #[derive(Serialize)]
 struct GenericBody<'a> {
+    /// Identifier of the device or entity to control.
     entity_id: &'a str,
+    /// Action string, `turn_on` or `turn_off`.
     action: &'a str,
 }
 
 /// Executes a smart-plug webhook for a [`WebhookProvider`], optionally power-cycling first.
 ///
-/// Returns every HTTP call performed (in order) so callers can build a progress detail string.
+/// Uses [`DEFAULT_HTTP_TIMEOUT`] per HTTP request. Returns every HTTP call performed (in
+/// order) so callers can build a progress detail string.
 pub async fn execute_smart_plug_webhook(
     provider: WebhookProvider,
     endpoint_url: &str,
@@ -284,6 +354,10 @@ pub async fn execute_smart_plug_webhook(
 }
 
 /// Same as [`execute_smart_plug_webhook`] with an explicit per-request timeout.
+///
+/// When `power_cycle_if_needed` is true this first posts a turn-off request, sleeps for
+/// `power_cycle_delay`, then always posts the turn-on request. Every request must return a
+/// 2xx status or the sequence stops with [`WebhookError::Status`].
 pub async fn execute_smart_plug_webhook_with_timeout(
     provider: WebhookProvider,
     endpoint_url: &str,
@@ -326,6 +400,7 @@ pub async fn execute_smart_plug_webhook_with_timeout(
     Ok(calls)
 }
 
+/// Returns `Ok(())` for a 2xx status and [`WebhookError::Status`] otherwise.
 fn ensure_success(response: &HttpResponse) -> Result<(), WebhookError> {
     if (200..300).contains(&response.status) {
         Ok(())
@@ -338,12 +413,19 @@ fn ensure_success(response: &HttpResponse) -> Result<(), WebhookError> {
 }
 
 /// Builds the provider-specific `(url, json_body)` pair for a power on/off action.
+///
+/// `WebhookProvider::HomeAssistantRest` strips trailing slashes from the base URL and targets
+/// `/api/services/switch/turn_on` or `turn_off`; `MqttBrokerHttpBridge` posts
+/// `{"topic":...,"payload":"ON"|"OFF"}` to the endpoint unchanged; and
+/// `GenericJsonPost` posts `{"entity_id":...,"action":"turn_on"|"turn_off"}` to the endpoint
+/// unchanged.
 pub fn build_request(
     provider: WebhookProvider,
     endpoint_url: &str,
     entity_or_topic: &str,
     turn_on: bool,
 ) -> (String, String) {
+    // Serializing these string-only structs cannot fail; the `{}` fallback is defensive.
     match provider {
         WebhookProvider::HomeAssistantRest => {
             let base = endpoint_url.trim_end_matches('/');
@@ -374,6 +456,7 @@ pub fn build_request(
     }
 }
 
+/// Unit tests for URL parsing, provider request bodies and response handling.
 #[cfg(test)]
 mod tests {
     use super::*;

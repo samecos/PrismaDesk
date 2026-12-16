@@ -1,8 +1,18 @@
 //! Platform-independent reconciliation of a complete client display topology.
 //!
-//! The Win32/IDD side effects live behind DisplayReconcileOps. The matching,
-//! validation, fallback, reporting, and shrink logic can therefore be exercised with
-//! an in-memory backend without changing real display settings.
+//! `reconcile_displays` turns one `ReconcileClientDisplays` request (a list of
+//! `ClientMonitorSpec`) into a per-screen `DisplayMappingReport`. The Win32/IDD side effects live
+//! behind `DisplayReconcileOps`, so the matching, validation, fallback, reporting and shrink
+//! logic can be exercised with an in-memory backend without changing real display settings;
+//! `VirtualDisplayController` implements the trait for real hosts.
+//!
+//! Invariants: each requested monitor is validated and reconciled independently, so a bad screen
+//! fails only its own entry; existing outputs are reserved by exact descriptor match, then exact
+//! mode match, then virtual preference before any fallback assignment; an IDD create or resize
+//! command is reported as `Degraded` rather than `Exact` because OS arrival, layout and capture
+//! binding are only confirmed after the caller re-enumerates the OS topology; physical outputs
+//! and Seamless sandbox displays are never removed; only unused non-sandbox IDD outputs are
+//! removed. There is no fixed monitor-count or resolution ceiling.
 
 use std::collections::BTreeSet;
 
@@ -11,43 +21,62 @@ use prismadesk_proto::{
     DisplayMappingStatus,
 };
 
+/// Suffix appended to details when an IDD command was accepted but the OS topology is unverified.
 const IDD_ARRIVAL_NOTE: &str = "OS arrival/layout/capture are not re-enumerated by this reconciler";
+/// Suffix appended to degraded details explaining that OS layout/primary needs a topology re-read.
 const OS_REENUMERATION_NOTE: &str = "OS desktop layout/primary changes are not applied by this reconciler; re-enumerate OS topology";
 
 /// Result of attempting a physical mode change. The actual descriptor remains the
 /// capturable physical descriptor even when the exact request was rejected.
 pub(crate) struct PhysicalModeAttempt {
+    /// Capturable physical descriptor after the attempt (unchanged when the mode was rejected).
     pub actual: DisplayDescriptor,
+    /// Whether the driver accepted the exact requested mode (width, height, refresh and DPI).
     pub exact_mode: bool,
+    /// Human-readable diagnostic included in the report entry.
     pub detail: String,
 }
 
 /// Side effects required by the platform-independent reconciliation algorithm.
 pub(crate) trait DisplayReconcileOps {
+    /// Attempts to apply `requested`'s mode to the physical output `current`.
+    ///
+    /// Returns the actual capturable descriptor even when the request is rejected; the physical
+    /// output must not be removed by this call.
     fn apply_physical_mode(
         &mut self,
         current: &DisplayDescriptor,
         requested: &ClientMonitorSpec,
     ) -> PhysicalModeAttempt;
 
+    /// Resizes the existing virtual output `current` to `requested`'s mode.
+    ///
+    /// Returns the updated descriptor when the resize command is accepted, or a diagnostic
+    /// error string when it fails (the reconciler then tries a fresh replacement).
     fn resize_virtual(
         &mut self,
         current: &DisplayDescriptor,
         requested: &ClientMonitorSpec,
     ) -> Result<DisplayDescriptor, String>;
 
+    /// Creates a new virtual output for `requested`.
+    ///
+    /// The returned descriptor has a provisional display ID until the caller re-enumerates the
+    /// OS topology. Returns a diagnostic error string when no virtual output can be created.
     fn create_virtual(
         &mut self,
         requested: &ClientMonitorSpec,
     ) -> Result<DisplayDescriptor, String>;
 
+    /// Removes an unused virtual output during the shrink phase; a missing display is a no-op.
     fn remove_virtual(&mut self, display_id: u32);
 }
 
 /// Returns the provisional capture IDs for a report, in client request order.
 ///
 /// IDs from newly written IDD commands remain provisional until the OS topology is
-/// re-enumerated. Failed entries and entries without an applied descriptor are excluded.
+/// re-enumerated. Failed entries and entries without an applied descriptor are excluded, and
+/// duplicate IDs are returned once in first-seen order.
 pub fn expected_active_display_ids(report: &DisplayMappingReport) -> Vec<u32> {
     let mut seen = BTreeSet::new();
     report
@@ -65,6 +94,14 @@ pub fn expected_active_display_ids(report: &DisplayMappingReport) -> Vec<u32> {
 /// are reserved by exact descriptor matches first, then exact mode matches, and only then
 /// by their current virtual/physical availability. No client index is interpreted as a
 /// long-lived host display ID.
+///
+/// Validation failures fail only their own screen. Existing outputs are matched in request
+/// order; a display freed by an earlier replacement may be reassigned to a later request that
+/// had no initial assignment. Matched displays are reused, resized, or physically reprogrammed;
+/// when a physical mode is rejected the reconciler tries an IDD replacement and otherwise keeps
+/// the actual physical output as a degraded result. Requests without any output try a new IDD
+/// monitor, which is reported as `Degraded` until the OS topology is re-enumerated. Finally,
+/// unused non-sandbox IDD outputs from `initial_displays` are removed.
 pub(crate) fn reconcile_displays(
     initial_displays: &[DisplayDescriptor],
     request_id: u64,
@@ -72,6 +109,7 @@ pub(crate) fn reconcile_displays(
     ops: &mut dyn DisplayReconcileOps,
 ) -> DisplayMappingReport {
     let validation = validate_requests(requested);
+    // Seamless sandbox displays are internal and never assigned to client requests.
     let mut available: Vec<DisplayDescriptor> = initial_displays
         .iter()
         .filter(|display| !display.is_seamless_sandbox)
@@ -95,6 +133,8 @@ pub(crate) fn reconcile_displays(
             continue;
         }
 
+        // Outputs freed by an earlier replacement are offered only to requests that found no
+        // available output during the initial assignment pass.
         let assignment = match assignments[request_position] {
             Some(index) => Some(index),
             None => take_released_display(&mut released_available, &available, spec).map(|index| {
@@ -126,6 +166,7 @@ pub(crate) fn reconcile_displays(
                 } else if current.is_virtual_idd {
                     let previous_id = current.display_id;
                     let outcome = reconcile_existing_virtual(ops, current, spec);
+                    // A replacement with a new display ID leaves the old virtual output free.
                     if outcome
                         .0
                         .as_ref()
@@ -135,6 +176,8 @@ pub(crate) fn reconcile_displays(
                     }
                     outcome
                 } else {
+                    // Physical rejection falls back to an IDD replacement; if that also fails,
+                    // the actual physical descriptor is kept as a degraded mapping.
                     let attempt = ops.apply_physical_mode(&current, spec);
                     available[available_index] = attempt.actual.clone();
                     if attempt.exact_mode && mode_matches(spec, &attempt.actual) {
@@ -157,6 +200,7 @@ pub(crate) fn reconcile_displays(
                         };
                         match create_virtual_with_note(ops, spec, physical_detail) {
                             Ok((created, detail)) => {
+                                // The displaced physical output is free for a later request.
                                 released_available.insert(available_index);
                                 (Some(created), detail, true)
                             }
@@ -178,6 +222,7 @@ pub(crate) fn reconcile_displays(
         if let Some(display) = &applied {
             active_host_ids.insert(display.display_id);
         }
+        // `force_degraded` marks IDD commands whose OS arrival/layout is still unverified.
         entries.push(mapping_entry(spec, applied, detail, force_degraded));
     }
 
@@ -197,6 +242,10 @@ pub(crate) fn reconcile_displays(
     }
 }
 
+/// Finds and consumes a released display for `requested`, if one is available.
+///
+/// Candidates are ranked with the same four-pass priority as `assign_existing_displays`: exact
+/// descriptor, exact mode, virtual IDD, then any. Returns the index into `available`.
 fn take_released_display(
     released: &mut BTreeSet<usize>,
     available: &[DisplayDescriptor],
@@ -219,6 +268,12 @@ fn take_released_display(
     selected
 }
 
+/// Resizes an existing virtual output or falls back to a new IDD replacement.
+///
+/// Returns `(applied, detail, force_degraded)` and always marks the result degraded because OS
+/// arrival, layout and capture binding are not re-enumerated here. When the resize command
+/// fails and creation also fails, the original capturable descriptor is kept as the applied
+/// output.
 fn reconcile_existing_virtual(
     ops: &mut dyn DisplayReconcileOps,
     current: DisplayDescriptor,
@@ -246,6 +301,11 @@ fn reconcile_existing_virtual(
     }
 }
 
+/// Creates a virtual output and appends the given context to either outcome's detail.
+///
+/// On success the detail records that the IDD create command was accepted for the requested
+/// mode and that OS arrival/layout/capture are not verified yet; on failure the string chains
+/// the original note with the creation error.
 fn create_virtual_with_note(
     ops: &mut dyn DisplayReconcileOps,
     spec: &ClientMonitorSpec,
@@ -262,6 +322,11 @@ fn create_virtual_with_note(
     }
 }
 
+/// Builds a report entry, deriving its status and appending degraded diagnostics.
+///
+/// A missing applied descriptor is `Failed`; a non-degraded descriptor that fully matches the
+/// request is `Exact`; everything else is `Degraded`. Degraded entries list requested/applied
+/// differences and always carry the OS re-enumeration note once.
 fn mapping_entry(
     spec: &ClientMonitorSpec,
     applied: Option<DisplayDescriptor>,
@@ -283,6 +348,7 @@ fn mapping_entry(
                 describe_differences(spec, actual)
             ));
         }
+        // Avoid repeating the note when a branch already appended it.
         if !detail.contains("re-enumerate OS topology") {
             detail.push_str("; ");
             detail.push_str(OS_REENUMERATION_NOTE);
@@ -298,6 +364,10 @@ fn mapping_entry(
     }
 }
 
+/// Formats the layout and mode differences between `requested` and `actual`.
+///
+/// Reports desktop position, mode (size, refresh, DPI) and primary-flag mismatches in that
+/// order; returns a generic phrase when the descriptor appears to match.
 fn describe_differences(requested: &ClientMonitorSpec, actual: &DisplayDescriptor) -> String {
     let mut differences = Vec::new();
     if requested.desktop_x != actual.desktop_x || requested.desktop_y != actual.desktop_y {
@@ -336,6 +406,7 @@ fn describe_differences(requested: &ClientMonitorSpec, actual: &DisplayDescripto
     }
 }
 
+/// Returns `true` when position, mode and primary flag all match the request.
 fn descriptor_matches(requested: &ClientMonitorSpec, actual: &DisplayDescriptor) -> bool {
     mode_matches(requested, actual)
         && requested.desktop_x == actual.desktop_x
@@ -343,6 +414,8 @@ fn descriptor_matches(requested: &ClientMonitorSpec, actual: &DisplayDescriptor)
         && requested.is_primary == actual.is_primary
 }
 
+/// Returns `true` when width, height, refresh rate and DPI scale match; position and primary
+/// are ignored.
 fn mode_matches(requested: &ClientMonitorSpec, actual: &DisplayDescriptor) -> bool {
     requested.width == actual.width
         && requested.height == actual.height
@@ -350,6 +423,11 @@ fn mode_matches(requested: &ClientMonitorSpec, actual: &DisplayDescriptor) -> bo
         && requested.dpi_scale_percent == actual.dpi_scale_percent
 }
 
+/// Reserves existing displays for valid requests in four priority passes.
+///
+/// Passes try exact descriptor match, exact mode match, virtual IDD preference, then any output.
+/// Every pass scans all requests, so an exact match reserves its output before a later fallback
+/// can consume it. Returns one optional index into `available` per request.
 fn assign_existing_displays(
     requested: &[ClientMonitorSpec],
     validation: &[Option<String>],
@@ -384,11 +462,16 @@ fn assign_existing_displays(
     assignments
 }
 
+/// Validates every request, returning a per-request error message.
+///
+/// A duplicate `display_index` fails the later duplicate while the first occurrence remains
+/// eligible; otherwise the monitor geometry and coordinates are validated.
 fn validate_requests(requested: &[ClientMonitorSpec]) -> Vec<Option<String>> {
     let mut seen_indices = BTreeSet::new();
     requested
         .iter()
         .map(|spec| {
+            // Only the first occurrence of a display_index is eligible for mapping.
             if !seen_indices.insert(spec.display_index) {
                 return Some(format!(
                     "duplicate display_index {}; only the first occurrence is eligible for mapping",
@@ -400,6 +483,10 @@ fn validate_requests(requested: &[ClientMonitorSpec]) -> Vec<Option<String>> {
         .collect()
 }
 
+/// Validates mode ranges, DPI scale and signed coordinate overflow for one monitor request.
+///
+/// Width `640..=7680`, height `480..=4320`, refresh `24..=360` Hz and DPI `100..=400`% are
+/// accepted; negative positions are valid, but the right and bottom edges must fit in `i32`.
 fn validate_geometry(spec: &ClientMonitorSpec) -> Option<String> {
     if !(640..=7680).contains(&spec.width)
         || !(480..=4320).contains(&spec.height)

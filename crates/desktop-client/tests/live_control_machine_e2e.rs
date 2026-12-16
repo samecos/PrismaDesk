@@ -1,17 +1,30 @@
-//! Live Full-System Control Machine End-to-End Verification Suite (`prismadesk-desktop`):
-//! 1. Spawns real `prismadesk-desktop.exe` host & `--controller-only` operator processes against:
-//!    - Direct-LAN forward-secret X25519 Ephemeral Handshake + ChaCha20-Poly1305 E2EE
-//!    - Self-hosted `prismadesk-serverd` Cluster (Signaling + Dual-Port STUN + Hole-Punch + Relay)
-//!    - Real RTX 5070 Ti DXGI capture -> D3D11 Dual-NV12 -> Client D3D11 GPU compute decode ->
-//!      verified non-black PPM frame output + live WASAPI audio + input injection.
-//! 2. Verifies simultaneous multi-screen streaming of every real host display at its native
-//!    resolution, monotonic A/V `capture_pts_us`, asymmetric `ClipboardPolicy` remote copy & paste
-//!    round-trip, Host Privacy Mode, and simultaneous multi-host hotkey chord broadcast.
-//! 3. Verifies the live asymmetric firewall: a malicious host that pushes `InputBatch` / `Power`
-//!    to the operator is rejected (the holder can never control the control machine).
+//! Live full-system end-to-end suite for `prismadesk-desktop` against the current desktop.
 //!
-//! NOTE: virtual (IDD) monitors are only created when the PrismaDesk IDD driver is installed, so
-//! the topology never advertises displays that cannot stream a single pixel.
+//! **Requires a real graphical desktop session and is not marked `#[ignore]`: `cargo test
+//! --workspace` runs these tests for real.** They spawn the compiled `prismadesk-desktop` binary
+//! as host/operator processes, start `prismadesk-serverd` in-process (and `HostRuntime` hosts in
+//! the multi-host test) on loopback ephemeral ports, capture and encode real displays (DXGI
+//! Desktop Duplication -> Dual-NV12), decode frames on the GPU, exercise real WASAPI loopback
+//! audio, the real clipboard, input injection (dry-run for the spawned holder; the multi-host
+//! test also sends a hotkey chord), and privacy mode. Run them only on a machine where those
+//! side effects are acceptable; a static mutex serializes the live tests because DXGI Desktop
+//! Duplication allows only one duplication per physical output.
+//!
+//! Coverage:
+//! 1. Spawns real host and `--controller-only` operator processes over direct-LAN ephemeral
+//!    X25519/ChaCha20-Poly1305 E2EE and the self-hosted cluster (signaling + dual-port STUN +
+//!    hole-punch + relay), asserting native-resolution non-black PPM output, input events and
+//!    asymmetric controller registration.
+//! 2. Verifies simultaneous multi-screen streaming of every real host display at native
+//!    resolution, nonzero A/V `capture_pts_us` timestamps, asymmetric `ClipboardPolicy` remote
+//!    copy/paste round-trip, host privacy mode, and simultaneous multi-host hotkey chord
+//!    broadcast.
+//! 3. Verifies the live asymmetric firewall: a malicious host that pushes `InputBatch`, `Power`,
+//!    `VirtualDisplay`, `SwitchViewMode` and clipboard to the operator is rejected (the holder
+//!    can never control the control machine).
+//!
+//! Virtual (IDD) monitors are only created when the PrismaDesk IDD driver is installed, so the
+//! topology never advertises displays that cannot stream a single pixel.
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -34,32 +47,47 @@ use prismadesk_proto::{
 use prismadesk_serverd::{ServerConfig, ServerDaemon};
 
 #[cfg(windows)]
+/// Windows-only helper that loops a quiet 440 Hz WAV tone through winmm so WASAPI loopback
+/// capture has real audio frames during the live tests.
 mod host_audio_probe {
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt;
     use std::path::PathBuf;
 
+    /// `PlaySoundW` flag: play asynchronously and return immediately.
     const SND_ASYNC: u32 = 0x0001;
+    /// `PlaySoundW` flag: loop the sound until stopped.
     const SND_LOOP: u32 = 0x0008;
+    /// `PlaySoundW` flag: interpret the sound pointer as a file name.
     const SND_FILENAME: u32 = 0x0002_0000;
 
+    // SAFETY: `PlaySoundW` is a documented winmm entry point linked via `#[link(name = "winmm")]`;
+    // the declaration matches its C signature (UTF-16 sound path, optional module handle, flags).
     #[link(name = "winmm")]
     unsafe extern "system" {
         fn PlaySoundW(pszSound: *const u16, hmod: *mut c_void, fdwSound: u32) -> i32;
     }
 
+    /// RAII guard that stops the looping tone and deletes its temporary WAV file on drop.
     pub struct ToneGuard {
+        /// Path of the temporary WAV file removed when the guard drops.
         path: PathBuf,
     }
 
     impl Drop for ToneGuard {
         fn drop(&mut self) {
+            // SAFETY: passing a null sound pointer stops any sound started by this process; no
+            // pointers are dereferenced.
             unsafe { PlaySoundW(std::ptr::null(), std::ptr::null_mut(), 0) };
             let _ = std::fs::remove_file(&self.path);
         }
     }
 
-    /// Plays an inaudible -72 dBFS 48kHz tone so Windows WASAPI loopback emits real audio frames.
+    /// Writes a quiet 440 Hz, 48 kHz mono WAV tone to a per-process temp file and loops it through
+    /// winmm `PlaySoundW` so Windows WASAPI loopback has real audio frames to capture.
+    ///
+    /// The tone amplitude is 8 of 32768 (about -72 dBFS), effectively inaudible. Returns `None`
+    /// if the file cannot be written or `PlaySoundW` fails to start playback.
     pub fn start() -> Option<ToneGuard> {
         let sample_rate: u32 = 48_000;
         let samples: u32 = sample_rate;
@@ -91,6 +119,9 @@ mod host_audio_probe {
             .encode_wide()
             .chain(std::iter::once(0))
             .collect();
+        // SAFETY: `wide` is a valid NUL-terminated UTF-16 buffer for the duration of the call,
+        // the module handle is null as required for `SND_FILENAME`, and the flag bits are the
+        // documented winmm constants.
         let ok = unsafe {
             PlaySoundW(
                 wide.as_ptr(),
@@ -102,6 +133,15 @@ mod host_audio_probe {
     }
 }
 
+/// Returns a loopback UDP port by binding port 0, reading the assigned port, then releasing the
+/// temporary socket.
+///
+/// The socket is dropped before returning, so callers rely on the port staying free in the short
+/// window before the child process binds it.
+///
+/// # Panics
+///
+/// Panics if the temporary socket cannot bind or report its address.
 fn pick_ephemeral_udp_port() -> u16 {
     std::net::UdpSocket::bind("127.0.0.1:0")
         .expect("bind temp port")
@@ -110,7 +150,8 @@ fn pick_ephemeral_udp_port() -> u16 {
         .port()
 }
 
-/// Kills and reaps a spawned child process on drop (including panic unwinding).
+/// Kills and reaps a spawned child process on drop, including during panic unwinding, so helper
+/// processes and their capture handles never outlive the test.
 struct ChildGuard(std::process::Child);
 
 impl Drop for ChildGuard {
@@ -120,6 +161,13 @@ impl Drop for ChildGuard {
     }
 }
 
+/// Parses a binary P6 PPM file and returns its `(width, height, non_black_pixel_count)`, counting
+/// pixels where any RGB channel is greater than 8.
+///
+/// # Panics
+///
+/// Panics if the file cannot be read, is not a binary P6 PPM, has malformed dimensions, or its
+/// pixel buffer length does not match the header.
 fn parse_ppm_header_and_nonblack(path: &PathBuf) -> (u32, u32, usize) {
     let data = std::fs::read(path).expect("read dumped PPM frame");
     assert!(data.starts_with(b"P6\n"), "expected binary P6 PPM header");
@@ -143,6 +191,25 @@ fn parse_ppm_header_and_nonblack(path: &PathBuf) -> (u32, u32, usize) {
 /// physical output, so two live tests must never run concurrently on one machine.
 static LIVE_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// Verifies the real desktop-binary flow for an asymmetric controller-only operator over direct
+/// LAN and through the self-hosted cluster, asserting decoded frames, input events and role
+/// registration.
+///
+/// The holder spawns `prismadesk-desktop --smoke-host 14` with `PRISMADESK_DRY_RUN_INPUT=1` so
+/// injected input is counted without moving the local cursor, and must register with the
+/// in-process `serverd` within eight seconds. The operator spawns `--controller-only
+/// --smoke-connect` twice: direct LAN (`lan:127.0.0.1:<direct_port>`) must report the `LanDirect`
+/// tier, send input events and dump a non-black PPM frame matching a real host display; cluster
+/// mode must dump a matching non-black frame, its viewer id (`matrix-operator-ctl`) if still
+/// online must be a `ControllerClient`, and its host-scoped id must never register online.
+/// Temporary host/operator `client.json` files use placeholder credentials and are removed at the
+/// end. A failure means process launch/config, handshake, routing, capture/GPU decode or
+/// asymmetric registration regressed.
+///
+/// # Panics
+///
+/// Panics if the holder does not register in time, a smoke process exits unsuccessfully, or either
+/// dumped PPM frame is malformed or inconsistent with the reported host displays.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn live_desktop_binary_asymmetric_controller_4k_dual_nv12_lan_and_cluster_hole_punch_relay() {
     let _serial = LIVE_TEST_LOCK.lock().await;
@@ -383,8 +450,10 @@ async fn live_desktop_binary_asymmetric_controller_4k_dual_nv12_lan_and_cluster_
     );
     assert!(cl_nonblack > 1_000);
 
-    // ASYMMETRIC SAFETY: the operator registers only as a `ControllerClient` so it can reach hosts;
-    // `serverd` must refuse to make it a ConnectRequest target (no candidate leak, no relay ticket).
+    // ASYMMETRIC SAFETY: the operator connects under its viewer id (`matrix-operator-ctl`), which
+    // may be offline already when the smoke process exits; when present it must be registered as a
+    // `ControllerClient` that can never be targeted as a host. Its host-scoped id
+    // (`matrix-operator`) must never register online.
     let operator_registered = daemon.registry().snapshot("matrix-operator-ctl");
     if let Some(snap) = operator_registered {
         assert_eq!(
@@ -402,6 +471,17 @@ async fn live_desktop_binary_asymmetric_controller_4k_dual_nv12_lan_and_cluster_
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
 
+/// Verifies simultaneous multi-host control from one operator: two in-process `HostRuntime` hosts
+/// register, and two cluster sessions exercise live video/audio on Holder Alpha, explicit-pull
+/// clipboard exchange on both hosts, a broadcast hotkey chord and privacy mode on Holder Alpha.
+///
+/// Holder Alpha must deliver live video tracks, at least three WASAPI audio packets and nonzero
+/// `capture_pts_us` timestamps, acknowledge privacy mode and round-trip the clipboard; Holder Beta
+/// only needs to complete authentication, video-track configuration (`track_config(1)`) and the
+/// clipboard round-trip because DXGI Desktop Duplication allows only one duplication per physical
+/// output on one machine. Privacy mode is disabled before asserting so the screen does not linger
+/// blank. A failure means multi-host broadcast, clipboard policy, privacy mode, A/V timestamps or
+/// track negotiation regressed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn live_multiscreen_native_resolution_audio_pts_clipboard_privacy_and_simultaneous_broadcast() {
     let _serial = LIVE_TEST_LOCK.lock().await;
@@ -663,6 +743,7 @@ async fn live_multiscreen_native_resolution_audio_pts_clipboard_privacy_and_simu
         sess.send_clipboard(ClipboardPayload::PlainText(secret_clip.clone()))
             .expect("broadcast clipboard push");
     }
+    // Give the hosts time to receive both clipboard pushes before requesting the pull.
     tokio::time::sleep(Duration::from_millis(120)).await;
 
     // Pull remote clipboard back from BOTH hosts using one-shot asymmetric pull permit:
@@ -817,9 +898,18 @@ async fn live_multiscreen_native_resolution_audio_pts_clipboard_privacy_and_simu
     h2_task.abort();
 }
 
-/// LIVE ASYMMETRIC FIREWALL PROOF: a malicious "holder" that completes the forward-secret LAN
-/// handshake and then pushes `InputBatch`, `Power`, `VirtualDisplay`, `SwitchViewMode` and an
-/// unsolicited clipboard payload at the operator must be rejected by the client session firewall.
+/// Verifies that an operator session rejects reverse control commands from a malicious holder.
+///
+/// A fake UDP host completes the host side of the ephemeral X25519 handshake, sends an accepting
+/// `AuthResult`, then pushes `InputBatch`, `Power`, `VirtualDisplay`, `SwitchViewMode` and an
+/// unsolicited clipboard write. With `ClipboardPolicy::ClientToHostOnly`, the client must count at
+/// least four rejected reverse commands and never emit a `ClipboardReceived` UI event. A failure
+/// means a host can control the operator or write to the operator's clipboard.
+///
+/// # Panics
+///
+/// Panics if the client cannot establish the LAN session against the fake host, which would mean
+/// the firewall path was not actually exercised.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn live_malicious_host_reverse_control_is_rejected_by_asymmetric_firewall() {
     let _serial = LIVE_TEST_LOCK.lock().await;
@@ -854,7 +944,8 @@ async fn live_malicious_host_reverse_control_is_rejected_by_asymmetric_firewall(
                 0,
             ));
             transport.set_direct_peer(client_addr, prismadesk_proto::TransportTier::LanDirect);
-            // Authenticate the operator (so the session is fully established), then attack.
+            // The password proof is computed but not checked by this fake host; sending an
+            // accepting `AuthResult` is enough for the client to treat the session as established.
             let proof = prismadesk_client_core::ClientSession::hash_password_proof(
                 &password,
                 session_id,
@@ -868,6 +959,8 @@ async fn live_malicious_host_reverse_control_is_rejected_by_asymmetric_firewall(
                 })
                 .await;
             let _ = proof;
+            // Space the reverse commands out and pause at the end so the client demux has time to
+            // process every datagram before the test reads its counters.
             for msg in [
                 prismadesk_proto::ControlMessage::InputBatch(vec![
                     prismadesk_proto::InputEvent::KeyboardKey {
@@ -941,6 +1034,8 @@ async fn live_malicious_host_reverse_control_is_rejected_by_asymmetric_firewall(
 
     // Push-Only policy: the host must never be able to write the operator clipboard.
     session.set_clipboard_policy(ClipboardPolicy::ClientToHostOnly);
+    // Send an `Authenticate` proof for the established session; the fake host ignores it and
+    // proceeds with its reverse control attempts.
     let _ = session.send_control(prismadesk_proto::ControlMessage::Authenticate {
         device_id: "operator-firewall-test".into(),
         password_proof_sha256: ClientSession::hash_password_proof(
@@ -952,6 +1047,7 @@ async fn live_malicious_host_reverse_control_is_rejected_by_asymmetric_firewall(
         },
     });
 
+    // Wait for the client demux loop to process the attacker's reverse commands before asserting.
     let deadline = Instant::now() + Duration::from_secs(4);
     while Instant::now() < deadline {
         if session.rejected_reverse_command_count() >= 4 {

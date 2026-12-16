@@ -1,11 +1,26 @@
+//! Display-topology reconciliation messages for mapping client displays onto a host.
+//!
+//! A controller that sees the [`DISPLAY_RECONCILE_CAPABILITY_SUFFIX`] capability on
+//! `AuthResult.host_gpu_name` may send `VirtualDisplayCommand::ReconcileClientDisplays` with one
+//! [`ClientMonitorSpec`] per client screen. The host reports per-display outcomes in
+//! [`DisplayMappingReport`]; older hosts without the capability continue to receive the legacy
+//! `MatchClientDisplays` command. These types are serialized with bincode inside control messages,
+//! so field order and enum variant order are part of the wire contract.
+
 use serde::{Deserialize, Serialize};
 
 use crate::video::DisplayDescriptor;
 
-/// Capability suffix carried by the existing AuthResult.host_gpu_name field. Older hosts omit it,
-/// so a new client can fall back to MatchClientDisplays without sending an unknown enum variant.
+/// Capability suffix carried by the existing `AuthResult.host_gpu_name` field.
+///
+/// Older hosts omit it, so a new client can fall back to `MatchClientDisplays` without sending an
+/// unknown enum variant. The exact suffix is `" + DisplayReconcileV1"`.
 pub const DISPLAY_RECONCILE_CAPABILITY_SUFFIX: &str = " + DisplayReconcileV1";
 
+/// Appends [`DISPLAY_RECONCILE_CAPABILITY_SUFFIX`] to `gpu_name` to advertise reconciliation
+/// support.
+///
+/// Returns a newly allocated capability-tagged string suitable for `AuthResult.host_gpu_name`.
 pub fn with_display_reconcile_capability(gpu_name: &str) -> String {
     format!("{gpu_name}{DISPLAY_RECONCILE_CAPABILITY_SUFFIX}")
 }
@@ -17,13 +32,21 @@ pub fn with_display_reconcile_capability(gpu_name: &str) -> String {
 /// no fixed monitor-count or resolution ceiling: it is not limited to four screens or 4K.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientMonitorSpec {
+    /// Client display index identifying this requested monitor.
     pub display_index: u32,
+    /// Horizontal desktop position in signed virtual-desktop coordinates.
     pub desktop_x: i32,
+    /// Vertical desktop position in signed virtual-desktop coordinates.
     pub desktop_y: i32,
+    /// Requested display width in pixels.
     pub width: u32,
+    /// Requested display height in pixels.
     pub height: u32,
+    /// Requested refresh rate in hertz.
     pub refresh_hz: u16,
+    /// Requested DPI scaling percentage (100 = 100%).
     pub dpi_scale_percent: u16,
+    /// Whether this display should be the primary display.
     pub is_primary: bool,
 }
 
@@ -41,10 +64,13 @@ pub enum DisplayMappingStatus {
 /// Reconciliation outcome for one requested monitor.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DisplayMappingEntry {
+    /// Client display index this outcome corresponds to.
     pub display_index: u32,
+    /// The original requested specification.
     pub requested: ClientMonitorSpec,
-    /// The actual host descriptor when available; normally None for a failed mapping.
+    /// The actual host descriptor when available; normally `None` for a failed mapping.
     pub applied: Option<DisplayDescriptor>,
+    /// Per-display mapping status.
     pub status: DisplayMappingStatus,
     /// Human-readable capability, driver, or platform diagnostic for this display.
     pub detail: String,
@@ -57,13 +83,18 @@ pub struct DisplayMappingEntry {
 /// the request or imposing a protocol-level four-display/4K limit.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DisplayMappingReport {
+    /// Request identifier echoed from the `ReconcileClientDisplays` command.
     pub request_id: u64,
+    /// Per-monitor reconciliation outcomes, one per requested display.
     pub entries: Vec<DisplayMappingEntry>,
 }
 
 impl DisplayMappingReport {
-    /// Builds a failure reply when reconciliation cannot be executed at all. Keeping the request
-    /// ID lets the controller distinguish an execution failure from a lost response.
+    /// Builds a failure reply when reconciliation cannot be executed at all.
+    ///
+    /// Every requested monitor is returned with status [`DisplayMappingStatus::Failed`], no applied
+    /// descriptor, and the same `detail`. Keeping the request ID lets the controller distinguish an
+    /// execution failure from a lost response.
     pub fn failed(
         request_id: u64,
         requested: &[ClientMonitorSpec],
@@ -96,6 +127,10 @@ mod tests {
     };
     use std::fmt::Debug;
 
+    /// Bincode baseline for `VirtualDisplayCommand::MatchClientDisplays` with two displays.
+    ///
+    /// The leading `5` is the variant discriminant; the test guards the legacy encoding against
+    /// variant reordering or field-layout changes.
     const LEGACY_MATCH_CLIENT_DISPLAYS_BINCODE: &[u8] = &[
         5, 2, 0, 251, 128, 7, 251, 56, 4, 60, 100, 1, 251, 0, 15, 251, 112, 8, 144, 150, 1,
     ];

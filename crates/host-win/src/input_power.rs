@@ -1,6 +1,22 @@
-//! High-precision Win32 `SendInput` input injection (Virtual Desktop absolute/relative mouse,
-//! smooth scroll, hardware scancodes, and `KEYEVENTF_UNICODE` IME text) and Session 0 / Host
-//! Power Management (`Shutdown`, `Reboot`, `Sleep`, `Hibernate`, `LockWorkstation`, `SendCtrlAltDel`).
+//! Win32 `SendInput` input injection and host power management.
+//!
+//! [`Win32InputInjector`] translates protocol `InputEvent` values into Win32 `SendInput` calls:
+//! absolute mouse moves are resolved through [`SurfaceCoordinateMapper`] into the virtual desktop
+//! box, relative moves and wheel deltas are passed through, keyboard events carry hardware
+//! scancodes and virtual-key codes (the scancode is preferred when non-zero), and `UnicodeText`
+//! is injected with `KEYEVENTF_UNICODE` for IME input. Every injected event is stamped with
+//! `PRISMA_INJECTED_MAGIC` in `dwExtraInfo` so the privacy curtain's low-level hooks pass remote
+//! input through while blocking local physical devices.
+//!
+//! An `InputBatch` is dispatched as a single atomic `SendInput` call so multi-key chords are not
+//! interleaved by the OS scheduler. The injector tracks held keys and buttons and releases them on
+//! `ReleaseAllKeys` or `Drop` to avoid stuck modifiers. On Windows each injection first switches
+//! the calling thread to the active input desktop, which lets a Session 0 service inject into the
+//! lock/login screen and UAC prompts. On non-Windows targets injection only updates counters.
+//!
+//! [`PowerManager`] executes `HostPowerCommand` values on Windows: shutdown and reboot enable
+//! `SeShutdownPrivilege`, sleep and hibernate call `SetSuspendState`, and `SendCtrlAltDel` calls
+//! `sas.dll!SendSAS(0)`, which is only effective from a Session 0 service.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -13,25 +29,41 @@ use tracing::{debug, info};
 
 use crate::privacy_curtain::PRISMA_INJECTED_MAGIC;
 
+/// Errors returned by input injection and host power commands.
 #[derive(Debug, Error)]
 pub enum InputPowerError {
+    /// `SendInput` failed (formatted detail inside), for example due to UIPI or a non-elevated
+    /// session.
     #[error("Win32 SendInput failed: {0}")]
     InputFailed(String),
+    /// A host power command failed.
+    ///
+    /// `command` names the failed command or Win32 API step, and `reason` carries the OS error
+    /// text.
     #[error("power command '{command}' failed: {reason}")]
     PowerCommandFailed { command: String, reason: String },
 }
 
 /// Virtual desktop bounding box spanning all active physical & virtual displays.
+///
+/// Coordinates are in virtual-screen pixels; `left` and `top` can be negative for monitors placed
+/// left of or above the primary monitor, and `width`/`height` cover the union of all displays.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VirtualDesktopBounds {
+    /// Left edge of the bounding box in virtual-screen pixels.
     pub left: i32,
+    /// Top edge of the bounding box in virtual-screen pixels.
     pub top: i32,
+    /// Total width of the bounding box in pixels.
     pub width: u32,
+    /// Total height of the bounding box in pixels.
     pub height: u32,
 }
 
 impl Default for VirtualDesktopBounds {
     fn default() -> Self {
+        // Fallback 3840x2160 layout at the origin used until `update_from_topology` supplies a real
+        // display topology.
         Self {
             left: 0,
             top: 0,
@@ -43,8 +75,12 @@ impl Default for VirtualDesktopBounds {
 
 /// Maps normalized `[0.0, 1.0]` pointer coordinates on a display or seamless window surface
 /// into Win32 `0..=65535` `MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK` coordinates.
+///
+/// Input events refer to surfaces by `surface_id`: display surfaces are refreshed from the
+/// current [`DisplayTopology`], while seamless window surfaces follow window lifetime.
 #[derive(Debug, Default, Clone)]
 pub struct SurfaceCoordinateMapper {
+    /// Bounding box of all current display surfaces, used to normalize absolute coordinates.
     pub virtual_desktop: VirtualDesktopBounds,
     /// Display surfaces are replaced atomically whenever the OS topology generation changes.
     display_surfaces: BTreeMap<u64, WindowBounds>,
@@ -53,6 +89,11 @@ pub struct SurfaceCoordinateMapper {
 }
 
 impl SurfaceCoordinateMapper {
+    /// Replaces all display surfaces from `topology` and recomputes `virtual_desktop`.
+    ///
+    /// Display surfaces are keyed by `display_id`; seamless window surfaces are left untouched.
+    /// An empty display list clears the display surfaces and returns without changing
+    /// `virtual_desktop`.
     pub fn update_from_topology(&mut self, topology: &DisplayTopology) {
         self.display_surfaces.clear();
         if topology.displays.is_empty() {
@@ -87,16 +128,24 @@ impl SurfaceCoordinateMapper {
         };
     }
 
+    /// Registers or updates the bounds of a seamless window surface keyed by `window_id`.
     pub fn register_seamless_window(&mut self, meta: &SeamlessWindowMetadata) {
         self.surfaces.insert(meta.window_id, meta.bounds);
     }
 
+    /// Removes a seamless window surface; display surfaces are not affected.
     pub fn remove_surface(&mut self, surface_id: u64) {
         self.surfaces.remove(&surface_id);
     }
 
     /// Converts normalized `[0.0, 1.0]` coordinates on `surface_id` into Win32 virtual-desktop
     /// normalized `[0, 65535]` coordinates for `MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK`.
+    ///
+    /// Coordinates are clamped to `[0.0, 1.0]`, mapped across the surface's `0..=width-1` and
+    /// `0..=height-1` pixel extents, then scaled against the virtual desktop box and rounded.
+    /// Seamless window surfaces take precedence over display surfaces with the same id. Returns
+    /// `None` when `surface_id` is neither a registered seamless window nor a current display, so
+    /// input for a removed surface is never redirected to the whole desktop.
     pub fn map_to_win32_virtual_desktop(
         &self,
         surface_id: u64,
@@ -204,14 +253,21 @@ mod surface_coordinate_tests {
     }
 }
 
+/// Batch of held inputs to release: keys as `(scancode, vk_code, is_extended)` then buttons.
 type ReleasedHeldBatch = (Vec<(u16, u16, bool)>, Vec<MouseButton>);
 
+/// `MouseButton` with a fixed ordering so held buttons release deterministically from a `BTreeSet`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum OrderedMouseButton {
+    /// Left mouse button.
     Left = 0,
+    /// Right mouse button.
     Right = 1,
+    /// Middle mouse button.
     Middle = 2,
+    /// Back (XBUTTON1) mouse button.
     Back = 3,
+    /// Forward (XBUTTON2) mouse button.
     Forward = 4,
 }
 
@@ -243,14 +299,22 @@ impl From<OrderedMouseButton> for MouseButton {
 ///
 /// Tracks every depressed keyboard key `(scancode, vk_code, is_extended)` and mouse button so
 /// `InputEvent::ReleaseAllKeys`, `release_all_held()`, and `Drop` unconditionally release stuck
-/// modifiers/buttons if a session disconnects mid-press.
+/// modifiers/buttons if a session disconnects mid-press. Not internally synchronized; use from one
+/// thread at a time.
 pub struct Win32InputInjector {
+    /// Maps protocol surface-relative coordinates to Win32 virtual-desktop coordinates.
     mapper: SurfaceCoordinateMapper,
+    /// When true, events are recorded in `last_events` instead of being injected.
     dry_run: bool,
+    /// Cumulative count of `InputEvent` values processed.
     injected_count: u64,
+    /// Count of atomic dispatch calls (real or simulated `InputBatch` sends).
     atomic_send_calls: u64,
+    /// Ring buffer of the latest dry-run events, oldest first, capped at 128 entries.
     last_events: Vec<InputEvent>,
+    /// Currently depressed keys as `(scancode, vk_code, is_extended)`.
     held_keys: BTreeSet<(u16, u16, bool)>,
+    /// Currently depressed mouse buttons, including touch/stylus left-button synthesis.
     held_buttons: BTreeSet<OrderedMouseButton>,
 }
 
@@ -261,6 +325,7 @@ impl Default for Win32InputInjector {
 }
 
 impl Win32InputInjector {
+    /// Creates an injector with default coordinate bounds; `dry_run` is on for non-Windows targets.
     pub fn new() -> Self {
         Self {
             mapper: SurfaceCoordinateMapper::default(),
@@ -273,28 +338,39 @@ impl Win32InputInjector {
         }
     }
 
+    /// Sets the `dry_run` flag directly and returns the updated injector.
+    ///
+    /// Unlike the clipboard manager this does not force dry-run on non-Windows targets; those
+    /// targets only count events in `inject_batch` regardless of the flag.
     pub fn with_dry_run(mut self, dry_run: bool) -> Self {
         self.dry_run = dry_run;
         self
     }
 
+    /// Returns whether input events are recorded in memory instead of injected.
     pub fn is_dry_run(&self) -> bool {
         self.dry_run
     }
 
+    /// Returns mutable access to the coordinate mapper used to refresh topology and window bounds.
     pub fn mapper_mut(&mut self) -> &mut SurfaceCoordinateMapper {
         &mut self.mapper
     }
 
+    /// Returns the cumulative number of input events processed by `inject_batch` or `inject_event`.
     pub fn injected_count(&self) -> u64 {
         self.injected_count
     }
 
     /// Number of atomic Win32 `SendInput` syscalls issued (1 per non-empty `InputBatch`).
+    ///
+    /// In `dry_run` mode each non-empty `inject_batch` increments this once as well, while
+    /// `release_all_held` does not increment it.
     pub fn atomic_send_calls(&self) -> u64 {
         self.atomic_send_calls
     }
 
+    /// Returns the events recorded in `dry_run` mode, oldest first, capped at the latest 128.
     pub fn last_events(&self) -> &[InputEvent] {
         &self.last_events
     }
@@ -313,6 +389,7 @@ impl Win32InputInjector {
             .collect()
     }
 
+    /// Appends `event` to the dry-run record, dropping the oldest entry beyond 128 events.
     fn record_dry_run_event(&mut self, event: &InputEvent) {
         if self.last_events.len() >= 128 {
             self.last_events.remove(0);
@@ -322,6 +399,11 @@ impl Win32InputInjector {
 
     /// Updates `held_keys` / `held_buttons` for `event`. When `event` is `InputEvent::ReleaseAllKeys`,
     /// drains and returns `(released_keys, released_buttons)` in deterministic release order.
+    ///
+    /// Releasing a key removes the exact `(scancode, vk_code, is_extended)` tuple, then also drops
+    /// entries matching only the non-zero scancode (or the vk code and extended flag when the
+    /// scancode is 0) so slightly mismatched key-up events cannot leave a key held. Touch and
+    /// stylus contact mirror the left mouse button.
     fn update_held_tracker(&mut self, event: &InputEvent) -> Option<ReleasedHeldBatch> {
         match event {
             InputEvent::KeyboardKey {
@@ -371,6 +453,7 @@ impl Win32InputInjector {
         }
     }
 
+    /// Empties the held sets and returns the keys in reverse order followed by all buttons.
     fn drain_held_sets(&mut self) -> ReleasedHeldBatch {
         let buttons: Vec<MouseButton> = std::mem::take(&mut self.held_buttons)
             .into_iter()
@@ -386,6 +469,10 @@ impl Win32InputInjector {
 
     /// Synthesizes and injects `KEYUP` and mouse-button-up events for every currently depressed
     /// key and mouse button in one atomic `SendInput` call. Returns total items released.
+    ///
+    /// On Windows the thread is first synchronized to the active input desktop. In `dry_run`
+    /// mode synthetic release events are appended to the dry-run record instead. The held sets are
+    /// drained before dispatching, so a dispatch error does not release them a second time.
     pub fn release_all_held(&mut self) -> Result<usize, InputPowerError> {
         let (keys, buttons) = self.drain_held_sets();
         let released_total = keys.len() + buttons.len();
@@ -427,6 +514,12 @@ impl Win32InputInjector {
 
     /// Coalesces an entire `InputBatch` into a **single atomic Win32 `SendInput` call** so
     /// multi-key remote hotkey chords execute atomically without OS scheduler interleaving.
+    ///
+    /// Events are processed in order; `InputEvent::ReleaseAllKeys` expands into releases for all
+    /// held keys and buttons and adds no input of its own. Returns the number of events consumed,
+    /// not the number of Win32 `INPUT` structs. On Windows the thread is synchronized to the active
+    /// input desktop before dispatch, and `InputPowerError::InputFailed` is returned when
+    /// `SendInput` reports zero events sent. On non-Windows targets only counters are updated.
     pub fn inject_batch(&mut self, events: &[InputEvent]) -> Result<usize, InputPowerError> {
         if events.is_empty() {
             return Ok(0);
@@ -486,6 +579,7 @@ impl Win32InputInjector {
         }
     }
 
+    /// Injects a single event through `inject_batch`.
     pub fn inject_event(&mut self, event: &InputEvent) -> Result<(), InputPowerError> {
         let _ = self.inject_batch(std::slice::from_ref(event))?;
         Ok(())
@@ -494,6 +588,8 @@ impl Win32InputInjector {
 
 impl Drop for Win32InputInjector {
     fn drop(&mut self) {
+        // Best-effort failsafe: release any still-held keys/buttons so a dropped session cannot
+        // leave modifiers or mouse buttons stuck on the host.
         if !self.dry_run && (!self.held_keys.is_empty() || !self.held_buttons.is_empty()) {
             let _ = self.release_all_held();
         } else {
@@ -504,8 +600,14 @@ impl Drop for Win32InputInjector {
 }
 
 /// Session 0 / Host Power Manager executing `HostPowerCommand` safely.
+///
+/// In `dry_run` mode (forced on non-Windows targets) commands are only logged and recorded. On
+/// Windows the backend performs the requested shutdown, reboot, sleep, hibernate, lock, or SAS
+/// action; `SendCtrlAltDel` only works when the host runs as a Session 0 service.
 pub struct PowerManager {
+    /// When true, commands are recorded without touching the OS.
     dry_run: bool,
+    /// Every command passed to `execute`, in call order (including dry-run and failed attempts).
     executed_commands: Vec<HostPowerCommand>,
 }
 
@@ -516,6 +618,7 @@ impl Default for PowerManager {
 }
 
 impl PowerManager {
+    /// Creates a power manager; `dry_run` is forced on for non-Windows targets.
     pub fn new(dry_run: bool) -> Self {
         Self {
             dry_run: dry_run || !cfg!(windows),
@@ -523,10 +626,15 @@ impl PowerManager {
         }
     }
 
+    /// Returns all power commands attempted so far, in call order.
     pub fn executed_commands(&self) -> &[HostPowerCommand] {
         &self.executed_commands
     }
 
+    /// Records and executes `cmd`, returning an error if the Win32 power call fails.
+    ///
+    /// The command is recorded before execution, so failed and dry-run attempts are included.
+    /// In `dry_run` mode the call returns `Ok(())` without touching the OS.
     pub fn execute(&mut self, cmd: HostPowerCommand) -> Result<(), InputPowerError> {
         info!(command = ?cmd, dry_run = self.dry_run, "executing host power command");
         self.executed_commands.push(cmd.clone());
@@ -544,6 +652,9 @@ impl PowerManager {
 }
 
 /// Helper converting scroll delta into Win32 `WHEEL_DELTA` (120 units per notch).
+///
+/// Multiplies `delta` by 120 for notch-based scrolling, or by 3 when `is_pixel_precise` is true,
+/// rounding to the nearest integer. Tiny deltas can round to zero; callers skip zero inputs.
 pub fn wheel_delta_to_win32(delta: f32, is_pixel_precise: bool) -> i32 {
     if is_pixel_precise {
         (delta * 3.0).round() as i32
@@ -553,6 +664,9 @@ pub fn wheel_delta_to_win32(delta: f32, is_pixel_precise: bool) -> i32 {
 }
 
 /// Maps `MouseButton` + `pressed` to Win32 `(mouse_flags, mouse_data)`.
+///
+/// X buttons (`Back`, `Forward`) use `MOUSEEVENTF_XDOWN`/`MOUSEEVENTF_XUP` with `XBUTTON1` or
+/// `XBUTTON2` in `mouse_data`; the other buttons pass `0`.
 pub fn mouse_button_to_win32_flags(button: MouseButton, pressed: bool) -> (u32, u32) {
     match (button, pressed) {
         (MouseButton::Left, true) => (0x0002, 0), // MOUSEEVENTF_LEFTDOWN
@@ -569,6 +683,8 @@ pub fn mouse_button_to_win32_flags(button: MouseButton, pressed: bool) -> (u32, 
 }
 
 /// Maps `TouchPhase` to whether primary pointer contact is down or up for fallback synthesis.
+///
+/// Returns `Some(true)` for `Down`, `Some(false)` for `Up` and `Cancel`, and `None` for `Move`.
 pub fn touch_phase_mouse_transition(phase: TouchPhase) -> Option<bool> {
     match phase {
         TouchPhase::Down => Some(true),
@@ -579,6 +695,9 @@ pub fn touch_phase_mouse_transition(phase: TouchPhase) -> Option<bool> {
 
 #[cfg(windows)]
 pub mod windows_input {
+    //! Windows-only `SendInput` construction helpers and the `user32` input-desktop FFI used by
+    //! [`super::Win32InputInjector`].
+
     use prismadesk_proto::{InputEvent, MouseButton};
     use std::ffi::c_void;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -594,19 +713,31 @@ pub mod windows_input {
         mouse_button_to_win32_flags, touch_phase_mouse_transition, wheel_delta_to_win32,
     };
 
+    // SAFETY: The declared signatures mirror the `user32.dll` exports and are only called inside
+    // `unsafe` blocks with handles checked for null and closed on every path.
     #[link(name = "user32")]
     unsafe extern "system" {
+        /// Opens the desktop currently receiving user input, or returns a null handle.
         fn OpenInputDesktop(flags: u32, inherit: i32, desired_access: u32) -> *mut c_void;
+        /// Assigns `desktop` as the calling thread's desktop; returns non-zero on success.
         fn SetThreadDesktop(desktop: *mut c_void) -> i32;
+        /// Closes a desktop handle opened by `OpenInputDesktop`; returns non-zero on success.
         fn CloseDesktop(desktop: *mut c_void) -> i32;
     }
 
     /// Switches the calling thread to the currently active input desktop (`WinSta0\Default` or
     /// `WinSta0\Winlogon`) so `SendInput` works on Lock/Login screens and UAC prompts when running
     /// under `PrismaDeskService` (`SYSTEM`).
+    ///
+    /// Best effort: failures are ignored and the thread stays on its current desktop. Must be
+    /// called
+    /// on the same thread that will call `SendInput`; the opened desktop handle is closed right
+    /// after `SetThreadDesktop`, which keeps the desktop assignment valid.
     pub fn sync_thread_to_input_desktop() {
         const GENERIC_ALL: u32 = 0x1000_0000;
         const DESKTOP_SWITCHDESKTOP: u32 = 0x0100;
+        // SAFETY: `desk` is checked for null before use and closed after `SetThreadDesktop`; no
+        // pointer outlives the block.
         unsafe {
             let desk = OpenInputDesktop(0, 0, GENERIC_ALL | DESKTOP_SWITCHDESKTOP);
             if !desk.is_null() {
@@ -616,6 +747,10 @@ pub mod windows_input {
         }
     }
 
+    /// Builds a Win32 mouse `INPUT` stamped with [`PRISMA_INJECTED_MAGIC`] in `dwExtraInfo`.
+    ///
+    /// `dx`/`dy` are absolute virtual-desktop coordinates when `MOUSEEVENTF_ABSOLUTE` is set, or
+    /// relative movement otherwise; `mouse_data` carries wheel deltas or X-button ids.
     pub fn make_mouse_input(dx: i32, dy: i32, mouse_data: u32, flags: MOUSE_EVENT_FLAGS) -> INPUT {
         INPUT {
             r#type: INPUT_MOUSE,
@@ -632,6 +767,9 @@ pub mod windows_input {
         }
     }
 
+    /// Builds a Win32 keyboard `INPUT` stamped with [`PRISMA_INJECTED_MAGIC`] in `dwExtraInfo`.
+    ///
+    /// The injector sets either `wVk` or `wScan` (with `KEYEVENTF_SCANCODE`); `time` is left at 0.
     pub fn make_keybd_input(vk: u16, scan: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
         INPUT {
             r#type: INPUT_KEYBOARD,
@@ -647,6 +785,10 @@ pub mod windows_input {
         }
     }
 
+    /// Appends mouse-button-up inputs for `buttons`, then key-up inputs for `keys`.
+    ///
+    /// A key with a non-zero `scancode` is released by scancode (`KEYEVENTF_SCANCODE`, `wVk` 0);
+    /// otherwise its virtual-key code is used. `is_extended` adds `KEYEVENTF_EXTENDEDKEY`.
     pub fn append_release_inputs(
         keys: &[(u16, u16, bool)],
         buttons: &[MouseButton],
@@ -669,6 +811,13 @@ pub mod windows_input {
         }
     }
 
+    /// Translates one `InputEvent` into Win32 `INPUT` structs appended to `inputs`.
+    ///
+    /// Absolute mouse moves and touch/stylus contacts resolve their surface through `mapper` and
+    /// add nothing when the surface is unknown. Relative moves pass `dx`/`dy` straight through,
+    /// wheel deltas are converted with `wheel_delta_to_win32` and skipped when they round to zero,
+    /// and `UnicodeText` emits a down/up pair per UTF-16 code unit with `KEYEVENTF_UNICODE`.
+    /// `ReleaseAllKeys` adds nothing; it is expanded by `Win32InputInjector`.
     pub fn append_event_inputs(
         mapper: &SurfaceCoordinateMapper,
         event: &InputEvent,
@@ -787,10 +936,16 @@ pub mod windows_input {
         }
     }
 
+    /// Submits all `inputs` in a single `SendInput` call so a chord is inserted atomically.
+    ///
+    /// Returns `Ok(())` for an empty slice. Only a zero return value is treated as failure, which
+    /// yields [`InputPowerError::InputFailed`] with a note about UIPI or a non-elevated session.
     pub fn dispatch_atomic_inputs(inputs: &[INPUT]) -> Result<(), InputPowerError> {
         if inputs.is_empty() {
             return Ok(());
         }
+        // SAFETY: `inputs` is a valid slice of initialized `INPUT` structs and the element size
+        // passed to `SendInput` is `size_of::<INPUT>()`.
         let sent = unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32) };
         if sent == 0 {
             return Err(InputPowerError::InputFailed(
@@ -802,6 +957,9 @@ pub mod windows_input {
 
     /// Inspects `dwExtraInfo` on every Win32 `INPUT` struct built for `events` (for unit testing
     /// `PRISMA_INJECTED_MAGIC` stamping without dispatching hardware events).
+    ///
+    /// Only `append_event_inputs` output is inspected (no synthetic release inputs), and the active
+    /// branch of the `INPUT` union is chosen from `type` before reading `dwExtraInfo`.
     pub fn inspect_batch_extra_infos(
         mapper: &SurfaceCoordinateMapper,
         events: &[InputEvent],
@@ -812,6 +970,8 @@ pub mod windows_input {
         }
         inputs
             .into_iter()
+            // SAFETY: `make_mouse_input`/`make_keybd_input` initialized the union member that
+            // matches `inp.r#type`, so reading its `dwExtraInfo` field is valid.
             .map(|inp| unsafe {
                 if inp.r#type == INPUT_MOUSE {
                     inp.Anonymous.mi.dwExtraInfo
@@ -825,6 +985,9 @@ pub mod windows_input {
 
 #[cfg(windows)]
 mod windows_power {
+    //! Windows-only implementation of [`super::PowerManager`] commands through Win32 power,
+    //! shutdown, and SAS APIs.
+
     use libloading::Library;
     use prismadesk_proto::HostPowerCommand;
     use windows::Win32::Foundation::{CloseHandle, HANDLE, LUID};
@@ -844,7 +1007,14 @@ mod windows_power {
 
     use super::InputPowerError;
 
+    /// Enables `SeShutdownPrivilege` on the current process token, returning an error if the token
+    /// cannot be opened, the privilege LUID cannot be looked up, or `AdjustTokenPrivileges` fails.
+    ///
+    /// The token handle is closed on every path after a successful open.
     fn enable_shutdown_privilege() -> Result<(), InputPowerError> {
+        // SAFETY: The token handle and LUID are stack-local; the token is closed on every path
+        // after
+        // `OpenProcessToken` succeeds, and `AdjustTokenPrivileges` receives a valid stack buffer.
         unsafe {
             let mut token = HANDLE::default();
             OpenProcessToken(
@@ -884,6 +1054,14 @@ mod windows_power {
         Ok(())
     }
 
+    /// Executes one `HostPowerCommand` through the corresponding Win32 API.
+    ///
+    /// `Shutdown` and `Reboot` best-effort enable `SeShutdownPrivilege` (logging a warning on
+    /// failure) and call `InitiateSystemShutdownExW` with a PrismaDesk message and the requested
+    /// force flag; `Sleep`/`Hibernate` call `SetSuspendState(0)`/`SetSuspendState(1)` and fail on
+    /// a zero return; `LockWorkstation` calls `LockWorkStation`. `SendCtrlAltDel` loads `sas.dll`
+    /// and calls `SendSAS(FALSE)`, which Windows only honors for a process running as a Session 0
+    /// service. Errors are reported as [`InputPowerError::PowerCommandFailed`].
     pub fn execute_power_command(cmd: HostPowerCommand) -> Result<(), InputPowerError> {
         match cmd {
             HostPowerCommand::Shutdown { force, delay_secs } => {
@@ -894,6 +1072,8 @@ mod windows_power {
                     .encode_utf16()
                     .chain(std::iter::once(0))
                     .collect();
+                // SAFETY: `msg` is a NUL-terminated UTF-16 buffer alive for the call and the
+                // remaining arguments are plain flags; the shutdown privilege was requested above.
                 unsafe {
                     InitiateSystemShutdownExW(
                         PWSTR::null(),
@@ -917,6 +1097,8 @@ mod windows_power {
                     .encode_utf16()
                     .chain(std::iter::once(0))
                     .collect();
+                // SAFETY: `msg` is a NUL-terminated UTF-16 buffer alive for the call and the
+                // remaining arguments are plain flags; the shutdown privilege was requested above.
                 unsafe {
                     InitiateSystemShutdownExW(
                         PWSTR::null(),
@@ -933,6 +1115,7 @@ mod windows_power {
                 })
             }
             HostPowerCommand::Sleep => {
+                // SAFETY: `SetSuspendState` takes three integer flags and no pointers.
                 let ok = unsafe { SetSuspendState(0, 0, 0) };
                 if ok == 0 {
                     return Err(InputPowerError::PowerCommandFailed {
@@ -943,6 +1126,7 @@ mod windows_power {
                 Ok(())
             }
             HostPowerCommand::Hibernate => {
+                // SAFETY: `SetSuspendState` takes three integer flags and no pointers.
                 let ok = unsafe { SetSuspendState(1, 0, 0) };
                 if ok == 0 {
                     return Err(InputPowerError::PowerCommandFailed {
@@ -953,6 +1137,7 @@ mod windows_power {
                 Ok(())
             }
             HostPowerCommand::LockWorkstation => {
+                // SAFETY: `LockWorkStation` takes no arguments and has no preconditions.
                 unsafe { LockWorkStation() }.map_err(|e| InputPowerError::PowerCommandFailed {
                     command: "LockWorkstation".into(),
                     reason: e.to_string(),
@@ -960,12 +1145,16 @@ mod windows_power {
             }
             HostPowerCommand::SendCtrlAltDel => {
                 // Official Windows Session 0 service API: sas.dll!SendSAS(FALSE)
+                // SAFETY: Loading a system DLL by name; `lib` stays alive while the symbol is used.
                 let lib = unsafe { Library::new("sas.dll") }.map_err(|e| {
                     InputPowerError::PowerCommandFailed {
                         command: "SendCtrlAltDel".into(),
                         reason: format!("load sas.dll: {e}"),
                     }
                 })?;
+                // SAFETY: The resolved `SendSAS` export has the Windows signature
+                // `BOOL SendSAS(BOOL AsUser)`; `lib` outlives the call and `0` (`FALSE`) marks the
+                // caller as a Session 0 service.
                 unsafe {
                     let send_sas: libloading::Symbol<'_, unsafe extern "system" fn(i32)> = lib
                         .get(b"SendSAS\0")

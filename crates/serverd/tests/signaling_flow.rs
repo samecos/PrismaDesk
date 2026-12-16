@@ -1,5 +1,12 @@
-//! Integration test #2 — Host + Client signaling: `Register` -> `ConnectRequest` ->
-//! both peers receive a synchronized `PunchCoordinate` with a pre-allocated relay ticket.
+//! Integration tests for host/client signaling against an in-process `ServerDaemon`.
+//!
+//! Every test starts `ServerDaemon` on loopback ephemeral ports and drives it with minimal TCP
+//! `TestPeer` clients (`Register` -> `ConnectRequest` -> `PunchCoordinate`), so no external server
+//! or fixed port is needed. The suite covers synchronized `PunchCoordinate` delivery and relay
+//! standby ticket policy for different NAT pairs, cluster-key enforcement on signaling frames,
+//! rejection of `ConnectRequest` targeting a controller-only operator, rejection of messages
+//! before registration, protection of `device_id` records from X25519-key hijacking, pending-wake
+//! TTL pruning, and encrypted signaling framing round-trips.
 
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -12,9 +19,14 @@ use prismadesk_serverd::{ServerConfig, ServerDaemon};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::TcpStream;
 
+/// Per-operation timeout for signaling reads and writes so a stalled socket fails the test
+/// promptly instead of hanging the suite.
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Minimal signaling client used by the integration tests.
+/// Minimal TCP signaling client for these integration tests.
+///
+/// Owns split read/write halves plus an optional cluster key; when a key is set, `send` and
+/// `recv` encrypt and decrypt every frame with the derived key.
 struct TestPeer {
     reader: OwnedReadHalf,
     writer: OwnedWriteHalf,
@@ -23,10 +35,20 @@ struct TestPeer {
 }
 
 impl TestPeer {
+    /// Connects an unencrypted signaling peer to `addr`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the TCP connection fails or `TCP_NODELAY` cannot be set.
     async fn connect(addr: SocketAddr) -> Self {
         Self::connect_with_key(addr, None).await
     }
 
+    /// Connects to `addr` and stores `key` for encrypting and decrypting every frame when present.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the TCP connection fails or `TCP_NODELAY` cannot be set.
     async fn connect_with_key(addr: SocketAddr, key: Option<&str>) -> Self {
         let stream = TcpStream::connect(addr).await.expect("connect signaling");
         stream.set_nodelay(true).expect("nodelay");
@@ -38,6 +60,11 @@ impl TestPeer {
         }
     }
 
+    /// Sends one signaling frame and waits up to [`IO_TIMEOUT`] for the write to finish.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the write times out or fails.
     async fn send(&mut self, msg: &SignalingMessage) {
         tokio::time::timeout(
             IO_TIMEOUT,
@@ -48,6 +75,11 @@ impl TestPeer {
         .expect("write frame");
     }
 
+    /// Reads one signaling frame, waiting at most [`IO_TIMEOUT`] for the server.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the read times out or fails.
     async fn recv(&mut self) -> SignalingMessage {
         tokio::time::timeout(
             IO_TIMEOUT,
@@ -58,7 +90,10 @@ impl TestPeer {
         .expect("read frame")
     }
 
-    /// Reads one frame or returns `Err` when the server closed the connection.
+    /// Reads one frame within [`IO_TIMEOUT`], returning `Err(())` when the server closes the
+    /// connection, the frame is malformed, or the timeout expires.
+    ///
+    /// Tests use this to assert that a rejected connection produces no reply instead of a message.
     async fn recv_or_closed(&mut self) -> Result<SignalingMessage, ()> {
         match tokio::time::timeout(
             IO_TIMEOUT,
@@ -71,6 +106,15 @@ impl TestPeer {
         }
     }
 
+    /// Sends a `Register` with fixed placeholder key material and NAT metadata and returns the
+    /// first reply frame (normally `RegisterAck`).
+    ///
+    /// `cluster_key` is both embedded in the message and, when present on the peer, used for frame
+    /// encryption, matching how keyed cluster clients register.
+    ///
+    /// # Panics
+    ///
+    /// Panics if sending or receiving fails within [`IO_TIMEOUT`].
     async fn register(
         &mut self,
         device_id: &str,
@@ -78,6 +122,8 @@ impl TestPeer {
         pubkey: [u8; 32],
         cluster_key: Option<&str>,
     ) -> SignalingMessage {
+        // Placeholder candidate and MAC values only need to be well-formed for registry
+        // bookkeeping; signaling tests never dial them.
         self.send(&SignalingMessage::Register {
             device_id: device_id.to_string(),
             device_name: format!("{device_id}-name"),
@@ -97,6 +143,13 @@ impl TestPeer {
     }
 }
 
+/// Verifies that `ConnectRequest` makes the server push a synchronized `PunchCoordinate` to both
+/// the host and the requester, with a matching pre-allocated relay ticket in both copies.
+///
+/// The requester sets `prefer_relay_standby`, so `serverd` must allocate a relay session,
+/// advertise both UDP and TCP fallback endpoints, and return the same ticket token to both peers.
+/// A failure means session id/token synchronization, peer identity wiring, relay ticket
+/// allocation or advertised fallback endpoints regressed.
 #[tokio::test]
 async fn connect_request_pushes_synchronized_punch_coordinate_to_both_peers() {
     let daemon = ServerDaemon::start(ServerConfig::loopback_ephemeral())
@@ -218,6 +271,11 @@ async fn connect_request_pushes_synchronized_punch_coordinate_to_both_peers() {
     daemon.shutdown().await;
 }
 
+/// Verifies that a cone-to-cone request without standby preference receives a `PunchCoordinate`
+/// with no relay ticket and creates no relay session.
+///
+/// A failure means the server either allocates relay standby for easy NAT pairs or fails to notify
+/// the host.
 #[tokio::test]
 async fn relay_ticket_is_omitted_for_cone_to_cone_without_standby_preference() {
     let daemon = ServerDaemon::start(ServerConfig::loopback_ephemeral())
@@ -257,6 +315,12 @@ async fn relay_ticket_is_omitted_for_cone_to_cone_without_standby_preference() {
     daemon.shutdown().await;
 }
 
+/// Verifies that a symmetric-to-symmetric NAT pair forces a relay standby ticket even when the
+/// requester sets `prefer_relay_standby` to false.
+///
+/// The host starts as `FullCone`, so a single symmetric requester still gets no ticket; after a
+/// `Heartbeat` updates the host to `Symmetric`, the next request must include a ticket. A failure
+/// means the standby policy no longer treats two symmetric NATs as unable to punch directly.
 #[tokio::test]
 async fn symmetric_pair_forces_relay_standby_even_without_preference() {
     let daemon = ServerDaemon::start(ServerConfig::loopback_ephemeral())
@@ -326,6 +390,12 @@ async fn symmetric_pair_forces_relay_standby_even_without_preference() {
     daemon.shutdown().await;
 }
 
+/// Verifies that a configured cluster key rejects cleartext signaling and admits peers that frame
+/// signaling with the derived key and present the key on `Register`.
+///
+/// The placeholder cluster key is configured only on the test daemon and peers. A failure means
+/// keyed deployments either accept cleartext frames, leave a rejected intruder connected, or
+/// reject correctly keyed peers.
 #[tokio::test]
 async fn cluster_key_is_enforced_on_register() {
     let mut config = ServerConfig::loopback_ephemeral();
@@ -365,6 +435,12 @@ async fn cluster_key_is_enforced_on_register() {
     daemon.shutdown().await;
 }
 
+/// Verifies that `ConnectRequest` targeting a registered `ControllerClient` is rejected by closing
+/// the attacker's connection.
+///
+/// The test asserts the attacker's disconnect and does not read the target operator's socket; a
+/// failure means one operator could target another operator, leaking candidates or obtaining a
+/// relay ticket against a control machine.
 #[tokio::test]
 async fn connect_request_targeting_a_controller_client_is_rejected() {
     let daemon = ServerDaemon::start(ServerConfig::loopback_ephemeral())
@@ -400,7 +476,8 @@ async fn connect_request_targeting_a_controller_client_is_rejected() {
         })
         .await;
 
-    // The operator must never receive a PunchCoordinate and the attacker must be disconnected.
+    // The server rejects before pushing any coordinate to the target and closes the attacker's
+    // connection; the assertion observes the disconnect (the target socket is not read here).
     assert!(
         attacker.recv_or_closed().await.is_err(),
         "serverd must reject ConnectRequest targeting a ControllerClient operator"
@@ -409,6 +486,11 @@ async fn connect_request_targeting_a_controller_client_is_rejected() {
     daemon.shutdown().await;
 }
 
+/// Verifies that messages sent before `Register` are rejected by closing the connection without a
+/// reply.
+///
+/// A `Heartbeat` from an unregistered peer must not receive a `HeartbeatAck` or stay connected. A
+/// failure means unregistered peers can drive registry updates.
 #[tokio::test]
 async fn messages_before_register_are_rejected() {
     let daemon = ServerDaemon::start(ServerConfig::loopback_ephemeral())
@@ -432,6 +514,14 @@ async fn messages_before_register_are_rejected() {
     daemon.shutdown().await;
 }
 
+/// Verifies that an online `device_id` cannot be hijacked with a different X25519 key, that the
+/// same identity key may reconnect, and that expired pending wakes are pruned.
+///
+/// The imposter's `RegisterAck` must be rejected with the identity-conflict message while the
+/// legitimate host's stored public key stays intact; a reconnect with the original key must
+/// succeed. The final section directly exercises `prune_expired_wakes` with a 180-second-old
+/// pending wake and a 120-second TTL. A failure means identity takeover, reconnect or wake-record
+/// cleanup regressed.
 #[tokio::test]
 async fn serverd_blocks_device_id_hijacking_by_different_x25519_key_while_allowing_same_key_reconnect() {
     let daemon = ServerDaemon::start(ServerConfig::loopback_ephemeral())
@@ -450,7 +540,8 @@ async fn serverd_blocks_device_id_hijacking_by_different_x25519_key_while_allowi
         other => panic!("expected RegisterAck, got {other:?}"),
     }
 
-    // 1. Imposter tries to hijack "win-rtx5070ti" with a different X25519 public key while legit_host is online!
+    // 1. An imposter tries to take over "win-rtx5070ti" with a different X25519 public key while
+    //    the legitimate host is still online.
     let mut imposter = TestPeer::connect(daemon.signaling_addr()).await;
     match imposter
         .register("win-rtx5070ti", DeviceRole::WindowsHost, imposter_key, None)
@@ -470,7 +561,8 @@ async fn serverd_blocks_device_id_hijacking_by_different_x25519_key_while_allowi
         .expect("legit host must still be online");
     assert_eq!(snap.public_key_x25519, legit_key);
 
-    // 2. Legitimate host reconnects with the SAME X25519 public key -> allowed to replace stale socket!
+    // 2. Re-registering with the same X25519 identity key is allowed and replaces the existing
+    //    connection.
     let mut legit_reconnect = TestPeer::connect(daemon.signaling_addr()).await;
     match legit_reconnect
         .register("win-rtx5070ti", DeviceRole::WindowsHost, legit_key, None)
@@ -482,7 +574,7 @@ async fn serverd_blocks_device_id_hijacking_by_different_x25519_key_while_allowi
         other => panic!("expected RegisterAck, got {other:?}"),
     }
 
-    // 3. Pending wakes expire cleanly via TTL cleanup so memory never grows unboundedly
+    // 3. Pending wakes older than the TTL are pruned so memory does not grow unboundedly.
     daemon.registry().add_pending_wake(prismadesk_serverd::PendingWake {
         request_id: 777,
         requester_id: "client".into(),
@@ -499,6 +591,12 @@ async fn serverd_blocks_device_id_hijacking_by_different_x25519_key_while_allowi
     daemon.shutdown().await;
 }
 
+/// Verifies that encrypted signaling framing round-trips against a keyed daemon and that the
+/// server answers with an encrypted `RegisterAck`.
+///
+/// A raw TCP connection sends `write_encrypted_signaling_frame` and reads with
+/// `read_maybe_encrypted_signaling_frame_with_flag`, using a placeholder cluster key. A failure
+/// means the server fails to decrypt keyed frames or replies in cleartext to a keyed client.
 #[tokio::test]
 async fn encrypted_signaling_framing_roundtrips_with_serverd() {
     let mut config = ServerConfig::loopback_ephemeral();

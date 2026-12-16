@@ -4,21 +4,40 @@
 //! PrismaDesk carries AV1 frames as low-overhead OBU streams (`obu_has_size_field == 1`). After
 //! GF(256) FEC shard reconstruction, a frame buffer may have trailing `0x00` padding bytes; the
 //! OBU iterator recognises these cleanly once at least one valid OBU has been parsed.
+//!
+//! Entry points:
+//! - `obus` iterates OBUs lazily without allocating; `ObuIter::had_error` distinguishes
+//!   malformed framing from clean end-of-stream.
+//! - `parse_sequence_header` extracts `Av1SequenceInfo` together with a complete `av1C`
+//!   (`AV1CodecConfigurationRecord`) for VideoToolbox and container muxers.
+//! - `sanitize_sample_for_vt` and `sanitize_stream_for_ffmpeg` copy a cleaned access unit into
+//!   a caller-provided buffer, while `is_av1_obu_stream` validates framing without copying.
+//!
+//! The module is platform-independent; the controller runs it on Windows and macOS before handing
+//! the sanitized bitstream to the VideoToolbox or FFmpeg/dav1d decoder.
 
 // Only some backends consume every helper on a given platform; keep cross-platform builds warning-free.
 #![allow(dead_code)]
 
 use crate::pixel::{ColorMatrix, ColorRange};
 
-/// AV1 OBU type identifiers (AV1 Bitstream Specification, Section 6.2.2).
+/// AV1 OBU type identifier for `OBU_SEQUENCE_HEADER` (type `1`).
 pub const OBU_SEQUENCE_HEADER: u8 = 1;
+/// AV1 OBU type identifier for `OBU_TEMPORAL_DELIMITER` (type `2`); its payload must be empty.
 pub const OBU_TEMPORAL_DELIMITER: u8 = 2;
+/// AV1 OBU type identifier for `OBU_FRAME_HEADER` (type `3`).
 pub const OBU_FRAME_HEADER: u8 = 3;
+/// AV1 OBU type identifier for `OBU_TILE_GROUP` (type `4`).
 pub const OBU_TILE_GROUP: u8 = 4;
+/// AV1 OBU type identifier for `OBU_METADATA` (type `5`).
 pub const OBU_METADATA: u8 = 5;
+/// AV1 OBU type identifier for `OBU_FRAME` (type `6`), which combines frame header and tile data.
 pub const OBU_FRAME: u8 = 6;
+/// AV1 OBU type identifier for `OBU_REDUNDANT_FRAME_HEADER` (type `7`).
 pub const OBU_REDUNDANT_FRAME_HEADER: u8 = 7;
+/// AV1 OBU type identifier for `OBU_TILE_LIST` (type `8`).
 pub const OBU_TILE_LIST: u8 = 8;
+/// AV1 OBU type identifier for `OBU_PADDING` (type `15`).
 pub const OBU_PADDING: u8 = 15;
 
 /// CICP / AV1 `color_primaries`: BT.709 / sRGB.
@@ -38,19 +57,34 @@ const MC_UNSPECIFIED: u8 = 2;
 /// `av1C` (`AV1CodecConfigurationRecord`) ready for VideoToolbox and container muxers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Av1SequenceInfo {
+    /// `seq_profile` (`0` = Main, `1` = High, `2` = Professional).
     pub seq_profile: u8,
+    /// `seq_level_idx[0]` of the first operating point.
     pub seq_level_idx_0: u8,
+    /// `seq_tier[0]`: `0` = Main, `1` = High; always `0` when the level index is `<= 7`.
     pub seq_tier_0: u8,
+    /// `max_frame_width` in pixels, already incremented from the minus-one bitstream field.
     pub max_frame_width: u32,
+    /// `max_frame_height` in pixels, already incremented from the minus-one bitstream field.
     pub max_frame_height: u32,
+    /// Effective bit depth: `8`, `10` or `12`.
     pub bit_depth: u8,
+    /// Whether the stream is monochrome (profile `1` forces `false`).
     pub monochrome: bool,
+    /// Horizontal chroma subsampling flag (`1` = chroma subsampled horizontally).
     pub subsampling_x: u8,
+    /// Vertical chroma subsampling flag (`1` = chroma subsampled vertically).
     pub subsampling_y: u8,
+    /// `chroma_sample_position` in `0..=3`; only read from the bitstream when both subsampling
+    /// flags are `1`.
     pub chroma_sample_position: u8,
+    /// CICP `color_primaries` code point (`2` when unspecified).
     pub color_primaries: u8,
+    /// CICP `transfer_characteristics` code point (`2` when unspecified).
     pub transfer_characteristics: u8,
+    /// CICP `matrix_coefficients` code point (`2` when unspecified).
     pub matrix_coefficients: u8,
+    /// `color_range` flag: `true` = full range, `false` = limited range.
     pub full_range: bool,
     /// Complete ISO/IEC 14496-15 / AV1-ISOBMFF `av1C` (`AV1CodecConfigurationRecord`) bytes:
     /// 4-byte av1C header + raw `OBU_SEQUENCE_HEADER` OBU (header + size + payload).
@@ -104,9 +138,14 @@ pub struct Obu<'a> {
 /// Stops cleanly without error if trailing `0x00` FEC zero-padding bytes follow at least one valid
 /// OBU.
 pub struct ObuIter<'a> {
+    /// Input bitstream buffer being scanned.
     data: &'a [u8],
+    /// Byte offset of the next OBU to parse.
     offset: usize,
+    /// Whether at least one valid OBU has been yielded; enabling trailing FEC zero-padding
+    /// detection.
     parsed_any: bool,
+    /// Latched once framing becomes malformed; iteration stops immediately afterwards.
     had_error: bool,
 }
 
@@ -172,6 +211,7 @@ impl<'a> Iterator for ObuIter<'a> {
                 return None;
             };
             pos += 1;
+            // Extension header: 3-bit temporal_id, 2-bit spatial_id, then reserved bits.
             ((ext >> 5) & 0x07, (ext >> 3) & 0x03)
         } else {
             (0, 0)
@@ -250,20 +290,28 @@ fn write_leb128(mut value: usize, out: &mut Vec<u8>) {
 }
 
 /// MSB-first bit reader for AV1 syntax elements.
+///
+/// Every reader returns `None` on end-of-data rather than panicking, so truncated payloads simply
+/// make the sequence-header parser fail.
 struct BitReader<'a> {
+    /// Payload bytes being parsed.
     data: &'a [u8],
+    /// Absolute bit position from the start of `data`, counted most-significant bit first.
     bit_pos: usize,
 }
 
 impl<'a> BitReader<'a> {
+    /// Creates a reader positioned at the first bit of `data`.
     fn new(data: &'a [u8]) -> Self {
         Self { data, bit_pos: 0 }
     }
 
+    /// Returns the number of unread bits remaining in `data`.
     fn remaining_bits(&self) -> usize {
         self.data.len().saturating_mul(8).saturating_sub(self.bit_pos)
     }
 
+    /// Reads one MSB-first bit, returning `None` at end-of-data.
     fn read_bit(&mut self) -> Option<bool> {
         let byte_idx = self.bit_pos / 8;
         let bit_idx = 7 - (self.bit_pos % 8);
@@ -272,6 +320,8 @@ impl<'a> BitReader<'a> {
         Some(((byte >> bit_idx) & 1) != 0)
     }
 
+    /// Reads `n` bits (at most 32) as an unsigned value in bitstream order, returning `None` if
+    /// fewer than `n` bits remain.
     fn read_bits(&mut self, n: u8) -> Option<u32> {
         debug_assert!(n <= 32);
         if usize::from(n) > self.remaining_bits() {
@@ -285,6 +335,7 @@ impl<'a> BitReader<'a> {
         Some(val)
     }
 
+    /// Advances past `n` bits, returning `None` if they are not all present.
     fn skip_bits(&mut self, n: usize) -> Option<()> {
         if n > self.remaining_bits() {
             return None;
@@ -294,6 +345,9 @@ impl<'a> BitReader<'a> {
     }
 
     /// Reads an AV1 unsigned variable-length code `uvlc()` (AV1 spec Section 4.10.3).
+    ///
+    /// A leading-zero count of 32 or more clamps to `u32::MAX`, matching the spec's `uvlc()`
+    /// overflow value.
     fn read_uvlc(&mut self) -> Option<u32> {
         let mut leading_zeros: u32 = 0;
         loop {
@@ -318,6 +372,7 @@ fn parse_sequence_header_obu(obu: Obu<'_>) -> Option<Av1SequenceInfo> {
     let mut r = BitReader::new(obu.payload);
 
     let seq_profile = r.read_bits(3)? as u8;
+    // Only profiles 0..=2 are defined by AV1; any other value indicates a corrupt OBU.
     if seq_profile > 2 {
         return None;
     }
@@ -360,6 +415,7 @@ fn parse_sequence_header_obu(obu: Obu<'_>) -> Option<Av1SequenceInfo> {
         for i in 0..=operating_points_cnt_minus_1 {
             r.skip_bits(12)?; // operating_point_idc
             let level_idx = r.read_bits(5)? as u8;
+            // `seq_tier` syntax exists only for operating points above level index 7.
             let tier = if level_idx > 7 { u8::from(r.read_bit()?) } else { 0 };
             if i == 0 {
                 seq_level_idx_0 = level_idx;
@@ -387,6 +443,7 @@ fn parse_sequence_header_obu(obu: Obu<'_>) -> Option<Av1SequenceInfo> {
 
     let frame_width_bits_minus_1 = r.read_bits(4)? as u8;
     let frame_height_bits_minus_1 = r.read_bits(4)? as u8;
+    // Both dimensions are stored minus one on the wire; expose the decoded pixel counts.
     let max_frame_width = r.read_bits(frame_width_bits_minus_1 + 1)? + 1;
     let max_frame_height = r.read_bits(frame_height_bits_minus_1 + 1)? + 1;
 
@@ -460,12 +517,15 @@ fn parse_sequence_header_obu(obu: Obu<'_>) -> Option<Av1SequenceInfo> {
     };
 
     let (full_range, subsampling_x, subsampling_y, chroma_sample_position) = if monochrome {
+        // Monochrome streams still code `color_range` but imply 4:2:0 chroma sampling flags of 1.
         let color_range = r.read_bit()?;
         (color_range, 1u8, 1u8, 0u8)
     } else if color_primaries == CP_BT_709
         && transfer_characteristics == TC_SRGB
         && matrix_coefficients == MC_IDENTITY
     {
+        // sRGB identity (BT.709 primaries, sRGB transfer, identity matrix) implies full-range
+        // 4:4:4 and omits `color_range` and the subsampling bits from the bitstream.
         (true, 0u8, 0u8, 0u8)
     } else {
         let color_range = r.read_bit()?;
@@ -496,8 +556,12 @@ fn parse_sequence_header_obu(obu: Obu<'_>) -> Option<Av1SequenceInfo> {
     r.skip_bits(1)?; // film_grain_params_present
 
     // Build ISO/IEC 14496-15 / AV1-ISOBMFF `av1C` (`AV1CodecConfigurationRecord`).
+    // byte0: marker bit 1, version 1 (0x81).
     let byte0 = 0x81u8;
+    // byte1: 3-bit seq_profile, 5-bit seq_level_idx_0.
     let byte1 = ((seq_profile & 0x07) << 5) | (seq_level_idx_0 & 0x1F);
+    // byte2: seq_tier_0, high_bitdepth, twelve_bit, monochrome, subsampling_x,
+    // subsampling_y, 2-bit chroma_sample_position.
     let byte2 = ((seq_tier_0 & 1) << 7)
         | (u8::from(high_bitdepth) << 6)
         | (u8::from(twelve_bit) << 5)
@@ -505,6 +569,7 @@ fn parse_sequence_header_obu(obu: Obu<'_>) -> Option<Av1SequenceInfo> {
         | ((subsampling_x & 1) << 3)
         | ((subsampling_y & 1) << 2)
         | (chroma_sample_position & 0x03);
+    // byte3: reserved zero bits, no initial_presentation_delay.
     let byte3 = 0x00u8;
 
     let mut av1c = Vec::with_capacity(4 + obu.raw.len() + 8);

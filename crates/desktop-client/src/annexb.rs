@@ -3,6 +3,17 @@
 //! VideoToolbox hands out and expects AVCC, while the PrismaDesk wire format and both decoders
 //! speak Annex-B. These helpers are pure byte manipulation so they are unit-tested on every
 //! platform, including the macOS-only encoder and decoder paths.
+//!
+//! The main entry points are `nal_units` for iterating Annex-B NAL units, `annex_b_to_avcc`
+//! and `avcc_to_annex_b` for converting between the two layouts, `parameter_sets` and
+//! `avcc_parameter_sets_to_annex_b` for collecting VPS/SPS/PPS, `avcc_is_keyframe` and
+//! `is_irap` for intra-picture detection, and `AccessUnitSplitter` for framing a continuous
+//! H.264 Annex-B stream into access units.
+//!
+//! AVCC input is always 4-byte big-endian length-prefixed NAL units. `VideoCodec::Av1` takes the
+//! same 5-bit NAL-type branch as H.264. Conversion helpers append to the caller's output buffer
+//! and never clear it first; the splitter holds the final unit back until
+//! `AccessUnitSplitter::finish` is called.
 
 // Only the macOS backend uses these outside the tests; on Windows they are exercised by the
 // unit tests alone.
@@ -11,8 +22,12 @@
 use bytes::{BufMut, Bytes, BytesMut};
 use prismadesk_proto::VideoCodec;
 
-/// Finds the next start code at or after `from`; returns `(start, length)` where `start` is the
-/// first byte of the code (3 or 4 bytes).
+/// Finds the next Annex-B start code at or after `from`.
+///
+/// Returns `(start, length)` where `start` is the offset of the first byte of the code and
+/// `length` is 3 (`00 00 01`) or 4 (`00 00 00 01`). A zero byte immediately before the
+/// three-byte pattern is folded into the start code, so `start` can be one less than `from` when
+/// the caller resumes inside a four-byte code. Returns `None` when no start code remains.
 fn find_start_code(data: &[u8], from: usize) -> Option<(usize, usize)> {
     let mut i = from;
     while i + 3 <= data.len() {
@@ -26,14 +41,20 @@ fn find_start_code(data: &[u8], from: usize) -> Option<(usize, usize)> {
 }
 
 /// Iterator over the NAL units of an Annex-B byte stream (start codes stripped).
+///
+/// Yields slices that borrow `data`; bytes before the first start code are ignored and empty NAL
+/// units produced by adjacent start codes are skipped.
 pub struct NalUnits<'a> {
+    /// Complete Annex-B buffer being scanned.
     data: &'a [u8],
+    /// Offset to resume the start-code search from on the next call.
     next: usize,
 }
 
 impl<'a> Iterator for NalUnits<'a> {
     type Item = &'a [u8];
 
+    /// Returns the next non-empty NAL unit slice, or `None` when the buffer is exhausted.
     fn next(&mut self) -> Option<Self::Item> {
         loop {
             let (code_start, code_len) = find_start_code(self.data, self.next)?;
@@ -48,11 +69,18 @@ impl<'a> Iterator for NalUnits<'a> {
 }
 
 /// Iterates the NAL units of an Annex-B byte stream.
+///
+/// The returned iterator yields each NAL unit without its start code, in stream order, and
+/// ignores bytes that precede the first start code.
 pub fn nal_units(data: &[u8]) -> NalUnits<'_> {
     NalUnits { data, next: 0 }
 }
 
-/// NAL unit type of a NAL (first byte after the start code).
+/// Reads the NAL unit type from a NAL header byte (the first byte after the start code).
+///
+/// HEVC exposes a 6-bit type in bits 1..=6 of its two-byte NAL header (`(byte >> 1) & 0x3F`);
+/// H.264 — and `VideoCodec::Av1`, which shares this branch — uses the low 5 bits. Returns `0`
+/// for an empty slice.
 pub fn nal_type(nal: &[u8], codec: VideoCodec) -> u8 {
     let Some(first) = nal.first() else {
         return 0;
@@ -63,7 +91,10 @@ pub fn nal_type(nal: &[u8], codec: VideoCodec) -> u8 {
     }
 }
 
-/// True for VPS / SPS / PPS NAL units.
+/// Returns `true` for VPS / SPS / PPS NAL units of `codec`.
+///
+/// HEVC parameter sets are types 32 (VPS), 33 (SPS) and 34 (PPS); H.264 (and the shared AV1
+/// branch) uses 7 (SPS) and 8 (PPS).
 pub fn is_parameter_set(nal_type: u8, codec: VideoCodec) -> bool {
     match codec {
         VideoCodec::Hevc => matches!(nal_type, 32..=34),
@@ -71,8 +102,10 @@ pub fn is_parameter_set(nal_type: u8, codec: VideoCodec) -> bool {
     }
 }
 
-/// True for NAL units that start an intra-coded picture a decoder can begin on (HEVC IRAP
-/// types 16..=21, H.264 IDR type 5).
+/// Returns `true` for NAL units that start an intra-coded picture a decoder can begin on.
+///
+/// HEVC IRAP types are 16..=21 (BLA, IDR and CRA pictures); H.264 (and the shared AV1 branch)
+/// only accepts IDR slices, type 5.
 pub fn is_irap(nal_type: u8, codec: VideoCodec) -> bool {
     match codec {
         VideoCodec::Hevc => (16..=21).contains(&nal_type),
@@ -80,7 +113,11 @@ pub fn is_irap(nal_type: u8, codec: VideoCodec) -> bool {
     }
 }
 
-/// True when an AVCC byte stream holds an intra-coded picture.
+/// Returns `true` when an AVCC byte stream holds an intra-coded picture.
+///
+/// Walks the 4-byte big-endian length prefixes and checks each NAL unit with [`is_irap`].
+/// Returns `false` as soon as a zero length or a length running past the end of `avcc` is seen;
+/// trailing bytes shorter than a length prefix are ignored.
 pub fn avcc_is_keyframe(avcc: &[u8], codec: VideoCodec) -> bool {
     let mut i = 0;
     while i + 4 <= avcc.len() {
@@ -98,6 +135,15 @@ pub fn avcc_is_keyframe(avcc: &[u8], codec: VideoCodec) -> bool {
 
 /// Extracts the SPS / PPS of an AVCDecoderConfigurationRecord (`avcC`, as carried by
 /// `MF_MT_MPEG_SEQUENCE_HEADER` and MP4 `avc1`) and returns them as Annex-B NAL units.
+///
+/// The record layout read here is: five fixed bytes (`configurationVersion`, profile,
+/// compatibility, level, `lengthSizeMinusOne`), a byte whose low 5 bits hold the SPS count, that
+/// many 2-byte big-endian length-prefixed SPS NAL units, a 1-byte PPS count and that many PPS NAL
+/// units. Each parameter set is emitted with a four-byte `00 00 00 01` start code.
+///
+/// A record shorter than 7 bytes yields an empty vector. Truncated input stops parsing and returns
+/// whatever complete parameter sets were collected before the truncation point, so the result may
+/// contain only the SPS list. A zero-length entry also ends parsing.
 pub fn avcc_parameter_sets_to_annex_b(avcc: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     // version, profile, compatibility, level, lengthSizeMinusOne, then the SPS list.
@@ -144,6 +190,7 @@ pub fn avcc_parameter_sets_to_annex_b(avcc: &[u8]) -> Vec<u8> {
 ///
 /// Deduplicating prevents `CMVideoFormatDescriptionCreateFrom*ParameterSets` from failing with
 /// `-12712` when an encoder repeats identical VPS/SPS/PPS NAL units within one access unit.
+/// Returns an empty vector when the stream contains no parameter sets.
 pub fn parameter_sets(annex_b: &[u8], codec: VideoCodec) -> Vec<Vec<u8>> {
     let mut sets: Vec<Vec<u8>> = Vec::new();
     for nal in nal_units(annex_b).filter(|nal| is_parameter_set(nal_type(nal, codec), codec)) {
@@ -155,7 +202,12 @@ pub fn parameter_sets(annex_b: &[u8], codec: VideoCodec) -> Vec<Vec<u8>> {
 }
 
 /// Converts AVCC (4-byte big-endian length prefixed NAL units) into Annex-B appended to `out`.
-/// Returns `false` when the input is not well-formed AVCC.
+///
+/// Each NAL unit is emitted with a four-byte `00 00 00 01` start code. Returns `true` only
+/// when at least one NAL unit was converted and the input was consumed exactly; otherwise returns
+/// `false`. On malformed input (zero length, a length running past the end, or leftover trailing
+/// bytes) units converted before the error have already been appended to `out`, so `out` is
+/// not rolled back.
 pub fn avcc_to_annex_b(avcc: &[u8], out: &mut BytesMut) -> bool {
     let mut i = 0;
     let mut converted = 0usize;
@@ -172,9 +224,12 @@ pub fn avcc_to_annex_b(avcc: &[u8], out: &mut BytesMut) -> bool {
     converted > 0 && i == avcc.len()
 }
 
-/// Converts Annex-B into AVCC appended to `out`. NAL units for which `skip` returns true are
-/// left out (VideoToolbox wants parameter sets in the format description, not in the samples).
-/// Returns `false` when nothing was converted.
+/// Converts Annex-B into AVCC appended to `out`.
+///
+/// NAL units for which `skip` returns `true` are left out (VideoToolbox wants parameter sets
+/// in the format description, not in the samples); empty NAL units are always dropped. Each kept
+/// NAL unit is written as a 4-byte big-endian length followed by the NAL bytes, with no
+/// separator. Returns `false` when nothing was converted, in which case `out` is unchanged.
 pub fn annex_b_to_avcc(annex_b: &[u8], out: &mut Vec<u8>, skip: impl Fn(&[u8]) -> bool) -> bool {
     let mut converted = 0usize;
     for nal in nal_units(annex_b) {
@@ -193,27 +248,47 @@ pub fn annex_b_to_avcc(annex_b: &[u8], out: &mut Vec<u8>, skip: impl Fn(&[u8]) -
 /// A NAL's type is known from its header byte, so an access unit is closed as soon as the first
 /// NAL of the next one shows up (or the stream ends). With one slice per frame that costs one
 /// frame interval of delay; in exchange the encoder needs no container around its bitstream.
+///
+/// Type 9 access unit delimiters and type 1 non-IDR slices with `first_mb_in_slice == 0` start a
+/// new access unit, and a type 5 IDR slice closes any previous one. Each emitted unit carries the
+/// access unit's original Annex-B bytes (including its delimiter and parameter set NALs) and a
+/// boolean that is `true` when the unit contains an IDR slice. Feed chunks with [`Self::push`]
+/// and call [`Self::finish`] at end of stream.
 #[derive(Default)]
 pub struct AccessUnitSplitter {
+    /// Bytes buffered from the encoder that have not been emitted yet.
     buf: Vec<u8>,
     /// Offset to resume the start-code search from.
     scan: usize,
-    /// Start offset of the last NAL whose header was examined (usize::MAX = none yet).
+    /// Offset of the `00 00 01` pattern of the last NAL whose header was examined.
+    ///
+    /// `Default` starts at `0` and [`Self::finish`] resets it to `usize::MAX`; the check
+    /// only avoids re-examining the same start code on consecutive pushes.
     examined: usize,
     /// Offset of the first NAL of the access unit being collected.
     au_start: usize,
+    /// `true` once the access unit being collected contains a coded slice.
     has_vcl: bool,
+    /// `true` when the access unit being collected contains an IDR slice.
     keyframe: bool,
 }
 
 impl AccessUnitSplitter {
     /// Appends bytes read from the encoder and emits every access unit that became complete.
+    ///
+    /// Incomplete trailing bytes stay buffered; emitted units are appended to `out` as
+    /// `(bytes, is_keyframe)` pairs. Chunk boundaries may fall anywhere, including inside a start
+    /// code or after a NAL header whose second byte has not arrived yet.
     pub fn push(&mut self, data: &[u8], out: &mut Vec<(Bytes, bool)>) {
         self.buf.extend_from_slice(data);
         self.parse(out, false);
     }
 
     /// Emits the access unit still being collected, if any, at the end of the stream.
+    ///
+    /// A unit is only emitted when it contains a coded slice. The splitter is reset afterwards
+    /// (`buf`, `scan`, `au_start`, flags and `examined`) so the same instance can be reused
+    /// for a new stream.
     pub fn finish(&mut self, out: &mut Vec<(Bytes, bool)>) {
         self.parse(out, true);
         if self.has_vcl && self.au_start < self.buf.len() {
@@ -227,6 +302,13 @@ impl AccessUnitSplitter {
         self.keyframe = false;
     }
 
+    /// Scans buffered bytes for start codes and feeds new NAL headers to [`Self::examine`].
+    ///
+    /// The search resumes from `scan`; when a chunk ends with fewer than two following bytes the
+    /// last two bytes are kept for the next call so a start code split across reads is still
+    /// found. Bytes before `au_start` are dropped once the access unit is closed. With `flush`
+    /// set, no buffered bytes are discarded and no scan position is updated, because
+    /// [`Self::finish`] emits the remaining bytes directly.
     fn parse(&mut self, out: &mut Vec<(Bytes, bool)>, flush: bool) {
         let mut i = self.scan;
         // Keep the last two bytes when nothing was found: a start code may straddle two reads.
@@ -256,6 +338,7 @@ impl AccessUnitSplitter {
             return;
         }
         self.scan = resume;
+        // Drop emitted bytes and shift the tracked offsets by the same amount.
         if self.au_start > 0 {
             self.buf.drain(..self.au_start);
             self.scan -= self.au_start;
@@ -264,9 +347,15 @@ impl AccessUnitSplitter {
         }
     }
 
-    /// Reacts to a NAL whose start code begins at start and whose header byte is at header. The
-    /// first coded slice of a picture continues the current access unit, so the parameter sets
-    /// that precede an IDR stay with it.
+    /// Reacts to a NAL whose start code begins at `start` and whose header byte is at `header`.
+    ///
+    /// The first coded slice of a picture continues the current access unit, so the parameter sets
+    /// that precede an IDR stay with it. Only the low 5 bits of the header byte (H.264 NAL type)
+    /// are inspected: type 9 (access unit delimiter) closes the current unit, type 5 (IDR slice)
+    /// closes any previous unit and marks the current one as a keyframe, and type 1 (non-IDR
+    /// slice) closes the previous unit when the top bit of the next byte — the leading bit of
+    /// `first_mb_in_slice` — is set. All other NAL types stay in place and leave the current unit
+    /// open.
     fn examine(&mut self, start: usize, header: usize, out: &mut Vec<(Bytes, bool)>) {
         let nal = self.buf[header];
         match nal & 0x1F {
@@ -298,6 +387,9 @@ impl AccessUnitSplitter {
     }
 
     /// Emits the access unit collected so far when it holds at least one coded slice.
+    ///
+    /// Copies bytes from `au_start` up to (excluding) `end` and clears the slice/keyframe
+    /// flags; `au_start` is left for the caller to move to the next unit.
     fn close(&mut self, end: usize, out: &mut Vec<(Bytes, bool)>) {
         if self.has_vcl && end > self.au_start {
             out.push((Bytes::copy_from_slice(&self.buf[self.au_start..end]), self.keyframe));

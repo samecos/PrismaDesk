@@ -1,14 +1,23 @@
-//! True Win32 Host Privacy Mode Controller:
-//! - Borderless topmost pitch-black curtain overlay `HWND` per monitor excluded from DXGI/WGC
-//!   screen capture via `SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE = 0x11)`, so
-//!   local onlookers see pitch black while DXGI Desktop Duplication captures the live desktop!
-//! - Physical host keyboard & mouse lockout via `WH_KEYBOARD_LL` and `WH_MOUSE_LL` low-level hooks
-//!   on a dedicated Win32 message-pump thread, passing through remote input stamped with
-//!   `dwExtraInfo == PRISMA_INJECTED_MAGIC` and providing an emergency local physical failsafe chord
-//!   (`LCtrl + LAlt + RCtrl` or 4 rapid `Pause/Break` presses).
-//! - Optional local speaker mute via `IAudioEndpointVolume` with automatic pre-session state restore.
-//! - Bulletproof `Drop` fail-safe tearing down all curtain windows, unhooking input hooks,
-//!   restoring local speaker mute state, and joining the Win32 thread cleanly.
+//! Local host privacy mode: curtain windows, physical input lockout, and speaker mute.
+//!
+//! [`PrivacyCurtainController`] is the entry point. Its `apply` method forwards
+//! [`PrivacyModeConfig`] to a dedicated Win32 worker thread that owns all Win32 state:
+//! - A borderless topmost pitch-black layered `HWND` per monitor, marked with
+//!   `SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE = 0x11)` so local onlookers see black
+//!   while DXGI Desktop Duplication and Windows Graphics Capture still capture the live desktop.
+//! - Physical host keyboard and mouse lockout through `WH_KEYBOARD_LL` and `WH_MOUSE_LL` low-level
+//!   hooks on that worker thread, passing through remote input stamped with
+//!   `dwExtraInfo == PRISMA_INJECTED_MAGIC` and providing the emergency local failsafe chord in
+//!   [`FailsafeChordDetector`] (`LCtrl + LAlt + RCtrl` or 4 rapid `Pause/Break` presses).
+//! - Optional local speaker mute through `IAudioEndpointVolume`, remembering the original mute
+//state
+//!   and restoring it when disabled or torn down.
+//!
+//! Curtain windows use `WS_EX_TRANSPARENT`, `WS_EX_NOACTIVATE`, and `WS_EX_TOOLWINDOW` so they do
+//! not activate or intercept mouse input, and alpha 254 avoids DWM occlusion-culling of the desktop
+//! underneath. Dropping [`PrivacyCurtainController`] or its worker handle shuts the Win32 thread
+//! down, unhooks input, restores speaker mute, and destroys every curtain window. On non-Windows
+//! targets the controller is permanently in `dry_run` mode and only reports simulated status.
 
 use std::time::{Duration, Instant};
 
@@ -24,6 +33,9 @@ pub const WDA_EXCLUDEFROMCAPTURE_VALUE: u32 = 0x0000_0011;
 
 /// Pure, deterministic filter deciding whether a low-level Win32 keyboard or mouse hook event
 /// should be blocked (`LRESULT(1)`) or passed through (`CallNextHookEx`).
+///
+/// Returns `true` only when blocking is enabled and the event was not injected by PrismaDesk
+/// (`dw_extra_info != PRISMA_INJECTED_MAGIC`); injected remote input always passes through.
 #[inline]
 pub fn should_block_host_ll_input(block_enabled: bool, dw_extra_info: usize) -> bool {
     block_enabled && dw_extra_info != PRISMA_INJECTED_MAGIC
@@ -47,6 +59,7 @@ pub struct PrivacyModeConfig {
 }
 
 impl PrivacyModeConfig {
+    /// Returns `true` if any of the three privacy features is enabled.
     pub fn any_enabled(&self) -> bool {
         self.blank_physical_monitors || self.block_physical_input || self.mute_local_speakers
     }
@@ -55,9 +68,14 @@ impl PrivacyModeConfig {
 /// Live applied Privacy Mode status reported back to the client via `ControlMessage::PrivacyModeStatus`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct PrivacyModeAppliedStatus {
+    /// True when at least one curtain window, both input hooks, or speaker mute is active; in
+    /// `dry_run` mode this mirrors `PrivacyModeConfig::any_enabled`.
     pub active: bool,
+    /// Number of live curtain windows currently covering monitors (simulated as 1 in `dry_run`).
     pub curtain_monitors: u32,
+    /// True when both low-level input hooks are installed and blocking is enabled.
     pub physical_input_blocked: bool,
+    /// True when the local render endpoint is muted by this controller.
     pub local_speakers_muted: bool,
 }
 
@@ -67,10 +85,15 @@ pub struct PrivacyModeAppliedStatus {
 /// 2. Presses `VK_PAUSE` (`0x13`) 4 times within 2 seconds.
 #[derive(Debug)]
 pub struct FailsafeChordDetector {
+    /// Whether the left Ctrl key is currently held.
     lctrl_down: bool,
+    /// Whether the left Alt key is currently held.
     lalt_down: bool,
+    /// Whether the right Ctrl key is currently held.
     rctrl_down: bool,
+    /// Ring buffer of timestamps for the last four `VK_PAUSE` key-down events.
     pause_presses: [Option<Instant>; 4],
+    /// Index of the next slot to overwrite in `pause_presses`.
     pause_idx: usize,
 }
 
@@ -81,11 +104,16 @@ impl Default for FailsafeChordDetector {
 }
 
 impl FailsafeChordDetector {
+    /// Virtual-key code of `VK_PAUSE` (Pause/Break), used for the four-press failsafe.
     pub const VK_PAUSE_CODE: u32 = 0x13;
+    /// Virtual-key code of the left Ctrl key.
     pub const VK_LCONTROL_CODE: u32 = 0xA2;
+    /// Virtual-key code of the right Ctrl key.
     pub const VK_RCONTROL_CODE: u32 = 0xA3;
+    /// Virtual-key code of the left Alt key (`VK_LMENU`).
     pub const VK_LMENU_CODE: u32 = 0xA4;
 
+    /// Creates a detector with no keys held and no Pause presses recorded.
     pub const fn new() -> Self {
         Self {
             lctrl_down: false,
@@ -96,11 +124,17 @@ impl FailsafeChordDetector {
         }
     }
 
+    /// Clears held-modifier state and Pause press history.
     pub fn reset(&mut self) {
         *self = Self::new();
     }
 
     /// Feeds a physical key transition and returns `true` if the emergency unlock chord fired.
+    ///
+    /// Tracks left Ctrl/Alt and right Ctrl on both down and up transitions and fires when all three
+    /// are down at once. Each `VK_PAUSE` key-down records a timestamp in a four-slot ring and fires
+    /// when the oldest of four recorded presses is at most 2 seconds older than the newest. Firing
+    /// resets the detector before returning.
     pub fn on_key_event(&mut self, vk_code: u32, is_key_down: bool, now: Instant) -> bool {
         match vk_code {
             Self::VK_LCONTROL_CODE => self.lctrl_down = is_key_down,
@@ -131,10 +165,17 @@ impl FailsafeChordDetector {
 
 /// Manages the dedicated Win32 GUI/hook thread for Privacy Mode curtains, physical input lockout,
 /// and local speaker mute. Unconditionally restores all host state when dropped.
+///
+/// The worker thread is spawned lazily on the first `apply` that enables a feature and shut down
+/// again when all features are disabled. On non-Windows targets `dry_run` is always true.
 pub struct PrivacyCurtainController {
+    /// When true, `apply` simulates the status without spawning the Win32 worker.
     dry_run: bool,
+    /// Most recently requested configuration.
     current_config: PrivacyModeConfig,
+    /// Last status returned by the worker (or simulated in `dry_run` mode).
     last_status: PrivacyModeAppliedStatus,
+    /// Handle to the Win32 worker thread while at least one feature is enabled.
     #[cfg(windows)]
     worker: Option<win32_impl::CurtainWorkerHandle>,
 }
@@ -146,6 +187,7 @@ impl Default for PrivacyCurtainController {
 }
 
 impl PrivacyCurtainController {
+    /// Creates a controller with all privacy features disabled; `dry_run` is on for non-Windows.
     pub fn new() -> Self {
         Self {
             dry_run: !cfg!(windows),
@@ -156,6 +198,10 @@ impl PrivacyCurtainController {
         }
     }
 
+    /// Sets `dry_run` mode and returns the updated controller, forcing it on for non-Windows.
+    ///
+    /// Switching from live operation into `dry_run` first calls `disable_all` so curtains, hooks,
+    /// and speaker mute are torn down before the worker stops being used.
     pub fn with_dry_run(mut self, dry_run: bool) -> Self {
         if dry_run && !self.dry_run {
             self.disable_all();
@@ -164,14 +210,20 @@ impl PrivacyCurtainController {
         self
     }
 
+    /// Returns whether the controller simulates privacy status without a Win32 worker.
     pub fn is_dry_run(&self) -> bool {
         self.dry_run
     }
 
+    /// Returns the most recently requested privacy configuration.
     pub fn config(&self) -> PrivacyModeConfig {
         self.current_config
     }
 
+    /// Returns the live worker status when available, otherwise the last applied status.
+    ///
+    /// In `dry_run` mode, or when the worker does not answer a status query within its timeout,
+    /// this falls back to `last_status`.
     pub fn status(&self) -> PrivacyModeAppliedStatus {
         #[cfg(windows)]
         if !self.dry_run
@@ -185,6 +237,11 @@ impl PrivacyCurtainController {
 
     /// Applies `config` on the dedicated Win32 GUI/hook thread (or simulates in `dry_run` mode)
     /// and returns the verified applied status.
+    ///
+    /// In `dry_run` mode every requested flag is reported as applied. On Windows, disabling every
+    /// feature shuts the worker thread down and returns the default status; otherwise the worker is
+    /// spawned on first use. If spawning fails the error is logged and the default status returned.
+    /// The worker call blocks for up to the worker's apply timeout (3 seconds).
     pub fn apply(&mut self, config: PrivacyModeConfig) -> PrivacyModeAppliedStatus {
         self.current_config = config;
         if self.dry_run {
@@ -250,6 +307,7 @@ impl PrivacyCurtainController {
 
 impl Drop for PrivacyCurtainController {
     fn drop(&mut self) {
+        // Tear down the worker (curtains, hooks, speaker mute) before the controller disappears.
         #[cfg(windows)]
         if let Some(mut worker) = self.worker.take() {
             worker.shutdown();
@@ -259,6 +317,9 @@ impl Drop for PrivacyCurtainController {
 
 #[cfg(windows)]
 mod win32_impl {
+    //! Windows-only privacy curtain worker: owns the GUI/hook thread, curtain windows, low-level
+    //! input hooks, and the COM speaker-mute endpoint.
+
     use std::collections::VecDeque;
     use std::ffi::c_void;
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -304,15 +365,24 @@ mod win32_impl {
         WDA_EXCLUDEFROMCAPTURE_VALUE, should_block_host_ll_input,
     };
 
+    /// Private window message posted to the worker thread to wake its message loop and drain the
+    /// command queue.
     const WM_CURTAIN_WAKE: u32 = WM_APP + 0x41;
+    /// Private window message posted by the failsafe chord to disable Privacy Mode on the worker.
     const WM_CURTAIN_EMERGENCY_UNLOCK: u32 = WM_APP + 0x42;
 
+    /// Whether the low-level hooks currently swallow non-injected input; read by hooks and cleared
+    /// synchronously by the controller thread on shutdown.
     static LL_BLOCK_ENABLED: AtomicBool = AtomicBool::new(false);
+    /// Win32 thread id of the worker thread; used to post thread messages to it.
     static ACTIVE_HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
+    /// Failsafe chord detector shared between the keyboard hook and the worker thread.
     static FAILSAFE_STATE: Mutex<FailsafeChordDetector> =
         Mutex::new(FailsafeChordDetector::new());
+    /// Ensures the curtain window class is registered at most once per process.
     static REGISTER_CLASS_ONCE: Once = Once::new();
 
+    /// NUL-terminated UTF-16 window class name `PrismaPrivacyCurtain`.
     const CURTAIN_CLASS_NAME: &[u16] = &[
         b'P' as u16, b'r' as u16, b'i' as u16, b's' as u16, b'm' as u16, b'a' as u16,
         b'P' as u16, b'r' as u16, b'i' as u16, b'v' as u16, b'a' as u16, b'c' as u16,
@@ -320,29 +390,48 @@ mod win32_impl {
         b'i' as u16, b'n' as u16, 0,
     ];
 
+    /// Command sent to the worker thread through its shared queue.
     enum WorkerCmd {
+        /// Applies a configuration on the worker thread and returns the verified status.
         Apply {
+            /// Requested privacy configuration.
             config: PrivacyModeConfig,
+            /// Reply channel that receives the applied status.
             reply: mpsc::SyncSender<PrivacyModeAppliedStatus>,
         },
+        /// Asks for each live curtain `(HWND as isize, GetWindowDisplayAffinity value)`.
         QueryCurtains {
+            /// Reply channel that receives the live curtain list.
             reply: mpsc::SyncSender<Vec<(isize, u32)>>,
         },
+        /// Asks for the worker's current applied status.
         QueryStatus {
+            /// Reply channel that receives the current status.
             reply: mpsc::SyncSender<PrivacyModeAppliedStatus>,
         },
+        /// Tears down all state, exits the message loop, and acknowledges shutdown.
         Shutdown {
+            /// Reply channel signaled after teardown.
             reply: mpsc::SyncSender<()>,
         },
     }
 
+    /// Handle to the dedicated Win32 privacy worker thread and its command queue.
     pub(super) struct CurtainWorkerHandle {
+        /// Win32 thread id of the worker, captured after its message queue exists.
         thread_id: u32,
+        /// Commands drained by the worker before it blocks in `GetMessageW`.
         queue: Arc<Mutex<VecDeque<WorkerCmd>>>,
+        /// Join handle for the worker thread while it is running.
         join: Option<JoinHandle<()>>,
     }
 
     impl CurtainWorkerHandle {
+        /// Spawns the `prisma-privacy-curtain` thread and waits up to 3 seconds for it to publish
+        /// its thread id.
+        ///
+        /// Returns an error string if the OS thread cannot be spawned, the worker fails
+        /// initialization, or the startup reply times out.
         pub fn spawn() -> Result<Self, String> {
             let queue = Arc::new(Mutex::new(VecDeque::<WorkerCmd>::new()));
             let queue_bg = Arc::clone(&queue);
@@ -366,12 +455,19 @@ mod win32_impl {
             })
         }
 
+        /// Wakes the worker message loop so it drains queued commands; a no-op if the thread has
+        /// already exited.
         fn wake(&self) {
+            // SAFETY: Posting a thread message requires no open handles or window validity; the
+            // thread id was published by the worker after its message queue was created.
             unsafe {
                 let _ = PostThreadMessageW(self.thread_id, WM_CURTAIN_WAKE, WPARAM(0), LPARAM(0));
             }
         }
 
+        /// Enqueues `config` and waits up to 3 seconds for the applied status.
+        ///
+        /// Returns the default (inactive) status if the worker does not reply in time.
         pub fn apply(&self, config: PrivacyModeConfig) -> PrivacyModeAppliedStatus {
             let (tx, rx) = mpsc::sync_channel(1);
             self.queue.lock().push_back(WorkerCmd::Apply {
@@ -382,6 +478,8 @@ mod win32_impl {
             rx.recv_timeout(Duration::from_secs(3)).unwrap_or_default()
         }
 
+        /// Queries the worker for live curtain windows and their display affinity, waiting up to
+        /// 2 seconds and returning an empty list on timeout.
         pub fn query_curtains(&self) -> Vec<(isize, u32)> {
             let (tx, rx) = mpsc::sync_channel(1);
             self.queue
@@ -391,6 +489,8 @@ mod win32_impl {
             rx.recv_timeout(Duration::from_secs(2)).unwrap_or_default()
         }
 
+        /// Queries the worker for its current status, waiting up to 500 ms; returns `None` on
+        /// timeout.
         pub fn query_status(&self) -> Option<PrivacyModeAppliedStatus> {
             let (tx, rx) = mpsc::sync_channel(1);
             self.queue
@@ -400,6 +500,11 @@ mod win32_impl {
             rx.recv_timeout(Duration::from_millis(500)).ok()
         }
 
+        /// Disables input blocking immediately, asks the worker to tear down, waits up to 2
+        /// seconds for the acknowledgement, and joins the thread.
+        ///
+        /// The join itself has no timeout and blocks until the worker exits. Safe to call more
+        /// than once; the join handle is taken on the first call.
         pub fn shutdown(&mut self) {
             // Immediately clear atomic hook block before even waiting for thread wakeup!
             LL_BLOCK_ENABLED.store(false, Ordering::SeqCst);
@@ -417,18 +522,23 @@ mod win32_impl {
 
     impl Drop for CurtainWorkerHandle {
         fn drop(&mut self) {
+            // Shut down the worker if the handle is dropped without an explicit shutdown.
             if self.join.is_some() {
                 self.shutdown();
             }
         }
     }
 
+    /// Tracks and restores the default render endpoint's mute state for Privacy Mode.
     struct SpeakerMuteGuard {
+        /// Mute state read just before this guard first muted the endpoint; `None` until then.
         saved_original_mute: Option<bool>,
+        /// Whether the endpoint is currently muted because of this guard.
         currently_muted_by_us: bool,
     }
 
     impl SpeakerMuteGuard {
+        /// Creates a guard with no saved state and no active mute.
         fn new() -> Self {
             Self {
                 saved_original_mute: None,
@@ -436,7 +546,13 @@ mod win32_impl {
             }
         }
 
+        /// Opens the default render console endpoint's `IAudioEndpointVolume`.
+        ///
+        /// Must run on the worker thread, which initializes COM as apartment-threaded. Returns
+        /// `None` if COM instance creation, endpoint lookup, or interface activation fails.
         fn open_endpoint_volume() -> Option<IAudioEndpointVolume> {
+            // SAFETY: `CoCreateInstance` is called on a COM-initialized thread and returns
+            // reference-counted COM interface pointers managed by the `windows` crate.
             unsafe {
                 let enumerator: IMMDeviceEnumerator =
                     CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
@@ -447,6 +563,11 @@ mod win32_impl {
             }
         }
 
+        /// Mutes or restores the default render endpoint and returns whether it is muted by this
+        /// guard after the call.
+        ///
+        /// The first mute saves the original mute state; calling with `false` restores it. Returns
+        /// `false` if no endpoint is available or `SetMute` fails.
         fn set_muted(&mut self, want_mute: bool) -> bool {
             if want_mute {
                 if self.currently_muted_by_us {
@@ -456,6 +577,8 @@ mod win32_impl {
                     warn!("no default audio render endpoint found for Privacy Mode speaker mute");
                     return false;
                 };
+                // SAFETY: `vol` is a valid activated endpoint interface and a null event-context
+                // pointer is accepted by `GetMute`/`SetMute`.
                 unsafe {
                     if self.saved_original_mute.is_none() {
                         let orig = vol.GetMute().map(bool::from).unwrap_or(false);
@@ -479,11 +602,16 @@ mod win32_impl {
             }
         }
 
+        /// Restores the endpoint to unmuted if this guard muted it and it was originally unmuted.
+        ///
+        /// Clears saved state regardless, so a later mute captures a fresh original state.
         fn restore(&mut self) {
             if let Some(orig_muted) = self.saved_original_mute.take()
                 && !orig_muted
                 && let Some(vol) = Self::open_endpoint_volume()
             {
+                // SAFETY: `vol` is a valid activated endpoint interface and a null event-context
+                // pointer is accepted by `SetMute`.
                 unsafe {
                     if let Err(err) = vol.SetMute(false, std::ptr::null()) {
                         warn!("failed to restore local speaker mute state: {err}");
@@ -502,16 +630,24 @@ mod win32_impl {
         }
     }
 
+    /// Win32 state owned by the worker thread.
     struct WorkerState {
+        /// Handles of the curtain overlay windows created by this worker.
         curtain_hwnds: Vec<HWND>,
+        /// Installed `WH_KEYBOARD_LL` hook, if any.
         kb_hook: Option<HHOOK>,
+        /// Installed `WH_MOUSE_LL` hook, if any.
         mouse_hook: Option<HHOOK>,
+        /// Speaker mute tracker whose drop restores the original endpoint state.
         speaker_mute: SpeakerMuteGuard,
+        /// Solid black GDI brush used as the curtain class background and deleted on teardown.
         black_brush: HBRUSH,
+        /// Most recently applied configuration, consulted on `WM_DISPLAYCHANGE`.
         desired: PrivacyModeConfig,
     }
 
     impl WorkerState {
+        /// Creates worker state with no windows, no hooks, and no active speaker mute.
         fn new(black_brush: HBRUSH) -> Self {
             Self {
                 curtain_hwnds: Vec::new(),
@@ -523,6 +659,10 @@ mod win32_impl {
             }
         }
 
+        /// Applies all three privacy features on the worker thread and returns the verified status.
+        ///
+        /// Curtain windows are rebuilt from scratch when blanking is requested, hooks are installed
+        /// only when both low-level hooks succeed, and speaker mute is applied last.
         fn apply(&mut self, cfg: PrivacyModeConfig, thread_id: u32) -> PrivacyModeAppliedStatus {
             self.desired = cfg;
 
@@ -546,11 +686,15 @@ mod win32_impl {
             self.current_status_with_mute(muted)
         }
 
+        /// Returns the current status using the guard's live mute flag.
         fn current_status(&self) -> PrivacyModeAppliedStatus {
             self.current_status_with_mute(self.speaker_mute.currently_muted_by_us)
         }
 
+        /// Builds the applied status, counting only curtain windows that still exist and requiring
+        /// both hooks plus the atomic block flag to report input blocking.
         fn current_status_with_mute(&self, muted: bool) -> PrivacyModeAppliedStatus {
+            // SAFETY: `IsWindow` only inspects the handle value and is safe for stale handles.
             let valid_curtains = self
                 .curtain_hwnds
                 .iter()
@@ -567,11 +711,14 @@ mod win32_impl {
             }
         }
 
+        /// Returns `(HWND as isize, display affinity)` for each curtain window that still exists.
         fn query_curtains(&self) -> Vec<(isize, u32)> {
             let mut out = Vec::with_capacity(self.curtain_hwnds.len());
             for &hwnd in &self.curtain_hwnds {
+                // SAFETY: `IsWindow` only inspects the handle value.
                 if unsafe { IsWindow(Some(hwnd)).as_bool() } {
                     let mut affinity = 0u32;
+                    // SAFETY: `hwnd` is a live window and `affinity` is a valid out pointer.
                     let _ = unsafe { GetWindowDisplayAffinity(hwnd, &mut affinity) };
                     out.push((hwnd.0 as isize, affinity));
                 }
@@ -579,9 +726,16 @@ mod win32_impl {
             out
         }
 
+        /// Destroys existing curtains and creates one `WDA_EXCLUDEFROMCAPTURE` window per monitor.
+        ///
+        /// A window is kept only if `SetLayeredWindowAttributes` and
+        /// `SetWindowDisplayAffinity(0x11)` succeed and reading the affinity back reports
+        /// `0x11`; otherwise it is destroyed so a capturable black window never reaches the stream.
         fn rebuild_curtain_windows(&mut self) {
             self.destroy_curtain_windows();
             let rects = enumerate_monitor_rects();
+            // SAFETY: `GetModuleHandleW(None)` returns the current module handle or null, which
+            // the wrapper converts to a default (null) handle.
             let hinstance = unsafe { GetModuleHandleW(None).unwrap_or_default() };
 
             for rect in rects {
@@ -593,6 +747,9 @@ mod win32_impl {
                     | WS_EX_LAYERED
                     | WS_EX_TRANSPARENT;
 
+                // SAFETY: All window parameters are plain values and the class was registered on
+                // this thread before any curtain is created; the previous window is created on the
+                // worker thread whose message loop owns it.
                 let hwnd_res = unsafe {
                     CreateWindowExW(
                         ex_style,
@@ -618,6 +775,8 @@ mod win32_impl {
                     continue;
                 }
 
+                // SAFETY: `hwnd` was just created on this thread; all pointers passed to the GDI
+                // and DWM calls are null or point to stack locals alive for the call.
                 unsafe {
                     // Use alpha = 254 (99.6% opaque pitch-black: max physical bleed <= 1/255 LSB!)
                     // instead of 255 so Windows 11 DWM does NOT occlusion-cull the desktop windows
@@ -671,8 +830,11 @@ mod win32_impl {
             }
         }
 
+        /// Destroys every tracked curtain window that still exists and clears the list.
         fn destroy_curtain_windows(&mut self) {
             for hwnd in self.curtain_hwnds.drain(..) {
+                // SAFETY: `DestroyWindow` is called on the thread that created the window, after
+                // checking that the handle still refers to a live window.
                 unsafe {
                     if IsWindow(Some(hwnd)).as_bool() {
                         let _ = DestroyWindow(hwnd);
@@ -681,12 +843,22 @@ mod win32_impl {
             }
         }
 
+        /// Installs global `WH_KEYBOARD_LL` and `WH_MOUSE_LL` hooks if not already present.
+        ///
+        /// The hooks are bound to the worker thread (`thread_id` is stored so procedures can post
+        /// messages back) and their callbacks run through its message loop. Blocking is enabled in
+        /// `LL_BLOCK_ENABLED` only when both hooks are installed; otherwise any partial hook is
+        /// removed immediately.
         fn install_input_hooks(&mut self, thread_id: u32) {
             FAILSAFE_STATE.lock().reset();
             ACTIVE_HOOK_THREAD_ID.store(thread_id, Ordering::SeqCst);
 
+            // SAFETY: `GetModuleHandleW(None)` returns the current module handle or null, mapped to
+            // a default (null) handle by the wrapper.
             let hmod = unsafe { GetModuleHandleW(None).unwrap_or_default() };
             if self.kb_hook.is_none() {
+                // SAFETY: The callback is a valid `extern "system"` function and the module handle
+                // stays valid for the process lifetime; thread id 0 installs a global hook.
                 match unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), Some(hmod.into()), 0) }
                 {
                     Ok(h) => self.kb_hook = Some(h),
@@ -694,6 +866,8 @@ mod win32_impl {
                 }
             }
             if self.mouse_hook.is_none() {
+                // SAFETY: The callback is a valid `extern "system"` function and the module handle
+                // stays valid for the process lifetime; thread id 0 installs a global hook.
                 match unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(ll_mouse_proc), Some(hmod.into()), 0) } {
                     Ok(h) => self.mouse_hook = Some(h),
                     Err(err) => warn!("SetWindowsHookExW(WH_MOUSE_LL) failed: {err}"),
@@ -706,26 +880,37 @@ mod win32_impl {
             }
         }
 
+        /// Disables blocking, resets the failsafe detector, and unhooks any installed hooks.
         fn remove_input_hooks(&mut self) {
             LL_BLOCK_ENABLED.store(false, Ordering::SeqCst);
             FAILSAFE_STATE.lock().reset();
             if let Some(h) = self.kb_hook.take() {
+                // SAFETY: `h` is a hook handle previously returned by `SetWindowsHookExW` and owned
+                // by this state.
                 unsafe {
                     let _ = UnhookWindowsHookEx(h);
                 }
             }
             if let Some(h) = self.mouse_hook.take() {
+                // SAFETY: `h` is a hook handle previously returned by `SetWindowsHookExW` and owned
+                // by this state.
                 unsafe {
                     let _ = UnhookWindowsHookEx(h);
                 }
             }
         }
 
+        /// Removes all host-side effects: hooks, curtain windows, speaker mute, and the black
+        /// brush.
+        ///
+        /// Idempotent: each resource is taken or invalidated so a second call is a no-op.
         fn teardown_all(&mut self) {
             self.remove_input_hooks();
             self.destroy_curtain_windows();
             self.speaker_mute.restore();
             if !self.black_brush.is_invalid() {
+                // SAFETY: `black_brush` is a GDI brush created by `CreateSolidBrush` and owned by
+                // this state; it is invalidated immediately after deletion.
                 unsafe {
                     let _ = DeleteObject(HGDIOBJ(self.black_brush.0));
                 }
@@ -740,7 +925,13 @@ mod win32_impl {
         }
     }
 
+    /// Registers the curtain window class once per process with `black_brush` as its background.
+    ///
+    /// The class uses `curtain_wnd_proc`, redraw styles, and `CURTAIN_CLASS_NAME`; registration
+    /// errors are ignored because window creation later reports failure.
     fn ensure_curtain_window_class(black_brush: HBRUSH) {
+        // SAFETY: All pointers in `WNDCLASSEXW` point to static wide strings or live module data
+        // and the brush is owned by the caller for the process lifetime.
         REGISTER_CLASS_ONCE.call_once(|| unsafe {
             let hinstance = GetModuleHandleW(None).unwrap_or_default();
             let wc = WNDCLASSEXW {
@@ -756,6 +947,11 @@ mod win32_impl {
         });
     }
 
+    /// Window procedure for privacy curtain windows, called by Windows on the worker thread.
+    ///
+    /// Suppresses background erase (`WM_ERASEBKGND` returns 1), fills the paint rectangle black,
+    /// re-posts `WM_DISPLAYCHANGE` as a thread message to the worker's thread id, and defers all
+    /// other messages to `DefWindowProcW`.
     unsafe extern "system" fn curtain_wnd_proc(
         hwnd: HWND,
         msg: u32,
@@ -766,18 +962,26 @@ mod win32_impl {
             WM_ERASEBKGND => LRESULT(1),
             WM_PAINT => {
                 let mut ps = PAINTSTRUCT::default();
+                // SAFETY: `hwnd` is the window being painted and `ps` is a valid out pointer.
                 let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
                 if !hdc.is_invalid() {
+                    // SAFETY: Creates a temporary black GDI brush; it is deleted after `FillRect`.
                     let brush = unsafe { CreateSolidBrush(COLORREF(0x0000_0000)) };
+                    // SAFETY: `hdc` and `brush` are valid GDI handles and `rcPaint` belongs to
+                    // `ps`.
                     let _ = unsafe { FillRect(hdc, &ps.rcPaint, brush) };
+                    // SAFETY: `brush` was created above and is not used afterwards.
                     let _ = unsafe { DeleteObject(HGDIOBJ(brush.0)) };
                 }
+                // SAFETY: `EndPaint` matches the `BeginPaint` call above with the same `ps`.
                 let _ = unsafe { EndPaint(hwnd, &ps) };
                 LRESULT(0)
             }
             WM_DISPLAYCHANGE => {
                 let tid = ACTIVE_HOOK_THREAD_ID.load(Ordering::SeqCst);
                 if tid != 0 {
+                    // SAFETY: Posting a thread message has no pointer preconditions; the worker
+                    // thread id was published after its message queue existed.
                     unsafe {
                         let _ = PostThreadMessageW(tid, WM_DISPLAYCHANGE, wparam, lparam);
                     }
@@ -785,16 +989,26 @@ mod win32_impl {
                 LRESULT(0)
             }
             WM_DESTROY => LRESULT(0),
+            // SAFETY: Message parameters come from Windows for this window procedure.
             _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
         }
     }
 
+    /// Low-level `WH_KEYBOARD_LL` hook callback, invoked on the worker thread's message loop.
+    ///
+    /// Events with `code < 0` or a null `lparam` pass through. When blocking is enabled and the
+    /// event was not injected by PrismaDesk, key transitions feed the failsafe detector; once the
+    /// failsafe chord fires, blocking is cleared, `WM_CURTAIN_EMERGENCY_UNLOCK` is posted to the
+    /// worker, and the triggering event is passed through. Other blocked events return
+    /// `LRESULT(1)` to discard them.
     unsafe extern "system" fn ll_keyboard_proc(
         code: i32,
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
         if code >= 0 && lparam.0 != 0 {
+            // SAFETY: Windows passes a non-null pointer to `KBDLLHOOKSTRUCT` in `lparam` when
+            // `code >= 0`; the reference does not outlive the callback.
             let kb = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
             let block_enabled = LL_BLOCK_ENABLED.load(Ordering::Relaxed);
             if should_block_host_ll_input(block_enabled, kb.dwExtraInfo) {
@@ -807,6 +1021,8 @@ mod win32_impl {
                     LL_BLOCK_ENABLED.store(false, Ordering::SeqCst);
                     let tid = ACTIVE_HOOK_THREAD_ID.load(Ordering::SeqCst);
                     if tid != 0 {
+                        // SAFETY: Posting a thread message has no pointer preconditions; the
+                        // worker thread id is published and owns the message queue.
                         unsafe {
                             let _ = PostThreadMessageW(
                                 tid,
@@ -817,41 +1033,60 @@ mod win32_impl {
                         }
                     }
                     warn!("emergency local physical failsafe chord triggered; disabling Privacy Mode");
+                    // SAFETY: Passes the unmodified hook parameters to the next hook in the chain.
                     return unsafe { CallNextHookEx(None, code, wparam, lparam) };
                 }
                 return LRESULT(1);
             }
         }
+        // SAFETY: Passes the unmodified hook parameters to the next hook in the chain.
         unsafe { CallNextHookEx(None, code, wparam, lparam) }
     }
 
+    /// Low-level `WH_MOUSE_LL` hook callback, invoked on the worker thread's message loop.
+    ///
+    /// Discards (`LRESULT(1)`) mouse events when blocking is enabled and the event's
+    /// `dwExtraInfo` is not `PRISMA_INJECTED_MAGIC`; all other events pass to the next hook. Unlike
+    /// the keyboard hook it has no failsafe chord handling.
     unsafe extern "system" fn ll_mouse_proc(
         code: i32,
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
         if code >= 0 && lparam.0 != 0 {
+            // SAFETY: Windows passes a non-null pointer to `MSLLHOOKSTRUCT` in `lparam` when
+            // `code >= 0`; the reference does not outlive the callback.
             let ms = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
             let block_enabled = LL_BLOCK_ENABLED.load(Ordering::Relaxed);
             if should_block_host_ll_input(block_enabled, ms.dwExtraInfo) {
                 return LRESULT(1);
             }
         }
+        // SAFETY: Passes the unmodified hook parameters to the next hook in the chain.
         unsafe { CallNextHookEx(None, code, wparam, lparam) }
     }
 
+    /// Returns the `rcMonitor` rectangle of every active monitor in virtual-screen coordinates.
+    ///
+    /// Enumerates monitors synchronously with `EnumDisplayMonitors` and collects rectangles through
+    /// the nested callback; an enumeration error yields an empty list.
     fn enumerate_monitor_rects() -> Vec<RECT> {
+        /// `EnumDisplayMonitors` callback that appends `MONITORINFO::rcMonitor` to the `Vec<RECT>`
+        /// passed through `lparam` and returns `true` to continue enumeration.
         unsafe extern "system" fn enum_proc(
             hmon: HMONITOR,
             _hdc: HDC,
             _lprect: *mut RECT,
             lparam: LPARAM,
         ) -> BOOL {
+            // SAFETY: `enumerate_monitor_rects` passes a pointer to its stack `Vec<RECT>` as
+            // `lparam`, and enumeration is synchronous within that call.
             let rects = unsafe { &mut *(lparam.0 as *mut Vec<RECT>) };
             let mut mi = MONITORINFO {
                 cbSize: std::mem::size_of::<MONITORINFO>() as u32,
                 ..Default::default()
             };
+            // SAFETY: `hmon` comes from the enumeration callback and `mi.cbSize` is initialized.
             if unsafe { GetMonitorInfoW(hmon, &mut mi).as_bool() } {
                 rects.push(mi.rcMonitor);
             }
@@ -859,6 +1094,8 @@ mod win32_impl {
         }
 
         let mut rects: Vec<RECT> = Vec::new();
+        // SAFETY: The callback is valid and `rects` stays alive until `EnumDisplayMonitors`
+        // returns.
         unsafe {
             let _ = EnumDisplayMonitors(
                 None,
@@ -870,18 +1107,29 @@ mod win32_impl {
         rects
     }
 
+    /// Entry point of the `prisma-privacy-curtain` worker thread.
+    ///
+    /// Sets per-monitor-v2 DPI awareness so monitor rectangles are physical pixels, initializes COM
+    /// as apartment-threaded for the audio endpoint, creates the Win32 message queue before
+    /// publishing the thread id, registers the curtain window class, then loops draining queued
+    /// commands and dispatching thread/window messages until shutdown. All host state is torn down
+    /// before COM is uninitialized and the shutdown reply is sent.
     fn worker_thread_main(
         queue: Arc<Mutex<VecDeque<WorkerCmd>>>,
         ready_tx: mpsc::SyncSender<Result<u32, String>>,
     ) {
+        // SAFETY: Thread-scoped DPI awareness call with no pointers or cross-thread state.
         unsafe {
             let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         }
+        // SAFETY: Standard apartment-threaded COM initialization on this worker thread; balanced by
+        // `CoUninitialize` at the end when it succeeded.
         let com_init = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
 
         // Force Win32 message queue creation BEFORE publishing our thread ID so `PostThreadMessageW`
         // can never race with queue initialization.
         let mut msg = MSG::default();
+        // SAFETY: `msg` is a valid out pointer and `PM_NOREMOVE` only forces queue creation.
         unsafe {
             let _ = PeekMessageW(
                 &mut msg,
@@ -891,9 +1139,11 @@ mod win32_impl {
                 PM_NOREMOVE,
             );
         }
+        // SAFETY: `GetCurrentThreadId` takes no arguments and has no preconditions.
         let thread_id = unsafe { GetCurrentThreadId() };
         ACTIVE_HOOK_THREAD_ID.store(thread_id, Ordering::SeqCst);
 
+        // SAFETY: Creates an owned GDI brush that `WorkerState` deletes during teardown.
         let black_brush = unsafe { CreateSolidBrush(COLORREF(0x0000_0000)) };
         ensure_curtain_window_class(black_brush);
 
@@ -923,12 +1173,15 @@ mod win32_impl {
                     WorkerCmd::Shutdown { reply } => {
                         state.teardown_all();
                         shutdown_ack = Some(reply);
+                        // SAFETY: `PostQuitMessage` posts `WM_QUIT` to this thread's own queue.
                         unsafe { PostQuitMessage(0) };
                         break 'pump;
                     }
                 }
             }
 
+            // SAFETY: `msg` is a valid out pointer; `GetMessageW` blocks until a thread or window
+            // message arrives. Return value > 0 is a message, 0 is `WM_QUIT`, -1 an error.
             let ret = unsafe { GetMessageW(&mut msg, None, 0, 0) };
             if ret.0 <= 0 {
                 break;
@@ -949,6 +1202,8 @@ mod win32_impl {
                     _ => {}
                 }
             }
+            // SAFETY: `msg` was populated by `GetMessageW` and refers to a live window on this
+            // thread; failing `TranslateMessage` is ignored.
             unsafe {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
@@ -957,6 +1212,7 @@ mod win32_impl {
 
         state.teardown_all();
         if com_init.is_ok() {
+            // SAFETY: Matches the successful `CoInitializeEx` call on this same thread.
             unsafe { CoUninitialize() };
         }
         let _ = std::ptr::null::<c_void>();

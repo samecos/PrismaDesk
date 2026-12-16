@@ -1,3 +1,9 @@
+// ============================================================================
+// Remote desktop session page: renders the native zero-copy video texture (or
+// a preview placeholder), forwards mouse, keyboard, touch and stylus input
+// through the zero-JSON binary FFI fast paths, and offers display, virtual
+// monitor, privacy and telemetry controls.
+// ============================================================================
 import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
@@ -5,21 +11,36 @@ import 'package:material_ui/material_ui.dart';
 import '../main.dart';
 import '../models/prisma_models.dart';
 
+/// Full-desktop session page for one host display at a time.
+///
+/// Shows display chips and host controls above a Listener and KeyboardListener
+/// viewport that forwards input through `PrismaDeskFfi`, with a floating
+/// telemetry HUD and an adaptive touch/stylus bar on compact screens.
 class RemoteDesktopScreen extends StatefulWidget {
+  /// Creates the remote desktop page bound to `controller`.
   const RemoteDesktopScreen({super.key, required this.controller});
 
+  /// Shared app controller providing the active host, display selection and FFI.
   final PrismaAppController controller;
 
   @override
   State<RemoteDesktopScreen> createState() => _RemoteDesktopScreenState();
 }
 
+/// Tracks focus, HUD and touch-bar visibility and input state for [RemoteDesktopScreen].
 class _RemoteDesktopScreenState extends State<RemoteDesktopScreen> {
+  /// Focus node that receives hardware key events while the viewport is focused.
   final FocusNode _keyboardFocus = FocusNode();
+  /// Whether the floating telemetry HUD is visible.
   bool _showHud = true;
+  /// True for direct touch mapping, false for virtual-trackpad relative mode.
   bool _directTouchMode = true; // true = Direct Touch, false = Virtual Trackpad
+  /// Whether the touch/stylus bar is manually shown on wide screens.
   bool _showMobileBar = false;
+  /// Last touch position in trackpad mode, used to compute relative deltas;
+  /// `null` when no touch is active.
   Offset? _lastTrackpadPos;
+  /// Last normalized stylus pressure in the range 0 to 1, shown in the preview placeholder.
   double _lastStylusPressure = 0.0;
 
   @override
@@ -28,8 +49,13 @@ class _RemoteDesktopScreenState extends State<RemoteDesktopScreen> {
     super.dispose();
   }
 
+  /// Reports opening `display` in a dedicated local monitor window.
+  ///
+  /// Preview stub: it only shows a snack bar and does not create a secondary
+  /// Flutter window.
   void _openDisplayInLocalWindow(DisplayDescriptor display) {
-    // Desktop multi-window mapping (`desktop_multi_window` secondary Flutter window bound to track_id)
+    // A multi-window build would open a secondary Flutter window bound to the
+    // display's track id; preview mode only confirms the action.
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         content: Text(
@@ -39,6 +65,12 @@ class _RemoteDesktopScreenState extends State<RemoteDesktopScreen> {
     );
   }
 
+  /// Requests an IDD virtual display matching the current device's size and DPI.
+  ///
+  /// Converts logical size times device pixel ratio to physical pixels (clamped
+  /// to 1280 to 5120 wide and 720 to 2880 high), derives the DPI percentage
+  /// (clamped to 100 to 300) and asks the controller to create a matching
+  /// 120 Hz HDR monitor.
   void _addMatchingRetinaVirtualDisplay(BuildContext context) {
     final mq = MediaQuery.of(context);
     final physicalW = (mq.size.width * mq.devicePixelRatio).round().clamp(1280, 5120);
@@ -61,6 +93,14 @@ class _RemoteDesktopScreenState extends State<RemoteDesktopScreen> {
     );
   }
 
+  /// Forwards a Flutter pointer event to the native binary input API using `phase`.
+  ///
+  /// `phase` follows the touch and pen convention: 0 down, 1 move, 2 up, 3 cancel.
+  /// Stylus and inverted-stylus events become pen events with normalized pressure
+  /// and tilt; touch events either map directly or act as a relative trackpad;
+  /// mouse events send absolute moves (kind 0), button transitions (kind 2) or
+  /// pixel-precise wheel scrolls (kind 3). Coordinates are normalized against the
+  /// viewport constraints and clamped to 0 to 1.
   void _handlePointerEvent(
     PointerEvent ev,
     BoxConstraints constraints,
@@ -135,6 +175,7 @@ class _RemoteDesktopScreenState extends State<RemoteDesktopScreen> {
       );
     } else if (ev is PointerDownEvent || ev is PointerUpEvent) {
       final pressed = ev is PointerDownEvent;
+      // Secondary button (0x02) maps to 1, middle (0x04) to 2, otherwise left (0).
       final btn = (ev.buttons & 0x02) != 0
           ? 1
           : (ev.buttons & 0x04) != 0
@@ -277,9 +318,11 @@ class _RemoteDesktopScreenState extends State<RemoteDesktopScreen> {
               child: KeyboardListener(
                 focusNode: _keyboardFocus,
                 autofocus: true,
+                // Forward key down, repeat and up events through the binary key path.
                 onKeyEvent: (keyEvent) {
                   final pressed =
                       keyEvent is KeyDownEvent || keyEvent is KeyRepeatEvent;
+                  // Only the low 16 bits of the HID usage and logical key id fit the C ABI fields.
                   final usbHid = keyEvent.physicalKey.usbHidUsage & 0xFFFF;
                   final vk = keyEvent.logicalKey.keyId & 0xFFFF;
                   widget.controller.ffi.sendKey(
@@ -307,6 +350,8 @@ class _RemoteDesktopScreenState extends State<RemoteDesktopScreen> {
                       child: Stack(
                         fit: StackFit.expand,
                         children: [
+                          // Use the native video texture when the controller has a texture id,
+                          // otherwise show the preview placeholder.
                           if (widget.controller.nativeTextureId != null)
                             Texture(
                               textureId: widget.controller.nativeTextureId!,
@@ -375,19 +420,25 @@ class _RemoteDesktopScreenState extends State<RemoteDesktopScreen> {
   }
 }
 
+/// Floating telemetry pill showing the session summary, relay state and privacy state.
 class _GlassToGlassHud extends StatelessWidget {
+  /// Creates the HUD for `stats`, `display` and `privacyBlank`.
   const _GlassToGlassHud({
     required this.stats,
     required this.display,
     required this.privacyBlank,
   });
 
+  /// Current session telemetry.
   final SessionStats stats;
+  /// Display being shown, used for the preview fallback summary.
   final DisplayDescriptor display;
+  /// Whether the host privacy blank screen is active.
   final bool privacyBlank;
 
   @override
   Widget build(BuildContext context) {
+    // When not connected, show a static LAN preview summary at the display refresh rate.
     final summary = stats.state == SessionConnectionState.connected
         ? stats.hudSummary
         : 'Tier 0 LAN Direct • AV1/HEVC 4:4:4 Lossless • 0.8ms • ${display.refreshHz} FPS';
@@ -436,7 +487,13 @@ class _GlassToGlassHud extends StatelessWidget {
   }
 }
 
+/// Preview card shown instead of the native video texture while the texture id is `null`.
+///
+/// Displays host and display identity, resolution, DPI and HDR flags, GPU,
+/// bitrate (falling back to `142.6` Mbps when telemetry reports zero) and
+/// stylus pressure when non-zero.
 class _ZeroCopyViewportPlaceholder extends StatelessWidget {
+  /// Creates the placeholder for `host`, `display`, `stats` and `stylusPressure`.
   const _ZeroCopyViewportPlaceholder({
     required this.host,
     required this.display,
@@ -444,9 +501,13 @@ class _ZeroCopyViewportPlaceholder extends StatelessWidget {
     required this.stylusPressure,
   });
 
+  /// Host whose name and GPU are shown.
   final HostProfile host;
+  /// Display whose mode and DPI are shown.
   final DisplayDescriptor display;
+  /// Session telemetry used for bitrate and FEC details.
   final SessionStats stats;
+  /// Normalized stylus pressure in the range 0 to 1; the chip is hidden at zero.
   final double stylusPressure;
 
   @override
@@ -525,7 +586,9 @@ class _ZeroCopyViewportPlaceholder extends StatelessWidget {
   }
 }
 
+/// Bottom bar with a touch/trackpad mode switch, right-click and one-shot modifier keys.
 class _MobileAdaptiveTouchBar extends StatelessWidget {
+  /// Creates the touch bar with its current mode and callbacks.
   const _MobileAdaptiveTouchBar({
     required this.directTouchMode,
     required this.onToggleTouchMode,
@@ -533,9 +596,13 @@ class _MobileAdaptiveTouchBar extends StatelessWidget {
     required this.onRightClick,
   });
 
+  /// Whether direct touch mode is selected; false selects trackpad mode.
   final bool directTouchMode;
+  /// Called with the newly selected touch mode.
   final ValueChanged<bool> onToggleTouchMode;
+  /// Sends a key-down then key-up pair for the given 16-bit scancode and virtual-key code.
   final void Function(int scancode, int vk) onSendModifierKey;
+  /// Sends a right-button press and release at the active display.
   final VoidCallback onRightClick;
 
   @override
@@ -572,6 +639,8 @@ class _MobileAdaptiveTouchBar extends StatelessWidget {
               child: const Text('Right-Click'),
             ),
             const SizedBox(width: 6),
+            // Each modifier button sends a key-down then key-up pair using these scancode and
+            // virtual-key values.
             for (final (label, scancode, vk) in const [
               ('Ctrl', 0x1D, 0x11),
               ('Alt', 0x38, 0x12),

@@ -1,3 +1,16 @@
+//! Wake-on-LAN and smart-plug orchestration for cold-boot remote power-on.
+//!
+//! [`WakeClient::execute_wake_plan`] runs the client half of the 3-in-1 Remote Power-On flow:
+//! direct WAN WoL packets, opportunistic LAN WoL broadcasts, local HTTP smart-plug webhooks, and
+//! a signaling-server dispatch that asks `prismadesk-serverd` to trigger remote `LanWakeBuddy`
+//! nodes and server-side WAN WoL. Progress is reported as [`WakeProgressEvent`] values both
+//! through an optional unbounded channel and as the returned vector.
+//!
+//! Smart-plug bearer tokens stay on the client: `WakeMethod::SmartPlugWebhook` entries are
+//! executed locally and stripped before any `WakeHostRequest` is sent to the signaling server.
+//! Webhook requests use plain HTTP/1.1 and reject `https://` URLs. The module keeps no global
+//! state and all public entry points are async and require a Tokio runtime.
+
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
@@ -19,34 +32,63 @@ use tokio::time::timeout;
 /// Client-facing wake progress update streamed to Flutter's 1-Click Remote Power-On stepper.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WakeProgressEvent {
+    /// Random identifier shared by all events emitted from one wake-plan execution.
     pub request_id: u64,
+    /// Device id of the host being woken.
     pub target_device_id: String,
+    /// Wake stage reported by the client or the signaling server.
     pub stage: WakeStage,
+    /// Human-readable status or failure detail.
     pub detail: String,
+    /// Origin of the event: `client_wan_wol`, `client_lan_wol`, `client_webhook`,
+    /// `signaling_wake_buddy` or `signaling_server`.
     pub source: String,
 }
 
-/// Request payload used by both Rust callers and C-FFI JSON API to trigger 3-in-1 Remote Power-On.
+/// Request payload used by both Rust callers and the C-FFI JSON API to trigger 3-in-1 Remote
+/// Power-On.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WakeHostPlan {
+    /// Device id of the host to wake.
     pub target_device_id: String,
+    /// Wake methods to execute; local methods run in order and server-capable methods are
+    /// forwarded to the signaling server in the same order.
     pub methods: Vec<WakeMethod>,
-    /// Maximum seconds to wait for `WakeProgressReport` updates from `prismadesk-serverd` / `LanWakeBuddy`.
+    /// Maximum seconds to wait for `WakeProgressReport` updates from `prismadesk-serverd` /
+    /// `LanWakeBuddy`. Defaults to 6 when omitted from JSON and is clamped to `1..=30` when
+    /// listening through the signaling server.
     #[serde(default = "default_server_listen_secs")]
     pub server_listen_secs: u64,
 }
 
+/// `serde` default for `WakeHostPlan::server_listen_secs`: 6 seconds.
 fn default_server_listen_secs() -> u64 {
     6
 }
 
-/// 3-in-1 Remote Power-On client orchestrator:
-/// 1. Dispatches `SignalingMessage::WakeHostRequest` to `prismadesk-serverd` (triggering `LanWakeBuddy` & server WAN WoL).
-/// 2. Fires direct client-side `send_wol_magic_packet` for `WanDirectWol` and opportunistic LAN broadcast for `LanWakeBuddy`.
-/// 3. Executes local `SmartPlugWebhook` (HomeAssistant / MQTT HTTP bridge / Generic JSON POST) when configured on client LAN.
+/// 3-in-1 Remote Power-On client orchestrator.
+///
+/// 1. Dispatches `SignalingMessage::WakeHostRequest` to `prismadesk-serverd` (triggering remote
+///    `LanWakeBuddy` nodes and server WAN WoL).
+/// 2. Fires direct client-side `send_wol_magic_packet` for `WanDirectWol` and an opportunistic
+///    LAN broadcast for `LanWakeBuddy`.
+/// 3. Executes local `SmartPlugWebhook` requests (HomeAssistant / MQTT HTTP bridge / Generic
+///    JSON POST) when configured on the client LAN.
 pub struct WakeClient;
 
 impl WakeClient {
+    /// Executes a wake plan and returns every progress event it emitted.
+    ///
+    /// Local methods (`WanDirectWol`, `LanWakeBuddy`, `SmartPlugWebhook`) run first, one by one,
+    /// with each failure reported as a `WakeStage::Failed` event without stopping later methods.
+    /// When `cluster` is `Some` with a non-empty `signaling_endpoint`, the non-local methods are
+    /// then registered and dispatched through the signaling server, and server progress is
+    /// appended until the host service comes online, a failure is reported, or the listen
+    /// deadline expires. `requester_id` is used to build the signaling device id
+    /// (`{requester_id}-wake`).
+    ///
+    /// Every event is also sent to `progress_tx` when provided (best-effort on an unbounded
+    /// channel) and collected in the returned vector. This function always returns normally.
     pub async fn execute_wake_plan(
         cluster: Option<&ServerClusterConfig>,
         requester_id: &str,
@@ -137,6 +179,8 @@ impl WakeClient {
                     ..
                 } => {
                     // Opportunistically send LAN WoL directly from the client too (works immediately if client is on same LAN)
+                    // Fall back to the limited broadcast address when `broadcast_ip` is not an IP
+                    // literal.
                     let ip: IpAddr = broadcast_ip
                         .parse()
                         .unwrap_or(IpAddr::V4(Ipv4Addr::BROADCAST));
@@ -234,6 +278,24 @@ impl WakeClient {
         events
     }
 
+    /// Registers an ephemeral wake controller with the signaling server, sends a wake request for
+    /// the server-executable methods, and relays progress reports until the listen deadline.
+    ///
+    /// Connects to `cluster.signaling_endpoint` over TCP (3 s connect timeout), generates an
+    /// ephemeral X25519 identity, and registers with role `ControllerClient` and device id
+    /// `{requester_id}-wake`. Signaling frames are encrypted when `cluster_access_key` is set.
+    /// The server must answer with `RegisterAck { ok: true }` within 3 s. `SmartPlugWebhook`
+    /// entries are filtered out so bearer tokens never leave the client; if nothing remains, the
+    /// connection is dropped and `Ok(())` is returned after registration. Otherwise a
+    /// `WakeHostRequest` is sent and `WakeProgressReport` messages are appended to `events` (and
+    /// forwarded to `progress_tx`) with source `signaling_wake_buddy` until
+    /// `WakeStage::HostServiceOnline`, `WakeStage::Failed`, a read error, or the deadline
+    /// (`server_listen_secs` clamped to `1..=30`) is reached. Other message kinds are ignored.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when connecting or registering times out or fails, the server rejects or
+    /// does not acknowledge registration, or writing the wake request fails.
     async fn dispatch_via_signaling(
         cluster: &ServerClusterConfig,
         requester_id: &str,
@@ -338,11 +400,22 @@ impl WakeClient {
 /// Minimal parsed HTTP URL for LAN SmartPlug / HomeAssistant / MQTT bridge webhooks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ParsedHttpUrl {
+    /// Authority as written in the URL, sent verbatim as the HTTP `Host` header.
     host_header: String,
+    /// `host:port` TCP target; port defaults to `80` when the authority has no colon.
     connect_target: String,
+    /// Request path (including any query), defaulting to `/`.
     path: String,
 }
 
+/// Parses an `http://` webhook URL into a `ParsedHttpUrl`.
+///
+/// The URL is trimmed and split at the first `/` into authority and path (a missing path becomes
+/// `/`). Only plain `http://` is accepted; a missing port is filled with `80`.
+///
+/// # Errors
+///
+/// Returns an error for `https://` URLs, any other scheme, or an empty authority.
 fn parse_http_url(url: &str) -> AnyhowResult<ParsedHttpUrl> {
     let trimmed = url.trim();
     let rest = if let Some(s) = trimmed.strip_prefix("http://") {
@@ -376,6 +449,18 @@ fn parse_http_url(url: &str) -> AnyhowResult<ParsedHttpUrl> {
     })
 }
 
+/// Sends one HTTP/1.1 `POST` with a JSON body to a parsed LAN webhook endpoint.
+///
+/// Connects to `connect_target` with a 3 s timeout and writes a `Connection: close` request
+/// with `Content-Type: application/json`, `Content-Length`, and an `Authorization: Bearer`
+/// header when `bearer_token` is `Some` and non-empty. Reads at most 512 response bytes with a
+/// 3 s timeout, inspects only the first line, and treats it as success when it contains `" 2"`,
+/// returning that status line. An empty read is treated as `HTTP/1.1 200 OK`.
+///
+/// # Errors
+///
+/// Returns an error on connect timeout or failure, write or read failure, response timeout, or
+/// a non-2xx status line.
 async fn send_http_json_post(
     parsed: &ParsedHttpUrl,
     bearer_token: Option<&str>,
@@ -424,6 +509,16 @@ async fn send_http_json_post(
 }
 
 /// Executes a local LAN Smart Plug / HomeAssistant / MQTT HTTP Bridge webhook.
+///
+/// For `HomeAssistantRest` with a root path (`/`), the request path is replaced with
+/// `/api/services/switch/turn_off` or `/api/services/switch/turn_on`; other providers and
+/// explicit paths use `endpoint_url` as given. When `power_cycle_if_needed` is true, an `off`
+/// request is sent first (its failure is ignored), followed by a 500 ms delay, before the `on`
+/// request. Returns the HTTP status line of the final `on` request.
+///
+/// # Errors
+///
+/// Returns an error when the URL cannot be parsed or the final `on` HTTP request fails.
 pub async fn execute_smart_plug_webhook(
     provider: WebhookProvider,
     endpoint_url: &str,
@@ -439,6 +534,7 @@ pub async fn execute_smart_plug_webhook(
             off_parsed.path = "/api/services/switch/turn_off".into();
         }
         let off_body = build_webhook_payload(provider, entity_or_topic, "off");
+        // Best-effort power-off; failure is ignored so the following power-on still runs.
         let _ = send_http_json_post(&off_parsed, bearer_token, &off_body).await;
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
@@ -451,6 +547,11 @@ pub async fn execute_smart_plug_webhook(
     send_http_json_post(&on_parsed, bearer_token, &on_body).await
 }
 
+/// Builds the provider-specific JSON body for a webhook request.
+///
+/// `HomeAssistantRest` sends `{"entity_id": ..., "state": state}`; `MqttBrokerHttpBridge` sends
+/// `{"topic": ..., "payload": state.to_uppercase()}`; `GenericJsonPost` sends
+/// `{"target": ..., "power": state}`.
 fn build_webhook_payload(provider: WebhookProvider, entity_or_topic: &str, state: &str) -> String {
     match provider {
         WebhookProvider::HomeAssistantRest => {

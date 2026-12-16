@@ -1,25 +1,71 @@
-//! PrismaDesk Windows Host Engine:
-//! - Zero-copy DXGI Desktop Duplication & WGC Seamless Window Capture (`capture_dxgi_wgc`)
-//! - D3D11 HLSL Compute Shaders for BGRA -> BT.709 YUV 4:4:4 & Dual-NV12 chroma split (`gpu_shader`)
-//! - Dynamic `nvEncodeAPI64.dll` FFI encoder tailored for NVIDIA RTX 5070 Ti Blackwell & Dual-NV12 fallback (`encode_nvenc`)
-//! - Indirect Display Driver (IDD) virtual monitor & privacy screen controller (`virtual_display`)
-//! - Seamless RemoteApp scanner, sandbox launcher, and Win32 `HWND` window/popup tree tracker (`seamless_app`)
-//! - Low-latency 48kHz stereo WASAPI global & process-isolated audio capture (`audio_wasapi`)
-//! - Win32 `SendInput` high-precision input injector & Session 0 Power Manager (`input_power`)
-//! - Encrypted P2P / Relay hot-standby async session runtime (`session_runner`)
+//! PrismaDesk Windows host engine: capture, GPU color conversion, hardware encoding, audio, input
+//! and the async streaming session used by the standalone `prismadesk-host` daemon.
+//!
+//! The crate is the Windows host side of PrismaDesk. It has two entry points: the standalone
+//! `prismadesk-host` binary (`src/main.rs`) and the desktop client's host mode, which reuses the
+//! capture, NVENC, audio and input modules. Every public module is re-exported at the crate root,
+//! so `HostConfig`, `HostRuntime` and the backend types can be imported directly from
+//! `prismadesk_host`.
+//!
+//! Module map:
+//! - [`capture_dxgi_wgc`]: zero-copy DXGI Desktop Duplication, Windows Graphics Capture and a
+//!   synthetic test-pattern backend.
+//! - [`gpu_shader`]: D3D11 HLSL compute shaders converting BGRA to BT.709 YUV 4:4:4 or splitting
+//!   Dual-NV12, plus CPU reference implementations.
+//! - [`encode_nvenc`]: NVENC hardware encoder through dynamic `nvEncodeAPI64.dll` FFI, codec and
+//!   chroma negotiation, and a synthetic fallback encoder.
+//! - [`virtual_display`]: IDD virtual monitor lifecycle, Win32 display-mode matching/restore and
+//!   privacy blanking.
+//! - [`seamless_app`]: Seamless RemoteApp scanner, sandboxed launcher and Win32 `HWND`
+//!   window/popup tree tracker.
+//! - [`audio_wasapi`]: 48 kHz stereo WASAPI capture (system loopback or process-isolated) with
+//!   resampling and a silent test capturer.
+//! - [`input_power`]: Win32 `SendInput` input injection and Session 0 power commands.
+//! - [`clipboard_win`]: Win32 clipboard synchronization for text, HTML and PNG/CF_DIB with echo
+//!   suppression.
+//! - [`privacy_curtain`]: local blackout curtain windows and low-level physical input lockout.
+//! - [`display_reconciler`]: platform-independent client display topology reconciliation with a
+//!   mockable side-effect backend.
+//! - [`session_runner`]: host session engine (`HostSessionEngine`), `HostConfig` and the async
+//!   `HostRuntime` daemon.
+//!
+//! Platform support: the engine targets Windows. Windows-only APIs are gated behind
+//! `#[cfg(windows)]`, and some components (for example the IDD client) provide a stub on other
+//! platforms; pure negotiation, Dual-NV12 math and session-wiring tests use synthetic or dry-run
+//! backends.
 
+/// 48 kHz stereo WASAPI capture (system loopback or process-isolated) with resampling and a
+/// silent test capturer.
 pub mod audio_wasapi;
+/// Zero-copy screen and window capture backends (DXGI Desktop Duplication, Windows Graphics
+/// Capture, synthetic test pattern).
 pub mod capture_dxgi_wgc;
+/// Win32 clipboard synchronization with PlainText, HTML and PNG/CF_DIB codecs and echo
+/// suppression.
 pub mod clipboard_win;
+/// Platform-independent client display topology reconciliation with a mockable side-effect
+/// backend.
 pub mod display_reconciler;
+/// NVENC hardware encoder (dynamic `nvEncodeAPI64.dll` FFI), codec/chroma negotiation and
+/// synthetic fallback.
 pub mod encode_nvenc;
+/// D3D11 compute-shader dispatchers for BGRA to BT.709 YUV 4:4:4 and Dual-NV12 plus CPU
+/// reference conversions.
 pub mod gpu_shader;
+/// Blocking duplex JSON client for the PrismaDesk IDD virtual-display driver control pipe.
 pub mod idd_client;
+/// Win32 `SendInput` input injection and Session 0 power commands.
 pub mod input_power;
+/// NVENC SDK ABI definitions pinned to the SDK header layout.
 mod nvenc_api;
+/// Local privacy curtain windows (`WDA_EXCLUDEFROMCAPTURE`) and low-level physical input
+/// lockout.
 pub mod privacy_curtain;
+/// Seamless RemoteApp app scanner, sandboxed launcher and Win32 window/popup tree tracking.
 pub mod seamless_app;
+/// Host session engine, configuration and the async signaling/streaming runtime.
 pub mod session_runner;
+/// IDD virtual monitor control, Win32 display-mode matching/restore and privacy blanking.
 pub mod virtual_display;
 
 pub use audio_wasapi::*;
@@ -35,6 +81,12 @@ pub use seamless_app::*;
 pub use session_runner::*;
 pub use virtual_display::*;
 
+/// Unit and live-hardware tests for the host engine.
+///
+/// Pure tests exercise codec negotiation, Dual-NV12 math, window tracking, virtual display
+/// transitions and session wiring with synthetic or dry-run backends. Tests marked `#[ignore]`
+/// need real NVENC/D3D11 hardware, and `#[cfg(windows)]` tests exercise live Win32, DXGI,
+/// clipboard or WASAPI state and are only compiled on Windows.
 #[cfg(test)]
 mod tests {
     use prismadesk_proto::{
@@ -416,6 +468,86 @@ mod tests {
                 focused_window_id: Some(id)
             } if *id == main_hwnd
         )));
+    }
+
+    #[test]
+    fn seamless_commands_require_tracked_window_and_close_waits_for_os_confirmation() {
+        let mut controller = SeamlessAppController::new().with_dry_run(true);
+        let mut virtual_display = VirtualDisplayController::new(DisplayTopology {
+            displays: Vec::new(),
+            privacy_blank_screen: false,
+        })
+        .with_dry_run(true);
+        let snapshot = WindowSnapshot {
+            hwnd: 0x1001,
+            owner_hwnd: 0,
+            process_id: 4242,
+            class_name: "Notepad".into(),
+            title: "Unsaved document".into(),
+            bounds: WindowBounds {
+                x: 0,
+                y: 0,
+                width: 800,
+                height: 600,
+            },
+            dpi_scale_percent: 100,
+            is_resizable: true,
+            is_focused: true,
+            z_order: 0,
+            is_tool_window: false,
+            has_caption: true,
+        };
+        controller.tracker_mut().track_pid(4242);
+        controller
+            .tracker_mut()
+            .reconcile_snapshot(std::slice::from_ref(&snapshot));
+
+        let foreign_commands = vec![
+            SeamlessClientCommand::MoveOrResizeWindow {
+                window_id: 0xDEAD,
+                new_bounds: snapshot.bounds,
+            },
+            SeamlessClientCommand::FocusWindow { window_id: 0xDEAD },
+            SeamlessClientCommand::MinimizeWindow { window_id: 0xDEAD },
+            SeamlessClientCommand::MaximizeOrRestoreWindow { window_id: 0xDEAD },
+            SeamlessClientCommand::CloseWindow { window_id: 0xDEAD },
+        ];
+        for command in foreign_commands {
+            assert!(
+                controller
+                    .handle_command(command, &mut virtual_display)
+                    .is_empty(),
+                "foreign HWND commands must not produce state changes"
+            );
+        }
+
+        assert!(
+            controller
+                .handle_command(
+                    SeamlessClientCommand::CloseWindow { window_id: 0x1001 },
+                    &mut virtual_display,
+                )
+                .is_empty(),
+            "WM_CLOSE is a request, not confirmation of closure"
+        );
+        assert!(
+            controller.tracker().get_window(0x1001).is_some(),
+            "a save prompt may keep the window alive"
+        );
+        let cancelled_close = controller
+            .tracker_mut()
+            .reconcile_snapshot(std::slice::from_ref(&snapshot));
+        assert!(!cancelled_close.iter().any(|event| matches!(
+            event,
+            SeamlessWindowEvent::WindowClosed { window_id: 0x1001 }
+        )));
+
+        let confirmed_close = controller.tracker_mut().reconcile_snapshot(&[]);
+        assert!(confirmed_close.iter().any(|event| matches!(
+            event,
+            SeamlessWindowEvent::WindowClosed { window_id: 0x1001 }
+        )));
+        assert!(controller.tracker().get_window(0x1001).is_none());
     }
 
     // ========================================================================
@@ -834,14 +966,16 @@ mod tests {
         const WIDTH: u32 = 1920;
         const HEIGHT: u32 = 1080;
 
+        /// Off-screen BGRA8 texture uploaded with the test pattern, its capture backend and the
+        /// CPU copy of the pattern for reference comparisons.
         struct TestSurface {
             backend: DxgiWgcCaptureBackend,
             texture: ID3D11Texture2D,
             pixels: Vec<u8>,
         }
 
-        /// BGRA8 pattern: colour bars, a grey ramp, and a band of 1px red/green stripes
-        /// (the worst case for 4:2:0 chroma subsampling).
+        /// Builds the 1920x1080 BGRA8 test pattern: colour bars, a grey ramp, and a band of 1px
+        /// red/green stripes (the worst case for 4:2:0 chroma subsampling).
         fn test_pattern() -> Vec<u8> {
             let mut pixels = vec![0u8; (WIDTH * HEIGHT * 4) as usize];
             for y in 0..HEIGHT {
@@ -873,6 +1007,8 @@ mod tests {
             pixels
         }
 
+        /// Creates a 1920x1080 BGRA8 texture on a fresh capture backend and uploads the test
+        /// pattern into it.
         fn create_surface() -> TestSurface {
             let backend = DxgiWgcCaptureBackend::new(0).expect("D3D11 device");
             let desc = D3D11_TEXTURE2D_DESC {
@@ -891,6 +1027,8 @@ mod tests {
                 MiscFlags: 0,
             };
             let mut texture: Option<ID3D11Texture2D> = None;
+            // SAFETY: `desc` is a valid local descriptor, `texture` is a valid out-pointer for the
+            // duration of the call, and the D3D11 device is live.
             unsafe {
                 backend
                     .d3d11_device()
@@ -900,6 +1038,9 @@ mod tests {
             let texture = texture.expect("texture");
             let pixels = test_pattern();
             let resource: ID3D11Resource = texture.cast().expect("ID3D11Resource");
+            // SAFETY: `pixels` holds `WIDTH * HEIGHT * 4` bytes from `test_pattern()`, the source
+            // depth pitch is `WIDTH * 4`, and the destination texture has the same dimensions, so
+            // the upload stays in bounds of both buffers.
             unsafe {
                 backend.d3d11_context().UpdateSubresource(
                     &resource,
@@ -966,6 +1107,7 @@ mod tests {
             (stream, info, resolved)
         }
 
+        /// Returns the workspace `target/` path used to stage bitstreams for ffmpeg checks.
         fn out_path(name: &str) -> PathBuf {
             PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                 .join("../../target")
@@ -1032,7 +1174,8 @@ mod tests {
             let mut sum_sq = 0.0f64;
             let mut max_err = 0i32;
             for i in 0..plane {
-                // Limited-range BT.709: Y in 16..=235, Cb/Cr in 16..=240.
+                // Limited-range YCbCr (Y in 16..=235, Cb/Cr in 16..=240); the matrix coefficients
+                // are selected by `bt709`.
                 let y = (yuv[i] as f64 - 16.0) * 255.0 / 219.0;
                 let cb = (yuv[plane + i] as f64 - 128.0) * 255.0 / 224.0;
                 let cr = (yuv[2 * plane + i] as f64 - 128.0) * 255.0 / 224.0;
@@ -1058,7 +1201,8 @@ mod tests {
             (psnr, max_err)
         }
 
-        /// Native 4:4:4 keeps 1px chroma detail, and the picture must match under BT.709.
+        /// Asserts that a decoded native 4:4:4 frame keeps 1px chroma detail and matches the
+        /// source under BT.709 better than under BT.601.
         fn assert_decoded_native_444(surface: &TestSurface, yuv: &[u8]) {
             let row = ((HEIGHT / 4 + HEIGHT / 8) * WIDTH) as usize;
             let u = &yuv[(WIDTH * HEIGHT) as usize..];
@@ -1107,23 +1251,33 @@ mod tests {
                 MiscFlags: 0,
             };
             let mut staging = None;
+            // SAFETY: `desc` is a valid local NV12 staging descriptor and `staging` is a valid
+            // out-pointer; the device is live.
             unsafe { device.CreateTexture2D(&desc, None, Some(&mut staging)) }
                 .expect("staging texture");
             let staging = staging.expect("staging texture");
+            // SAFETY: both textures are valid, live ID3D11Texture2D objects on the same device
+            // with identical NV12 `WIDTH x HEIGHT` descriptors.
             unsafe { context.CopyResource(&staging, tex) };
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            // SAFETY: `staging` was created with CPU read access and `mapped` is a valid
+            // out-pointer for the returned row pitch and data pointer; it is unmapped below.
             unsafe { context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) }
                 .expect("map staging");
             let pitch = mapped.RowPitch as usize;
             let data = mapped.pData as *const u8;
             let mut y = Vec::with_capacity((WIDTH * HEIGHT) as usize);
             for row in 0..HEIGHT as usize {
+                // SAFETY: the mapped NV12 staging texture has `pitch >= WIDTH` bytes per row for
+                // `HEIGHT` rows, so every slice lies inside one mapped row.
                 y.extend_from_slice(unsafe {
                     std::slice::from_raw_parts(data.add(row * pitch), WIDTH as usize)
                 });
             }
             let mut uv = Vec::with_capacity((WIDTH * HEIGHT / 2) as usize);
             for row in 0..(HEIGHT / 2) as usize {
+                // SAFETY: NV12 chroma rows start at row `HEIGHT` and there are `HEIGHT / 2` of
+                // them, all inside the same mapped allocation.
                 uv.extend_from_slice(unsafe {
                     std::slice::from_raw_parts(
                         data.add((HEIGHT as usize + row) * pitch),
@@ -1131,11 +1285,13 @@ mod tests {
                     )
                 });
             }
+            // SAFETY: `staging` is currently mapped by the `Map` call above and is unmapped once.
             unsafe { context.Unmap(&staging, 0) };
             (y, uv)
         }
 
-        /// The Dual-NV12 compute shader must produce exactly the CPU reference layout.
+        /// Verifies that the Dual-NV12 compute shader matches the CPU reference layout within
+        /// 1 LSB per sample for both substreams.
         #[test]
         #[ignore = "requires a D3D11 GPU"]
         fn d3d11_dual_nv12_compute_shader_matches_cpu_reference() {
@@ -2001,6 +2157,8 @@ mod tests {
         use crate::capture_dxgi_wgc::windows_dxgi::DxgiWgcCaptureBackend;
 
         // Ensure physical display is awake from idle DPMS sleep before testing live DXGI capture
+        // SAFETY: `SetThreadExecutionState` only takes plain flag bits and has no pointer
+        // preconditions; call errors are ignored.
         unsafe {
             use windows::Win32::System::Power::{
                 ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState,
@@ -2017,7 +2175,11 @@ mod tests {
         // topmost windows so even on an all-black desktop wallpaper the underlying desktop is
         // provably bright and non-black, and repainting it triggers a fresh DWM/DXGI frame!
         let static_class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+        // SAFETY: passing `None` returns the module handle of the current executable; no pointers
+        // cross the boundary.
         let hinst = unsafe { GetModuleHandleW(None).unwrap_or_default() };
+        // SAFETY: `static_class` is a NUL-terminated UTF-16 literal kept alive for the call and
+        // all other pointer arguments are `None`; the returned handle is checked by `expect`.
         let beacon_hwnd = unsafe {
             CreateWindowExW(
                 WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
@@ -2035,12 +2197,16 @@ mod tests {
             )
             .expect("create bright beacon window")
         };
+        // SAFETY: `beacon_hwnd` is the live window created immediately above and errors are
+        // deliberately ignored while showing it.
         unsafe {
             let _ = ShowWindow(beacon_hwnd, SW_SHOWNOACTIVATE);
             let _ = UpdateWindow(beacon_hwnd);
         }
 
         // Paint bright cyan (B=255, G=200, R=40) into the beacon window
+        // SAFETY: the closure is only called with the live `beacon_hwnd`; GDI handles are checked
+        // for validity and released inside the block before it returns.
         let paint_beacon = |hwnd: HWND, color: u32| unsafe {
             let hdc = GetDC(Some(hwnd));
             if !hdc.is_invalid() {
@@ -2078,6 +2244,8 @@ mod tests {
         for &(raw_hwnd, affinity) in &curtains {
             assert_ne!(raw_hwnd, 0);
             assert!(
+                // SAFETY: `IsWindow` accepts any raw window handle value without dereferencing
+                // Rust memory.
                 unsafe { IsWindow(Some(HWND(raw_hwnd as *mut _))).as_bool() },
                 "curtain HWND must be a live Win32 window"
             );
@@ -2097,6 +2265,8 @@ mod tests {
         let mut toggle = false;
         while Instant::now() < deadline {
             toggle = !toggle;
+            // SAFETY: `msg`, `beacon_hwnd` and the stack out-pointers are valid for every call;
+            // the block only pumps messages and repositions/repaints the live beacon window.
             unsafe {
                 use windows::Win32::UI::WindowsAndMessaging::{
                     DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, SWP_NOACTIVATE, SWP_NOSIZE,
@@ -2154,12 +2324,16 @@ mod tests {
         // Drop PrivacyCurtainController and beacon window BEFORE any potential assertion panic so cleanup is immediate
         let recorded_hwnds: Vec<isize> = curtains.iter().map(|&(h, _)| h).collect();
         drop(curtain);
+        // SAFETY: `beacon_hwnd` is the window created earlier in this test and is destroyed
+        // exactly once.
         unsafe {
             let _ = DestroyWindow(beacon_hwnd);
         }
 
         for raw_hwnd in recorded_hwnds {
             assert!(
+                // SAFETY: `IsWindow` accepts any raw window handle value without dereferencing
+                // Rust memory.
                 !unsafe { IsWindow(Some(HWND(raw_hwnd as *mut _))).as_bool() },
                 "dropping PrivacyCurtainController must destroy every curtain HWND"
             );

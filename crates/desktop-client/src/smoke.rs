@@ -1,4 +1,14 @@
 //! Window-less run modes used to verify a build on a machine without a desktop session.
+//!
+//! These modes back `--smoke-host`, `--console-host` (Windows only) and `--smoke-connect` from
+//! `main.rs` and never create an egui window. `host` runs the embedded `HostAgent` together
+//! with LAN discovery for a fixed number of seconds; `console_host` is the long-running host
+//! worker spawned by the Windows service inside the active console session and reloads its
+//! configuration file when the desktop UI saves settings; `connect` opens a real viewer
+//! session, decodes every remote track and prints periodic statistics.
+//!
+//! Each entry point builds its own multi-threaded tokio runtime and blocks until the run ends.
+//! Status is printed to stdout and errors are returned to `main`.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -13,6 +23,16 @@ use crate::host::{HostAgent, HostStatus, backend_factory, settings_from_config};
 use crate::viewer::{self, ConnectRequest, MultiTrackSink, ViewerSinks};
 
 /// Runs the host side and discovery for `secs` seconds, printing what they see.
+///
+/// Starts a `HostAgent` with `allow_incoming` taken from `cfg.is_hosting_enabled()`, builds the
+/// LAN beacon with the matching capability flags, and starts `Discovery` in announcing mode only
+/// when hosting is enabled (otherwise passive). Prints one status line per second with the
+/// registration state, direct-LAN listener, session count, last error and discovered peers, then
+/// stops the agent.
+///
+/// # Errors
+///
+/// Returns an error when the tokio runtime cannot be built.
 pub fn host(cfg: AppConfig, secs: u64) -> Result<(), Box<dyn std::error::Error>> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -36,6 +56,8 @@ pub fn host(cfg: AppConfig, secs: u64) -> Result<(), Box<dyn std::error::Error>>
     beacon.signaling = cluster.map(|c| c.signaling_endpoint);
     beacon.direct_port = if allow_incoming { cfg.direct_port } else { 0 };
     beacon.public_key_x25519 = allow_incoming.then(|| identity.public_bytes());
+    // Discovery is optional for a smoke run: a bind failure (for example port 21120 already in
+    // use) only leaves `discovery` as `None`.
     let discovery =
         Discovery::start_with_mode(beacon, DEFAULT_LAN_DISCOVERY_PORT, allow_incoming).ok();
     println!(
@@ -72,8 +94,19 @@ pub fn host(cfg: AppConfig, secs: u64) -> Result<(), Box<dyn std::error::Error>>
 }
 
 /// Long-running headless host worker spawned inside the physical Windows console session by
-/// `PrismaDeskService` (`--console-host`). Automatically hot-reloads `cfg_path` whenever the user
-/// saves updated settings in the desktop GUI.
+/// `PrismaDeskService` (`--console-host`).
+///
+/// Forces hosting on, then starts a `HostAgent` and LAN discovery. Every second it publishes the
+/// live host state into the beacon (the bound direct port while the listener is running, and the
+/// busy flag while sessions exist). It automatically hot-reloads `cfg_path` whenever the file's
+/// modification time changes (for example when the user saves updated settings in the desktop
+/// GUI): the current agent and discovery are stopped, the shared status is reset, and a fresh
+/// pair is started from the reloaded, hosting-enabled configuration.
+///
+/// # Errors
+///
+/// Returns an error only when the tokio runtime cannot be built; the loop runs until the process
+/// is terminated by the service supervisor.
 #[cfg(windows)]
 pub fn console_host(
     mut cfg: AppConfig,
@@ -85,6 +118,7 @@ pub fn console_host(
         .build()?;
     let status = Arc::new(Mutex::new(HostStatus::default()));
 
+    // Starts a fresh host agent and discovery pair; discovery failures are non-fatal.
     let start_pair = |c: &AppConfig| {
         let cluster = c.server.to_cluster();
         let identity = c.identity();
@@ -109,6 +143,7 @@ pub fn console_host(
     };
 
     let (mut agent, mut discovery) = start_pair(&cfg);
+    // Remember the configuration file's modification time to detect saves from the UI.
     let mut last_mtime = std::fs::metadata(&cfg_path).and_then(|m| m.modified()).ok();
 
     runtime.block_on(async {
@@ -116,6 +151,8 @@ pub fn console_host(
             tokio::time::sleep(Duration::from_secs(1)).await;
             let st = status.lock().clone();
             if let Some(disc) = &discovery {
+                // Publish live listener state so a stale direct port is withdrawn once the
+                // listener stops.
                 disc.update_beacon(|b| {
                     b.direct_port = if st.direct_listening {
                         st.direct_port
@@ -128,6 +165,8 @@ pub fn console_host(
             let cur_mtime = std::fs::metadata(&cfg_path).and_then(|m| m.modified()).ok();
             if cur_mtime.is_some() && cur_mtime != last_mtime {
                 last_mtime = cur_mtime;
+                // Reload and force hosting back on: the service exists to host, and the fresh
+                // host pieces must not inherit counts from the replaced agent.
                 let (mut reloaded, _) = crate::config::load_or_create_at(Some(&cfg_path));
                 reloaded.enable_hosting();
                 cfg = reloaded;
@@ -147,7 +186,20 @@ pub fn console_host(
 
 /// Connects to "lan:IP:PORT" or to a device id through the configured server, decodes all remote
 /// display tracks simultaneously, prints stats for `secs` seconds and succeeds only when at least
-/// one frame was decoded. With `send_input` it also sends mouse and keyboard events every second.
+/// one frame was decoded.
+///
+/// The target is resolved by `viewer::route_for`. Background threads drain queued audio packets
+/// and sample presented video PTS every 5 ms so A/V skew reflects real playback instead of the
+/// 1 Hz stats loop. With `send_input` it also sends an absolute mouse move, a left click and an
+/// "A" key press/release every second to the primary display (or the first display when none is
+/// primary). When `PRISMADESK_SMOKE_DISPLAY` holds a numeric display id, the session switches to
+/// that single display after connecting. When `PRISMADESK_SMOKE_PPM` names a file, the last
+/// decoded frame is written there as a binary PPM (P6).
+///
+/// # Errors
+///
+/// Returns an error when the route cannot be resolved, connecting fails, sending input fails,
+/// the PPM file cannot be written, or the session ends without decoding a frame.
 pub fn connect(
     cfg: AppConfig,
     target: &str,
@@ -184,6 +236,8 @@ pub fn connect(
                 d.display_id, d.name, d.width, d.height, d.refresh_hz, d.is_primary
             );
         }
+        // Optional display selection for automated checks: a numeric display id switches the
+        // session to that single display.
         if let Ok(want) = std::env::var("PRISMADESK_SMOKE_DISPLAY")
             && let Ok(did) = want.parse::<u32>()
         {
@@ -201,6 +255,7 @@ pub fn connect(
     let viewer_sess = Arc::new(Mutex::new(viewer_sess));
     // Continuously drain the bounded audio queue into the WASAPI renderer (5ms cadence) so the
     // measured A/V skew reflects real production behavior instead of the 1 Hz stats loop.
+    // Audio drain thread spawn failure is non-fatal for a smoke run.
     let audio_drain = {
         let player = Arc::clone(&audio_player);
         let sink = Arc::clone(&viewer_sess);
@@ -345,6 +400,8 @@ pub fn connect(
             last_ready = Some(ready);
         }
     }
+    // Write the last decoded frame as binary PPM (P6) when requested; the frame is RGBA in
+    // memory, so the alpha byte of each pixel is dropped.
     if let (Ok(path), Some(ready)) = (std::env::var("PRISMADESK_SMOKE_PPM"), last_ready.as_ref()) {
         use std::io::Write;
         let mut f = std::fs::File::create(&path)?;
@@ -370,6 +427,7 @@ pub fn connect(
         let _ = handle.join();
     }
     drop(viewer_sess);
+    // A session that never produced a decoded picture is a failed smoke run even if it connected.
     if total_decoded == 0 {
         return Err("连接成功但没有解出任何画面".into());
     }

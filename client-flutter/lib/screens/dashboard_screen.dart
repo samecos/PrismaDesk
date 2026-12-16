@@ -1,11 +1,23 @@
+// ============================================================================
+// Workstations dashboard: lists preview hosts, shows the active cluster
+// banner and drives connections (full desktop or seamless launcher),
+// 3-in-1 remote wake progress and one-click host power actions.
+// ============================================================================
 import 'package:material_ui/material_ui.dart';
 
 import '../main.dart';
 import '../models/prisma_models.dart';
 
+/// Dashboard page listing known host workstations.
+///
+/// Shows an "Engine Preview Mode" chip when `controller` uses the mock FFI
+/// and a "Native Rust FFI Active" chip otherwise. Each host card connects
+/// directly on the LAN or opens the 3-in-1 wake progress dialog.
 class DashboardScreen extends StatelessWidget {
+  /// Creates the dashboard bound to `controller`.
   const DashboardScreen({super.key, required this.controller});
 
+  /// Shared app controller providing hosts, cluster info and connection actions.
   final PrismaAppController controller;
 
   @override
@@ -72,10 +84,16 @@ class DashboardScreen extends StatelessWidget {
     );
   }
 
+  /// Triggers a wake plan for `host` and shows a dialog tracking its progress stages.
+  ///
+  /// The dialog listens to [PrismaAppController] and marks each step reached
+  /// when a matching [WakeStage] event arrives. Once `hostServiceOnline` is
+  /// reached it offers a Connect Now action that opens the full desktop session.
   Future<void> _showWakeDialog(BuildContext context, HostProfile host) async {
     controller.triggerRemoteWake(host);
     await showDialog<void>(
       context: context,
+      // Rebuild the dialog as wake events arrive so step status stays current.
       builder: (ctx) => AnimatedBuilder(
         animation: controller,
         builder: (context, _) {
@@ -174,9 +192,12 @@ class DashboardScreen extends StatelessWidget {
   }
 }
 
+/// Compact banner summarizing the configured signaling endpoint and relay count.
 class _ClusterStatusBanner extends StatelessWidget {
+  /// Creates the banner bound to `controller`.
   const _ClusterStatusBanner({required this.controller});
 
+  /// Shared app controller providing the cluster configuration and navigation.
   final PrismaAppController controller;
 
   @override
@@ -223,15 +244,20 @@ class _ClusterStatusBanner extends StatelessWidget {
   }
 }
 
+/// Card for one host showing status, codec badge, display count and action buttons.
 class _HostCard extends StatelessWidget {
+  /// Creates a host card for `host`.
   const _HostCard({
     required this.host,
     required this.controller,
     required this.onOpenWakeDialog,
   });
 
+  /// Host workstation rendered by this card.
   final HostProfile host;
+  /// Shared app controller used for power actions and connections.
   final PrismaAppController controller;
+  /// Opens the wake progress dialog for this host.
   final VoidCallback onOpenWakeDialog;
 
   @override
@@ -266,6 +292,7 @@ class _HostCard extends StatelessWidget {
                     overflow: TextOverflow.ellipsis,
                   ),
                 ),
+                // Power actions are sent immediately, without a confirmation step.
                 PopupMenuButton<HostPowerAction>(
                   tooltip: '1-Click Host Power Control',
                   icon: const Icon(Icons.power_settings_new_rounded),
@@ -334,6 +361,7 @@ class _HostCard extends StatelessWidget {
               spacing: 10,
               runSpacing: 8,
               children: [
+                // Offline hosts offer the wake flow; online hosts can connect or re-test wake.
                 if (host.online) ...[
                   FilledButton.icon(
                     onPressed: () => controller.connectFullDesktop(host),

@@ -1,3 +1,46 @@
+//! Controller-side session engine: connection setup, transport promotion, media demuxing, and
+//! the asymmetric control-message firewall.
+//!
+//! [`ClientSession`] is the controller half of a PrismaDesk session. It is created by
+//! [`ClientSession::connect_via_cluster`] (signaling, NAT probing, hole punching with relay
+//! hot-standby), [`ClientSession::connect_direct_lan`] (LAN with a forward-secret X25519
+//! handshake and no signaling server), or [`ClientSession::from_established_transport`] when
+//! the caller already owns a connected transport. All three funnel into `finalize_session`,
+//! which sends `Authenticate` and the client codec capabilities, then spawns three background
+//! tasks: an outbound command writer, an inbound demux loop, and a timer task for NACK/RFI
+//! polling, RTT pings, and HUD statistics.
+//!
+//! # Connection state machine
+//!
+//! Cluster connections emit `ConnectionStateChanged` for `ProbingNat`, `Signaling`, and
+//! `HolePunching`; once a transport path is installed the session starts in `Authenticating`
+//! and moves to `Connected` or `Failed` when `AuthResult` arrives. Direct LAN connections emit
+//! `Authenticating` immediately and then follow the same `AuthResult` transition. `disconnect`
+//! sets `Disconnected`. An authentication rejection marks the session `Failed` but does not
+//! tear down the transport or the background tasks.
+//!
+//! # Control-message filtering
+//!
+//! The connection is end-to-end encrypted (X25519 + HKDF-SHA256 + ChaCha20-Poly1305 with the
+//! `WireHeader` as AAD), so the control channel is authenticated but still treated as
+//! untrusted. Every inbound control message passes through the fail-closed allow-list
+//! `ControlMessage::is_host_to_client_allowed`; reverse Client -> Host commands are counted in
+//! `rejected_reverse_commands`. The complementary guard,
+//! `ControlMessage::requires_authenticated_session`, is enforced by the host before it executes
+//! client commands. Inbound host clipboard traffic is additionally filtered by the session's
+//! `ClipboardPolicy`, and clipboard payloads are sanitized and capped at
+//! [`MAX_CLIPBOARD_PAYLOAD_BYTES`] in both directions.
+//!
+//! # Ordering and concurrency
+//!
+//! Outbound commands and reverse audio are queued on an unbounded FIFO channel and written by
+//! the outbound task; `send_control` returns once the command is queued, not once it is sent.
+//! The inbound task processes transport events one at a time in receive order, yields after 64
+//! events so bursts cannot starve other tasks, and invokes user callbacks synchronously.
+//! Shared state uses `parking_lot` locks; callbacks must be `Send + Sync` and should not block.
+//!
+//! This module is platform-independent; host-specific behavior lives behind the wire protocol
+//! and in the host crates.
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -31,67 +74,111 @@ use crate::video_pipeline::{AssembledVideoFrame, MultiTrackVideoDemuxer};
 use crate::wake_client::WakeProgressEvent;
 
 /// Hard maximum size for a clipboard payload accepted by the client (`8 MiB`).
+///
+/// Enforced by `sanitize_clipboard_payload` for text, HTML, and PNG payloads and for the
+/// cumulative relative-path metadata of file-drop offers; `ClipboardOffer` messages whose
+/// advertised `byte_len` exceeds this value are dropped.
 pub const MAX_CLIPBOARD_PAYLOAD_BYTES: usize = 8 * 1024 * 1024;
+/// Lifetime of the one-shot permit granted by `request_remote_clipboard` (`15 s`).
 const EXPLICIT_CLIPBOARD_PULL_TTL: Duration = Duration::from_secs(15);
 
+/// Errors returned by session setup and outbound command calls.
 #[derive(Debug, Error)]
 pub enum ClientError {
+    /// Transport, crypto, or hole-punch error from `prismadesk-net`.
     #[error("network error: {0}")]
     Net(#[from] NetError),
+    /// Local socket or address I/O failure.
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+    /// Invalid configuration, address-resolution failure, or an operation disallowed by policy.
     #[error("configuration error: {0}")]
     Config(String),
+    /// Signaling server failure, timeout, or rejection.
     #[error("signaling error: {0}")]
     Signaling(String),
+    /// The signaling server reported the target host as not registered.
     #[error("target host is offline: {target_device_id}")]
     PeerOffline {
+        /// Device identifier of the offline target host.
         target_device_id: String,
+        /// Last-seen Unix timestamp in seconds, if known.
         last_seen_unix_secs: Option<u64>,
+        /// Device IDs of wake-buddy nodes registered for the target.
         registered_wake_buddies: Vec<String>,
     },
+    /// The session is stopped or its outbound command channel is closed.
     #[error("session is disconnected")]
     Disconnected,
 }
 
+/// High-level lifecycle state of a [`ClientSession`], serialized in `snake_case`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionConnectionState {
+    /// No active session, or the session was closed with `disconnect`.
     Disconnected,
+    /// Probing NAT type and local/reflexive candidates before signaling.
     ProbingNat,
+    /// Connecting to and registering with the signaling server.
     Signaling,
+    /// Racing P2P hole-punch paths against the relay hot-standby.
     HolePunching,
+    /// A transport path is installed and `Authenticate` has been sent; awaiting `AuthResult`.
     Authenticating,
+    /// The host accepted authentication.
     Connected,
+    /// The host rejected authentication.
     Failed,
 }
 
 /// Live glass-to-glass telemetry snapshot for the client HUD and FFI polling.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionStats {
+    /// Current session lifecycle state.
     pub state: SessionConnectionState,
+    /// Session identifier assigned by signaling or chosen locally for direct LAN.
     pub session_id: u64,
+    /// Device identifier of the host.
     pub target_device_id: String,
+    /// Transport tier of the active path, if a path is installed.
     pub active_tier: Option<TransportTier>,
+    /// Whether the active path traverses a relay.
     pub is_relayed: bool,
+    /// Textual socket address of the active remote endpoint.
     pub remote_endpoint: String,
+    /// Locally detected NAT type (defaults to `PortRestrictedCone` when no probe ran).
     pub local_nat_type: NatType,
+    /// Round-trip time to the host in milliseconds, from the active path or `Pong` replies.
     pub rtt_ms: f64,
+    /// Incoming video frame rate in frames per second reported by the demuxer telemetry.
     pub fps: f32,
+    /// Incoming video bitrate in megabits per second reported by the demuxer telemetry.
     pub bitrate_mbps: f32,
+    /// Video codec of the most recently configured or received track.
     pub active_codec: VideoCodec,
+    /// Chroma format of the most recently configured or received track.
     pub active_chroma: ChromaFormat,
+    /// Cumulative frames recovered by FEC parity.
     pub fec_recovered_frames: u64,
+    /// Cumulative selective NACK feedback counter reported by the demuxer.
     pub nacks_sent: u64,
+    /// Cumulative reference-frame invalidation feedback counter reported by the demuxer.
     pub rfi_sent: u64,
+    /// Host GPU name from `AuthResult`; may end with
+    /// `prismadesk_proto::DISPLAY_RECONCILE_CAPABILITY_SUFFIX`.
     pub host_gpu_name: String,
+    /// Last host encode duration in milliseconds.
     pub host_encode_ms: f32,
+    /// Last measured network transit time in milliseconds.
     pub network_transit_ms: f32,
+    /// Number of inbound control messages rejected by the asymmetric firewall.
     #[serde(default)]
     pub rejected_reverse_commands: u64,
 }
 
 impl Default for SessionStats {
+    /// Returns the disconnected baseline snapshot (`Hevc` / `Yuv444Native` defaults).
     fn default() -> Self {
         Self {
             state: SessionConnectionState::Disconnected,
@@ -118,16 +205,26 @@ impl Default for SessionStats {
 }
 
 /// Decoder capabilities advertised by the client during session authentication.
+///
+/// Sent to the host as `VideoFeedback::ClientCodecCapabilities` immediately after
+/// `Authenticate` so the host can choose a codec, chroma layout, and refresh rate the client
+/// can decode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientCodecCapabilitiesSpec {
+    /// Whether the client can hardware-decode HEVC 4:4:4.
     pub supports_hevc_444_hw: bool,
+    /// Whether the client can hardware-decode AV1 4:4:4.
     pub supports_av1_444_hw: bool,
+    /// Whether the client can reconstruct Dual-NV12 4:4:4 in a GPU shader.
     pub supports_dual_nv12_shader: bool,
+    /// Whether the client can display HDR10.
     pub supports_hdr10: bool,
+    /// Maximum display refresh rate in hertz the client supports.
     pub max_refresh_hz: u16,
 }
 
 impl Default for ClientCodecCapabilitiesSpec {
+    /// Returns the permissive default capability set (all features enabled, `120` Hz).
     fn default() -> Self {
         Self {
             supports_hevc_444_hw: true,
@@ -140,6 +237,7 @@ impl Default for ClientCodecCapabilitiesSpec {
 }
 
 impl ClientCodecCapabilitiesSpec {
+    /// Converts these capabilities into the `VideoFeedback::ClientCodecCapabilities` message.
     pub fn into_feedback(self) -> VideoFeedback {
         VideoFeedback::ClientCodecCapabilities {
             supports_hevc_444_hw: self.supports_hevc_444_hw,
@@ -151,36 +249,59 @@ impl ClientCodecCapabilitiesSpec {
     }
 }
 
+/// Options for [`ClientSession::connect_via_cluster`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConnectOptions {
+    /// Device identifier of the target host to reach through signaling.
     pub target_device_id: String,
+    /// Access password used to derive the authentication proof and, for legacy direct-LAN
+    /// fallback, the pre-shared key.
     pub password: String,
+    /// Requested session view mode passed in `Authenticate`.
     pub view_mode: SessionViewMode,
+    /// Decoder capabilities advertised right after authentication.
     #[serde(default)]
     pub capabilities: ClientCodecCapabilitiesSpec,
+    /// When `true`, requests a relay hot-standby path from signaling even if direct P2P may
+    /// succeed. `NatType::UdpBlocked` forces this on regardless of the option.
     #[serde(default = "default_true")]
     pub prefer_relay_standby: bool,
 }
 
+/// Serde default for `ConnectOptions::prefer_relay_standby`, which defaults to `true`.
 fn default_true() -> bool {
     true
 }
 
+/// Options for [`ClientSession::connect_direct_lan`], which needs no signaling or STUN server.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DirectLanConnectOptions {
+    /// Host UDP address on the direct LAN link.
     pub host_addr: SocketAddr,
+    /// Device ID reported by the host; stored as the target device ID in session stats.
     pub host_device_id: String,
-    /// Optional 32-byte X25519 host public key; if omitted, performs ephemeral X25519 handshake (falling back to PSK).
+    /// Optional 32-byte X25519 host public key.
+    ///
+    /// When present, the ephemeral handshake verifies the host against this key and it is also
+    /// the static ECDH peer if the legacy fallback is explicitly enabled. When absent, the
+    /// legacy fallback derives a pre-shared key from `password` and `session_id` instead.
     #[serde(default)]
     pub host_pubkey_x25519: Option<[u8; 32]>,
+    /// Session identifier; must be non-zero for the ephemeral handshake. Defaults to a random
+    /// non-zero `u64`.
     #[serde(default = "default_lan_session_id")]
     pub session_id: u64,
+    /// Access password used for the `Authenticate` proof and legacy key derivation.
     pub password: String,
+    /// Requested session view mode passed in `Authenticate`.
     pub view_mode: SessionViewMode,
+    /// Decoder capabilities advertised right after authentication.
     #[serde(default)]
     pub capabilities: ClientCodecCapabilitiesSpec,
 }
 
+/// Returns a random non-zero session id for direct LAN connections (`0` is rejected by the
+/// ephemeral handshake).
 fn default_lan_session_id() -> u64 {
     rand::random::<u64>().max(1)
 }
@@ -188,79 +309,133 @@ fn default_lan_session_id() -> u64 {
 /// Diagnostic snapshot returned by `probe_cluster_nat`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NatDiagnosticReport {
+    /// Detected NAT type, or `PortRestrictedCone` when STUN was unavailable.
     pub nat_type: NatType,
+    /// `true` when at least one candidate has tier `TransportTier::Ipv6Direct`.
     pub has_global_ipv6: bool,
+    /// Gathered local-interface and STUN reflexive candidates.
     pub candidates: Vec<EndpointCandidate>,
 }
 
-/// Structured UI events emitted to Flutter (via JSON queue in FFI or direct callback in Rust).
+/// Structured UI events emitted to the desktop UI or Flutter.
+///
+/// In Rust callers receive these through `SessionCallbacks::on_ui_event`; the FFI layer
+/// serializes them as JSON with an internal `type` tag in `snake_case`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum UiEvent {
+    /// A connection state transition with a human-readable diagnostic detail.
     ConnectionStateChanged {
+        /// New session lifecycle state.
         state: SessionConnectionState,
+        /// Human-readable description of the transition.
         detail: String,
     },
+    /// A session telemetry snapshot for the HUD.
     StatsUpdated {
+        /// Current statistics snapshot.
         stats: SessionStats,
     },
+    /// The host display topology was supplied by `AuthResult` or replaced by the host.
     DisplayTopologyChanged {
+        /// New display topology.
         topology: DisplayTopology,
     },
+    /// The host configured (or reconfigured) a video track.
     VideoTrackConfigured {
+        /// Track identifier that now has a configuration.
         track_id: u16,
     },
+    /// The host removed a video track.
     VideoTrackRemoved {
+        /// Track identifier that was removed.
         track_id: u16,
     },
+    /// A display-mapping reconciliation report was accepted as the newest one.
     DisplayMappingCompleted {
+        /// Per-display reconciliation outcomes.
         report: DisplayMappingReport,
     },
+    /// Host privacy-mode status changed.
     PrivacyModeChanged {
+        /// Whether privacy mode is active on the host.
         active: bool,
+        /// Number of monitors covered by the privacy curtain.
         curtain_monitors: u32,
+        /// Whether local physical input is blocked on the host.
         physical_input_blocked: bool,
+        /// Whether the host's local speakers are muted.
         local_speakers_muted: bool,
     },
+    /// A Seamless RemoteApp window-tree or app-catalog notification.
     Seamless {
+        /// Structured window or catalog notification.
         notification: SeamlessUiNotification,
     },
+    /// Remote power-on orchestration progress.
     WakeProgress {
+        /// Latest wake stage event.
         progress: WakeProgressEvent,
     },
+    /// The host offered clipboard contents that the client policy allows pulling.
     ClipboardOffered {
+        /// Host clipboard sequence number.
         sequence: u64,
+        /// Formats available for the offer.
         formats: Vec<ClipboardFormatKind>,
+        /// Advertised payload size in bytes.
         byte_len: u64,
     },
+    /// A sanitized host clipboard payload was accepted by policy.
     ClipboardReceived {
+        /// Sanitized clipboard payload.
         payload: ClipboardPayload,
     },
+    /// Signaling reported that the target host is offline.
     PeerOffline {
+        /// Device identifier of the offline target host.
         target_device_id: String,
+        /// Last-seen Unix timestamp in seconds, if known.
         last_seen_unix_secs: Option<u64>,
+        /// Device IDs of wake-buddy nodes registered for the target.
         registered_wake_buddies: Vec<String>,
     },
+    /// Structured error for display in the UI.
     Error {
+        /// Machine-readable error code.
         code: String,
+        /// Human-readable error message.
         message: String,
     },
 }
 
+/// Callback invoked synchronously on the inbound task for each assembled video frame.
 pub type VideoFrameSink = Arc<dyn Fn(&AssembledVideoFrame) + Send + Sync>;
+/// Callback invoked synchronously on the inbound task for each cursor fast-path update.
 pub type CursorSink = Arc<dyn Fn(&CursorFastUpdate) + Send + Sync>;
+/// Callback invoked synchronously on the inbound task for each audio packet.
 pub type AudioSink = Arc<dyn Fn(&AudioPacket) + Send + Sync>;
+/// Callback invoked for each structured UI event.
 pub type UiEventSink = Arc<dyn Fn(UiEvent) + Send + Sync>;
 
+/// Optional callbacks invoked from session background tasks.
+///
+/// Callbacks run synchronously on the inbound task or timer task, so they must not block for
+/// long periods. Cloning the struct shares the same `Arc` sinks.
 #[derive(Clone, Default)]
 pub struct SessionCallbacks {
+    /// Called for each fully assembled (including FEC-recovered) video frame.
     pub on_video_frame: Option<VideoFrameSink>,
+    /// Called for each cursor fast-path update.
     pub on_cursor: Option<CursorSink>,
+    /// Called for each inbound audio packet.
     pub on_audio: Option<AudioSink>,
+    /// Called for each UI event emitted by the session.
     pub on_ui_event: Option<UiEventSink>,
 }
 
 impl SessionCallbacks {
+    /// Delivers `ev` to the UI callback if one is registered; otherwise does nothing.
     pub fn emit_ui(&self, ev: UiEvent) {
         if let Some(cb) = &self.on_ui_event {
             cb(ev);
@@ -268,9 +443,14 @@ impl SessionCallbacks {
     }
 }
 
-/// Sanitizes a `DroppedFileMeta::relative_path` received from a remote Host:
-/// rejects `..` traversal components, rooted paths (`/`, `\`), Windows drive letters / NTFS ADS (`:`),
-/// NUL/control characters, and Windows reserved device names.
+/// Sanitizes a `DroppedFileMeta::relative_path` received from a remote host.
+///
+/// Leading and trailing whitespace is trimmed. Input is rejected when it is empty, starts with
+/// `/` or `\`, contains `:`, contains an ASCII control character (`< 0x20`, including NUL),
+/// contains a `..` component, or has a component whose name before the first `.` is a Windows
+/// reserved device name (`CON`, `PRN`, `AUX`, `NUL`, `COM1`-`COM9`, `LPT1`-`LPT9`, matched
+/// case-insensitively). Empty and `.` segments are dropped, and accepted segments are rejoined
+/// with `/`. Returns `None` when the path is rejected or no segments remain.
 pub fn sanitize_dropped_relative_path(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
@@ -333,7 +513,13 @@ pub fn sanitize_dropped_relative_path(raw: &str) -> Option<String> {
     }
 }
 
-/// Validates maximum clipboard byte size (`8 MiB`) and sanitizes any file-drop relative paths.
+/// Validates clipboard payload size limits and sanitizes file-drop relative paths.
+///
+/// `PlainText`, `Html`, and `ImagePng` payloads are accepted when their byte length is at most
+/// [`MAX_CLIPBOARD_PAYLOAD_BYTES`]. A `FileDropOffer` is rejected when it lists more than
+/// `4096` files, when a non-empty list loses every entry during path sanitization, or when the
+/// cumulative sanitized relative-path bytes exceed the limit; invalid individual entries are
+/// dropped from the returned offer.
 pub fn sanitize_clipboard_payload(payload: ClipboardPayload) -> Option<ClipboardPayload> {
     match payload {
         ClipboardPayload::PlainText(s) => {
@@ -375,6 +561,9 @@ pub fn sanitize_clipboard_payload(payload: ClipboardPayload) -> Option<Clipboard
     }
 }
 
+/// Returns `true` when `payload` satisfies an explicit pull request for `format`.
+///
+/// File-drop offers never match a format-specific pull request.
 fn clipboard_matches_requested_format(
     payload: &ClipboardPayload,
     format: ClipboardFormatKind,
@@ -389,39 +578,77 @@ fn clipboard_matches_requested_format(
     )
 }
 
+/// One-shot permission for a single Host -> Client clipboard push requested by the operator.
 #[derive(Clone, Copy)]
 struct PendingClipboardPull {
+    /// Format requested from the host; the reply must match it.
     format: ClipboardFormatKind,
+    /// Deadline after which the permit no longer accepts a payload.
     expires_at: Instant,
 }
 
+/// Work item queued for the session's outbound writer task.
+///
+/// Sent through an unbounded FIFO channel so callers never block; the outbound task preserves
+/// submission order across control messages and reverse audio packets.
 enum OutboundSessionCmd {
+    /// Control-channel message to send to the host.
     Control(ControlMessage),
+    /// Audio packet to send on the reverse (Client -> Host) audio path.
     Audio(AudioPacket),
 }
 
-/// Active PrismaDesk client session handling signaling, P2P hole punch + Relay hot-standby,
-/// E2EE ChaCha20-Poly1305 media transport, strict asymmetric protocol firewall, multi-track FEC
-/// video assembly, 0ms cursor, audio, and Seamless RemoteApp window tree synchronization.
+/// Active PrismaDesk controller session.
+///
+/// Owns the connected [`HybridSessionTransport`], the multi-track FEC video demuxer, session
+/// telemetry, the Seamless window store, clipboard policy state, and the background tasks
+/// created by `finalize_session`. Outbound commands are queued and delivered asynchronously;
+/// inbound events are processed in order and filtered by
+/// `ControlMessage::is_host_to_client_allowed` and the clipboard policy before any state
+/// changes or UI events are emitted.
+///
+/// The session is shared as an `Arc`; all interior state uses thread-safe locks or atomics.
+/// Dropping it or calling [`ClientSession::disconnect`] stops the background tasks.
 pub struct ClientSession {
+    /// Transport shared with the outbound and inbound tasks.
     transport: Arc<HybridSessionTransport>,
+    /// Multi-track video demuxer guarded by a mutex shared by inbound and timer tasks.
     demuxer: Arc<Mutex<MultiTrackVideoDemuxer>>,
+    /// Telemetry snapshot updated by the inbound, timer, and control paths.
     stats: Arc<RwLock<SessionStats>>,
+    /// Seamless RemoteApp window-tree and app-catalog store.
     seamless: Arc<SeamlessStateStore>,
+    /// Most recently received host display topology.
     topology: Arc<RwLock<Option<DisplayTopology>>>,
+    /// Most recently accepted display-mapping reconciliation report.
     display_mapping: Arc<RwLock<Option<DisplayMappingReport>>>,
+    /// Policy governing Host <-> Client clipboard traffic.
     clipboard_policy: Arc<RwLock<ClipboardPolicy>>,
+    /// One-shot permit for `ClipboardPolicy::ExplicitPullFromHost` replies.
     pending_clipboard_pull: Arc<Mutex<Option<PendingClipboardPull>>>,
+    /// Count of reverse control messages rejected by the asymmetric firewall.
     rejected_reverse_commands: Arc<AtomicU64>,
+    /// Count of Host -> Client clipboard payloads rejected by policy or sanitization.
     rejected_clipboard_payloads: Arc<AtomicU64>,
+    /// Latest host A/V clock anchor as
+    /// `(host_monotonic_us, track_id, video_frame_id, audio_sequence)`.
     media_sync_clock: Arc<RwLock<Option<(u64, u16, u32, u32)>>>,
+    /// User callbacks invoked from session tasks.
     callbacks: SessionCallbacks,
+    /// Queue drained by the outbound writer task.
     tx_cmd: mpsc::UnboundedSender<OutboundSessionCmd>,
+    /// Gate checked by background tasks; cleared by `disconnect` and `Drop`.
     running: Arc<AtomicBool>,
+    /// Handles of background tasks, aborted by `disconnect` and `Drop`.
     tasks: Mutex<Vec<JoinHandle<()>>>,
 }
 
 impl ClientSession {
+    /// Returns the current wall-clock time in microseconds since the Unix epoch.
+    ///
+    /// Used as the `client_send_us` timestamp for RTT pings, as the local arrival timestamp
+    /// passed to the demuxer, and for `Pong` RTT measurement. Returns `0` if the clock is before
+    /// the epoch.
     fn now_us() -> u64 {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -429,6 +656,11 @@ impl ClientSession {
             .as_micros() as u64
     }
 
+    /// Derives the 32-byte authentication proof for `Authenticate`.
+    ///
+    /// Computes `SHA-256(password || session_id_be_bytes)` with the session ID encoded
+    /// big-endian. The same derivation is used as the legacy direct-LAN pre-shared key when the
+    /// forward-secret handshake fallback is explicitly enabled.
     pub fn hash_password_proof(password: &str, session_id: u64) -> [u8; 32] {
         let mut hasher = Sha256::new();
         hasher.update(password.as_bytes());
@@ -436,6 +668,13 @@ impl ClientSession {
         hasher.finalize().into()
     }
 
+    /// Resolves a socket address literal or DNS `host:port` name to one address.
+    ///
+    /// Returns the parsed literal when possible, otherwise the first address produced by
+    /// `lookup_host`.
+    ///
+    /// # Errors
+    /// Returns [`ClientError::Config`] when DNS resolution fails or yields no addresses.
     async fn resolve_socket_addr(spec: &str) -> Result<SocketAddr, ClientError> {
         if let Ok(addr) = spec.parse::<SocketAddr>() {
             return Ok(addr);
@@ -448,7 +687,15 @@ impl ClientSession {
             .ok_or_else(|| ClientError::Config(format!("no addresses resolved for '{spec}'")))
     }
 
+    /// Measures one relay node's RTT as the faster of a TCP-443 connect and a UDP STUN probe.
+    ///
+    /// The TCP probe only establishes and immediately drops a TCP connection to `tls443_endpoint`
+    /// (no TLS handshake is performed); the UDP probe sends a STUN `BindingRequest` to
+    /// `udp_endpoint` and accepts only a `BindingResponse` with the matching transaction id.
+    /// Each probe is bounded by `probe_timeout` and yields `Duration::MAX` on timeout, resolution
+    /// failure, or invalid reply.
     async fn measure_single_relay_rtt(node: &RelayNodeConfig, probe_timeout: Duration) -> Duration {
+        // TCP probe measures connect latency only; it does not perform a TLS handshake.
         let tcp_fut = async {
             let Some(tls_ep) = node
                 .tls443_endpoint
@@ -470,6 +717,7 @@ impl ClientSession {
             }
         };
 
+        // UDP probe pairs a random STUN transaction id with the relay's BindingResponse.
         let udp_fut = async {
             if node.udp_endpoint.trim().is_empty() {
                 return Duration::MAX;
@@ -505,12 +753,15 @@ impl ClientSession {
             }
         };
 
+        // Both probes run concurrently; the faster successful measurement wins.
         let (tcp_rtt, udp_rtt) = tokio::join!(tcp_fut, udp_fut);
         tcp_rtt.min(udp_rtt)
     }
 
-    /// Probes all configured `RelayNodeConfig` endpoints concurrently and returns them ordered by
-    /// lowest measured RTT (unreachable nodes sort last in original configuration order).
+    /// Probes all configured `RelayNodeConfig` endpoints concurrently and ranks them by RTT.
+    ///
+    /// Unreachable nodes report `Duration::MAX` and therefore sort last; ties preserve the input
+    /// configuration order. A single node is probed without spawning a task.
     pub async fn rank_relay_nodes_by_rtt(
         relay_nodes: &[RelayNodeConfig],
         probe_timeout: Duration,
@@ -537,6 +788,8 @@ impl ClientSession {
                 results.push(item);
             }
         }
+        // Sort by RTT, then by original index so ties (including unreachable nodes) keep config
+        // order.
         results.sort_by(|a, b| a.2.cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
         results
             .into_iter()
@@ -544,7 +797,10 @@ impl ClientSession {
             .collect()
     }
 
-    /// Selects the lowest-RTT relay node from `relay_nodes`.
+    /// Selects the fastest relay node by probing RTT.
+    ///
+    /// Returns `None` only when `relay_nodes` is empty; a single unreachable node is still
+    /// returned with `Duration::MAX`.
     pub async fn select_fastest_relay_node(
         relay_nodes: &[RelayNodeConfig],
         probe_timeout: Duration,
@@ -555,7 +811,15 @@ impl ClientSession {
             .next()
     }
 
-    /// Runs dual-port STUN NAT type, IPv6, & NAT-PMP reflexive candidate discovery against the configured cluster.
+    /// Runs dual-port STUN NAT-type, IPv6, and NAT-PMP reflexive candidate discovery.
+    ///
+    /// Uses one freshly bound dual-stack UDP socket. When both `stun_primary` and `stun_secondary`
+    /// are configured and resolve, probes them with a `900 ms` timeout; otherwise it falls back to
+    /// `NatType::PortRestrictedCone` with local interface candidates. `has_global_ipv6` is `true`
+    /// when any candidate has tier `TransportTier::Ipv6Direct`.
+    ///
+    /// # Errors
+    /// Returns an error if the socket cannot be bound or addressed, or if the STUN probe fails.
     pub async fn probe_cluster_nat(
         cluster: Option<&ServerClusterConfig>,
         device_id: &str,
@@ -589,6 +853,8 @@ impl ClientSession {
             }
         }
 
+        // STUN is unavailable or unconfigured; fall back to conservative local-interface
+        // candidates.
         let candidates = discover_local_interface_candidates(local_port);
         let has_global_ipv6 = candidates
             .iter()
@@ -600,11 +866,30 @@ impl ClientSession {
         })
     }
 
-    /// Full async cluster session lifecycle:
-    /// 1. Dual-stack socket + Dual-port STUN + NAT-PMP probe (+ parallel Multi-Relay RTT ranking if `relay_nodes.len() > 1`)
-    /// 2. Signaling Register & ConnectRequest -> PunchCoordinate (or PeerOffline)
-    /// 3. 5-tier Happy Eyeballs authenticated hole punch + UDP/TCP-443 Relay hot-standby race + zero-drop background promotion
-    /// 4. E2EE Authenticate + ClientCodecCapabilities + strict asymmetric firewall media/cursor/audio/control loops
+    /// Connects to a host through the PrismaDesk cluster (signaling + P2P punch + relay standby).
+    ///
+    /// The lifecycle is:
+    /// 1. Bind a dual-stack UDP socket, probe dual-port STUN for NAT type and candidates (in
+    ///    parallel with RTT ranking of `relay_nodes` when more than one is configured).
+    /// 2. Open a TCP signaling connection, register as `DeviceRole::ControllerClient`, send
+    ///    `ConnectRequest`, and await `PunchCoordinate` or `PeerOffline`.
+    /// 3. Derive directional session keys via X25519 ECDH and race P2P hole punching against the
+    ///    UDP/TCP-443 relay hot-standby (`6` rounds, `80 ms` apart), then start the session through
+    ///    `finalize_session`.
+    /// 4. When the winning path is a UDP relay, keep probing peer candidates in a background task
+    ///    (up to 8 rounds, `500 ms` apart) so the transport can promote itself to direct P2P.
+    ///
+    /// Signaling requires `cluster_access_key` unless `PRISMADESK_ALLOW_UNKEYED_SIGNALING` is set.
+    /// Relay nodes are probed with a `150 ms` per-node timeout; if signaling omitted the relay
+    /// ticket's `relay_tls_addr`, the first resolvable TLS-443 endpoint from the ranking fills it.
+    /// Signaling steps are bounded: `5 s` to connect, `5 s` for `RegisterAck`, `6 s` for
+    /// `PunchCoordinate`.
+    ///
+    /// # Errors
+    /// Returns [`ClientError::Config`] when `signaling_endpoint` is empty,
+    /// [`ClientError::Signaling`] for connect/register/coordinate failures or rejections,
+    /// [`ClientError::PeerOffline`] when signaling reports the target offline (also emitting
+    /// [`UiEvent::PeerOffline`]), and [`ClientError::Net`] for transport, crypto, or path errors.
     pub async fn connect_via_cluster(
         cluster: &ServerClusterConfig,
         identity: &DeviceIdentity,
@@ -628,6 +913,8 @@ impl ClientSession {
         let udp_socket = Arc::new(HybridSessionTransport::bind_dual_stack_any()?);
         let local_port = udp_socket.local_addr()?.port();
 
+        // STUN is optional: fall back to local-interface candidates when endpoints are missing or
+        // unresolvable.
         let nat_fut = async {
             if !cluster.stun_primary.trim().is_empty() && !cluster.stun_secondary.trim().is_empty()
             {
@@ -662,6 +949,7 @@ impl ClientSession {
             }
         };
 
+        // Rank relay nodes concurrently with NAT probing; a single node skips the RTT probe.
         let relay_rank_fut = async {
             if cluster.relay_nodes.len() > 1 {
                 Self::rank_relay_nodes_by_rtt(&cluster.relay_nodes, Duration::from_millis(150))
@@ -686,6 +974,7 @@ impl ClientSession {
             ),
         });
 
+        // Bound every signaling wait so a dead server fails the connect promptly.
         let mut sig_stream = timeout(
             Duration::from_secs(5),
             TcpStream::connect(&cluster.signaling_endpoint),
@@ -751,6 +1040,7 @@ impl ClientSession {
             }
         }
 
+        // UDP-blocked clients cannot use direct UDP punching, so force relay standby on.
         let prefer_relay = opts.prefer_relay_standby || matches!(local_nat, NatType::UdpBlocked);
         let connect_req = SignalingMessage::ConnectRequest {
             requester_id: local_device_id.to_string(),
@@ -853,6 +1143,7 @@ impl ClientSession {
             ),
         });
 
+        // Derive directional client/host ChaCha20-Poly1305 keys from the X25519 exchange.
         let cipher = Arc::new(SessionCipher::from_ecdh(
             identity,
             &peer_pubkey,
@@ -868,6 +1159,7 @@ impl ClientSession {
         ));
         transport.set_local_nat(local_nat);
 
+        // Race P2P punch paths against any relay ticket and take the first installed path.
         let active_path = transport
             .start_punch_and_relay_race(
                 peer_nat,
@@ -930,10 +1222,22 @@ impl ClientSession {
         Ok(session)
     }
 
-    /// Direct LAN IP connection mode without requiring any signaling or STUN server.
-    /// Attempts an ephemeral forward-secret X25519 handshake (`ChannelKind::Handshake`) first so
-    /// Direct-LAN sessions are forward-secret even with an empty password, falling back cleanly if
-    /// connecting to a legacy pre-handshake peer.
+    /// Connects directly to a host on the LAN without signaling or STUN.
+    ///
+    /// Emits `Authenticating`, binds a dual-stack UDP socket, and first attempts the ephemeral
+    /// forward-secret X25519 handshake (`ChannelKind::Handshake`, `160 ms` timeout) so direct-LAN
+    /// sessions are forward-secret even with an empty password. The handshake receives `password`
+    /// and the optional expected host public key.
+    ///
+    /// A crypto handshake failure is always fatal. Other handshake failures (for example a legacy
+    /// pre-handshake host) are also fatal unless `PRISMADESK_ALLOW_INSECURE_LAN_FALLBACK` is set;
+    /// in that explicit opt-in case the session falls back to static ECDH with
+    /// `host_pubkey_x25519`, or to a pre-shared key derived by `hash_password_proof` when no host
+    /// key is configured.
+    ///
+    /// # Errors
+    /// Returns [`ClientError::Net`] when the handshake fails or is refused, and propagates errors
+    /// from transport setup and `finalize_session`.
     pub async fn connect_direct_lan(
         identity: &DeviceIdentity,
         local_device_id: &str,
@@ -947,6 +1251,8 @@ impl ClientSession {
         });
 
         let udp_socket = Arc::new(HybridSessionTransport::bind_dual_stack_any()?);
+        // Try the ephemeral forward-secret handshake first; fail closed unless the legacy fallback
+        // environment variable is explicitly set.
         let cipher = match perform_client_ephemeral_handshake(
             &udp_socket,
             opts.host_addr,
@@ -1019,6 +1325,15 @@ impl ClientSession {
         .await
     }
 
+    /// Starts a session on a transport that is already connected.
+    ///
+    /// Used by embedders and integration tests that own the [`HybridSessionTransport`] setup;
+    /// this method delegates directly to `finalize_session`, which sends `Authenticate` and
+    /// capabilities, spawns the background tasks, and starts in
+    /// `SessionConnectionState::Authenticating`.
+    ///
+    /// # Errors
+    /// Propagates outbound send errors from the initial `Authenticate` or capability message.
     #[allow(clippy::too_many_arguments)]
     pub async fn from_established_transport(
         transport: Arc<HybridSessionTransport>,
@@ -1049,6 +1364,25 @@ impl ClientSession {
         .await
     }
 
+    /// Sends the authentication handshake and starts the session tasks on an installed transport.
+    ///
+    /// Immediately sends `ControlMessage::Authenticate` with the derived password proof and
+    /// `VideoFeedback::ClientCodecCapabilities` directly on `transport` before any background task
+    /// is spawned, so those two messages precede every queued command. `initial_path` seeds the
+    /// initial transport tier, relay flag, remote endpoint, and RTT in `SessionStats`, and the
+    /// state starts as `Authenticating` until `AuthResult` is handled.
+    ///
+    /// Starts three tasks:
+    /// - outbound writer draining `tx_cmd` in FIFO order,
+    /// - inbound demux loop processing video shards, cursor, audio, path promotions, and control
+    ///   messages sequentially (yielding every 64 events),
+    /// - timer task polling NACK/RFI timeouts every `10 ms`, sending a `Ping` every `1 s`, and
+    ///   refreshing HUD telemetry every `500 ms`.
+    ///
+    /// `running` gates all three tasks; `disconnect` and `Drop` clear it and abort the handles.
+    ///
+    /// # Errors
+    /// Returns an error if the initial `Authenticate` or capability message cannot be sent.
     #[allow(clippy::too_many_arguments)]
     async fn finalize_session(
         transport: Arc<HybridSessionTransport>,
@@ -1063,6 +1397,7 @@ impl ClientSession {
         seamless: Arc<SeamlessStateStore>,
         callbacks: SessionCallbacks,
     ) -> Result<Arc<Self>, ClientError> {
+        // Seed stats from the installed path; state stays Authenticating until AuthResult.
         let initial_stats = SessionStats {
             state: SessionConnectionState::Authenticating,
             session_id,
@@ -1086,7 +1421,8 @@ impl ClientSession {
         let running = Arc::new(AtomicBool::new(true));
         let (tx_cmd, mut rx_cmd) = mpsc::unbounded_channel::<OutboundSessionCmd>();
 
-        // Authenticate and advertise hardware decoder capabilities immediately
+        // Authenticate and advertise hardware decoder capabilities immediately, directly on the
+        // transport so they are the first control messages ahead of any queued outbound command.
         let auth_msg = ControlMessage::Authenticate {
             device_id: local_device_id,
             password_proof_sha256: Self::hash_password_proof(&password, session_id),
@@ -1099,7 +1435,8 @@ impl ClientSession {
 
         let demuxer = Arc::new(Mutex::new(MultiTrackVideoDemuxer::new()));
 
-        // Outbound command sender task
+        // Outbound writer: serializes queued control messages and reverse audio onto the transport
+        // in FIFO order; send failures are logged and do not stop the session.
         let tx_transport = Arc::clone(&transport);
         let tx_running = Arc::clone(&running);
         let outbound_task = tokio::spawn(async move {
@@ -1120,7 +1457,9 @@ impl ClientSession {
             }
         });
 
-        // Inbound media/cursor/audio/control demux loop
+        // Inbound loop: processes events one at a time in receive order. Video shards are demuxed
+        // under the demuxer lock and resulting feedback is queued before frame callbacks run.
+        // Yielding every 64 events keeps media bursts from starving the timer task.
         let rx_transport = Arc::clone(&transport);
         let rx_demuxer = Arc::clone(&demuxer);
         let rx_stats = Arc::clone(&stats);
@@ -1231,7 +1570,8 @@ impl ClientSession {
             }
         });
 
-        // Periodic NACK/RFI timeout watcher, RTT ping, and HUD telemetry broadcaster
+        // Timer task: polls demuxer timeouts every 10 ms (emitting NACK/RFI feedback), sends a
+        // Ping every 1 s for RTT sampling, and refreshes telemetry every 500 ms for the HUD.
         let tick_demuxer = Arc::clone(&demuxer);
         let tick_stats = Arc::clone(&stats);
         let tick_rejected_rev = Arc::clone(&rejected_reverse_commands);
@@ -1308,6 +1648,40 @@ impl ClientSession {
         Ok(session)
     }
 
+    /// Applies one inbound host control message to session state and emits UI events.
+    ///
+    /// The first gate is the fail-closed allow-list `ControlMessage::is_host_to_client_allowed`.
+    /// Messages outside the allow-list (Client -> Host commands sent in reverse by a host)
+    /// increment `rejected_reverse_commands` atomically and in cached stats, log a warning, and
+    /// are dropped without side effects.
+    ///
+    /// Accepted messages are handled as follows:
+    /// - `AuthResult`: acceptance moves the session to `Connected`, records `host_gpu_name` (which
+    ///   may carry the display-reconciliation capability suffix), and publishes the optional
+    ///   topology; rejection moves it to `Failed`. The transport and tasks keep running either
+    ///   way.
+    /// - `Pong`: updates `rtt_ms` from the echoed `client_send_us` using the local clock
+    ///   (saturating).
+    /// - `ConfigureVideoTrack` / `RemoveVideoTrack`: updates stats and the demuxer, then emits the
+    ///   corresponding UI event.
+    /// - `DisplayTopologyChanged` / `PrivacyModeStatus`: updates cached topology (privacy also
+    ///   flips `privacy_blank_screen` when a topology is cached) and emits the UI event.
+    /// - `DisplayMappingReport`: applies and emits only when `request_id` is at least the stored
+    ///   one, guarding against UDP reordering.
+    /// - `SeamlessEvent`: applies through `SeamlessStateStore` and emits one `UiEvent::Seamless`
+    ///   per resulting notification.
+    /// - `ClipboardOffer`: dropped silently when policy is `Disabled` or `ClientToHostOnly`, or
+    ///   when `byte_len` exceeds [`MAX_CLIPBOARD_PAYLOAD_BYTES`].
+    /// - `Clipboard(payload)`: enforces `ClipboardPolicy`. `Disabled` and `ClientToHostOnly`
+    ///   reject; `ExplicitPullFromHost` requires an unexpired pending pull whose format matches
+    ///   the payload and consumes that one-shot permit; `Bidirectional` accepts. Rejections
+    ///   increment `rejected_clipboard_payloads` with a warning. Accepted payloads are then
+    ///   sanitized with `sanitize_clipboard_payload` (failure also increments the counter) before
+    ///   emitting `UiEvent::ClipboardReceived`.
+    /// - `MediaSyncClock`: stores the latest A/V anchor tuple.
+    ///
+    /// Other allow-listed messages (`Ping`, `PromoteTransport`, etc.) require no client-side
+    /// action and are ignored here.
     #[allow(clippy::too_many_arguments)]
     fn handle_inbound_control(
         msg: ControlMessage,
@@ -1323,10 +1697,13 @@ impl ClientSession {
         media_sync_clock: &Arc<RwLock<Option<(u64, u16, u32, u32)>>>,
         callbacks: &SessionCallbacks,
     ) {
-        // STRICT ASYMMETRIC PROTOCOL FIREWALL:
-        // Block any Client -> Host-only control command sent in reverse by a malicious/compromised Host!
+        // Strict asymmetric protocol firewall: fail-closed allow-list of Host -> Client messages.
+        // A malicious or compromised host must not trigger client-side actions by sending
+        // Client -> Host commands such as InputBatch, Power, VirtualDisplay, or ClipboardRequest
+        // in reverse.
         if !msg.is_host_to_client_allowed() {
             let count = rejected_reverse_commands.fetch_add(1, Ordering::Relaxed) + 1;
+            // Mirror the atomic counter into cached stats so HUD/FFI snapshots observe it.
             stats.write().rejected_reverse_commands = count;
             warn!(
                 rejected_reverse_commands = count,
@@ -1425,6 +1802,8 @@ impl ClientSession {
                 formats,
                 byte_len,
             } => {
+                // Offers are advisory: hide them when policy forbids host pulls or the advertised
+                // size is over the cap (not counted as rejected payloads).
                 let policy = *clipboard_policy.read();
                 if matches!(
                     policy,
@@ -1471,7 +1850,9 @@ impl ClientSession {
                             );
                             return;
                         }
-                        // One-shot permit consumed upon receipt!
+                        // Consume the one-shot permit on receipt, before sanitization: even a
+                        // payload
+                        // rejected below uses the permit, so each pull yields at most one reply.
                         *permit_guard = None;
                     }
                     ClipboardPolicy::Bidirectional => {}
@@ -1501,22 +1882,37 @@ impl ClientSession {
         }
     }
 
+    /// Returns the underlying transport shared with the session background tasks.
     pub fn transport(&self) -> &Arc<HybridSessionTransport> {
         &self.transport
     }
 
+    /// Replaces the clipboard policy.
+    ///
+    /// Leaving `ExplicitPullFromHost` clears any pending explicit-pull permit so a stale request
+    /// cannot be satisfied later; switching to it keeps any permit already installed.
     pub fn set_clipboard_policy(&self, policy: ClipboardPolicy) {
         *self.clipboard_policy.write() = policy;
         if policy != ClipboardPolicy::ExplicitPullFromHost {
+            // Revoke any outstanding one-shot permit when explicit-pull mode is left.
             *self.pending_clipboard_pull.lock() = None;
         }
     }
 
+    /// Returns the current clipboard policy.
     pub fn clipboard_policy(&self) -> ClipboardPolicy {
         *self.clipboard_policy.read()
     }
 
-    /// Grants a one-shot explicit pull permit (`15s` window) and sends `ControlMessage::ClipboardRequest` to the Host.
+    /// Grants a one-shot explicit pull permit and asks the host for clipboard contents.
+    ///
+    /// The permit records `format` and expires after `15 s` (`EXPLICIT_CLIPBOARD_PULL_TTL`); it is
+    /// installed before `ControlMessage::ClipboardRequest` is enqueued and replaces any earlier
+    /// permit.
+    ///
+    /// # Errors
+    /// Returns [`ClientError::Config`] when policy forbids host-to-client pulls (`Disabled` or
+    /// `ClientToHostOnly`), or [`ClientError::Disconnected`] when the session is not running.
     pub fn request_remote_clipboard(&self, format: ClipboardFormatKind) -> Result<(), ClientError> {
         let policy = *self.clipboard_policy.read();
         if matches!(
@@ -1527,6 +1923,7 @@ impl ClientSession {
                 "remote clipboard pull is disabled by current ClipboardPolicy".into(),
             ));
         }
+        // Install the permit before enqueueing the request so a fast reply cannot race it.
         *self.pending_clipboard_pull.lock() = Some(PendingClipboardPull {
             format,
             expires_at: Instant::now() + EXPLICIT_CLIPBOARD_PULL_TTL,
@@ -1534,18 +1931,31 @@ impl ClientSession {
         self.send_control(ControlMessage::ClipboardRequest { format })
     }
 
+    /// Returns the number of inbound control messages rejected by the asymmetric firewall.
     pub fn rejected_reverse_command_count(&self) -> u64 {
         self.rejected_reverse_commands.load(Ordering::Relaxed)
     }
 
+    /// Returns the number of inbound Host -> Client `Clipboard` payloads rejected by policy or
+    /// sanitization.
     pub fn rejected_clipboard_count(&self) -> u64 {
         self.rejected_clipboard_payloads.load(Ordering::Relaxed)
     }
 
+    /// Returns the latest host A/V clock anchor as
+    /// `(host_monotonic_us, track_id, video_frame_id, audio_sequence)`.
     pub fn latest_media_sync_clock(&self) -> Option<(u64, u16, u32, u32)> {
         *self.media_sync_clock.read()
     }
 
+    /// Queues a control message for asynchronous delivery to the host.
+    ///
+    /// The message is ordered behind earlier control messages and audio packets on the same
+    /// channel and sent later by the outbound task.
+    ///
+    /// # Errors
+    /// Returns [`ClientError::Disconnected`] when the session has been stopped or the outbound
+    /// task has exited.
     pub fn send_control(&self, msg: ControlMessage) -> Result<(), ClientError> {
         if !self.running.load(Ordering::Relaxed) {
             return Err(ClientError::Disconnected);
@@ -1555,10 +1965,12 @@ impl ClientSession {
             .map_err(|_| ClientError::Disconnected)
     }
 
+    /// Queues a single input event as an `InputBatch`.
     pub fn send_input_event(&self, ev: InputEvent) -> Result<(), ClientError> {
         self.send_control(ControlMessage::InputBatch(vec![ev]))
     }
 
+    /// Queues a batch of input events; an empty batch is a no-op returning `Ok(())`.
     pub fn send_input_batch(&self, events: Vec<InputEvent>) -> Result<(), ClientError> {
         if events.is_empty() {
             return Ok(());
@@ -1566,18 +1978,26 @@ impl ClientSession {
         self.send_control(ControlMessage::InputBatch(events))
     }
 
+    /// Queues a `VirtualDisplayCommand` for the host.
     pub fn send_virtual_display(&self, cmd: VirtualDisplayCommand) -> Result<(), ClientError> {
         self.send_control(ControlMessage::VirtualDisplay(cmd))
     }
 
+    /// Queues a `SeamlessClientCommand` for the host.
     pub fn send_seamless_command(&self, cmd: SeamlessClientCommand) -> Result<(), ClientError> {
         self.send_control(ControlMessage::SeamlessCommand(cmd))
     }
 
+    /// Queues a host power or session command.
     pub fn send_power_command(&self, cmd: HostPowerCommand) -> Result<(), ClientError> {
         self.send_control(ControlMessage::Power(cmd))
     }
 
+    /// Sanitizes and queues a clipboard payload for the host.
+    ///
+    /// # Errors
+    /// Returns [`ClientError::Config`] when policy is `Disabled` or when
+    /// `sanitize_clipboard_payload` rejects the payload (oversized or unsafe file-drop paths).
     pub fn send_clipboard(&self, payload: ClipboardPayload) -> Result<(), ClientError> {
         if *self.clipboard_policy.read() == ClipboardPolicy::Disabled {
             return Err(ClientError::Config(
@@ -1590,6 +2010,7 @@ impl ClientSession {
         self.send_control(ControlMessage::Clipboard(clean))
     }
 
+    /// Queues an audio configuration (enable flag, codec, sample rate in hertz, channels).
     pub fn send_audio_config(
         &self,
         enabled: bool,
@@ -1605,16 +2026,23 @@ impl ClientSession {
         })
     }
 
+    /// Requests an immediate keyframe for `track_id` via `VideoFeedback::RequestKeyframe`.
     pub fn request_keyframe(&self, track_id: u16) -> Result<(), ClientError> {
         self.send_control(ControlMessage::VideoFeedback(
             VideoFeedback::RequestKeyframe { track_id },
         ))
     }
 
+    /// Queues a session view-mode switch request.
     pub fn switch_view_mode(&self, mode: SessionViewMode) -> Result<(), ClientError> {
         self.send_control(ControlMessage::SwitchViewMode(mode))
     }
 
+    /// Queues a reverse-audio packet for asynchronous delivery to the host.
+    ///
+    /// # Errors
+    /// Returns [`ClientError::Disconnected`] when the session has been stopped or the outbound
+    /// task has exited.
     pub fn send_reverse_audio(&self, packet: AudioPacket) -> Result<(), ClientError> {
         if !self.running.load(Ordering::Relaxed) {
             return Err(ClientError::Disconnected);
@@ -1624,18 +2052,25 @@ impl ClientSession {
             .map_err(|_| ClientError::Disconnected)
     }
 
+    /// Returns a cloned snapshot of the current session statistics.
     pub fn stats(&self) -> SessionStats {
         self.stats.read().clone()
     }
 
+    /// Returns the most recently received host display topology, if any.
     pub fn topology(&self) -> Option<DisplayTopology> {
         self.topology.read().clone()
     }
 
+    /// Returns the most recently accepted display-mapping reconciliation report, if any.
     pub fn display_mapping_report(&self) -> Option<DisplayMappingReport> {
         self.display_mapping.read().clone()
     }
 
+    /// Returns `true` when the host advertised display reconciliation in `AuthResult`.
+    ///
+    /// The capability is encoded as a suffix on `host_gpu_name` and detected with
+    /// `prismadesk_proto::DISPLAY_RECONCILE_CAPABILITY_SUFFIX`.
     pub fn supports_display_reconciliation(&self) -> bool {
         self.stats
             .read()
@@ -1643,21 +2078,32 @@ impl ClientSession {
             .ends_with(prismadesk_proto::DISPLAY_RECONCILE_CAPABILITY_SUFFIX)
     }
 
+    /// Returns the demuxer's configured `VideoTrackConfig` for `track_id`, if present.
     pub fn track_config(&self, track_id: u16) -> Option<prismadesk_proto::VideoTrackConfig> {
         self.demuxer.lock().track_config(track_id)
     }
 
+    /// Returns the IDs of all video tracks currently known to the demuxer.
     pub fn active_track_ids(&self) -> Vec<u16> {
         self.demuxer.lock().active_track_ids()
     }
 
+    /// Returns the shared Seamless RemoteApp state store.
     pub fn seamless_store(&self) -> &Arc<SeamlessStateStore> {
         &self.seamless
     }
 
+    /// Stops the session and notifies the UI that the connection closed.
+    ///
+    /// Clears `running`, aborts every stored task handle, sets `stats.state` to `Disconnected`,
+    /// and emits `UiEvent::ConnectionStateChanged`. Task cancellation is asynchronous
+    /// (`JoinHandle::abort`); this method does not wait for tasks to finish. Calling it more
+    /// than once is harmless and re-emits the disconnected event.
     pub fn disconnect(&self) {
         self.running.store(false, Ordering::SeqCst);
         let mut tasks = self.tasks.lock();
+        // Abort rather than wait: a wedged transport must not keep tasks alive; aborts take
+        // effect at the task's next await point.
         for handle in tasks.drain(..) {
             handle.abort();
         }
@@ -1669,6 +2115,9 @@ impl ClientSession {
     }
 }
 
+/// Stops the session's background tasks without touching statistics or emitting UI events.
+///
+/// Fallback cleanup when `disconnect` was not called explicitly.
 impl Drop for ClientSession {
     fn drop(&mut self) {
         self.running.store(false, Ordering::SeqCst);

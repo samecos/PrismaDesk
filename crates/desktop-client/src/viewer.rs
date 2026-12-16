@@ -2,6 +2,19 @@
 //! demultiplexing all simultaneously active monitor tracks (`0..N`) into dedicated hardware/FFmpeg
 //! decoders, capturing incoming audio packets into a bounded non-blocking queue, and collecting
 //! clipboard events according to the operator's asymmetric `ClipboardPolicy`.
+//!
+//! Entry points: the UI builds a `ConnectRequest` and calls `connect`, which advertises codec
+//! capabilities (`capabilities`), opens the session via `ClientSession::connect_direct_lan` or
+//! `ClientSession::connect_via_cluster`, waits up to 10 seconds for the session to report
+//! `Connected` (after the `Authenticate` / `AuthResult` exchange), then configures audio and the
+//! initial display selection.
+//!
+//! Video frames arrive through `SessionCallbacks` into the `MultiTrackSink`, which spawns one
+//! decoder per `track_id`; cursor updates go to the `RemoteCursorSlot` on the fast-path channel.
+//! Received clipboard payloads are only queued for explicit pulls, and keyframe recovery for a
+//! damaged track is requested through `VideoFeedback`. The controller role is the default, so
+//! `client-core` drops disallowed reverse control messages and filters clipboard traffic by the
+//! configured `ClipboardPolicy` before these callbacks see it.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::net::SocketAddr;
@@ -30,9 +43,20 @@ use crate::decode::{Decoder, FrameSlot, KeyframeCallback};
 
 /// How long to wait for the host to answer `Authenticate` before giving up.
 const AUTH_WAIT: Duration = Duration::from_secs(10);
+/// Monotonic request identifier for `ReconcileClientDisplays`; callers use `0` to signal that no
+/// per-display report was requested (the legacy command path).
 static NEXT_DISPLAY_MAPPING_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Enumerates every real local monitor and submits the complete target topology to one host.
+///
+/// Returns `(request_id, display_count)`. When the host supports display reconciliation
+/// (`session.supports_display_reconciliation()`), sends `ReconcileClientDisplays` with a fresh
+/// request ID and returns it. Older hosts receive the legacy `MatchClientDisplays` command and
+/// `request_id` is `0` because no per-display report will follow. Both commands set
+/// `restore_on_disconnect`.
+///
+/// # Errors
+/// Returns a message when local display enumeration fails or the command cannot be sent.
 pub fn reconcile_local_displays(session: &ClientSession) -> Result<(u64, usize), String> {
     let displays = crate::local_displays::enumerate_local_displays()?
         .into_iter()
@@ -82,41 +106,70 @@ pub fn reconcile_local_displays(session: &ClientSession) -> Result<(u64, usize),
 }
 
 /// Bounded capacity of the incoming `AudioPacket` queue (non-blocking `try_send`).
+///
+/// Overflow packets are dropped and counted in `ViewerSession::audio_packets_dropped`.
 pub const AUDIO_QUEUE_CAPACITY: usize = 256;
 /// Maximum queued remote clipboard payloads retained for inspection / explicit pull.
+///
+/// The oldest payload is discarded once the inbox is full.
 const CLIPBOARD_QUEUE_CAPACITY: usize = 64;
 
 /// One encoded frame (including optional Dual-NV12 chroma substream) delivered to a per-track decoder.
 #[derive(Debug, Clone)]
 pub struct EncodedChunk {
+    /// Remote display track this frame belongs to.
     pub track_id: u16,
+    /// Host-assigned frame sequence number for the track.
     pub frame_id: u32,
+    /// Primary encoded bitstream.
     pub bitstream: Bytes,
+    /// Auxiliary chroma substream (`substream_id` 1) paired with `bitstream` for Dual-NV12 4:4:4.
     pub aux_chroma_bitstream: Option<Bytes>,
+    /// Frame width in pixels.
     pub width: u32,
+    /// Frame height in pixels.
     pub height: u32,
+    /// Whether the host marked this frame as a keyframe.
     pub is_keyframe: bool,
+    /// Whether the host marked this frame as an intra-refresh frame.
     pub is_intra_refresh: bool,
+    /// Video codec of `bitstream`.
     pub codec: VideoCodec,
+    /// Chroma layout of the frame.
     pub chroma: ChromaFormat,
 }
 
 /// Live per-track metadata maintained by [`MultiTrackSink`] for HUD badges and multi-screen wall layout.
 #[derive(Debug, Clone)]
 pub struct TrackMetadata {
+    /// Remote display track identifier.
     pub track_id: u16,
+    /// Most recent frame width in pixels.
     pub width: u32,
+    /// Most recent frame height in pixels.
     pub height: u32,
+    /// Codec of the most recent frame.
     pub codec: VideoCodec,
+    /// Chroma layout of the most recent frame.
     pub chroma: ChromaFormat,
+    /// Arrival rate in frames per second over the trailing one-second window.
     pub fps: f32,
+    /// Most recent host frame sequence number.
     pub frame_id: u32,
+    /// Host `capture_pts_us` of the most recent frame, or a wall-clock fallback when the host
+    /// reported zero.
     pub capture_pts_us: u64,
+    /// Total chunks routed to this track since the sink created it.
     pub frames_routed: u64,
+    /// Number of routed chunks that carried a non-empty auxiliary chroma substream.
     pub aux_chroma_frames: u64,
 }
 
 /// Spawns a per-track consumer returning `(Sender<EncodedChunk>, Arc<FrameSlot>, Option<Decoder>)`.
+///
+/// The sender receives every chunk routed to the track, the frame slot holds the decoded output
+/// for the UI, and the optional `Decoder` handle is stored by the sink for the lifetime of the
+/// track.
 pub type TrackDecoderSpawner = Arc<
     dyn Fn(
             u16,
@@ -128,20 +181,33 @@ pub type TrackDecoderSpawner = Arc<
         + Sync,
 >;
 
+/// Per-track routing state owned by [`MultiTrackSink`].
 struct TrackSink {
+    /// Channel to the track's decoder or test worker.
     tx: std_mpsc::Sender<EncodedChunk>,
+    /// Latest decoded frame slot shared with the UI renderer.
     slot: Arc<FrameSlot>,
+    /// Decoder handle kept alive while the track exists; `None` with custom test spawners.
     _decoder: Option<Decoder>,
+    /// Live metadata recomputed on each routed chunk.
     meta: TrackMetadata,
+    /// Arrival timestamps within the trailing one-second FPS window.
     recent_arrivals: VecDeque<Instant>,
 }
 
 /// Concurrent multi-track video sink: automatically spawns and feeds a dedicated `Decoder` +
 /// `FrameSlot` + `TrackMetadata` for **every** incoming `track_id` (`0..N` monitors simultaneously).
+///
+/// Lock order is `removed_tracks` before `tracks` (see `push_chunk` and `remove_track`), so a
+/// frame racing with track removal cannot recreate a decoder for a closed track.
 pub struct MultiTrackSink {
+    /// Active tracks keyed by `track_id`; the ordered map keeps `track_ids()` sorted.
     tracks: Mutex<BTreeMap<u16, TrackSink>>,
+    /// Tombstones for removed tracks that reject late frames until `allow_track` clears them.
     removed_tracks: Mutex<BTreeSet<u16>>,
+    /// Factory that creates a per-track consumer, slot, and decoder on first frame.
     spawner: TrackDecoderSpawner,
+    /// Session keyframe/RFI recovery callback, attached after the session connects.
     keyframe_cb: Arc<Mutex<Option<KeyframeCallback>>>,
 }
 
@@ -194,6 +260,9 @@ impl MultiTrackSink {
     }
 
     /// Demultiplexes an [`AssembledVideoFrame`] from `client-core` into its track's dedicated decoder.
+    ///
+    /// Uses `capture_pts_us` as the sync timestamp; when the host reported zero, falls back to the
+    /// local wall clock minus the reported network transit and host encode durations.
     pub fn push_assembled_frame(&self, frame: &AssembledVideoFrame) {
         let pts_us = if frame.capture_pts_us > 0 {
             frame.capture_pts_us
@@ -218,6 +287,10 @@ impl MultiTrackSink {
     }
 
     /// Routes an [`EncodedChunk`] to `chunk.track_id`'s dedicated decoder channel without blocking other tracks.
+    ///
+    /// Creates the track's decoder on first sight. Arrival timestamps are trimmed to a trailing
+    /// one-second window to compute `TrackMetadata::fps`, and a non-zero `capture_pts_us` is
+    /// recorded as the PTS hint on the track's `FrameSlot`. A send to a closed decoder is ignored.
     pub fn push_chunk(&self, chunk: EncodedChunk, capture_pts_us: u64) {
         let now = Instant::now();
         let track_id = chunk.track_id;
@@ -301,10 +374,12 @@ impl MultiTrackSink {
             .collect()
     }
 
+    /// Returns a snapshot of one track's metadata, or `None` if the track has no frames yet.
     pub fn track_metadata(&self, track_id: u16) -> Option<TrackMetadata> {
         self.tracks.lock().get(&track_id).map(|s| s.meta.clone())
     }
 
+    /// Returns the decoded-frame slot for one active track (used by tests).
     #[cfg(test)]
     pub fn slot_for(&self, track_id: u16) -> Option<Arc<FrameSlot>> {
         self.tracks
@@ -328,38 +403,56 @@ impl MultiTrackSink {
 /// Decoded RGBA8888 cursor bitmap cached by `shape_hash`.
 #[derive(Debug, Clone)]
 pub struct DecodedCursorShape {
+    /// Cursor bitmap width in pixels.
     pub width: u16,
+    /// Cursor bitmap height in pixels (half the reported height for monochrome cursors).
     pub height: u16,
+    /// Hotspot x coordinate relative to the bitmap origin.
     pub hotspot_x: u16,
+    /// Hotspot y coordinate relative to the bitmap origin.
     pub hotspot_y: u16,
+    /// Packed RGBA8888 pixels, `width * height * 4` bytes.
     pub rgba: Vec<u8>,
 }
 
 /// Latest fast-path remote cursor position and shape.
 #[derive(Debug, Clone, Default)]
 pub struct RemoteCursorSnapshot {
+    /// Whether at least one cursor update has been received.
     pub has_updates: bool,
+    /// Target surface identifier supplied by the host.
     pub surface_id: u64,
+    /// Cursor x position in surface coordinates.
     pub x: i32,
+    /// Cursor y position in surface coordinates.
     pub y: i32,
+    /// Whether the cursor is currently visible.
     pub visible: bool,
+    /// Host-provided shape hash identifying the current bitmap.
     pub shape_hash: u64,
+    /// Decoded bitmap for `shape_hash`, when known.
     pub shape: Option<Arc<DecodedCursorShape>>,
 }
 
 /// Thread-safe cursor state updated on the 0ms `CursorFastPath` channel.
 pub struct RemoteCursorSlot {
+    /// Locked snapshot and shape cache.
     state: Mutex<CursorInner>,
+    /// Optional UI callback invoked after each update, outside the lock.
     repaint: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
+/// Locked cursor state: latest snapshot plus decoded shapes keyed by `shape_hash`.
 #[derive(Default)]
 struct CursorInner {
+    /// Latest cursor state reported by the host.
     snapshot: RemoteCursorSnapshot,
+    /// Decoded cursor bitmaps keyed by `shape_hash`.
     cache: HashMap<u64, Arc<DecodedCursorShape>>,
 }
 
 impl RemoteCursorSlot {
+    /// Creates a cursor slot with an optional repaint callback invoked after each update.
     pub fn new(repaint: Option<Box<dyn Fn() + Send + Sync>>) -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(CursorInner::default()),
@@ -367,6 +460,11 @@ impl RemoteCursorSlot {
         })
     }
 
+    /// Applies a fast-path cursor update, decoding and caching the shape bitmap when present.
+    ///
+    /// Decoded shapes are stored in `cache` by `shape_hash`; the cache is cleared once it holds
+    /// 64 entries. When an update carries no decodable payload, the cached shape for
+    /// `shape_hash` is reused if available. The repaint callback runs after the lock is released.
     pub fn update(&self, pkt: &CursorFastUpdate) {
         let mut inner = self.state.lock();
         if let Some(payload) = &pkt.shape
@@ -394,12 +492,18 @@ impl RemoteCursorSlot {
         }
     }
 
+    /// Returns a cloned snapshot of the latest cursor state.
     pub fn snapshot(&self) -> RemoteCursorSnapshot {
         self.state.lock().snapshot.clone()
     }
 }
 
 /// Converts DXGI / Win32 cursor shapes (`Rgba8`, `MonochromeAndXor`, `MaskedColor`) into crisp RGBA8.
+///
+/// Returns `None` for zero-sized or truncated payloads. `MaskedColor` treats alpha 0 as an
+/// opaque RGB pixel and alpha != 0 as a screen-XOR pixel; `MonochromeAndXor` accepts both the
+/// DXGI layout (`height == 2 * real_height`) and the Win32 `GetIconInfo` fallback layout
+/// (`height == real_height` with `2 * real_height` rows).
 fn decode_cursor_shape(payload: &CursorShapePayload) -> Option<DecodedCursorShape> {
     let w = payload.width as usize;
     if w == 0 || payload.height == 0 {
@@ -501,20 +605,30 @@ fn decode_cursor_shape(payload: &CursorShapePayload) -> Option<DecodedCursorShap
 pub enum Route {
     /// Direct UDP to the peer's LAN listener; needs no server.
     Lan {
+        /// Host LAN listener socket address.
         addr: SocketAddr,
+        /// Device id presented to the host during the LAN handshake.
         host_device_id: String,
         /// Host's X25519 public key discovered via LAN beacon for true ECDH E2EE.
         host_pubkey_x25519: Option<[u8; 32]>,
     },
     /// Through a signaling server, by device id.
     Cluster {
+        /// Signaling, STUN, and relay configuration for the cluster.
         cluster: ServerClusterConfig,
+        /// Device id of the target host registered with signaling.
         device_id: String,
     },
 }
 
 /// Resolves a command-line target: "lan:IP:PORT" dials a peer's LAN listener directly,
 /// anything else is a device id reached through the configured signaling server.
+///
+/// LAN targets use the placeholder device id `lan-host` and no pre-known host key.
+///
+/// # Errors
+/// Returns an error message when the target is not a `lan:` address and no signaling server is
+/// configured.
 pub fn route_for(cfg: &AppConfig, target: &str) -> Result<Route, String> {
     if let Some(addr) = target
         .strip_prefix("lan:")
@@ -537,6 +651,9 @@ pub fn route_for(cfg: &AppConfig, target: &str) -> Result<Route, String> {
 }
 
 impl Route {
+    /// Returns a short human-readable route label (Chinese) for display in the UI.
+    ///
+    /// LAN routes show the peer address; cluster routes show the signaling endpoint and device id.
     pub fn describe(&self) -> String {
         match self {
             Route::Lan { addr, .. } => format!("局域网直连 {addr}"),
@@ -547,9 +664,12 @@ impl Route {
     }
 }
 
+/// Parameters for opening a viewer session, assembled by the UI before calling [`connect`].
 #[derive(Debug, Clone)]
 pub struct ConnectRequest {
+    /// Transport route: direct LAN or signaling cluster.
     pub route: Route,
+    /// Access password sent in the `Authenticate` exchange.
     pub password: String,
     /// Name shown in the window title / cockpit tab while connected.
     pub label: String,
@@ -568,18 +688,32 @@ pub struct ViewerSinks {
 /// Connected viewer session bundling the underlying [`ClientSession`], simultaneous multi-track
 /// video decoders, fast-path cursor, bounded non-blocking audio queue, and clipboard inbox.
 pub struct ViewerSession {
+    /// Underlying client-core session handling transport, encryption, and the control channel.
     pub session: Arc<ClientSession>,
+    /// Multi-track video sink feeding one decoder per active remote display.
     pub tracks: Arc<MultiTrackSink>,
+    /// Fast-path cursor state slot.
     pub cursor: Arc<RemoteCursorSlot>,
+    /// Bounded UI event log (capped at 256 entries by [`build_callbacks`]).
     pub events: Arc<Mutex<Vec<UiEvent>>>,
+    /// Received clipboard payloads retained for explicit pulls
+    /// (capped at `CLIPBOARD_QUEUE_CAPACITY`).
     pub clipboard_inbox: Arc<Mutex<VecDeque<ClipboardPayload>>>,
+    /// Receiving end of the bounded audio packet channel.
     pub audio_rx: Mutex<std_mpsc::Receiver<AudioPacket>>,
+    /// Total audio packets delivered by the session callbacks.
     pub audio_packets_received: Arc<AtomicU64>,
+    /// Audio packets dropped because the bounded channel was full.
     pub audio_packets_dropped: Arc<AtomicU64>,
+    /// `capture_pts_us` of the most recently delivered audio packet.
     #[allow(dead_code)]
     pub audio_last_pts_us: Arc<AtomicU64>,
 }
 
+/// Returns the applied display IDs from a reconciliation report in client layout order.
+///
+/// Failed entries, entries without an applied display, and seamless sandbox displays are
+/// skipped; duplicate display IDs are collapsed to their first occurrence.
 pub fn display_ids_from_mapping_report(report: &DisplayMappingReport) -> Vec<u32> {
     let mut seen = std::collections::BTreeSet::new();
     report
@@ -624,6 +758,9 @@ impl ViewerSession {
     }
 
     /// Requests the active display set without re-adding physical screens excluded by reconciliation.
+    ///
+    /// Returns `None` when the session has no topology yet; otherwise returns the preferred
+    /// display IDs, sending `SwitchViewMode` only when the list is non-empty.
     pub fn request_all_displays(&self) -> Option<Vec<u32>> {
         let topo = self.session.topology()?;
         let ids = self.preferred_display_ids(&topo);
@@ -649,6 +786,10 @@ pub fn all_non_sandbox_display_ids(topology: &DisplayTopology) -> Vec<u32> {
 
 /// Builds a per-track decoder keyframe-recovery callback wired to `session` (without closing
 /// any concurrently active display tracks!).
+///
+/// Holds only a `Weak` reference so the callback does not keep the session alive. On decode
+/// damage it sends `InvalidateReferenceFrame` (with `last_good_frame_id` 0) followed by
+/// `RequestKeyframe` for the affected track, ignoring send errors.
 pub fn keyframe_requester(session: &Arc<ClientSession>) -> KeyframeCallback {
     let weak = Arc::downgrade(session);
     Arc::new(move |track_id, damaged_frame_id| {
@@ -669,6 +810,13 @@ pub fn keyframe_requester(session: &Arc<ClientSession>) -> KeyframeCallback {
 }
 
 /// Advertises the client's true hardware and shader decoding capabilities (`15..=360` Hz).
+///
+/// `max_fps` is clamped to `15..=360`. On macOS, HEVC 4:4:4 uses VideoToolbox when available or
+/// FFmpeg otherwise, AV1 4:4:4 requires VideoToolbox hardware support, and
+/// `PRISMADESK_FORCE_DUAL_NV12=1` disables the 4:4:4 hardware codecs in favor of Dual-NV12.
+/// Elsewhere, 4:4:4 support requires Windows with FFmpeg and is disabled when D3D11 Dual-NV12 is
+/// available unless `PRISMADESK_FORCE_FFMPEG_444=1` forces the software path. HDR10 is not
+/// advertised on any platform.
 pub fn capabilities(max_fps: u16, has_ffmpeg: bool) -> ClientCodecCapabilitiesSpec {
     #[cfg(target_os = "macos")]
     {
@@ -704,6 +852,20 @@ pub fn capabilities(max_fps: u16, has_ffmpeg: bool) -> ClientCodecCapabilitiesSp
 
 /// Opens a session, waits until the host accepts authentication, wires per-track keyframe recovery,
 /// configures audio, and activates simultaneous multi-screen streaming when `multi_screen_all_at_once` is set.
+///
+/// The request's route selects `ClientSession::connect_direct_lan` or `connect_via_cluster`;
+/// both start with an empty full-desktop view mode because the active display set is chosen after
+/// the topology is known. The function polls the session state every 50ms for up to 10 seconds
+/// until it is `Connected`; `Failed`/`Disconnected` or a timeout disconnects and returns a
+/// user-facing error. On success it attaches the keyframe requester, applies
+/// `cfg.clipboard_policy`, sends an initial 48kHz stereo lossless PCM `AudioConfig`, and then
+/// selects the primary display (when `multi_screen_all_at_once` is off), reconciles local displays
+/// (when `match_client_resolution` is on), or requests all displays.
+///
+/// # Errors
+/// Returns a user-facing message when the session cannot be established, authentication is
+/// rejected, the wait times out, or local display enumeration fails while
+/// `match_client_resolution` is enabled.
 pub async fn connect(
     cfg: &AppConfig,
     identity: &DeviceIdentity,
@@ -754,6 +916,7 @@ pub async fn connect(
                     host_addr: addr,
                     host_device_id,
                     host_pubkey_x25519,
+                    // Non-zero session id for this connection attempt (the low bit is forced set).
                     session_id: rand::random::<u64>() | 1,
                     password: request.password,
                     view_mode,
@@ -785,6 +948,8 @@ pub async fn connect(
     }
     .map_err(|err| describe_error(&err.to_string()))?;
 
+    // Poll until client-core reports the session as connected; `Failed`/`Disconnected` means the
+    // host rejected authentication or ended the session.
     let deadline = Instant::now() + AUTH_WAIT;
     loop {
         match session.stats().state {
@@ -867,6 +1032,14 @@ pub async fn connect(
     Ok(viewer_session)
 }
 
+/// Builds the [`SessionCallbacks`] that wire a `ClientSession` to the viewer's sinks.
+///
+/// Video frames go to `tracks`; cursor updates to `cursor` when present; audio packets are pushed
+/// into the bounded `audio_tx` channel with drops counted in `audio_packets_dropped`; UI events
+/// are appended to `events` (capped at 256 entries, dropping the oldest). Clipboard events are
+/// also copied into `clipboard_inbox` (capped at `CLIPBOARD_QUEUE_CAPACITY`, dropping the oldest),
+/// and `VideoTrackConfigured` / `VideoTrackRemoved` events clear or set track tombstones on
+/// `tracks`.
 #[allow(clippy::too_many_arguments)]
 pub fn build_callbacks(
     tracks: Arc<MultiTrackSink>,
@@ -923,6 +1096,9 @@ pub fn build_callbacks(
     }
 }
 
+/// Maps raw `client-core` connect error strings to user-facing Chinese messages.
+///
+/// Unrecognised errors keep their original text behind a Chinese failure prefix.
 fn describe_error(raw: &str) -> String {
     if raw.contains("offline") {
         format!("对方不在线（{raw}）")
@@ -943,6 +1119,7 @@ fn describe_error(raw: &str) -> String {
     }
 }
 
+/// Returns the current Unix time in microseconds, or `0` if the clock is before the epoch.
 fn now_us() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

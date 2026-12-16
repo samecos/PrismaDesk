@@ -1,3 +1,13 @@
+//! Signaling, STUN, wake, power, and authenticated session control messages.
+//!
+//! [`SignalingMessage`] is exchanged with `prismadesk-serverd` for registration, peer discovery,
+//! hole-punch coordination, relay allocation, and remote wakeup. [`StunProbeMessage`] travels over
+//! `ChannelKind::StunProbe`, [`RelayControlPacket`] over `ChannelKind::RelayEnvelope`, and
+//! [`ControlMessage`] over `ChannelKind::Control` inside the end-to-end encrypted UDP session.
+//!
+//! Messages are serialized with bincode (signaling frames carry a big-endian `u32` length prefix),
+//! so enum variant order and field layout are compatibility-sensitive.
+
 use std::net::SocketAddr;
 
 use serde::{Deserialize, Serialize};
@@ -11,19 +21,28 @@ use crate::{
 /// Detected NAT mapping behavior from dual-port STUN probing (no Tailscale required).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NatType {
+    /// No NAT is present; the device is directly reachable.
     OpenInternet,
+    /// Full-cone NAT.
     FullCone,
+    /// Address-restricted cone NAT.
     RestrictedCone,
+    /// Port-restricted cone NAT.
     PortRestrictedCone,
-    /// Symmetric NAT with measured port allocation stride (`delta` between consecutive destination mappings),
-    /// enabling deterministic port prediction + controlled Birthday-Paradox hole punching!
+    /// Symmetric NAT with measured port allocation stride (the delta between consecutive
+    /// destination mappings), enabling deterministic port prediction + controlled Birthday-Paradox
+    /// hole punching!
     Symmetric {
+        /// Port stride between consecutive destination mappings.
         port_stride: i16,
     },
+    /// UDP is blocked or blackholed.
     UdpBlocked,
 }
 
-/// 5-tier Happy Eyeballs connection priority ladder.
+/// Connection priority ladder used by Happy Eyeballs; lower discriminants are preferred.
+///
+/// The explicit discriminants are part of the wire contract.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum TransportTier {
     /// Tier 0: Same-subnet LAN direct UDP (mDNS / local interface match) — <2ms, 100-300Mbps Lossless 4:4:4.
@@ -36,16 +55,23 @@ pub enum TransportTier {
     Ipv4HolePunch = 3,
     /// Tier 4a: Self-hosted high-throughput UDP Relay (hot-standby + seamless promotion to P2P).
     RelayUdp = 4,
-    /// Tier 4b: Self-hosted TCP-443 disguised Relay for enterprise/hotel UDP-blocked firewall bypass.
-    /// NOTE: this is length-prefixed framing over plain TCP on port 443 (not TLS); all payloads it
-    /// carries remain end-to-end ChaCha20-Poly1305 encrypted, so the relay never sees plaintext.
+    /// Tier 4b: Self-hosted TCP-443 fallback Relay for enterprise/hotel UDP-blocked firewall
+    /// bypass.
+    ///
+    /// Despite the name, this is length-prefixed framing over plain TCP on port 443 (not TLS);
+    /// all payloads it carries remain end-to-end ChaCha20-Poly1305 encrypted, so the relay never
+    /// sees plaintext.
     RelayTls443 = 5,
 }
 
+/// A candidate transport endpoint for a device.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct EndpointCandidate {
+    /// Transport tier used to reach this endpoint.
     pub tier: TransportTier,
+    /// Network address of the candidate endpoint.
     pub addr: SocketAddr,
+    /// Priority score within the tier; higher values are preferred.
     pub priority: u32,
 }
 
@@ -55,49 +81,77 @@ pub struct EndpointCandidate {
 pub enum StunProbeMessage {
     /// Client -> STUN Port 1 or Port 2 to measure external mapped `SocketAddr` and symmetric stride.
     BindingRequest {
+        /// Identifier echoed by the matching `BindingResponse`.
         transaction_id: u64,
+        /// Device identifier of the requester.
         device_id: String,
     },
     /// STUN Server -> Client returning observed public `SocketAddr` and which server port answered.
     BindingResponse {
+        /// Transaction identifier copied from the request.
         transaction_id: u64,
+        /// Public address observed by the STUN server.
         mapped_addr: SocketAddr,
+        /// Server port that answered the request.
         server_port: u16,
     },
     /// Peer <-> Peer simultaneous UDP hole-punch probe with cryptographic tie-breaker token.
     PeerPunchPing {
+        /// Shared token correlating the ping with its pong.
         punch_token: u64,
+        /// Device identifier of the sender.
         sender_device_id: String,
+        /// Transport tier being probed.
         tier: TransportTier,
+        /// Sender timestamp in microseconds.
         send_ts_us: u64,
     },
+    /// Reply to a peer hole-punch probe.
     PeerPunchPong {
+        /// Shared token copied from the ping.
         punch_token: u64,
+        /// Device identifier of the responder.
         responder_device_id: String,
+        /// Transport tier being probed.
         tier: TransportTier,
+        /// Echo of the ping's `send_ts_us`, in microseconds.
         echo_send_ts_us: u64,
     },
     /// Cryptographically authenticated hole-punch probes keyed by the ECDH session key (`auth_mac`),
     /// preventing on-path attackers who sniff `punch_token` from hijacking `active_path`.
     PeerPunchPingAuth {
+        /// Shared token correlating the ping with its pong.
         punch_token: u64,
+        /// Device identifier of the sender.
         sender_device_id: String,
+        /// Transport tier being probed.
         tier: TransportTier,
+        /// Sender timestamp in microseconds.
         send_ts_us: u64,
+        /// Authentication MAC (16 bytes) keyed by the session key.
         auth_mac: [u8; 16],
     },
+    /// Authenticated reply to a hole-punch probe.
     PeerPunchPongAuth {
+        /// Shared token copied from the ping.
         punch_token: u64,
+        /// Device identifier of the responder.
         responder_device_id: String,
+        /// Transport tier being probed.
         tier: TransportTier,
+        /// Echo of the ping's `send_ts_us`, in microseconds.
         echo_send_ts_us: u64,
+        /// Authentication MAC (16 bytes) keyed by the session key.
         auth_mac: [u8; 16],
     },
 }
 
+/// Role advertised by a device during signaling registration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DeviceRole {
+    /// Windows host machine that captures and streams the desktop.
     WindowsHost,
+    /// Controller client that connects to a host.
     ControllerClient,
     /// Ultra-lightweight LAN daemon (`prismadesk-wake-buddy`) running on OpenWrt/NAS/RaspberryPi
     /// to send WoL Magic Packets and monitor host boot status when the Windows PC is powered off.
@@ -109,8 +163,9 @@ pub enum DeviceRole {
 pub struct ServerClusterConfig {
     /// Primary Rendezvous / Signaling server (`host:21116`).
     pub signaling_endpoint: String,
-    /// Dual-port STUN endpoints (`host:21117`, `host:21118`) for NAT type & stride analysis.
+    /// Primary STUN endpoint (`host:21117`).
     pub stun_primary: String,
+    /// Secondary STUN endpoint (`host:21118`) used to measure symmetric port stride.
     pub stun_secondary: String,
     /// One or more self-hosted Relay servers (client measures RTT and selects fastest node).
     pub relay_nodes: Vec<RelayNodeConfig>,
@@ -118,10 +173,14 @@ pub struct ServerClusterConfig {
     pub cluster_access_key: Option<String>,
 }
 
+/// Configuration for one self-hosted relay node.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RelayNodeConfig {
+    /// Human-readable region label for the relay node.
     pub region_name: String,
+    /// UDP endpoint of the relay.
     pub udp_endpoint: String,
+    /// Optional TCP-443 fallback endpoint of the relay.
     pub tls443_endpoint: Option<String>,
 }
 
@@ -131,155 +190,246 @@ pub enum WakeMethod {
     /// Strategy 1: Dispatch wake command via signaling server to an always-on `prismadesk-wake-buddy`
     /// node on the same LAN, which broadcasts Magic Packet and reports boot progress.
     LanWakeBuddy {
+        /// Device ID of the registered LAN wake-buddy node.
         buddy_device_id: String,
+        /// Target host MAC address (6 bytes).
         target_mac: [u8; 6],
+        /// Broadcast address used for the Wake-on-LAN magic packet.
         broadcast_ip: String,
+        /// UDP port used for the Wake-on-LAN magic packet.
         wol_port: u16,
     },
     /// Strategy 2: Direct WAN Wake-on-LAN via router DDNS/port-forward + static ARP binding.
     WanDirectWol {
+        /// Dynamic DNS host or address of the router.
         ddns_host: String,
+        /// WAN port forwarded to the target's Wake-on-LAN port.
         port: u16,
+        /// Target host MAC address (6 bytes).
         target_mac: [u8; 6],
     },
     /// Strategy 3: Smart Plug / HomeAssistant / BMC / Webhook integration (+ BIOS "Restore on AC Power Loss").
     SmartPlugWebhook {
+        /// Webhook provider flavor.
         provider: WebhookProvider,
+        /// Webhook endpoint URL.
         endpoint_url: String,
+        /// Optional bearer token for the webhook request.
         bearer_token: Option<String>,
+        /// Provider-specific entity or topic identifier.
         entity_or_topic: String,
         /// If true, performs a 5-second power-off -> power-on cycle to force-recover even a frozen/shutdown PC.
         power_cycle_if_needed: bool,
     },
 }
 
+/// Supported webhook provider flavors for [`WakeMethod::SmartPlugWebhook`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WebhookProvider {
+    /// Home Assistant REST API.
     HomeAssistantRest,
+    /// HTTP bridge to an MQTT broker.
     MqttBrokerHttpBridge,
+    /// Generic JSON HTTP POST endpoint.
     GenericJsonPost,
 }
 
 /// OS Power & Session 0 commands executed by the Windows Host System Service.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HostPowerCommand {
+    /// Requests a host shutdown.
     Shutdown {
+        /// Whether pending operations should be forced.
         force: bool,
+        /// Delay before shutdown in seconds.
         delay_secs: u16,
     },
+    /// Requests a host reboot.
     Reboot {
+        /// Whether pending operations should be forced.
         force: bool,
     },
+    /// Puts the host into sleep.
     Sleep,
+    /// Puts the host into hibernation.
     Hibernate,
+    /// Locks the host workstation.
     LockWorkstation,
-    /// Inject SAS (`Ctrl+Alt+Del`) from Session 0 service to unlock Windows logon screen remotely.
+    /// Injects SAS (`Ctrl+Alt+Del`) from the Session 0 service to reach the Windows logon/security
+    /// screen remotely.
     SendCtrlAltDel,
 }
 
 /// Signaling protocol exchanged over TCP/TLS with `prismadesk-serverd`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SignalingMessage {
+    /// Registers a device with the signaling server.
     Register {
+        /// Stable device identifier.
         device_id: String,
+        /// Human-readable device name.
         device_name: String,
+        /// Role claimed by the registering device.
         role: DeviceRole,
+        /// Optional cluster access key.
         cluster_key: Option<String>,
+        /// Device's long-term X25519 public key (32 bytes).
         public_key_x25519: [u8; 32],
+        /// Detected NAT mapping behavior.
         nat_type: NatType,
+        /// Current transport endpoint candidates.
         candidates: Vec<EndpointCandidate>,
+        /// MAC addresses of host network interfaces, six bytes each.
         host_mac_addrs: Vec<[u8; 6]>,
     },
+    /// Acknowledges a registration request.
     RegisterAck {
+        /// Whether registration succeeded.
         ok: bool,
+        /// Address observed by the server for the registering device.
         observed_ip: SocketAddr,
+        /// Human-readable server result or error message.
         message: String,
     },
+    /// Periodic registration refresh carrying updated candidates and NAT state.
     Heartbeat {
+        /// Device identifier being refreshed.
         device_id: String,
+        /// Current transport endpoint candidates.
         candidates: Vec<EndpointCandidate>,
+        /// Current detected NAT mapping behavior.
         nat_type: NatType,
     },
+    /// Acknowledges a heartbeat and returns server time.
     HeartbeatAck {
+        /// Server time in milliseconds.
         server_time_ms: u64,
     },
     /// Client requests P2P connection + optional simultaneous Relay hot-standby ticket to target Host.
     ConnectRequest {
+        /// Device identifier of the requester.
         requester_id: String,
+        /// Device identifier of the target host.
         target_device_id: String,
+        /// Requester's X25519 public key (32 bytes).
         requester_pubkey: [u8; 32],
+        /// Requester's detected NAT type.
         requester_nat: NatType,
+        /// Requester's transport endpoint candidates.
         requester_candidates: Vec<EndpointCandidate>,
+        /// Whether to allocate a relay hot-standby ticket alongside the P2P attempt.
         prefer_relay_standby: bool,
     },
-    /// Server instructs BOTH peers at exact synchronized moment to start simultaneous UDP hole punching!
+    /// Server instructs both peers to start simultaneous UDP hole punching at a synchronized
+    /// moment.
     PunchCoordinate {
+        /// Session identifier assigned to the connection.
         session_id: u64,
+        /// Shared hole-punch token used in peer probes.
         punch_token: u64,
+        /// Device identifier of the remote peer.
         peer_device_id: String,
+        /// X25519 public key of the remote peer (32 bytes).
         peer_pubkey: [u8; 32],
+        /// Detected NAT type of the remote peer.
         peer_nat: NatType,
+        /// Transport endpoint candidates of the remote peer.
         peer_candidates: Vec<EndpointCandidate>,
         /// Pre-allocated Relay ticket so client can stream within 800ms if NAT traversal is still racing,
         /// then seamlessly hot-switch to P2P once `PeerPunchPong` succeeds.
         relay_ticket: Option<RelayAllocation>,
     },
+    /// Notifies a requester that the target host is offline and reports wake options.
     PeerOffline {
+        /// Device identifier of the offline target.
         target_device_id: String,
+        /// Last-seen Unix timestamp in seconds, if known.
         last_seen_unix_secs: Option<u64>,
+        /// Device IDs of wake-buddy nodes registered for the target.
         registered_wake_buddies: Vec<String>,
     },
     /// Client -> Signaling Server -> `LanWakeBuddy` (plus server-side WAN WoL blast).
     WakeHostRequest {
+        /// Device identifier of the requester.
         requester_id: String,
+        /// Device identifier of the host to wake.
         target_device_id: String,
+        /// Wake strategies to attempt.
         methods: Vec<WakeMethod>,
     },
     /// Signaling Server -> `LanWakeBuddy` instruction to broadcast WoL Magic Packet on LAN.
     BuddyExecuteWol {
+        /// Request identifier echoed in `WakeProgressReport`.
         request_id: u64,
+        /// Device identifier of the host to wake.
         target_device_id: String,
+        /// Target host MAC address (6 bytes).
         target_mac: [u8; 6],
+        /// Broadcast address for the magic packet.
         broadcast_ip: String,
+        /// UDP port for the magic packet.
         wol_port: u16,
     },
     /// `LanWakeBuddy` / Server -> Client real-time cold-boot progress update.
     WakeProgressReport {
+        /// Request identifier from the wake request.
         request_id: u64,
+        /// Device identifier of the host being woken.
         target_device_id: String,
+        /// Current wake stage.
         stage: WakeStage,
+        /// Human-readable progress detail.
         detail: String,
     },
 }
 
+/// Progress stages reported while waking a host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WakeStage {
+    /// A Wake-on-LAN magic packet was sent.
     MagicPacketSent,
+    /// A configured webhook was triggered.
     WebhookTriggered,
+    /// The host is responding to LAN pings.
     LanPingResponding,
+    /// The PrismaDesk host service is online.
     HostServiceOnline,
+    /// The wake attempt failed.
     Failed,
 }
 
+/// Relay session ticket allocated for a connection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RelayAllocation {
+    /// Session identifier this allocation belongs to.
     pub session_id: u64,
+    /// UDP address of the relay.
     pub relay_udp_addr: SocketAddr,
+    /// Optional TCP relay fallback address.
     pub relay_tls_addr: Option<SocketAddr>,
+    /// Relay authentication token (16 bytes).
     pub auth_token: [u8; 16],
+    /// Lifetime of the allocation in seconds.
     pub expires_in_secs: u32,
 }
 
 /// Relay framing header inside `ChannelKind::RelayEnvelope`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RelayControlPacket {
+    /// Binds a relay session for a device.
     BindSession {
+        /// Session identifier to bind.
         session_id: u64,
+        /// Device identifier performing the bind.
         device_id: String,
+        /// Relay authentication token (16 bytes).
         auth_token: [u8; 16],
     },
+    /// Acknowledges a session bind and reports whether the peer is bound.
     BindAck {
+        /// Session identifier being acknowledged.
         session_id: u64,
+        /// Whether the remote peer is already bound to this session.
         peer_bound: bool,
     },
 }
@@ -287,71 +437,115 @@ pub enum RelayControlPacket {
 /// Encrypted end-to-end session control messages carried over `ChannelKind::Control`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ControlMessage {
+    /// Liveness probe carrying the client send timestamp in microseconds.
     Ping {
+        /// Client timestamp in microseconds, echoed in `Pong`.
         client_send_us: u64,
     },
+    /// Reply to `Ping` carrying the echoed client timestamp and host receive timestamp.
     Pong {
+        /// Echoed client send timestamp in microseconds.
         client_send_us: u64,
+        /// Host receive timestamp in microseconds.
         host_recv_us: u64,
     },
+    /// Authenticates a client session with the host.
     Authenticate {
+        /// Client device identifier.
         device_id: String,
+        /// 32-byte SHA-256 password proof.
         password_proof_sha256: [u8; 32],
+        /// Requested session view mode.
         requested_mode: SessionViewMode,
     },
+    /// Host response to `Authenticate` with session metadata and optional topology.
     AuthResult {
+        /// Whether authentication succeeded.
         accepted: bool,
+        /// Human-readable acceptance or rejection reason.
         reason: String,
+        /// Host GPU name; may carry `DISPLAY_RECONCILE_CAPABILITY_SUFFIX`.
         host_gpu_name: String,
+        /// Current host display topology when available.
         topology: Option<DisplayTopology>,
     },
+    /// Host configures or updates a video track on the client.
     ConfigureVideoTrack(VideoTrackConfig),
+    /// Host removes a video track from the client.
     RemoveVideoTrack {
+        /// Video track identifier to remove.
         track_id: u16,
     },
+    /// Client sends decoder feedback for a video track.
     VideoFeedback(VideoFeedback),
+    /// Client requests a different session view mode.
     SwitchViewMode(SessionViewMode),
+    /// Client sends a virtual-display or display-mapping command.
     VirtualDisplay(VirtualDisplayCommand),
+    /// Host reports a change in display topology.
     DisplayTopologyChanged(DisplayTopology),
     /// Host -> Client report confirming real Privacy Mode curtain & physical input lock state.
     PrivacyModeStatus {
+        /// Whether privacy mode is active.
         active: bool,
+        /// Number of monitors covered by the privacy curtain.
         curtain_monitors: u32,
+        /// Whether physical host input is blocked.
         physical_input_blocked: bool,
+        /// Whether local host speakers are muted.
         local_speakers_muted: bool,
     },
+    /// Client sends a seamless-window command.
     SeamlessCommand(SeamlessClientCommand),
+    /// Host sends a seamless-window lifecycle or geometry event.
     SeamlessEvent(SeamlessWindowEvent),
+    /// Client sends a batch of input events.
     InputBatch(Vec<InputEvent>),
+    /// Carries clipboard content in either direction, subject to the client's clipboard policy.
     Clipboard(ClipboardPayload),
     /// Host -> Client lightweight notification that remote clipboard changed (for asymmetric explicit-pull mode).
     ClipboardOffer {
+        /// Clipboard sequence number for this change.
         sequence: u64,
+        /// Clipboard formats available for this offer.
         formats: Vec<ClipboardFormatKind>,
+        /// Size of the offered clipboard data in bytes.
         byte_len: u64,
     },
     /// Client -> Host explicit pull request for the remote machine's current clipboard in `format`.
     ClipboardRequest {
+        /// Clipboard format requested by the client.
         format: ClipboardFormatKind,
     },
     /// Client -> Host audio streaming configuration / mute control.
     AudioConfig {
+        /// Whether audio streaming is enabled.
         enabled: bool,
+        /// Requested audio codec.
         codec: AudioCodec,
+        /// Requested sample rate in hertz.
         sample_rate_hz: u32,
+        /// Requested channel count.
         channels: u8,
     },
     /// Host -> Client periodic A/V clock correlation anchor.
     MediaSyncClock {
+        /// Host monotonic clock timestamp in microseconds.
         host_monotonic_us: u64,
+        /// Video track associated with this anchor.
         track_id: u16,
+        /// Video frame associated with this anchor.
         video_frame_id: u32,
+        /// Audio packet sequence associated with this anchor.
         audio_sequence: u32,
     },
+    /// Client requests a host power or session action.
     Power(HostPowerCommand),
     /// Seamless transport promotion notification when background P2P hole punch beats active Relay.
     PromoteTransport {
+        /// Transport tier that won the probe.
         new_tier: TransportTier,
+        /// Token identifying the probe that won promotion.
         probe_token: u64,
     },
     /// Host -> Client per-display result for ReconcileClientDisplays.
@@ -400,6 +594,8 @@ impl ControlMessage {
     }
 
     /// Returns `true` iff the Host MUST verify `session.authenticated == true` before executing this message.
+    ///
+    /// `Ping`, `Pong`, and `Authenticate` are the only exemptions.
     pub fn requires_authenticated_session(&self) -> bool {
         !matches!(
             self,

@@ -1,12 +1,26 @@
-//! PrismaDesk Cross-Platform Client Core & C-FFI Bridge.
+//! PrismaDesk cross-platform client core and C-FFI bridge.
 //!
-//! Provides:
-//! - `video_pipeline`: Multi-track FEC video demuxer supporting Native 4:4:4 / Lossless & Dual-NV12 chroma reconstruction,
-//!   plus Selective NACK and Reference Frame Invalidation (RFI) feedback.
-//! - `seamless_state`: Client-side Seamless RemoteApp window tree & parent-relative popup anchor engine.
-//! - `wake_client`: 3-in-1 Cold-Boot Remote Power-On orchestrator (LAN Wake-Buddy, WAN Direct WoL, SmartPlug Webhook).
-//! - `session`: Full E2EE P2P + Relay hot-standby session engine & Direct LAN mode.
-//! - `ffi`: Thread-safe C-ABI bridge for Flutter `dart:ffi` & native Metal/D3D11/MediaCodec renderers.
+//! This crate implements the controller side of PrismaDesk. Transport framing, end-to-end
+//! encryption, FEC packetization, and P2P/relay path selection live in `prismadesk-net`; this
+//! crate consumes authenticated `HybridSessionTransport` events, reassembles multi-track FEC
+//! video, enforces the asymmetric control-message firewall and clipboard policy, tracks Seamless
+//! RemoteApp windows, and exposes a C ABI consumed by Flutter (`dart:ffi`) and native renderers.
+//!
+//! Modules:
+//! - [`video_pipeline`]: multi-track FEC video demuxer supporting Native 4:4:4 / Lossless and
+//!   Dual-NV12 chroma reconstruction, plus Selective NACK and Reference Frame Invalidation (RFI)
+//!   feedback.
+//! - [`seamless_state`]: client-side Seamless RemoteApp window tree and parent-relative popup
+//!   anchor engine.
+//! - [`wake_client`]: 3-in-1 cold-boot remote power-on orchestrator (LAN Wake-Buddy, WAN direct
+//!   WoL, SmartPlug Webhook).
+//! - [`session`]: full E2EE P2P + relay hot-standby session engine and Direct LAN mode, including
+//!   the host-to-client control-message allow-list and clipboard filtering.
+//! - [`ffi`]: thread-safe C-ABI bridge for Flutter `dart:ffi` and native
+//!   Metal/D3D11/MediaCodec renderers.
+//!
+//! Public items from every module are re-exported at the crate root. Strings returned across the
+//! C ABI are owned by Rust and must be released with `prismadesk_client_free_string`.
 
 pub mod ffi;
 pub mod seamless_state;
@@ -264,9 +278,121 @@ mod tests {
             focused_window_id: Some(0x2002),
         });
         assert_eq!(store.focused_window_id(), Some(0x2002));
-        store.apply_event(SeamlessWindowEvent::WindowClosed { window_id: 0x2002 });
+        let close_notifications =
+            store.apply_event(SeamlessWindowEvent::WindowClosed { window_id: 0x2002 });
+        assert_eq!(close_notifications.len(), 1, "host owns focus notifications");
         assert!(store.get_window(0x2002).is_none());
         assert_eq!(store.focused_window_id(), None);
+    }
+
+    #[test]
+    fn seamless_window_tree_snapshot_replaces_stale_state_atomically() {
+        let store = SeamlessStateStore::new();
+        let meta = |window_id, owner_window_id| SeamlessWindowMetadata {
+            window_id,
+            owner_window_id,
+            process_id: 4242,
+            video_track_id: 10,
+            kind: if owner_window_id == 0 {
+                SeamlessWindowKind::MainWindow
+            } else {
+                SeamlessWindowKind::PopupMenu
+            },
+            title: format!("window-{window_id}"),
+            bounds: WindowBounds {
+                x: 0,
+                y: 0,
+                width: 640,
+                height: 480,
+            },
+            dpi_scale_percent: 100,
+            is_resizable: true,
+            is_focused: false,
+            z_order: window_id as i32,
+        };
+        store.apply_event(SeamlessWindowEvent::WindowCreated { meta: meta(1, 0) });
+        store.apply_event(SeamlessWindowEvent::WindowCreated { meta: meta(2, 1) });
+        store.apply_event(SeamlessWindowEvent::WindowCreated { meta: meta(3, 0) });
+        store.apply_event(SeamlessWindowEvent::WindowFocusChanged {
+            focused_window_id: Some(1),
+        });
+        store.apply_event(SeamlessWindowEvent::AppCatalogUpdated {
+            apps: vec![prismadesk_proto::RemoteAppEntry {
+                app_id: "editor".into(),
+                display_name: "Editor".into(),
+                executable_path: "C:\\Tools\\editor.exe".into(),
+                default_args: Vec::new(),
+                working_dir: None,
+                icon_png: Vec::new(),
+            }],
+        });
+
+        let mut recovered_main = meta(1, 0);
+        recovered_main.title = "recovered-main".into();
+        recovered_main.bounds = WindowBounds {
+            x: 500,
+            y: 600,
+            width: 1280,
+            height: 720,
+        };
+        recovered_main.z_order = 3;
+        let mut recovered_dialog = meta(4, 1);
+        recovered_dialog.kind = SeamlessWindowKind::Dialog;
+        recovered_dialog.bounds = WindowBounds {
+            x: 540,
+            y: 660,
+            width: 400,
+            height: 300,
+        };
+        recovered_dialog.is_focused = true;
+        recovered_dialog.z_order = 2;
+
+        let notifications = store.replace_window_tree(vec![recovered_main, recovered_dialog]);
+        let mut closed_ids: Vec<u64> = notifications
+            .iter()
+            .filter_map(|notification| match notification {
+                SeamlessUiNotification::WindowClosed { window_id } => Some(*window_id),
+                _ => None,
+            })
+            .collect();
+        closed_ids.sort_unstable();
+        assert_eq!(closed_ids, vec![2, 3], "stale windows must be closed");
+        assert!(notifications.iter().any(|notification| matches!(
+            notification,
+            SeamlessUiNotification::WindowFocusChanged {
+                focused_window_id: Some(4)
+            }
+        )));
+
+        let snapshot = store.snapshot_windows();
+        assert_eq!(snapshot.len(), 2);
+        let ordered_ids: Vec<u64> = snapshot.iter().map(|view| view.meta.window_id).collect();
+        assert_eq!(
+            ordered_ids,
+            vec![1, 4],
+            "EnumWindows z=0 is frontmost, so back-to-front order uses descending z"
+        );
+        assert_eq!(store.get_window(2), None);
+        assert_eq!(store.get_window(3), None);
+        assert_eq!(
+            store.get_window(1).expect("main survives").meta.title,
+            "recovered-main"
+        );
+        let dialog = store.get_window(4).expect("dialog recovered");
+        assert!(dialog.has_resolved_owner);
+        assert_eq!(dialog.parent_anchor_offset_x, 40);
+        assert_eq!(dialog.parent_anchor_offset_y, 60);
+        assert_eq!(store.focused_window_id(), Some(4));
+        assert_eq!(
+            store.app_catalog().len(),
+            1,
+            "window resync preserves catalog"
+        );
+
+        store.replace_window_tree(Vec::new());
+        assert!(store.snapshot_windows().is_empty());
+        assert_eq!(store.focused_window_id(), None);
+        assert_eq!(store.app_catalog().len(), 1);
     }
 
     #[test]

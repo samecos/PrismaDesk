@@ -1,10 +1,19 @@
 //! Video decoding for the connecting side.
 //!
-//! The network callback hands encoded frames to a decoder thread; the thread decodes and converts
-//! each picture into `RGBA8` (`Vec<egui::Color32>`) on the GPU (Metal on macOS, D3D11 HLSL Compute
-//! Shaders on Windows) off the UI thread, optionally pushes zero-copy views to a native
-//! [`RgbaFrameSink`] (for D3D11 Flip-Model multi-screen satellite windows and A/V sync tracking),
-//! and publishes the newest picture into a [`FrameSlot`] that the UI thread drains once per frame.
+//! Each video track gets a dedicated `Decoder` thread fed encoded `EncodedChunk` frames
+//! through an `mpsc` channel. The thread decodes and converts each picture into `RGBA8`
+//! (`Vec<egui::Color32>`) on the GPU where possible (VideoToolbox + Metal on macOS, Media
+//! Foundation + D3D11 HLSL compute shaders on Windows), optionally pushes zero-copy views to a
+//! native `RgbaFrameSink` (for D3D11 Flip-Model multi-screen satellite windows and A/V sync
+//! tracking), and publishes the newest picture into a `FrameSlot` that the UI thread drains
+//! once per frame.
+//!
+//! Backend selection is per platform:
+//!
+//! - Windows: Media Foundation (`mf`) first; if it refuses the stream, FFmpeg is used when an
+//!   executable is available.
+//! - macOS: VideoToolbox first, with FFmpeg as the fallback.
+//! - Other targets: FFmpeg directly.
 
 #[cfg(windows)]
 pub mod d3d11_csc;
@@ -36,20 +45,33 @@ use crate::viewer::EncodedChunk;
 /// shared host monotonic `capture_pts_us` for A/V sync and multi-monitor presentation.
 #[derive(Debug, Clone)]
 pub struct VideoChunk {
+    /// Logical video track (monitor or seamless window) this frame belongs to.
     pub track_id: u16,
+    /// Host-assigned frame sequence number shared by all chunks of one captured frame.
     pub frame_id: u32,
+    /// Encoded access unit: Annex-B for H.264/HEVC, low-overhead OBU stream for AV1.
     pub bitstream: Bytes,
+    /// Optional auxiliary (substream 1) bitstream for Dual-NV12 chroma reconstruction.
     pub aux_bitstream: Option<Bytes>,
+    /// Host monotonic capture timestamp in microseconds (the A/V sync base); `0` when unknown.
     pub capture_pts_us: u64,
+    /// Visible frame width in pixels.
     pub width: u32,
+    /// Visible frame height in pixels.
     pub height: u32,
+    /// Whether this access unit is a keyframe (IDR).
     pub is_keyframe: bool,
+    /// Whether this frame belongs to a periodic intra-refresh wave rather than a keyframe.
     pub is_intra_refresh: bool,
+    /// Video codec of `bitstream`.
     pub codec: VideoCodec,
+    /// Chroma pipeline strategy used to encode the frame.
     pub chroma: ChromaFormat,
 }
 
 impl VideoChunk {
+    /// Creates a single-stream frame with zeroed routing metadata, no auxiliary bitstream and
+    /// `capture_pts_us` 0.
     #[allow(dead_code)]
     pub fn new(
         bitstream: Bytes,
@@ -74,6 +96,8 @@ impl VideoChunk {
         }
     }
 
+    /// Sets the routing identifiers, optional Dual-NV12 auxiliary bitstream and capture timestamp,
+    /// returning the updated frame.
     #[allow(dead_code)]
     pub fn with_aux_and_pts(
         mut self,
@@ -89,6 +113,10 @@ impl VideoChunk {
         self
     }
 
+    /// Converts this frame into the viewer's [`EncodedChunk`].
+    ///
+    /// `capture_pts_us` has no field on [`EncodedChunk`] and is dropped here; decode-time
+    /// timestamps are carried separately through [`FrameSlot::record_pts_hint`].
     pub fn into_encoded_chunk(self) -> EncodedChunk {
         EncodedChunk {
             track_id: self.track_id,
@@ -106,6 +134,8 @@ impl VideoChunk {
 }
 
 impl From<EncodedChunk> for VideoChunk {
+    /// Converts an [`EncodedChunk`], leaving `capture_pts_us` at `0` because the source chunk does
+    /// not carry a capture timestamp.
     fn from(c: EncodedChunk) -> Self {
         Self {
             track_id: c.track_id,
@@ -124,33 +154,45 @@ impl From<EncodedChunk> for VideoChunk {
 }
 
 impl From<VideoChunk> for EncodedChunk {
+    /// Converts through [`VideoChunk::into_encoded_chunk`].
     fn from(c: VideoChunk) -> Self {
         c.into_encoded_chunk()
     }
 }
 
-/// Zero-copy view of a freshly decoded `R8G8B8A8_UNORM` frame delivered on the decoder thread
-/// before moving ownership into `egui::ColorImage`.
+/// Zero-copy view of a freshly decoded `R8G8B8A8_UNORM` frame delivered on the decoder thread when
+/// a picture is published, before the [`ReadyFrame`] is stored in the [`FrameSlot`].
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy)]
 pub struct RgbaFrameView<'a> {
+    /// Track that produced the frame.
     pub track_id: u16,
+    /// Host frame identifier of the picture.
     pub frame_id: u32,
+    /// Host monotonic capture timestamp in microseconds; `0` when unknown.
     pub capture_pts_us: u64,
+    /// Frame width in pixels.
     pub width: u32,
+    /// Frame height in pixels.
     pub height: u32,
+    /// Borrowed top-down `RGBA8` bytes, `width * height * 4` long, valid only for the duration of
+    /// the sink call.
     pub rgba: &'a [u8],
 }
 
-/// Optional per-track / per-decoder frame sink (e.g., `SatelliteWindowManager` Flip-Model SwapChain
-/// presenter and `AvSyncClock` video PTS recorder).
+/// Optional per-track / per-decoder frame sink (for example the `SatelliteWindowManager` Flip-Model
+/// SwapChain presenter and the `AvSyncClock` video PTS recorder).
+///
+/// The sink runs synchronously on the decoder thread before the frame is stored in the
+/// [`FrameSlot`], so implementations must return quickly and must not block.
 pub type RgbaFrameSink = Arc<dyn Fn(RgbaFrameView<'_>) + Send + Sync>;
 
 /// Byte channel order of a [`DecodedFrame`].
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PixelOrder {
-    /// Top-down `BGRA8888` (`width * height * 4` bytes).
+    /// Top-down `BGRA8888` (`width * height * 4` bytes); the fourth byte is ignored and alpha is
+    /// treated as opaque.
     Bgra8,
     /// Top-down `RGBA8888` with opaque alpha (`width * height * 4` bytes).
     Rgba8,
@@ -159,14 +201,19 @@ pub enum PixelOrder {
 /// A decoded top-down 32-bpp frame (`width * height * 4` bytes).
 #[allow(dead_code)]
 pub struct DecodedFrame {
+    /// Frame width in pixels.
     pub width: u32,
+    /// Frame height in pixels.
     pub height: u32,
+    /// Packed top-down 32-bpp pixels, at least `width * height * 4` bytes when complete.
     pub pixels: Vec<u8>,
+    /// Byte order of each four-byte pixel in `pixels`.
     pub order: PixelOrder,
 }
 
 #[allow(dead_code)]
 impl DecodedFrame {
+    /// Creates a frame whose pixels are in [`PixelOrder::Bgra8`] order.
     pub fn bgra(width: u32, height: u32, pixels: Vec<u8>) -> Self {
         Self {
             width,
@@ -176,6 +223,7 @@ impl DecodedFrame {
         }
     }
 
+    /// Creates a frame whose pixels are in [`PixelOrder::Rgba8`] order.
     pub fn rgba(width: u32, height: u32, pixels: Vec<u8>) -> Self {
         Self {
             width,
@@ -187,6 +235,11 @@ impl DecodedFrame {
 
     /// Converts the decoded byte buffer into an [`egui::ColorImage`] on the decoder thread so the
     /// UI main thread never stalls on per-pixel conversion.
+    ///
+    /// `RGBA8` frames take a direct byte copy when the buffer holds `width * height * 4` bytes
+    /// (valid because the pixels are opaque and `egui::Color32` stores premultiplied RGBA); a
+    /// shorter buffer yields an all-black image. `BGRA8` frames are swizzled per pixel with opaque
+    /// alpha.
     pub fn into_ready(mut self) -> ReadyFrame {
         let count = (self.width as usize).saturating_mul(self.height as usize);
         let pixels: Vec<egui::Color32> = match self.order {
@@ -227,37 +280,58 @@ impl DecodedFrame {
 
 /// Ready-to-upload frame prepared off the UI thread.
 pub struct ReadyFrame {
+    /// Frame width in pixels.
     pub width: u32,
+    /// Frame height in pixels.
     pub height: u32,
+    /// Pixels ready for `egui` upload, laid out as `width` by `height`.
     pub image: egui::ColorImage,
 }
 
 /// Live decoder backend telemetry shown in the toolbar and smoke logs.
 #[derive(Debug, Clone, Default)]
 pub struct DecoderInfo {
+    /// Human-readable backend description shown in the toolbar and smoke logs.
     pub backend: String,
+    /// Whether decoding ran on a hardware/GPU path.
     pub hardware: bool,
+    /// Description of the pixel format produced by the backend.
     pub pixel_format: String,
+    /// Duration of the most recent decode step in microseconds.
     pub last_decode_us: u32,
 }
 
-/// Callback invoked by a decoder when it needs an immediate keyframe `(track_id, damaged_frame_id)`.
+/// Callback invoked by a decoder when it needs an immediate keyframe.
+///
+/// Receives `(track_id, damaged_frame_id)` and is typically wired to send
+/// `InvalidateReferenceFrame` plus `RequestKeyframe` feedback to the host. Backends may rate-limit
+/// repeated calls.
 pub type KeyframeCallback = Arc<dyn Fn(u16, u32) + Send + Sync>;
 
 /// Newest decoded frame plus decoder health, shared between the decoder thread and the UI.
 pub struct FrameSlot {
+    /// Newest prepared frame not yet drained by the UI.
     frame: Mutex<Option<ReadyFrame>>,
+    /// Most recent fatal decoder error, if any.
     error: Mutex<Option<String>>,
+    /// Static backend metadata; the live decode duration is stored separately.
     info: Mutex<DecoderInfo>,
+    /// Optional zero-copy sink invoked on every publish.
     sink: Mutex<Option<RgbaFrameSink>>,
+    /// Bounded FIFO of `(track_id, frame_id, capture_pts_us)` hints for decoded frames.
     pts_hints: Mutex<VecDeque<(u16, u32, u64)>>,
+    /// Number of frames published since creation.
     decoded: AtomicU64,
+    /// Duration of the most recent decode step in microseconds.
     last_decode_us: AtomicU32,
+    /// Most recent nonzero capture timestamp passed to a publish call.
     last_capture_pts_us: AtomicU64,
+    /// Optional UI wake-up callback invoked after a publish or error.
     repaint: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
 impl FrameSlot {
+    /// Creates an empty slot with an optional UI repaint callback.
     pub fn new(repaint: Option<Box<dyn Fn() + Send + Sync>>) -> Arc<Self> {
         Arc::new(Self {
             frame: Mutex::new(None),
@@ -272,14 +346,18 @@ impl FrameSlot {
         })
     }
 
-    /// Installs or clears an optional zero-copy `RGBA8` frame sink (e.g., for D3D11 Flip-Model
-    /// satellite windows and `AvSyncClock` presentation timestamp tracking).
+    /// Installs or clears the optional zero-copy `RGBA8` frame sink (for example for D3D11
+    /// Flip-Model satellite windows and the `AvSyncClock` presentation timestamp tracker).
+    /// Installing a sink replaces the previous one.
     #[allow(dead_code)]
     pub fn set_rgba_sink(&self, sink: Option<RgbaFrameSink>) {
         *self.sink.lock() = sink;
     }
 
     /// Associates a shared host monotonic `capture_pts_us` with `(track_id, frame_id)`.
+    ///
+    /// Zero timestamps are ignored. The hint queue is bounded to 128 entries and evicts the
+    /// oldest entry when full.
     #[allow(dead_code)]
     pub fn record_pts_hint(&self, track_id: u16, frame_id: u32, capture_pts_us: u64) {
         if capture_pts_us == 0 {
@@ -292,7 +370,10 @@ impl FrameSlot {
         q.push_back((track_id, frame_id, capture_pts_us));
     }
 
-    /// Looks up (and drains older entries up to) `(track_id, frame_id)`.
+    /// Looks up and removes the oldest hint matching `(track_id, frame_id)`, returning its
+    /// `capture_pts_us` or `0` when no hint is queued.
+    ///
+    /// Entries ahead of the match are left in the queue.
     pub fn lookup_pts_hint(&self, track_id: u16, frame_id: u32) -> u64 {
         let mut q = self.pts_hints.lock();
         if let Some(pos) = q
@@ -305,11 +386,16 @@ impl FrameSlot {
         0
     }
 
+    /// Returns the most recent nonzero capture timestamp seen by a publish call, or `0` if none.
     #[allow(dead_code)]
     pub fn last_capture_pts_us(&self) -> u64 {
         self.last_capture_pts_us.load(Ordering::Relaxed)
     }
 
+    /// Converts `frame` and publishes it with zeroed stream metadata.
+    ///
+    /// Equivalent to [`Self::publish_color32_with_meta`] with `track_id`, `frame_id` and
+    /// `capture_pts_us` all `0`.
     #[allow(dead_code)]
     pub fn publish(&self, frame: DecodedFrame) {
         let ready = frame.into_ready();
@@ -330,7 +416,8 @@ impl FrameSlot {
         }
     }
 
-    /// Publishes an already-aligned `RGBA8` (`Vec<egui::Color32>`) buffer in O(1) with zero copies.
+    /// Publishes an already-aligned `RGBA8` (`Vec<egui::Color32>`) buffer in O(1) with zero copies
+    /// and zeroed stream metadata.
     #[allow(dead_code)]
     pub fn publish_color32(&self, width: u32, height: u32, pixels: Vec<egui::Color32>) {
         self.publish_color32_with_meta(0, 0, 0, width, height, pixels);
@@ -338,6 +425,10 @@ impl FrameSlot {
 
     /// Publishes an `RGBA8` (`Vec<egui::Color32>`) buffer with stream metadata, notifying any
     /// attached [`RgbaFrameSink`] before storing the [`ReadyFrame`] in O(1) zero-copy.
+    ///
+    /// A nonzero `capture_pts_us` updates the slot's latest capture timestamp. The sink is called
+    /// first, then the previously stored frame is replaced (unread frames are dropped), the
+    /// decoded counter is incremented and the repaint callback is invoked.
     pub fn publish_color32_with_meta(
         &self,
         track_id: u16,
@@ -373,6 +464,7 @@ impl FrameSlot {
         }
     }
 
+    /// Replaces the backend description and pixel format shown in the toolbar and smoke logs.
     pub fn set_decoder_info(
         &self,
         backend: impl Into<String>,
@@ -385,10 +477,12 @@ impl FrameSlot {
         info.pixel_format = pixel_format.into();
     }
 
+    /// Records the duration of the most recent decode step in microseconds.
     pub fn record_decode_us(&self, decode_us: u32) {
         self.last_decode_us.store(decode_us, Ordering::Relaxed);
     }
 
+    /// Returns a snapshot of the backend metadata including the latest decode duration.
     pub fn decoder_info(&self) -> DecoderInfo {
         let mut info = self.info.lock().clone();
         info.last_decode_us = self.last_decode_us.load(Ordering::Relaxed);
@@ -400,6 +494,7 @@ impl FrameSlot {
         self.frame.lock().take()
     }
 
+    /// Stores an error message for display and notifies the UI through the repaint callback.
     pub fn set_error(&self, message: impl Into<String>) {
         *self.error.lock() = Some(message.into());
         if let Some(repaint) = &self.repaint {
@@ -407,10 +502,12 @@ impl FrameSlot {
         }
     }
 
+    /// Returns a clone of the stored error message, if any.
     pub fn error(&self) -> Option<String> {
         self.error.lock().clone()
     }
 
+    /// Returns the number of frames published since the slot was created.
     pub fn decoded(&self) -> u64 {
         self.decoded.load(Ordering::Relaxed)
     }
@@ -418,16 +515,23 @@ impl FrameSlot {
 
 /// A running decoder thread. Dropping it stops the thread.
 pub struct Decoder {
+    /// Shared frame slot written by the decoder thread and drained by the UI.
     slot: Arc<FrameSlot>,
+    /// Set to `true` by [`Self::stop`] so the decoder loop exits.
     stop: Arc<AtomicBool>,
+    /// Sender for push-mode decoders; `None` when the caller owns the receiver.
     tx: Option<Sender<EncodedChunk>>,
+    /// Handle to the background `prisma-decoder` thread.
     thread: Option<JoinHandle<()>>,
 }
 
 impl Decoder {
-    /// Starts decoding frames from `rx`. On macOS VideoToolbox + Metal come first; on Windows
-    /// Media Foundation + D3D11 Compute Shaders come first; `ffmpeg` is the fallback for streams
-    /// native hardware rejects.
+    /// Starts decoding frames arriving on `rx`.
+    ///
+    /// The backend is chosen by platform: VideoToolbox + Metal on macOS, Media Foundation + D3D11
+    /// compute shaders on Windows, and `ffmpeg` elsewhere. On Windows and macOS `ffmpeg` is used
+    /// only when the native backend rejects the stream; `ffmpeg` is the optional path to the
+    /// fallback executable. No keyframe recovery callback is installed.
     #[allow(dead_code)]
     pub fn spawn(
         rx: Receiver<EncodedChunk>,
@@ -437,6 +541,8 @@ impl Decoder {
         Self::spawn_with_recovery(rx, ffmpeg, repaint, None)
     }
 
+    /// Like [`Self::spawn`], with an optional keyframe recovery callback invoked when the decoder
+    /// needs an immediate keyframe for the stream.
     pub fn spawn_with_recovery(
         rx: Receiver<EncodedChunk>,
         ffmpeg: Option<PathBuf>,
@@ -446,8 +552,11 @@ impl Decoder {
         Self::spawn_internal(rx, None, ffmpeg, repaint, on_need_keyframe)
     }
 
-    /// Spawns a push-driven decoder instance (ideal for per-display satellite track decoders)
+    /// Spawns a push-driven decoder instance (for example per-display satellite track decoders)
     /// accepting frames via [`Self::send`] and [`Self::send_ex`].
+    ///
+    /// The decoder owns the receiving end of an internal channel; dropping the returned value or
+    /// calling [`Self::stop`] closes the channel and joins the thread.
     #[allow(dead_code)]
     pub fn spawn_push(
         ffmpeg: Option<PathBuf>,
@@ -458,6 +567,13 @@ impl Decoder {
         Self::spawn_internal(rx, Some(tx), ffmpeg, repaint, on_need_keyframe)
     }
 
+    /// Spawns the `prisma-decoder` thread and selects the platform backend.
+    ///
+    /// On Windows the Media Foundation backend runs first and hands the channel back when it
+    /// cannot take the stream; if an FFmpeg path is available the handback is passed to
+    /// `ffmpeg::run`, otherwise the error is published to the slot. On macOS VideoToolbox handles
+    /// its own fallback. Other targets use FFmpeg directly. When the OS thread cannot be created
+    /// the error is published to the slot and no thread handle is stored.
     fn spawn_internal(
         rx: Receiver<EncodedChunk>,
         tx: Option<Sender<EncodedChunk>>,
@@ -485,6 +601,8 @@ impl Decoder {
                         ) {
                             Ok(()) => {}
                             Err(handback) => {
+                                // Media Foundation refused the stream; hand its still-open channel
+                                // and newest keyframe to FFmpeg.
                                 if ffmpeg.is_some() {
                                     warn!(
                                         reason = %handback.reason,
@@ -519,7 +637,12 @@ impl Decoder {
         }
     }
 
-    /// Sends an [`EncodedChunk`] to a push-mode [`Decoder::spawn_push`] instance.
+    /// Sends an [`EncodedChunk`] to a push-mode decoder created with [`Self::spawn_push`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string when the decoder was spawned with an external receiver or when the
+    /// decoder thread has already exited and closed the channel.
     #[allow(dead_code)]
     pub fn send(&self, chunk: EncodedChunk) -> Result<(), String> {
         let tx = self
@@ -531,7 +654,10 @@ impl Decoder {
     }
 
     /// Sends an extended [`VideoChunk`] (including `aux_bitstream` and `capture_pts_us`) to a
-    /// push-mode [`Decoder::spawn_push`] instance.
+    /// push-mode decoder created with [`Self::spawn_push`].
+    ///
+    /// A nonzero `capture_pts_us` is recorded as a [`FrameSlot`] PTS hint before conversion,
+    /// because [`EncodedChunk`] itself carries no capture timestamp.
     #[allow(dead_code)]
     pub fn send_ex(&self, chunk: VideoChunk) -> Result<(), String> {
         if chunk.capture_pts_us > 0 {
@@ -541,10 +667,15 @@ impl Decoder {
         self.send(chunk.into_encoded_chunk())
     }
 
+    /// Returns the shared frame slot that this decoder publishes into.
     pub fn slot(&self) -> &Arc<FrameSlot> {
         &self.slot
     }
 
+    /// Stops the decoder thread and blocks until it exits.
+    ///
+    /// Drops the push-mode sender (if any), sets the stop flag and joins the thread. Calling it
+    /// more than once is harmless.
     pub fn stop(&mut self) {
         self.tx = None;
         self.stop.store(true, Ordering::SeqCst);
@@ -562,6 +693,8 @@ impl Drop for Decoder {
 
 /// Returns `true` on Windows when Media Foundation hardware decode + D3D11 Compute Shader
 /// Dual-NV12 4:4:4 reconstruction (`CS_DualNv12To444Rgba`) are supported on the local GPU.
+///
+/// Always returns `false` on other platforms.
 #[allow(dead_code)]
 pub fn supports_d3d11_dual_nv12() -> bool {
     #[cfg(windows)]
@@ -574,8 +707,11 @@ pub fn supports_d3d11_dual_nv12() -> bool {
     }
 }
 
-/// Locates the `ffmpeg` executable: the configured path, then `PATH`, then the usual install
-/// locations of each platform.
+/// Locates the `ffmpeg` executable used as the fallback decoder.
+///
+/// When `configured` is non-empty only that path is checked, and `None` is returned when it is
+/// not an existing file. Otherwise `PATH` is searched first, followed by platform-specific common
+/// install locations.
 pub fn find_ffmpeg(configured: &str) -> Option<PathBuf> {
     let configured = configured.trim();
     if !configured.is_empty() {
@@ -614,6 +750,7 @@ pub fn find_ffmpeg(configured: &str) -> Option<PathBuf> {
 pub const RECV_POLL: Duration = Duration::from_millis(100);
 
 #[inline]
+/// Reinterprets an `egui::Color32` slice as its packed `RGBA8` byte view (`4 * len` bytes).
 fn color32_as_rgba(pixels: &[egui::Color32]) -> &[u8] {
     // SAFETY: `egui::Color32` is `#[repr(C, align(4))]` wrapping `[u8; 4]`.
     unsafe { std::slice::from_raw_parts(pixels.as_ptr().cast::<u8>(), pixels.len() * 4) }

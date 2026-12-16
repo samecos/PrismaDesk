@@ -1,3 +1,11 @@
+/**
+ * @file PrismaWinD3D11Bridge.cpp
+ * @brief Windows implementation of `PrismaWinD3D11Bridge`.
+ *
+ * D3D11 device and shared output texture management plus the Seamless RemoteApp proxy window
+ * manager. Non-Windows builds compile the same entry points as stubs that fail or do nothing;
+ * `mutex_` guards shared state as documented in the header.
+ */
 #include "PrismaWinD3D11Bridge.h"
 
 #include <cstring>
@@ -7,6 +15,8 @@ namespace prismadesk::win {
 #ifdef _WIN32
 namespace {
 
+/// Constant buffer layout matching `cbuffer PrismaColorParams : register(b0)` in
+/// `PrismaWinChroma444.hlsl`; 16-byte aligned for D3D11 dynamic constant buffer uploads.
 struct alignas(16) PrismaColorCBuffer {
     uint32_t width;
     uint32_t height;
@@ -14,6 +24,11 @@ struct alignas(16) PrismaColorCBuffer {
     float exposure_scale;
 };
 
+/// Window procedure for proxy windows of class `PrismaDeskSeamlessProxyWindow`.
+///
+/// Transient popups (`WS_EX_NOACTIVATE`) answer `WM_MOUSEACTIVATE` with `MA_NOACTIVATE` so
+/// clicking them does not take focus from the owner window, and `WM_ERASEBKGND` is
+/// suppressed for every proxy window; all other messages go to `DefWindowProcW`.
 static LRESULT CALLBACK PrismaSeamlessWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
     switch (msg) {
         case WM_MOUSEACTIVATE: {
@@ -35,12 +50,19 @@ static LRESULT CALLBACK PrismaSeamlessWndProc(HWND hwnd, UINT msg, WPARAM wparam
 } // namespace
 #endif
 
+/// Creates a bridge with no device or windows; all members are default-initialised.
 PrismaWinD3D11Bridge::PrismaWinD3D11Bridge() = default;
 
+/// Releases all GPU resources and proxy windows by calling `Shutdown()`.
 PrismaWinD3D11Bridge::~PrismaWinD3D11Bridge() {
     Shutdown();
 }
 
+/// Creates the hardware D3D11 device (feature level 11.1, falling back to 11.0), enables
+/// multithread protection when available, queries the video device/context, and creates the
+/// optional compute shaders and dynamic constant buffer. Compute shader and buffer creation
+/// results are not checked: only a failed `D3D11CreateDevice` (or a non-Windows build) makes
+/// this return `false`.
 bool PrismaWinD3D11Bridge::Initialize(const uint8_t* cs_native444_bytecode,
                                       size_t cs_native444_size,
                                       const uint8_t* cs_dual_nv12_bytecode,
@@ -111,7 +133,12 @@ bool PrismaWinD3D11Bridge::Initialize(const uint8_t* cs_native444_bytecode,
 #endif
 }
 
+/// Closes proxy windows first (outside `mutex_`, because `CloseAllSeamlessWindows()` takes it),
+/// then releases every track's shared NT handle and clears surfaces, the constant buffer,
+/// shaders and device/context interfaces. The window class atom stays registered for the
+/// lifetime of the process.
 void PrismaWinD3D11Bridge::Shutdown() {
+    // CloseAllSeamlessWindows() acquires mutex_ itself, so it must run before the lock below.
     CloseAllSeamlessWindows();
     std::lock_guard<std::mutex> lock(mutex_);
 #ifdef _WIN32
@@ -134,6 +161,11 @@ void PrismaWinD3D11Bridge::Shutdown() {
 #endif
 }
 
+/// Returns the existing surface when its size matches, otherwise creates a
+/// `DXGI_FORMAT_B8G8R8A8_UNORM` texture with SRV/UAV/RTV bind flags and
+/// `SHARED_NTHANDLE | SHARED`, builds a UAV and exports an NT handle with read/write access.
+/// On any failure it returns `false`; a handle is exported only after the texture, UAV and
+/// DXGI resource interface were obtained.
 bool PrismaWinD3D11Bridge::EnsureSharedOutputSurface(uint16_t track_id,
                                                      uint32_t width,
                                                      uint32_t height) {
@@ -150,6 +182,7 @@ bool PrismaWinD3D11Bridge::EnsureSharedOutputSurface(uint16_t track_id,
     if (!device_) {
         return false;
     }
+    // Resize path: drop the previously exported handle and texture before recreating them.
     if (surf.shared_nt_handle) {
         CloseHandle(static_cast<HANDLE>(surf.shared_nt_handle));
         surf.shared_nt_handle = nullptr;
@@ -209,6 +242,11 @@ bool PrismaWinD3D11Bridge::EnsureSharedOutputSurface(uint16_t track_id,
 #endif
 }
 
+/// Requires a non-empty primary bitstream and calls `EnsureSharedOutputSurface()` for the
+/// frame geometry. On Windows it uploads `{width, height, 0, 1.0}` into `color_cbuffer_` with
+/// `D3D11_MAP_WRITE_DISCARD` and flushes `context_`, then invokes `on_frame_ready_` outside
+/// `mutex_`. Returns `false` when the primary bytes are missing or the surface cannot be
+/// ensured.
 bool PrismaWinD3D11Bridge::SubmitEncodedFrame(uint16_t track_id,
                                               uint8_t codec,
                                               uint8_t chroma,
@@ -233,9 +271,10 @@ bool PrismaWinD3D11Bridge::SubmitEncodedFrame(uint16_t track_id,
     }
 
 #ifdef _WIN32
-    // Production pipeline feeds `primary_ptr` (and `aux_ptr` for Dual-NV12) into D3D11VA
-    // ID3D11VideoDecoder / Media Foundation Transform outputting GPU-resident SRVs, then
-    // dispatches `cs_native_444_` or `cs_dual_nv12_` into `surf.shared_uav` and flushes.
+    // The encoded bitstream is not decoded here: `codec`, `chroma`, `aux_ptr`, `aux_len` and
+    // `is_keyframe` are currently unused, and neither `cs_native_444_` nor `cs_dual_nv12_` is
+    // dispatched. Only the output surface allocation, the constant buffer upload (BT.709
+    // full-range, exposure 1.0) and the frame-ready notification below take place.
     if (context_ && color_cbuffer_) {
         D3D11_MAPPED_SUBRESOURCE mapped = {};
         if (SUCCEEDED(context_->Map(color_cbuffer_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
@@ -250,6 +289,7 @@ bool PrismaWinD3D11Bridge::SubmitEncodedFrame(uint16_t track_id,
     }
 #endif
 
+    // Copy the callback under the lock so it can re-enter the bridge without deadlocking.
     FrameReadyCallback cb_copy;
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -261,6 +301,9 @@ bool PrismaWinD3D11Bridge::SubmitEncodedFrame(uint16_t track_id,
     return true;
 }
 
+/// Zeroes `*out_desc` and fills it from the stored surface for `track_id`: `width`/`height`
+/// are copied to both backing and visible dimensions and `pixel_format` is 0 (BGRA8888).
+/// Returns `false` when `out_desc` is null or no shared surface exists for the track.
 bool PrismaWinD3D11Bridge::AcquireFlutterGpuSurface(uint16_t track_id,
                                                     PrismaGpuSurfaceDescriptor* out_desc) {
     if (!out_desc) {
@@ -282,12 +325,15 @@ bool PrismaWinD3D11Bridge::AcquireFlutterGpuSurface(uint16_t track_id,
     return true;
 }
 
+/// Replaces `on_frame_ready_` under `mutex_`.
 void PrismaWinD3D11Bridge::SetFrameReadyCallback(FrameReadyCallback cb) {
     std::lock_guard<std::mutex> lock(mutex_);
     on_frame_ready_ = std::move(cb);
 }
 
 #ifdef _WIN32
+/// Registers the `PrismaDeskSeamlessProxyWindow` class on first use and caches its atom in
+/// `popup_window_class_`; returns `true` if the class is available.
 bool PrismaWinD3D11Bridge::EnsureSeamlessWindowClassRegistered() {
     if (popup_window_class_ != 0) {
         return true;
@@ -304,6 +350,10 @@ bool PrismaWinD3D11Bridge::EnsureSeamlessWindowClassRegistered() {
 }
 #endif
 
+/// Creates a proxy window on first sight of `spec.remote_window_id` (resolving
+/// `owner_window_id` to an already tracked proxy `HWND` when present), or repositions and
+/// retitles the existing one. Returns `true` on success and `false` when class registration or
+/// `CreateWindowExW` fails.
 bool PrismaWinD3D11Bridge::UpsertSeamlessWindow(const SeamlessProxyWindowSpec& spec) {
 #ifdef _WIN32
     std::lock_guard<std::mutex> lock(mutex_);
@@ -374,6 +424,8 @@ bool PrismaWinD3D11Bridge::UpsertSeamlessWindow(const SeamlessProxyWindowSpec& s
 #endif
 }
 
+/// Destroys and untracks the proxy window for `remote_window_id`; returns `false` when none
+/// is tracked.
 bool PrismaWinD3D11Bridge::CloseSeamlessWindow(uint64_t remote_window_id) {
 #ifdef _WIN32
     std::lock_guard<std::mutex> lock(mutex_);
@@ -390,6 +442,7 @@ bool PrismaWinD3D11Bridge::CloseSeamlessWindow(uint64_t remote_window_id) {
 #endif
 }
 
+/// Destroys every tracked proxy window and clears the map; requires Windows.
 void PrismaWinD3D11Bridge::CloseAllSeamlessWindows() {
 #ifdef _WIN32
     std::lock_guard<std::mutex> lock(mutex_);

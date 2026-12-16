@@ -6,9 +6,23 @@
 //! - AV1 4:2:0 Main Profile on Apple Silicon M3/M4/M5+ (Low-overhead OBU -> `av1C` + sanitized OBUs)
 //! - Dual-NV12 (`ChromaFormat::Yuv444DualNv12`): two parallel hardware `VTDecompressionSession`s
 //!   reconstructed into exact 1:1 subpixel BT.709 Full-Range 4:4:4 `RGBA8` on the GPU via Metal!
-//! - Automatic zero-drop handoff (preserving the triggering keyframe) to `ffmpeg` for streams
-//!   VideoToolbox rejects (such as AV1 High Profile 4:4:4).
+//! - Automatic zero-drop handoff to `ffmpeg` for streams VideoToolbox rejects (such as AV1 High
+//!   Profile 4:4:4), feeding the newest keyframe (or the triggering chunk) first.
 //! - Intra-Refresh & transient-loss resilience via keyframe recovery requests.
+//!
+//! The entry point is [`run`], which consumes encoded chunks from a channel until it closes or
+//! the `stop` flag is set. A primary `VtStreamDecoder` is created from the first chunk that
+//! carries parameter sets (H.264/HEVC) or an AV1 sequence header, and a second session is created
+//! from `aux_chroma_bitstream` for Dual-NV12 chunks. Sessions are recreated only at keyframe or
+//! intra-refresh boundaries when the codec, dimensions, or parameter sets change. Decoded
+//! `CVImageBuffer`s are converted from IOSurface-backed textures into `egui::Color32` by
+//! [`MetalConverter`] and published to [`FrameSlot`]; failures request a keyframe through the
+//! `on_need_keyframe` callback, and repeated failures reset the decoder sessions.
+//!
+//! When Metal is unavailable the sessions are created for 32BGRA output and copied on the CPU by
+//! `copy_bgra_cpu` instead. Capability probes ([`supports_hevc_444_hw`],
+//! [`supports_av1_420_hw`], [`supports_av1_444_hw`], [`supports_metal_dual_nv12`]) are cached
+//! once per process.
 
 use std::ffi::c_void;
 use std::path::PathBuf;
@@ -58,14 +72,25 @@ use crate::av1::{self, Av1SequenceInfo};
 use crate::viewer::EncodedChunk;
 
 /// High-resolution timescale supporting 60 / 120 / 144 / 160 / 240 Hz without rounding jitter.
+///
+/// Samples are stamped with a monotonic PTS advancing by 2000 ticks (one 60 Hz frame) per decoded
+/// chunk; the values are internal to the session and are not used for A/V sync.
 const TIMESCALE: i32 = 120_000;
 
 /// Minimum interval between keyframe recovery requests to avoid flooding the control channel.
 const KEYFRAME_REQUEST_COOLDOWN: Duration = Duration::from_millis(250);
 
+/// Guards one-time process-wide registration of the system VideoToolbox decoders.
 static REGISTER_DECODERS: Once = Once::new();
 
+/// Registers the professional video workflow decoders and the supplemental H.264, HEVC, and AV1
+/// decoders exactly once per process.
+///
+/// Registration must happen before capability probes or session creation so the supplemental
+/// decoders are available to VideoToolbox.
 fn ensure_decoders_registered() {
+    // SAFETY: these VideoToolbox functions take no pointers and only register decoders in the
+    // current process; `call_once` guarantees they run at most once even under concurrency.
     REGISTER_DECODERS.call_once(|| unsafe {
         VTRegisterProfessionalVideoWorkflowVideoDecoders();
         VTRegisterSupplementalVideoDecoderIfAvailable(kCMVideoCodecType_H264);
@@ -75,6 +100,10 @@ fn ensure_decoders_registered() {
 }
 
 /// Returns `true` when this Mac's VideoToolbox hardware decoder natively accepts HEVC RExt 4:4:4.
+///
+/// The answer is probed once and cached: a minimal 64x64 HEVC RExt Main 4:4:4 VPS/SPS/PPS vector
+/// builds a format description and `probe_hw_session` requires a hardware-accelerated session to
+/// be created for it. Any failure yields `false`.
 pub fn supports_hevc_444_hw() -> bool {
     static CACHED: OnceLock<bool> = OnceLock::new();
     *CACHED.get_or_init(|| {
@@ -89,6 +118,8 @@ pub fn supports_hevc_444_hw() -> bool {
         ];
         const PPS: &[u8] = &[68, 1, 193, 114, 134, 12, 66, 36];
         let sets = [VPS.to_vec(), SPS.to_vec(), PPS.to_vec()];
+        // SAFETY: the probe slices are complete HEVC parameter-set NAL units that stay alive for
+        // the call, and `probe_hw_session` does not retain the returned format description.
         unsafe {
             let Ok(fmt) = nal_format_description(VideoCodec::Hevc, &sets) else {
                 return false;
@@ -104,6 +135,8 @@ pub fn supports_av1_420_hw() -> bool {
     static CACHED: OnceLock<bool> = OnceLock::new();
     *CACHED.get_or_init(|| {
         ensure_decoders_registered();
+        // SAFETY: `VTIsHardwareDecodeSupported` takes a codec type constant and has no pointer
+        // preconditions.
         unsafe { VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1) }
     })
 }
@@ -116,11 +149,15 @@ pub fn supports_av1_444_hw() -> bool {
     static CACHED: OnceLock<bool> = OnceLock::new();
     *CACHED.get_or_init(|| {
         ensure_decoders_registered();
+        // SAFETY: `VTIsHardwareDecodeSupported` takes a codec type constant and has no pointer
+        // preconditions.
         if unsafe { !VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1) } {
             return false;
         }
         // Minimal AV1 High Profile (seq_profile = 1, 4:4:4) av1C probe vector.
         const AV1C_444: &[u8] = &[129, 33, 0, 0, 10, 7, 56, 102, 39, 251, 59, 96, 128];
+        // SAFETY: `AV1C_444` is a complete `av1C` record that stays alive for the call, and
+        // `probe_hw_session` does not retain the returned format description.
         unsafe {
             let Ok(fmt) = av1_format_description(AV1C_444, 64, 64) else {
                 return false;
@@ -135,12 +172,23 @@ pub fn supports_metal_dual_nv12() -> bool {
     static CACHED: OnceLock<bool> = OnceLock::new();
     *CACHED.get_or_init(|| {
         ensure_decoders_registered();
+        // SAFETY: `VTIsHardwareDecodeSupported` takes a codec type constant and has no pointer
+        // preconditions.
         MTLCreateSystemDefaultDevice().is_some()
             && unsafe { VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC) }
     })
 }
 
+/// Probes whether a hardware-accelerated `VTDecompressionSession` can be created for `format`.
+///
+/// Creates a session that requires hardware decoding with a no-op output callback, invalidates it
+/// immediately on success, and returns `false` on any error.
+///
+/// # Safety
+///
+/// `format` must be a live `CMFormatDescription` reference for the duration of the call.
 unsafe fn probe_hw_session(format: &CMFormatDescription) -> bool {
+    /// No-op decompression output callback used only while probing session creation.
     extern "C-unwind" fn noop_cb(
         _refcon: *mut c_void,
         _frame_refcon: *mut c_void,
@@ -159,6 +207,8 @@ unsafe fn probe_hw_session(format: &CMFormatDescription) -> bool {
         decompressionOutputRefCon: ptr::null_mut(),
     };
     let mut session_ptr: *mut VTDecompressionSession = ptr::null_mut();
+    // SAFETY: `format` is live per the caller contract, the callback record and dictionary are
+    // valid for the call, and `session_ptr` is checked for null below.
     let status = VTDecompressionSession::create(
         None,
         format,
@@ -170,43 +220,83 @@ unsafe fn probe_hw_session(format: &CMFormatDescription) -> bool {
     if status != 0 || session_ptr.is_null() {
         return false;
     }
+    // SAFETY: creation succeeded and returned the non-null owned session reference checked above.
     let session = CFRetained::from_raw(NonNull::new_unchecked(session_ptr));
     session.invalidate();
     true
 }
 
+/// Identity of a decoded stream configuration; any change requires recreating the VT session.
 #[derive(Clone, PartialEq, Eq)]
 enum StreamConfigKey {
+    /// H.264/HEVC stream identified by codec, deduplicated parameter sets, and coded size.
     Nal {
+        /// Codec of the stream (`H264` or `Hevc`).
         codec: VideoCodec,
+        /// Parameter-set NAL units used to build the format description.
         sets: Vec<Vec<u8>>,
+        /// Coded width in pixels.
         width: u32,
+        /// Coded height in pixels.
         height: u32,
     },
+    /// AV1 stream identified by its `av1C` configuration record and coded size.
     Av1 {
+        /// ISO-BMFF `av1C` configuration record derived from the sequence header.
         av1c: Vec<u8>,
+        /// Coded width in pixels.
         width: u32,
+        /// Coded height in pixels.
         height: u32,
     },
 }
 
+/// Shared state handed to the VideoToolbox output callback as its `refCon`.
+///
+/// The decoder keeps the boxed allocation alive for the lifetime of its session and frees it in
+/// `VtStreamDecoder`'s `Drop` after the session has been invalidated.
 struct CallbackCtx {
+    /// Channel used by `vt_decode_callback` to deliver decoded frames or OSStatus errors.
     tx: mpsc::Sender<Result<CFRetained<CVImageBuffer>, i32>>,
 }
 
+/// One active VideoToolbox decompression session bound to a single stream configuration.
+///
+/// Converts input bitstreams into sample buffers, submits them to the session, and collects frames
+/// delivered through the `frames` channel by `vt_decode_callback`. Dropping it waits for
+/// asynchronous frames, invalidates the session, and frees the callback context.
 struct VtStreamDecoder {
+    /// Retained VideoToolbox decompression session.
     session: CFRetained<VTDecompressionSession>,
+    /// Format description the session was created from.
     format: CFRetained<CMFormatDescription>,
+    /// Stream configuration used to detect when the session must be recreated.
     key: StreamConfigKey,
+    /// Colour hint passed to the Metal converter for this stream.
     color_hint: ColorHint,
+    /// Whether VideoToolbox selected a hardware decoder for this session.
     hardware: bool,
+    /// Heap-allocated callback context used as `decompressionOutputRefCon`.
     ctx: *mut CallbackCtx,
+    /// Receiver half of the callback channel carrying decoded frames or OSStatus errors.
     frames: Receiver<Result<CFRetained<CVImageBuffer>, i32>>,
+    /// Monotonic presentation timestamp in [`TIMESCALE`] units for the next submitted sample.
     next_pts: i64,
+    /// Reusable scratch buffer for AVCC/HVCC/OBU sample conversion.
     sample_scratch: Vec<u8>,
 }
 
 impl VtStreamDecoder {
+    /// Creates a decoder from the first chunk of a stream, extracting parameter sets (H.264/HEVC)
+    /// or the AV1 sequence header from `bitstream`.
+    ///
+    /// Returns `Ok(None)` when the chunk does not yet carry the configuration needed to build a
+    /// format description (for example a leading delta frame), so the caller can request a
+    /// keyframe. `use_metal_iosurface` selects IOSurface-backed output instead of 32BGRA.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the format description or decompression session cannot be created.
     fn from_chunk(
         codec: VideoCodec,
         bitstream: &[u8],
@@ -221,6 +311,8 @@ impl VtStreamDecoder {
                 if sets.is_empty() {
                     return Ok(None);
                 }
+                // SAFETY: `sets` holds complete parameter-set NAL units returned by
+                // `parameter_sets`, and the returned format description does not borrow them.
                 let format = unsafe { nal_format_description(codec, &sets)? };
                 let key = StreamConfigKey::Nal {
                     codec,
@@ -243,6 +335,15 @@ impl VtStreamDecoder {
         }
     }
 
+    /// Creates an AV1 decoder from a parsed sequence header.
+    ///
+    /// `width`/`height` are used when non-zero, otherwise the sequence header's maximum frame
+    /// dimensions are used for the format description and configuration key.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the AV1 format description or decompression session cannot be
+    /// created.
     fn from_av1_seq(
         seq: Av1SequenceInfo,
         width: u32,
@@ -252,6 +353,8 @@ impl VtStreamDecoder {
     ) -> Result<Self, String> {
         let w = if width > 0 { width } else { seq.max_frame_width };
         let h = if height > 0 { height } else { seq.max_frame_height };
+        // SAFETY: `seq.av1c` is the sequence header's configuration record and the returned format
+        // description does not borrow it after the call.
         let format = unsafe { av1_format_description(&seq.av1c, w, h)? };
         let key = StreamConfigKey::Av1 {
             av1c: seq.av1c,
@@ -261,6 +364,17 @@ impl VtStreamDecoder {
         Self::create(format, key, hint, use_metal_iosurface)
     }
 
+    /// Creates a hardware-accelerated `VTDecompressionSession` for `format`.
+    ///
+    /// Requests hardware decoding when available and real-time operation. When
+    /// `use_metal_iosurface` is true the output buffers are IOSurface-backed and Metal
+    /// compatible with no forced pixel format; otherwise the session is pinned to 32BGRA output
+    /// for the CPU fallback path.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `VTDecompressionSession::create` fails or returns null; the callback
+    /// context is released in that case.
     fn create(
         format: CFRetained<CMFormatDescription>,
         key: StreamConfigKey,
@@ -274,25 +388,38 @@ impl VtStreamDecoder {
             decompressionOutputRefCon: ctx.cast(),
         };
 
+        // SAFETY: VideoToolbox property-key constants are immutable `CFString` references valid
+        // for the process lifetime.
         let hw_key: &CFType = unsafe { kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder };
         let true_val: &CFType = CFBoolean::new(true).as_ref();
         let decoder_spec = CFDictionary::from_slices(&[hw_key], &[true_val]);
 
         let empty_iosurface = CFDictionary::<CFString, CFType>::from_slices(&[], &[]);
+        // SAFETY: `cf_number` only reads the stack `i32` during the call.
         let bgra_num = unsafe { cf_number(kCVPixelFormatType_32BGRA as i32) };
         let attributes = if use_metal_iosurface {
+            // SAFETY: pixel-buffer attribute keys are immutable CoreVideo constants valid for the
+            // process lifetime.
             let k0: &CFType = unsafe { kCVPixelBufferIOSurfacePropertiesKey };
             let v0: &CFType = empty_iosurface.as_ref();
+            // SAFETY: same as above; `kCVPixelBufferMetalCompatibilityKey` is a CoreVideo
+            // constant.
             let k1: &CFType = unsafe { kCVPixelBufferMetalCompatibilityKey };
             let v1: &CFType = true_val;
             CFDictionary::from_slices(&[k0, k1], &[v0, v1])
         } else {
+            // SAFETY: `kCVPixelBufferPixelFormatTypeKey` is a CoreVideo constant valid for the
+            // process lifetime.
             let k0: &CFType = unsafe { kCVPixelBufferPixelFormatTypeKey };
             let v0: &CFType = &*bgra_num;
             CFDictionary::from_slices(&[k0], &[v0])
         };
 
         let mut session_ptr: *mut VTDecompressionSession = ptr::null_mut();
+        // SAFETY: `format`, the decoder specification and attributes dictionaries, and the
+        // callback record are all valid for the call; `session_ptr` is a valid out pointer that
+        // is checked below, and `ctx` stays alive until the session is dropped or the error path
+        // frees it.
         let status = unsafe {
             VTDecompressionSession::create(
                 None,
@@ -304,10 +431,16 @@ impl VtStreamDecoder {
             )
         };
         if status != 0 || session_ptr.is_null() {
+            // SAFETY: `ctx` was created with `Box::into_raw` above and no session took ownership
+            // because creation failed.
             unsafe { drop(Box::from_raw(ctx)) };
             return Err(format!("VideoToolbox 解码会话创建失败（OSStatus {status}）"));
         }
+        // SAFETY: creation succeeded and returned the non-null owned session reference checked
+        // above.
         let session = unsafe { CFRetained::from_raw(NonNull::new_unchecked(session_ptr)) };
+        // SAFETY: `session` is live, the property key is a static VideoToolbox constant, and the
+        // temporary `CFBoolean` stays alive for the duration of the call.
         unsafe {
             let _ = VTSessionSetProperty(
                 &session,
@@ -315,6 +448,7 @@ impl VtStreamDecoder {
                 Some(CFBoolean::new(true).as_ref()),
             );
         }
+        // SAFETY: `session` is live and `query_session_using_hw` only reads a session property.
         let hardware = unsafe { query_session_using_hw(&session) };
         info!(
             hardware,
@@ -335,6 +469,11 @@ impl VtStreamDecoder {
         })
     }
 
+    /// Returns `true` when `codec`, `width`, `height`, or the parameter sets / `av1C` found in
+    /// `bitstream` differ from the configuration this session was created with.
+    ///
+    /// A chunk without parameter sets or an AV1 sequence header is treated as unchanged, and a
+    /// switch between the NAL and AV1 configuration kinds always requires recreation.
     fn needs_recreate(&self, codec: VideoCodec, bitstream: &[u8], width: u32, height: u32) -> bool {
         match (&self.key, codec) {
             (
@@ -374,6 +513,17 @@ impl VtStreamDecoder {
     }
 
     /// Decodes a single bitstream unit and returns the newest `CVImageBuffer` emitted by VT.
+    ///
+    /// H.264/HEVC Annex-B input is converted to AVCC with parameter sets stripped (they belong in
+    /// the format description); AV1 input is sanitized for VideoToolbox. The sample is submitted
+    /// with a monotonic PTS advancing by 2000 ticks per call (60 Hz nominal at [`TIMESCALE`]),
+    /// then all pending callback results are drained: the last successful buffer wins, and a
+    /// callback OSStatus error is returned only when no frame arrived.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the sample buffer cannot be created, `decode_frame` returns a
+    /// non-zero OSStatus, or the callback reported an error without producing a frame.
     fn decode_image(
         &mut self,
         codec: VideoCodec,
@@ -393,8 +543,12 @@ impl VtStreamDecoder {
             return Ok(None);
         }
 
+        // SAFETY: `self.sample_scratch` is non-empty and alive for the call; `sample_buffer`
+        // copies the bytes into a new block buffer and returns an owned sample buffer.
         let sample = unsafe { self.sample_buffer(&self.sample_scratch, is_keyframe) }
             .ok_or_else(|| "无法创建 CMSampleBuffer".to_string())?;
+        // SAFETY: the session is live, `sample` is a valid one-sample buffer matching the
+        // session's format, and the null output pointers configure callback-only delivery.
         let status = unsafe {
             self.session.decode_frame(
                 &sample,
@@ -408,6 +562,8 @@ impl VtStreamDecoder {
             return Err(format!("VideoToolbox 解码失败（OSStatus {status}）"));
         }
 
+        // One submission may emit zero or more callback results; keep the newest frame and
+        // remember the last error in case no frame arrived.
         let mut newest = None;
         let mut last_err = None;
         while let Ok(item) = self.frames.try_recv() {
@@ -424,6 +580,17 @@ impl VtStreamDecoder {
         Ok(newest)
     }
 
+    /// Wraps `sample_bytes` in a `CMBlockBuffer` and a one-sample `CMSampleBuffer` with the
+    /// session's format description and the next monotonic PTS.
+    ///
+    /// When `is_keyframe` is false, the `kCMSampleAttachmentKey_NotSync` attachment is set on
+    /// the sample so VideoToolbox treats it as a non-sync frame. Returns `None` when any
+    /// CoreMedia creation step fails.
+    ///
+    /// # Safety
+    ///
+    /// `self` must stay alive for the duration of the call; the bytes are copied into the block
+    /// buffer, so the returned sample does not borrow `sample_bytes`.
     unsafe fn sample_buffer(
         &self,
         sample_bytes: &[u8],
@@ -444,7 +611,11 @@ impl VtStreamDecoder {
         if status != 0 || block_ptr.is_null() {
             return None;
         }
+        // SAFETY: block buffer creation succeeded and `block_ptr` was checked non-null, so it is
+        // an owned CoreMedia reference.
         let block = CFRetained::from_raw(NonNull::new_unchecked(block_ptr));
+        // SAFETY: the slice pointer is non-null and valid for `sample_bytes.len()` bytes for the
+        // duration of the `replace_data_bytes` call.
         let source = NonNull::new_unchecked(sample_bytes.as_ptr().cast_mut().cast::<c_void>());
         if CMBlockBuffer::replace_data_bytes(source, &block, 0, sample_bytes.len()) != 0 {
             return None;
@@ -472,6 +643,7 @@ impl VtStreamDecoder {
         if status != 0 || sample_ptr.is_null() {
             return None;
         }
+        // SAFETY: sample buffer creation succeeded and `sample_ptr` was checked non-null.
         let sample = CFRetained::from_raw(NonNull::new_unchecked(sample_ptr));
         if !is_keyframe
             && let Some(attachments) = sample.sample_attachments_array(true)
@@ -492,6 +664,9 @@ impl VtStreamDecoder {
 
 impl Drop for VtStreamDecoder {
     fn drop(&mut self) {
+        // SAFETY: `session` is a live owned session; waiting for asynchronous frames and
+        // invalidating it drains every pending callback before `ctx` is freed, so the callback
+        // cannot observe a dangling `CallbackCtx`. `ctx` came from `Box::into_raw` in `create`.
         unsafe {
             self.session.wait_for_asynchronous_frames();
             self.session.invalidate();
@@ -500,8 +675,16 @@ impl Drop for VtStreamDecoder {
     }
 }
 
+/// Reads `kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder` from `session` and
+/// returns it as a boolean, defaulting to `false` when the property is unavailable.
+///
+/// # Safety
+///
+/// `session` must be a live `VTDecompressionSession` reference.
 unsafe fn query_session_using_hw(session: &VTDecompressionSession) -> bool {
     let mut prop_out: *const CFBoolean = ptr::null();
+    // SAFETY: `session` is live per the caller contract, the key is a static VideoToolbox
+    // constant, and `prop_out` is a valid out pointer checked for null below.
     let status = VTSessionCopyProperty(
         session,
         kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder,
@@ -511,15 +694,39 @@ unsafe fn query_session_using_hw(session: &VTDecompressionSession) -> bool {
     if status != 0 || prop_out.is_null() {
         return false;
     }
+    // SAFETY: `VTSessionCopyProperty` returned success and a non-null retained property reference
+    // that `CFRetained` adopts.
     let retained = CFRetained::from_raw(NonNull::new_unchecked(prop_out.cast_mut()));
     retained.as_bool()
 }
 
+/// Wraps a signed 32-bit integer in a Core Foundation `CFNumber`.
+///
+/// # Safety
+///
+/// This function is marked `unsafe` only for FFI uniformity; its single precondition is that the
+/// stack `value` pointer passed to CoreFoundation stays valid, which it is for this call.
+///
+/// # Panics
+///
+/// Panics if `CFNumber` creation fails and returns `None`.
 unsafe fn cf_number(value: i32) -> CFRetained<CFNumber> {
     CFNumber::new(None, CFNumberType::SInt32Type, (&value as *const i32).cast()).expect("CFNumber")
 }
 
 /// Builds a video format description from H.264 (SPS, PPS) or HEVC (VPS, SPS, PPS) parameter sets.
+///
+/// Non-HEVC codecs use `CMVideoFormatDescriptionCreateFromH264ParameterSets`; all codecs use a
+/// 4-byte NAL length prefix.
+///
+/// # Errors
+///
+/// Returns an error when CoreMedia fails to create the format description.
+///
+/// # Safety
+///
+/// Every slice in `sets` must contain a complete parameter-set NAL unit and stay alive for the
+/// duration of the call.
 unsafe fn nal_format_description(
     codec: VideoCodec,
     sets: &[Vec<u8>],
@@ -527,6 +734,8 @@ unsafe fn nal_format_description(
     let mut pointers: Vec<*const u8> = sets.iter().map(|set| set.as_ptr()).collect();
     let mut sizes: Vec<usize> = sets.iter().map(|set| set.len()).collect();
     let mut out: *const CMFormatDescription = ptr::null();
+    // SAFETY: the pointers and sizes arrays describe `sets` which is alive for the call, and
+    // `out` is a valid out pointer checked for null below.
     let status = match codec {
         VideoCodec::Hevc => CMVideoFormatDescriptionCreateFromHEVCParameterSets(
             None,
@@ -553,6 +762,17 @@ unsafe fn nal_format_description(
 }
 
 /// Builds an `'av01'` `CMFormatDescription` carrying the ISO-BMFF `av1C` extension atom.
+///
+/// Dimensions are clamped to at least 16x16.
+///
+/// # Errors
+///
+/// Returns an error when CoreMedia fails to create the format description.
+///
+/// # Safety
+///
+/// `av1c` must be a valid AV1 configuration record; it is copied into a `CFData` and is not
+/// referenced after the call.
 unsafe fn av1_format_description(
     av1c: &[u8],
     width: u32,
@@ -569,6 +789,8 @@ unsafe fn av1_format_description(
     let extensions = CFDictionary::from_slices(&[ext_key], &[ext_val]);
 
     let mut out: *const CMFormatDescription = ptr::null();
+    // SAFETY: the extension dictionary is alive for the call and `out` is a valid out pointer
+    // checked for null below.
     let status = CMVideoFormatDescriptionCreate(
         None,
         kCMVideoCodecType_AV1,
@@ -584,6 +806,16 @@ unsafe fn av1_format_description(
 }
 
 /// VideoToolbox output callback: retains the `CVImageBuffer` in O(1) with zero CPU pixel copying.
+///
+/// A non-zero `status` is forwarded as `Err(status)`; otherwise the image buffer is retained and
+/// sent as `Ok`. Send failures are ignored because the receiver may already be dropped during
+/// teardown.
+///
+/// # Safety
+///
+/// `refcon` must be the `decompressionOutputRefCon` installed at session creation, pointing to a
+/// live `CallbackCtx` that outlives all callbacks. `image` may be null and, when non-null, is
+/// only borrowed for the duration of the callback.
 unsafe extern "C-unwind" fn vt_decode_callback(
     refcon: *mut c_void,
     _source_frame_refcon: *mut c_void,
@@ -596,22 +828,38 @@ unsafe extern "C-unwind" fn vt_decode_callback(
     if refcon.is_null() {
         return;
     }
+    // SAFETY: `refcon` is checked non-null and points to the live `CallbackCtx` installed as the
+    // session's output refcon.
     let ctx = &*(refcon as *const CallbackCtx);
     if status != 0 {
         let _ = ctx.tx.send(Err(status));
         return;
     }
     if let Some(nn) = NonNull::new(image) {
+        // SAFETY: VideoToolbox passes a valid `CVImageBuffer` for the duration of the callback;
+        // retaining it takes an owned reference before returning.
         let retained = CFRetained::retain(nn);
         let _ = ctx.tx.send(Ok(retained));
     }
 }
 
 /// CPU fallback copy used only if Metal is completely unavailable (e.g. headless VM without GPU).
+///
+/// Copies a `32BGRA` `CVImageBuffer` into a tightly packed BGRA [`DecodedFrame`]
+/// (`PixelOrder::Bgra8`)
+/// cropped to `clean_w x clean_h` (`0` selects the full buffer dimension). Returns `None` when the
+/// buffer is not 32BGRA or cannot be locked; a null base address yields a zero-filled frame.
+///
+/// # Safety
+///
+/// `buffer` must be a live `CVImageBuffer`; it is locked read-only for the copy and unlocked
+/// before returning.
 unsafe fn copy_bgra_cpu(buffer: &CVImageBuffer, clean_w: u32, clean_h: u32) -> Option<DecodedFrame> {
     if CVPixelBufferGetPixelFormatType(buffer) != kCVPixelFormatType_32BGRA {
         return None;
     }
+    // SAFETY: `buffer` is a live pixel buffer per the caller contract and the lock status is
+    // checked before any pixel is read.
     if CVPixelBufferLockBaseAddress(buffer, CVPixelBufferLockFlags::ReadOnly) != 0 {
         return None;
     }
@@ -624,6 +872,9 @@ unsafe fn copy_bgra_cpu(buffer: &CVImageBuffer, clean_w: u32, clean_h: u32) -> O
     let mut pixels = vec![0u8; width * height * 4];
     if !base.is_null() {
         for row in 0..height {
+            // SAFETY: the buffer is locked, `base` is non-null, and `width`/`height` were clamped
+            // to the buffer dimensions; both regions are distinct (new `Vec` vs. locked buffer)
+            // and each row copies `width * 4` bytes.
             ptr::copy_nonoverlapping(
                 base.add(row * stride),
                 pixels.as_mut_ptr().add(row * width * 4),
@@ -635,6 +886,7 @@ unsafe fn copy_bgra_cpu(buffer: &CVImageBuffer, clean_w: u32, clean_h: u32) -> O
     Some(DecodedFrame::bgra(width as u32, height as u32, pixels))
 }
 
+/// Formats a CoreVideo pixel format code as ASCII FourCC glyphs when printable, otherwise hex.
 fn fourcc_label(code: u32) -> String {
     let bytes = code.to_be_bytes();
     if bytes.iter().all(|b| b.is_ascii_graphic() || *b == b' ') {
@@ -645,6 +897,31 @@ fn fourcc_label(code: u32) -> String {
 }
 
 /// Decodes frames from `rx` until the channel closes or `stop` is set.
+///
+/// Creates a [`MetalConverter`] once at startup; if Metal is unavailable it logs a warning and
+/// uses VideoToolbox 32BGRA output copied on the CPU. For each received chunk it:
+///
+/// - records keyframes in `newest_keyframe` so a later FFmpeg handoff does not lose the decode
+///   reference frame;
+/// - clears the auxiliary session for non-Dual-NV12 chunks, and rejects Dual-NV12 chunks without
+///   Metal by requesting a keyframe (they cannot be reconstructed on the CPU path);
+/// - creates or recreates the primary (and, for Dual-NV12, auxiliary) session only at keyframe or
+///   intra-refresh boundaries when `VtStreamDecoder::needs_recreate` reports a codec, size, or
+///   parameter-set change;
+/// - decodes the chunk, converts the resulting `CVImageBuffer` on the GPU, and publishes the
+///   pixels into `slot` with decoder telemetry and elapsed decode time.
+///
+/// Keyframe requests are delivered through `on_need_keyframe` and rate-limited by
+/// `KEYFRAME_REQUEST_COOLDOWN`. Decode errors request a keyframe and increment counters:
+/// Dual-NV12 resets both sessions after 3 consecutive errors, the single-stream primary session is
+/// reset after 4 consecutive errors, and 2 keyframe decode failures with `ffmpeg_path` set hand
+/// the stream to [`ffmpeg::run`] with `newest_keyframe.or(Some(chunk))` fed first. If session
+/// primary session creation rejects the stream, it also hands off to FFmpeg when available,
+/// otherwise reports the error on `slot` and returns. A single-stream Metal CSC conversion
+/// failure disables Metal for the rest of the run and resets the primary session; a Dual-NV12
+/// conversion failure only logs a warning.
+///
+/// Blocks the calling decoder thread; receives with [`RECV_POLL`] timeouts so `stop` is honoured.
 pub fn run(
     rx: Receiver<EncodedChunk>,
     slot: Arc<FrameSlot>,
@@ -918,6 +1195,10 @@ pub fn run(
     }
 }
 
+/// VideoToolbox + Metal decoding tests driven by ffmpeg-encoded synthetic streams.
+///
+/// These tests require macOS VideoToolbox/Metal and an `ffmpeg` binary; tests that encode with
+/// ffmpeg return early when ffmpeg is not found.
 #[cfg(test)]
 mod tests {
     use super::*;

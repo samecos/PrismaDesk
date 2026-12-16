@@ -2,12 +2,21 @@
 //!
 //! `prismadesk-serverd` has no device-list query and the wire protocol has no discovery frame,
 //! so opted-in hosts announce themselves with a small JSON beacon over UDP broadcast on
-//! [`DEFAULT_LAN_DISCOVERY_PORT`] (carrying their direct-LAN UDP port, X25519 public key for
-//! end-to-end encrypted LAN sessions, and signaling server).
+//! `DEFAULT_LAN_DISCOVERY_PORT` (UDP 21120) carrying their direct-LAN UDP port, X25519 public
+//! key for end-to-end encrypted LAN sessions, and signaling server.
 //!
 //! In `ControllerOnly` asymmetric operator mode (`announce == false`), `Discovery` listens
 //! **passively** on `:21120` to discover controllable hosts instantly while transmitting
 //! **ZERO** outbound beacons advertising the operator's machine.
+//!
+//! Each `Discovery` owns one background thread (`prisma-discovery`) that receives datagrams with
+//! a 120 ms read timeout and broadcasts the current beacon once per second while announcing is
+//! enabled (to limited broadcast, loopback and each local `/24` broadcast). Stopping or dropping
+//! the value sets the stop flag and joins that thread. Beacons are unauthenticated: malformed,
+//! oversized (over `MAX_BEACON_BYTES`) and self-originated datagrams are discarded, the peer
+//! table is capped at `MAX_DISCOVERED_PEERS` entries and peers expiring after `PEER_TTL`.
+//! The socket sets address reuse (and port reuse on Unix) so multiple instances can share port
+//! 21120 on one machine.
 
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
@@ -22,35 +31,59 @@ use socket2::{Domain, Protocol, Socket, Type};
 use tracing::{debug, warn};
 
 /// Identifies a discovery datagram; bumped when the beacon layout changes incompatibly.
+///
+/// Receivers compare the beacon's `magic` field against this string in `Beacon::is_valid`.
 pub const BEACON_MAGIC: &str = "PRISMADESK-DISCOVERY/1";
 /// A peer that has not announced itself for this long is dropped from the list.
+///
+/// `Discovery::peers` filters entries older than this, and the background thread prunes them on
+/// each announcement tick.
 pub const PEER_TTL: Duration = Duration::from_secs(6);
+/// Interval between outbound beacon broadcasts and peer-expiry sweeps.
 const ANNOUNCE_INTERVAL: Duration = Duration::from_secs(1);
+/// Largest beacon datagram accepted; larger datagrams are dropped before JSON parsing.
 const MAX_BEACON_BYTES: usize = 1024;
 /// Upper bound on remembered LAN peers (unauthenticated datagrams must never grow memory).
 pub const MAX_DISCOVERED_PEERS: usize = 64;
 
+/// JSON payload broadcast by a host that opted into LAN discovery.
+///
+/// Beacons carry only dialing information and are unauthenticated until a session is
+/// established; a controller must still authenticate the host. The X25519 key lets a controller
+/// start end-to-end encrypted direct-LAN sessions without a signaling server.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Beacon {
+    /// Wire format tag, compared against `BEACON_MAGIC` by `Beacon::is_valid`.
     pub magic: String,
+    /// Stable device identifier; beacons with an empty id are rejected.
     pub device_id: String,
+    /// Human-readable device name shown in discovery lists.
     pub device_name: String,
     /// `windows`, `macos` or another `std::env::consts::OS` value.
     pub platform: String,
+    /// Version string of the announcing instance (`CARGO_PKG_VERSION`).
     pub version: String,
     /// UDP port of the host's direct-LAN listener; `0` = direct LAN connections are not accepted.
     pub direct_port: u16,
     /// Signaling endpoint (`host:port`) this instance is registered with, when it has one.
     pub signaling: Option<String>,
     /// Host's static X25519 public key so Direct-LAN sessions establish true ECDH E2EE.
+    ///
+    /// Absent (`None`) in legacy beacons; deserialization defaults it to `None`.
     #[serde(default)]
     pub public_key_x25519: Option<[u8; 32]>,
+    /// True when the host requires the access password before accepting a session.
     pub has_password: bool,
     /// The host is already serving a session.
     pub busy: bool,
 }
 
 impl Beacon {
+    /// Creates a beacon for `device_id` and `device_name` with the remaining fields unset.
+    ///
+    /// `magic` is set to `BEACON_MAGIC`, `platform` to the build OS and `version` to this crate's
+    /// version; `direct_port` is `0`, `signaling` and `public_key_x25519` are `None`, and
+    /// `has_password` and `busy` are false.
     pub fn new(device_id: String, device_name: String) -> Self {
         Self {
             magic: BEACON_MAGIC.into(),
@@ -66,21 +99,31 @@ impl Beacon {
         }
     }
 
+    /// Returns true when `magic` matches `BEACON_MAGIC` and `device_id` is non-empty.
     pub fn is_valid(&self) -> bool {
         self.magic == BEACON_MAGIC && !self.device_id.is_empty()
     }
 }
 
+/// A recent LAN peer recorded by the discovery thread.
+///
+/// The beacon and source address are replaced on every valid announcement carrying the same
+/// `device_id`.
 #[derive(Debug, Clone)]
 pub struct DiscoveredPeer {
+    /// Most recent valid beacon received from this peer.
     pub beacon: Beacon,
     /// Source address of the last beacon; the LAN address to dial.
     pub addr: SocketAddr,
+    /// Instant the last beacon was received, used for ordering and `PEER_TTL` expiry.
     pub last_seen: Instant,
 }
 
 impl DiscoveredPeer {
-    /// Address of the peer's direct-LAN host listener, when it accepts direct connections.
+    /// Returns the address of the peer's direct-LAN host listener when it accepts connections.
+    ///
+    /// Returns `None` when the beacon advertises `direct_port == 0`; the IP comes from the
+    /// beacon's source address and the port from the beacon.
     pub fn direct_addr(&self) -> Option<SocketAddr> {
         (self.beacon.direct_port != 0)
             .then(|| SocketAddr::new(self.addr.ip(), self.beacon.direct_port))
@@ -88,26 +131,51 @@ impl DiscoveredPeer {
 }
 
 /// Running announcer + passive listener. Dropping or stopping it ends the background thread.
+///
+/// Shared state is behind `Arc` handles to the background thread; the beacon and peer map are
+/// guarded by `parking_lot::Mutex` and the flags/counter are atomics, so the accessor methods
+/// are safe to call from other threads. `stop` joins the background thread and must not be
+/// called from inside it.
 pub struct Discovery {
+    /// Latest beacon payload sent on announcements; edited through `update_beacon`.
     beacon: Arc<Mutex<Beacon>>,
+    /// Recently seen peers keyed by `device_id`.
     peers: Arc<Mutex<HashMap<String, DiscoveredPeer>>>,
+    /// Whether the background thread transmits this instance's beacon.
     announce_enabled: Arc<AtomicBool>,
+    /// Count of successfully sent announcement datagrams since startup.
     announced_packets: Arc<AtomicU64>,
+    /// UDP port the discovery socket actually bound (resolved when `port` was 0).
     local_port: u16,
+    /// Exit flag polled by the background thread once per loop iteration.
     stop: Arc<AtomicBool>,
+    /// Handle to the background thread; taken and joined by `stop`.
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Discovery {
     /// Binds the discovery port and starts announcing + listening.
+    ///
+    /// Convenience wrapper around `start_with_mode` with announcing enabled. Currently unused
+    /// outside tests; the binary starts discovery through `start_with_mode` to select passive
+    /// operator mode.
     #[allow(dead_code)]
     pub fn start(beacon: Beacon, port: u16) -> std::io::Result<Self> {
         Self::start_with_mode(beacon, port, true)
     }
 
     /// Binds `port` (`0` selects an ephemeral OS port) and runs LAN discovery.
-    /// When `announce == false` (`RoleMode::ControllerOnly`), listens passively for host beacons
-    /// while broadcasting **zero** beacons for this machine.
+    ///
+    /// When `announce == false` (`RoleMode::ControllerOnly`), the thread listens passively for
+    /// host beacons while broadcasting **zero** beacons for this machine. The socket enables
+    /// broadcast and address reuse (plus port reuse on Unix) so several instances can bind the
+    /// same port, and sets a 120 ms read timeout so the loop wakes regularly to announce and
+    /// expire peers. The returned value owns the background thread named `prisma-discovery`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error when the UDP socket cannot be created, configured or bound, or the
+    /// background thread cannot be spawned.
     pub fn start_with_mode(beacon: Beacon, port: u16, announce: bool) -> std::io::Result<Self> {
         let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
         socket.set_reuse_address(true)?;
@@ -155,32 +223,44 @@ impl Discovery {
         })
     }
 
-    /// Dynamically enables or disables outbound beacon broadcasts.
+    /// Enables or disables outbound beacon broadcasts at runtime.
+    ///
+    /// Takes effect on the next announcement tick; a broadcast already in progress is not
+    /// interrupted. Passive reception is not affected.
     pub fn set_announce_enabled(&self, enabled: bool) {
         self.announce_enabled.store(enabled, Ordering::SeqCst);
     }
 
-    /// True when this instance is actively broadcasting its own host beacon.
+    /// Returns true when this instance is actively broadcasting its own host beacon.
     pub fn is_announce_enabled(&self) -> bool {
         self.announce_enabled.load(Ordering::SeqCst)
     }
 
-    /// Total outbound announcement datagrams transmitted since startup (`0` in passive operator mode).
+    /// Returns the total outbound announcement datagrams transmitted since startup.
+    ///
+    /// Only successful `send_to` calls are counted, so this stays `0` in passive operator mode.
     pub fn announced_packets(&self) -> u64 {
         self.announced_packets.load(Ordering::SeqCst)
     }
 
-    /// Actual local UDP port bound by the discovery listener.
+    /// Returns the local UDP port bound by the discovery listener.
+    ///
+    /// When `start_with_mode` was passed port `0` this is the ephemeral port chosen by the OS.
     pub fn local_port(&self) -> u16 {
         self.local_port
     }
 
     /// Changes what the next announcements carry (for example the direct port once it is bound).
+    ///
+    /// The callback runs under the beacon mutex, so it must not block or re-enter `Discovery`.
     pub fn update_beacon(&self, edit: impl FnOnce(&mut Beacon)) {
         edit(&mut self.beacon.lock());
     }
 
-    /// Peers seen recently, newest announcement first, without this instance itself.
+    /// Returns peers seen within `PEER_TTL`, newest announcement first, excluding this instance.
+    ///
+    /// Own beacons are filtered out by `device_id` in the receive loop before they enter the
+    /// table, and stale entries are filtered here even if the expiry sweep has not run yet.
     pub fn peers(&self) -> Vec<DiscoveredPeer> {
         let now = Instant::now();
         let mut list: Vec<DiscoveredPeer> = self
@@ -194,6 +274,10 @@ impl Discovery {
         list
     }
 
+    /// Stops the background thread and waits for it to exit; idempotent.
+    ///
+    /// Joining blocks until the current socket receive times out (at most the 120 ms read
+    /// timeout) or an announcement pass finishes.
     pub fn stop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
         if let Some(thread) = self.thread.take() {
@@ -208,6 +292,13 @@ impl Drop for Discovery {
     }
 }
 
+/// Background thread loop: receives beacons, updates the peer table, and broadcasts the
+/// current beacon once per `ANNOUNCE_INTERVAL` while announcing is enabled.
+///
+/// Datagrams larger than `MAX_BEACON_BYTES`, non-UTF-8 text, invalid JSON, beacons failing
+/// `Beacon::is_valid` and beacons carrying this instance's own `device_id` are ignored. Receive
+/// timeouts are expected and just advance to the announcement check; other socket errors are
+/// logged and back off briefly so a broken socket cannot spin the loop. Exits once `stop` is set.
 fn run(
     socket: std::net::UdpSocket,
     port: u16,
@@ -266,6 +357,7 @@ fn run(
                 ) => {}
             Err(err) => {
                 warn!("discovery socket error: {err}");
+                // Back off so a persistent socket error does not spin this thread.
                 std::thread::sleep(Duration::from_millis(500));
             }
         }
@@ -298,8 +390,12 @@ fn run(
     }
 }
 
-/// Addresses an announcement is sent to: limited broadcast, loopback (so two instances on one
-/// machine find each other) and the `/24` broadcast of every local IPv4 interface.
+/// Builds the addresses an announcement is sent to.
+///
+/// Always includes limited broadcast (`255.255.255.255`) and loopback (`127.0.0.1`, so two
+/// instances on one machine find each other), plus the `/24` directed broadcast of every local
+/// non-loopback IPv4 interface reported by `discover_local_interface_candidates`, deduplicated.
+/// All targets use `port`.
 fn broadcast_targets(port: u16) -> Vec<SocketAddr> {
     let mut targets = vec![
         SocketAddr::new(Ipv4Addr::BROADCAST.into(), port),

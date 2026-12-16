@@ -1,6 +1,29 @@
-//! Indirect Display Driver (IDD) Virtual Monitor controller, Win32 Display Mode Matcher
-//! (`160Hz`–`360Hz`+ EDID negotiation + automatic `DisplayModeRestoreGuard`), and True Win32
-//! Privacy Mode manager (`WDA_EXCLUDEFROMCAPTURE` black curtains + physical input lockout).
+//! Indirect Display Driver (IDD) virtual-monitor controller, Win32 display-mode matching and
+//! restore guard, and Privacy Mode state for the Windows host.
+//!
+//! `VirtualDisplayController` owns the host's current `DisplayTopology`. It handles
+//! `VirtualDisplayCommand`s by driving both physical outputs (through GDI mode changes in
+//! `win32_modes`) and PrismaDesk IDD virtual monitors through the driver's duplex JSON control
+//! pipe (`\\.\pipe\PrismaDeskIddControl`). A virtual monitor is only advertised in the topology
+//! after the driver confirms its `create` command; a virtual display the host cannot capture is
+//! never created. After every acknowledged driver command the acknowledged OS identity (adapter
+//! LUID, target ID and ContainerId) is retained so capture can re-enumerate the real OS outputs
+//! and bind the same generation of descriptors used for input and tracks.
+//!
+//! The legacy `MatchClientDisplays` path resizes existing outputs and best-effort hot-plugs IDD
+//! monitors for extra client screens. Newer clients send `ReconcileClientDisplays`, which is
+//! delegated to the platform-independent `display_reconciler` through the
+//! `DisplayReconcileOps` implementation; its per-screen report is kept pending until the caller
+//! re-enumerates the OS topology and calls `revalidate_pending_display_mapping`.
+//!
+//! `DisplayModeRestoreGuard` snapshots each physical monitor's original `DEVMODEW` before a
+//! session mode change and restores all of them on drop when enabled. `VirtualDisplayController`
+//! also forwards Privacy Mode commands to the privacy curtain controller and mirrors the
+//! resulting `privacy_blank_screen` flag into the topology.
+//!
+//! Platform support: all Win32/GDI and IDD pipe side effects are Windows-only; on non-Windows
+//! targets the controller is permanently in dry-run mode and only updates its in-memory
+//! topology.
 
 use std::collections::BTreeMap;
 
@@ -19,36 +42,54 @@ use crate::privacy_curtain::{
 };
 
 /// Starting display ID reserved for PrismaDesk IDD virtual monitors.
+///
+/// New controllers allocate IDs from `max(FIRST_VIRTUAL_DISPLAY_ID, highest_existing_id + 1)`.
 pub const FIRST_VIRTUAL_DISPLAY_ID: u32 = 100;
 
 /// Offscreen X coordinate offset used when isolating Seamless RemoteApp windows onto a hidden sandbox display.
 pub const SEAMLESS_SANDBOX_BASE_X: i32 = 16_384;
 
+/// Errors returned by virtual-display commands and the IDD control path.
 #[derive(Debug, Error)]
 pub enum VirtualDisplayError {
+    /// Monitor dimensions or refresh rate are outside the supported range.
     #[error("invalid monitor geometry: {width}x{height}@{refresh_hz}Hz")]
     InvalidGeometry {
+        /// Requested width in pixels (`640..=7680`).
         width: u32,
+        /// Requested height in pixels (`480..=4320`).
         height: u32,
+        /// Requested refresh rate in hertz (`24..=360`).
         refresh_hz: u16,
     },
+    /// The requested `display_id` is not present in the topology.
     #[error("display {0} not found")]
     DisplayNotFound(u32),
+    /// A virtual-only operation targeted a physical monitor.
     #[error(
         "display {0} is a physical monitor and cannot be modified or removed as a virtual IDD display"
     )]
     NotVirtualDisplay(u32),
+    /// The IDD control pipe was unavailable or did not confirm the command.
     #[error("IDD driver transport error: {0}")]
     DriverIo(String),
 }
 
 /// RAII guard that snapshots each physical monitor's original `DEVMODEW` before any session mode
 /// change and automatically restores original resolution & refresh rate when dropped (if enabled).
+///
+/// Modes are keyed by Win32 device name and snapshotted once per session; the first snapshot is
+/// preserved even if later commands change the mode again. Dry-run mode is always forced on
+/// non-Windows targets and makes `restore_now` a no-op.
 pub struct DisplayModeRestoreGuard {
+    /// When true, no Win32 calls are made; snapshots only record the fallback tuple.
     dry_run: bool,
+    /// Whether `Drop` calls `restore_now`.
     restore_on_drop: bool,
+    /// Original `DEVMODEW` of each physical display, keyed by Win32 device name.
     #[cfg(windows)]
     saved_modes: BTreeMap<String, windows::Win32::Graphics::Gdi::DEVMODEW>,
+    /// Fallback `(width, height, refresh_hz)` record used on non-Windows targets.
     #[cfg(not(windows))]
     saved_modes: BTreeMap<String, (u32, u32, u16)>,
 }
@@ -60,6 +101,7 @@ impl Default for DisplayModeRestoreGuard {
 }
 
 impl DisplayModeRestoreGuard {
+    /// Creates a guard with restore-on-drop enabled and dry-run forced off Windows.
     pub fn new(dry_run: bool) -> Self {
         Self {
             dry_run: dry_run || !cfg!(windows),
@@ -68,24 +110,32 @@ impl DisplayModeRestoreGuard {
         }
     }
 
+    /// Enables or disables dry-run mode; non-Windows targets are always dry-run.
     pub fn set_dry_run(&mut self, dry_run: bool) {
         self.dry_run = dry_run || !cfg!(windows);
     }
 
+    /// Sets whether dropping the guard restores the snapshotted modes.
     pub fn set_restore_on_drop(&mut self, restore: bool) {
         self.restore_on_drop = restore;
     }
 
+    /// Returns whether dropping the guard restores snapshotted modes.
     pub fn restore_on_drop(&self) -> bool {
         self.restore_on_drop
     }
 
+    /// Returns how many physical devices have a saved pre-session mode.
     pub fn saved_device_count(&self) -> usize {
         self.saved_modes.len()
     }
 
     /// Snapshots `device_name`'s current physical display mode once (subsequent calls during the
     /// same session preserve the initial pre-session mode).
+    ///
+    /// In dry-run mode the `fallback` `(width, height, refresh_hz)` tuple is stored instead of
+    /// querying Windows. On Windows a failed `DEVMODEW` query records nothing, so a later call can
+    /// retry.
     pub fn snapshot_original_if_needed(&mut self, device_name: &str, fallback: (u32, u32, u16)) {
         if self.saved_modes.contains_key(device_name) {
             return;
@@ -113,6 +163,9 @@ impl DisplayModeRestoreGuard {
     }
 
     /// Immediately restores all modified physical displays back to their pre-session `DEVMODEW`.
+    ///
+    /// Drains the snapshot map first, so entries are not retried if applying a mode fails. Does
+    /// nothing in dry-run mode or when no modes were saved.
     pub fn restore_now(&mut self) {
         let drained = std::mem::take(&mut self.saved_modes);
         if self.dry_run || drained.is_empty() {
@@ -139,6 +192,7 @@ impl DisplayModeRestoreGuard {
 }
 
 impl Drop for DisplayModeRestoreGuard {
+    /// Restores saved modes on drop when `restore_on_drop` is enabled and snapshots exist.
     fn drop(&mut self) {
         if self.restore_on_drop && !self.saved_modes.is_empty() {
             self.restore_now();
@@ -148,19 +202,37 @@ impl Drop for DisplayModeRestoreGuard {
 
 /// Manages physical displays reported by DXGI alongside dynamically plugged PrismaDesk IDD virtual
 /// monitors, Win32 physical mode matching, and `PrivacyCurtainController`.
+///
+/// `topology` is the last committed descriptor generation shared with capture/input consumers.
+/// Driver-acknowledged OS identities are stored per display ID so capture can re-enumerate the
+/// real OS outputs; removed monitors are absent from the map by construction. In dry-run mode no
+/// control-pipe or Win32 calls are made and topology changes are applied in memory only.
 pub struct VirtualDisplayController {
+    /// Latest known display topology snapshot.
     topology: DisplayTopology,
+    /// Next display ID to allocate to a virtual monitor; never reused within this controller.
     next_virtual_id: u32,
+    /// Path of the IDD driver's duplex control pipe.
     idd_pipe_path: String,
+    /// When true, IDD and Win32 side effects are skipped and simulated in memory.
     dry_run: bool,
+    /// Privacy Mode curtain and input-lockout controller.
     privacy_curtain: PrivacyCurtainController,
+    /// Snapshots and restores original physical display modes across the session.
     mode_restore_guard: DisplayModeRestoreGuard,
+    /// Newest reconciliation report until the caller takes and revalidates it.
     pending_display_mapping_report: Option<DisplayMappingReport>,
+    /// Request ID of the reconciliation currently running through `DisplayReconcileOps`.
     active_display_mapping_request_id: Option<u64>,
+    /// Latest driver-acknowledged OS identities, keyed by PrismaDesk display ID.
     idd_identities: BTreeMap<u32, IddControlResponse>,
 }
 
 impl VirtualDisplayController {
+    /// Creates a controller seeded with `initial_topology`.
+    ///
+    /// The first virtual display ID is `max(100, highest existing ID + 1)`. The control pipe path
+    /// is `\\.\pipe\PrismaDeskIddControl`, and the controller starts in dry-run mode off Windows.
     pub fn new(initial_topology: DisplayTopology) -> Self {
         let max_existing = initial_topology
             .displays
@@ -183,6 +255,9 @@ impl VirtualDisplayController {
         }
     }
 
+    /// Switches the controller (and its privacy and mode-restore helpers) to dry-run mode.
+    ///
+    /// Non-Windows targets always remain in dry-run mode regardless of `dry_run`.
     pub fn with_dry_run(mut self, dry_run: bool) -> Self {
         let effective = dry_run || !cfg!(windows);
         self.dry_run = effective;
@@ -191,6 +266,7 @@ impl VirtualDisplayController {
         self
     }
 
+    /// Returns the current display topology snapshot.
     pub fn topology(&self) -> &DisplayTopology {
         &self.topology
     }
@@ -201,11 +277,15 @@ impl VirtualDisplayController {
         self.pending_display_mapping_report.take()
     }
 
+    /// Returns whether the controller is in dry-run mode.
     pub fn is_dry_run(&self) -> bool {
         self.dry_run
     }
 
     /// Full snapshot for capture re-enumeration. Removed monitors are absent by construction.
+    ///
+    /// Only driver-acknowledged identities with `has_os_identity` are included; entries are
+    /// dropped on removal and when a legacy write-only driver leaves the identity unverified.
     pub fn idd_os_identity_snapshot(&self) -> Vec<IddOsIdentity> {
         self.idd_identities
             .values()
@@ -221,11 +301,20 @@ impl VirtualDisplayController {
     }
 
     /// Commits the same actual generation used by capture, input, and subsequent reconciliation.
+    ///
+    /// Replaces `topology` with the re-enumerated OS snapshot; failed and pending report entries
+    /// are not recalculated here (call `revalidate_pending_display_mapping` first).
     pub fn commit_display_topology(&mut self, topology: DisplayTopology) {
         self.topology = topology;
     }
 
     /// Replaces provisional descriptors with the actual OS generation and recomputes each result.
+    ///
+    /// An entry's provisional descriptor is matched in `actual` by display ID, or for physical
+    /// descriptors by device name when no virtual display is involved. Matches recompute `Exact`
+    /// only when every requested mode and layout field matches, otherwise `Degraded`. Entries
+    /// whose output disappeared become `Failed`; entries without an applied descriptor are left
+    /// untouched.
     pub fn revalidate_pending_display_mapping(&mut self, actual: &DisplayTopology) {
         let Some(report) = self.pending_display_mapping_report.as_mut() else {
             return;
@@ -271,10 +360,14 @@ impl VirtualDisplayController {
     }
 
     /// Returns the OS identity acknowledged by the new duplex IDD driver, if available.
+    ///
+    /// The response includes the acknowledged adapter LUID/target ID, connector index and
+    /// whether the driver resolved an OS identity for the display.
     pub fn idd_os_identity(&self, display_id: u32) -> Option<&IddControlResponse> {
         self.idd_identities.get(&display_id)
     }
 
+    /// Returns the descriptor for `display_id` in the current topology, if present.
     pub fn find_display(&self, display_id: u32) -> Option<&DisplayDescriptor> {
         self.topology
             .displays
@@ -282,24 +375,37 @@ impl VirtualDisplayController {
             .find(|d| d.display_id == display_id)
     }
 
+    /// Returns the current Privacy Mode status reported by the curtain controller.
     pub fn privacy_status(&self) -> PrivacyModeAppliedStatus {
         self.privacy_curtain.status()
     }
 
+    /// Returns the Privacy Mode curtain controller.
     pub fn privacy_curtain(&self) -> &PrivacyCurtainController {
         &self.privacy_curtain
     }
 
+    /// Returns the Privacy Mode curtain controller mutably.
     pub fn privacy_curtain_mut(&mut self) -> &mut PrivacyCurtainController {
         &mut self.privacy_curtain
     }
 
+    /// Returns the physical display-mode restore guard.
     pub fn mode_restore_guard(&self) -> &DisplayModeRestoreGuard {
         &self.mode_restore_guard
     }
 
     /// Returns the existing Seamless RemoteApp sandbox display, or creates a hidden IDD virtual
     /// display sized for the requested remote client viewport.
+    ///
+    /// Width and height are clamped to at least 1280x720, refresh to `30..=360` Hz and DPI to
+    /// `100..=300`%; HDR is disabled. If no sandbox display exists after the create command it
+    /// returns `VirtualDisplayError::DriverIo`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the create command is rejected or no sandbox display appears in
+    /// the updated topology.
     pub fn ensure_seamless_sandbox(
         &mut self,
         width: u32,
@@ -338,6 +444,19 @@ impl VirtualDisplayController {
     }
 
     /// Applies a client `VirtualDisplayCommand` and returns the updated `DisplayTopology`.
+    ///
+    /// Virtual monitor create, resize and remove operations update the in-memory topology only
+    /// after the IDD driver confirms the command (or immediately in dry-run mode).
+    /// `MatchClientDisplays` resizes existing outputs and best-effort adds IDD monitors;
+    /// `ReconcileClientDisplays` delegates to `display_reconciler` and stores its report for
+    /// `take_display_mapping_report`. Privacy commands update the curtain controller and the
+    /// topology's `privacy_blank_screen` flag.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidGeometry` for out-of-range geometry, `DisplayNotFound` for an unknown
+    /// display ID, `NotVirtualDisplay` when removing a physical monitor, and `DriverIo` when the
+    /// IDD driver does not confirm a create command.
     pub fn apply_command(
         &mut self,
         cmd: VirtualDisplayCommand,
@@ -376,6 +495,8 @@ impl VirtualDisplayController {
                     .position(|d| d.display_id == display_id)
                     .ok_or(VirtualDisplayError::DisplayNotFound(display_id))?;
 
+                // Virtual outputs resize through the IDD control pipe; physical outputs
+                // negotiate a Win32 mode instead.
                 let is_virtual = self.topology.displays[idx].is_virtual_idd;
                 if is_virtual {
                     let clamped_dpi = dpi_scale_percent.clamp(100, 400);
@@ -501,6 +622,8 @@ impl VirtualDisplayController {
                     .map(|(i, _)| i)
                     .collect();
 
+                // Map each client screen onto the non-sandbox output at the same list position;
+                // extra client screens are created as IDD monitors below.
                 for (slot, spec) in specs.iter().enumerate() {
                     if let Some(&idx) = existing_non_sandbox.get(slot) {
                         if self.topology.displays[idx].is_virtual_idd {
@@ -582,6 +705,8 @@ impl VirtualDisplayController {
                 displays,
                 restore_on_disconnect,
             } => {
+                // Full-topology reconciliation runs through the platform-independent reconciler;
+                // the caller revalidates the stored report after OS topology re-enumeration.
                 self.mode_restore_guard
                     .set_restore_on_drop(restore_on_disconnect);
                 let initial_displays = self.topology.displays.clone();
@@ -595,6 +720,13 @@ impl VirtualDisplayController {
         Ok(self.topology.clone())
     }
 
+    /// Allocates an IDD virtual monitor and announces it to the client topology.
+    ///
+    /// The new monitor is positioned to the right of the existing non-sandbox displays (or of the
+    /// existing sandbox displays starting at `SEAMLESS_SANDBOX_BASE_X`) and is primary only when
+    /// the topology is empty. DPI is clamped to `100..=400`%. The descriptor is pushed to the
+    /// topology and the ID is advanced only after the driver confirms the create command; if no
+    /// driver is present the call fails without advertising an uncapturable display.
     fn create_virtual_monitor_internal(
         &mut self,
         width: u32,
@@ -680,6 +812,12 @@ impl VirtualDisplayController {
         Ok(descriptor)
     }
 
+    /// Resizes the physical output at `idx` by negotiating a Win32 mode.
+    ///
+    /// Snapshots the original mode first (once per device per session). In dry-run mode only
+    /// the descriptor is updated. On Windows the requested mode is negotiated against the EDID;
+    /// if the panel rejects it, the descriptor keeps the OS's current resolution and refresh
+    /// rate and leaves the DPI scale unchanged.
     fn resize_physical_display_at_index(
         &mut self,
         idx: usize,
@@ -722,8 +860,8 @@ impl VirtualDisplayController {
                     disp.dpi_scale_percent = clamped_dpi;
                 }
                 None => {
-                    // Panel EDID rejected unsupported mode: keep current physical resolution/Hz so
-                    // DXGI capture surfaces remain 1:1 aligned, and update logical DPI hint cleanly.
+                    // Panel EDID rejected unsupported mode: keep the OS's current resolution/Hz so
+                    // DXGI capture surfaces remain 1:1 aligned; DPI scale is left unchanged.
                     warn!(
                         device = %device_name,
                         requested_w = width,
@@ -746,6 +884,12 @@ impl VirtualDisplayController {
         }
     }
 
+    /// Lays out non-sandbox virtual displays left to right after the physical outputs.
+    ///
+    /// `desktop_x` is computed from the right edge of all non-virtual, non-sandbox displays (or
+    /// `0`); only `desktop_x` of non-sandbox virtual displays is changed. Legacy commands call
+    /// this after changes; full-topology reconciliation deliberately keeps client positions and
+    /// reports layout differences as degraded instead.
     fn reflow_non_sandbox_virtual_displays(&mut self) {
         let mut cursor_x = self
             .topology
@@ -764,6 +908,13 @@ impl VirtualDisplayController {
         }
     }
 
+    /// Validates monitor geometry against `640..=7680` x `480..=4320` at `24..=360` Hz.
+    ///
+    /// DPI scale is not validated here; callers clamp it.
+    ///
+    /// # Errors
+    ///
+    /// Returns `VirtualDisplayError::InvalidGeometry` when any value is out of range.
     fn validate_geometry(
         width: u32,
         height: u32,
@@ -782,10 +933,21 @@ impl VirtualDisplayController {
         Ok(())
     }
 
+    /// Sends one JSON command to the IDD control pipe and records the driver's answer.
+    ///
+    /// Returns `true` immediately in dry-run mode. The command is confirmed only when
+    /// `send_command` receives a driver result with a matching `request_id`, `op` and
+    /// `display_id` and `ok = true`; that response's OS identity replaces the stored identity
+    /// for the display (or removes it for `remove`). A legacy write-only pipe is treated as
+    /// accepted but unverified: the identity is discarded and the call still returns `true` so
+    /// compatibility is preserved. Any transport, timeout or rejection error logs a warning and
+    /// returns `false`.
     fn notify_idd_driver(&mut self, payload: &serde_json::Value) -> bool {
         if self.dry_run {
             return true;
         }
+        // A request ID embedded in the payload wins; otherwise commands issued during a
+        // reconciliation inherit its request ID and standalone commands use `0`.
         let request_id = payload
             .get("request_id")
             .and_then(serde_json::Value::as_u64)
@@ -800,6 +962,7 @@ impl VirtualDisplayController {
             .and_then(serde_json::Value::as_str)
             .unwrap_or_default();
         match send_command(&self.idd_pipe_path, request_id, payload) {
+            // Only a result matching the request with `ok = true` reaches this arm.
             Ok(IddCommandOutcome::Applied(response)) => {
                 if op == "remove" {
                     self.idd_identities.remove(&display_id);
@@ -828,6 +991,11 @@ impl VirtualDisplayController {
 }
 
 impl DisplayReconcileOps for VirtualDisplayController {
+    /// Applies the requested mode to a physical monitor and reports whether it matched exactly.
+    ///
+    /// The physical output is never removed or replaced here: `actual` is the capturable
+    /// descriptor after the attempt, and `exact_mode` is true only when width, height, refresh
+    /// rate and DPI scale all equal the request. Layout fields are ignored by `exact_mode`.
     fn apply_physical_mode(
         &mut self,
         current: &DisplayDescriptor,
@@ -885,6 +1053,11 @@ impl DisplayReconcileOps for VirtualDisplayController {
         }
     }
 
+    /// Resizes an existing non-sandbox virtual display through the IDD control pipe.
+    ///
+    /// On success the descriptor's mode fields are updated and returned without changing layout
+    /// or reflowing other virtual displays; on failure a diagnostic string is returned so the
+    /// reconciler can try a fresh IDD replacement.
     fn resize_virtual(
         &mut self,
         current: &DisplayDescriptor,
@@ -925,6 +1098,10 @@ impl DisplayReconcileOps for VirtualDisplayController {
         Ok(display.clone())
     }
 
+    /// Creates a non-sandbox, non-HDR IDD virtual display for `requested`.
+    ///
+    /// The returned descriptor carries a provisional display ID; the caller must re-enumerate
+    /// the OS topology before treating it as final. Errors are converted to a diagnostic string.
     fn create_virtual(
         &mut self,
         requested: &ClientMonitorSpec,
@@ -940,6 +1117,11 @@ impl DisplayReconcileOps for VirtualDisplayController {
         .map_err(|error| error.to_string())
     }
 
+    /// Removes an unused non-sandbox virtual display from the topology and the IDD driver.
+    ///
+    /// Does nothing when the display is absent or is not a non-sandbox virtual output. A failed
+    /// driver remove command is warned about but does not restore the descriptor. No reflow is
+    /// performed after a full-topology reconciliation.
     fn remove_virtual(&mut self, display_id: u32) {
         let Some(index) = self.topology.displays.iter().position(|display| {
             display.display_id == display_id
@@ -962,6 +1144,12 @@ impl DisplayReconcileOps for VirtualDisplayController {
     }
 }
 
+/// Windows GDI display-mode helpers for enumerating displays, querying modes and negotiating and
+/// applying physical modes.
+///
+/// Device names are converted to NUL-terminated UTF-16 buffers before calling the Unicode
+/// `EnumDisplay*` / `ChangeDisplaySettingsExW` APIs. A rejected call is reported as `false`,
+/// an empty list or `None`.
 #[cfg(windows)]
 pub mod win32_modes {
     use tracing::{debug, info};
@@ -982,6 +1170,8 @@ pub mod win32_modes {
                 cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32,
                 ..Default::default()
             };
+            // SAFETY: `dd` is a valid writable `DISPLAY_DEVICEW` with `cb` set; the call writes
+            // the device description into it and no pointer outlives the call.
             let ok = unsafe { EnumDisplayDevicesW(PCWSTR::null(), dev_idx, &mut dd, 0).as_bool() };
             if !ok {
                 break;
@@ -999,6 +1189,8 @@ pub mod win32_modes {
         out
     }
 
+    /// Returns the current `DEVMODEW` for `device_name` via `ENUM_CURRENT_SETTINGS`, or `None`
+    /// when the query fails.
     pub fn query_current_devmode(device_name: &str) -> Option<DEVMODEW> {
         let wide: Vec<u16> = device_name
             .encode_utf16()
@@ -1008,6 +1200,8 @@ pub mod win32_modes {
             dmSize: std::mem::size_of::<DEVMODEW>() as u16,
             ..Default::default()
         };
+        // SAFETY: `wide` is a live NUL-terminated UTF-16 buffer and `dm` is a valid writable
+        // `DEVMODEW` with `dmSize` set.
         let ok = unsafe {
             EnumDisplaySettingsExW(
                 PCWSTR(wide.as_ptr()),
@@ -1021,6 +1215,9 @@ pub mod win32_modes {
     }
 
     /// Lists all 32-bpp `(width, height, refresh_hz)` modes supported by `device_name`'s EDID / driver.
+    ///
+    /// Enumerates modes until `EnumDisplaySettingsExW` fails, keeps entries of at least
+    /// 640x480 with 32+ bpp, clamps refresh to `1..=1000` and removes duplicates.
     pub fn list_supported_modes(device_name: &str) -> Vec<(u32, u32, u16)> {
         let wide: Vec<u16> = device_name
             .encode_utf16()
@@ -1033,6 +1230,8 @@ pub mod win32_modes {
                 dmSize: std::mem::size_of::<DEVMODEW>() as u16,
                 ..Default::default()
             };
+            // SAFETY: `wide` is a live NUL-terminated UTF-16 buffer and `dm` is a valid
+            // writable `DEVMODEW` with `dmSize` set.
             let ok = unsafe {
                 EnumDisplaySettingsExW(
                     PCWSTR(wide.as_ptr()),
@@ -1058,6 +1257,10 @@ pub mod win32_modes {
     }
 
     /// Picks the best EDID-advertised `DEVMODEW` matching `(target_w, target_h)` and closest `target_hz`.
+    ///
+    /// Only modes with at least 32 bpp and the exact target width and height are considered. An
+    /// exact refresh-rate match returns immediately; otherwise the mode with the smallest
+    /// absolute difference is returned, or `None` when no size matches.
     pub fn find_best_matching_devmode(
         device_name: &str,
         target_w: u32,
@@ -1075,6 +1278,8 @@ pub mod win32_modes {
                 dmSize: std::mem::size_of::<DEVMODEW>() as u16,
                 ..Default::default()
             };
+            // SAFETY: `wide` is a live NUL-terminated UTF-16 buffer and `dm` is a valid
+            // writable `DEVMODEW` with `dmSize` set.
             let ok = unsafe {
                 EnumDisplaySettingsExW(
                     PCWSTR(wide.as_ptr()),
@@ -1102,22 +1307,34 @@ pub mod win32_modes {
         best.map(|(dm, _)| dm)
     }
 
+    /// Probes whether `device_name` accepts `dm` using `ChangeDisplaySettingsExW` with `CDS_TEST`.
+    ///
+    /// Does not modify the current display mode. Returns `true` only for
+    /// `DISP_CHANGE_SUCCESSFUL`.
     pub fn test_devmode(device_name: &str, dm: &DEVMODEW) -> bool {
         let wide: Vec<u16> = device_name
             .encode_utf16()
             .chain(std::iter::once(0))
             .collect();
+        // SAFETY: `wide` is a live NUL-terminated UTF-16 buffer and `dm` is a valid `DEVMODEW`
+        // with `dmSize` set; `CDS_TEST` only validates the mode without changing display state.
         let status = unsafe {
             ChangeDisplaySettingsExW(PCWSTR(wide.as_ptr()), Some(dm), None, CDS_TEST, None)
         };
         status == DISP_CHANGE_SUCCESSFUL
     }
 
+    /// Applies `dm` to `device_name` with `ChangeDisplaySettingsExW` and `CDS_FULLSCREEN`.
+    ///
+    /// Returns `true` only for `DISP_CHANGE_SUCCESSFUL`; the caller is responsible for restoring
+    /// the previous mode later.
     pub fn apply_devmode(device_name: &str, dm: &DEVMODEW) -> bool {
         let wide: Vec<u16> = device_name
             .encode_utf16()
             .chain(std::iter::once(0))
             .collect();
+        // SAFETY: `wide` is a live NUL-terminated UTF-16 buffer and `dm` is a valid `DEVMODEW`
+        // with `dmSize` set; the call applies the mode to the named display.
         let status = unsafe {
             ChangeDisplaySettingsExW(PCWSTR(wide.as_ptr()), Some(dm), None, CDS_FULLSCREEN, None)
         };
@@ -1126,6 +1343,11 @@ pub mod win32_modes {
 
     /// Negotiates and applies `(target_w, target_h, target_hz)` on `device_name`.
     /// Returns `Some((applied_w, applied_h, applied_hz))` on success, or `None` if rejected by EDID.
+    ///
+    /// Returns the requested triple immediately when the display already runs that mode. First
+    /// tries the closest EDID-advertised mode for the target size, then a custom `DEVMODEW`
+    /// derived from the current mode with the requested size/refresh and 32 bpp. Each candidate
+    /// is probed with `CDS_TEST` before being applied.
     pub fn negotiate_and_apply_physical_mode(
         device_name: &str,
         target_w: u32,

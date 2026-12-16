@@ -1,10 +1,18 @@
 //! Dual-port UDP STUN responder.
 //!
 //! Two independent UDP sockets (default `:21117` and `:21118`) answer
-//! [`StunProbeMessage::BindingRequest`] with the reflexive `SocketAddr` observed by the server.
-//! Probing both ports from the *same* client socket is what lets
+//! [`prismadesk_proto::StunProbeMessage::BindingRequest`] with the reflexive `SocketAddr` observed
+//! by the server. Probing both ports from the *same* client socket is what lets
 //! [`prismadesk_net::probe_nat_and_reflexive_candidates`] classify `OpenInternet` / cone NAT /
 //! `Symmetric { port_stride }` without any third-party STUN service.
+//!
+//! The responder is stateless and unauthenticated: it keeps no per-client state, reuses a
+//! single receive buffer, and replies only to `BindingRequest` frames. Other
+//! [`prismadesk_proto::StunProbeMessage`] variants (peer-to-peer punch probes) and non-STUN
+//! datagrams are ignored so that a relay or peer probe reaching this port cannot elicit a
+//! response. Each socket is driven by its own [`crate::stun::run_stun_responder`] task and
+//! stops when the shutdown watch flips to `true` or its sender is dropped. Works on every
+//! platform supported by Tokio UDP sockets.
 
 use tokio::net::UdpSocket;
 use tokio::sync::watch;
@@ -14,21 +22,36 @@ use prismadesk_net::{decode_stun_datagram, encode_stun_datagram};
 use prismadesk_proto::StunProbeMessage;
 
 /// Maximum inbound STUN datagram size (a `BindingRequest` is ~60 bytes; stay generous).
+///
+/// The receive buffer is allocated once per responder task and reused for every datagram.
+/// Larger datagrams are truncated by `recv_from`; whatever prefix remains is decoded, and
+/// undecodable input is dropped like any other non-STUN datagram.
 const MAX_STUN_DATAGRAM: usize = 2048;
 
 /// Runs a STUN responder until `shutdown` flips to `true` (or the sender is dropped).
 ///
-/// Every `BindingRequest` is answered **immediately** (no allocation beyond the reply buffer) with
-/// `mapped_addr = <observed source address>` and `server_port = <port of this socket>`, which is
-/// what allows the client to compute the symmetric-NAT port stride between the two server ports.
+/// Every `BindingRequest` is answered **immediately** with a freshly encoded `BindingResponse`
+/// carrying `mapped_addr = <observed source address>` and `server_port = <port of this socket>`,
+/// which is what allows the client to compute the symmetric-NAT port stride between the two
+/// server ports.
+/// The `transaction_id` is echoed unchanged so the client can correlate the reply with its probe.
+///
+/// Malformed datagrams, decode failures and non-[`StunProbeMessage::BindingRequest`] probes are
+/// logged at debug level and dropped; socket I/O errors are logged and the loop continues.
+///
+/// `server_port` must be the port this socket is actually bound to (normally
+/// `socket.local_addr()?.port()`) because it is reported verbatim to the client.
 pub async fn run_stun_responder(
     socket: UdpSocket,
     server_port: u16,
     mut shutdown: watch::Receiver<bool>,
 ) {
+    // Single reusable receive buffer: the responder keeps no per-client state between datagrams.
     let mut buf = vec![0u8; MAX_STUN_DATAGRAM];
     loop {
         tokio::select! {
+            // `changed()` errors once the sender is dropped, which is treated as a shutdown signal
+            // too.
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
                     debug!(server_port, "STUN responder shutting down");

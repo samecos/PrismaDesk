@@ -1,4 +1,15 @@
-//! PrismaDesk Windows Host CLI & Session 0 Service entry point.
+//! PrismaDesk Windows host CLI and Session 0 service entry point.
+//!
+//! This binary is the standalone `prismadesk-host` process. It parses command-line arguments with
+//! `clap`, optionally loads a JSON [`HostConfig`] from `--config-json`, applies the CLI values on
+//! top, and runs [`HostRuntime::run`] until the host exits.
+//!
+//! CLI precedence: non-optional flags (including those with clap defaults) always overwrite the
+//! value from the JSON file; `--cluster-key` and `--password` only overwrite when they are passed.
+//! Logging uses `tracing` with the `RUST_LOG` filter when set and falls back to `info`.
+//!
+//! Passing `--service-mode` is intended for a Windows Session 0 service wrapper, which lets the
+//! host keep streaming and accept SAS input before any interactive user logs on.
 
 use std::path::PathBuf;
 
@@ -12,18 +23,22 @@ use prismadesk_proto::{
 use tracing::info;
 use tracing_subscriber::EnvFilter;
 
+/// Encode quality profile selectable on the command line with `--quality`.
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum CliQuality {
-    /// True bit-exact NVENC Hardware Lossless (constQP=0, YUV 4:4:4) for LAN
+    /// NVENC hardware lossless (lossless tuning, `constQP=0`, YUV 4:4:4) for LAN links.
     Lossless,
-    /// Ultra-low-latency YUV 4:4:4 (Blackwell RTX 5070 Ti AV1 4:4:4 / HEVC 4:4:4 / Dual-NV12)
+    /// Ultra-low-latency YUV 4:4:4 (AV1 4:4:4, HEVC 4:4:4 or Dual-NV12 depending on GPU and
+    /// client capabilities).
     #[value(name = "444")]
     Visual444,
-    /// Bandwidth-adaptive WAN mode
+    /// Bandwidth-adaptive WAN mode, which may use 4:2:0 chroma (for example AV1 4:2:0).
     Adaptive,
 }
 
+/// Maps the CLI `--quality` value to the wire-protocol encode quality mode.
 impl From<CliQuality> for EncodeQualityMode {
+    /// Converts `q` into its corresponding [`EncodeQualityMode`].
     fn from(q: CliQuality) -> Self {
         match q {
             CliQuality::Lossless => EncodeQualityMode::HardwareLossless,
@@ -33,6 +48,10 @@ impl From<CliQuality> for EncodeQualityMode {
     }
 }
 
+/// Command-line arguments for the standalone `prismadesk-host` process.
+///
+/// Each field is also clap help text; the defaults mirror `prismadesk-serverd`'s well-known
+/// port layout so a local server on loopback works without extra flags.
 #[derive(Debug, Parser)]
 #[command(
     name = "prismadesk-host",
@@ -93,8 +112,16 @@ struct CliArgs {
     require_hardware_encoder: bool,
 }
 
+/// Initializes logging, merges CLI arguments into the host configuration, and runs the host until
+/// exit.
+///
+/// # Errors
+///
+/// Returns an error when `--config-json` cannot be read or parsed as [`HostConfig`], or when
+/// [`HostRuntime::run`] exits with an error.
 #[tokio::main]
 async fn main() -> Result<()> {
+    // Honour RUST_LOG when set; otherwise default to the info level.
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
@@ -103,6 +130,8 @@ async fn main() -> Result<()> {
 
     let args = CliArgs::parse();
 
+    // Load the JSON config first when requested; the CLI values below are applied afterwards, so
+    // non-optional flags (including those with clap defaults) override the file.
     let mut config = if let Some(path) = &args.config_json {
         let raw = std::fs::read_to_string(path)
             .with_context(|| format!("failed to read host config file {}", path.display()))?;
@@ -117,6 +146,7 @@ async fn main() -> Result<()> {
     config.stun_secondary = args.stun_secondary;
     config.device_id = args.device_id;
     config.device_name = args.device_name;
+    // Optional flags only override the file when the user actually passed them.
     if args.cluster_key.is_some() {
         config.cluster_key = args.cluster_key;
     }

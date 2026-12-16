@@ -1,3 +1,23 @@
+//! Multi-track video shard reassembly, FEC recovery and per-track sink management.
+//!
+//! [`MultiTrackVideoDemuxer`] turns decrypted `VideoShardHeader` and payload pairs from the
+//! multiplexed UDP stream into complete [`AssembledVideoFrame`] values, one stream per display or
+//! Seamless RemoteApp window track (`track_id`). Each track owns a `FecFrameAssembler`
+//! (GF(2^8) Cauchy Reed-Solomon) that rebuilds frames from data and parity shards, and keeps
+//! per-substream state so it can emit Selective NACK and Reference Frame Invalidation (RFI)
+//! feedback when shards are missing or late.
+//!
+//! Substream layout: `substream_id == 0` is the primary bitstream (Native 4:4:4, 4:2:0 or the
+//! primary NV12 stream of Dual-NV12); `substream_id == 1` is the auxiliary chroma stream of
+//! Dual-NV12, where each 2x2 block is split across the two substreams and both halves are paired
+//! by `frame_id` before a frame is emitted; `substream_id == 2` carries a lossless dirty-tile
+//! patch. `capture_pts_us` is the Host capture timestamp in microseconds and the shared A/V sync
+//! base.
+//!
+//! The demuxer is synchronous and owns no threads: the caller feeds shards with
+//! [`MultiTrackVideoDemuxer::push_shard`], drives timer-based feedback with
+//! [`MultiTrackVideoDemuxer::poll_timeouts`], and supplies monotonic `Instant` values.
+
 use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
 
@@ -7,10 +27,19 @@ use prismadesk_proto::{
     ChromaFormat, VideoCodec, VideoFeedback, VideoShardHeader, VideoTrackConfig,
 };
 
-/// Maximum concurrent video tracks accepted from a Host (protects client memory against track-flooding).
+/// Maximum number of concurrent video tracks accepted from a Host.
+///
+/// Guards client memory against track flooding. [`MultiTrackVideoDemuxer::configure_track`]
+/// silently ignores configurations for a new track beyond this limit, and
+/// [`MultiTrackVideoDemuxer::push_shard`] returns `NetError::Protocol` for shards of a new
+/// track beyond it. Tracks that are already registered remain usable at the limit.
 pub const MAX_VIDEO_TRACKS: usize = 32;
 
 /// Encodes `(VideoCodec, ChromaFormat)` into the 16-bit wire `format_tag`.
+///
+/// The high nibble holds the codec (`0 = HEVC`, `1 = AV1`, `2 = H264`) and the low nibble the
+/// chroma format (`0 = Yuv444Native`, `1 = Yuv444DualNv12`, `2 = Yuv420`,
+/// `3 = LosslessDirtyTile`).
 pub fn encode_format_tag(codec: VideoCodec, chroma: ChromaFormat) -> u16 {
     let c: u16 = match codec {
         VideoCodec::Hevc => 0,
@@ -27,6 +56,9 @@ pub fn encode_format_tag(codec: VideoCodec, chroma: ChromaFormat) -> u16 {
 }
 
 /// Decodes `(VideoCodec, ChromaFormat)` from the 16-bit wire `format_tag`.
+///
+/// Uses the nibble layout written by [`encode_format_tag`]. Unknown codec nibbles decode as
+/// `VideoCodec::H264` and unknown chroma nibbles as `ChromaFormat::LosslessDirtyTile`.
 pub fn decode_format_tag(format_tag: u16) -> (VideoCodec, ChromaFormat) {
     let codec = match (format_tag >> 4) & 0x0F {
         0 => VideoCodec::Hevc,
@@ -43,101 +75,169 @@ pub fn decode_format_tag(format_tag: u16) -> (VideoCodec, ChromaFormat) {
 }
 
 /// Complete video frame ready for zero-copy native hardware decoding (VideoToolbox / D3D11VA / MediaCodec).
+///
+/// A frame is produced once its substream(s) are assembled (and, for Dual-NV12, both halves are
+/// paired). Bitstream payloads are cheap `Bytes` handles shared with the assembler. For a
+/// dirty-tile patch, `primary_bitstream` is empty and `dirty_tile_payload` holds the patch.
 #[derive(Debug, Clone)]
 pub struct AssembledVideoFrame {
+    /// Host-assigned track identifier (one per display or Seamless window).
     pub track_id: u16,
+    /// Frame counter within the track; used to pair Dual-NV12 substreams.
     pub frame_id: u32,
+    /// Bitstream codec of the frame.
     pub codec: VideoCodec,
+    /// Chroma format of the frame; `Yuv444DualNv12` frames carry `aux_chroma_bitstream`.
     pub chroma: ChromaFormat,
+    /// Frame width in pixels from the track configuration, or 1920 when unconfigured.
     pub width: u32,
+    /// Frame height in pixels from the track configuration, or 1080 when unconfigured.
     pub height: u32,
+    /// True when any contributing substream was flagged as a keyframe.
     pub is_keyframe: bool,
+    /// True when any contributing substream carried the intra-refresh flag.
     pub is_intra_refresh: bool,
     /// Primary bitstream (`substream_id == 0`): HEVC 4:4:4 / AV1 4:4:4 / NV12 primary stream.
+    /// Empty for dirty-tile patch frames.
     pub primary_bitstream: Bytes,
     /// Auxiliary chroma bitstream (`substream_id == 1`) paired by `frame_id` for Dual-NV12 4:4:4 GPU reconstruction.
     pub aux_chroma_bitstream: Option<Bytes>,
     /// Optional lossless dirty-tile patch (`substream_id == 2`).
     pub dirty_tile_payload: Option<Bytes>,
+    /// Host-reported encode latency in microseconds (maximum of the paired substreams).
     pub host_encode_us: u32,
+    /// Estimated network transit time in microseconds (maximum of the paired substreams).
     pub network_transit_us: u32,
-    /// Shared host monotonic capture presentation timestamp in microseconds (locked to `AudioPacket.capture_pts_us`).
+    /// Shared host monotonic capture presentation timestamp in microseconds (A/V sync base, same
+    /// clock as audio capture timestamps). For Dual-NV12 the primary substream value wins when
+    /// non-zero, otherwise the auxiliary value is used.
     pub capture_pts_us: u64,
+    /// True when FEC parity was required to recover this frame (or either Dual-NV12 substream).
     pub fec_recovered: bool,
 }
 
-/// Result of pushing a single UDP video shard into `MultiTrackVideoDemuxer`.
+/// Result of pushing a single UDP video shard into [`MultiTrackVideoDemuxer`].
 #[derive(Debug, Default)]
 pub struct VideoPipelineOutput {
+    /// Frames completed while processing this shard, in completion order.
     pub frames: Vec<AssembledVideoFrame>,
+    /// Feedback packets generated while processing this shard (gap detection and proactive
+    /// NACK/RFI), to be sent back to the Host.
     pub feedback: Vec<VideoFeedback>,
 }
 
-/// Aggregated video pipeline statistics across all active display & seamless tracks.
+/// Aggregated video pipeline statistics across all active display and Seamless tracks.
 #[derive(Debug, Clone, Default)]
 pub struct VideoTelemetrySnapshot {
+    /// Cumulative number of frames emitted since the demuxer was created.
     pub frames_delivered: u64,
+    /// Cumulative number of emitted frames that required FEC parity recovery.
     pub fec_recovered_frames: u64,
+    /// Cumulative number of Selective NACK feedback packets emitted.
     pub nacks_sent: u64,
+    /// Cumulative number of InvalidateReferenceFrame feedback packets emitted.
     pub rfi_sent: u64,
+    /// Number of frames recorded in the last one-second window at snapshot time.
     pub fps: f32,
+    /// Approximate throughput of recorded frames over the last second, in megabits per second.
     pub bitrate_mbps: f32,
+    /// Codec of the most recently delivered frame, if any.
     pub last_codec: Option<VideoCodec>,
+    /// Chroma format of the most recently delivered frame, if any.
     pub last_chroma: Option<ChromaFormat>,
+    /// Host encode latency in microseconds of the most recently delivered frame.
     pub last_host_encode_us: u32,
+    /// Estimated network transit time in microseconds of the most recently delivered frame.
     pub last_network_transit_us: u32,
 }
 
+/// Tracking metadata accumulated from the shards of one `(substream_id, frame_id)` while it is in
+/// flight; the base for timeout-driven NACK and RFI decisions.
 #[derive(Debug)]
 struct SubstreamMeta {
+    /// Local monotonic time the first shard of the substream arrived.
     first_seen: Instant,
+    /// Total data shards announced by the first shard (`frame_data_shards`).
     data_shards: u16,
+    /// Number of data shards observed so far (saturating).
     seen_data_count: u16,
+    /// Whether at least one parity shard was observed.
     seen_parity: bool,
+    /// Keyframe flag from the first shard.
     is_keyframe: bool,
+    /// Intra-refresh flag from the first shard.
     is_intra_refresh: bool,
+    /// Host encode latency from the first shard, in microseconds.
     host_encode_us: u32,
+    /// Estimated transit time from the first shard, in microseconds.
     network_transit_us: u32,
+    /// Wire format tag from the first shard.
     format_tag: u16,
+    /// Capture timestamp in microseconds, backfilled if the first shard reported zero.
     capture_pts_us: u64,
+    /// Guards so at most one Selective NACK is emitted for this substream.
     nack_sent: bool,
+    /// Guards so at most one RFI is emitted for this substream.
     rfi_sent: bool,
+    /// Set once the FEC assembler has returned the completed bitstream.
     completed: bool,
 }
 
+/// A fully assembled substream waiting for its Dual-NV12 companion or for direct frame emission.
 #[derive(Debug)]
 struct CompletedSubstream {
+    /// Assembled bitstream bytes.
     bitstream: Bytes,
+    /// Whether the substream was flagged as a keyframe.
     is_keyframe: bool,
+    /// Whether the substream carried the intra-refresh flag.
     is_intra_refresh: bool,
+    /// Host encode latency in microseconds from the first shard.
     host_encode_us: u32,
+    /// Minimum transit estimate seen for this substream, in microseconds.
     network_transit_us: u32,
+    /// Wire format tag from the first shard.
     format_tag: u16,
+    /// Capture timestamp in microseconds.
     capture_pts_us: u64,
+    /// Whether parity shards were needed to complete the substream.
     fec_recovered: bool,
 }
 
+/// Partial Dual-NV12 frame whose substreams complete independently and are emitted together once
+/// both halves are present.
 #[derive(Debug)]
 struct PendingDualPair {
+    /// Local monotonic time the first half was staged; drives the pairing timeout.
     created_at: Instant,
+    /// Completed substream 0 (primary), if it has arrived.
     primary: Option<CompletedSubstream>,
+    /// Completed substream 1 (auxiliary chroma), if it has arrived.
     aux: Option<CompletedSubstream>,
 }
 
+/// Per-track demuxing state: configuration, FEC assembler, in-flight tracking and frame ordering.
 struct TrackPipelineState {
+    /// Host-assigned track identifier.
     track_id: u16,
+    /// Latest `VideoTrackConfig` received for the track, if any.
     config: Option<VideoTrackConfig>,
+    /// Cauchy Reed-Solomon FEC frame assembler for this track (tracks up to 48 frames).
     assembler: FecFrameAssembler,
-    /// Per `(substream_id, frame_id)` tracking for NACK & Reference Frame Invalidation.
+    /// Per `(substream_id, frame_id)` tracking for NACK and Reference Frame Invalidation.
     in_flight: BTreeMap<(u8, u32), SubstreamMeta>,
     /// Paired `frame_id` staging map for `ChromaFormat::Yuv444DualNv12` synchronized dual hardware decode.
     dual_pending: BTreeMap<u32, PendingDualPair>,
+    /// Highest `frame_id` observed on any substream, used to detect skipped frames.
     highest_seen_frame_id: Option<u32>,
+    /// Highest delivered frame id, reported as `last_good_frame_id` in RFI feedback.
     last_good_frame_id: u32,
+    /// Whether `last_good_frame_id` is meaningful (set after the first delivered frame).
     has_good_frame: bool,
 }
 
 impl TrackPipelineState {
+    /// Creates empty pipeline state for `track_id` with no configuration and no good frame yet.
     fn new(track_id: u16) -> Self {
         Self {
             track_id,
@@ -151,6 +251,7 @@ impl TrackPipelineState {
         }
     }
 
+    /// Returns `(width, height)` from the track configuration, or `1920x1080` when unconfigured.
     fn dimensions(&self) -> (u32, u32) {
         self.config
             .as_ref()
@@ -158,6 +259,11 @@ impl TrackPipelineState {
             .unwrap_or((1920, 1080))
     }
 
+    /// Resolves the frame codec and chroma format, preferring the per-frame `format_tag`.
+    ///
+    /// When both tag nibbles are in range the tag is decoded and `substream_id == 1` is forced to
+    /// `ChromaFormat::Yuv444DualNv12`; otherwise the configured track format is used if present,
+    /// and as a last resort the tag is decoded tolerantly with the same substream override.
     fn resolve_codec_chroma(&self, format_tag: u16, substream_id: u8) -> (VideoCodec, ChromaFormat) {
         let codec_nibble = (format_tag >> 4) & 0x0F;
         let chroma_nibble = format_tag & 0x0F;
@@ -180,12 +286,18 @@ impl TrackPipelineState {
         (codec, chroma)
     }
 
+    /// Returns true when the frame belongs to a Dual-NV12 pair (resolved chroma is Dual-NV12 or
+    /// the shard is substream 1).
     fn is_dual_nv12(&self, format_tag: u16, substream_id: u8) -> bool {
         let (_, chroma) = self.resolve_codec_chroma(format_tag, substream_id);
         chroma == ChromaFormat::Yuv444DualNv12 || substream_id == 1
     }
 }
 
+/// Builds the substream-appropriate Selective NACK feedback.
+///
+/// Substream 0 uses `VideoFeedback::SelectiveNack`; any other substream uses
+/// `VideoFeedback::SelectiveNackSubstream`.
 #[inline]
 fn build_selective_nack(
     track_id: u16,
@@ -210,20 +322,37 @@ fn build_selective_nack(
 }
 
 /// Multi-track video stream demuxer and FEC frame assembler manager.
-/// Simultaneously manages multiple physical/virtual display tracks and Seamless RemoteApp window tracks.
+///
+/// Simultaneously manages up to [`MAX_VIDEO_TRACKS`] physical/virtual display tracks and Seamless
+/// RemoteApp window tracks. Tracks are independent: each has its own FEC assembler, dual-substream
+/// pairing state and frame ordering. Frames may complete out of order across or within tracks;
+/// consumers should order by `frame_id` where it matters.
 pub struct MultiTrackVideoDemuxer {
+    /// Registered tracks keyed by `track_id`.
     tracks: BTreeMap<u16, TrackPipelineState>,
+    /// Elapsed time before an incomplete substream triggers a Selective NACK.
     nack_timeout: Duration,
+    /// Elapsed time before an incomplete substream is abandoned with an RFI.
     rfi_timeout: Duration,
+    /// Maximum time to wait for both halves of a Dual-NV12 frame.
     dual_pair_timeout: Duration,
+    /// Cumulative count of emitted frames.
     frames_delivered: u64,
+    /// Cumulative count of emitted frames that needed FEC recovery.
     fec_recovered_frames: u64,
+    /// Cumulative count of Selective NACK packets emitted.
     nacks_sent: u64,
+    /// Cumulative count of InvalidateReferenceFrame packets emitted.
     rfi_sent: u64,
+    /// Codec of the last emitted frame, if any.
     last_codec: Option<VideoCodec>,
+    /// Chroma format of the last emitted frame, if any.
     last_chroma: Option<ChromaFormat>,
+    /// Host encode latency of the last emitted frame, in microseconds.
     last_host_encode_us: u32,
+    /// Network transit estimate of the last emitted frame, in microseconds.
     last_network_transit_us: u32,
+    /// Timestamped byte counts of the last second, used for fps and bitrate telemetry.
     recent_frames: VecDeque<(Instant, usize)>,
 }
 
@@ -234,6 +363,8 @@ impl Default for MultiTrackVideoDemuxer {
 }
 
 impl MultiTrackVideoDemuxer {
+    /// Creates an empty demuxer with default timeouts: 12 ms to NACK, 45 ms to abandon with an
+    /// RFI, and 250 ms to pair a Dual-NV12 frame.
     pub fn new() -> Self {
         Self {
             tracks: BTreeMap::new(),
@@ -255,6 +386,9 @@ impl MultiTrackVideoDemuxer {
         }
     }
 
+    /// Creates an empty demuxer with custom NACK and RFI timeouts.
+    ///
+    /// The Dual-NV12 pairing timeout keeps the default 250 ms from [`Self::new`].
     pub fn with_timeouts(nack_timeout: Duration, rfi_timeout: Duration) -> Self {
         Self {
             nack_timeout,
@@ -263,6 +397,12 @@ impl MultiTrackVideoDemuxer {
         }
     }
 
+    /// Registers or updates a track configuration.
+    ///
+    /// Ignored when the track does not exist yet and [`MAX_VIDEO_TRACKS`] tracks are already
+    /// registered. Existing pipeline state is kept when reconfiguring a track; the new config
+    /// supplies dimensions and acts as the fallback codec/chroma when a shard `format_tag` is
+    /// not in range.
     pub fn configure_track(&mut self, config: VideoTrackConfig) {
         if !self.tracks.contains_key(&config.track_id) && self.tracks.len() >= MAX_VIDEO_TRACKS {
             return;
@@ -274,20 +414,43 @@ impl MultiTrackVideoDemuxer {
         state.config = Some(config);
     }
 
+    /// Removes a track and drops all of its in-flight reassembly and pairing state.
+    ///
+    /// No feedback is generated for dropped frames; removing an unknown `track_id` is a no-op.
     pub fn remove_track(&mut self, track_id: u16) {
         self.tracks.remove(&track_id);
     }
 
+    /// Returns the `track_id` values of all registered tracks, in ascending order.
     pub fn active_track_ids(&self) -> Vec<u16> {
         self.tracks.keys().copied().collect()
     }
 
+    /// Returns a clone of the track configuration, if the track exists and was configured.
     pub fn track_config(&self, track_id: u16) -> Option<VideoTrackConfig> {
         self.tracks.get(&track_id).and_then(|t| t.config.clone())
     }
 
-    /// Processes a decrypted `VideoShardHeader` + shard payload and outputs any completed frames
-    /// and/or immediate `SelectiveNack` / `SelectiveNackSubstream` / `InvalidateReferenceFrame` feedback packets.
+    /// Processes a decrypted `VideoShardHeader` and shard payload and returns completed frames
+    /// and immediate feedback.
+    ///
+    /// `wire_timestamp_us` is the Host send timestamp and `now_us` the local receive timestamp,
+    /// both wrapping 32-bit microsecond counters; their wrapping difference estimates
+    /// `network_transit_us`. Internal timeouts start from the first shard of a substream.
+    /// A shard may complete a substream without emitting a frame yet (Dual-NV12 waits for the
+    /// companion substream), or emit a single-stream, dirty-tile or paired Dual-NV12 frame.
+    ///
+    /// When a newer `frame_id` arrives, earlier incomplete substreams on the same track can
+    /// produce an immediate RFI (gap of 3 or more frames, once per substream) or a Selective NACK
+    /// (gap below 3, once per substream). A newer first shard that is more than 2 frames ahead of
+    /// `last_good_frame_id`, is not a keyframe, and has no tracked substream for the next
+    /// expected frame also emits an immediate RFI for that skipped frame.
+    ///
+    /// # Errors
+    ///
+    /// Returns `NetError::Protocol` when a shard targets a new `track_id` while
+    /// [`MAX_VIDEO_TRACKS`] tracks are already registered, and propagates errors from the FEC
+    /// assembler (malformed shard layout or failed erasure recovery).
     pub fn push_shard(
         &mut self,
         wire_timestamp_us: u32,
@@ -303,6 +466,8 @@ impl MultiTrackVideoDemuxer {
         }
 
         let now = Instant::now();
+        // Both timestamps are wrapping 32-bit microsecond counters; wrapping_sub tolerates
+        // rollover.
         let network_transit_us = now_us.wrapping_sub(wire_timestamp_us);
         let payload_len = payload.len();
         let mut out = VideoPipelineOutput::default();
@@ -420,6 +585,8 @@ impl MultiTrackVideoDemuxer {
                 fec_recovered,
             ) = if let Some(m) = meta_done {
                 m.completed = true;
+                // Counted as FEC-recovered only when parity arrived and at least one data shard was
+                // missing.
                 let recovered = m.seen_parity && m.seen_data_count < m.data_shards;
                 (
                     m.is_keyframe,
@@ -564,6 +731,8 @@ impl MultiTrackVideoDemuxer {
                 self.last_chroma = Some(frame.chroma);
                 self.last_host_encode_us = frame.host_encode_us;
                 self.last_network_transit_us = frame.network_transit_us;
+                // Charge at least the triggering shard payload so tiny frames never record zero
+                // bytes.
                 self.record_recent_frame(now, frame_bytes.max(payload_len));
 
                 out.frames.push(frame);
@@ -573,8 +742,16 @@ impl MultiTrackVideoDemuxer {
         Ok(out)
     }
 
-    /// Periodic timer tick (e.g. every 5-10ms) that emits `SelectiveNack` / `SelectiveNackSubstream`
-    /// for stalled frames and `InvalidateReferenceFrame` when a frame cannot be recovered in time.
+    /// Advances timeout-driven feedback and returns the packets to send to the Host.
+    ///
+    /// Call periodically (for example every 5-10 ms) with a monotonic `now`. For each track:
+    /// - incomplete substreams waiting at least the RFI timeout emit one
+    ///   `InvalidateReferenceFrame` and are removed from in-flight tracking;
+    /// - incomplete substreams waiting at least the NACK timeout emit one substream-appropriate
+    ///   Selective NACK with the missing data shard indices and stay tracked until completion or
+    ///   RFI expiry;
+    /// - Dual-NV12 pairs whose companion has not completed within the pairing timeout are dropped
+    ///   and emit one `InvalidateReferenceFrame`.
     pub fn poll_timeouts(&mut self, now: Instant) -> Vec<VideoFeedback> {
         let mut feedback = Vec::new();
 
@@ -628,6 +805,8 @@ impl MultiTrackVideoDemuxer {
         feedback
     }
 
+    /// Records a delivered frame for the one-second fps/bitrate window and prunes entries older
+    /// than one second.
     fn record_recent_frame(&mut self, now: Instant, bytes: usize) {
         self.recent_frames.push_back((now, bytes));
         let cutoff = now.checked_sub(Duration::from_secs(1)).unwrap_or(now);
@@ -640,6 +819,10 @@ impl MultiTrackVideoDemuxer {
         }
     }
 
+    /// Returns a statistics snapshot using `Instant::now()` as the window end.
+    ///
+    /// The cumulative counters are returned as-is; `fps` and `bitrate_mbps` cover only the
+    /// recorded frames from the last second.
     pub fn telemetry_snapshot(&self) -> VideoTelemetrySnapshot {
         let now = Instant::now();
         let cutoff = now.checked_sub(Duration::from_secs(1)).unwrap_or(now);

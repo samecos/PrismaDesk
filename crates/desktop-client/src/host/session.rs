@@ -4,6 +4,13 @@
 //! `Authenticate` first, the host answers `AuthResult`, then one `ConfigureVideoTrack` per
 //! active display; video travels as FEC-protected shards stamped with monotonic `capture_pts_us`;
 //! the peer pings once a second and reports losses through `VideoFeedback`.
+//!
+//! Entry point: `run`, spawned per accepted connection by `host::agent` or the cluster
+//! signaling loop. Each session runs a Tokio task for the control plane (this module), an egress
+//! task that serializes all datagrams onto the transport, and one dedicated OS thread
+//! (`prisma-media-<session_id>`) that owns the platform `HostBackend`. Only the newest
+//! authenticated session may capture physical displays (see `claim_display_ownership`); this loop
+//! is wire-compatible with `crates/host-win/src/session_runner.rs`.
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -35,7 +42,10 @@ use super::{HostEvent, HostSettings};
 const PEER_SILENCE_TIMEOUT: Duration = Duration::from_secs(15);
 /// A session that never authenticates is dropped.
 const AUTH_TIMEOUT: Duration = Duration::from_secs(25);
+/// Interval of the session loop's housekeeping tick: authentication timeout, backend-failure
+/// check and streaming-ownership check.
 const STREAM_CHECK_INTERVAL: Duration = Duration::from_millis(200);
+/// Capacity in shards of the outbound retransmit cache used to answer selective NACKs.
 const RETRANSMIT_CACHE_ENTRIES: usize = 2048;
 /// Consecutive capture / encode failures before the session is given up on.
 const MAX_MEDIA_FAILURES: u32 = 60;
@@ -87,23 +97,35 @@ pub enum DatagramSource {
 /// Factory for the platform backend; called once on the session's media thread.
 pub type BackendFactory = Arc<dyn Fn() -> Result<Box<dyn HostBackend>, String> + Send + Sync>;
 
+/// Construction parameters for one inbound session, passed to [`run`].
 pub struct SessionParams {
+    /// Wire session identifier; also keys the live-session registry and display ownership.
     pub session_id: u64,
     /// How the session arrived: `lan` or `cluster`.
     pub via: &'static str,
     /// Peer label until the peer authenticates.
     pub peer_hint: String,
+    /// Host settings snapshot for this session (password, quality, FPS, bitrate, FEC overhead).
     pub settings: Arc<HostSettings>,
+    /// Factory invoked once on the session's media thread to create the platform backend.
     pub backend: BackendFactory,
+    /// Unbounded sink for [`HostEvent`]s reported to the host status by the agent's event pump.
     pub events: mpsc::UnboundedSender<HostEvent>,
 }
 
+/// Backend identity and topology captured once at media-thread startup.
 struct BackendInfo {
+    /// Value of `HostBackend::name`; forwarded as `AuthResult.host_gpu_name`.
     name: String,
+    /// Initial display topology, sent in `AuthResult` and updated by virtual-display commands.
     topology: DisplayTopology,
+    /// Whether the backend advertises `ReconcileClientDisplays` support.
     supports_display_reconciliation: bool,
 }
 
+/// Reply of a virtual-display command run on the media thread: the new topology, optional
+/// `(active, curtain_monitors, physical_input_blocked, local_speakers_muted)` privacy status, and
+/// optional display-mapping report.
 type VirtualDisplayOutcome = Result<
     (
         DisplayTopology,
@@ -113,7 +135,13 @@ type VirtualDisplayOutcome = Result<
     String,
 >;
 
+/// Commands sent from the control-plane loop to the session's media thread.
+///
+/// Delivered over a `std::sync::mpsc` channel; commands that need a result carry a `oneshot`
+/// sender that the media thread answers after calling the backend.
 enum MediaCmd {
+    /// Creates or reconfigures the encoder for `display_id` with the peer capabilities and
+    /// requested quality / FPS / bitrate; replies with the negotiated [`TrackProfile`] or an error.
     Configure {
         display_id: u32,
         caps: ClientCaps,
@@ -122,62 +150,94 @@ enum MediaCmd {
         max_bitrate_kbps: u32,
         reply: oneshot::Sender<Result<TrackProfile, String>>,
     },
+    /// Closes the encoder and capture resources of `display_id`.
     Close {
         display_id: u32,
     },
+    /// Starts or stops capture; `on` toggles streaming, `tracks` lists `(track_id, display_id)`
+    /// pairs, and `fps` sets the capture period (clamped to `15..=360`).
     SetStreaming {
         on: bool,
         /// `(track_id, display_id)` of every active track.
         tracks: Vec<(u16, u32)>,
         fps: u16,
     },
+    /// Reports a lost frame so the encoder stops referencing `damaged_frame_id`;
+    /// `last_good_frame_id` is the newest confirmed frame.
     Invalidate {
         display_id: u32,
         damaged_frame_id: u32,
         last_good_frame_id: u32,
     },
+    /// Makes the next encoded frame of `display_id` a keyframe.
     ForceKeyframe {
         display_id: u32,
     },
+    /// Injects a batch of remote input events.
     Input(Vec<InputEvent>),
+    /// Executes an OS power / SAS command.
     Power(HostPowerCommand),
+    /// Applies a virtual-display / privacy-mode command and replies with the outcome.
     VirtualDisplay {
         cmd: VirtualDisplayCommand,
         reply: oneshot::Sender<VirtualDisplayOutcome>,
     },
+    /// Writes a clipboard payload to the local host clipboard.
     SetClipboard(ClipboardPayload),
+    /// Reads the local host clipboard in `format`; any payload is sent as
+    /// `ControlMessage::Clipboard`.
     RequestClipboard {
         format: ClipboardFormatKind,
     },
+    /// Configures or toggles host audio loopback capture.
     AudioConfig {
         enabled: bool,
         codec: AudioCodec,
         sample_rate_hz: u32,
         channels: u8,
     },
+    /// Stops the media loop and drops the backend.
     Shutdown,
 }
 
+/// Mutable control-plane state owned by the session loop.
 struct CtlState {
+    /// Whether the peer has passed `Authenticate`; gates messages that require an authenticated
+    /// session.
     authenticated: bool,
+    /// Currently requested view mode; starts as full desktop with an empty display list (all
+    /// non-sandbox displays).
     view_mode: SessionViewMode,
+    /// Latest known host display topology.
     topology: DisplayTopology,
     /// `Some` distinguishes a reconciled empty selection from the legacy "all displays" default.
     mapped_display_ids: Option<Vec<u32>>,
+    /// Latest decoder capabilities reported by the peer; starts at [`ClientCaps::default`].
     caps: ClientCaps,
     /// `track_id -> display_id`.
     tracks: BTreeMap<u16, u32>,
+    /// Whether `MediaCmd::SetStreaming { on: true, .. }` is currently in effect.
     streaming: bool,
 }
 
+/// Outcome of one inbound wait in the session loop.
 enum Recv {
+    /// A decoded media / control event.
     Event(InboundMediaEvent),
+    /// A datagram was consumed without producing an event.
     Idle,
+    /// The direct-LAN router dropped the session's feed.
     Closed,
+    /// The transport returned an error while receiving or decoding.
     Failed(NetError),
 }
 
 /// Runs one session to completion and reports the outcome through `params.events`.
+///
+/// Sends `HostEvent::SessionStarted` before entering `run_inner`, then
+/// `HostEvent::SessionEnded` with reason `"closed"` when the inner loop returns `Ok(())` or the
+/// error string otherwise. Errors are logged and reported through the event; this function never
+/// returns them.
 pub async fn run(
     params: SessionParams,
     transport: Arc<HybridSessionTransport>,
@@ -201,6 +261,16 @@ pub async fn run(
     });
 }
 
+/// Sets up the media thread, egress task and control state, runs the receive loop until it
+/// fails, times out or is preempted, then shuts the media thread down and unregisters the session.
+///
+/// Streaming starts only while the session is authenticated, has an active transport path, and
+/// either owns the physical displays (`STREAM_OWNER == session_id`) or no session owns them yet.
+///
+/// # Errors
+///
+/// Returns the reason string that ended the session (peer silence, auth timeout, preemption,
+/// backend failure, transport error, or an error from a control message).
 async fn run_inner(
     params: &SessionParams,
     transport: &Arc<HybridSessionTransport>,
@@ -366,6 +436,8 @@ async fn run_inner(
                 if preempted.load(Ordering::Acquire) {
                     break Err("superseded by a newer remote session".to_string());
                 }
+                // When no authenticated session owns the displays yet (`0`), any authenticated
+                // session with an active path may stream; once an owner is set, only it may.
                 let is_owner = STREAM_OWNER.load(Ordering::Acquire) == params.session_id;
                 let want = state.authenticated
                     && transport.active_path().is_some()
@@ -399,6 +471,7 @@ async fn run_inner(
                     Recv::Failed(err) => {
                         error_streak += 1;
                         debug!(session_id = params.session_id, "discarding inbound datagram: {err}");
+                        // Briefly back off so repeated malformed datagrams cannot spin the loop.
                         if error_streak > 200 {
                             break Err(format!("transport error: {err}"));
                         }
@@ -428,6 +501,21 @@ impl Drop for SessionGuard {
     }
 }
 
+/// Handles one [`InboundMediaEvent`] from the transport and updates control state.
+///
+/// Control messages requiring an authenticated session are dropped until `Authenticate` succeeds.
+/// Successful authentication claims display ownership and announces `AuthResult`, then syncs
+/// tracks; a rejected authentication sends `AuthResult` and fails the session after a short
+/// delay so the reply can leave. Video feedback either retransmits cached shards, forwards a
+/// keyframe / invalidation request to the media thread, or updates decoder capabilities and
+/// resyncs tracks. Virtual-display commands wait for the media thread reply, emit
+/// `DisplayTopologyChanged`, `DisplayMappingReport` and `PrivacyModeStatus` as applicable, and
+/// resync tracks. Non-control events are logged and ignored.
+///
+/// # Errors
+///
+/// Returns an error string when authentication is rejected or when syncing tracks fails (the
+/// media thread is gone, or a track configuration command returns an error).
 #[allow(clippy::too_many_arguments)]
 async fn handle_event(
     params: &SessionParams,
@@ -705,6 +793,8 @@ async fn handle_event(
     Ok(())
 }
 
+/// Announces `RemoveVideoTrack` for every tracked display and clears the track map when the
+/// media thread is no longer available to close encoders.
 fn remove_all_tracks_without_backend(
     state: &mut CtlState,
     ctl_tx: &mpsc::UnboundedSender<ControlMessage>,
@@ -716,8 +806,14 @@ fn remove_all_tracks_without_backend(
 }
 
 /// Resolves which `display_id`s should be streamed for `view_mode`.
-/// When `active_display_ids` is empty in `SessionViewMode::FullDesktop`, streams **all non-sandbox
-/// displays** simultaneously so multi-monitor clients immediately receive every screen.
+///
+/// For `SessionViewMode::FullDesktop`, listed `active_display_ids` are filtered against the
+/// known displays; when `active_display_ids` is empty, all non-sandbox displays are streamed
+/// simultaneously so multi-monitor clients immediately receive every screen, and if every display
+/// is a sandbox display the first display is used as the fallback. A non-empty list whose ids are
+/// all unknown yields an empty selection instead of falling back to every monitor.
+/// For `SessionViewMode::SeamlessApp`, only the primary display is selected (the first non-sandbox
+/// primary, else the first non-sandbox display, else the first display).
 pub fn select_wanted_displays(topology: &DisplayTopology, view_mode: &SessionViewMode) -> Vec<u32> {
     let primary = topology
         .displays
@@ -756,6 +852,16 @@ pub fn select_wanted_displays(topology: &DisplayTopology, view_mode: &SessionVie
 
 /// Brings the track set in line with the view mode and (re)configures every encoder, announcing
 /// each track to the peer. Called again whenever the peer's decoder capabilities or topology change.
+///
+/// Displays outside the wanted set (also filtered by `mapped_display_ids` when a reconciliation
+/// report exists) lose their track via `RemoveVideoTrack`; new displays get the next track id
+/// (`1`, or the highest current id plus one). Each wanted display is configured on the media
+/// thread and announced with `ConfigureVideoTrack` using the negotiated profile. If streaming is
+/// already on, `SetStreaming` is sent again so every track restarts on a keyframe.
+///
+/// # Errors
+///
+/// Returns an error string when the media channel is closed or a track configuration fails.
 async fn sync_tracks(
     state: &mut CtlState,
     settings: &HostSettings,
@@ -850,6 +956,20 @@ async fn sync_tracks(
     Ok(())
 }
 
+/// Owns the platform backend on the dedicated media thread and executes [`MediaCmd`]s.
+///
+/// Startup creates the backend through the factory and reports its [`BackendInfo`] through
+/// `init_tx` before serving commands. While streaming it wakes once per capture period (set by
+/// `SetStreaming`, clamped to `15..=360` fps), captures each track, packetizes frames into
+/// FEC-protected shards stamped with the shared monotonic `capture_pts_us` clock, records the
+/// shards in the retransmit cache, drains up to 16 audio packets (stamping zero PTS from the same
+/// clock), and polls host clipboard changes to emit `ClipboardOffer` plus `Clipboard`. While not
+/// streaming it wakes every 200 ms to process commands. Multiple tracks are polled with a
+/// zero timeout so an idle monitor cannot stall the others.
+///
+/// After [`MAX_MEDIA_FAILURES`] consecutive capture / encode failures the backend is marked failed,
+/// streaming stops and a rejected `AuthResult` is sent so the peer learns why the stream ended.
+/// The loop exits on `Shutdown` or when the command channel disconnects.
 #[allow(clippy::too_many_arguments)]
 fn media_loop(
     session_id: u64,
@@ -1097,7 +1217,10 @@ fn verify_password(expected: Option<&str>, proof: &[u8; 32], session_id: u64) ->
     ok_salted
 }
 
-/// `SHA256(password || session_id_be)`: the shared secret of a PSK direct-LAN session.
+/// Computes `SHA256(password || session_id_be)`: the shared secret of a PSK direct-LAN session.
+///
+/// The same digest is the session-bound password proof sent in `Authenticate` and matches
+/// `ClientSession::hash_password_proof` on the connecting side.
 pub fn direct_lan_psk(password: &str, session_id: u64) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(password.as_bytes());
@@ -1105,6 +1228,8 @@ pub fn direct_lan_psk(password: &str, session_id: u64) -> [u8; 32] {
     hasher.finalize().into()
 }
 
+/// Returns the current Unix time in microseconds, or `0` if the clock is earlier than the
+/// epoch.
 fn now_us() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

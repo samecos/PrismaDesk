@@ -1,9 +1,20 @@
 //! FFmpeg subprocess decoder: Annex-B H.264/HEVC or low-overhead AV1 OBU in, raw RGBA8 out.
 //!
-//! Decoding stays off the network callback: a writer thread feeds encoded frames to `ffmpeg`'s
-//! stdin and a reader thread turns its stdout into decoded pictures. Output is produced directly
-//! as `RGBA8` using full-chroma accurate `swscale` flags so 4:4:4 chroma precision is preserved
-//! and no main-thread `BGRA -> RGBA` swizzle is required.
+//! This is the fallback backend: on Windows it takes over when Media Foundation refuses the
+//! stream, on macOS when VideoToolbox fails, and on other targets it is the only backend. The
+//! decoder loop feeds encoded frames to the `ffmpeg` process's stdin while a detached reader
+//! thread turns its decoded stdout into raw `RGBA8` pictures.
+//!
+//! Input is validated per frame: H.264/HEVC chunks must start with an Annex-B start code, and
+//! AV1 chunks are sanitized to a valid low-overhead OBU stream (stripping trailing FEC zero
+//! padding) before being written. The process starts on the first keyframe, intra-refresh frame,
+//! or AV1 chunk with a sequence header, and restarts when codec, width or height changes.
+//! Decoded frames are published with monotonically increasing sequence numbers as `frame_id` and
+//! no capture timestamp (`0`); the subprocess offers no A/V timestamp passthrough.
+//!
+//! Decoding stays off the network callback: output is produced directly as `RGBA8` using
+//! full-chroma accurate `swscale` flags so 4:4:4 chroma precision is preserved and no main-thread
+//! `BGRA -> RGBA` swizzle is required.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -22,16 +33,32 @@ use crate::viewer::EncodedChunk;
 
 /// One running `ffmpeg` process: raw bitstream on stdin, raw RGBA8 frames on stdout.
 struct Running {
+    /// Running `ffmpeg` child process.
     child: Child,
+    /// Connected stdin pipe used to write encoded access units.
     stdin: ChildStdin,
+    /// Stream width in pixels the process was started for.
     width: u32,
+    /// Stream height in pixels the process was started for.
     height: u32,
+    /// Codec the process was started for.
     codec: VideoCodec,
 }
 
 impl Running {
     /// Starts FFmpeg on a keyframe and writes the sanitized frame twice so stream probing finishes
     /// immediately even when the remote desktop is static.
+    ///
+    /// The process reads the raw codec demuxer from stdin (`hevc`, `av1` or `h264`), decodes with
+    /// low-delay flags, scales to `width x height` `RGBA8` with accurate full-chroma `swscale`
+    /// flags and writes raw frames to stdout. A detached reader thread publishes each complete
+    /// frame to `slot` with `capture_pts_us` 0. If the initial duplicated write fails the child is
+    /// killed and reaped before the I/O error is returned.
+    ///
+    /// # Errors
+    ///
+    /// Returns the OS or pipe error when the process cannot be spawned, its standard pipes cannot
+    /// be taken, the reader thread cannot be created, or the duplicated probe write fails.
     fn spawn(
         ffmpeg: &Path,
         first: &EncodedChunk,
@@ -135,6 +162,7 @@ impl Running {
                         );
                         first_out = false;
                     }
+                    // Raw `rawvideo` output has no timestamps; number pictures monotonically.
                     seq = seq.wrapping_add(1);
                     slot.record_decode_us(read_started.elapsed().as_micros() as u32);
                     slot.publish_color32_with_meta(track_id, seq, 0, width, height, pixels);
@@ -150,10 +178,12 @@ impl Running {
         })
     }
 
+    /// Returns `true` when `chunk` belongs to the same codec and frame size as this process.
     fn matches(&self, chunk: &EncodedChunk) -> bool {
         same_stream(self.width, self.height, self.codec, chunk)
     }
 
+    /// Closes `ffmpeg` stdin and waits up to 300 ms for a clean exit before killing and reaping.
     fn shutdown(mut self) {
         drop(self.stdin);
         let deadline = Instant::now() + Duration::from_millis(300);
@@ -173,14 +203,28 @@ impl Running {
 
 /// One FFmpeg decoding session: the process plus what it was started for.
 struct Session {
+    /// Path to the `ffmpeg` executable.
     ffmpeg: PathBuf,
+    /// Shared frame slot decoded pictures are published to.
     slot: Arc<FrameSlot>,
+    /// Currently running decoder process, if any.
     running: Option<Running>,
+    /// Reusable buffer for sanitized AV1 OBU access units.
     av1_scratch: Vec<u8>,
 }
 
 impl Session {
-    /// Feeds one encoded frame. Returns false when FFmpeg cannot be started at all.
+    /// Feeds one encoded frame, starting or restarting the FFmpeg process as needed.
+    ///
+    /// AV1 frames are sanitized into `av1_scratch`; H.264/HEVC frames must start with an Annex-B
+    /// start code. Invalid frames are skipped with a warning. When the stream's codec, width or
+    /// height no longer matches the running process, the old process is shut down first. A new
+    /// process starts only on a keyframe, an intra-refresh frame, or an AV1 chunk containing a
+    /// sequence header; a broken stdin pipe tears the process down and waits for the next
+    /// startable frame.
+    ///
+    /// Returns `false` only when the FFmpeg process could not be spawned, after storing the error
+    /// in the slot; non-fatal skips and normal frames return `true`.
     fn feed(&mut self, chunk: EncodedChunk) -> bool {
         let payload: &[u8] = if chunk.codec == VideoCodec::Av1 {
             if !av1::sanitize_stream_for_ffmpeg(&chunk.bitstream, &mut self.av1_scratch) {
@@ -202,12 +246,14 @@ impl Session {
             &chunk.bitstream
         };
 
+        // A codec or frame-size change needs a fresh FFmpeg process with new input/output types.
         if self.running.as_ref().is_some_and(|r| !r.matches(&chunk))
             && let Some(previous) = self.running.take()
         {
             previous.shutdown();
         }
 
+        // Without a running process only an independently decodable frame can start one.
         let Some(decoder) = self.running.as_mut() else {
             let can_start = chunk.is_keyframe
                 || chunk.is_intra_refresh
@@ -253,7 +299,12 @@ impl Drop for Session {
     }
 }
 
-/// Feeds encoded frames to FFmpeg until the channel closes or stop is set.
+/// Feeds encoded frames to FFmpeg until the channel closes or `stop` is set.
+///
+/// Sets an error in `slot` and returns immediately when no FFmpeg executable was found. If
+/// `primed` is supplied (for example the newest keyframe preserved by a failed Media Foundation
+/// session) it is fed before the loop so the process starts from a decodable picture. The loop
+/// polls the receiver with `RECV_POLL` so the stop flag is observed within that interval.
 pub fn run(
     rx: Receiver<EncodedChunk>,
     slot: Arc<FrameSlot>,
@@ -291,11 +342,13 @@ pub fn run(
     }
 }
 
-/// True when `chunk` belongs to the stream of the given size and codec (one decoder can take it).
+/// Returns `true` when `chunk` has the same width, height and codec as the given stream; chroma
+/// and track are not compared.
 fn same_stream(width: u32, height: u32, codec: VideoCodec, chunk: &EncodedChunk) -> bool {
     width == chunk.width && height == chunk.height && codec == chunk.codec
 }
 
+/// Returns `true` when `bitstream` begins with a 3- or 4-byte Annex-B start code.
 fn starts_with_start_code(bitstream: &[u8]) -> bool {
     bitstream.starts_with(&[0, 0, 0, 1]) || bitstream.starts_with(&[0, 0, 1])
 }

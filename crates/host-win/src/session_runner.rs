@@ -1,7 +1,31 @@
-//! Async Windows Host Runtime connecting to `prismadesk-serverd`, performing NAT probing and
-//! simultaneous UDP hole punching + Relay hot-standby via `HybridSessionTransport`, and driving
-//! zero-copy video streaming, 0ms cursor fast-path updates, audio capture, NACK/RFI feedback,
-//! virtual displays, Seamless RemoteApp, input injection, and power management.
+//! Async Windows host runtime for the standalone `prismadesk-host` daemon.
+//!
+//! The module has two layers. `HostSessionEngine` is a synchronous per-session media and control
+//! engine: it owns the capture backend, one encoder track per active display, audio capture, the
+//! IDD virtual-display controller, Seamless RemoteApp state, input injection, power and clipboard.
+//! Because it performs no socket I/O, its feedback loops (authentication, NACK/RFI, view mode,
+//! track negotiation) can be unit-tested with synthetic or dry-run backends.
+//!
+//! `HostRuntime` is the async entry point: it connects to `prismadesk-serverd`, registers this
+//! Windows host after dual-port STUN probing, and spawns a `run_peer_session` task for every
+//! `SignalingMessage::PunchCoordinate`. Each session derives its own end-to-end `SessionCipher`
+//! (the host is the responder), races UDP hole punching against Relay hot-standby through
+//! `HybridSessionTransport`, and drives three task pipelines: an ordered egress task, a 5 ms audio
+//! and clipboard auxiliary task, and a frame-paced media task that captures, encodes,
+//FEC-packetizes
+//! (GF(2^8) Cauchy Reed-Solomon, off the engine lock) and sends per-track shards.
+//!
+//! Wire compatibility: the control-message handling and per-track video layout mirror the desktop
+//! client's host session (`desktop-client/src/host/session.rs`); both must stay in sync with
+//! `prismadesk-proto`. Authentication uses `ControlMessage::Authenticate` with a SHA-256 password
+//! proof; `AuthResult.host_gpu_name` advertises the `DisplayReconcileV1` capability suffix.
+//!
+//! Platform support: capture, NVENC, WASAPI, input injection and virtual displays are Windows
+//! backends; off Windows, and when DXGI initialization fails, the runtime falls back to the
+//! synthetic test capture/encoder/audio backends. In that synthetic mode input injection,
+//! virtual displays and clipboard access run in dry-run mode; power commands follow
+//! `HostConfig::dry_run_power` (forced dry-run off Windows) and seamless-window OS calls are
+//! dry-run only off Windows.
 
 use std::collections::BTreeMap;
 use std::ffi::c_void;
@@ -42,56 +66,93 @@ use crate::input_power::{PowerManager, Win32InputInjector};
 use crate::seamless_app::SeamlessAppController;
 use crate::virtual_display::VirtualDisplayController;
 
+/// Errors returned by the host engine, the peer-session runtime and their backends.
 #[derive(Debug, Error)]
 pub enum HostError {
+    /// Transport, framing or protocol error from `prismadesk-net`.
     #[error("network error: {0}")]
     Net(#[from] prismadesk_net::NetError),
+    /// OS socket or pipe I/O error.
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+    /// Frame capture backend error.
     #[error("capture error: {0}")]
     Capture(#[from] crate::capture_dxgi_wgc::CaptureError),
+    /// Encoder creation, reconfiguration or encoding error.
     #[error("encoder error: {0}")]
     Encoder(#[from] crate::encode_nvenc::EncoderError),
+    /// Virtual-display / IDD control error.
     #[error("virtual display error: {0}")]
     VirtualDisplay(#[from] crate::virtual_display::VirtualDisplayError),
+    /// Audio capture error.
     #[error("audio error: {0}")]
     Audio(#[from] crate::audio_wasapi::AudioError),
+    /// Input injection or power command error.
     #[error("input/power error: {0}")]
     InputPower(#[from] crate::input_power::InputPowerError),
+    /// Clipboard access error.
     #[error("clipboard error: {0}")]
     Clipboard(#[from] ClipboardError),
+    /// Signaling server rejected the host registration with this message.
     #[error("signaling rejected registration: {0}")]
     SignalingRejected(String),
+    /// A `host:port` address in the configuration could not be parsed.
+    ///
+    /// `addr` is the rejected address string and `reason` is the parser error message.
     #[error("invalid address '{addr}': {reason}")]
     InvalidAddress { addr: String, reason: String },
 }
 
 /// Persistent / CLI configuration for `prismadesk-host`.
+///
+/// The same struct is loaded from `--config-json`, defaulted and overridden by the CLI flags in
+/// `main.rs`, and held by each session engine. It is serialized as JSON, so the field names are
+/// part of the host configuration file format.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HostConfig {
+    /// Signaling server (`prismadesk-serverd`) address as `host:port`.
     pub server_addr: String,
+    /// Primary STUN endpoint (`host:port`) used for NAT probing.
     pub stun_primary: String,
+    /// Secondary STUN endpoint (`host:port`) used for symmetric-NAT stride probing.
     pub stun_secondary: String,
+    /// Unique device ID registered with signaling and used as the host-device ownership key.
     pub device_id: String,
+    /// Human-readable host name sent in the signaling registration.
     pub device_name: String,
+    /// Optional private cluster key used to wrap signaling frames and sent in `Register`.
     pub cluster_key: Option<String>,
+    /// Optional host access password; `None` or empty means passwordless access.
     pub access_password: Option<String>,
+    /// Default encode quality profile passed to encoder negotiation.
     pub default_quality: EncodeQualityMode,
+    /// Target frame rate in hertz (clamped to `15..=360` when pacing frames).
     pub target_fps: u16,
+    /// Maximum video bitrate budget in kbps.
     pub max_bitrate_kbps: u32,
+    /// FEC overhead percentage handed to the video packetizer.
     pub fec_overhead_percent: u8,
+    /// Number of video shards kept in the outbound retransmit cache for NACK replies.
     pub retransmit_cache_size: usize,
+    /// Marks a Windows Session 0 service deployment; set from `--service-mode` and logged by the
+    /// CLI, but not branched on by the session engine.
     pub service_mode: bool,
+    /// When true, `PowerManager` performs no real OS power side effects.
     pub dry_run_power: bool,
     /// Refuse to stream when the hardware NVENC encoder is unavailable instead of falling back
     /// to the synthetic test encoder.
+    ///
+    /// Enforced when a peer session is created: the session fails if any active track is not
+    /// hardware-encoded. Defaults to `false`.
     #[serde(default)]
     pub require_hardware_encoder: bool,
 }
 
 impl HostConfig {
-    /// Access password enforced for incoming peers. `None` (or an empty string) means the host
-    /// allows passwordless access.
+    /// Returns the access password enforced for incoming peers.
+    ///
+    /// `None` (or an empty string) means the host allows passwordless access; the blank case is
+    /// normalized to `None` so callers only check one condition.
     pub fn effective_access_password(&self) -> Option<&str> {
         self.access_password.as_deref().filter(|pw| !pw.is_empty())
     }
@@ -122,46 +183,72 @@ impl Default for HostConfig {
 /// Immediate outbound actions produced while handling a `ControlMessage`.
 #[derive(Debug)]
 pub enum SessionOutboundAction {
+    /// Control reply to send back to the client.
     Control(ControlMessage),
+    /// Cached video shard to resend in response to a selective NACK.
     RetransmitShard(EncodedVideoShard),
 }
 
 /// Output produced by one streaming media tick.
+///
+/// `cursor` and `audio` are single-value convenience views of `RawMediaTick::cursors` and
+/// `RawMediaTick::audio_packets`; the session runner uses the raw per-display cursor list and
+/// packet list instead.
 #[derive(Debug, Default)]
 pub struct MediaTickOutput {
+    /// First cursor fast-path update collected during the tick, if any.
     pub cursor: Option<CursorFastUpdate>,
+    /// FEC-packetized video shards for every encoded frame of the tick.
     pub video_shards: Vec<EncodedVideoShard>,
+    /// First audio packet drained during the tick, if any.
     pub audio: Option<AudioPacket>,
+    /// All audio packets drained during the tick.
     pub audio_packets: Vec<AudioPacket>,
+    /// Seamless window diff events observed during the tick.
     pub seamless_events: Vec<SeamlessWindowEvent>,
 }
 
 /// One encoded frame tagged with the video track it belongs to.
 #[derive(Debug, Clone)]
 pub struct TrackFrame {
+    /// Identifier of the video track that produced the frame.
     pub track_id: u16,
+    /// Encoded frame payload and metadata (including `substream_id` for Dual-NV12).
     pub frame: EncodedFrameOutput,
 }
 
 /// Phase A of one media tick: GPU capture and encode are done, FEC is not applied yet.
 #[derive(Debug, Default)]
 pub struct RawMediaTick {
+    /// Hardware cursor updates collected from every capture target.
     pub cursors: Vec<CursorFastUpdate>,
+    /// Encoded video frames, each tagged with the track that produced it.
     pub frames: Vec<TrackFrame>,
+    /// First audio packet drained during the tick, if any.
     pub audio: Option<AudioPacket>,
+    /// All audio packets drained during the tick.
     pub audio_packets: Vec<AudioPacket>,
+    /// Seamless window diff events observed during the tick.
     pub seamless_events: Vec<SeamlessWindowEvent>,
+    /// FEC overhead percentage copied from the host configuration for Phase B.
     pub fec_overhead_percent: u8,
 }
 
 /// Computes microsecond-precision frame pacing interval for `15Hz`–`360Hz` high-refresh displays
 /// (`160Hz` -> exact `6_250 µs`, `240Hz` -> `4_166 µs`, `360Hz` -> `2_777 µs`).
+///
+/// `target_fps` is clamped to `15..=360`; the result is floored at `2_500 µs` and truncates the
+/// fractional microsecond from `1_000_000 / fps`.
 pub fn compute_frame_period(target_fps: u16) -> Duration {
     let clamped_fps = target_fps.clamp(15, 360) as u64;
     Duration::from_micros((1_000_000 / clamped_fps).max(2_500))
 }
 
 /// Constant-time 32-byte digest comparison (XOR fold with `black_box` barrier against timing side channels).
+///
+/// Returns `true` only when all 32 bytes are equal. The XOR accumulator is evaluated over the whole
+/// input without short-circuiting, and `black_box` plus `#[inline(never)]` keep the optimizer from
+/// reintroducing an early exit.
 #[inline(never)]
 pub fn constant_time_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
     let mut acc = 0u8;
@@ -173,6 +260,14 @@ pub fn constant_time_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
 
 /// Phase B of a media tick: GF(256) FEC packetization. CPU-bound and independent of the engine,
 /// so the session runner runs it off the async workers without holding the engine lock.
+///
+/// Every encoded frame is split into shards carrying its track, substream, frame ID, keyframe /
+/// intra-refresh flags, encode time, format tag, shared `capture_pts_us` and bitstream.
+///
+/// # Errors
+///
+/// Returns a `prismadesk_net::NetError` when a frame cannot be packetized (for example an empty
+/// or oversized bitstream).
 pub fn packetize_media_tick(
     tick: &RawMediaTick,
 ) -> Result<Vec<EncodedVideoShard>, prismadesk_net::NetError> {
@@ -195,43 +290,72 @@ pub fn packetize_media_tick(
     Ok(shards)
 }
 
-/// One video track: a capture target (one display) and its own encoder.
+/// One video track: a capture target (one display or seamless window) and its own encoder.
 struct TrackState {
+    /// Display ID reported in `VideoTrackConfig::target_id`.
     display_id: u32,
+    /// Capture target polled each media tick for this track.
     target: CaptureTarget,
+    /// Dedicated encoder session; dropping it closes the encoder.
     encoder: Box<dyn VideoEncoderBackend>,
 }
 
 /// Self-contained per-session Host media & control engine.
+///
 /// Decoupled from socket I/O so every feedback loop (NACK, RFI, Virtual Display, Seamless App,
 /// Auth, Input/Power, Privacy Mode, Clipboard) is directly unit-testable on any OS.
+///
+/// Invariants: there is one encoder track per active capture target; `tracks` is keyed by
+/// increasing `track_id` starting at 1; video and audio timestamps share `session_origin`; and
+/// no control message requiring an authenticated session is acted on before authentication.
 pub struct HostSessionEngine {
+    /// Configuration snapshot captured when the engine is created.
     config: HostConfig,
+    /// Signaling session ID bound by `set_session_id`; `0` until a session binds one.
     session_id: u64,
+    /// Whether control commands gated by `requires_authenticated_session` may run.
     authenticated: bool,
+    /// Whether legacy unsalted proofs are accepted while a non-zero `session_id` is bound.
     allow_unsalted_auth: bool,
+    /// Origin of the shared monotonic presentation clock for video and audio PTS.
     session_origin: Instant,
+    /// Whether audio draining is enabled (updated by `ControlMessage::AudioConfig`).
     audio_enabled: bool,
+    /// Sequence number of the latest drained audio packet, reported in `MediaSyncClock`.
     last_audio_seq: u32,
+    /// Probed host GPU capability profile used for encoder negotiation.
     gpu_profile: GpuCapabilityProfile,
+    /// Latest client codec capabilities from `VideoFeedback::ClientCodecCapabilities`.
     client_caps: ClientCodecCaps,
+    /// Current view mode selected by `Authenticate` or `SwitchViewMode`.
     view_mode: SessionViewMode,
     /// A reconciled selection may deliberately be empty; legacy `None` keeps the old defaults.
+    ///
+    /// Set from the applied non-sandbox entries of the newest `DisplayMappingReport`; reset to
+    /// `None` when the client switches view mode.
     mapped_display_ids: Option<Vec<u32>>,
     /// One track per active display. Declared before the capture backend so encoders are
     /// dropped first: NVENC must unregister the capture surface before the D3D11 device is released.
     tracks: BTreeMap<u16, TrackState>,
     /// D3D11 device used to create per-track hardware encoders (`None` = synthetic encoders).
     d3d11_device: Option<*mut c_void>,
+    /// Capture backend polled for every track.
     capture: Box<dyn FrameCaptureBackend>,
     /// Shared with the media pipeline so shards are recorded without the engine lock.
     retransmit_cache: Arc<Mutex<OutboundShardRetransmitCache>>,
+    /// Display topology, IDD virtual monitors, privacy curtains and display-mode restore guard.
     virtual_display: VirtualDisplayController,
+    /// Seamless RemoteApp scanner, launcher and window tracker.
     seamless: SeamlessAppController,
+    /// Audio capture backend (WASAPI loopback or silent synthetic capturer).
     audio: Box<dyn AudioCaptureBackend>,
+    /// Remote input injector.
     input: Win32InputInjector,
+    /// Host power command handler.
     power: PowerManager,
+    /// Win32 clipboard manager (or isolated dry-run memory).
     clipboard: WinClipboardManager,
+    /// Most recent clipboard payload written from the remote or polled from the local OS.
     last_clipboard: Option<ClipboardPayload>,
 }
 
@@ -239,6 +363,17 @@ pub struct HostSessionEngine {
 unsafe impl Send for HostSessionEngine {}
 
 impl HostSessionEngine {
+    /// Creates an engine from explicit capture, audio and GPU inputs.
+    ///
+    /// Aligns the audio PTS origin with the engine clock, initializes the initial display
+    /// topology and input mapper, and creates the initial per-display video tracks. When
+    /// `d3d11_device` is `None` (synthetic mode), input injection, virtual displays and clipboard
+    /// access run in dry-run mode; power and seamless-window OS calls are not affected. The
+    /// session starts authenticated only when no effective access password is configured.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the capture backend cannot enumerate displays during initialization.
     pub fn new(
         config: HostConfig,
         capture: Box<dyn FrameCaptureBackend>,
@@ -305,6 +440,11 @@ impl HostSessionEngine {
     }
 
     /// Creates a default synthetic RTX 5070 Ti session engine for cross-platform simulation & testing.
+    ///
+    /// Uses [`SyntheticTestCaptureBackend`], the silent virtual audio capturer and the RTX 5070 Ti
+    /// capability profile with no D3D11 device, so capture and audio are synthetic and input
+    /// injection, virtual displays and clipboard access run in dry-run mode. Power commands still
+    /// follow `config.dry_run_power` and seamless-window OS calls are dry-run only off Windows.
     pub fn new_synthetic_rtx5070ti(
         config: HostConfig,
         width: u32,
@@ -327,6 +467,12 @@ impl HostSessionEngine {
     /// Brings the track set in line with the view mode and topology: one track, with its own
     /// encoder, per active display. Returns `RemoveVideoTrack` for closed tracks plus
     /// `ConfigureVideoTrack` per active track so the client learns the track layout, codec and geometry.
+    ///
+    /// A reconciled `mapped_display_ids` selection intersects the requested active displays and
+    /// may be empty; otherwise an empty `active_display_ids` falls back to every display in the
+    /// current topology. Existing tracks are reused and reconfigured when their display size
+    /// changed, new tracks get the next ID above the current maximum, and only displays present
+    /// in the virtual-display controller topology become tracks.
     fn ensure_tracks(&mut self) -> Vec<SessionOutboundAction> {
         let mut actions = Vec::new();
         let desired: Vec<(u32, CaptureTarget)> = match &self.view_mode {
@@ -466,6 +612,11 @@ impl HostSessionEngine {
 
     /// Creates the best platform-native session engine (DXGI/WGC + NVENC + WASAPI on Windows,
     /// synthetic RTX 5070 Ti fallback elsewhere).
+    ///
+    /// On Windows it opens the primary DXGI/WGC capture backend, derives the GPU capability
+    /// profile from the first adapter name, applies probed NVENC driver caps and attaches WASAPI
+    /// capture. If the capture backend cannot be created it falls back to a synthetic 1920x1080
+    /// engine instead of failing.
     pub fn new_platform_best(config: HostConfig) -> Result<Self, HostError> {
         #[cfg(windows)]
         {
@@ -493,14 +644,20 @@ impl HostSessionEngine {
         Self::new_synthetic_rtx5070ti(config, 1920, 1080)
     }
 
+    /// Returns whether the session is authenticated or passwordless.
     pub fn is_authenticated(&self) -> bool {
         self.authenticated
     }
 
+    /// Binds the signaling session ID used in salted password proofs.
+    ///
+    /// Called by the peer-session runner before any client control message is processed. While
+    /// the ID is `0`, salted and unsalted proofs are both accepted.
     pub fn set_session_id(&mut self, session_id: u64) {
         self.session_id = session_id;
     }
 
+    /// Returns the bound signaling session ID (`0` when unbound).
     pub fn session_id(&self) -> u64 {
         self.session_id
     }
@@ -512,48 +669,60 @@ impl HostSessionEngine {
     }
 
     /// Session-relative monotonic presentation clock in microseconds (shared across all video tracks & WASAPI audio).
+    ///
+    /// Starts near `1` at `session_origin` elapsed time and never returns `0`.
     pub fn monotonic_pts_us(&self) -> u64 {
         self.session_origin.elapsed().as_micros().max(1) as u64
     }
 
+    /// Returns the detected or synthetic GPU capability profile.
     pub fn gpu_profile(&self) -> &GpuCapabilityProfile {
         &self.gpu_profile
     }
 
-    /// Encoder of one video track.
+    /// Returns the encoder of one video track, or `None` for an unknown track ID.
     pub fn track_encoder(&self, track_id: u16) -> Option<&dyn VideoEncoderBackend> {
         self.tracks.get(&track_id).map(|t| t.encoder.as_ref())
     }
 
+    /// Returns all active video track IDs in ascending order.
     pub fn track_ids(&self) -> Vec<u16> {
         self.tracks.keys().copied().collect()
     }
 
     /// True when every active track is encoded by the GPU hardware encoder.
+    ///
+    /// Returns `false` when there are no active tracks.
     pub fn all_tracks_hardware(&self) -> bool {
         !self.tracks.is_empty() && self.tracks.values().all(|t| t.encoder.is_hardware())
     }
 
+    /// Returns the virtual-display controller that owns topology and IDD state.
     pub fn virtual_display(&self) -> &VirtualDisplayController {
         &self.virtual_display
     }
 
+    /// Returns the Seamless RemoteApp controller.
     pub fn seamless(&self) -> &SeamlessAppController {
         &self.seamless
     }
 
+    /// Returns the input injector for inspection or tests.
     pub fn input_injector(&self) -> &Win32InputInjector {
         &self.input
     }
 
+    /// Returns the power manager.
     pub fn power_manager(&self) -> &PowerManager {
         &self.power
     }
 
+    /// Returns the clipboard manager.
     pub fn clipboard_manager(&self) -> &WinClipboardManager {
         &self.clipboard
     }
 
+    /// Returns the clipboard manager for direct configuration or inspection.
     pub fn clipboard_manager_mut(&mut self) -> &mut WinClipboardManager {
         &mut self.clipboard
     }
@@ -563,14 +732,21 @@ impl HostSessionEngine {
         self.clipboard.set_dry_run(!enabled);
     }
 
+    /// Returns the most recent clipboard payload written from the remote or polled locally.
     pub fn last_clipboard(&self) -> Option<&ClipboardPayload> {
         self.last_clipboard.as_ref()
     }
 
+    /// Returns whether audio packet draining is currently enabled.
     pub fn is_audio_enabled(&self) -> bool {
         self.audio_enabled
     }
 
+    /// Returns the capture target matching the current view mode.
+    ///
+    /// Full-desktop mode targets the first active display (or display `0`). Seamless mode
+    /// targets the first tracked window with `borderless_win11`, falling back to the seamless
+    /// sandbox display or display `0` when no window is tracked yet.
     fn current_capture_target(&self) -> CaptureTarget {
         match &self.view_mode {
             SessionViewMode::FullDesktop { active_display_ids } => CaptureTarget::DesktopDisplay {
@@ -591,10 +767,28 @@ impl HostSessionEngine {
     }
 
     /// Processes an inbound encrypted `ControlMessage` and returns immediate outbound replies/retransmits.
+    ///
+    /// Control messages that require an authenticated session are dropped with an empty action
+    /// list until `Authenticate` succeeds. Authentication compares the client's SHA-256 proof
+    /// against the salted (and, when allowed, unsalted) password digests in constant time and
+    /// answers with `AuthResult`; `host_gpu_name` carries the `DisplayReconcileV1` capability
+    /// suffix so clients know they may send `ReconcileClientDisplays`.
+    ///
+    /// Video feedback becomes shard retransmits, reference-frame invalidation, keyframe requests
+    /// or encoder renegotiation, and virtual-display commands update topology, privacy state and
+    /// mapping reports. For `ReconcileClientDisplays` on a real capture backend the OS topology
+    /// is re-read and revalidated before the report is queued; a failed reconciliation returns a
+    /// report whose entries are all failed instead of aborting the session.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when an encoder cannot be reconfigured, a non-reconciliation
+    /// virtual-display command fails, input injection fails or a power command fails.
     pub fn handle_control_message(
         &mut self,
         msg: ControlMessage,
     ) -> Result<Vec<SessionOutboundAction>, HostError> {
+        // Commands that mutate host state are never executed before authentication.
         if msg.requires_authenticated_session() && !self.authenticated {
             warn!(?msg, "rejecting unauthenticated control command");
             return Ok(Vec::new());
@@ -616,6 +810,8 @@ impl HostSessionEngine {
                 password_proof_sha256,
                 requested_mode,
             } => {
+                // Salted proofs bind the password to this session ID; the legacy unsalted proof
+                // is accepted only while the session is unbound or explicitly opted in.
                 let accepted = match self.config.effective_access_password() {
                     None => true,
                     Some(expected_pw) => {
@@ -638,6 +834,7 @@ impl HostSessionEngine {
                 } else {
                     warn!(peer = %device_id, "client authentication rejected: invalid password proof");
                 }
+                // Advertise the DisplayReconcileV1 capability in the GPU name field.
                 actions.push(SessionOutboundAction::Control(ControlMessage::AuthResult {
                     accepted,
                     reason: if accepted {
@@ -724,6 +921,7 @@ impl HostSessionEngine {
                         self.retransmit_cache
                             .lock()
                             .lookup(track_id, frame_id, &missing_shards);
+                    // The cache lookup is keyed by track and frame only; keep just the substream.
                     for shard in found {
                         if shard.header.substream_id == substream_id {
                             actions.push(SessionOutboundAction::RetransmitShard(shard));
@@ -749,6 +947,8 @@ impl HostSessionEngine {
                         supports_hdr10,
                         max_refresh_hz,
                     };
+                    // Apply the new capabilities to every existing track and re-announce the
+                    // resulting configuration so the client learns the new codec and chroma.
                     let track_ids: Vec<u16> = self.tracks.keys().copied().collect();
                     for track_id in track_ids {
                         let curr = self.tracks[&track_id].encoder.config().clone();
@@ -777,6 +977,7 @@ impl HostSessionEngine {
             },
             ControlMessage::SwitchViewMode(mode) => {
                 info!(?mode, "switching host session view mode");
+                // An explicit view-mode switch abandons any previous reconciliation selection.
                 self.mapped_display_ids = None;
                 self.view_mode = mode.clone();
                 match &mode {
@@ -799,6 +1000,8 @@ impl HostSessionEngine {
                         }
                     }
                 }
+                // Seamless mode retargets the shared capture backend to the tracked window or
+                // sandbox display; full-desktop tracks each carry their own capture target.
                 if matches!(mode, SessionViewMode::SeamlessApp { .. }) {
                     let target = self.current_capture_target();
                     let _ = self.capture.reconfigure_target(target);
@@ -836,10 +1039,15 @@ impl HostSessionEngine {
                         return Err(err.into());
                     }
                 };
+                // A real capture backend must re-read the OS topology after IDD changes; the
+                // synthetic backend has no OS outputs to refresh and keeps the descriptors
+                // returned by `apply_command`.
                 if reconcile_request.is_some() && self.d3d11_device.is_some() {
                     let identities = self.virtual_display.idd_os_identity_snapshot();
                     let mut refreshed = None;
                     let mut last_error = String::new();
+                    // IDD arrival and mode changes are asynchronous in the OS: retry briefly
+                    // until the topology stabilizes.
                     for attempt in 0..10 {
                         match self
                             .capture
@@ -874,6 +1082,8 @@ impl HostSessionEngine {
                         }
                         return Ok(actions);
                     };
+                    // Carry forward flags the OS enumeration cannot report: privacy blanking and
+                    // which virtual outputs are Seamless sandbox displays.
                     actual.privacy_blank_screen = updated.privacy_blank_screen;
                     for display in &mut actual.displays {
                         if updated.displays.iter().any(|previous| {
@@ -883,6 +1093,8 @@ impl HostSessionEngine {
                             display.is_seamless_sandbox = true;
                         }
                     }
+                    // Replace provisional descriptors in the pending report with the actual OS
+                    // generation before committing it for input and tracks.
                     self.virtual_display
                         .revalidate_pending_display_mapping(&actual);
                     self.virtual_display.commit_display_topology(actual.clone());
@@ -892,6 +1104,8 @@ impl HostSessionEngine {
                 actions.push(SessionOutboundAction::Control(
                     ControlMessage::DisplayTopologyChanged(updated),
                 ));
+                // The newest reconciliation report also defines which displays may carry video
+                // tracks: failed entries never become active and sandbox displays stay internal.
                 if let Some(report) = self.virtual_display.take_display_mapping_report() {
                     let mut seen = std::collections::BTreeSet::new();
                     self.mapped_display_ids = Some(
@@ -954,7 +1168,8 @@ impl HostSessionEngine {
                         ControlMessage::SeamlessEvent(ev),
                     ));
                 }
-                // If a sandbox display was created, broadcast updated topology as well
+                // If a sandbox display was created, keep input coordinate mapping aligned with
+                // the updated topology.
                 if self.seamless.sandbox_display_id().is_some() {
                     let topo = self.virtual_display.topology().clone();
                     self.input.mapper_mut().update_from_topology(&topo);
@@ -972,6 +1187,8 @@ impl HostSessionEngine {
             }
             ControlMessage::ClipboardRequest { format } => {
                 let from_os = self.clipboard.read_format(format).ok().flatten();
+                // If the OS clipboard no longer holds this format, fall back to the last payload
+                // exchanged in this session.
                 let fallback = if from_os.is_none() {
                     match (&self.last_clipboard, format) {
                         (Some(ClipboardPayload::PlainText(s)), ClipboardFormatKind::PlainText) => {
@@ -1035,6 +1252,13 @@ impl HostSessionEngine {
     }
 
     /// Drains all queued 48kHz stereo WASAPI audio packets (up to 16 per tick).
+    ///
+    /// Returns an empty list while audio is disabled and advances `last_audio_seq` to the
+    /// sequence number of the last drained packet for the next `MediaSyncClock`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the audio backend fails to read packets.
     pub fn drain_audio_packets(&mut self) -> Result<Vec<AudioPacket>, HostError> {
         if !self.audio_enabled {
             return Ok(Vec::new());
@@ -1048,6 +1272,9 @@ impl HostSessionEngine {
 
     /// Polls the host OS clipboard for new local changes (suppressing echoes of remote writes)
     /// and returns `[ClipboardOffer, Clipboard]` messages when changed.
+    ///
+    /// Returns an empty list until the session is authenticated, and records the new payload as
+    /// `last_clipboard` so a later `ClipboardRequest` can be served without the OS clipboard.
     pub fn poll_clipboard_updates(&mut self) -> Vec<ControlMessage> {
         if !self.authenticated {
             return Vec::new();
@@ -1068,6 +1295,9 @@ impl HostSessionEngine {
 
     /// Builds a periodic A/V clock correlation anchor tying the host's shared monotonic clock
     /// (`capture_pts_us`) to the latest video `frame_id` and `audio_sequence`.
+    ///
+    /// Returns `None` until the session is authenticated. The first track supplies the frame ID;
+    /// with no tracks the message reports `track_id = 1` and `video_frame_id = 0`.
     pub fn build_media_sync_clock(&self) -> Option<ControlMessage> {
         if !self.authenticated {
             return None;
@@ -1088,16 +1318,31 @@ impl HostSessionEngine {
 
     /// Phase A (video + cursor + seamless diff only; used when `run_peer_session` drains audio on
     /// its dedicated 5ms high-priority timer).
+    ///
+    /// Leaves `RawMediaTick::audio` and `RawMediaTick::audio_packets` empty.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when capture or encoding fails.
     pub fn capture_and_encode_video_only(&mut self) -> Result<RawMediaTick, HostError> {
         self.capture_and_encode_inner(false)
     }
 
     /// Phase A: zero-copy capture -> GPU encode -> 0ms cursor fast-path -> WASAPI audio ->
     /// Seamless window diff. No FEC here, so the engine lock is held only for GPU work.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when capture, encoding or audio drain fails.
     pub fn capture_and_encode(&mut self) -> Result<RawMediaTick, HostError> {
         self.capture_and_encode_inner(true)
     }
 
+    /// Shared implementation of Phase A; `include_audio` controls the audio drain.
+    ///
+    /// Every frame captured in one tick is stamped with the same `tick_pts_us` so all tracks
+    /// share the audio/video clock. Seamless window diffs update the input mapper before they
+    /// are returned.
     fn capture_and_encode_inner(&mut self, include_audio: bool) -> Result<RawMediaTick, HostError> {
         let mut out = RawMediaTick {
             fec_overhead_percent: self.config.fec_overhead_percent,
@@ -1125,6 +1370,7 @@ impl HostSessionEngine {
             };
             match self.capture.capture_next_frame(target, timeout_ms)? {
                 Some(mut frame) => {
+                    // All tracks sampled in one tick share the same presentation timestamp.
                     frame.capture_timestamp_us = tick_pts_us;
                     if let Some(cursor) = frame.cursor_update.clone() {
                         out.cursors.push(cursor);
@@ -1153,6 +1399,8 @@ impl HostSessionEngine {
             out.audio_packets = packets;
         }
 
+        // Keep seamless input surfaces in step with windows opened or closed between
+        // control commands.
         let diffs = self.seamless.poll_os_window_diffs();
         for ev in &diffs {
             match ev {
@@ -1177,6 +1425,14 @@ impl HostSessionEngine {
 
     /// Convenience: both phases in one call (capture + encode + FEC + retransmit cache). The
     /// session runner uses the two phases separately to keep large frames off the control path.
+    ///
+    /// Records the produced shards in the shared retransmit cache. `MediaTickOutput` keeps only
+    /// the first cursor in `cursor` and the first audio packet in `audio`, while `audio_packets`
+    /// holds every packet; call `capture_and_encode` when the full cursor list is needed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when Phase A capture/encode or Phase B packetization fails.
     pub fn produce_media_tick(&mut self) -> Result<MediaTickOutput, HostError> {
         let raw = self.capture_and_encode()?;
         let shards = packetize_media_tick(&raw)?;
@@ -1192,6 +1448,9 @@ impl HostSessionEngine {
 }
 
 /// Computes unsalted SHA-256 proof matching `ControlMessage::Authenticate.password_proof_sha256`.
+///
+/// This is the legacy proof of the raw UTF-8 password bytes; it does not bind the proof to a
+/// session. See `compute_salted_password_proof_sha256` for the session-bound variant.
 pub fn compute_password_proof_sha256(password: &str) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(password.as_bytes());
@@ -1202,6 +1461,9 @@ pub fn compute_password_proof_sha256(password: &str) -> [u8; 32] {
 }
 
 /// Computes session-bound SHA-256(`password || session_id_be_bytes`) proof matching `ClientSession::hash_password_proof`.
+///
+/// The session ID is appended as 8 big-endian bytes after the UTF-8 password bytes, matching
+/// the controller's proof so a captured proof cannot be replayed into another session.
 pub fn compute_salted_password_proof_sha256(password: &str, session_id: u64) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(password.as_bytes());
@@ -1212,6 +1474,7 @@ pub fn compute_salted_password_proof_sha256(password: &str, session_id: u64) -> 
     out
 }
 
+/// Returns the current wall-clock time in microseconds since the Unix epoch (`0` before epoch).
 fn now_us() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1221,12 +1484,19 @@ fn now_us() -> u64 {
 
 /// Top-level async Windows Host daemon maintaining signaling registration with `prismadesk-serverd`
 /// and spawning encrypted P2P/Relay streaming sessions on `SignalingMessage::PunchCoordinate`.
+///
+/// One STUN-probed UDP socket is kept for the next client; each `PunchCoordinate` hands that
+/// socket to a spawned `run_peer_session` task and then prepares a fresh standby socket for
+/// subsequent sessions.
 pub struct HostRuntime {
+    /// Host configuration cloned into every spawned peer session.
     config: HostConfig,
+    /// Ephemeral X25519 device identity registered with signaling and used for session ECDH.
     identity: DeviceIdentity,
 }
 
 impl HostRuntime {
+    /// Creates a runtime for `config` with a freshly generated device identity.
     pub fn new(config: HostConfig) -> Self {
         Self {
             config,
@@ -1234,12 +1504,25 @@ impl HostRuntime {
         }
     }
 
+    /// Returns the runtime's device identity.
     pub fn identity(&self) -> &DeviceIdentity {
         &self.identity
     }
 
     /// Connects to `prismadesk-serverd`, probes NAT via dual-port STUN, registers this Windows Host,
     /// and serves incoming client sessions until signaling disconnects or shutdown is triggered.
+    ///
+    /// Binds one dual-stack UDP socket, probes NAT and reflexive candidates, registers over TCP
+    /// (wrapping signaling frames with `cluster_key` when set), then loops on a 15-second
+    /// heartbeat and inbound signaling frames. Each `PunchCoordinate` derives the end-to-end
+    /// session cipher as responder, spawns a peer-session task on the current STUN-probed socket,
+    /// and prepares a fresh standby socket whose candidates are announced immediately.
+    ///
+    /// # Errors
+    ///
+    /// Returns `HostError::InvalidAddress` when a STUN address does not parse,
+    /// `HostError::SignalingRejected` when registration is rejected, and network or I/O errors
+    /// when probing, connecting, or reading/writing signaling frames fails.
     pub async fn run(&self) -> Result<(), HostError> {
         let stun_primary: SocketAddr =
             self.config
@@ -1309,6 +1592,7 @@ impl HostRuntime {
             }
         }
 
+        // Keeps the registration alive and refreshes advertised candidates every 15 seconds.
         let mut heartbeat_interval = tokio::time::interval(Duration::from_secs(15));
         heartbeat_interval.tick().await; // consume immediate tick
 
@@ -1346,6 +1630,8 @@ impl HostRuntime {
                             );
                             // Hand off the exact STUN-probed UDP socket so NAT port mapping is 100% preserved!
                             let session_sock = Arc::clone(&udp_socket);
+                            // The host is the ECDH responder; the controller derives the same key
+                            // as initiator.
                             let cipher = Arc::new(SessionCipher::from_ecdh(
                                 &self.identity,
                                 &peer_pubkey,
@@ -1417,7 +1703,8 @@ const PEER_SILENCE_TIMEOUT: Duration = Duration::from_secs(15);
 /// concurrent sessions of the SAME host can never capture the same displays. The newest
 /// authenticated session of a host therefore preempts that host's older sessions ("newest
 /// operator wins"), releasing stale duplications immediately instead of waiting for the 15 s
-/// peer-silence timeout. Sessions of *different* host devices never preempt each other.
+/// peer-silence timeout. Sessions of *different* host devices never preempt each other. Entries
+/// are removed by `HostSessionGuard` when a session task ends.
 static ACTIVE_SESSIONS: parking_lot::Mutex<
     std::collections::BTreeMap<
         String,
@@ -1425,9 +1712,16 @@ static ACTIVE_SESSIONS: parking_lot::Mutex<
     >,
 > = parking_lot::Mutex::new(std::collections::BTreeMap::new());
 /// `(device_id, session_id)` currently allowed to stream physical displays.
+///
+/// Updated by `claim_host_display_ownership` after the session authenticates and cleared by
+/// `HostSessionGuard` only if this session is still the recorded owner.
 static STREAM_OWNER: parking_lot::Mutex<std::collections::BTreeMap<String, u64>> =
     parking_lot::Mutex::new(std::collections::BTreeMap::new());
 
+/// Registers a live session for `device_id` and returns its preemption flag.
+///
+/// The returned atomic flag is set by `claim_host_display_ownership` when a newer session of the
+/// same host device takes ownership of the physical displays.
 fn register_host_session(device_id: &str, session_id: u64) -> Arc<std::sync::atomic::AtomicBool> {
     let preempt = Arc::new(std::sync::atomic::AtomicBool::new(false));
     ACTIVE_SESSIONS
@@ -1438,6 +1732,10 @@ fn register_host_session(device_id: &str, session_id: u64) -> Arc<std::sync::ato
     preempt
 }
 
+/// Makes `session_id` the display owner of `device_id` and preempts its older sessions.
+///
+/// Every other live session of the same host device has its preemption flag set, so its control
+/// loop exits and releases its DXGI duplication objects without waiting for the silence timeout.
 fn claim_host_display_ownership(device_id: &str, session_id: u64) {
     STREAM_OWNER
         .lock()
@@ -1451,12 +1749,16 @@ fn claim_host_display_ownership(device_id: &str, session_id: u64) {
     }
 }
 
+/// RAII guard that removes a session from the active-session registries on drop.
 struct HostSessionGuard {
+    /// Host device ID owning the session.
     device_id: String,
+    /// Signaling session ID being guarded.
     session_id: u64,
 }
 
 impl Drop for HostSessionGuard {
+    /// Removes the session entry and clears display ownership if this session still owns it.
     fn drop(&mut self) {
         {
             let mut sessions = ACTIVE_SESSIONS.lock();
@@ -1486,11 +1788,14 @@ const RECV_ERROR_BACKOFF: Duration = Duration::from_millis(50);
 /// unit-tested; `run_peer_session` owns one and stops its control loop when it says so.
 #[derive(Debug)]
 pub(crate) struct PeerLiveness {
+    /// Time of the most recent decoded inbound event.
     last_inbound: Instant,
+    /// Start of the current uninterrupted streak of receive errors, if any.
     error_streak_since: Option<Instant>,
 }
 
 impl PeerLiveness {
+    /// Creates a tracker that treats `now` as the last proof of life.
     pub(crate) fn new(now: Instant) -> Self {
         Self {
             last_inbound: now,
@@ -1517,6 +1822,24 @@ impl PeerLiveness {
     }
 }
 
+/// Runs one client session: transport race, capture engine, egress, media and liveness loop.
+///
+/// The host registers the session in `ACTIVE_SESSIONS` before creating the capture engine so a
+/// newer session of the same host device can preempt it; display ownership is claimed only after
+/// the client authenticates, and only then are older sessions told to release their DXGI
+/// duplication objects. Three tasks are spawned: a single egress task that
+/// serializes control replies, NACK retransmits and video bursts in priority order, a 5 ms
+/// audio/clipboard/sync-clock helper, and a frame-paced capture task that runs FEC packetization
+/// on the blocking pool. The control loop ends when a newer session preempts this one, when
+/// receive errors persist for `RECV_ERROR_STREAK_TIMEOUT`, or when the peer is silent for
+/// `PEER_SILENCE_TIMEOUT`. All tasks are aborted and awaited before returning so the engine
+/// (encoders, keys, privacy curtains, display mode guard) is dropped before the next session
+/// starts.
+///
+/// # Errors
+///
+/// Returns an error when the transport race fails, the host engine cannot be initialized,
+/// hardware encoding is required but no hardware track exists, or control handling fails.
 async fn run_peer_session(
     config: HostConfig,
     session_id: u64,
@@ -1546,13 +1869,16 @@ async fn run_peer_session(
     let frame_period = compute_frame_period(config.target_fps);
     let require_hardware_encoder = config.require_hardware_encoder;
     // Newest session of THIS host device wins the physical displays: register before creating the
-    // capture engine so an older live session of the same host releases its DXGI duplication first.
+    // capture engine so this session can be tracked and later preempted by a newer one; older
+    // sessions are told to release their DXGI duplication only when ownership is claimed.
     let host_device_id = config.device_id.clone();
     let preempted = register_host_session(&host_device_id, session_id);
     let _session_guard = HostSessionGuard {
         device_id: host_device_id.clone(),
         session_id,
     };
+    // Ownership is claimed only after authentication so an unauthenticated peer cannot preempt
+    // a live session.
     let mut ownership_claimed = false;
     let mut initial_engine = HostSessionEngine::new_platform_best(config)?;
     if require_hardware_encoder && !initial_engine.all_tracks_hardware() {
@@ -1567,8 +1893,11 @@ async fn run_peer_session(
     // One egress task serializes every burst: control replies first, then NACK retransmissions,
     // then new-frame shards. Control therefore jumps ahead of queued video, and overlapping
     // senders can never multiply a burst.
+    /// Outbound item queued for the single egress task.
     enum EgressItem {
+        /// Control message sent before any queued video.
         Control(ControlMessage),
+        /// Batch of video shards sent as one frame burst.
         Shards(Vec<EncodedVideoShard>),
     }
     let (control_tx, mut control_rx) = tokio::sync::mpsc::unbounded_channel::<EgressItem>();
@@ -1580,6 +1909,7 @@ async fn run_peer_session(
         tokio::spawn(async move {
             loop {
                 let item = tokio::select! {
+                    // `biased` checks branches top-down, so control beats retransmits beats video.
                     biased;
                     Some(item) = control_rx.recv() => item,
                     Some(item) = retransmit_rx.recv() => item,
@@ -1593,6 +1923,8 @@ async fn run_peer_session(
                     EgressItem::Shards(batch) => {
                         for (sent, shard) in batch.iter().enumerate() {
                             let _ = transport.send_video_shard(shard).await;
+                            // Yield periodically so a large keyframe burst does not monopolize
+                            // the runtime worker.
                             if sent % 16 == 15 {
                                 tokio::task::yield_now().await;
                             }
@@ -1625,6 +1957,7 @@ async fn run_peer_session(
                         continue;
                     }
                     let pkts = guard.drain_audio_packets().unwrap_or_default();
+                    // At 5 ms per tick: clipboard poll every ~150 ms, sync clock every ~250 ms.
                     let clips = if tick_count.is_multiple_of(30) {
                         guard.poll_clipboard_updates()
                     } else {
@@ -1762,6 +2095,8 @@ async fn run_peer_session(
                             }
                         }
                     }
+                    // Never block the control loop on egress backpressure; a dropped batch is
+                    // recovered when the client NACKs the missing shards again.
                     if !retransmit.is_empty()
                         && retransmit_tx
                             .try_send(EgressItem::Shards(retransmit))

@@ -15,6 +15,9 @@
 //         (0,1) = U(0,1),  (1,1) = V(0,1)
 //     - Stream1UV [1x1]: (U(1,1), V(1,1))
 
+// ==== Constant buffer ====
+// ConvertParams (register b0): SrcSize is the source texture size in pixels. Each thread owns
+// one 2x2 pixel block starting at (dispatchThreadId * 2); Flags and Reserved are unused.
 cbuffer ConvertParams : register(b0)
 {
     uint2 SrcSize;
@@ -22,20 +25,32 @@ cbuffer ConvertParams : register(b0)
     uint Reserved;
 };
 
+// ==== Resources ====
+// Source SRV at t0 plus two NV12 destinations, each exposed as an R8_UNORM luma UAV and an
+// R8G8_UNORM chroma UAV. gpu_shader.rs binds them at u0..u3 in stream order: Stream0Y,
+// Stream0UV, Stream1Y, Stream1UV.
 Texture2D<unorm float4> SrcBgra : register(t0);
 
-// Stream 0 NV12 bound as R8_UNORM (Y) and R8G8_UNORM (UV)
+// Stream 0 NV12: R8_UNORM luma at u0 and R8G8_UNORM chroma at u1. Stream 0 is a valid 4:2:0
+// preview on its own (all Y samples plus the top-left pixel's U/V).
 RWTexture2D<unorm float>  Stream0Y  : register(u0);
 RWTexture2D<unorm float2> Stream0UV : register(u1);
 
-// Stream 1 NV12 bound as R8_UNORM (Y) and R8G8_UNORM (UV)
+// Stream 1 NV12: R8_UNORM luma at u2 and R8G8_UNORM chroma at u3. Carries the three remaining
+// chroma pairs of every 2x2 block so both streams together reconstruct 4:4:4.
 RWTexture2D<unorm float>  Stream1Y  : register(u2);
 RWTexture2D<unorm float2> Stream1UV : register(u3);
 
+// ==== BT.709 full-range colour matrix ====
+// Same ITU-R BT.709 full-range coefficients as bgra_to_yuv444.hlsl (Kr = 0.2126, Kg = 0.7152,
+// Kb = 0.0722). U and V are centred at 0.5 and saturated to [0, 1].
 static const float3 BT709_Y = float3( 0.21260000,  0.71520000,  0.07220000);
 static const float3 BT709_U = float3(-0.11457211, -0.38542789,  0.50000000);
 static const float3 BT709_V = float3( 0.50000000, -0.45415291, -0.04584709);
 
+// ==== Helpers ====
+// Converts an RGB triple in [0, 1] (as loaded from the BGRA8 UNORM source) to full-range
+// BT.709 (Y, U, V), each channel saturated to [0, 1].
 float3 rgb_to_yuv709_full(float3 rgb)
 {
     float y = saturate(dot(rgb, BT709_Y));
@@ -44,6 +59,11 @@ float3 rgb_to_yuv709_full(float3 rgb)
     return float3(y, u, v);
 }
 
+// ==== Entry point ====
+// One thread per 2x2 pixel block; gpu_shader.rs dispatches ceil(ceil(w/2)/16) x
+// ceil(ceil(h/2)/16) groups. Blocks whose top-left pixel is outside SrcSize return early, and
+// in-range blocks clamp each of the four sample coordinates to SrcSize - 1 so odd frame
+// dimensions replicate the last row and column. Output layout is described in the file header.
 [numthreads(16, 16, 1)]
 void main(uint3 dispatchThreadId : SV_DispatchThreadID)
 {

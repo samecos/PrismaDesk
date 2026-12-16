@@ -1,4 +1,10 @@
-//! Integration test #1 — dual-port STUN responder against a live in-process `ServerDaemon`.
+//! Integration tests for the dual-port STUN responder against a live in-process `ServerDaemon`.
+//!
+//! Each test starts `ServerDaemon` with `ServerConfig::loopback_ephemeral()` and real loopback UDP
+//! sockets, so no external network or fixed port is required. The suite covers NAT classification
+//! through `probe_nat_and_reflexive_candidates`, per-port transaction and server-port replies,
+//! reflexive candidate discovery, and that non-STUN datagrams are ignored without wedging the
+//! responder. Every test shuts the daemon down before returning.
 
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -10,6 +16,14 @@ use prismadesk_proto::{NatType, StunProbeMessage, TransportTier};
 use prismadesk_serverd::{ServerConfig, ServerDaemon};
 use tokio::net::UdpSocket;
 
+/// Verifies that a dual-port STUN probe against the live daemon classifies loopback as a
+/// port-restricted cone and returns the probe socket's mapped address as the reflexive candidate.
+///
+/// A single UDP socket probes both STUN ports; the analyzer must not report `UdpBlocked`, must
+/// classify the shared mapped port as `NatType::PortRestrictedCone`, and must expose one
+/// `TransportTier::Ipv4HolePunch` candidate matching the socket's local address with priority at
+/// least 700. A failure means one STUN port did not answer or reflexive candidate discovery
+/// regressed.
 #[tokio::test]
 async fn dual_port_stun_probe_against_live_daemon() {
     let daemon = ServerDaemon::start(ServerConfig::loopback_ephemeral())
@@ -50,6 +64,11 @@ async fn dual_port_stun_probe_against_live_daemon() {
     daemon.shutdown().await;
 }
 
+/// Verifies that each STUN listener answers from its own port and reports that same port in the
+/// `BindingResponse` while echoing the transaction id and observed mapped address.
+///
+/// A failure means a dual-port STUN probe could mistake both replies for the same server port or
+/// lose transaction correlation, which would corrupt NAT classification.
 #[tokio::test]
 async fn each_stun_port_reports_its_own_server_port() {
     let daemon = ServerDaemon::start(ServerConfig::loopback_ephemeral())
@@ -98,6 +117,12 @@ async fn each_stun_port_reports_its_own_server_port() {
     daemon.shutdown().await;
 }
 
+/// Verifies that non-PrismaDesk datagrams sent to a STUN port are ignored and the responder
+/// continues answering valid `BindingRequest`s afterwards.
+///
+/// The test waits briefly for any reply to junk input and fails if one arrives, then sends a real
+/// request with a known transaction id. A failure means malformed traffic can elicit a response
+/// or terminate the responder task.
 #[tokio::test]
 async fn non_stun_datagrams_are_ignored() {
     let daemon = ServerDaemon::start(ServerConfig::loopback_ephemeral())

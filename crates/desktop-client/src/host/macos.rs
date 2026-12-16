@@ -4,6 +4,18 @@
 //! ScreenCaptureKit pushes the newest frame of a display into a one-slot mailbox from its own
 //! dispatch queue; the media thread takes that frame and hands it to VideoToolbox, whose output
 //! callback turns the AVCC sample into Annex-B and sends it back over a channel.
+//!
+//! Compiled only on macOS (`#[cfg(target_os = "macos")]` in `host::mod`). Each configured
+//! `display_id` owns one `Track` with an `SCStream` and a `VtEncoder`. Output is always 8-bit SDR
+//! 4:2:0 (`ChromaFormat::Yuv420`, `ColorBitDepth::Bit8Sdr`): HEVC when the peer advertises HEVC /
+//! AV1 4:4:4 or Dual-NV12 support, otherwise H.264 (VideoToolbox has no AV1 encoder on this path).
+//!
+//! Entry point: `MacBackend::new`, created on the session's media thread through
+//! `host::create_backend`. Screen capture requires the Screen Recording permission and input
+//! injection posts `CGEvent`s at `CGEventTapLocation::HIDEventTap`, which requires the
+//! Accessibility permission. Optional `HostBackend` capabilities (virtual displays, privacy mode,
+//! clipboard, audio, power commands and display reconciliation) use the trait defaults; the cursor
+//! is captured into the video frame because the stream enables `showsCursor`.
 
 // Objective-C selectors keep their original names in the protocol implementations below.
 #![allow(non_snake_case)]
@@ -62,40 +74,67 @@ use tracing::{info, warn};
 use super::backend::{ClientCaps, EncodedFrame, HostBackend, TrackProfile, format_tag};
 use crate::annexb::{avcc_is_keyframe, avcc_to_annex_b};
 
+/// Shared one-slot mailbox between the ScreenCaptureKit output callback and the media thread;
+/// holds the newest captured pixel buffer.
 type LatestFrame = Arc<StdMutex<Option<CFRetained<CVImageBuffer>>>>;
+/// Shared slot receiving the first stream-stopping `NSError` message from ScreenCaptureKit or
+/// the start completion handler.
 type ErrorSlot = Arc<StdMutex<Option<String>>>;
 
+/// Static information about one shareable display, captured at backend creation.
 struct DisplayInfo {
+    /// CoreGraphics display id; also the wire `display_id` and track target id.
     id: CGDirectDisplayID,
     /// Position and size in global points; remote pointer coordinates are mapped through it.
     bounds: CGRect,
+    /// Capture width in pixels, rounded down to an even number for 4:2:0 encoding.
     width: u32,
+    /// Capture height in pixels, rounded down to an even number for 4:2:0 encoding.
     height: u32,
+    /// Display refresh rate in hertz, defaulting to 60 when the mode reports under 30 Hz.
     refresh_hz: u16,
+    /// Pixel width divided by point width times 100, clamped to `50..=400`.
     scale_percent: u16,
+    /// ScreenCaptureKit display object used to build the content filter.
     sc_display: Retained<SCDisplay>,
 }
 
+/// One configured display: its ScreenCaptureKit stream, frame mailbox and VideoToolbox encoder.
 struct Track {
+    /// Running `SCStream` capturing the display.
     stream: Retained<SCStream>,
+    /// Stream output and delegate object retained for the lifetime of the stream.
     _output: Retained<StreamOutput>,
+    /// Mailbox written by the capture queue and drained by the media thread.
     latest: LatestFrame,
+    /// Stream error slot checked on each capture call.
     error: ErrorSlot,
+    /// VideoToolbox encoder producing Annex-B frames for this track.
     encoder: VtEncoder,
+    /// Frame rate in frames per second used for `CMTime` timestamps.
     fps: u16,
+    /// Next presentation timestamp value in frame units (1/`fps` seconds).
     next_pts: i64,
+    /// Set by `force_keyframe` / `invalidate_reference`; consumed by the next encode call.
     force_keyframe: bool,
 }
 
+/// Tracked macOS modifier-key state reconstructed from Windows virtual-key events.
 #[derive(Default)]
 struct Modifiers {
+    /// Whether a Shift key (VK `0xA0` / `0xA1`) is currently held.
     shift: bool,
+    /// Whether a Control key (VK `0xA2` / `0xA3`) is currently held.
     control: bool,
+    /// Whether an Option key (VK `0xA4` / `0xA5`) is currently held.
     alternate: bool,
+    /// Whether a Command key (VK `0x5B` / `0x5C`) is currently held.
     command: bool,
 }
 
 impl Modifiers {
+    /// Converts the tracked modifier state into the `CGEventFlags` attached to injected keyboard
+    /// events.
     fn flags(&self) -> CGEventFlags {
         let mut flags = CGEventFlags::empty();
         if self.shift {
@@ -114,12 +153,20 @@ impl Modifiers {
     }
 }
 
+/// macOS `HostBackend` implementation backed by ScreenCaptureKit and VideoToolbox.
 pub struct MacBackend {
+    /// Shareable displays discovered at construction; pointer coordinates resolve through it.
     displays: Vec<DisplayInfo>,
+    /// Cached `DisplayTopology` returned by `HostBackend::topology`.
     topology: DisplayTopology,
+    /// Active encoders keyed by `display_id` (one `SCStream` per display).
     tracks: BTreeMap<u32, Track>,
+    /// Number of input events passed to `inject_input` so far.
     injected: u64,
+    /// Last pointer position in global points, updated by mouse-move events and used for button
+    /// events.
     last_point: CGPoint,
+    /// Tracked modifier-key state applied as event flags.
     modifiers: Modifiers,
 }
 
@@ -132,8 +179,11 @@ unsafe impl Send for MacBackend {}
 // ScreenCaptureKit output object
 // ---------------------------------------------------------------------------------------------
 
+/// Objective-C instance variables of `StreamOutput`.
 struct OutputIvars {
+    /// Frame mailbox shared with the `Track`.
     latest: LatestFrame,
+    /// Error slot shared with the `Track`.
     error: ErrorSlot,
 }
 
@@ -141,12 +191,20 @@ define_class!(
     #[unsafe(super(NSObject))]
     #[name = "PrismaDeskStreamOutput"]
     #[ivars = OutputIvars]
+    /// ScreenCaptureKit output / delegate object bridging Objective-C callbacks into the track's
+    /// frame mailbox and error slot.
     struct StreamOutput;
 
+    // SAFETY: `StreamOutput` is an `NSObject` subclass and inherits its `NSObjectProtocol`
+    // conformance without adding conflicting protocol methods.
     unsafe impl NSObjectProtocol for StreamOutput {}
 
+    // SAFETY: only `stream:didOutputSampleBuffer:ofType:` is implemented, with the selector and
+    // signature required by `SCStreamOutput`; it forwards screen sample buffers to `OutputIvars`.
     unsafe impl SCStreamOutput for StreamOutput {
         #[unsafe(method(stream:didOutputSampleBuffer:ofType:))]
+        // SAFETY: Objective-C invokes this with a live `SCStream`, sample buffer and output type
+        // according to `SCStreamOutput`; the method only reads the sample buffer.
         unsafe fn stream_didOutputSampleBuffer_ofType(
             &self,
             _stream: &SCStream,
@@ -156,7 +214,8 @@ define_class!(
             if r#type != SCStreamOutputType::Screen {
                 return;
             }
-            // The returned pixel buffer is retained, so it stays valid after this callback.
+            // SAFETY: the sample buffer is valid for this callback and `image_buffer` returns a
+            // retained pixel buffer, so it stays valid after the callback returns.
             if let Some(image) = unsafe { sample_buffer.image_buffer() }
                 && let Ok(mut latest) = self.ivars().latest.lock()
             {
@@ -165,8 +224,12 @@ define_class!(
         }
     }
 
+    // SAFETY: only `stream:didStopWithError:` is implemented, with the selector and signature
+    // required by `SCStreamDelegate`; it records the error message.
     unsafe impl SCStreamDelegate for StreamOutput {
         #[unsafe(method(stream:didStopWithError:))]
+        // SAFETY: Objective-C invokes this with a live `SCStream` and `NSError` according to
+        // `SCStreamDelegate`; the method only reads the error description.
         unsafe fn stream_didStopWithError(&self, _stream: &SCStream, error: &NSError) {
             if let Ok(mut slot) = self.ivars().error.lock() {
                 *slot = Some(error.to_string());
@@ -176,8 +239,12 @@ define_class!(
 );
 
 impl StreamOutput {
+    /// Allocates an instance with the shared frame mailbox and error slot and initializes it via
+    /// `NSObject`'s `-init`.
     fn new(latest: LatestFrame, error: ErrorSlot) -> Retained<Self> {
         let this = Self::alloc().set_ivars(OutputIvars { latest, error });
+        // SAFETY: `this` is a freshly allocated `StreamOutput` whose ivars were just set;
+        // `-[NSObject init]` is safe on it and returns the initialized retained object.
         unsafe { msg_send![super(this), init] }
     }
 }
@@ -186,20 +253,39 @@ impl StreamOutput {
 // VideoToolbox encoder
 // ---------------------------------------------------------------------------------------------
 
+/// Callback context for one `VTCompressionSession`; owned by `VtEncoder` as a leaked `Box`.
 struct EncoderCtx {
+    /// Channel delivering finished Annex-B frames from the VideoToolbox callback thread to the
+    /// media thread.
     tx: std_mpsc::Sender<EncodedFrame>,
+    /// Next frame id assigned by the callback (starts at 1 and wraps on overflow).
     next_frame_id: u32,
+    /// Codec of the session, used by the callback to parse AVCC and parameter sets.
     codec: VideoCodec,
 }
 
+/// Thin owner of a `VTCompressionSession` plus its callback context and frame receiver.
 struct VtEncoder {
+    /// The compression session; invalidated in `Drop`.
     session: CFRetained<VTCompressionSession>,
-    /// Leaked Box<EncoderCtx> handed to VideoToolbox as the callback context.
+    /// Leaked `Box<EncoderCtx>` handed to VideoToolbox as the callback context.
     ctx: *mut EncoderCtx,
+    /// Receiver for frames sent by the callback.
     frames: std_mpsc::Receiver<EncodedFrame>,
 }
 
 impl VtEncoder {
+    /// Creates a real-time VideoToolbox compression session for `width` x `height` at `fps` and
+    /// `kbps` kbit/s using `codec` (AV1 falls back to H.264 because VideoToolbox has no AV1
+    /// encoder on this path).
+    ///
+    /// Frame reordering is disabled for low latency; HEVC uses the Main AutoLevel profile; the
+    /// session is tagged with BT.709 color primaries, transfer function and matrix (tag failures
+    /// are ignored). The leaked `EncoderCtx` is registered as the callback context.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string containing the `OSStatus` when session creation fails.
     fn new(
         width: u32,
         height: u32,
@@ -219,6 +305,9 @@ impl VtEncoder {
             VideoCodec::H264 | VideoCodec::Av1 => kCMVideoCodecType_H264,
         };
         let mut session_ptr: *mut VTCompressionSession = ptr::null_mut();
+        // SAFETY: `ctx` is a leaked `Box<EncoderCtx>` that stays valid until `VtEncoder::drop`
+        // invalidates the session and reclaims it; `vt_encode_callback` matches the expected
+        // callback signature and `session_ptr` is a valid out pointer.
         let status = unsafe {
             VTCompressionSession::create(
                 None,
@@ -234,10 +323,15 @@ impl VtEncoder {
             )
         };
         if status != 0 || session_ptr.is_null() {
+            // SAFETY: session creation failed, so no callback was registered and `ctx` is still
+            // owned exclusively by this function; reclaim the leaked box.
             unsafe { drop(Box::from_raw(ctx)) };
             return Err(format!("VideoToolbox 编码器创建失败（OSStatus {status}）"));
         }
+        // SAFETY: creation succeeded and returned a non-null, +1 retained session reference.
         let session = unsafe { CFRetained::from_raw(NonNull::new_unchecked(session_ptr)) };
+        // SAFETY: `session` is a live compression session and each key is a valid VideoToolbox
+        // property key; property-set failures are intentionally ignored for color tags.
         unsafe {
             set_bool(&session, kVTCompressionPropertyKey_RealTime, true);
             set_bool(&session, kVTCompressionPropertyKey_AllowFrameReordering, false);
@@ -278,6 +372,14 @@ impl VtEncoder {
         Ok(Self { session, ctx, frames })
     }
 
+    /// Submits `image` to the compression session with timestamp `pts` and `duration`,
+    /// optionally forcing a keyframe via `kVTEncodeFrameOptionKey_ForceKeyFrame`.
+    ///
+    /// Output arrives asynchronously through the callback into `self.frames`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string containing the `OSStatus` when `encode_frame` fails.
     fn encode(
         &mut self,
         image: &CVImageBuffer,
@@ -286,11 +388,14 @@ impl VtEncoder {
         force_keyframe: bool,
     ) -> Result<(), String> {
         let properties = force_keyframe.then(|| {
+            // SAFETY: the frame-option key is a process-lifetime CoreFoundation string constant.
             let key: &CFType = unsafe { kVTEncodeFrameOptionKey_ForceKeyFrame };
             let value: &CFType = CFBoolean::new(true).as_ref();
             CFDictionary::from_slices(&[key], &[value])
         });
         let frame_properties = properties.as_ref().map(|d| d.as_ref());
+        // SAFETY: `self.session` is a live session, `image` is valid for the call, and
+        // `frame_properties` (if any) outlives the call.
         let status = unsafe {
             self.session.encode_frame(
                 image,
@@ -310,7 +415,8 @@ impl VtEncoder {
 
 impl Drop for VtEncoder {
     fn drop(&mut self) {
-        // After invalidate() VideoToolbox makes no further callbacks, so the context can go.
+        // SAFETY: after `invalidate()` VideoToolbox makes no further callbacks, so the leaked
+        // callback context can be reclaimed.
         unsafe {
             self.session.invalidate();
             drop(Box::from_raw(self.ctx));
@@ -318,10 +424,20 @@ impl Drop for VtEncoder {
     }
 }
 
+/// Sets a boolean VideoToolbox session property; property-set failures are ignored.
+///
+/// # Safety
+///
+/// `session` must be a live `VTCompressionSession` and `key` a valid property key.
 unsafe fn set_bool(session: &VTCompressionSession, key: &CFString, value: bool) {
     VTSessionSetProperty(session, key, Some(CFBoolean::new(value).as_ref()));
 }
 
+/// Sets an `i32` VideoToolbox session property, skipping the call if `CFNumber` creation fails.
+///
+/// # Safety
+///
+/// `session` must be a live `VTCompressionSession` and `key` a valid property key.
 unsafe fn set_i32(session: &VTCompressionSession, key: &CFString, value: i32) {
     if let Some(number) = CFNumber::new(None, CFNumberType::SInt32Type, (&value as *const i32).cast()) {
         VTSessionSetProperty(session, key, Some(&*number));
@@ -329,6 +445,12 @@ unsafe fn set_i32(session: &VTCompressionSession, key: &CFString, value: i32) {
 }
 
 /// VideoToolbox output callback: runs on VideoToolbox's own thread.
+///
+/// # Safety
+///
+/// `refcon` must point to the live `EncoderCtx` registered for the session, and
+/// `sample_buffer` must follow VideoToolbox's callback contract. Null pointers, non-zero status
+/// and null sample buffers are ignored.
 unsafe extern "C-unwind" fn vt_encode_callback(
     refcon: *mut c_void,
     _source_frame_refcon: *mut c_void,
@@ -339,10 +461,14 @@ unsafe extern "C-unwind" fn vt_encode_callback(
     if refcon.is_null() || status != 0 || sample_buffer.is_null() {
         return;
     }
+    // SAFETY: `refcon` is the leaked `EncoderCtx` of the live session (checked non-null above),
+    // and VideoToolbox does not invoke this callback concurrently for one session.
     let ctx = unsafe { &mut *refcon.cast::<EncoderCtx>() };
+    // SAFETY: `sample_buffer` was checked non-null and is valid for the duration of the callback.
     let sample = unsafe { &*sample_buffer };
     let frame_id = ctx.next_frame_id;
     ctx.next_frame_id = ctx.next_frame_id.wrapping_add(1);
+    // SAFETY: `sample` is a valid sample buffer and the codec matches the session's format.
     if let Some(frame) = unsafe { annex_b_frame(sample, frame_id, ctx.codec) } {
         let _ = ctx.tx.send(frame);
     }
@@ -350,6 +476,15 @@ unsafe extern "C-unwind" fn vt_encode_callback(
 
 /// Turns one compressed AVCC sample into an Annex-B frame, with the parameter sets in front of
 /// every keyframe so a decoder can start on it.
+///
+/// Metadata is filled from the sample: keyframe detection comes from the bitstream's own NAL
+/// types, `substream_id` is always `0`, `is_intra_refresh` is always `false`, and the format
+/// tag is 4:2:0 for `codec`. Returns `None` when the data buffer or AVCC conversion fails.
+///
+/// # Safety
+///
+/// `sample` must be a valid `CMSampleBuffer` containing a compressed video sample buffer for the
+/// duration of the call.
 unsafe fn annex_b_frame(
     sample: &CMSampleBuffer,
     frame_id: u32,
@@ -365,6 +500,8 @@ unsafe fn annex_b_frame(
     {
         return None;
     }
+    // SAFETY: the block buffer returned a non-null pointer and `length` valid bytes, and
+    // `block` stays alive for the duration of this call.
     let avcc = unsafe { std::slice::from_raw_parts(data_ptr.cast::<u8>(), length) };
     // Taken from the bitstream itself: VideoToolbox marks sync samples by the IRAP NAL type.
     let is_keyframe = avcc_is_keyframe(avcc, codec);
@@ -374,7 +511,9 @@ unsafe fn annex_b_frame(
         && let Some(description) = sample.format_description()
     {
         let sets = match codec {
+            // SAFETY: `description` is a live format description owned by the sample buffer.
             VideoCodec::Hevc => unsafe { hevc_parameter_sets(&description) },
+            // SAFETY: `description` is a live format description owned by the sample buffer.
             _ => unsafe { h264_parameter_sets(&description) },
         };
         for set in sets {
@@ -396,7 +535,13 @@ unsafe fn annex_b_frame(
     })
 }
 
-/// Copies the SPS / PPS out of a format description.
+/// Copies the SPS / PPS parameter sets out of an H.264 format description, in index order.
+///
+/// Returns an empty list when the parameter set count query fails.
+///
+/// # Safety
+///
+/// `description` must be a valid H.264 `CMFormatDescription` for the duration of the call.
 unsafe fn h264_parameter_sets(description: &CMFormatDescription) -> Vec<Vec<u8>> {
     let mut sets = Vec::new();
     let mut count = 0usize;
@@ -427,13 +572,21 @@ unsafe fn h264_parameter_sets(description: &CMFormatDescription) -> Vec<Vec<u8>>
             && !data.is_null()
             && size > 0
         {
+            // SAFETY: CoreMedia returned a non-null pointer and valid byte count for this
+            // parameter set while `description` is alive.
             sets.push(unsafe { std::slice::from_raw_parts(data, size) }.to_vec());
         }
     }
     sets
 }
 
-/// Copies the VPS / SPS / PPS out of a format description.
+/// Copies the VPS / SPS / PPS parameter sets out of an HEVC format description, in index order.
+///
+/// Returns an empty list when the parameter set count query fails.
+///
+/// # Safety
+///
+/// `description` must be a valid HEVC `CMFormatDescription` for the duration of the call.
 unsafe fn hevc_parameter_sets(description: &CMFormatDescription) -> Vec<Vec<u8>> {
     let mut sets = Vec::new();
     let mut count = 0usize;
@@ -464,6 +617,8 @@ unsafe fn hevc_parameter_sets(description: &CMFormatDescription) -> Vec<Vec<u8>>
             && !data.is_null()
             && size > 0
         {
+            // SAFETY: CoreMedia returned a non-null pointer and valid byte count for this
+            // parameter set while `description` is alive.
             sets.push(unsafe { std::slice::from_raw_parts(data, size) }.to_vec());
         }
     }
@@ -475,6 +630,14 @@ unsafe fn hevc_parameter_sets(description: &CMFormatDescription) -> Vec<Vec<u8>>
 // ---------------------------------------------------------------------------------------------
 
 /// Asks ScreenCaptureKit for the shareable displays; blocks until the completion handler runs.
+///
+/// Excludes desktop windows and includes only on-screen windows, then waits up to 10 seconds on a
+/// channel for the completion handler. Error strings are user-facing Chinese messages.
+///
+/// # Errors
+///
+/// Returns an error message when ScreenCaptureKit reports an error (for example missing Screen
+/// Recording permission), returns a null content object, or does not answer within 10 seconds.
 fn shareable_content() -> Result<Retained<SCShareableContent>, String> {
     let (tx, rx) = std_mpsc::channel();
     let handler = RcBlock::new(move |content: *mut SCShareableContent, error: *mut NSError| {
@@ -482,14 +645,19 @@ fn shareable_content() -> Result<Retained<SCShareableContent>, String> {
             let reason = if error.is_null() {
                 "未知错误".to_string()
             } else {
+                // SAFETY: `error` was checked non-null and is valid for this callback.
                 unsafe { (*error).to_string() }
             };
             Err(format!("无法获取屏幕内容（需要在系统设置里授予“屏幕录制”权限）：{reason}"))
         } else {
+            // SAFETY: `content` was checked non-null; `retain` returns a +1 reference owned by
+            // the returned `Retained`.
             unsafe { Retained::retain(content) }.ok_or_else(|| "屏幕内容为空".to_string())
         };
         let _ = tx.send(result);
     });
+    // SAFETY: the completion handler block is valid for the call; ScreenCaptureKit retains it and
+    // invokes it asynchronously on its own queue.
     unsafe {
         SCShareableContent::getShareableContentExcludingDesktopWindows_onScreenWindowsOnly_completionHandler(
             false,
@@ -502,13 +670,28 @@ fn shareable_content() -> Result<Retained<SCShareableContent>, String> {
 }
 
 impl MacBackend {
+    /// Discovers shareable displays through ScreenCaptureKit and builds the backend.
+    ///
+    /// Each display's pixel size comes from its `CGDisplayMode` (falling back to
+    /// `CGDisplayPixelsWide` / `CGDisplayPixelsHigh`), rounded down to even values for 4:2:0
+    /// encoding; displays whose resulting width or height is below 16 pixels are skipped.
+    /// Refresh rates under 30 Hz fall back to 60 Hz, and the scale percentage is clamped to
+    /// `50..=400`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error message when shareable content cannot be fetched or no display survives
+    /// discovery.
     pub fn new() -> Result<Self, String> {
         let content = shareable_content()?;
+        // SAFETY: `content` is a retained `SCShareableContent`; reading its display list does not
+        // invalidate it.
         let sc_displays = unsafe { content.displays() };
         let main = CGMainDisplayID();
         let mut displays = Vec::new();
         for index in 0..sc_displays.count() {
             let sc_display = sc_displays.objectAtIndex(index);
+            // SAFETY: `sc_display` is an element of the live `sc_displays` array.
             let id = unsafe { sc_display.displayID() };
             let bounds = CGDisplayBounds(id);
             let (raw_w, raw_h, refresh_hz) = match CGDisplayCopyDisplayMode(id) {
@@ -585,6 +768,9 @@ impl MacBackend {
         })
     }
 
+    /// Maps normalized coordinates (`0.0..=1.0`) on the display identified by `surface_id` to a
+    /// global point using the display's bounds. Falls back to the main display, then the first
+    /// display, and returns `CGPoint::ZERO` when no displays exist.
     fn point_for(&self, surface_id: u64, norm_x: f32, norm_y: f32) -> CGPoint {
         let display = self
             .displays
@@ -603,12 +789,16 @@ impl MacBackend {
         )
     }
 
+    /// Posts a mouse event of `event_type` with `button` at the current `last_point`.
     fn post_mouse(&self, event_type: CGEventType, button: CGMouseButton) {
         if let Some(event) = CGEvent::new_mouse_event(None, event_type, self.last_point, button) {
             CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&event));
         }
     }
 
+    /// Injects one keyboard event for a Windows virtual-key code, updating the tracked modifier
+    /// flags for modifier keys and attaching the current flags to the posted `CGEvent`. Unknown
+    /// codes are ignored.
     fn key(&mut self, vk_code: u16, pressed: bool) {
         let Some((keycode, modifier)) = mac_keycode(vk_code) else {
             return;
@@ -626,6 +816,8 @@ impl MacBackend {
         }
     }
 
+    /// Injects `text` as a single key-down / key-up pair carrying the UTF-16 string; empty text
+    /// is ignored.
     fn type_text(&self, text: &str) {
         // One key-down / key-up pair carrying the whole text as its Unicode string.
         let utf16: Vec<u16> = text.encode_utf16().collect();
@@ -634,6 +826,8 @@ impl MacBackend {
         }
         for key_down in [true, false] {
             if let Some(event) = CGEvent::new_keyboard_event(None, 0, key_down) {
+                // SAFETY: `event` is a live keyboard event and `utf16` is a valid slice of exactly
+                // `utf16.len()` UTF-16 code units for the duration of the call.
                 unsafe {
                     CGEvent::keyboard_set_unicode_string(
                         Some(&event),
@@ -670,8 +864,10 @@ impl HostBackend for MacBackend {
             .find(|d| d.id == display_id)
             .ok_or_else(|| format!("没有显示器 {display_id}"))?;
         let fps = target_fps.clamp(15, 120);
-        // A client that cannot decode native 4:4:4 gets H.264 4:2:0: a Windows client without
-        // ffmpeg has no HEVC decoder unless a store extension is installed.
+        // Pick HEVC when the peer advertises any 4:4:4-class decode capability (native HEVC/AV1
+        // 4:4:4 or the Dual-NV12 shader path); otherwise fall back to H.264 4:2:0 because a
+        // Windows client without ffmpeg has no HEVC decoder unless a store extension is installed.
+        // The advertised profile is still 8-bit 4:2:0 regardless of codec.
         let codec = if caps.supports_hevc_444_hw
             || caps.supports_av1_444_hw
             || caps.supports_dual_nv12_shader
@@ -685,6 +881,9 @@ impl HostBackend for MacBackend {
         let latest: LatestFrame = Arc::new(StdMutex::new(None));
         let error: ErrorSlot = Arc::new(StdMutex::new(None));
         let output = StreamOutput::new(Arc::clone(&latest), Arc::clone(&error));
+        // SAFETY: `alloc()` returns a fresh uninitialized `SCContentFilter`; `initWithDisplay`
+        // consumes it, `info.sc_display` is alive in `self.displays`, and the empty `NSArray` is
+        // valid for the call.
         let filter = unsafe {
             SCContentFilter::initWithDisplay_excludingWindows(
                 SCContentFilter::alloc(),
@@ -692,7 +891,9 @@ impl HostBackend for MacBackend {
                 &NSArray::from_slice(&[] as &[&SCWindow]),
             )
         };
+        // SAFETY: `new()` returns a fresh default `SCStreamConfiguration` retained object.
         let config = unsafe { SCStreamConfiguration::new() };
+        // SAFETY: `config` was just created and is not shared yet; all setters take valid values.
         unsafe {
             config.setWidth(info.width as usize);
             config.setHeight(info.height as usize);
@@ -702,6 +903,8 @@ impl HostBackend for MacBackend {
             config.setShowsCursor(true);
         }
         let queue = DispatchQueue::new("com.prismadesk.capture", DispatchQueueAttr::SERIAL);
+        // SAFETY: `alloc()` returns a fresh uninitialized `SCStream`; init consumes it, and
+        // `filter`, `config` and `output` are live for the call.
         let stream = unsafe {
             SCStream::initWithFilter_configuration_delegate(
                 SCStream::alloc(),
@@ -710,6 +913,8 @@ impl HostBackend for MacBackend {
                 Some(ProtocolObject::from_ref(&*output)),
             )
         };
+        // SAFETY: `stream` is freshly initialized, `output` implements `SCStreamOutput`, and the
+        // serial `queue` is valid for the registration.
         unsafe {
             stream
                 .addStreamOutput_type_sampleHandlerQueue_error(
@@ -726,9 +931,12 @@ impl HostBackend for MacBackend {
                 if !err.is_null()
                     && let Ok(mut slot) = slot.lock()
                 {
+                    // SAFETY: `err` was checked non-null and is valid for this callback.
                     *slot = Some(unsafe { (*err).to_string() });
                 }
             });
+            // SAFETY: `stream` is initialized and the completion handler block is valid for the
+            // call; ScreenCaptureKit copies the block and invokes it asynchronously.
             unsafe { stream.startCaptureWithCompletionHandler(Some(&started)) };
         }
         // The completion handler runs asynchronously; give a start failure time to arrive.
@@ -766,6 +974,8 @@ impl HostBackend for MacBackend {
 
     fn close_track(&mut self, display_id: u32) {
         if let Some(track) = self.tracks.remove(&display_id) {
+            // SAFETY: `track.stream` is a live stream owned by this track; a `None` completion
+            // handler is allowed.
             unsafe { track.stream.stopCaptureWithCompletionHandler(None) };
             drop(track);
         }
@@ -776,6 +986,7 @@ impl HostBackend for MacBackend {
         display_id: u32,
         _timeout_ms: u32,
     ) -> Result<Vec<EncodedFrame>, String> {
+        // Capture is callback-driven, so no wait is performed here and `_timeout_ms` is unused.
         let track = self
             .tracks
             .get_mut(&display_id)
@@ -786,6 +997,8 @@ impl HostBackend for MacBackend {
         let Some(image) = track.latest.lock().ok().and_then(|mut latest| latest.take()) else {
             return Ok(Vec::new());
         };
+        // SAFETY: constructs `CMTime` values from the frame counter and a non-zero timescale
+        // (`fps` is clamped to `15..=120` in `configure_track`).
         let pts = unsafe { CMTime::new(track.next_pts, track.fps as i32) };
         let duration = unsafe { CMTime::new(1, track.fps as i32) };
         track.next_pts += 1;
@@ -885,15 +1098,24 @@ impl HostBackend for MacBackend {
     }
 }
 
+/// Role of a mapped virtual key in modifier-state tracking.
 enum ModifierKey {
+    /// Non-modifier key.
     Plain,
+    /// Shift key; updates `Modifiers::shift`.
     Shift,
+    /// Control key; updates `Modifiers::control`.
     Control,
+    /// Option key; updates `Modifiers::alternate`.
     Alternate,
+    /// Command key; updates `Modifiers::command`.
     Command,
 }
 
-/// Windows virtual-key code -> macOS virtual key code (ANSI layout) and modifier role.
+/// Maps a Windows virtual-key code to its macOS virtual key code (ANSI layout) and modifier role.
+///
+/// Covers ASCII letters, digits, F1-F12, common editing/navigation/punctuation keys and the
+/// left/right modifier keys; returns `None` for unmapped codes.
 fn mac_keycode(vk: u16) -> Option<(CGKeyCode, ModifierKey)> {
     use ModifierKey::{Alternate, Command, Control, Plain, Shift};
     let (code, modifier) = match vk {
