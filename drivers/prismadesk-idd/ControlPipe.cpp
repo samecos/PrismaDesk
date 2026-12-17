@@ -497,16 +497,42 @@ bool WritePipeResponse(HANDLE pipe, HANDLE ioEvent, HANDLE stopEvent, const Cont
     return true;
 }
 
+/// Returns true when a parsed non-zero-request command is structurally dispatchable.
+///
+/// Commands that address a display (create, resize, remove, stats) require a non-zero logical
+/// display id; display id 0 is reserved for the internal headless bootstrap and is never a valid
+/// pipe target. capabilities has no display target. Validation runs before the handler so an
+/// invalid command cannot create, resize, remove or inspect any monitor.
+bool IsDispatchableControlCommand(const ControlCommand& command)
+{
+    switch (command.kind)
+    {
+    case ControlCommand::Kind::Create:
+    case ControlCommand::Kind::Resize:
+    case ControlCommand::Kind::Remove:
+    case ControlCommand::Kind::Stats:
+        return command.display_id != 0;
+    case ControlCommand::Kind::Capabilities:
+        return command.display_id == 0;
+    case ControlCommand::Kind::Invalid:
+    default:
+        return false;
+    }
+}
+
 /// Processes every complete newline-terminated line in pending and writes one response each.
 ///
 /// A trailing CR is stripped and empty lines are skipped without a response. Each non-empty
-/// line is parsed and dispatched to handler on the calling thread: parse failures answer
-/// "invalid_command", a missing handler answers "handler_unavailable" and exceptions answer
-/// "internal_error". Every response echoes request_id and display_id from the parsed command
-/// and falls back to the command's op string, then "invalid", when the handler left op empty.
-/// When an unterminated line grows beyond kMaxPendingLineBytes it is discarded through the
-/// next newline, discardingUntilNewline is set, and one "line_too_long" response is sent.
-/// Returns false if writing a response fails, meaning the connection should be closed.
+/// line is parsed and validated before the handler runs: parse failures and unknown operations
+/// answer "invalid_command", a zero request_id answers "request_id_required" without invoking
+/// the handler (so invalid commands have no side effects), an invalid or zero display identity
+/// for the selected operation answers "invalid_command" before the handler, a missing handler
+/// answers "handler_unavailable" and exceptions answer "internal_error". Every response echoes
+/// request_id and display_id from the parsed command and falls back to the command's op string,
+/// then "invalid", when the handler left op empty. When an unterminated line grows beyond
+/// kMaxPendingLineBytes it is discarded through the next newline, discardingUntilNewline is set,
+/// and one "line_too_long" response is sent. Returns false if writing a response fails, meaning
+/// the connection should be closed.
 bool ProcessBufferedLines(
     std::string& pending,
     bool& discardingUntilNewline,
@@ -549,6 +575,17 @@ bool ProcessBufferedLines(
             {
                 response.error = "invalid_command";
             }
+            else if (command.request_id == 0)
+            {
+                // Reject before invoking the handler so an uncorrelatable request has no side
+                // effects (no monitor create, resize, remove or stats access).
+                response.error = "request_id_required";
+            }
+            else if (!IsDispatchableControlCommand(command))
+            {
+                // Unknown operation or invalid/zero display identity: reject before the handler.
+                response.error = "invalid_command";
+            }
             else if (handler)
             {
                 response = handler(command);
@@ -571,13 +608,6 @@ bool ProcessBufferedLines(
         if (response.op.empty())
         {
             response.op = command.op.empty() ? "invalid" : command.op;
-        }
-        // A duplex success must be correlatable. Legacy write-only clients ignore this response,
-        // while duplex clients must send a non-zero request id and receive an explicit failure.
-        if (command.request_id == 0 && response.ok)
-        {
-            response.ok = false;
-            response.error = "request_id_required";
         }
         if (!WritePipeResponse(pipe, ioEvent, stopEvent, response))
         {

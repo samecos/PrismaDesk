@@ -2324,9 +2324,11 @@ impl HybridSessionTransport {
     /// A `ControlAckPacket` carrying `cumulative_ack` and a 64-bit selective bitmap starting at
     /// `cumulative_ack + 1` is sent to `src` (or over the active path) for every accepted,
     /// duplicate, or in-order reliable frame. A newly arrived out-of-order frame dropped because
-    /// the buffer is full is not acknowledged. The first message ready for delivery is returned;
-    /// any additional ones are queued for the next [`Self::recv_event`] or
-    /// [`Self::recv_fed_event`] call.
+    /// the buffer is full is not acknowledged. Every message ready for delivery is appended, in
+    /// reliable sequence order, to the shared FIFO `ready_events` queue and this function returns
+    /// `Ok(None)`. All receive entry points (punch race, `recv_event` and `recv_fed_event`) then
+    /// drain that same queue, so an early control frame received during the punch race cannot
+    /// overtake or be reordered behind a released contiguous successor.
     ///
     /// # Errors
     ///
@@ -2398,18 +2400,17 @@ impl HybridSessionTransport {
 
         self.send_control_ack(&ack_pkt, src).await;
 
-        let mut iter = deliverable.into_iter();
-        let Some(first) = iter.next() else {
+        if deliverable.is_empty() {
             return Ok(None);
-        };
-        let rest: Vec<ControlMessage> = iter.collect();
-        if !rest.is_empty() {
-            let mut ready = self.ready_events.lock();
-            for m in rest {
-                ready.push_back(InboundMediaEvent::Control(m));
-            }
         }
-        Ok(Some(InboundMediaEvent::Control(first)))
+        // Every deliverable message enters the single shared FIFO in reliable sequence order.
+        // Returning the first message here would make the punch-race loop re-append it after
+        // its successors, reversing e.g. 2 -> 1 delivery when seq 1 releases buffered seq 2.
+        let mut ready = self.ready_events.lock();
+        for message in deliverable {
+            ready.push_back(InboundMediaEvent::Control(message));
+        }
+        Ok(None)
     }
 
     /// Reassembles a fragmented Control / CursorFastPath / AudioFrame message.
@@ -2533,5 +2534,114 @@ impl HybridSessionTransport {
         } else {
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::DeviceIdentity;
+    use prismadesk_proto::VideoFeedback;
+
+    fn reliable_control_datagram(
+        cipher: &SessionCipher,
+        session_id: u64,
+        packet_seq: u64,
+        reliable_seq: u32,
+        message: &ControlMessage,
+    ) -> Bytes {
+        let mut body = Vec::new();
+        body.extend_from_slice(
+            &encode_bincode(&ReliableControlHeader {
+                reliable_seq,
+                cumulative_ack: 0,
+            })
+            .expect("encode reliable header"),
+        );
+        body.extend_from_slice(&encode_bincode(message).expect("encode control message"));
+        let header = WireHeader::new(
+            ChannelKind::Control,
+            WireHeader::FLAG_ENCRYPTED
+                | WireHeader::FLAG_URGENT
+                | WireHeader::FLAG_RELIABLE_CONTROL,
+            session_id,
+            packet_seq,
+            0,
+        );
+        Bytes::from(
+            cipher
+                .seal_datagram(header, &body)
+                .expect("seal reliable control"),
+        )
+    }
+
+    #[tokio::test]
+    async fn reliable_control_ooo_during_punch_race_is_delivered_in_order() {
+        let client_key = DeviceIdentity::generate();
+        let host_key = DeviceIdentity::generate();
+        let session_id = 0x0A0B_0C0D;
+        let host_sock = Arc::new(HybridSessionTransport::bind_any_ipv4(0).unwrap());
+        let host_addr = SocketAddr::new(
+            Ipv4Addr::LOCALHOST.into(),
+            host_sock.local_addr().unwrap().port(),
+        );
+        let c_cipher = Arc::new(
+            SessionCipher::from_ecdh(&client_key, &host_key.public_bytes(), session_id, true)
+                .unwrap(),
+        );
+        let h_cipher = Arc::new(
+            SessionCipher::from_ecdh(&host_key, &client_key.public_bytes(), session_id, false)
+                .unwrap(),
+        );
+        let host_tx = Arc::new(HybridSessionTransport::new(
+            host_sock, session_id, "host", h_cipher, 1,
+        ));
+
+        let msg1 = ControlMessage::VideoFeedback(VideoFeedback::RequestKeyframe { track_id: 1 });
+        let msg2 = ControlMessage::VideoFeedback(VideoFeedback::RequestKeyframe { track_id: 2 });
+        // Send reliable seq 2 first with packet seq 1, then seq 1 with packet seq 2, after the
+        // race has entered its UDP receive window and before it ends.
+        let packet2 = reliable_control_datagram(&c_cipher, session_id, 1, 2, &msg2);
+        let packet1 = reliable_control_datagram(&c_cipher, session_id, 2, 1, &msg1);
+
+        let race_host = Arc::clone(&host_tx);
+        let race = tokio::spawn(async move {
+            race_host
+                .start_punch_and_relay_race(
+                    NatType::PortRestrictedCone,
+                    &[],
+                    None,
+                    1,
+                    Duration::from_millis(250),
+                )
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        sender.send_to(packet2.as_ref(), host_addr).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        sender.send_to(packet1.as_ref(), host_addr).await.unwrap();
+
+        let path = race.await.unwrap().expect("race result");
+        assert!(
+            path.is_none(),
+            "no direct path is created by control traffic alone"
+        );
+
+        let mut delivered = Vec::new();
+        for _ in 0..2 {
+            let event = tokio::time::timeout(Duration::from_secs(1), host_tx.recv_event())
+                .await
+                .expect("queued reliable control must be delivered after the race")
+                .expect("recv_event");
+            match event {
+                InboundMediaEvent::Control(ControlMessage::VideoFeedback(
+                    VideoFeedback::RequestKeyframe { track_id },
+                )) => delivered.push(track_id),
+                other => panic!("unexpected event: {other:?}"),
+            }
+        }
+        assert_eq!(delivered, vec![1, 2]);
     }
 }

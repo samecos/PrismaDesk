@@ -760,6 +760,23 @@ impl RelayManager {
         )
     }
 
+    /// Removes `session_id` only when the stored allocation is still the same object.
+    ///
+    /// An expired task can hold an `Arc` captured before another task removed and re-allocated
+    /// the same session ID. Unconditional removal would delete the new session, so removal is
+    /// conditioned on pointer identity with `session`.
+    fn remove_session_if_current(&self, session_id: u64, session: &Arc<RelaySession>) -> bool {
+        match self.sessions.entry(session_id) {
+            dashmap::mapref::entry::Entry::Occupied(occupied)
+                if Arc::ptr_eq(occupied.get(), session) =>
+            {
+                occupied.remove();
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Shared bind path: checks expiry and token, then binds the peer and refreshes the TTL.
     ///
     /// Expired allocations are removed eagerly before returning [`RelayError::Expired`].
@@ -777,7 +794,7 @@ impl RelayManager {
             .ok_or(RelayError::UnknownSession(session_id))?;
 
         if session.is_expired() {
-            self.sessions.remove(&session_id);
+            self.remove_session_if_current(session_id, &session);
             return Err(RelayError::Expired(session_id));
         }
         if !session.matches_token(auth_token) {
@@ -828,7 +845,7 @@ impl RelayManager {
             .ok_or(RelayError::UnknownSession(session_id))?;
 
         if session.is_expired() {
-            self.sessions.remove(&session_id);
+            self.remove_session_if_current(session_id, &session);
             return Err(RelayError::Expired(session_id));
         }
 
@@ -1785,6 +1802,48 @@ mod tests {
 
         tokio::time::sleep(Duration::from_millis(80)).await;
         assert_eq!(manager.reap_expired(), 1);
+        assert_eq!(manager.session_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn stale_expired_cleanup_does_not_remove_reallocated_session() {
+        let socket = loopback_udp(0).expect("bind");
+        let addr = socket.local_addr().expect("addr");
+        let manager = RelayManager::new(socket, addr, None, Duration::from_secs(60));
+        let old_ticket = manager.allocate_with_ttl(77, Duration::from_millis(30));
+        let old_session = manager
+            .sessions
+            .get(&77)
+            .map(|entry| Arc::clone(&entry))
+            .expect("old session");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(old_session.is_expired());
+        assert_eq!(manager.reap_expired(), 1);
+        assert_eq!(manager.session_count(), 0);
+
+        // Recreate a new session with the same ID while the stale task still holds the old Arc.
+        let new_ticket = manager.allocate_with_ttl(77, Duration::from_secs(60));
+        let new_session = manager
+            .sessions
+            .get(&77)
+            .map(|entry| Arc::clone(&entry))
+            .expect("new session");
+        assert!(!Arc::ptr_eq(&old_session, &new_session));
+        assert_ne!(new_ticket.auth_token, old_ticket.auth_token);
+
+        // Stale cleanup must not delete the replacement session.
+        assert!(!manager.remove_session_if_current(77, &old_session));
+        assert_eq!(manager.session_count(), 1);
+        let stored = manager
+            .sessions
+            .get(&77)
+            .map(|entry| Arc::clone(&entry))
+            .expect("replacement session must survive");
+        assert!(Arc::ptr_eq(&stored, &new_session));
+        assert!(stored.matches_token(&new_ticket.auth_token));
+
+        // Cleanup with the current Arc removes the session.
+        assert!(manager.remove_session_if_current(77, &new_session));
         assert_eq!(manager.session_count(), 0);
     }
 

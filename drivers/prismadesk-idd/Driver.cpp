@@ -847,14 +847,40 @@ void IndirectDeviceContext::EnsureDefaultMonitorIfHeadless()
     ApplyCommand(command, true);
 }
 
+/// Returns true when a command carries a valid execution identity.
+///
+/// Pipe commands must have a non-zero request_id for response correlation; display-addressing
+/// commands (create, resize, remove, stats) also require a non-zero display_id, while
+/// capabilities must not target a display. Commands flagged autoCreated (the internal headless
+/// bootstrap) are the only exception and bypass this check in ApplyCommand().
+bool IsExecutableControlCommand(const ControlCommand& command)
+{
+    switch (command.kind)
+    {
+    case ControlCommand::Kind::Create:
+    case ControlCommand::Kind::Resize:
+    case ControlCommand::Kind::Remove:
+    case ControlCommand::Kind::Stats:
+        return command.request_id != 0 && command.display_id != 0;
+    case ControlCommand::Kind::Capabilities:
+        return command.request_id != 0 && command.display_id == 0;
+    case ControlCommand::Kind::Invalid:
+    default:
+        return false;
+    }
+}
+
 /// Handles one control command under m_Lock and returns the completed response envelope.
 ///
 /// Rejects commands with adapter_not_ready while shutting down or before adapter readiness.
-/// Dispatches Create, Resize, Remove, Capabilities and Stats; display_id lookup for Stats uses
-/// FindSlotByDisplayId() and returns display_not_found when absent. Unknown kinds return
-/// unsupported_operation and any thrown exception returns internal_error. The envelope fields
-/// request_id, op, display_id, max_monitors and active_monitors are filled for every response,
-/// success or failure. autoCreated is true for the headless bootstrap create.
+/// Non-autoCreated commands are validated before dispatch: a zero request_id answers
+/// request_id_required and an unrecognized kind or invalid/zero display identity answers
+/// invalid_command without touching any slot or IddCx object. Dispatches Create, Resize, Remove,
+/// Capabilities and Stats; display_id lookup for Stats uses FindSlotByDisplayId() and returns
+/// display_not_found when absent. Unknown kinds return unsupported_operation and any thrown
+/// exception returns internal_error. The envelope fields request_id, op, display_id,
+/// max_monitors and active_monitors are filled for every response, success or failure.
+/// autoCreated is true for the headless bootstrap create.
 ControlResponse IndirectDeviceContext::ApplyCommand(const ControlCommand& command, bool autoCreated)
 {
     // Serializes commands from the pipe worker with WDF/IddCx lifecycle callbacks.
@@ -863,6 +889,16 @@ ControlResponse IndirectDeviceContext::ApplyCommand(const ControlCommand& comman
     if (m_ShuttingDown || !m_AdapterReady || m_Adapter == nullptr)
     {
         response.error = "adapter_not_ready";
+    }
+    else if (!autoCreated && !IsExecutableControlCommand(command))
+    {
+        // Defense in depth for non-pipe callers and malformed commands: reject before touching
+        // any monitor slot or IddCx object. The internal headless bootstrap create is exempt.
+        response.error = command.request_id == 0 ? "request_id_required" : "invalid_command";
+        PrismaIddLog(
+            "command rejected before execution: invalid command identity (kind=%d display_id=%u)",
+            static_cast<int>(command.kind),
+            command.display_id);
     }
     else
     {
