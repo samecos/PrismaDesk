@@ -6,6 +6,8 @@
 //! pure state machine for both so the UI can resolve a target, detect unattributed focus and
 //! release held inputs when ownership moves.
 
+use prismadesk_proto::InputEvent;
+
 /// Stable identifier assigned to a connected session tab.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SessionId(pub u64);
@@ -219,6 +221,36 @@ impl InputTargetState {
         None
     }
 
+    /// Only the focused window can originate input. Pointer coordinates and buttons stay
+    /// on their own display even when keyboard and IME broadcast is enabled.
+    pub fn resolve_satellite_input(
+        &self,
+        session: SessionId,
+        surface_id: u64,
+        event: &InputEvent,
+        broadcast: bool,
+    ) -> InputRoute {
+        if !self
+            .focused_satellite()
+            .is_some_and(|(id, display)| id == session && u64::from(display) == surface_id)
+        {
+            return InputRoute::Paused;
+        }
+        let is_key = matches!(
+            event,
+            InputEvent::KeyboardKey { .. } | InputEvent::UnicodeText { .. }
+        );
+        self.resolve(broadcast && is_key)
+    }
+
+    /// Change broadcast scope and return the old destinations that may still hold inputs.
+    #[must_use]
+    pub fn toggle_broadcast(&self, broadcast: &mut bool) -> ReleaseTargets {
+        let old_route = self.resolve(*broadcast);
+        *broadcast = !*broadcast;
+        release_targets(old_route, self.resolve(*broadcast), false)
+    }
+
     /// Resolves the input destination for the current focus state and broadcast flag.
     ///
     /// Unknown focus pauses control even when the broadcast toggle was left on. Broadcast still
@@ -249,7 +281,6 @@ mod tests {
     use super::*;
     use crate::input::HeldInputTracker;
     use crate::ui::{SystemChord, build_modifier_release_batch, build_system_chord_events};
-    use prismadesk_proto::InputEvent;
 
     /// In-memory stand-in for one connected session's input queue and held-key tracker.
     struct FakeInputSession {
@@ -622,6 +653,104 @@ mod tests {
         dispatch_route(state.resolve(true), &mut broadcast, &chord);
         let after: Vec<usize> = broadcast.iter().map(|s| s.received.len()).collect();
         assert_eq!(before, after);
+    }
+
+    #[test]
+    fn satellite_input_requires_the_focused_session_and_display_even_in_broadcast() {
+        let (mut state, a, _, c) = make_three();
+        let pointer = |surface_id| InputEvent::MouseMoveAbsolute {
+            surface_id,
+            norm_x: 0.25,
+            norm_y: 0.5,
+        };
+        let ctrl = key(0x1D, 0xA2, true);
+        let ime = InputEvent::UnicodeText { text: "字".into() };
+        let paused = InputRoute::Paused;
+        assert_eq!(state.resolve_satellite_input(c, 20, &ctrl, true), paused);
+        state.on_satellite_focus(c, 20, true);
+        for broadcast in [false, true] {
+            let route = |id, surface, event: &InputEvent| {
+                state.resolve_satellite_input(id, surface, event, broadcast)
+            };
+            assert_eq!(route(a, 20, &pointer(20)), paused);
+            assert_eq!(route(c, 10, &pointer(10)), paused);
+            assert_eq!(route(a, 20, &ctrl), paused);
+            assert_eq!(route(c, 10, &ime), paused);
+            assert_eq!(route(c, 20, &pointer(20)), InputRoute::Single(c));
+            assert_eq!(route(c, 20, &ime), state.resolve(broadcast));
+        }
+
+        // The activation click follows the new window's focus claim.
+        state.on_satellite_focus(a, 10, true);
+        let click = InputEvent::MouseButton {
+            surface_id: 10,
+            button: prismadesk_proto::MouseButton::Left,
+            pressed: true,
+        };
+        assert_eq!(
+            state.resolve_satellite_input(a, 10, &click, true),
+            InputRoute::Single(a)
+        );
+        state.on_satellite_focus(a, 10, false);
+        for event in [pointer(10), click, ctrl, ime] {
+            assert_eq!(state.resolve_satellite_input(a, 10, &event, true), paused);
+        }
+    }
+
+    #[test]
+    fn broadcast_toggle_releases_old_targets_before_the_next_satellite_input() {
+        let (mut state, a, b, c) = make_three();
+        let mut sessions = [a, b, c].map(FakeInputSession::new);
+        state.on_satellite_focus(c, 20, true);
+        let mut broadcast = false;
+        let ctrl = key(0x1D, 0xA2, true);
+        let press = |sessions: &mut [FakeInputSession], broadcast| {
+            let route = state.resolve_satellite_input(c, 20, &ctrl, broadcast);
+            dispatch_route(route, sessions, std::slice::from_ref(&ctrl));
+        };
+        press(&mut sessions, broadcast);
+        let releases = state.toggle_broadcast(&mut broadcast);
+        assert_eq!(releases, ReleaseTargets::One(c));
+        apply_release(releases, &mut sessions);
+        assert!(sessions[2].held.is_empty());
+        assert!(sessions[..2].iter().all(|s| s.received.is_empty()));
+
+        // The key was broadcast earlier in this frame; disabling must release every host.
+        press(&mut sessions, broadcast);
+        assert!(sessions.iter().all(|s| s.received.last() == Some(&ctrl)));
+        let releases = state.toggle_broadcast(&mut broadcast);
+        assert_eq!(releases, ReleaseTargets::All);
+        apply_release(releases, &mut sessions);
+        assert!(sessions.iter().all(|s| s.held.is_empty()));
+        press(&mut sessions, broadcast);
+        for session in &sessions[..2] {
+            assert_eq!(session.received.last(), Some(&InputEvent::ReleaseAllKeys));
+        }
+        assert_eq!(sessions[2].received.last(), Some(&ctrl));
+    }
+
+    #[test]
+    fn satellite_focus_loss_releases_broadcast_keys_and_blocks_late_input() {
+        let (mut state, a, b, c) = make_three();
+        let mut sessions = [a, b, c].map(FakeInputSession::new);
+        let mut broadcast = true;
+        state.on_satellite_focus(a, 10, true);
+        let ctrl = key(0x1D, 0xA2, true);
+        let old = state.resolve_satellite_input(a, 10, &ctrl, broadcast);
+        dispatch_route(old, &mut sessions, std::slice::from_ref(&ctrl));
+        state.on_satellite_focus(a, 10, false);
+        apply_release(
+            release_targets(old, state.resolve(broadcast), true),
+            &mut sessions,
+        );
+        let late = state.resolve_satellite_input(a, 10, &ctrl, broadcast);
+        dispatch_route(late, &mut sessions, std::slice::from_ref(&ctrl));
+        for session in &sessions {
+            assert_eq!(session.received.first(), Some(&ctrl));
+            assert_eq!(session.received.last(), Some(&InputEvent::ReleaseAllKeys));
+            assert!(session.held.is_empty());
+        }
+        assert_eq!(state.toggle_broadcast(&mut broadcast), ReleaseTargets::None);
     }
 
     #[test]

@@ -38,7 +38,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{Receiver, Sender};
 
 use prismadesk_proto::{DisplayDescriptor, InputEvent};
 
@@ -176,6 +176,45 @@ pub enum SatelliteInputEvent {
     WindowClosed { display_id: u32 },
     /// Focus entered (`focused = true`) or left (`focused = false`) a satellite window.
     FocusChanged { display_id: u32, focused: bool },
+}
+
+/// Local ordering metadata; only the payload is ever forwarded to a remote session.
+pub(crate) struct SequencedSatelliteEvent {
+    sequence: u64,
+    pub event: SatelliteInputEvent,
+}
+
+// Serialize stamping and enqueueing with the frame snapshot. Otherwise a sender could
+// reserve an earlier number but publish it only after a later event was already drained.
+static SATELLITE_SEQUENCE: parking_lot::Mutex<u64> = parking_lot::Mutex::new(0);
+
+#[derive(Clone)]
+struct SatelliteEventSender(Sender<SequencedSatelliteEvent>);
+
+impl SatelliteEventSender {
+    fn emit(&self, event: SatelliteInputEvent) {
+        let mut sequence = SATELLITE_SEQUENCE.lock();
+        *sequence += 1;
+        let _ = self.0.send(SequencedSatelliteEvent {
+            sequence: *sequence,
+            event,
+        });
+    }
+}
+
+/// Take one consistent snapshot across session channels, then sort outside the lock.
+pub(crate) fn drain_satellite_events<'a>(
+    sources: impl IntoIterator<Item = (usize, &'a Receiver<SequencedSatelliteEvent>)>,
+) -> Vec<(usize, SequencedSatelliteEvent)> {
+    let mut events = Vec::new();
+    {
+        let _snapshot = SATELLITE_SEQUENCE.lock();
+        for (idx, rx) in sources {
+            events.extend(rx.try_iter().map(|event| (idx, event)));
+        }
+    }
+    events.sort_unstable_by_key(|(_, event)| event.sequence);
+    events
 }
 
 /// Live DXGI SwapChain presentation telemetry for a satellite window.
@@ -490,7 +529,7 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
             monitor_slot: usize,
             borderless_fullscreen: bool,
             show_window: bool,
-            input_tx: Sender<SatelliteInputEvent>,
+            input_tx: SatelliteEventSender,
         ) -> Result<Self, String> {
             let display_id = spec.display_id;
             let mailbox = Arc::new(SharedFrameMailbox {
@@ -694,7 +733,7 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
         /// Surface identifier sent with input events; always `display_id as u64`.
         surface_id: u64,
         /// Channel delivering input/focus/fullscreen/close events to the desktop client.
-        input_tx: Sender<SatelliteInputEvent>,
+        input_tx: SatelliteEventSender,
         /// Current client-area width in pixels, updated from `WM_SIZE`.
         client_w: u32,
         /// Current client-area height in pixels, updated from `WM_SIZE`.
@@ -1216,7 +1255,7 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
         monitor_slot: usize,
         start_fullscreen: bool,
         show_window: bool,
-        input_tx: Sender<SatelliteInputEvent>,
+        input_tx: SatelliteEventSender,
         mailbox: Arc<SharedFrameMailbox>,
         stop: Arc<AtomicBool>,
         ready_tx: mpsc::SyncSender<Result<isize, String>>,
@@ -1489,7 +1528,7 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
                     .telem
                     .fullscreen
                     .store(wnd_state.fullscreen, Ordering::Relaxed);
-                let _ = input_tx.send(SatelliteInputEvent::FullscreenToggled {
+                input_tx.emit(SatelliteInputEvent::FullscreenToggled {
                     display_id: wnd_state.display_id,
                     fullscreen: wnd_state.fullscreen,
                 });
@@ -1887,7 +1926,7 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             WM_SETFOCUS => {
-                let _ = st.input_tx.send(SatelliteInputEvent::FocusChanged {
+                st.input_tx.emit(SatelliteInputEvent::FocusChanged {
                     display_id: st.display_id,
                     focused: true,
                 });
@@ -1896,7 +1935,7 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
             WM_KILLFOCUS => {
                 st.buttons_mask = 0;
                 st.fullscreen_hotkey_down = false;
-                let _ = st.input_tx.send(SatelliteInputEvent::FocusChanged {
+                st.input_tx.emit(SatelliteInputEvent::FocusChanged {
                     display_id: st.display_id,
                     focused: false,
                 });
@@ -1908,7 +1947,7 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
                 if let Some((norm_x, norm_y)) =
                     normalize_viewport_point(x, y, st.viewport, st.buttons_mask != 0)
                 {
-                    let _ = st.input_tx.send(SatelliteInputEvent::Input {
+                    st.input_tx.emit(SatelliteInputEvent::Input {
                         surface_id: st.surface_id,
                         event: InputEvent::MouseMoveAbsolute {
                             surface_id: st.surface_id,
@@ -1958,7 +1997,7 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
                 let (x, y) = unpack_point(lparam);
                 st.ime_caret_client = POINT { x, y };
                 if let Some((norm_x, norm_y)) = normalize_viewport_point(x, y, st.viewport, true) {
-                    let _ = st.input_tx.send(SatelliteInputEvent::Input {
+                    st.input_tx.emit(SatelliteInputEvent::Input {
                         surface_id: st.surface_id,
                         event: InputEvent::MouseMoveAbsolute {
                             surface_id: st.surface_id,
@@ -1967,7 +2006,7 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
                         },
                     });
                 }
-                let _ = st.input_tx.send(SatelliteInputEvent::Input {
+                st.input_tx.emit(SatelliteInputEvent::Input {
                     surface_id: st.surface_id,
                     event: InputEvent::MouseButton {
                         surface_id: st.surface_id,
@@ -1986,7 +2025,7 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
                 } else {
                     (0.0, raw_delta)
                 };
-                let _ = st.input_tx.send(SatelliteInputEvent::Input {
+                st.input_tx.emit(SatelliteInputEvent::Input {
                     surface_id: st.surface_id,
                     event: InputEvent::MouseWheel {
                         surface_id: st.surface_id,
@@ -2012,7 +2051,7 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
                         let himc = ImmGetContext(hwnd);
                         if !himc.is_invalid() {
                             if let Some(text) = read_ime_result_string(himc) {
-                                let _ = st.input_tx.send(SatelliteInputEvent::Input {
+                                st.input_tx.emit(SatelliteInputEvent::Input {
                                     surface_id: st.surface_id,
                                     event: InputEvent::UnicodeText { text },
                                 });
@@ -2077,7 +2116,7 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
                     }
                 }
 
-                let _ = st.input_tx.send(SatelliteInputEvent::Input {
+                st.input_tx.emit(SatelliteInputEvent::Input {
                     surface_id: st.surface_id,
                     event: InputEvent::KeyboardKey {
                         scancode,
@@ -2092,7 +2131,7 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
                 // Defer destruction to the message loop (which breaks on `close_req` and runs
                 // the full teardown path); notify the manager so it can drop the closed worker.
                 st.close_req = true;
-                let _ = st.input_tx.send(SatelliteInputEvent::WindowClosed {
+                st.input_tx.emit(SatelliteInputEvent::WindowClosed {
                     display_id: st.display_id,
                 });
                 LRESULT(0)
@@ -2175,7 +2214,7 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
     /// Multi-monitor native Win32 D3D11 Flip-Model satellite window manager.
     pub struct InnerManager {
         /// Cloned into each spawned satellite window for event delivery.
-        input_tx: Sender<SatelliteInputEvent>,
+        input_tx: SatelliteEventSender,
         /// Open satellite windows keyed by remote `display_id`.
         windows: HashMap<u32, Arc<SatelliteWindowWorker>>,
         /// Whether windows created from now on are shown immediately.
@@ -2184,9 +2223,9 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
 
     impl InnerManager {
         /// Creates an empty manager whose windows are shown on creation.
-        pub fn new(input_tx: Sender<SatelliteInputEvent>) -> Self {
+        pub fn new(input_tx: Sender<SequencedSatelliteEvent>) -> Self {
             Self {
-                input_tx,
+                input_tx: SatelliteEventSender(input_tx),
                 windows: HashMap::new(),
                 show_windows: true,
             }
@@ -2343,7 +2382,7 @@ pub struct SatelliteWindowManager {
     inner: imp::InnerManager,
     /// Placeholder that keeps the input channel type in the non-Windows build.
     #[cfg(not(windows))]
-    _input_tx: Sender<SatelliteInputEvent>,
+    _input_tx: Sender<SequencedSatelliteEvent>,
 }
 
 impl SatelliteWindowManager {
@@ -2351,7 +2390,7 @@ impl SatelliteWindowManager {
     ///
     /// No windows are created until [`SatelliteWindowManager::open_or_update_window`] or
     /// [`SatelliteWindowManager::sync_topology`] is called.
-    pub fn new(input_tx: Sender<SatelliteInputEvent>) -> Self {
+    pub fn new(input_tx: Sender<SequencedSatelliteEvent>) -> Self {
         Self {
             #[cfg(windows)]
             inner: imp::InnerManager::new(input_tx),
@@ -2593,6 +2632,54 @@ impl Drop for SatelliteWindowManager {
 mod tests {
     use super::*;
     use std::sync::mpsc;
+
+    #[test]
+    fn satellite_events_merge_by_emission_order_across_session_channels() {
+        let (tx_c, rx_c) = mpsc::channel();
+        let (tx_a, rx_a) = mpsc::channel();
+        let (c, a) = (SatelliteEventSender(tx_c), SatelliteEventSender(tx_a));
+        let focus = |display_id, focused| SatelliteInputEvent::FocusChanged {
+            display_id,
+            focused,
+        };
+        let ctrl = |surface_id| SatelliteInputEvent::Input {
+            surface_id,
+            event: InputEvent::KeyboardKey {
+                scancode: 0x1D,
+                vk_code: 0xA2,
+                pressed: true,
+                is_extended: false,
+            },
+        };
+        // C precedes A in the tab list, even when A emitted the first events.
+        let drain = || {
+            drain_satellite_events([(0, &rx_c), (1, &rx_a)])
+                .into_iter()
+                .map(|(idx, stamped)| (idx, stamped.event))
+                .collect::<Vec<_>>()
+        };
+        a.emit(focus(10, true));
+        a.emit(ctrl(10));
+        a.emit(focus(10, false));
+        c.emit(focus(20, true));
+        assert_eq!(
+            drain(),
+            vec![
+                (1, focus(10, true)),
+                (1, ctrl(10)),
+                (1, focus(10, false)),
+                (0, focus(20, true)),
+            ]
+        );
+
+        c.emit(ctrl(20));
+        c.emit(focus(20, false));
+        a.emit(focus(10, true));
+        assert_eq!(
+            drain(),
+            vec![(0, ctrl(20)), (0, focus(20, false)), (1, focus(10, true))]
+        );
+    }
 
     #[test]
     fn aspect_viewport_and_pointer_normalization_respect_letterbox_bars() {

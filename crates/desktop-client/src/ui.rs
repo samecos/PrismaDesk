@@ -58,6 +58,7 @@ use crate::input_target::{
 };
 use crate::satellite_win::{
     SatelliteCursorBitmap, SatelliteCursorUpdate, SatelliteInputEvent, SatelliteWindowManager,
+    SequencedSatelliteEvent, drain_satellite_events,
 };
 use crate::viewer::{
     self, ConnectRequest, MultiTrackSink, RemoteCursorSlot, Route, ViewerSession, ViewerSinks,
@@ -582,7 +583,7 @@ struct Viewer {
     /// Native Win32 D3D11 Flip-Model (`FLIP_DISCARD` + `ALLOW_TEARING`) per-monitor 4K 160Hz+ windows.
     satellites: SatelliteWindowManager,
     /// Input and window-lifecycle events sent back by the native satellite windows.
-    satellites_rx: std_mpsc::Receiver<SatelliteInputEvent>,
+    satellites_rx: std_mpsc::Receiver<SequencedSatelliteEvent>,
     /// Whether native satellite windows are currently open for this session.
     satellites_open: bool,
     /// Last cursor tuple `(surface_id, x, y, shape_hash, visible)` forwarded to satellite windows.
@@ -1301,6 +1302,32 @@ impl DesktopApp {
         }
     }
 
+    /// Release the previous scope without dropping main-window pointer capture.
+    fn toggle_broadcast_input(&mut self) {
+        let targets = self
+            .input_targets
+            .toggle_broadcast(&mut self.broadcast_input);
+        for viewer in &mut self.sessions {
+            if targets == ReleaseTargets::All || targets == ReleaseTargets::One(viewer.session_id) {
+                release_viewer_holds(viewer, true);
+            }
+        }
+    }
+
+    fn dispatch_input_batch(&mut self, active_idx: usize, broadcast: bool, batch: &[InputEvent]) {
+        dispatch_input_to_sinks(
+            self.sessions.len(),
+            active_idx,
+            broadcast,
+            batch,
+            |idx, batch| {
+                let viewer = &mut self.sessions[idx];
+                viewer.held_inputs.observe_batch(batch);
+                let _ = viewer.remote.session.send_input_batch(batch.to_vec());
+            },
+        );
+    }
+
     /// Keeps `active_session_idx` aligned with the stable active session identifier.
     fn sync_active_session_idx(&mut self) {
         if let Some(active_id) = self.input_targets.active()
@@ -1682,7 +1709,7 @@ impl DesktopApp {
                     let av_clock = AvSyncClock::new();
                     let audio_player = AudioPlayer::spawn(av_clock);
                     audio_player.set_muted(!self.cfg.audio_enabled);
-                    let (sat_tx, sat_rx) = std_mpsc::channel::<SatelliteInputEvent>();
+                    let (sat_tx, sat_rx) = std_mpsc::channel();
                     let satellites = SatelliteWindowManager::new(sat_tx);
                     self.sessions.push(Viewer {
                         session_id,
@@ -1771,63 +1798,41 @@ impl DesktopApp {
         let mut dropped_sessions: Vec<(usize, String)> = Vec::new();
         let mut accepted_remote_clipboards: Vec<ClipboardPayload> = Vec::new();
 
-        // Drain satellite window events before handling grabbed system keys so a focus change
-        // that arrived since the last frame routes this frame's chords to the newly focused
-        // window instead of the previous tab.
-        //
-        // Each session's own input is forwarded first, in its original order, and focus
-        // transitions are applied afterwards: a key pressed just before focus moved away must
-        // reach the old target before the release batch that the focus change triggers, otherwise
-        // the release would be followed by a stale key-down and the remote host could keep a
-        // modifier held. Window teardown stays in the per-session pass below.
-        let session_count = self.sessions.len();
-        let broadcast_now = self.broadcast_input;
-        let mut satellite_key_broadcasts: Vec<InputEvent> = Vec::new();
-        let mut deferred_satellite_events: Vec<Vec<SatelliteInputEvent>> =
-            Vec::with_capacity(self.sessions.len());
-        for viewer in &mut self.sessions {
-            let mut events = Vec::new();
-            if viewer.satellites_open {
-                while let Ok(ev) = viewer.satellites_rx.try_recv() {
-                    events.push(ev);
-                }
-            }
-            deferred_satellite_events.push(events);
-        }
-        for (idx, events) in deferred_satellite_events.iter().enumerate() {
-            let viewer = &mut self.sessions[idx];
-            let mut sat_direct_events: Vec<InputEvent> = Vec::new();
-            for ev in events {
-                if let SatelliteInputEvent::Input { event, .. } = ev {
-                    let is_key = matches!(
-                        event,
-                        InputEvent::KeyboardKey { .. } | InputEvent::UnicodeText { .. }
-                    );
-                    if is_key && broadcast_now && session_count > 1 {
-                        satellite_key_broadcasts.push(event.clone());
-                    } else {
-                        sat_direct_events.push(event.clone());
-                    }
-                }
-            }
-            if !sat_direct_events.is_empty() {
-                viewer.held_inputs.observe_batch(&sat_direct_events);
-                let _ = viewer.remote.session.send_input_batch(sat_direct_events);
-            }
-        }
-        for (idx, events) in deferred_satellite_events.iter().enumerate() {
+        // Process one ordered snapshot before routing grabbed chords. A key-down must reach
+        // every selected host before a later focus loss or broadcast toggle releases it.
+        let sources = self
+            .sessions
+            .iter()
+            .enumerate()
+            .filter(|(_, viewer)| viewer.satellites_open)
+            .map(|(idx, viewer)| (idx, &viewer.satellites_rx));
+        for (idx, stamped) in drain_satellite_events(sources) {
             let session_id = self.sessions[idx].session_id;
-            for ev in events {
-                match ev {
-                    SatelliteInputEvent::FocusChanged {
-                        display_id,
-                        focused,
-                    } => self.apply_satellite_focus_change(session_id, *display_id, *focused),
-                    SatelliteInputEvent::WindowClosed { display_id } => {
-                        self.apply_satellite_focus_change(session_id, *display_id, false)
+            match stamped.event {
+                SatelliteInputEvent::Input { surface_id, event } => {
+                    let route = self.input_targets.resolve_satellite_input(
+                        session_id,
+                        surface_id,
+                        &event,
+                        self.broadcast_input,
+                    );
+                    if route != InputRoute::Paused {
+                        self.dispatch_input_batch(idx, route == InputRoute::Broadcast, &[event]);
                     }
-                    _ => {}
                 }
+                SatelliteInputEvent::FocusChanged {
+                    display_id,
+                    focused,
+                } => self.apply_satellite_focus_change(session_id, display_id, focused),
+                SatelliteInputEvent::WindowClosed { display_id } => {
+                    self.apply_satellite_focus_change(session_id, display_id, false);
+                    let viewer = &mut self.sessions[idx];
+                    viewer.satellites.close_window(display_id);
+                    if viewer.satellites.active_display_ids().is_empty() {
+                        viewer.satellites_open = false;
+                    }
+                }
+                SatelliteInputEvent::FullscreenToggled { .. } => {}
             }
         }
 
@@ -1870,25 +1875,13 @@ impl DesktopApp {
                 && !self.sessions.is_empty()
                 && let Some((active_idx, broadcast)) = self.input_dispatch_target()
             {
-                dispatch_input_to_sinks(
-                    self.sessions.len(),
-                    active_idx,
-                    broadcast,
-                    &remote_keys,
-                    |idx, batch| {
-                        self.sessions[idx].held_inputs.observe_batch(batch);
-                        let _ = self.sessions[idx]
-                            .remote
-                            .session
-                            .send_input_batch(batch.to_vec());
-                    },
-                );
+                self.dispatch_input_batch(active_idx, broadcast, &remote_keys);
             }
             for action in op_actions {
                 match action {
                     OperatorHotkeyAction::ReleaseCapture => self.release_captured_modifiers(),
                     OperatorHotkeyAction::ToggleBroadcastAll => {
-                        self.broadcast_input = !self.broadcast_input;
+                        self.toggle_broadcast_input();
                     }
                     OperatorHotkeyAction::TogglePrivacyMode => {
                         self.toggle_active_privacy_mode();
@@ -2015,7 +2008,7 @@ impl DesktopApp {
                 viewer.audio_player.push_packet(pkt);
             }
 
-            // Drain native D3D11 Flip-Model satellite window input events & hardware cursor sync!
+            // Synchronize the hardware cursor with native satellite windows.
             if viewer.satellites_open {
                 let cur = viewer.remote.cursor.snapshot();
                 let cur_key = (cur.surface_id, cur.x, cur.y, cur.shape_hash, cur.visible);
@@ -2035,16 +2028,6 @@ impl DesktopApp {
                             rgba: s.rgba.clone(),
                         }),
                     });
-                }
-                // Satellite input and focus transitions were already applied before grabbed-key
-                // routing; only window teardown is left for the per-session pass.
-                for sat_ev in std::mem::take(&mut deferred_satellite_events[idx]) {
-                    if let SatelliteInputEvent::WindowClosed { display_id } = sat_ev {
-                        viewer.satellites.close_window(display_id);
-                        if viewer.satellites.active_display_ids().is_empty() {
-                            viewer.satellites_open = false;
-                        }
-                    }
                 }
             }
 
@@ -2228,18 +2211,6 @@ impl DesktopApp {
 
         for (message, is_error) in mapping_notices {
             self.notify(message, is_error);
-        }
-
-        // Satellite keystrokes gathered in Broadcast Mode are forwarded only after the session
-        // loop, once the per-session mutable borrow has ended.
-        if !satellite_key_broadcasts.is_empty() {
-            for viewer in &mut self.sessions {
-                viewer.held_inputs.observe_batch(&satellite_key_broadcasts);
-                let _ = viewer
-                    .remote
-                    .session
-                    .send_input_batch(satellite_key_broadcasts.clone());
-            }
         }
 
         for payload in accepted_remote_clipboards {
@@ -3118,7 +3089,7 @@ impl DesktopApp {
                 .on_hover_text("快捷键 Ctrl+Alt+Shift+B：开启后键盘输入、快捷键组合、IME 中文与剪贴板将同步广播至所有已连接主机")
                 .clicked()
             {
-                self.broadcast_input = !self.broadcast_input;
+                self.toggle_broadcast_input();
             }
         });
 
@@ -3822,7 +3793,7 @@ impl eframe::App for DesktopApp {
             )
         });
         if toggle_broadcast {
-            self.broadcast_input = !self.broadcast_input;
+            self.toggle_broadcast_input();
             raw_input.events.retain(|event| {
                 !matches!(
                     event,
@@ -4171,6 +4142,12 @@ pub fn uncapture_with_release(captured: &mut bool, mut send_fn: impl FnMut(Vec<I
 /// `InputEvent::ReleaseAllKeys`. When `force` is false and the viewer is neither captured nor
 /// holding inputs nothing is sent, so unrelated sessions stay silent.
 fn release_viewer_input(viewer: &mut Viewer, force: bool) {
+    release_viewer_holds(viewer, force);
+    viewer.captured = false;
+}
+
+/// Send held-key/button and modifier releases without changing capture ownership.
+fn release_viewer_holds(viewer: &mut Viewer, force: bool) {
     let had_held = !viewer.held_inputs.is_empty();
     let mut held_batch = viewer.held_inputs.release_all();
     let mut should_release = force || viewer.captured || had_held;
@@ -4184,7 +4161,6 @@ fn release_viewer_input(viewer: &mut Viewer, force: bool) {
         out.extend(mod_batch);
         let _ = session.send_input_batch(out);
     });
-    viewer.captured = false;
 }
 
 /// Builds a complete key-down + key-up `InputEvent` sequence for a system chord.
