@@ -2329,35 +2329,57 @@ impl CtlState {
                 current
             })
             .collect();
-        let current_epoch = self.media.current();
-        let all_failed_current = all_failed.as_ref().is_some_and(|summary| {
-            summary.epoch == current_epoch
-                && !summary.failures.is_empty()
-                && !self.tracks.is_empty()
-                && self.tracks.iter().all(|(track_id, display_id)| {
-                    selected.contains(display_id)
-                        && summary.failures.iter().any(|failure| {
-                            failure.epoch == summary.epoch
-                                && failure.track_id == *track_id
-                                && failure.display_id == *display_id
-                                && self.media.track_profile_is_current(
-                                    failure.track_id,
-                                    failure.profile_generation,
-                                )
-                        })
-                })
-        });
-        if all_failed.is_some() && !all_failed_current {
-            debug!(
-                epoch = current_epoch,
-                "discarding stale all-tracks-failed summary"
-            );
-        }
         for failure in terminal {
             self.absorb_track_failure(failure, true);
         }
         for failure in quarantined {
             self.absorb_track_failure(failure, false);
+        }
+        // The media thread records per-track failures before the all-tracks summary, so one
+        // absorb pass may consume a track's failure before its summary is recorded. Decide from
+        // the control layer's current state: either the summary covers every still-active track,
+        // or those tracks were already absorbed and every selected display retains a current
+        // failure record. Aging epoch, track id or profile generation checks still discard stale
+        // records and stale summaries without touching terminal state or live tracks.
+        let current_epoch = self.media.current();
+        let summary_current = all_failed.as_ref().is_some_and(|summary| {
+            summary.epoch == current_epoch && !summary.failures.is_empty() && !selected.is_empty()
+        });
+        let summary_covers_track = |summary: &AllTracksFailed, track_id: u16, display_id: u32| {
+            summary.failures.iter().any(|failure| {
+                failure.epoch == summary.epoch
+                    && failure.track_id == track_id
+                    && failure.display_id == display_id
+                    && self
+                        .media
+                        .track_profile_is_current(failure.track_id, failure.profile_generation)
+            })
+        };
+        let active_tracks_failed = summary_current
+            && !self.tracks.is_empty()
+            && self.tracks.iter().all(|(track_id, display_id)| {
+                selected.contains(display_id)
+                    && all_failed.as_ref().is_some_and(|summary| {
+                        summary_covers_track(summary, *track_id, *display_id)
+                    })
+            });
+        let absorbed_failures_current = summary_current
+            && self.tracks.is_empty()
+            && selected.iter().all(|display_id| {
+                self.track_failures
+                    .get(display_id)
+                    .is_some_and(|(track_id, _)| {
+                        all_failed.as_ref().is_some_and(|summary| {
+                            summary_covers_track(summary, *track_id, *display_id)
+                        })
+                    })
+            });
+        let all_failed_current = active_tracks_failed || absorbed_failures_current;
+        if all_failed.is_some() && !all_failed_current {
+            debug!(
+                epoch = current_epoch,
+                "discarding stale all-tracks-failed summary"
+            );
         }
         if all_failed_current {
             let mut failures: Vec<(u16, u32, String)> = selected
