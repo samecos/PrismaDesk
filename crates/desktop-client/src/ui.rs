@@ -60,6 +60,11 @@ use crate::satellite_win::{
     SatelliteCursorBitmap, SatelliteCursorUpdate, SatelliteInputEvent, SatelliteWindowManager,
     SequencedSatelliteEvent, drain_satellite_events,
 };
+use crate::viewer::connection_recovery::{
+    ConnectionPhase, FailureClass, RecoveryAction, RecoveryState,
+    classify_failure, failure_advice, first_frame_advice, first_frame_stage,
+};
+use crate::viewer::track_metrics::{TrackActivity, redacted_report};
 use crate::viewer::{
     self, ConnectRequest, MultiTrackSink, RemoteCursorSlot, Route, ViewerSession, ViewerSinks,
 };
@@ -623,8 +628,6 @@ struct Viewer {
     allow_next_clipboard_pull: bool,
     /// Character count of the last plain-text clipboard received from the host, for tooltips.
     last_clipboard_chars: Option<usize>,
-    /// Local timestamp of the last decoded frame, shown as frame staleness in tile badges.
-    last_frame_at: Option<Instant>,
     /// Last time each track's decoder was locally reset after an error (rate-limits retries).
     track_error_reset_at: BTreeMap<u16, Instant>,
 }
@@ -670,8 +673,11 @@ enum WorkerEvent {
         /// Human-readable route description captured before connecting.
         route: String,
     },
-    /// A connection attempt failed with the given error message.
-    Failed(String),
+    /// A connection attempt failed; retain its route for manual or bounded automatic recovery.
+    Failed {
+        error: String,
+        request: ConnectRequest,
+    },
 }
 
 /// Adapts one connected viewer's live clipboard policy and underlying client session to the
@@ -736,6 +742,8 @@ pub struct DesktopApp {
     broadcast_input: bool,
     /// Label of the in-flight connection attempt, shown while the worker connects.
     connecting: Option<String>,
+    /// Last failed/in-flight retry request and its persistent phase, reason and backoff.
+    connection_recovery: Option<(ConnectRequest, RecoveryState)>,
     /// Manual peer metadata captured when a manual connection is queued; consumed on success to
     /// persist the first-use host public key pin, or cleared on failure.
     pending_manual_pin: Option<ManualPinTarget>,
@@ -819,6 +827,7 @@ impl DesktopApp {
                     })));
                     let label = request.label.clone();
                     let route = request.route.describe();
+                    let retry_request = request.clone();
                     let result = viewer::connect(
                         &live_cfg,
                         &identity,
@@ -836,7 +845,10 @@ impl DesktopApp {
                             label,
                             route,
                         },
-                        Err(err) => WorkerEvent::Failed(err),
+                        Err(err) => WorkerEvent::Failed {
+                            error: err,
+                            request: retry_request,
+                        },
                     };
                     let _ = evt_tx.send(event);
                     ctx.request_repaint();
@@ -862,6 +874,7 @@ impl DesktopApp {
             input_targets: InputTargetState::new(),
             broadcast_input: false,
             connecting: None,
+            connection_recovery: None,
             pending_manual_pin: None,
             notice: None,
             page: Page::Devices,
@@ -1172,6 +1185,14 @@ impl DesktopApp {
             return false;
         }
         true
+    }
+
+    /// Queues a retry without losing the manual peer's first-use TOFU context.
+    fn start_recovery_connect(&mut self, request: ConnectRequest) -> bool {
+        let pending_pin = self.pending_manual_pin.take();
+        let queued = self.start_connect(request);
+        self.pending_manual_pin = pending_pin;
+        queued
     }
 
     /// Releases held inputs and modifiers on every session and uncaptures them.
@@ -1675,7 +1696,7 @@ impl DesktopApp {
     /// Runs once per UI frame from `eframe::App::ui`. It also syncs the low-level chord grabber,
     /// dispatches grabbed keys and operator hotkey actions, polls the Windows clipboard, enforces
     /// per-session clipboard policy, feeds audio packets, uploads decoded video textures and
-    /// drops sessions whose decoder or connection failed.
+    /// retains failed sessions for diagnostics and bounded/manual recovery.
     fn poll(&mut self) {
         while let Ok(event) = self.evt_rx.try_recv() {
             self.connecting = None;
@@ -1685,6 +1706,7 @@ impl DesktopApp {
                     label,
                     route,
                 } => {
+                    self.connection_recovery = None;
                     // TOFU: persist the first negotiated host key for this manual peer before
                     // the session is moved into the viewer list (failure only shows a notice).
                     self.pin_manual_peer_if_first_connect(&remote);
@@ -1756,7 +1778,6 @@ impl DesktopApp {
                         clipboard_policy: self.cfg.clipboard_policy,
                         allow_next_clipboard_pull: false,
                         last_clipboard_chars: None,
-                        last_frame_at: None,
                         track_error_reset_at: BTreeMap::new(),
                     });
                     self.input_targets.add_session(session_id);
@@ -1766,9 +1787,41 @@ impl DesktopApp {
                         .unwrap_or_else(|| self.sessions.len().saturating_sub(1));
                     self.page = Page::Remote;
                 }
-                WorkerEvent::Failed(err) => {
-                    self.pending_manual_pin = None;
-                    self.notify(err, true);
+                WorkerEvent::Failed { error, request } => {
+                    let now = Instant::now();
+                    let route = request.route.describe();
+                    let mut recovery = self
+                        .connection_recovery
+                        .take()
+                        .and_then(|(previous, state)| {
+                            (previous.label == request.label
+                                && previous.route.describe() == route)
+                                .then_some(state)
+                        })
+                        .unwrap_or_else(|| RecoveryState::new(route, now));
+                    let failure = classify_failure(&error);
+                    if failure == FailureClass::Authentication {
+                        recovery.authenticating(now);
+                    }
+                    recovery.fail(failure, error.clone(), now);
+                    self.connection_recovery = Some((request, recovery));
+                    if self.sessions.is_empty() {
+                        self.page = Page::Remote;
+                    }
+                    self.notify(error, true);
+                }
+            }
+        }
+
+        // A retry stays pending across worker failures so its two-attempt budget is not reset.
+        if self.connecting.is_none() {
+            let retry = self.connection_recovery.as_mut().and_then(|(request, recovery)| {
+                (recovery.tick(Instant::now()) == RecoveryAction::Retry).then(|| request.clone())
+            });
+            if let Some(request) = retry {
+                let label = request.label.clone();
+                if self.start_recovery_connect(request) {
+                    self.notify(format!("网络恢复后正在重连 {label}"), false);
                 }
             }
         }
@@ -1812,7 +1865,8 @@ impl DesktopApp {
         }
 
         let ppp = self.ctx.pixels_per_point().max(1.0);
-        let mut dropped_sessions: Vec<(usize, String)> = Vec::new();
+        let mut retry_sessions: Vec<usize> = Vec::new();
+        let auto_retry_available = self.connecting.is_none() && self.connection_recovery.is_none();
         let mut accepted_remote_clipboards: Vec<ClipboardPayload> = Vec::new();
 
         // Process one ordered snapshot before routing grabbed chords. A key-down must reach
@@ -1982,6 +2036,43 @@ impl DesktopApp {
         let mut mapping_notices = Vec::new();
 
         for (idx, viewer) in self.sessions.iter_mut().enumerate() {
+            if matches!(
+                viewer.remote.session.stats().state,
+                SessionConnectionState::Disconnected | SessionConnectionState::Failed
+            ) {
+                if viewer.remote.recovery.phase() != ConnectionPhase::Disconnected {
+                    let detail = viewer
+                        .remote
+                        .events
+                        .lock()
+                        .iter()
+                        .rev()
+                        .find_map(|event| match event {
+                            UiEvent::ConnectionStateChanged { detail, .. } => Some(detail.clone()),
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| "连接已断开".into());
+                    viewer.remote.recovery.fail(
+                        classify_failure(&detail),
+                        detail.clone(),
+                        Instant::now(),
+                    );
+                    viewer.remote.clear_pending_media();
+                    release_viewer_input(viewer, true);
+                    mapping_notices.push((
+                        format!("{}：{}", viewer.label, humanize_disconnect_reason(&detail)),
+                        true,
+                    ));
+                }
+                if auto_retry_available
+                    && retry_sessions.is_empty()
+                    && viewer.remote.recovery.tick(Instant::now()) == RecoveryAction::Retry
+                {
+                    retry_sessions.push(idx);
+                }
+                // Never upload stale frames or replay queued clipboard/audio from a failed session.
+                continue;
+            }
             viewer
                 .remote
                 .session
@@ -2144,6 +2235,10 @@ impl DesktopApp {
             // Upload newly decoded frames for ALL active tracks simultaneously (mipmap_mode = None)!
             let mut track_errors: Vec<(u16, String)> = Vec::new();
             for (track_id, _meta, slot) in viewer.remote.tracks.track_snapshots() {
+                viewer
+                    .remote
+                    .tracks
+                    .observe_decoded(track_id, slot.decoded());
                 if viewer.satellites_open {
                     let did = viewer
                         .remote
@@ -2178,7 +2273,7 @@ impl DesktopApp {
                             viewer.track_textures.insert(track_id, tex);
                         }
                     }
-                    viewer.last_frame_at = Some(Instant::now());
+                    viewer.remote.tracks.note_uploaded(track_id);
                 }
                 if let Some(error) = slot.error() {
                     track_errors.push((track_id, error));
@@ -2206,25 +2301,8 @@ impl DesktopApp {
                 }
             }
 
-            match viewer.remote.session.stats().state {
-                SessionConnectionState::Disconnected | SessionConnectionState::Failed => {
-                    let detail = viewer
-                        .remote
-                        .events
-                        .lock()
-                        .iter()
-                        .rev()
-                        .find_map(|event| match event {
-                            UiEvent::ConnectionStateChanged { detail, .. } => Some(detail.clone()),
-                            _ => None,
-                        })
-                        .unwrap_or_else(|| "连接已断开".into());
-                    dropped_sessions.push((
-                        idx,
-                        format!("{}：{}", viewer.label, humanize_disconnect_reason(&detail)),
-                    ));
-                }
-                _ => {}
+            if viewer.remote.recovery.phase() == ConnectionPhase::AwaitingFirstFrame {
+                let _ = viewer.remote.recovery.tick(Instant::now());
             }
         }
 
@@ -2244,10 +2322,16 @@ impl DesktopApp {
             }
         }
 
-        // Remove failed sessions newest-first so earlier captured indices stay valid.
-        for (idx, reason) in dropped_sessions.into_iter().rev() {
+        // Only the claimed attempt is removed and rebuilt; other failed sessions keep their deadline.
+        if let Some(idx) = retry_sessions.first().copied() {
+            let request = self.sessions[idx].remote.retry_request();
+            let recovery = self.sessions[idx].remote.recovery.clone();
+            let label = request.label.clone();
+            self.connection_recovery = Some((request.clone(), recovery));
             self.disconnect_session(idx);
-            self.notify(reason, true);
+            if self.start_recovery_connect(request) {
+                self.notify(format!("正在按退避策略重连 {label}"), false);
+            }
         }
 
         if self
@@ -3045,10 +3129,131 @@ impl DesktopApp {
     /// texture, the remote cursor and the per-screen status badge.
     fn remote_page(&mut self, ui: &mut egui::Ui) {
         if self.sessions.is_empty() {
-            ui.label("当前没有远程连接");
+            let mut retry = false;
+            let mut cancel_auto = false;
+            let mut dismiss = false;
+            if let Some((_, recovery)) = &self.connection_recovery {
+                ui.heading("连接需要恢复");
+                ui.label(format!(
+                    "阶段：{:?}（断开前 {:?}） · 上次路由：{}",
+                    recovery.phase(),
+                    recovery.last_live_phase(),
+                    recovery.route()
+                ));
+                if let Some(reason) = recovery.reason() {
+                    ui.colored_label(
+                        egui::Color32::LIGHT_RED,
+                        humanize_disconnect_reason(reason),
+                    );
+                }
+                ui.label(failure_advice(recovery.failure()));
+                if let Some(deadline) = recovery.retry_at() {
+                    ui.label(format!(
+                        "已安排第 {} 次自动重连，约 {} 秒后；可取消。",
+                        recovery.retries(),
+                        deadline.saturating_duration_since(Instant::now()).as_secs()
+                    ));
+                }
+                if recovery.phase() == ConnectionPhase::Disconnected {
+                    ui.horizontal(|ui| {
+                        if ui.button("手动重连").clicked() {
+                            retry = true;
+                        }
+                        if recovery.retry_at().is_some() && ui.button("取消自动重试").clicked() {
+                            cancel_auto = true;
+                        }
+                        if ui.button("关闭恢复提示").clicked() {
+                            dismiss = true;
+                        }
+                    });
+                }
+            } else {
+                ui.label("当前没有远程连接");
+            }
+            if retry {
+                if let Some((request, mut recovery)) = self.connection_recovery.take() {
+                    recovery.manual_retry(Instant::now());
+                    let queued = request.clone();
+                    self.connection_recovery = Some((request, recovery));
+                    self.start_recovery_connect(queued);
+                }
+            }
+            if cancel_auto {
+                if let Some((_, recovery)) = &mut self.connection_recovery {
+                    recovery.cancel();
+                }
+            }
+            if dismiss {
+                self.connection_recovery = None;
+                self.pending_manual_pin = None;
+                self.page = Page::Devices;
+            }
             return;
         }
         self.sync_active_session_idx();
+
+        if self.sessions[self.active_session_idx].remote.recovery.phase()
+            == ConnectionPhase::Disconnected
+        {
+            let mut retry = false;
+            let mut cancel_auto = false;
+            let mut close = false;
+            {
+                let viewer = &self.sessions[self.active_session_idx];
+                let recovery = &viewer.remote.recovery;
+                ui.heading(format!("{} 已断开", viewer.label));
+                ui.label(format!(
+                    "断开前阶段：{:?} · 上次路由：{}",
+                    recovery.last_live_phase(),
+                    recovery.route()
+                ));
+                if let Some(reason) = recovery.reason() {
+                    ui.colored_label(
+                        egui::Color32::LIGHT_RED,
+                        humanize_disconnect_reason(reason),
+                    );
+                }
+                ui.label(failure_advice(recovery.failure()));
+                if let Some(deadline) = recovery.retry_at() {
+                    ui.label(format!(
+                        "第 {} 次自动重连将在约 {} 秒后开始",
+                        recovery.retries(),
+                        deadline.saturating_duration_since(Instant::now()).as_secs()
+                    ));
+                }
+                ui.horizontal(|ui| {
+                    if ui.button("手动重连").clicked() {
+                        retry = true;
+                    }
+                    if recovery.retry_at().is_some() && ui.button("取消自动重试").clicked() {
+                        cancel_auto = true;
+                    }
+                    if ui.button("断开并关闭").clicked() {
+                        close = true;
+                    }
+                });
+            }
+            if cancel_auto {
+                self.sessions[self.active_session_idx]
+                    .remote
+                    .recovery
+                    .cancel();
+            }
+            if close {
+                self.disconnect_session(self.active_session_idx);
+                return;
+            }
+            if retry {
+                let idx = self.active_session_idx;
+                let request = self.sessions[idx].remote.retry_request();
+                let mut recovery = self.sessions[idx].remote.recovery.clone();
+                recovery.manual_retry(Instant::now());
+                self.connection_recovery = Some((request.clone(), recovery));
+                self.disconnect_session(idx);
+                self.start_recovery_connect(request);
+            }
+            return;
+        }
         // Gate the manual push button by the whole current scope, not only the active tab, so a
         // broadcast push stays available while other sessions are not `Off`.
         let push_clip_enabled = self.clipboard_push_has_allowed_target(self.clipboard_scope());
@@ -3156,6 +3361,16 @@ impl DesktopApp {
             let topology = viewer.remote.session.topology();
             let tier_badge = format_route_tier_badge(stats.active_tier);
             let snapshots = viewer.remote.tracks.track_snapshots();
+            let per_track_metrics: Vec<_> = snapshots
+                .iter()
+                .filter_map(|(track_id, _, _)| {
+                    viewer
+                        .remote
+                        .tracks
+                        .track_metrics(*track_id)
+                        .map(|metrics| (*track_id, metrics))
+                })
+                .collect();
             let first_dec = snapshots
                 .first()
                 .map(|(_, _, slot)| slot.decoder_info())
@@ -3313,6 +3528,36 @@ impl DesktopApp {
                             });
                     }
                 });
+            });
+
+            ui.collapsing("逐轨指标（提交 ≠ 实际呈现）", |ui| {
+                for (index, (_, metrics)) in per_track_metrics.iter().enumerate() {
+                    let age = metrics.submitted.age_ms.map_or_else(
+                        || "—".to_string(),
+                        |age| format!("{age}ms"),
+                    );
+                    let activity = match metrics.activity {
+                        TrackActivity::WaitingForFirstFrame => "等待首帧",
+                        TrackActivity::Starting => "启动中",
+                        TrackActivity::Live => "正常",
+                        TrackActivity::StaticSource => "静止/空闲源",
+                        TrackActivity::Stalled => "持续收帧但显示停滞",
+                    };
+                    ui.label(format!(
+                        "屏 {} · 收 {:.0} / 解 {:.0} / 上传 {:.0} / 提交 {:.0} fps · 提交帧龄 {} · {}",
+                        index + 1,
+                        metrics.received.fps,
+                        metrics.decoded.fps,
+                        metrics.uploaded.fps,
+                        metrics.submitted.fps,
+                        age,
+                        activity,
+                    ));
+                }
+                ui.small("提交仅表示送入 egui 绘制队列；无 GPU 呈现回执时不宣称已实际上屏。");
+                if ui.button("复制脱敏指标").clicked() {
+                    ui.ctx().copy_text(redacted_report(&per_track_metrics));
+                }
             });
 
             // Row 3: Host Privacy Mode, Match Resolution/Hz, Audio Sync, Clipboard Policy & Actions, System Chords
@@ -3490,7 +3735,8 @@ impl DesktopApp {
     /// `track_rects` for pointer hit-testing and paints each decoded track texture, the remote
     /// cursor and the per-screen status badge.
     fn remote_canvas(&mut self, ui: &mut egui::Ui) {
-        let pin_bar_covers_pointer = self.immersive_active()
+        let immersive = self.immersive_active();
+        let pin_bar_covers_pointer = immersive
             && self.pin_bar.is_visible()
             && self.raw_pointer_pos.is_some_and(|pos| {
                 self.pin_bar_rect
@@ -3509,12 +3755,27 @@ impl DesktopApp {
         viewer.track_rects.clear();
         let cursor = viewer.remote.cursor.snapshot();
         let mut cursor_drawn = false;
+        let mut received = 0_u64;
+        let mut decoded = 0_u64;
+        let mut uploaded = 0_u64;
+        for track_id in viewer.remote.tracks.track_ids() {
+            if let Some(metrics) = viewer.remote.tracks.track_metrics(track_id) {
+                received += metrics.received.total;
+                decoded += metrics.decoded.total;
+                uploaded += metrics.uploaded.total;
+            }
+        }
+        let first_frame_hint = viewer
+            .remote
+            .recovery
+            .guidance_visible()
+            .then(|| first_frame_advice(first_frame_stage(received, decoded, uploaded)));
 
         if placements.is_empty() {
             painter.text(
                 response.rect.center(),
                 egui::Align2::CENTER_CENTER,
-                "等待远端多屏画面流…",
+                first_frame_hint.unwrap_or("等待远端多屏画面流…"),
                 egui::FontId::proportional(18.0),
                 egui::Color32::GRAY,
             );
@@ -3549,6 +3810,9 @@ impl DesktopApp {
                         egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
                         egui::Color32::WHITE,
                     );
+                    if viewer.remote.tracks.note_submitted(tile.track_id) {
+                        viewer.remote.recovery.first_frame(Instant::now());
+                    }
 
                     // Overlay decoupled 0ms remote hardware cursor onto whichever display owns `cursor.surface_id`!
                     let cursor_matches_tile = cursor.surface_id == tile.display_id as u64
@@ -3611,39 +3875,50 @@ impl DesktopApp {
                     painter.text(
                         tile.image_rect.center(),
                         egui::Align2::CENTER_CENTER,
-                        format!(
-                            "显示器 {} (Track {}) 等待关键帧…",
-                            tile.display_id, tile.track_id
+                        first_frame_hint.map_or_else(
+                            || {
+                                format!(
+                                    "显示器 {} (Track {}) 等待关键帧…",
+                                    tile.display_id, tile.track_id
+                                )
+                            },
+                            str::to_string,
                         ),
                         egui::FontId::proportional(14.0),
                         egui::Color32::GRAY,
                     );
                 }
 
-                // Per-screen resolution / Hz / track overlay badge
-                if multi_wall || tile.width > 0 {
-                    let meta_opt = viewer.remote.tracks.track_metadata(tile.track_id);
-                    let live_fps = meta_opt.as_ref().map_or(0.0, |m| m.fps);
-                    let fresh_ms = viewer
-                        .last_frame_at
-                        .map_or(0, |t| t.elapsed().as_millis() as u64);
-                    let badge_text = if let Some(m) = &meta_opt {
+                // Fullscreen keeps fine remote text clear; only a genuine display stall is overlaid.
+                let metrics_opt = viewer.remote.tracks.track_metrics(tile.track_id);
+                let stalled = metrics_opt
+                    .as_ref()
+                    .is_some_and(|metrics| metrics.activity == TrackActivity::Stalled);
+                if !immersive || stalled {
+                    let badge_text = if immersive {
+                        let age = metrics_opt
+                            .as_ref()
+                            .and_then(|metrics| metrics.submitted.age_ms)
+                            .unwrap_or(0);
+                        format!("Screen #{} · 显示停滞 · Δ{}ms", tile.index + 1, age)
+                    } else if let Some(metrics) = &metrics_opt {
+                        let age = metrics.submitted.age_ms.map_or_else(
+                            || "—".to_string(),
+                            |age| format!("{age}ms"),
+                        );
                         format!(
-                            "Screen #{} · ID {} · {}×{} @{}Hz ({:.0}fps) · T{}/{:?}/{:?} · #{} (PTS {}ms, {}f/{}aux, Δ{}ms)",
+                            "Screen #{} · ID {} · {}×{} @{}Hz · 收{:.0}/解{:.0}/传{:.0}/提交{:.0}fps · Δ{} · {:?}",
                             tile.index + 1,
                             tile.display_id,
                             tile.width,
                             tile.height,
                             tile.refresh_hz,
-                            live_fps,
-                            m.track_id,
-                            m.codec,
-                            m.chroma,
-                            m.frame_id,
-                            m.capture_pts_us / 1_000,
-                            m.frames_routed,
-                            m.aux_chroma_frames,
-                            fresh_ms
+                            metrics.received.fps,
+                            metrics.decoded.fps,
+                            metrics.uploaded.fps,
+                            metrics.submitted.fps,
+                            age,
+                            metrics.activity,
                         )
                     } else {
                         format!(
