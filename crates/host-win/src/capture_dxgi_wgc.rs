@@ -430,9 +430,10 @@ pub trait FrameCaptureBackend: Send {
 
     /// Waits up to `timeout_ms` milliseconds for the next frame of `target`.
     ///
-    /// Returns `Ok(None)` when no new desktop image arrived within the timeout, when a
-    /// pointer-only update was absorbed into the cursor fast path, or when the output is
-    /// temporarily unavailable and awaiting a retry. On Windows this call blocks the calling
+    /// Returns `Ok(None)` when no new desktop image arrived within the timeout or when a
+    /// pointer-only update was absorbed into the cursor fast path. Output bind failures and
+    /// frame-copy failures return `Err` (with the underlying reason) so the caller's per-track
+    /// failure budget counts persistent capture failures. On Windows this call blocks the calling
     /// thread in `AcquireNextFrame`.
     fn capture_next_frame(
         &mut self,
@@ -1854,6 +1855,18 @@ pub mod windows_dxgi {
         retry_at: std::time::Instant,
         /// Instant of the last warning log, used to throttle logging to once per five seconds.
         last_warning: std::time::Instant,
+        /// Most recent bind error text, preserved while the retry backoff is active.
+        last_error: String,
+    }
+
+    impl OutputFailure {
+        /// Builds the concrete error returned on every tick while this bind backoff is active.
+        fn retry_error(&self, display_id: u32) -> CaptureError {
+            CaptureError::Platform(format!(
+                "DXGI output bind for display {display_id} is backing off after: {}",
+                self.last_error
+            ))
+        }
     }
 
     /// Real Windows DXGI Output Duplication capture engine: one independent
@@ -2212,6 +2225,7 @@ pub mod windows_dxgi {
 
         /// Records that an update is being emitted and builds it through the shape cache.
         ///
+        /// `x` and `y` are relative to the top-left corner of `surface_id`.
         /// Marks `ever_sent`, and `shape_ever_sent` when `shape` is `Some`, then refreshes
         /// `last_sent_us` so the keepalive timer restarts. A `Some` shape that was already sent
         /// is omitted from the returned update by the cache.
@@ -2229,6 +2243,22 @@ pub mod windows_dxgi {
             self.ever_sent = true;
             self.last_sent_us = now_us();
             self.cache.build_update(surface_id, x, y, visible, shape)
+        }
+
+        /// Converts an absolute Win32 cursor position (from `GetCursorPos`) to coordinates
+        /// relative to the real display under the pointer and builds the fast-path update.
+        fn finish_win32_cursor(
+            &mut self,
+            display_rects: &[(u32, RECT)],
+            fallback_surface: u64,
+            abs_x: i32,
+            abs_y: i32,
+            visible: bool,
+            shape: Option<CursorShapePayload>,
+        ) -> Option<CursorFastUpdate> {
+            let (surface, x, y) =
+                win32_cursor_on_display(display_rects, fallback_surface, abs_x, abs_y)?;
+            Some(self.finish(surface, x, y, visible, shape))
         }
 
         /// Reads the current pointer shape from an acquired DXGI frame. Must run between
@@ -2361,6 +2391,7 @@ pub mod windows_dxgi {
             surface_id: u64,
             is_desktop: bool,
             buf: &mut Vec<u8>,
+            display_rects: &[(u32, RECT)],
         ) -> Option<CursorFastUpdate> {
             if frame_info.LastMouseUpdateTime != 0 {
                 let want_shape = frame_info.PointerShapeBufferSize > 0 || !self.shape_ever_sent;
@@ -2372,6 +2403,7 @@ pub mod windows_dxgi {
                 if shape.is_none() && !self.shape_ever_sent {
                     shape = Self::read_win32_cursor(true).and_then(|snap| snap.3);
                 }
+                // DXGI pointer positions are already relative to this output's top-left corner.
                 return Some(self.finish(
                     surface_id,
                     frame_info.PointerPosition.Position.x,
@@ -2382,8 +2414,18 @@ pub mod windows_dxgi {
             }
 
             if is_desktop && (!self.ever_sent || self.keepalive_due()) {
-                let (x, y, visible, shape) = Self::read_win32_cursor(!self.shape_ever_sent)?;
-                return Some(self.finish(surface_id, x, y, visible, shape));
+                let (abs_x, abs_y, visible, shape) =
+                    Self::read_win32_cursor(!self.shape_ever_sent)?;
+                // GetCursorPos returns virtual-desktop coordinates; translate them to the real
+                // display under the pointer so the wire update is surface-relative.
+                return self.finish_win32_cursor(
+                    display_rects,
+                    surface_id,
+                    abs_x,
+                    abs_y,
+                    visible,
+                    shape,
+                );
             }
             None
         }
@@ -2708,8 +2750,10 @@ pub mod windows_dxgi {
         fn note_bind_failure(&mut self, display_id: u32, err: &CaptureError) {
             let now = std::time::Instant::now();
             let retry_at = now + std::time::Duration::from_millis(100);
+            let detail = err.to_string();
             if let Some(failure) = self.bind_failures.get_mut(&display_id) {
                 failure.retry_at = retry_at;
+                failure.last_error = detail.clone();
                 if now.duration_since(failure.last_warning).as_secs() < 5 {
                     return;
                 }
@@ -2720,9 +2764,39 @@ pub mod windows_dxgi {
                 OutputFailure {
                     retry_at,
                     last_warning: now,
+                    last_error: detail,
                 },
             );
         }
+    }
+
+    /// Maps an absolute virtual-desktop cursor position to `(surface_id, x, y)` relative to the
+    /// top-left corner of the display that actually contains the pointer.
+    ///
+    /// Falls back to `fallback_surface` and its rectangle when the point lies outside every known
+    /// display rectangle, and returns `None` when that fallback rectangle is unavailable.
+    fn win32_cursor_on_display(
+        rects: &[(u32, RECT)],
+        fallback_surface: u64,
+        abs_x: i32,
+        abs_y: i32,
+    ) -> Option<(u64, i32, i32)> {
+        let hit = rects.iter().find(|(_, r)| {
+            abs_x >= r.left && abs_x < r.right && abs_y >= r.top && abs_y < r.bottom
+        });
+        let (surface, origin_x, origin_y) = match hit {
+            Some((id, r)) => (*id as u64, r.left, r.top),
+            None => {
+                let fallback_id = u32::try_from(fallback_surface).ok()?;
+                let (id, r) = rects.iter().find(|(id, _)| *id == fallback_id)?;
+                (*id as u64, r.left, r.top)
+            }
+        };
+        Some((
+            surface,
+            abs_x.saturating_sub(origin_x),
+            abs_y.saturating_sub(origin_y),
+        ))
     }
 
     /// Maps a capture target to `(display_id, surface_id, is_desktop)` for DXGI Desktop
@@ -2771,8 +2845,8 @@ pub mod windows_dxgi {
     #[cfg(test)]
     mod identity_degradation_tests {
         use super::{
-            DisplayTopologySnapshotBuilder, DxgiOutputIdentity, QdcMonitorPath,
-            build_direct_idd_paths, output_key,
+            CursorState, DisplayTopologySnapshotBuilder, DxgiOutputIdentity, OutputFailure,
+            QdcMonitorPath, build_direct_idd_paths, output_key, win32_cursor_on_display,
         };
         use crate::capture_dxgi_wgc::{CaptureError, IddOsIdentity};
         use crate::virtual_display::VirtualDisplayController;
@@ -3058,6 +3132,52 @@ pub mod windows_dxgi {
                     .contains("absent after OS topology re-enumeration")
             );
         }
+
+        #[test]
+        fn negative_origin_display_cursor_coordinates_are_surface_relative() {
+            let rects = vec![
+                (0_u32, rect(0, 0, 1920, 1080)),
+                (7_u32, rect(-1920, 0, 0, 1080)),
+            ];
+            assert_eq!(
+                win32_cursor_on_display(&rects, 0, -1800, 300),
+                Some((7, 120, 300))
+            );
+            assert_eq!(
+                win32_cursor_on_display(&rects, 0, 250, 400),
+                Some((0, 250, 400))
+            );
+
+            let mut cursor = CursorState::new();
+            let update = cursor
+                .finish_win32_cursor(&rects, 0, -1920, 0, true, None)
+                .expect("cursor update on negative-origin display");
+            assert_eq!(update.surface_id, 7);
+            assert_eq!((update.x, update.y), (0, 0));
+            let update = cursor
+                .finish_win32_cursor(&rects, 0, -1640, 540, true, None)
+                .expect("cursor update on negative-origin display");
+            assert_eq!(update.surface_id, 7);
+            assert_eq!((update.x, update.y), (280, 540));
+        }
+
+        #[test]
+        fn bind_failure_backoff_error_preserves_the_concrete_bind_reason() {
+            let now = std::time::Instant::now();
+            let failure = OutputFailure {
+                retry_at: now + std::time::Duration::from_millis(100),
+                last_warning: now,
+                last_error:
+                    "DuplicateOutput(display 0, \\.\\DISPLAY1): DXGI_ERROR_NOT_CURRENTLY_AVAILABLE"
+                        .into(),
+            };
+            let message = failure.retry_error(0).to_string();
+            assert!(message.contains("DuplicateOutput(display 0"), "{message}");
+            assert!(
+                message.contains("DXGI_ERROR_NOT_CURRENTLY_AVAILABLE"),
+                "{message}"
+            );
+        }
     }
 
     impl FrameCaptureBackend for DxgiWgcCaptureBackend {
@@ -3100,16 +3220,14 @@ pub mod windows_dxgi {
                 self.pending_cursors.remove(&display_id);
             }
             if !self.outputs.contains_key(&display_id) {
-                if self
-                    .bind_failures
-                    .get(&display_id)
-                    .is_some_and(|failure| std::time::Instant::now() < failure.retry_at)
-                {
-                    return Ok(None);
+                if let Some(failure) = self.bind_failures.get(&display_id) {
+                    if std::time::Instant::now() < failure.retry_at {
+                        return Err(failure.retry_error(display_id));
+                    }
                 }
                 if let Err(err) = self.bind_dxgi_output(display_id) {
                     self.note_bind_failure(display_id, &err);
-                    return Ok(None);
+                    return Err(err);
                 }
             }
 
@@ -3120,10 +3238,13 @@ pub mod windows_dxgi {
                 cursor,
                 pending_cursors,
                 bind_failures,
+                display_rects,
                 ..
             } = self;
             let Some(out) = outputs.get_mut(&display_id) else {
-                return Ok(None);
+                return Err(CaptureError::Platform(format!(
+                    "DXGI output {display_id} is not bound after duplication setup"
+                )));
             };
 
             let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
@@ -3140,13 +3261,18 @@ pub mod windows_dxgi {
                     // The desktop is static: no new frame, but the 0ms hardware-cursor fast path
                     // must still emit its 4 Hz keepalive so a remote client never loses the cursor.
                     let idle_info = DXGI_OUTDUPL_FRAME_INFO::default();
-                    if let Some(cursor_update) = cursor.extract(
-                        &out.duplication,
-                        &idle_info,
-                        surface_id,
-                        is_desktop,
-                        &mut out.pointer_shape_buf,
-                    ) {
+                    let cursor_update = {
+                        let rects = display_rects.borrow();
+                        cursor.extract(
+                            &out.duplication,
+                            &idle_info,
+                            surface_id,
+                            is_desktop,
+                            &mut out.pointer_shape_buf,
+                            &rects,
+                        )
+                    };
+                    if let Some(cursor_update) = cursor_update {
                         pending_cursors.insert(display_id, cursor_update);
                     }
                     return Ok(None);
@@ -3164,13 +3290,17 @@ pub mod windows_dxgi {
                 )));
             }
 
-            let cursor_update = cursor.extract(
-                &out.duplication,
-                &frame_info,
-                surface_id,
-                is_desktop,
-                &mut out.pointer_shape_buf,
-            );
+            let cursor_update = {
+                let rects = display_rects.borrow();
+                cursor.extract(
+                    &out.duplication,
+                    &frame_info,
+                    surface_id,
+                    is_desktop,
+                    &mut out.pointer_shape_buf,
+                    &rects,
+                )
+            };
 
             // A pointer-only acquisition carries no new desktop image. Keep the cached
             // pixels and always pair a successful AcquireNextFrame with ReleaseFrame,
@@ -3183,20 +3313,24 @@ pub mod windows_dxgi {
             // SAFETY: every successful `AcquireNextFrame` must be released exactly once, even
             // when copying failed; `out` is still in `outputs` here.
             if let Err(err) = unsafe { out.duplication.ReleaseFrame() } {
-                // A failed release leaves the duplication unusable; drop it and re-bind later.
+                // A failed release leaves the duplication unusable; drop it, count the failure
+                // budget with the concrete reason, and re-bind on a later tick.
                 outputs.remove(&display_id);
                 pending_cursors.remove(&display_id);
                 debug!(display_id, "DXGI release failed, will re-bind: {err}");
-                return Ok(None);
+                return Err(CaptureError::Platform(format!(
+                    "ReleaseFrame(display {display_id}): {err}"
+                )));
             }
             let mut frame = match copied {
                 Err(err) if out.identity.is_prismadesk_idd || out.foreign_adapter.is_some() => {
-                    // A failed staging allocation/map invalidates just this output.
-                    // Re-bind and require a full initial image before using deltas again.
+                    // A failed staging allocation/map invalidates just this output. Drop it so
+                    // the next tick re-binds and requires a full initial image before using
+                    // deltas again, and return the concrete error to the track failure budget.
                     outputs.remove(&display_id);
                     pending_cursors.remove(&display_id);
                     self.note_bind_failure(display_id, &err);
-                    return Ok(None);
+                    return Err(err);
                 }
                 other => other?,
             };
@@ -3229,8 +3363,9 @@ pub mod windows_dxgi {
         }
 
         /// Returns a pending cursor update queued by a pointer-only frame, otherwise emits an
-        /// initial or 4 Hz Win32-sampled keepalive and assigns it to the display under the pointer
-        /// (falling back to `surface_id` when the point lies outside known display rectangles).
+        /// initial or 4 Hz Win32-sampled keepalive for the display under the pointer with
+        /// coordinates relative to that display (falling back to `surface_id` when the point lies
+        /// outside known display rectangles).
         fn take_cursor_update(&mut self, surface_id: u64) -> Option<CursorFastUpdate> {
             let display_id = surface_id as u32;
             if let Some(pending) = self.pending_cursors.remove(&display_id) {
@@ -3239,17 +3374,13 @@ pub mod windows_dxgi {
             if self.cursor.ever_sent && !self.cursor.keepalive_due() {
                 return None;
             }
-            let (x, y, visible, shape) =
+            let (abs_x, abs_y, visible, shape) =
                 CursorState::read_win32_cursor(!self.cursor.shape_ever_sent)?;
-            // One cursor spans the desktop: the update belongs to the display under the pointer.
-            let surface = self
-                .display_rects
-                .borrow()
-                .iter()
-                .find(|(_, r)| x >= r.left && x < r.right && y >= r.top && y < r.bottom)
-                .map(|(id, _)| *id as u64)
-                .unwrap_or(surface_id);
-            Some(self.cursor.finish(surface, x, y, visible, shape))
+            // One cursor spans the desktop: map the absolute Win32 position onto the display
+            // that actually contains it, with coordinates relative to that display's origin.
+            let rects = self.display_rects.borrow().clone();
+            self.cursor
+                .finish_win32_cursor(&rects, surface_id, abs_x, abs_y, visible, shape)
         }
     }
 }

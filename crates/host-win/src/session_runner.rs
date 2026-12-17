@@ -18,7 +18,8 @@
 //! Wire compatibility: the control-message handling and per-track video layout mirror the desktop
 //! client's host session (`desktop-client/src/host/session.rs`); both must stay in sync with
 //! `prismadesk-proto`. Authentication uses `ControlMessage::Authenticate` with a SHA-256 password
-//! proof; `AuthResult.host_gpu_name` advertises the `DisplayReconcileV1` capability suffix.
+//! proof; `AuthResult.host_gpu_name` advertises the `DisplayReconcileV1` and `;caps=420v2`
+//! (`ClientCodecCapabilitiesV2`) capability suffixes.
 //!
 //! Platform support: capture, NVENC, WASAPI, input injection and virtual displays are Windows
 //! backends; off Windows, and when DXGI initialization fails, the runtime falls back to the
@@ -43,10 +44,11 @@ use prismadesk_net::{
 };
 use prismadesk_proto::{
     AudioCaptureScope, AudioPacket, ChromaFormat, ClipboardFormatKind, ClipboardPayload,
-    ControlMessage, CursorFastUpdate, DEFAULT_SIGNALING_PORT, DEFAULT_STUN_PRIMARY_PORT,
-    DEFAULT_STUN_SECONDARY_PORT, DeviceRole, DisplayMappingReport, DisplayMappingStatus,
-    EncodeQualityMode, SeamlessClientCommand, SeamlessWindowEvent, SessionViewMode,
-    SignalingMessage, VideoCodec, VideoFeedback, VideoTrackConfig, VirtualDisplayCommand,
+    ColorBitDepth, ControlMessage, CursorFastUpdate, DEFAULT_SIGNALING_PORT,
+    DEFAULT_STUN_PRIMARY_PORT, DEFAULT_STUN_SECONDARY_PORT, DeviceRole, DisplayMappingReport,
+    DisplayMappingStatus, EncodeQualityMode, SeamlessClientCommand, SeamlessWindowEvent,
+    SessionViewMode, SignalingMessage, VideoCodec, VideoFeedback, VideoTrackConfig,
+    VirtualDisplayCommand,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -705,6 +707,9 @@ pub struct HostSessionEngine {
     /// One track per active display. Declared before the capture backend so encoders are
     /// dropped first: NVENC must unregister the capture surface before the D3D11 device is released.
     tracks: BTreeMap<u16, TrackState>,
+    /// Next session-unique track ID. Starts at 1 and only advances so a removed track ID is
+    /// never reused within this session.
+    next_track_id: u32,
     /// D3D11 device used to create per-track hardware encoders (`None` = synthetic encoders).
     d3d11_device: Option<*mut c_void>,
     /// Capture backend polled for every track.
@@ -783,6 +788,179 @@ fn undecodable_h264_420_reason(track_id: u16, cfg: &NvencSessionConfig) -> Optio
     }
 }
 
+/// Capability suffix appended to `AuthResult.host_gpu_name` advertising that this host
+/// accepts `VideoFeedback::ClientCodecCapabilitiesV2`.
+const CLIENT_CODEC_CAPS_V2_SUFFIX: &str = ";caps=420v2";
+
+/// Builds the capability-tagged `AuthResult.host_gpu_name` value: the adapter name with the
+/// existing `DisplayReconcileV1` suffix followed by the V2 codec-capability suffix.
+fn host_gpu_name_with_host_capabilities(gpu_name: &str) -> String {
+    format!(
+        "{}{CLIENT_CODEC_CAPS_V2_SUFFIX}",
+        prismadesk_proto::with_display_reconcile_capability(gpu_name)
+    )
+}
+
+/// Returns the terminal reason when an explicit controller-supplied `ConfigureVideoTrack`
+/// configuration falls outside the intersection of client-declared decoder capabilities and
+/// host encoder capabilities.
+///
+/// The check mirrors `NvencSessionConfig::negotiate` for codec, chroma, the Dual-NV12
+/// reconstruction shader and bit depth. Legacy clients that only sent
+/// `ClientCodecCapabilities` keep the historical compatibility rules (H.264 4:2:0 and H.264
+/// Dual-NV12).
+fn explicit_video_track_config_rejection_reason(
+    track_id: u16,
+    track: &VideoTrackConfig,
+    host_gpu: &GpuCapabilityProfile,
+    client: &ClientCodecCaps,
+) -> Option<String> {
+    let codec_name = match track.codec {
+        VideoCodec::Hevc => "HEVC",
+        VideoCodec::Av1 => "AV1",
+        VideoCodec::H264 => "H.264",
+    };
+    let chroma_name = match track.chroma {
+        ChromaFormat::Yuv444Native => "native 4:4:4",
+        ChromaFormat::Yuv444DualNv12 => "Dual-NV12",
+        ChromaFormat::Yuv420 => "4:2:0",
+        ChromaFormat::LosslessDirtyTile => "LosslessDirtyTile",
+    };
+    if track.bit_depth == ColorBitDepth::Bit10Hdr {
+        if track.chroma != ChromaFormat::Yuv444Native {
+            return Some(format!(
+                "video track {track_id} explicit configuration requests 10-bit HDR with {chroma_name}; 10-bit HDR requires native 4:4:4"
+            ));
+        }
+        if !host_gpu.supports_10bit_hdr || !client.supports_hdr10 {
+            return Some(format!(
+                "video track {track_id} explicit configuration requests 10-bit HDR but the capability intersection lacks 10-bit HDR (host supports_10bit_hdr={}, client supports_hdr10={})",
+                host_gpu.supports_10bit_hdr, client.supports_hdr10
+            ));
+        }
+    }
+    match track.chroma {
+        ChromaFormat::Yuv444Native => match track.codec {
+            VideoCodec::Hevc => {
+                if !client.supports_hevc_444_hw {
+                    return Some(format!(
+                        "video track {track_id} explicit configuration requests HEVC native 4:4:4 but the client did not declare HEVC 4:4:4 hardware decode"
+                    ));
+                }
+                let host_supports_codec =
+                    if track.quality_mode == EncodeQualityMode::HardwareLossless {
+                        host_gpu.supports_hevc_lossless
+                    } else {
+                        host_gpu.supports_hevc_444
+                    };
+                if !host_supports_codec {
+                    return Some(format!(
+                        "video track {track_id} explicit configuration requests HEVC native 4:4:4 but the host GPU does not support that encode profile"
+                    ));
+                }
+            }
+            VideoCodec::Av1 => {
+                if !client.supports_av1_444_hw {
+                    return Some(format!(
+                        "video track {track_id} explicit configuration requests AV1 native 4:4:4 but the client did not declare AV1 4:4:4 hardware decode"
+                    ));
+                }
+                if !host_gpu.supports_av1_444 {
+                    return Some(format!(
+                        "video track {track_id} explicit configuration requests AV1 native 4:4:4 but the host GPU does not support AV1 4:4:4 encoding"
+                    ));
+                }
+            }
+            VideoCodec::H264 => {
+                return Some(format!(
+                    "video track {track_id} explicit configuration requests H.264 native 4:4:4, which is not a supported native 4:4:4 encode path"
+                ));
+            }
+        },
+        ChromaFormat::Yuv444DualNv12 => {
+            if !client.supports_dual_nv12_shader {
+                return Some(format!(
+                    "video track {track_id} explicit configuration requests {codec_name} Dual-NV12 but the client did not declare the dual-NV12 reconstruction shader"
+                ));
+            }
+            match track.codec {
+                VideoCodec::H264 => {
+                    let client_allows = client.supports_420.map_or(true, |caps| caps.h264);
+                    if !client_allows {
+                        return Some(format!(
+                            "video track {track_id} explicit configuration requests H.264 Dual-NV12 but the client declared it cannot decode H.264 4:2:0"
+                        ));
+                    }
+                }
+                VideoCodec::Hevc => {
+                    let client_allows = client.supports_420.is_some_and(|caps| caps.hevc);
+                    if !client_allows {
+                        return Some(format!(
+                            "video track {track_id} explicit configuration requests HEVC Dual-NV12 but the client did not declare HEVC 4:2:0 decode capability"
+                        ));
+                    }
+                }
+                VideoCodec::Av1 => {
+                    if !host_gpu.supports_av1_420 {
+                        return Some(format!(
+                            "video track {track_id} explicit configuration requests AV1 Dual-NV12 but the host GPU does not support AV1 4:2:0 encoding"
+                        ));
+                    }
+                    let client_allows = client.supports_420.is_some_and(|caps| caps.av1);
+                    if !client_allows {
+                        return Some(format!(
+                            "video track {track_id} explicit configuration requests AV1 Dual-NV12 but the client did not declare AV1 4:2:0 decode capability"
+                        ));
+                    }
+                }
+            }
+        }
+        ChromaFormat::Yuv420 => match track.codec {
+            VideoCodec::H264 => {
+                let client_allows = client.supports_420.map_or(true, |caps| caps.h264);
+                if !client_allows {
+                    return Some(format!(
+                        "video track {track_id} would stream H.264 4:2:0 but the client declared it cannot decode H.264 4:2:0"
+                    ));
+                }
+            }
+            VideoCodec::Hevc => {
+                let client_allows = match client.supports_420 {
+                    Some(caps) => caps.hevc,
+                    None => client.supports_hevc_444_hw,
+                };
+                if !client_allows {
+                    return Some(format!(
+                        "video track {track_id} explicit configuration requests HEVC 4:2:0 but the client did not declare HEVC 4:2:0 decode capability"
+                    ));
+                }
+            }
+            VideoCodec::Av1 => {
+                if !host_gpu.supports_av1_420 {
+                    return Some(format!(
+                        "video track {track_id} explicit configuration requests AV1 4:2:0 but the host GPU does not support AV1 4:2:0 encoding"
+                    ));
+                }
+                let client_allows = match client.supports_420 {
+                    Some(caps) => caps.av1,
+                    None => client.supports_av1_444_hw,
+                };
+                if !client_allows {
+                    return Some(format!(
+                        "video track {track_id} explicit configuration requests AV1 4:2:0 but the client did not declare AV1 4:2:0 decode capability"
+                    ));
+                }
+            }
+        },
+        ChromaFormat::LosslessDirtyTile => {
+            return Some(format!(
+                "video track {track_id} explicit configuration requests LosslessDirtyTile chroma, which is not part of the negotiated capability intersection"
+            ));
+        }
+    }
+    None
+}
+
 impl HostSessionEngine {
     /// Creates an engine from explicit capture, audio and GPU inputs.
     ///
@@ -852,6 +1030,7 @@ impl HostSessionEngine {
             application_capture_rejected: false,
             mapped_display_ids: None,
             tracks: BTreeMap::new(),
+            next_track_id: 1,
             d3d11_device,
             capture,
             retransmit_cache,
@@ -920,10 +1099,22 @@ impl HostSessionEngine {
     /// A reconciled `mapped_display_ids` selection intersects the requested active displays and
     /// may be empty; otherwise an empty `active_display_ids` falls back to every display in the
     /// current topology. Existing tracks are reused and reconfigured when their display size
-    /// changed, new tracks get the next ID above the current maximum, and only displays present
-    /// in the virtual-display controller topology become tracks.
+    /// changed, new tracks get the next session-unique ID (removed IDs are never reused), and
+    /// only displays present in the virtual-display controller topology become tracks.
     fn ensure_tracks(&mut self) -> Vec<SessionOutboundAction> {
+        self.ensure_tracks_with_invalidation(true)
+    }
+
+    /// Shared track reconciliation implementation. The caller may already have advanced the media
+    /// epoch before calling (for example an unconditional view switch or capability renegotiation),
+    /// in which case `invalidate_track_changes` is false so one control event only fences once.
+    fn ensure_tracks_with_invalidation(
+        &mut self,
+        invalidate_track_changes: bool,
+    ) -> Vec<SessionOutboundAction> {
         let mut actions = Vec::new();
+        let had_tracks = !self.tracks.is_empty();
+        let mut media_state_changed = false;
         let desired: Vec<(u32, CaptureTarget)> = if self.application_capture_rejected {
             Vec::new()
         } else {
@@ -981,6 +1172,7 @@ impl HostSessionEngine {
             .collect();
         for (track_id, isolated) in stale {
             self.tracks.remove(&track_id);
+            media_state_changed = true;
             if isolated {
                 info!(
                     track_id,
@@ -1004,7 +1196,10 @@ impl HostSessionEngine {
                 .find(|(_, track)| track.display_id == display_id)
             {
                 let track_id = *track_id;
-                track.target = target;
+                if track.target != target {
+                    track.target = target;
+                    media_state_changed = true;
+                }
                 // Terminal encoder failures are permanent: never retry or rebuild the track.
                 if track.health.terminal {
                     continue;
@@ -1012,6 +1207,7 @@ impl HostSessionEngine {
                 let curr_cfg = track.encoder.config();
                 if curr_cfg.width != disp.width || curr_cfg.height != disp.height {
                     // A new track configuration is an explicit opportunity to retry a quarantined backend.
+                    media_state_changed = true;
                     let was_quarantined = track.health.quarantined;
                     let resized_cfg = NvencSessionConfig::negotiate(
                         &self.gpu_profile,
@@ -1096,11 +1292,11 @@ impl HostSessionEngine {
                 // the announcement loop below; the client already received RemoveVideoTrack.
                 continue;
             }
-            let track_id = self
-                .tracks
-                .keys()
-                .next_back()
-                .map_or(1, |max| max.saturating_add(1));
+            let Some(track_id) = self.allocate_track_id() else {
+                return Self::track_backend_failure(
+                    "host capture/encode failed: video track ID space exhausted".into(),
+                );
+            };
             let cfg = NvencSessionConfig::negotiate(
                 &self.gpu_profile,
                 &self.client_caps,
@@ -1174,6 +1370,7 @@ impl HostSessionEngine {
                     ControlMessage::RemoveVideoTrack { track_id },
                 ));
             }
+            media_state_changed = true;
             self.tracks.insert(
                 track_id,
                 TrackState {
@@ -1198,6 +1395,11 @@ impl HostSessionEngine {
                     ))
                 }),
         );
+        // A topology or view-driven track change makes queued frames and cached shards
+        // from the previous layout stale even when the caller did not explicitly switch.
+        if invalidate_track_changes && media_state_changed && had_tracks {
+            self.invalidate_media_state();
+        }
         actions
     }
 
@@ -1306,16 +1508,23 @@ impl HostSessionEngine {
         self.is_authenticated() && !self.application_capture_rejected
     }
 
-    fn reject_application_capture(&mut self) -> Vec<SessionOutboundAction> {
+    /// Advances the media epoch and swaps in an empty retransmit cache.
+    ///
+    /// Queued frames, direct cursor/audio sends and cached shards from the previous view,
+    /// track layout or codec are fenced off. A blocking FEC job only keeps the old cache handle,
+    /// so even reused track/frame IDs cannot expose its shards through a later NACK.
+    fn invalidate_media_state(&mut self) {
         self.media.epoch.fetch_add(1, Ordering::AcqRel);
-        // A blocking FEC job may finish after a desktop restart. It only has the old cache,
-        // so even reused track/frame IDs cannot expose its shards through a new NACK.
         self.retransmit_cache = Arc::new(Mutex::new(OutboundShardRetransmitCache::new(
             self.config.retransmit_cache_size,
         )));
+    }
+
+    fn reject_application_capture(&mut self) -> Vec<SessionOutboundAction> {
+        self.invalidate_media_state();
         self.application_capture_rejected = true;
         self.mapped_display_ids = None;
-        self.ensure_tracks()
+        self.ensure_tracks_with_invalidation(false)
     }
 
     /// Binds the signaling session ID used in salted password proofs.
@@ -1362,10 +1571,47 @@ impl HostSessionEngine {
 
     /// Drains per-track control messages produced by encoder fallback and failure paths.
     ///
-    /// The media task sends each returned `ConfigureVideoTrack` / `RemoveVideoTrack` on the
-    /// reliable control FIFO before queueing shards for the frame encoded with that configuration.
+    /// Production sessions enqueue these under the engine lock via
+    /// [`Self::enqueue_pending_track_configs`]; this accessor remains for direct engine tests.
     pub fn take_pending_track_configs(&mut self) -> Vec<ControlMessage> {
         std::mem::take(&mut self.pending_track_configs)
+    }
+
+    /// Drains pending per-track notifications directly into the reliable control FIFO.
+    ///
+    /// The caller must hold the engine lock so track state changes and their control
+    /// notifications enter the FIFO in one critical section.
+    fn enqueue_pending_track_configs(
+        &mut self,
+        control_tx: &tokio::sync::mpsc::UnboundedSender<EgressItem>,
+    ) {
+        for config in std::mem::take(&mut self.pending_track_configs) {
+            let _ = control_tx.send(EgressItem::Control(config));
+        }
+    }
+
+    /// Captures one video-only tick and enqueues its track notifications before returning.
+    ///
+    /// The caller holds the engine lock, so notifications produced by this capture enter the
+    /// reliable control FIFO in the same critical section as the underlying track state change.
+    fn capture_and_enqueue_video_only(
+        &mut self,
+        media: &MediaGate,
+        control_tx: &tokio::sync::mpsc::UnboundedSender<EgressItem>,
+    ) -> Result<(u64, Arc<Mutex<OutboundShardRetransmitCache>>, RawMediaTick), HostError> {
+        let result = self.capture_and_encode_video_only();
+        // Also flush notifications on the terminal error path so removal notifications precede
+        // any terminal rejection queued after the lock is released.
+        self.enqueue_pending_track_configs(control_tx);
+        let raw = result?;
+        Ok((media.current(), self.retransmit_cache(), raw))
+    }
+
+    /// Allocates the next session-unique track ID without reusing previously removed IDs.
+    fn allocate_track_id(&mut self) -> Option<u16> {
+        let track_id = u16::try_from(self.next_track_id).ok()?;
+        self.next_track_id = self.next_track_id.saturating_add(1);
+        Some(track_id)
     }
 
     /// Returns all active video track IDs in ascending order.
@@ -1549,7 +1795,9 @@ impl HostSessionEngine {
                 }
             }
         }
-        actions.extend(self.ensure_tracks());
+        // Codec/chroma renegotiation makes queued frames and cached shards stale.
+        self.invalidate_media_state();
+        actions.extend(self.ensure_tracks_with_invalidation(false));
         Ok(actions)
     }
 
@@ -1559,7 +1807,8 @@ impl HostSessionEngine {
     /// list until `Authenticate` succeeds. Authentication compares the client's SHA-256 proof
     /// against the salted (and, when allowed, unsalted) password digests in constant time and
     /// answers with `AuthResult`; `host_gpu_name` carries the `DisplayReconcileV1` capability
-    /// suffix so clients know they may send `ReconcileClientDisplays`.
+    /// suffix and the `;caps=420v2` `ClientCodecCapabilitiesV2` suffix so clients know they may
+    /// send `ReconcileClientDisplays` and per-codec 4:2:0 capability feedback.
     ///
     /// Video feedback becomes shard retransmits, reference-frame invalidation, keyframe requests
     /// or encoder renegotiation, and virtual-display commands update topology, privacy state and
@@ -1707,11 +1956,11 @@ impl HostSessionEngine {
                     }
                 };
                 self.initial_mode_accepted = accepted;
-                // Advertise the DisplayReconcileV1 capability in the GPU name field.
+                // Advertise DisplayReconcileV1 and ClientCodecCapabilitiesV2 in the GPU name field.
                 actions.push(SessionOutboundAction::Control(ControlMessage::AuthResult {
                     accepted,
                     reason,
-                    host_gpu_name: prismadesk_proto::with_display_reconcile_capability(
+                    host_gpu_name: host_gpu_name_with_host_capabilities(
                         &self.gpu_profile.adapter_name,
                     ),
                     topology: if accepted {
@@ -1735,12 +1984,31 @@ impl HostSessionEngine {
                 let track_id = track_cfg.track_id;
                 let allow_h264_fallback =
                     self.client_caps.supports_420.map_or(true, |caps| caps.h264);
+                let explicit_rejection = explicit_video_track_config_rejection_reason(
+                    track_id,
+                    &track_cfg,
+                    &self.gpu_profile,
+                    &self.client_caps,
+                );
+                let mut media_state_changed = false;
                 if let Some(track) = self.tracks.get_mut(&track_id) {
                     if track.health.terminal {
                         debug!(
                             track_id,
                             "ignoring ConfigureVideoTrack for a terminal video track"
                         );
+                    } else if let Some(reason) = explicit_rejection {
+                        let was_quarantined = track.health.quarantined;
+                        track
+                            .health
+                            .record_terminal_failure(Duration::ZERO, &reason);
+                        warn!(track_id, "{reason}");
+                        if !was_quarantined {
+                            actions.push(SessionOutboundAction::Control(
+                                ControlMessage::RemoveVideoTrack { track_id },
+                            ));
+                        }
+                        media_state_changed = true;
                     } else {
                         let was_quarantined = track.health.quarantined;
                         let mut nvenc_cfg = NvencSessionConfig::from_track_config(&track_cfg);
@@ -1750,6 +2018,7 @@ impl HostSessionEngine {
                         nvenc_cfg.allow_h264_fallback = allow_h264_fallback;
                         match track.encoder.reconfigure(nvenc_cfg) {
                             Ok(()) => {
+                                media_state_changed = true;
                                 info!(
                                     track_id,
                                     codec = ?track_cfg.codec,
@@ -1784,6 +2053,7 @@ impl HostSessionEngine {
                                 }
                             }
                             Err(err) if err.is_terminal() => {
+                                media_state_changed = true;
                                 let detail = err.to_string();
                                 track
                                     .health
@@ -1820,6 +2090,9 @@ impl HostSessionEngine {
                         track_id,
                         "ignoring ConfigureVideoTrack for an unknown track"
                     );
+                }
+                if media_state_changed {
+                    self.invalidate_media_state();
                 }
             }
             ControlMessage::VideoFeedback(feedback) => match feedback {
@@ -1937,10 +2210,13 @@ impl HostSessionEngine {
                 self.application_capture_rejected = false;
                 self.mapped_display_ids = None;
                 self.view_mode = mode;
+                // Queued video and cached shards belong to the previous view; fence them before
+                // the new track layout starts streaming.
+                self.invalidate_media_state();
                 let _ = self
                     .audio
                     .reconfigure_scope(AudioCaptureScope::SystemGlobal);
-                actions.extend(self.ensure_tracks());
+                actions.extend(self.ensure_tracks_with_invalidation(false));
             }
             ControlMessage::VirtualDisplay(cmd) => {
                 let reconcile_request = match &cmd {
@@ -3168,6 +3444,26 @@ enum EgressItem {
     Flush(tokio::sync::oneshot::Sender<EgressFlushOutcome>),
 }
 
+/// Enqueues the control replies from one handled control message while the caller holds the
+/// engine lock; retransmit shards and close requests are returned for post-lock handling.
+fn enqueue_control_actions(
+    actions: Vec<SessionOutboundAction>,
+    control_tx: &tokio::sync::mpsc::UnboundedSender<EgressItem>,
+) -> (Vec<EncodedVideoShard>, bool) {
+    let mut retransmit = Vec::new();
+    let mut close_session = false;
+    for action in actions {
+        match action {
+            SessionOutboundAction::Control(reply) => {
+                let _ = control_tx.send(EgressItem::Control(reply));
+            }
+            SessionOutboundAction::RetransmitShard(shard) => retransmit.push(shard),
+            SessionOutboundAction::CloseSession => close_session = true,
+        }
+    }
+    (retransmit, close_session)
+}
+
 /// Outcome reported by the egress task when an [`EgressItem::Flush`] barrier completes.
 #[derive(Debug)]
 struct EgressFlushOutcome {
@@ -3578,20 +3874,12 @@ async fn run_peer_session(
                     if !guard.can_stream() {
                         continue;
                     }
-                    match guard.capture_and_encode_video_only() {
-                        Ok(raw) => {
-                            let track_configs = guard.take_pending_track_configs();
-                            Ok((
-                                media.current(),
-                                guard.retransmit_cache(),
-                                raw,
-                                track_configs,
-                            ))
-                        }
-                        Err(err) => Err(err),
-                    }
+                    // Enqueue per-track notifications into the control FIFO before releasing the
+                    // engine lock, so a concurrent control-thread state change cannot overtake
+                    // or reorder them.
+                    guard.capture_and_enqueue_video_only(&media, &control_tx)
                 };
-                let (epoch, cache, raw, track_configs) = match capture_result {
+                let (epoch, cache, raw) = match capture_result {
                     Ok(tick) => tick,
                     Err(HostError::AllVideoTracksFailed(reason)) => {
                         // Every active track is quarantined: report the terminal failure over the
@@ -3618,13 +3906,6 @@ async fn run_peer_session(
                         continue;
                     }
                 };
-
-                // Re-announce fallback track configurations on the reliable control FIFO before
-                // queueing any shard of the frame encoded with the new configuration. The egress
-                // task polls `control_rx` first, so this control item always overtakes the frame.
-                for config in track_configs {
-                    let _ = control_tx.send(EgressItem::Control(config));
-                }
 
                 // Small, latency-sensitive items go out directly, before the video burst.
                 for cursor in &raw.cursors {
@@ -3767,7 +4048,7 @@ async fn run_peer_session(
                     // report the shared relay address, so they are bucketed globally only.
                     let auth_peer = auth_peer_source_from_path(transport.active_path());
                     let epoch = media.current();
-                    let (actions, authenticated_now) = {
+                    let (retransmit, close_session, authenticated_now) = {
                         let mut guard = engine.lock();
                         guard.set_auth_peer_source(auth_peer);
                         let actions = guard.handle_control_message(ctrl_msg)?;
@@ -3777,32 +4058,20 @@ async fn run_peer_session(
                             claim_host_display_ownership(&host_device_id, session_id);
                             authenticated_now = true;
                         }
-                        (actions, authenticated_now)
+                        // Only this control loop advances the epoch. Queue the barrier and all
+                        // track-notification control replies on the reliable FIFO while still
+                        // holding the engine lock, matching the media task's locked enqueue order.
+                        if epoch != media.current() {
+                            let _ = control_tx.send(EgressItem::MediaBarrier);
+                        }
+                        let (retransmit, close_session) =
+                            enqueue_control_actions(actions, &control_tx);
+                        (retransmit, close_session, authenticated_now)
                     };
-                    // Only this control loop advances the epoch. Queue the barrier on the same
-                    // FIFO as the rejection so a blocked audio send cannot overtake that reply.
-                    if epoch != media.current() {
-                        let _ = control_tx.send(EgressItem::MediaBarrier);
-                    }
                     // Show the anti-silent-control banner only after authentication succeeded;
                     // unauthenticated or rejected connections never reach this branch.
                     if authenticated_now && banner_guard.is_none() {
                         banner_guard = Some(show_control_banner(session_id, &peer_device_id));
-                    }
-                    let mut retransmit = Vec::new();
-                    let mut close_session = false;
-                    for action in actions {
-                        match action {
-                            SessionOutboundAction::Control(reply) => {
-                                let _ = control_tx.send(EgressItem::Control(reply));
-                            }
-                            SessionOutboundAction::RetransmitShard(shard) => {
-                                retransmit.push(shard);
-                            }
-                            SessionOutboundAction::CloseSession => {
-                                close_session = true;
-                            }
-                        }
                     }
                     // Never block the control loop on egress backpressure. Bound each queued
                     // retransmit to one shard; the client NACKs any missing shards again.
@@ -7522,24 +7791,28 @@ mod tests {
             active_display_ids: vec![0, 1],
         };
         let actions = engine.ensure_tracks();
-        assert_eq!(engine.track_ids(), vec![2, 3]);
-        assert_eq!(engine.tracks[&3].display_id, 0);
+        assert_eq!(
+            engine.track_ids(),
+            vec![2, 4],
+            "a rebuilt display must get a fresh track ID without reusing the removed track 3"
+        );
+        assert_eq!(engine.tracks[&4].display_id, 0);
         assert!(
-            !engine.tracks[&3].health.quarantined && !engine.tracks[&3].health.terminal,
+            !engine.tracks[&4].health.quarantined && !engine.tracks[&4].health.terminal,
             "rebuilt track must lose the old quarantine state"
         );
         assert!(
             actions.iter().any(|action| matches!(
                 action,
                 SessionOutboundAction::Control(ControlMessage::ConfigureVideoTrack(cfg))
-                    if cfg.track_id == 3 && cfg.target_id == 0
+                    if cfg.track_id == 4 && cfg.target_id == 0
             )),
             "rebuilt track must be announced: {actions:?}"
         );
         let raw = engine
             .capture_and_encode_video_only()
             .expect("rebuilt track retries capture");
-        assert!(raw.frames.iter().any(|frame| frame.track_id == 3));
+        assert!(raw.frames.iter().any(|frame| frame.track_id == 4));
         assert_eq!(
             attempts3.load(Ordering::Relaxed),
             u64::from(MAX_MEDIA_FAILURES)
@@ -7813,5 +8086,1096 @@ mod tests {
         }
         egress_task.abort();
         let _ = egress_task.await;
+    }
+
+    /// Capture backend that scripts the result of every `capture_next_frame` call.
+    struct ScriptedCaptureBackend {
+        inner: SyntheticTestCaptureBackend,
+        result: ScriptedCaptureResult,
+        calls: Arc<AtomicU64>,
+    }
+
+    enum ScriptedCaptureResult {
+        PlatformError(String),
+        NoFrame,
+    }
+
+    impl FrameCaptureBackend for ScriptedCaptureBackend {
+        fn enumerate_displays(&self) -> Result<prismadesk_proto::DisplayTopology, CaptureError> {
+            self.inner.enumerate_displays()
+        }
+
+        fn capture_next_frame(
+            &mut self,
+            _target: CaptureTarget,
+            _timeout_ms: u32,
+        ) -> Result<Option<CapturedFrame>, CaptureError> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            match &self.result {
+                ScriptedCaptureResult::PlatformError(reason) => {
+                    Err(CaptureError::Platform(reason.clone()))
+                }
+                ScriptedCaptureResult::NoFrame => Ok(None),
+            }
+        }
+
+        fn reconfigure_target(&mut self, target: CaptureTarget) -> Result<(), CaptureError> {
+            self.inner.reconfigure_target(target)
+        }
+    }
+
+    fn scripted_single_track_engine(
+        result: ScriptedCaptureResult,
+    ) -> (HostSessionEngine, u16, Arc<AtomicU64>) {
+        let gpu = GpuCapabilityProfile::rtx_5070_ti();
+        let calls = Arc::new(AtomicU64::new(0));
+        let capture = Box::new(ScriptedCaptureBackend {
+            inner: SyntheticTestCaptureBackend::new(640, 360, gpu.adapter_name.clone()),
+            result,
+            calls: Arc::clone(&calls),
+        });
+        let mut engine = HostSessionEngine::new(
+            HostConfig {
+                access_password: None,
+                dry_run_power: true,
+                ..HostConfig::default()
+            },
+            capture,
+            Box::new(VirtualSilentAudioCapturer::new(
+                AudioCaptureConfig::default(),
+            )),
+            gpu,
+            None,
+        )
+        .expect("scripted synthetic engine");
+        engine.set_session_id(0xE201);
+        engine
+            .handle_control_message(auth_message("e10-scripted", [0; 32]))
+            .expect("authenticate scripted engine");
+        let track_id = engine.track_ids()[0];
+        (engine, track_id, calls)
+    }
+
+    fn client_caps_v2(
+        supports_hevc_444_hw: bool,
+        supports_av1_444_hw: bool,
+        supports_dual_nv12_shader: bool,
+        supports_hdr10: bool,
+        h264: bool,
+        hevc: bool,
+        av1: bool,
+    ) -> ClientCodecCaps {
+        ClientCodecCaps {
+            supports_hevc_444_hw,
+            supports_av1_444_hw,
+            supports_dual_nv12_shader,
+            supports_hdr10,
+            max_refresh_hz: 120,
+            supports_420: Some(prismadesk_proto::Chroma420Caps { h264, hevc, av1 }),
+        }
+    }
+
+    fn single_track_engine_with_caps(
+        gpu: GpuCapabilityProfile,
+        client_caps: ClientCodecCaps,
+    ) -> (HostSessionEngine, u16, Arc<AtomicU64>) {
+        let capture = Box::new(SyntheticTestCaptureBackend::new(
+            640,
+            360,
+            gpu.adapter_name.clone(),
+        ));
+        let mut engine = HostSessionEngine::new(
+            HostConfig {
+                access_password: None,
+                dry_run_power: true,
+                ..HostConfig::default()
+            },
+            capture,
+            Box::new(VirtualSilentAudioCapturer::new(
+                AudioCaptureConfig::default(),
+            )),
+            gpu,
+            None,
+        )
+        .expect("synthetic single-track engine");
+        engine.set_session_id(0xE10F);
+        let actions = engine
+            .handle_control_message(auth_message("e10-client", [0; 32]))
+            .expect("authenticate synthetic single-track engine");
+        assert!(actions.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::Control(ControlMessage::ConfigureVideoTrack(_))
+        )));
+        engine.client_caps = client_caps;
+        let track_id = engine.track_ids()[0];
+        let current = engine
+            .track_encoder(track_id)
+            .expect("track")
+            .config()
+            .clone();
+        let encode_attempts = Arc::new(AtomicU64::new(0));
+        engine.tracks.get_mut(&track_id).expect("track").encoder = Box::new(ConfigurableEncoder {
+            config: current,
+            encode_attempts: Arc::clone(&encode_attempts),
+            frame_id: 0,
+        });
+        (engine, track_id, encode_attempts)
+    }
+
+    fn explicit_config_for(
+        engine: &HostSessionEngine,
+        track_id: u16,
+        codec: VideoCodec,
+        chroma: ChromaFormat,
+        bit_depth: ColorBitDepth,
+        quality_mode: EncodeQualityMode,
+    ) -> VideoTrackConfig {
+        let current = engine.track_encoder(track_id).expect("track").config();
+        VideoTrackConfig {
+            track_id,
+            target_id: engine.tracks[&track_id].display_id as u64,
+            codec,
+            chroma,
+            bit_depth,
+            quality_mode,
+            width: current.width,
+            height: current.height,
+            target_fps: current.target_fps,
+            max_bitrate_kbps: current.max_bitrate_kbps,
+            intra_refresh: current.intra_refresh,
+        }
+    }
+
+    fn assert_explicit_config_rejected(
+        mut engine: HostSessionEngine,
+        track_id: u16,
+        encode_attempts: &Arc<AtomicU64>,
+        track_cfg: VideoTrackConfig,
+        expected_substrings: &[&str],
+    ) {
+        let before_epoch = engine.media.current();
+        let old_cache = engine.retransmit_cache();
+        let actions = engine
+            .handle_control_message(ControlMessage::ConfigureVideoTrack(track_cfg))
+            .expect("explicit configuration rejection must stay a per-track failure");
+        assert!(
+            matches!(
+                actions.as_slice(),
+                [SessionOutboundAction::Control(ControlMessage::RemoveVideoTrack { track_id: removed })]
+                    if *removed == track_id
+            ),
+            "rejected config must only remove the track, got {actions:?}"
+        );
+        let health = &engine.tracks[&track_id].health;
+        assert!(health.terminal && health.quarantined);
+        let reason = health
+            .last_error
+            .as_deref()
+            .expect("rejection reason recorded");
+        for expected in expected_substrings {
+            assert!(
+                reason.contains(expected),
+                "reason {reason:?} missing {expected:?}"
+            );
+        }
+        assert_eq!(
+            engine.media.current(),
+            before_epoch + 1,
+            "rejected explicit config changes media state and must fence once"
+        );
+        assert!(!Arc::ptr_eq(&old_cache, &engine.retransmit_cache()));
+        match engine.capture_and_encode_video_only() {
+            Err(HostError::AllVideoTracksFailed(detail)) => {
+                for expected in expected_substrings {
+                    assert!(
+                        detail.contains(expected),
+                        "terminal detail {detail:?} missing {expected:?}"
+                    );
+                }
+            }
+            other => panic!("expected AllVideoTracksFailed for rejected track, got {other:?}"),
+        }
+        assert_eq!(
+            encode_attempts.load(Ordering::Relaxed),
+            0,
+            "rejected explicit config must not encode any frame"
+        );
+        assert!(engine.take_pending_track_configs().is_empty());
+    }
+
+    #[test]
+    fn e10_capture_backend_bind_failure_budget_quarantines_track_with_concrete_reason() {
+        let bind_reason =
+            "DuplicateOutput(display 0, \\\\.\\DISPLAY1): DXGI_ERROR_NOT_CURRENTLY_AVAILABLE";
+        let (mut engine, track_id, calls) =
+            scripted_single_track_engine(ScriptedCaptureResult::PlatformError(bind_reason.into()));
+        assert_eq!(track_id, 1);
+        for tick in 1..MAX_MEDIA_FAILURES {
+            let raw = engine
+                .capture_and_encode_video_only()
+                .unwrap_or_else(|err| panic!("tick {tick} must stay below budget: {err}"));
+            assert!(raw.frames.is_empty());
+            let health = &engine.tracks[&track_id].health;
+            assert_eq!(health.consecutive_failures, tick);
+            assert!(!health.quarantined && !health.terminal);
+        }
+        assert!(engine.take_pending_track_configs().is_empty());
+        match engine.capture_and_encode_video_only() {
+            Err(HostError::AllVideoTracksFailed(detail)) => {
+                assert!(detail.contains("DuplicateOutput(display 0"), "{detail}");
+                assert!(
+                    detail.contains("DXGI_ERROR_NOT_CURRENTLY_AVAILABLE"),
+                    "{detail}"
+                );
+            }
+            other => panic!("expected AllVideoTracksFailed at budget exhaustion, got {other:?}"),
+        }
+        let health = &engine.tracks[&track_id].health;
+        assert_eq!(health.consecutive_failures, MAX_MEDIA_FAILURES);
+        assert!(health.quarantined && !health.terminal);
+        assert!(
+            health
+                .last_error
+                .as_deref()
+                .is_some_and(|error| error.contains("DXGI_ERROR_NOT_CURRENTLY_AVAILABLE"))
+        );
+        assert!(matches!(
+            engine.take_pending_track_configs().as_slice(),
+            [ControlMessage::RemoveVideoTrack { track_id: removed }] if *removed == track_id
+        ));
+        assert_eq!(calls.load(Ordering::Relaxed), u64::from(MAX_MEDIA_FAILURES));
+        assert!(matches!(
+            engine.capture_and_encode_video_only(),
+            Err(HostError::AllVideoTracksFailed(_))
+        ));
+        assert_eq!(
+            calls.load(Ordering::Relaxed),
+            u64::from(MAX_MEDIA_FAILURES),
+            "a quarantined track must not be polled again"
+        );
+    }
+
+    #[test]
+    fn e10_capture_backend_no_new_frame_does_not_spend_failure_budget() {
+        let (mut engine, track_id, calls) =
+            scripted_single_track_engine(ScriptedCaptureResult::NoFrame);
+        let total = MAX_MEDIA_FAILURES + 10;
+        for _ in 0..total {
+            let raw = engine
+                .capture_and_encode_video_only()
+                .expect("no new image is not a failure");
+            assert!(raw.frames.is_empty());
+            let health = &engine.tracks[&track_id].health;
+            assert!(!health.quarantined && !health.terminal);
+            assert_eq!(health.consecutive_failures, 0);
+            assert_eq!(health.failures, 0);
+            assert!(health.last_error.is_none());
+        }
+        assert!(engine.take_pending_track_configs().is_empty());
+        assert_eq!(calls.load(Ordering::Relaxed), u64::from(total));
+    }
+
+    #[test]
+    fn e06_capture_failure_notification_precedes_new_layout_in_control_fifo() {
+        let failing_displays = Arc::new(Mutex::new(std::collections::BTreeSet::new()));
+        let capture_attempts = Arc::new(Mutex::new(BTreeMap::new()));
+        let mut engine =
+            dual_display_engine(Arc::clone(&failing_displays), Arc::clone(&capture_attempts));
+        let config1 = engine.track_encoder(1).expect("track 1").config().clone();
+        engine.tracks.get_mut(&1).expect("track 1").encoder = Box::new(TerminalFailureEncoder {
+            config: config1,
+            reason: "simulated terminal failure".into(),
+            terminal_on_reconfigure: false,
+            encode_attempts: Arc::new(AtomicU64::new(0)),
+            reconfigure_attempts: Arc::new(AtomicU64::new(0)),
+        });
+
+        let media = Arc::clone(&engine.media);
+        let old_cache = engine.retransmit_cache();
+        let (control_tx, mut control_rx) = tokio::sync::mpsc::unbounded_channel::<EgressItem>();
+        let (epoch, cache, raw) = engine
+            .capture_and_enqueue_video_only(&media, &control_tx)
+            .expect("healthy track keeps the tick alive");
+        assert_eq!(epoch, media.current());
+        assert!(Arc::ptr_eq(&cache, &old_cache));
+        assert!(raw.frames.iter().any(|frame| frame.track_id == 2));
+        assert!(raw.frames.iter().all(|frame| frame.track_id != 1));
+        assert!(
+            engine.take_pending_track_configs().is_empty(),
+            "locked capture wrapper must drain notifications into the control FIFO"
+        );
+
+        let mut items = Vec::new();
+        while let Ok(item) = control_rx.try_recv() {
+            items.push(item);
+        }
+        assert_eq!(items.len(), 1, "only the terminal removal is queued");
+        assert!(matches!(
+            &items[0],
+            EgressItem::Control(ControlMessage::RemoveVideoTrack { track_id: 1 })
+        ));
+
+        let apply_control = |engine: &mut HostSessionEngine,
+                             control_tx: &tokio::sync::mpsc::UnboundedSender<EgressItem>,
+                             msg: ControlMessage| {
+            let before = media.current();
+            let actions = engine.handle_control_message(msg).expect("control message");
+            if before != media.current() {
+                control_tx
+                    .send(EgressItem::MediaBarrier)
+                    .expect("queue media barrier");
+            }
+            let (retransmit, close_session) = enqueue_control_actions(actions, control_tx);
+            assert!(retransmit.is_empty());
+            assert!(!close_session);
+        };
+        apply_control(
+            &mut engine,
+            &control_tx,
+            ControlMessage::SwitchViewMode(SessionViewMode::FullDesktop {
+                active_display_ids: vec![1],
+            }),
+        );
+        assert!(engine.tracks.get(&1).is_none());
+        assert_eq!(engine.track_ids(), vec![2]);
+        apply_control(
+            &mut engine,
+            &control_tx,
+            ControlMessage::SwitchViewMode(SessionViewMode::FullDesktop {
+                active_display_ids: vec![0, 1],
+            }),
+        );
+        assert_eq!(engine.track_ids(), vec![2, 3]);
+        assert_eq!(engine.tracks[&3].display_id, 0);
+        assert!(media.current() > epoch);
+        assert!(!Arc::ptr_eq(&old_cache, &engine.retransmit_cache()));
+
+        while let Ok(item) = control_rx.try_recv() {
+            items.push(item);
+        }
+        let mut remove_count = 0usize;
+        let mut removed_before_new_announcement = false;
+        let mut barrier_before_new_announcement = false;
+        let mut saw_barrier = false;
+        let mut new_display_zero_tracks = Vec::new();
+        for item in &items {
+            match item {
+                EgressItem::Control(ControlMessage::RemoveVideoTrack { track_id }) => {
+                    if *track_id == 1 {
+                        remove_count += 1;
+                    }
+                }
+                EgressItem::MediaBarrier => saw_barrier = true,
+                EgressItem::Control(ControlMessage::ConfigureVideoTrack(cfg))
+                    if cfg.target_id == 0 =>
+                {
+                    if remove_count > 0 && saw_barrier {
+                        removed_before_new_announcement = true;
+                        barrier_before_new_announcement = true;
+                        new_display_zero_tracks.push(cfg.track_id);
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(
+            remove_count, 1,
+            "isolated track must be removed exactly once"
+        );
+        assert!(
+            removed_before_new_announcement,
+            "new display 0 track must be announced after the earlier removal"
+        );
+        assert!(barrier_before_new_announcement);
+        assert_eq!(new_display_zero_tracks, vec![3]);
+        assert_ne!(
+            new_display_zero_tracks[0], 1,
+            "removed track ID 1 must not be reused"
+        );
+    }
+
+    #[tokio::test]
+    async fn e06_view_switch_advances_epoch_and_drops_cached_shards() {
+        let failing_displays = Arc::new(Mutex::new(std::collections::BTreeSet::new()));
+        let capture_attempts = Arc::new(Mutex::new(BTreeMap::new()));
+        let mut engine =
+            dual_display_engine(Arc::clone(&failing_displays), Arc::clone(&capture_attempts));
+        let media = Arc::clone(&engine.media);
+        let old_cache = engine.retransmit_cache();
+        let before_epoch = media.current();
+        let raw = engine
+            .capture_and_encode_video_only()
+            .expect("initial tick");
+        let shards = packetize_media_tick(&raw).expect("packetize initial tick");
+        let target = shards
+            .iter()
+            .find(|shard| shard.header.track_id == 1)
+            .expect("track 1 shard");
+        let target_track = target.header.track_id;
+        let target_substream = target.header.substream_id;
+        let target_frame = target.header.frame_id;
+        let target_shard = target.header.shard_index;
+        old_cache.lock().record_all(shards.clone());
+        let nack = || {
+            ControlMessage::VideoFeedback(VideoFeedback::SelectiveNackSubstream {
+                track_id: target_track,
+                substream_id: target_substream,
+                frame_id: target_frame,
+                missing_shards: vec![target_shard],
+            })
+        };
+        assert!(matches!(
+            engine
+                .handle_control_message(nack())
+                .expect("initial nack")
+                .as_slice(),
+            [SessionOutboundAction::RetransmitShard(_)]
+        ));
+
+        let actions = engine
+            .handle_control_message(ControlMessage::SwitchViewMode(
+                SessionViewMode::FullDesktop {
+                    active_display_ids: vec![1],
+                },
+            ))
+            .expect("switch view");
+        assert!(actions.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::Control(ControlMessage::RemoveVideoTrack { track_id: 1 })
+        )));
+        assert!(actions.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::Control(ControlMessage::ConfigureVideoTrack(cfg))
+                if cfg.track_id == 2 && cfg.target_id == 1
+        )));
+        assert_eq!(
+            media.current(),
+            before_epoch + 1,
+            "one view switch must advance the media epoch exactly once"
+        );
+        let new_cache = engine.retransmit_cache();
+        assert!(!Arc::ptr_eq(&old_cache, &new_cache));
+        assert!(
+            engine
+                .handle_control_message(nack())
+                .expect("stale nack after switch")
+                .is_empty()
+        );
+        // A late FEC job still holding the old cache handle cannot leak old shards.
+        old_cache.lock().record_all(shards.clone());
+        assert!(
+            engine
+                .handle_control_message(nack())
+                .expect("late old cache nack")
+                .is_empty()
+        );
+        assert!(
+            media
+                .send_if_current(before_epoch, async { "stale" })
+                .await
+                .is_none()
+        );
+        assert_eq!(
+            media
+                .send_if_current(media.current(), async { "fresh" })
+                .await,
+            Some("fresh")
+        );
+    }
+
+    #[test]
+    fn e10_codec_capability_change_advances_epoch_and_replaces_retransmit_cache() {
+        let mut engine = local_auth_engine("", 0xE10D);
+        engine
+            .handle_control_message(auth_message("e10-client", [0; 32]))
+            .expect("authenticate synthetic engine");
+        let track_id = engine.track_ids()[0];
+        let before_cfg = engine
+            .track_encoder(track_id)
+            .expect("track")
+            .config()
+            .clone();
+        assert_eq!(before_cfg.codec, VideoCodec::H264);
+        let before_epoch = engine.media.current();
+        let old_cache = engine.retransmit_cache();
+        let raw = engine
+            .capture_and_encode_video_only()
+            .expect("initial tick");
+        let shards = packetize_media_tick(&raw).expect("packetize initial tick");
+        let target = shards
+            .iter()
+            .find(|shard| shard.header.track_id == track_id)
+            .expect("track shard");
+        let target_track = target.header.track_id;
+        let target_frame = target.header.frame_id;
+        let target_shard = target.header.shard_index;
+        old_cache.lock().record_all(shards.clone());
+        let nack = || {
+            ControlMessage::VideoFeedback(VideoFeedback::SelectiveNack {
+                track_id: target_track,
+                frame_id: target_frame,
+                missing_shards: vec![target_shard],
+            })
+        };
+        assert!(matches!(
+            engine
+                .handle_control_message(nack())
+                .expect("initial nack")
+                .as_slice(),
+            [SessionOutboundAction::RetransmitShard(_)]
+        ));
+
+        let actions = engine
+            .handle_control_message(ControlMessage::VideoFeedback(
+                VideoFeedback::ClientCodecCapabilitiesV2 {
+                    supports_hevc_444_hw: true,
+                    supports_av1_444_hw: false,
+                    supports_dual_nv12_shader: true,
+                    supports_hdr10: false,
+                    max_refresh_hz: 120,
+                    supports_420: prismadesk_proto::Chroma420Caps {
+                        h264: false,
+                        hevc: true,
+                        av1: false,
+                    },
+                },
+            ))
+            .expect("codec capability update");
+        let after_cfg = engine
+            .track_encoder(track_id)
+            .expect("track")
+            .config()
+            .clone();
+        assert_eq!(after_cfg.codec, VideoCodec::Hevc);
+        assert_eq!(after_cfg.chroma, ChromaFormat::Yuv444Native);
+        assert!(actions.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::Control(ControlMessage::ConfigureVideoTrack(cfg))
+                if cfg.track_id == track_id && cfg.codec == VideoCodec::Hevc
+        )));
+        assert_eq!(
+            engine.media.current(),
+            before_epoch + 1,
+            "codec renegotiation must advance the media epoch exactly once"
+        );
+        let new_cache = engine.retransmit_cache();
+        assert!(!Arc::ptr_eq(&old_cache, &new_cache));
+        assert!(
+            engine
+                .handle_control_message(nack())
+                .expect("stale nack after codec change")
+                .is_empty()
+        );
+        old_cache.lock().record_all(shards.clone());
+        assert!(
+            engine
+                .handle_control_message(nack())
+                .expect("late old cache nack")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn e10_track_reconfigure_advances_epoch_and_replaces_retransmit_cache() {
+        let mut engine = local_auth_engine("", 0xE10E);
+        engine
+            .handle_control_message(auth_message("e10-client", [0; 32]))
+            .expect("authenticate synthetic engine");
+        let track_id = engine.track_ids()[0];
+        let current = engine
+            .track_encoder(track_id)
+            .expect("track")
+            .config()
+            .clone();
+        let before_epoch = engine.media.current();
+        let old_cache = engine.retransmit_cache();
+        let raw = engine
+            .capture_and_encode_video_only()
+            .expect("initial tick");
+        let shards = packetize_media_tick(&raw).expect("packetize initial tick");
+        let target = shards
+            .iter()
+            .find(|shard| shard.header.track_id == track_id)
+            .expect("track shard");
+        let target_track = target.header.track_id;
+        let target_frame = target.header.frame_id;
+        let target_shard = target.header.shard_index;
+        old_cache.lock().record_all(shards.clone());
+        let nack = || {
+            ControlMessage::VideoFeedback(VideoFeedback::SelectiveNack {
+                track_id: target_track,
+                frame_id: target_frame,
+                missing_shards: vec![target_shard],
+            })
+        };
+        assert!(matches!(
+            engine
+                .handle_control_message(nack())
+                .expect("initial nack")
+                .as_slice(),
+            [SessionOutboundAction::RetransmitShard(_)]
+        ));
+
+        let track_cfg = VideoTrackConfig {
+            track_id,
+            target_id: engine.tracks[&track_id].display_id as u64,
+            codec: current.codec,
+            chroma: current.chroma,
+            bit_depth: current.bit_depth,
+            quality_mode: current.quality_mode,
+            width: current.width,
+            height: current.height,
+            target_fps: 60,
+            max_bitrate_kbps: current.max_bitrate_kbps,
+            intra_refresh: current.intra_refresh,
+        };
+        let actions = engine
+            .handle_control_message(ControlMessage::ConfigureVideoTrack(track_cfg))
+            .expect("valid explicit reconfigure");
+        assert!(
+            actions.is_empty(),
+            "healthy reconfigure must not remove or reject the track: {actions:?}"
+        );
+        assert_eq!(
+            engine
+                .track_encoder(track_id)
+                .expect("track")
+                .config()
+                .target_fps,
+            60
+        );
+        assert_eq!(
+            engine.media.current(),
+            before_epoch + 1,
+            "track reconfigure must advance the media epoch exactly once"
+        );
+        let new_cache = engine.retransmit_cache();
+        assert!(!Arc::ptr_eq(&old_cache, &new_cache));
+        assert!(
+            engine
+                .handle_control_message(nack())
+                .expect("stale nack after reconfigure")
+                .is_empty()
+        );
+        old_cache.lock().record_all(shards.clone());
+        assert!(
+            engine
+                .handle_control_message(nack())
+                .expect("late old cache nack")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn e10_explicit_h264_dual_nv12_is_rejected_without_h264_420_decode_capability() {
+        let caps = client_caps_v2(false, false, true, false, false, true, false);
+        let (engine, track_id, encode_attempts) =
+            single_track_engine_with_caps(GpuCapabilityProfile::rtx_5070_ti(), caps);
+        let track_cfg = explicit_config_for(
+            &engine,
+            track_id,
+            VideoCodec::H264,
+            ChromaFormat::Yuv444DualNv12,
+            ColorBitDepth::Bit8Sdr,
+            EncodeQualityMode::AdaptiveWan,
+        );
+        assert_explicit_config_rejected(
+            engine,
+            track_id,
+            &encode_attempts,
+            track_cfg,
+            &["H.264 Dual-NV12", "H.264 4:2:0"],
+        );
+    }
+
+    #[test]
+    fn e10_explicit_dual_nv12_validates_shader_and_codec_intersection() {
+        // Dual-NV12 requires the client reconstruction shader.
+        let (engine, track_id, encode_attempts) = single_track_engine_with_caps(
+            GpuCapabilityProfile::rtx_5070_ti(),
+            ClientCodecCaps::default(),
+        );
+        let track_cfg = explicit_config_for(
+            &engine,
+            track_id,
+            VideoCodec::H264,
+            ChromaFormat::Yuv444DualNv12,
+            ColorBitDepth::Bit8Sdr,
+            EncodeQualityMode::AdaptiveWan,
+        );
+        assert_explicit_config_rejected(
+            engine,
+            track_id,
+            &encode_attempts,
+            track_cfg,
+            &["H.264 Dual-NV12", "dual-NV12 reconstruction shader"],
+        );
+
+        // HEVC Dual-NV12 requires declared HEVC 4:2:0 decode even on V2 clients.
+        let caps = client_caps_v2(false, false, true, false, true, false, false);
+        let (engine, track_id, encode_attempts) =
+            single_track_engine_with_caps(GpuCapabilityProfile::rtx_5070_ti(), caps);
+        let track_cfg = explicit_config_for(
+            &engine,
+            track_id,
+            VideoCodec::Hevc,
+            ChromaFormat::Yuv444DualNv12,
+            ColorBitDepth::Bit8Sdr,
+            EncodeQualityMode::AdaptiveWan,
+        );
+        assert_explicit_config_rejected(
+            engine,
+            track_id,
+            &encode_attempts,
+            track_cfg,
+            &["HEVC Dual-NV12", "HEVC 4:2:0"],
+        );
+
+        // Legacy shader-only clients never advertise HEVC 4:2:0.
+        let legacy_dual = ClientCodecCaps {
+            supports_dual_nv12_shader: true,
+            ..ClientCodecCaps::default()
+        };
+        let (engine, track_id, encode_attempts) =
+            single_track_engine_with_caps(GpuCapabilityProfile::rtx_5070_ti(), legacy_dual);
+        let track_cfg = explicit_config_for(
+            &engine,
+            track_id,
+            VideoCodec::Hevc,
+            ChromaFormat::Yuv444DualNv12,
+            ColorBitDepth::Bit8Sdr,
+            EncodeQualityMode::AdaptiveWan,
+        );
+        assert_explicit_config_rejected(
+            engine,
+            track_id,
+            &encode_attempts,
+            track_cfg,
+            &["HEVC Dual-NV12", "HEVC 4:2:0"],
+        );
+
+        // Hosts without AV1 4:2:0 (Ampere) must reject AV1 Dual-NV12 even when the client
+        // declares AV1 4:2:0 and the shader.
+        let ampere = GpuCapabilityProfile::detect_from_adapter_name("NVIDIA GeForce RTX 3070");
+        let caps = client_caps_v2(false, false, true, false, true, true, true);
+        let (engine, track_id, encode_attempts) = single_track_engine_with_caps(ampere, caps);
+        let track_cfg = explicit_config_for(
+            &engine,
+            track_id,
+            VideoCodec::Av1,
+            ChromaFormat::Yuv444DualNv12,
+            ColorBitDepth::Bit8Sdr,
+            EncodeQualityMode::AdaptiveWan,
+        );
+        assert_explicit_config_rejected(
+            engine,
+            track_id,
+            &encode_attempts,
+            track_cfg,
+            &["AV1 Dual-NV12", "host GPU", "AV1 4:2:0"],
+        );
+
+        // AV1 4:2:0 requires explicit client AV1 4:2:0 decode on V2 clients.
+        let caps = client_caps_v2(false, false, false, false, true, true, false);
+        let (engine, track_id, encode_attempts) =
+            single_track_engine_with_caps(GpuCapabilityProfile::rtx_5070_ti(), caps);
+        let track_cfg = explicit_config_for(
+            &engine,
+            track_id,
+            VideoCodec::Av1,
+            ChromaFormat::Yuv420,
+            ColorBitDepth::Bit8Sdr,
+            EncodeQualityMode::AdaptiveWan,
+        );
+        assert_explicit_config_rejected(
+            engine,
+            track_id,
+            &encode_attempts,
+            track_cfg,
+            &["AV1 4:2:0", "client"],
+        );
+    }
+
+    #[test]
+    fn e10_explicit_native_444_hdr_and_dirty_tile_require_capability_intersection() {
+        // HEVC native 4:4:4 requires client HEVC 4:4:4 hardware decode.
+        let (engine, track_id, encode_attempts) = single_track_engine_with_caps(
+            GpuCapabilityProfile::rtx_5070_ti(),
+            ClientCodecCaps::default(),
+        );
+        let track_cfg = explicit_config_for(
+            &engine,
+            track_id,
+            VideoCodec::Hevc,
+            ChromaFormat::Yuv444Native,
+            ColorBitDepth::Bit8Sdr,
+            EncodeQualityMode::VisualLossless444,
+        );
+        assert_explicit_config_rejected(
+            engine,
+            track_id,
+            &encode_attempts,
+            track_cfg,
+            &["HEVC native 4:4:4", "client"],
+        );
+
+        // 10-bit HDR requires client HDR10 support.
+        let caps = client_caps_v2(true, false, false, false, true, true, true);
+        let (engine, track_id, encode_attempts) =
+            single_track_engine_with_caps(GpuCapabilityProfile::rtx_5070_ti(), caps);
+        let track_cfg = explicit_config_for(
+            &engine,
+            track_id,
+            VideoCodec::Hevc,
+            ChromaFormat::Yuv444Native,
+            ColorBitDepth::Bit10Hdr,
+            EncodeQualityMode::VisualLossless444,
+        );
+        assert_explicit_config_rejected(
+            engine,
+            track_id,
+            &encode_attempts,
+            track_cfg,
+            &["10-bit HDR", "client supports_hdr10=false"],
+        );
+
+        // 10-bit HDR requires host 10-bit support.
+        let mut gpu = GpuCapabilityProfile::rtx_5070_ti();
+        gpu.supports_10bit_hdr = false;
+        let caps = client_caps_v2(true, false, false, true, true, true, true);
+        let (engine, track_id, encode_attempts) = single_track_engine_with_caps(gpu, caps);
+        let track_cfg = explicit_config_for(
+            &engine,
+            track_id,
+            VideoCodec::Hevc,
+            ChromaFormat::Yuv444Native,
+            ColorBitDepth::Bit10Hdr,
+            EncodeQualityMode::VisualLossless444,
+        );
+        assert_explicit_config_rejected(
+            engine,
+            track_id,
+            &encode_attempts,
+            track_cfg,
+            &["10-bit HDR", "host supports_10bit_hdr=false"],
+        );
+
+        // 10-bit HDR is only valid on native 4:4:4.
+        let caps = client_caps_v2(true, true, true, true, true, true, true);
+        let (engine, track_id, encode_attempts) =
+            single_track_engine_with_caps(GpuCapabilityProfile::rtx_5070_ti(), caps.clone());
+        let track_cfg = explicit_config_for(
+            &engine,
+            track_id,
+            VideoCodec::Av1,
+            ChromaFormat::Yuv420,
+            ColorBitDepth::Bit10Hdr,
+            EncodeQualityMode::AdaptiveWan,
+        );
+        assert_explicit_config_rejected(
+            engine,
+            track_id,
+            &encode_attempts,
+            track_cfg,
+            &["10-bit HDR", "requires native 4:4:4"],
+        );
+
+        // AV1 native 4:4:4 requires client AV1 4:4:4 hardware decode.
+        let caps = client_caps_v2(true, false, true, false, true, true, true);
+        let (engine, track_id, encode_attempts) =
+            single_track_engine_with_caps(GpuCapabilityProfile::rtx_5070_ti(), caps);
+        let track_cfg = explicit_config_for(
+            &engine,
+            track_id,
+            VideoCodec::Av1,
+            ChromaFormat::Yuv444Native,
+            ColorBitDepth::Bit8Sdr,
+            EncodeQualityMode::VisualLossless444,
+        );
+        assert_explicit_config_rejected(
+            engine,
+            track_id,
+            &encode_attempts,
+            track_cfg,
+            &["AV1 native 4:4:4", "client"],
+        );
+
+        // AV1 native 4:4:4 also requires host AV1 4:4:4 encoding support (Ada lacks it).
+        let ada = GpuCapabilityProfile::detect_from_adapter_name("NVIDIA GeForce RTX 4090");
+        let caps = client_caps_v2(false, true, false, true, true, true, true);
+        let (engine, track_id, encode_attempts) = single_track_engine_with_caps(ada, caps);
+        let track_cfg = explicit_config_for(
+            &engine,
+            track_id,
+            VideoCodec::Av1,
+            ChromaFormat::Yuv444Native,
+            ColorBitDepth::Bit10Hdr,
+            EncodeQualityMode::VisualLossless444,
+        );
+        assert_explicit_config_rejected(
+            engine,
+            track_id,
+            &encode_attempts,
+            track_cfg,
+            &["AV1 native 4:4:4", "host GPU"],
+        );
+
+        // HEVC native 4:4:4 requires the host 4:4:4 profile (AMD/AMF lacks it).
+        let amd = GpuCapabilityProfile::detect_from_adapter_name("AMD Radeon RX 7900 XTX");
+        let caps = client_caps_v2(true, false, false, false, true, true, true);
+        let (engine, track_id, encode_attempts) = single_track_engine_with_caps(amd, caps.clone());
+        let track_cfg = explicit_config_for(
+            &engine,
+            track_id,
+            VideoCodec::Hevc,
+            ChromaFormat::Yuv444Native,
+            ColorBitDepth::Bit8Sdr,
+            EncodeQualityMode::VisualLossless444,
+        );
+        assert_explicit_config_rejected(
+            engine,
+            track_id,
+            &encode_attempts,
+            track_cfg,
+            &["HEVC native 4:4:4", "host GPU"],
+        );
+
+        // HEVC HardwareLossless requires the dedicated host lossless profile.
+        let mut gpu = GpuCapabilityProfile::rtx_5070_ti();
+        gpu.supports_hevc_lossless = false;
+        let (engine, track_id, encode_attempts) = single_track_engine_with_caps(gpu, caps.clone());
+        let track_cfg = explicit_config_for(
+            &engine,
+            track_id,
+            VideoCodec::Hevc,
+            ChromaFormat::Yuv444Native,
+            ColorBitDepth::Bit8Sdr,
+            EncodeQualityMode::HardwareLossless,
+        );
+        assert_explicit_config_rejected(
+            engine,
+            track_id,
+            &encode_attempts,
+            track_cfg,
+            &["HEVC native 4:4:4", "host GPU"],
+        );
+
+        // H.264 has no supported native 4:4:4 encode path.
+        let (engine, track_id, encode_attempts) =
+            single_track_engine_with_caps(GpuCapabilityProfile::rtx_5070_ti(), caps.clone());
+        let track_cfg = explicit_config_for(
+            &engine,
+            track_id,
+            VideoCodec::H264,
+            ChromaFormat::Yuv444Native,
+            ColorBitDepth::Bit8Sdr,
+            EncodeQualityMode::VisualLossless444,
+        );
+        assert_explicit_config_rejected(
+            engine,
+            track_id,
+            &encode_attempts,
+            track_cfg,
+            &["H.264 native 4:4:4"],
+        );
+
+        // LosslessDirtyTile is not part of the negotiated capability intersection.
+        let (engine, track_id, encode_attempts) =
+            single_track_engine_with_caps(GpuCapabilityProfile::rtx_5070_ti(), caps);
+        let track_cfg = explicit_config_for(
+            &engine,
+            track_id,
+            VideoCodec::Hevc,
+            ChromaFormat::LosslessDirtyTile,
+            ColorBitDepth::Bit8Sdr,
+            EncodeQualityMode::VisualLossless444,
+        );
+        assert_explicit_config_rejected(
+            engine,
+            track_id,
+            &encode_attempts,
+            track_cfg,
+            &["LosslessDirtyTile"],
+        );
+    }
+
+    #[test]
+    fn e10_explicit_valid_av1_native_hdr_config_reconfigures_and_fences() {
+        let caps = client_caps_v2(true, true, true, true, true, true, true);
+        let (mut engine, track_id, encode_attempts) =
+            single_track_engine_with_caps(GpuCapabilityProfile::rtx_5070_ti(), caps);
+        let track_cfg = explicit_config_for(
+            &engine,
+            track_id,
+            VideoCodec::Av1,
+            ChromaFormat::Yuv444Native,
+            ColorBitDepth::Bit10Hdr,
+            EncodeQualityMode::VisualLossless444,
+        );
+        let before_epoch = engine.media.current();
+        let old_cache = engine.retransmit_cache();
+        let actions = engine
+            .handle_control_message(ControlMessage::ConfigureVideoTrack(track_cfg))
+            .expect("valid explicit AV1 native HDR config");
+        assert!(
+            actions.is_empty(),
+            "a valid healthy reconfigure must not emit extra actions: {actions:?}"
+        );
+        let after_cfg = engine
+            .track_encoder(track_id)
+            .expect("track")
+            .config()
+            .clone();
+        assert_eq!(after_cfg.codec, VideoCodec::Av1);
+        assert_eq!(after_cfg.chroma, ChromaFormat::Yuv444Native);
+        assert_eq!(after_cfg.bit_depth, ColorBitDepth::Bit10Hdr);
+        assert_eq!(
+            engine.media.current(),
+            before_epoch + 1,
+            "valid track reconfigure must advance the media epoch exactly once"
+        );
+        assert!(!Arc::ptr_eq(&old_cache, &engine.retransmit_cache()));
+        let raw = engine
+            .capture_and_encode_video_only()
+            .expect("valid reconfigured track encodes");
+        let frame = raw
+            .frames
+            .iter()
+            .find(|frame| frame.track_id == track_id)
+            .expect("valid configured track emitted a frame");
+        assert_eq!(frame.frame.format_tag, (1 << 4) | 0);
+        assert_eq!(encode_attempts.load(Ordering::Relaxed), 1);
+        assert!(engine.take_pending_track_configs().is_empty());
+    }
+
+    #[test]
+    fn e10_auth_result_advertises_codec_caps_v2_suffix() {
+        let mut engine = local_auth_engine("caps-pw", 0xE10A);
+        let proof = compute_salted_password_proof_sha256("caps-pw", 0xE10A);
+        let actions = engine
+            .handle_control_message(ControlMessage::Authenticate {
+                device_id: "caps-client".into(),
+                password_proof_sha256: proof,
+                requested_mode: session_mode(),
+            })
+            .expect("authenticate with password");
+        let host_gpu_name = actions
+            .iter()
+            .find_map(|action| match action {
+                SessionOutboundAction::Control(ControlMessage::AuthResult {
+                    accepted: true,
+                    host_gpu_name,
+                    ..
+                }) => Some(host_gpu_name.clone()),
+                _ => None,
+            })
+            .expect("accepted AuthResult");
+        let expected = format!(
+            "{};caps=420v2",
+            prismadesk_proto::with_display_reconcile_capability("NVIDIA GeForce RTX 5070 Ti")
+        );
+        assert_eq!(host_gpu_name, expected);
+        assert!(host_gpu_name.contains("DisplayReconcileV1"));
+        assert!(host_gpu_name.ends_with(";caps=420v2"));
     }
 }
