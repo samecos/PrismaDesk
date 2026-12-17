@@ -1121,7 +1121,9 @@ fn recovery_request_is_current(
 /// after the rotating cursor so a slow or persistently failing track cannot monopolize every
 /// round. For each selected track, both half-admissions re-verify under the state lock that the
 /// snapshot still matches the live `(request_id, generation)` before calling the transport:
-/// - A request removed or replaced before its first admission is skipped completely.
+/// - A request removed or replaced before its first admission is skipped when its identity no
+///   longer matches at the verification point. A removal that lands after the verification and
+///   before the transport enqueues the message cannot withdraw it.
 /// - An invalidation already accepted by the transport cannot be withdrawn; it is recorded only
 ///   against that exact identity and never attributed to a replacement request. Its
 ///   not-yet-admitted keyframe half is skipped once the identity no longer matches.
@@ -1198,8 +1200,10 @@ async fn flush_keyframe_recoveries<T: OutboundTransport>(
                 }
             }
         }
-        // Half two: verify identity again after the first await so a removed, reconfigured, or
-        // replaced request never receives its stale keyframe half.
+        // Half two: verify identity again after the first await so a request removed,
+        // reconfigured or replaced during that await does not receive its stale keyframe half.
+        // A removal that lands after this verification and before the transport enqueues the
+        // message still cannot withdraw it.
         let need_keyframe = {
             let guard = state.lock();
             match guard.by_track.get(&track_id) {
