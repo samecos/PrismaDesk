@@ -1373,8 +1373,13 @@ impl DesktopApp {
             batch,
             |idx, batch| {
                 let viewer = &mut self.sessions[idx];
-                viewer.held_inputs.observe_batch(batch);
-                let _ = viewer.remote.session.send_input_batch(batch.to_vec());
+                let batch =
+                    input_batch_for_display_switch(batch, viewer.display_switch.is_input_paused());
+                if batch.is_empty() {
+                    return;
+                }
+                viewer.held_inputs.observe_batch(&batch);
+                let _ = viewer.remote.session.send_input_batch(batch.into_owned());
             },
         );
     }
@@ -4516,6 +4521,44 @@ impl eframe::App for DesktopApp {
     }
 }
 
+/// Applies the per-session display-switch pause without suppressing release events.
+///
+/// Satellite windows and the global low-level keyboard hook both reach this filter through
+/// `dispatch_input_batch`. Releases remain deliverable so a key, button, touch or stylus contact
+/// held before the switch cannot stick on the old surface.
+fn input_batch_for_display_switch(
+    batch: &[InputEvent],
+    paused: bool,
+) -> std::borrow::Cow<'_, [InputEvent]> {
+    if !paused {
+        return std::borrow::Cow::Borrowed(batch);
+    }
+    std::borrow::Cow::Owned(
+        batch
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event,
+                    InputEvent::KeyboardKey { pressed: false, .. }
+                        | InputEvent::MouseButton { pressed: false, .. }
+                        | InputEvent::TouchPoint {
+                            phase: prismadesk_proto::TouchPhase::Up
+                                | prismadesk_proto::TouchPhase::Cancel,
+                            ..
+                        }
+                        | InputEvent::StylusPen {
+                            phase: prismadesk_proto::TouchPhase::Up
+                                | prismadesk_proto::TouchPhase::Cancel,
+                            ..
+                        }
+                        | InputEvent::ReleaseAllKeys
+                )
+            })
+            .cloned()
+            .collect(),
+    )
+}
+
 /// Dispatches an input batch to all sessions or strictly to the active session.
 ///
 /// Pure helper shared by the pointer, keyboard and system-chord paths: when `broadcast` is
@@ -5389,6 +5432,65 @@ mod tests {
             );
         }
         assert_eq!(released_events[8], InputEvent::ReleaseAllKeys);
+    }
+
+    #[test]
+    fn display_switch_pause_filters_satellite_and_global_hook_input_per_session() {
+        let key_down = InputEvent::KeyboardKey {
+            scancode: 0x1E,
+            vk_code: 0x41,
+            pressed: true,
+            is_extended: false,
+        };
+        let key_up = InputEvent::KeyboardKey {
+            scancode: 0x1E,
+            vk_code: 0x41,
+            pressed: false,
+            is_extended: false,
+        };
+        let mouse_down = InputEvent::MouseButton {
+            surface_id: 10,
+            button: prismadesk_proto::MouseButton::Left,
+            pressed: true,
+        };
+        let mouse_up = InputEvent::MouseButton {
+            surface_id: 10,
+            button: prismadesk_proto::MouseButton::Left,
+            pressed: false,
+        };
+        let batch = vec![
+            key_down,
+            key_up.clone(),
+            mouse_down,
+            mouse_up.clone(),
+            InputEvent::UnicodeText {
+                text: "blocked".into(),
+            },
+            InputEvent::ReleaseAllKeys,
+        ];
+        let releases = vec![key_up, mouse_up, InputEvent::ReleaseAllKeys];
+        let paused = [false, true, false];
+
+        // The focused satellite or global hook targets only session 1: new input is paused, but
+        // release events still reach the old surface so nothing remains held.
+        let mut received: Vec<Vec<InputEvent>> = vec![Vec::new(); 3];
+        dispatch_input_to_sinks(3, 1, false, &batch, |idx, batch| {
+            let filtered = input_batch_for_display_switch(batch, paused[idx]);
+            received[idx].extend_from_slice(&filtered);
+        });
+        assert!(received[0].is_empty());
+        assert_eq!(received[1], releases);
+        assert!(received[2].is_empty());
+
+        // Broadcast keeps sessions 0 and 2 unchanged while only the switching session is paused.
+        let mut received: Vec<Vec<InputEvent>> = vec![Vec::new(); 3];
+        dispatch_input_to_sinks(3, 1, true, &batch, |idx, batch| {
+            let filtered = input_batch_for_display_switch(batch, paused[idx]);
+            received[idx].extend_from_slice(&filtered);
+        });
+        assert_eq!(received[0], batch);
+        assert_eq!(received[1], releases);
+        assert_eq!(received[2], batch);
     }
 
     #[test]
