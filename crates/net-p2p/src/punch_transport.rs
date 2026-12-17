@@ -1383,16 +1383,22 @@ impl HybridSessionTransport {
     /// `MAX_FRAGMENTED_MESSAGE_BYTES` or the reliable send queue is full, and send errors from
     /// the active path.
     pub async fn send_control(&self, msg: &ControlMessage) -> Result<(), NetError> {
-        self.admit_control_for_recovery(msg).await?.first_send_result
+        self.send_control_with_admission(msg).await?.first_send_result
     }
 
-    /// Admits a recovery control message, distinguishing pre-admission rejection from a later
-    /// initial-send failure. `Err` is returned only before any reliable queue mutation. `Ok`
-    /// proves ownership by the delivery path; its nested result reports the initial send attempt.
+    /// Admits a reliable recovery control message, distinguishing pre-admission rejection from
+    /// a later initial-send failure. `Err` is returned before any queue mutation or send attempt.
+    /// `Ok` proves reliable-queue ownership; its nested result reports the initial send attempt.
+    /// Messages that would use an unreliable early-exit path are rejected by this recovery API.
     pub async fn admit_control_for_recovery(
         &self,
         msg: &ControlMessage,
     ) -> Result<ControlAdmission, NetError> {
+        if Self::is_pure_pointer_move(msg) || Self::is_unreliable_liveness(msg) {
+            return Err(NetError::Protocol(
+                "recovery admission requires a reliable control message".into(),
+            ));
+        }
         self.send_control_with_admission(msg).await
     }
 
@@ -2602,6 +2608,91 @@ mod tests {
                 .seal_datagram(header, &body)
                 .expect("seal reliable control"),
         )
+    }
+
+
+    #[tokio::test]
+    async fn recovery_admission_rejects_unreliable_messages_without_sending() {
+        let client_key = DeviceIdentity::generate();
+        let host_key = DeviceIdentity::generate();
+        let session_id = 0x0A0B_0C0D;
+        let sock = Arc::new(HybridSessionTransport::bind_any_ipv4(0).unwrap());
+        let cipher = Arc::new(
+            SessionCipher::from_ecdh(&client_key, &host_key.public_bytes(), session_id, true)
+                .unwrap(),
+        );
+        let transport = HybridSessionTransport::new(sock, session_id, "client", cipher, 1);
+        let receiver = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        transport.set_direct_peer(receiver.local_addr().unwrap(), TransportTier::LanDirect);
+
+        let ping = ControlMessage::Ping { client_send_us: 42 };
+        let messages = [
+            ping.clone(),
+            ControlMessage::Pong {
+                client_send_us: 42,
+                host_recv_us: 84,
+            },
+            ControlMessage::InputBatch(vec![InputEvent::MouseMoveAbsolute {
+                surface_id: 0,
+                norm_x: 0.5,
+                norm_y: 0.5,
+            }]),
+        ];
+        for message in messages {
+            assert!(transport.admit_control_for_recovery(&message).await.is_err());
+        }
+        let mut datagram = [0u8; 2_048];
+        assert!(
+            receiver.try_recv_from(&mut datagram).is_err(),
+            "recovery admission must not use the unreliable send path"
+        );
+        assert_eq!(transport.pending_reliable_control_count(), 0);
+        assert_eq!(transport.next_reliable_control_seq_for_test(), 1);
+
+        // The unchanged legacy API still sends the same Ping through its unreliable liveness path.
+        transport.send_control(&ping).await.expect("legacy Ping send");
+        tokio::time::timeout(Duration::from_millis(200), receiver.recv_from(&mut datagram))
+            .await
+            .expect("legacy Ping datagram")
+            .expect("receive legacy Ping");
+        assert_eq!(transport.pending_reliable_control_count(), 0);
+        assert_eq!(transport.next_reliable_control_seq_for_test(), 1);
+    }
+
+    #[tokio::test]
+    async fn recovery_admission_queue_full_commits_neither_sequence_nor_message() {
+        let client_key = DeviceIdentity::generate();
+        let host_key = DeviceIdentity::generate();
+        let session_id = 0x0A0B_0C0D;
+        let sock = Arc::new(HybridSessionTransport::bind_any_ipv4(0).unwrap());
+        let cipher = Arc::new(
+            SessionCipher::from_ecdh(&client_key, &host_key.public_bytes(), session_id, true)
+                .unwrap(),
+        );
+        let transport = HybridSessionTransport::new(sock, session_id, "client", cipher, 1);
+        let original_seq = transport.next_reliable_control_seq_for_test();
+        {
+            let mut queue = transport.tx_reliable_queue.lock();
+            for sequence in 0..MAX_PENDING_RELIABLE_CONTROL_MESSAGES {
+                queue.insert(
+                    sequence as u32,
+                    PendingReliableControl {
+                        control_bytes: Bytes::from_static(&[0]),
+                        last_sent: Instant::now(),
+                        retries: 0,
+                    },
+                );
+            }
+            transport.has_pending_reliable.store(true, Ordering::Release);
+        }
+        let message = ControlMessage::VideoFeedback(VideoFeedback::RequestKeyframe { track_id: 9 });
+
+        assert!(transport.admit_control_for_recovery(&message).await.is_err());
+        assert_eq!(
+            transport.pending_reliable_control_count(),
+            MAX_PENDING_RELIABLE_CONTROL_MESSAGES
+        );
+        assert_eq!(transport.next_reliable_control_seq_for_test(), original_seq);
     }
 
     #[tokio::test]
