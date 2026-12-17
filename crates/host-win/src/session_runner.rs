@@ -46,6 +46,7 @@ use prismadesk_proto::{
     DEFAULT_STUN_SECONDARY_PORT, DeviceRole, DisplayMappingReport, DisplayMappingStatus,
     EncodeQualityMode, SeamlessClientCommand, SeamlessWindowEvent, SessionViewMode,
     SignalingMessage, VideoFeedback, VideoTrackConfig, VirtualDisplayCommand,
+    encode_privacy_curtain_coverage,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -1516,10 +1517,14 @@ impl HostSessionEngine {
                 }
                 if is_privacy_cmd {
                     let st = self.virtual_display.privacy_status();
+                    let physical_monitors = self.virtual_display.privacy_physical_monitor_count();
                     actions.push(SessionOutboundAction::Control(
                         ControlMessage::PrivacyModeStatus {
                             active: st.active,
-                            curtain_monitors: st.curtain_monitors,
+                            curtain_monitors: encode_privacy_curtain_coverage(
+                                st.curtain_monitors,
+                                physical_monitors,
+                            ),
                             physical_input_blocked: st.physical_input_blocked,
                             local_speakers_muted: st.local_speakers_muted,
                         },

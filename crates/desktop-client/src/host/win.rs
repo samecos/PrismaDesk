@@ -46,6 +46,7 @@ use prismadesk_proto::{
     AudioCodec, AudioPacket, ChromaFormat, ClipboardFormatKind, ClipboardPayload, ColorBitDepth,
     CursorFastUpdate, DisplayDescriptor, DisplayMappingReport, DisplayTopology, EncodeQualityMode,
     HostPowerCommand, InputEvent, VideoCodec, VirtualDisplayCommand,
+    encode_privacy_curtain_coverage,
 };
 use tracing::{info, warn};
 use windows::Win32::Foundation::{LPARAM, RECT};
@@ -813,20 +814,16 @@ impl HostBackend for WinBackend {
         self.virtual_display.take_display_mapping_report()
     }
 
-    /// Reports privacy mode status as `(active, curtain_monitors, input_blocked, speakers_muted)`.
-    ///
-    /// The curtain count is the number of non-virtual physical displays while blanking is
-    /// active and zero otherwise; physical input is reported as blocked exactly when blanking
-    /// is active, and local speakers are never reported as muted here.
+    /// Reports verified privacy components instead of inferring them from the topology flag.
     fn privacy_mode_status(&self) -> Option<(bool, u32, bool, bool)> {
-        let active = self.topology.privacy_blank_screen;
-        let phys_count = self
-            .topology
-            .displays
-            .iter()
-            .filter(|d| !d.is_virtual_idd)
-            .count() as u32;
-        Some((active, if active { phys_count } else { 0 }, active, false))
+        let status = self.virtual_display.privacy_status();
+        let physical_monitors = self.virtual_display.privacy_physical_monitor_count();
+        Some((
+            status.active,
+            encode_privacy_curtain_coverage(status.curtain_monitors, physical_monitors),
+            status.physical_input_blocked,
+            status.local_speakers_muted,
+        ))
     }
 
     /// Writes `payload` to the local host clipboard.

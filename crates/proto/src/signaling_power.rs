@@ -464,6 +464,54 @@ pub enum RelayControlPacket {
     },
 }
 
+const PRIVACY_CURTAIN_COVERAGE_VERIFIED: u32 = 1 << 31;
+const PRIVACY_CURTAIN_COUNT_MASK: u32 = 0x7fff;
+const PRIVACY_PHYSICAL_MONITOR_SHIFT: u32 = 15;
+
+/// Decoded curtain coverage from `PrivacyModeStatus.curtain_monitors`.
+///
+/// New hosts mark actual per-monitor accounting with the otherwise unreachable high bit and pack
+/// physical/curtain counts into 15-bit fields. Legacy hosts send a plain count and are therefore
+/// deliberately `unverified`; old clients can still decode the unchanged `u32` wire field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PrivacyCurtainCoverage {
+    /// Live curtain windows reported by the host.
+    pub curtain_monitors: u32,
+    /// Physical monitors the host attempted to cover, or zero for a legacy report.
+    pub physical_monitors: u32,
+    /// Whether the host supplied verified component-level accounting.
+    pub verified: bool,
+}
+
+/// Packs verified curtain coverage without changing the existing control-message layout.
+/// Counts above the 15-bit budget fall back to a legacy plain count and are treated as unverified.
+pub fn encode_privacy_curtain_coverage(curtain_monitors: u32, physical_monitors: u32) -> u32 {
+    if curtain_monitors > PRIVACY_CURTAIN_COUNT_MASK
+        || physical_monitors > PRIVACY_CURTAIN_COUNT_MASK
+    {
+        return curtain_monitors;
+    }
+    PRIVACY_CURTAIN_COVERAGE_VERIFIED
+        | (physical_monitors << PRIVACY_PHYSICAL_MONITOR_SHIFT)
+        | curtain_monitors
+}
+
+/// Decodes verified curtain coverage, preserving legacy plain counts as unverified.
+pub fn decode_privacy_curtain_coverage(wire: u32) -> PrivacyCurtainCoverage {
+    if wire & PRIVACY_CURTAIN_COVERAGE_VERIFIED == 0 {
+        return PrivacyCurtainCoverage {
+            curtain_monitors: wire,
+            physical_monitors: 0,
+            verified: false,
+        };
+    }
+    PrivacyCurtainCoverage {
+        curtain_monitors: wire & PRIVACY_CURTAIN_COUNT_MASK,
+        physical_monitors: (wire >> PRIVACY_PHYSICAL_MONITOR_SHIFT) & PRIVACY_CURTAIN_COUNT_MASK,
+        verified: true,
+    }
+}
+
 /// Encrypted end-to-end session control messages carried over `ChannelKind::Control`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ControlMessage {
@@ -669,5 +717,84 @@ mod tests {
             webhook_raw[0], 10,
             "BuddyExecuteWebhook must be appended as discriminant 10"
         );
+    }
+
+    #[test]
+    fn privacy_curtain_coverage_marks_verified_counts_and_preserves_legacy_counts() {
+        let wire = encode_privacy_curtain_coverage(1, 2);
+        let decoded = decode_privacy_curtain_coverage(wire);
+        assert!(decoded.verified);
+        assert_eq!(decoded.curtain_monitors, 1);
+        assert_eq!(decoded.physical_monitors, 2);
+
+        let legacy = decode_privacy_curtain_coverage(1);
+        assert!(!legacy.verified);
+        assert_eq!(legacy.curtain_monitors, 1);
+        assert_eq!(legacy.physical_monitors, 0);
+
+        let overflow = decode_privacy_curtain_coverage(encode_privacy_curtain_coverage(0x8000, 2));
+        assert!(!overflow.verified);
+    }
+
+    #[test]
+    fn privacy_mode_status_keeps_legacy_bincode_layout() {
+        // ControlMessage discriminant 10 followed by the original four fields.
+        let legacy_bytes = [10, 1, 2, 1, 0];
+        let decoded: ControlMessage = decode_bincode(&legacy_bytes).expect("decode legacy status");
+        assert_eq!(
+            decoded,
+            ControlMessage::PrivacyModeStatus {
+                active: true,
+                curtain_monitors: 2,
+                physical_input_blocked: true,
+                local_speakers_muted: false,
+            }
+        );
+
+        let msg = ControlMessage::PrivacyModeStatus {
+            active: false,
+            curtain_monitors: encode_privacy_curtain_coverage(1, 2),
+            physical_input_blocked: true,
+            local_speakers_muted: false,
+        };
+        let encoded = encode_bincode(&msg).expect("encode verified status");
+        let roundtrip: ControlMessage = decode_bincode(&encoded).expect("decode verified status");
+        assert_eq!(roundtrip, msg);
+        assert_eq!(encoded[0], 10);
+
+        #[derive(Debug, Deserialize)]
+        enum LegacyControlMessage {
+            V0,
+            V1,
+            V2,
+            V3,
+            V4,
+            V5,
+            V6,
+            V7,
+            V8,
+            V9,
+            PrivacyModeStatus {
+                active: bool,
+                curtain_monitors: u32,
+                physical_input_blocked: bool,
+                local_speakers_muted: bool,
+            },
+        }
+        let legacy: LegacyControlMessage =
+            decode_bincode(&encoded).expect("old four-field decoder reads new status");
+        let LegacyControlMessage::PrivacyModeStatus {
+            active,
+            curtain_monitors,
+            physical_input_blocked,
+            local_speakers_muted,
+        } = legacy
+        else {
+            panic!("expected legacy privacy status");
+        };
+        assert!(!active);
+        assert_eq!(curtain_monitors, encode_privacy_curtain_coverage(1, 2));
+        assert!(physical_input_blocked);
+        assert!(!local_speakers_muted);
     }
 }

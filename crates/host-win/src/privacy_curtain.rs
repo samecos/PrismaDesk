@@ -68,15 +68,27 @@ impl PrivacyModeConfig {
 /// Live applied Privacy Mode status reported back to the client via `ControlMessage::PrivacyModeStatus`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct PrivacyModeAppliedStatus {
-    /// True when at least one curtain window, both input hooks, or speaker mute is active; in
-    /// `dry_run` mode this mirrors `PrivacyModeConfig::any_enabled`.
+    /// True only when every feature in the latest request was actually applied.
     pub active: bool,
-    /// Number of live curtain windows currently covering monitors (simulated as 1 in `dry_run`).
+    /// Number of live curtain windows currently covering monitors.
     pub curtain_monitors: u32,
     /// True when both low-level input hooks are installed and blocking is enabled.
     pub physical_input_blocked: bool,
     /// True when the local render endpoint is muted by this controller.
     pub local_speakers_muted: bool,
+}
+
+/// Returns whether the latest privacy request is completely applied, not merely partially active.
+pub fn privacy_mode_request_fully_applied(
+    config: PrivacyModeConfig,
+    physical_monitors: u32,
+    status: PrivacyModeAppliedStatus,
+) -> bool {
+    config.any_enabled()
+        && (!config.blank_physical_monitors
+            || (physical_monitors > 0 && status.curtain_monitors == physical_monitors))
+        && (!config.block_physical_input || status.physical_input_blocked)
+        && (!config.mute_local_speakers || status.local_speakers_muted)
 }
 
 /// Emergency local physical failsafe chord detector:
@@ -1219,5 +1231,47 @@ mod win32_impl {
         if let Some(ack) = shutdown_ack {
             let _ = ack.send(());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn privacy_full_request_rejects_partial_curtains_and_hook_failure() {
+        let config = PrivacyModeConfig {
+            blank_physical_monitors: true,
+            block_physical_input: true,
+            mute_local_speakers: false,
+        };
+        let partial = PrivacyModeAppliedStatus {
+            active: true,
+            curtain_monitors: 1,
+            physical_input_blocked: true,
+            local_speakers_muted: false,
+        };
+        assert!(!privacy_mode_request_fully_applied(config, 2, partial));
+
+        let hook_failed = PrivacyModeAppliedStatus {
+            curtain_monitors: 2,
+            physical_input_blocked: false,
+            ..partial
+        };
+        assert!(!privacy_mode_request_fully_applied(config, 2, hook_failed));
+
+        let mute_only = PrivacyModeAppliedStatus {
+            active: true,
+            curtain_monitors: 0,
+            physical_input_blocked: false,
+            local_speakers_muted: true,
+        };
+        assert!(!privacy_mode_request_fully_applied(config, 2, mute_only));
+
+        let complete = PrivacyModeAppliedStatus {
+            physical_input_blocked: true,
+            ..hook_failed
+        };
+        assert!(privacy_mode_request_fully_applied(config, 2, complete));
     }
 }

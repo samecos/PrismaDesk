@@ -21,7 +21,7 @@
 //! Windows service integration and the Windows clipboard manager are `#[cfg(windows)]`, while
 //! CJK font lookup and clipboard fallbacks differ per OS.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -325,6 +325,230 @@ struct Notice {
     at: Instant,
 }
 
+/// Maximum wait for a host privacy report before the request becomes unconfirmed.
+const PRIVACY_ACK_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Operator-facing privacy state, never derived from the click itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PrivacyModePhase {
+    Off,
+    Pending,
+    Partial,
+    Active,
+    Failed,
+    Unconfirmed,
+}
+
+/// Component-level host evidence associated with one privacy response.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PrivacyModeReport {
+    detailed: bool,
+    active: bool,
+    curtain_monitors: u32,
+    physical_monitors: u32,
+    physical_input_blocked: bool,
+    local_speakers_muted: bool,
+}
+
+impl PrivacyModeReport {
+    fn any_active(self) -> bool {
+        self.curtain_monitors > 0 || self.physical_input_blocked || self.local_speakers_muted
+    }
+
+    fn fully_active(self) -> bool {
+        self.detailed
+            && self.active
+            && self.physical_monitors > 0
+            && self.curtain_monitors == self.physical_monitors
+            && self.physical_input_blocked
+    }
+}
+
+/// Latest request plus response placeholders used to discard late replies in FIFO order.
+#[derive(Debug)]
+struct PrivacyModeRequest {
+    id: u64,
+    desired: bool,
+    requested_at: Instant,
+    report: Option<PrivacyModeReport>,
+    timed_out: bool,
+    send_failed: bool,
+}
+
+/// Pure privacy request/response state machine shared by the toolbar and hotkey paths.
+#[derive(Debug, Default)]
+struct PrivacyModeState {
+    connected: bool,
+    topology_active: bool,
+    next_request_id: u64,
+    latest: Option<PrivacyModeRequest>,
+    awaiting: VecDeque<u64>,
+}
+
+impl PrivacyModeState {
+    fn set_connected(&mut self, connected: bool) {
+        if self.connected && !connected {
+            self.awaiting.clear();
+            if let Some(latest) = self.latest.as_mut()
+                && latest.report.is_none()
+            {
+                latest.timed_out = true;
+            }
+        }
+        self.connected = connected;
+    }
+
+    fn update_topology(&mut self, active: bool) {
+        self.topology_active = active;
+    }
+
+    fn begin_request(&mut self, desired: bool, now: Instant) -> u64 {
+        self.next_request_id = self.next_request_id.wrapping_add(1);
+        let id = self.next_request_id;
+        self.awaiting.push_back(id);
+        self.latest = Some(PrivacyModeRequest {
+            id,
+            desired,
+            requested_at: now,
+            report: None,
+            timed_out: false,
+            send_failed: false,
+        });
+        id
+    }
+
+    fn mark_send_failed(&mut self, id: u64) {
+        self.awaiting.retain(|pending| *pending != id);
+        if let Some(latest) = self.latest.as_mut()
+            && latest.id == id
+        {
+            latest.send_failed = true;
+        }
+    }
+
+    fn receive_report(&mut self, report: PrivacyModeReport, now: Instant) {
+        let Some(request_id) = self.awaiting.pop_front() else {
+            return;
+        };
+        let Some(latest) = self.latest.as_mut() else {
+            return;
+        };
+        if latest.id != request_id || latest.report.is_some() || latest.timed_out {
+            return;
+        }
+        if now.saturating_duration_since(latest.requested_at) >= PRIVACY_ACK_TIMEOUT {
+            latest.timed_out = true;
+            return;
+        }
+        latest.report = Some(report);
+    }
+
+    fn poll(&mut self, now: Instant) {
+        if let Some(latest) = self.latest.as_mut()
+            && latest.report.is_none()
+            && now.saturating_duration_since(latest.requested_at) >= PRIVACY_ACK_TIMEOUT
+        {
+            latest.timed_out = true;
+        }
+    }
+
+    fn next_desired(&self) -> bool {
+        self.latest
+            .as_ref()
+            .map_or(!self.topology_active, |latest| !latest.desired)
+    }
+
+    fn phase(&self) -> PrivacyModePhase {
+        if !self.connected {
+            return if self.latest.is_some() || self.topology_active {
+                PrivacyModePhase::Unconfirmed
+            } else {
+                PrivacyModePhase::Off
+            };
+        }
+        let Some(latest) = self.latest.as_ref() else {
+            return if self.topology_active {
+                PrivacyModePhase::Unconfirmed
+            } else {
+                PrivacyModePhase::Off
+            };
+        };
+        if latest.send_failed {
+            return PrivacyModePhase::Failed;
+        }
+        if latest.timed_out {
+            return PrivacyModePhase::Unconfirmed;
+        }
+        let Some(report) = latest.report else {
+            return PrivacyModePhase::Pending;
+        };
+        if !report.detailed {
+            return PrivacyModePhase::Unconfirmed;
+        }
+        if latest.desired {
+            if report.fully_active() {
+                PrivacyModePhase::Active
+            } else if report.any_active() {
+                PrivacyModePhase::Partial
+            } else {
+                PrivacyModePhase::Failed
+            }
+        } else if !report.any_active() {
+            PrivacyModePhase::Off
+        } else if report.fully_active() {
+            PrivacyModePhase::Failed
+        } else {
+            PrivacyModePhase::Partial
+        }
+    }
+
+    fn is_fully_active(&self) -> bool {
+        self.phase() == PrivacyModePhase::Active
+    }
+
+    fn toolbar_label(&self) -> String {
+        let detail = match self.phase() {
+            PrivacyModePhase::Off => return "🕶 Host Privacy Mode".to_string(),
+            PrivacyModePhase::Pending => "待确认",
+            PrivacyModePhase::Partial => "部分生效",
+            PrivacyModePhase::Active => "已生效",
+            PrivacyModePhase::Failed => "失败",
+            PrivacyModePhase::Unconfirmed => "未确认",
+        };
+        format!("🕶 Host Privacy Mode: {detail}")
+    }
+
+    fn component_summary(&self) -> String {
+        match self.phase() {
+            PrivacyModePhase::Pending => {
+                return "等待宿主确认物理屏、物理键鼠和扬声器状态；再次点击可撤销".into();
+            }
+            PrivacyModePhase::Unconfirmed => {
+                return "宿主状态未确认（旧端、超时或断连）；再次点击可撤销".into();
+            }
+            _ => {}
+        }
+        let Some(report) = self.latest.as_ref().and_then(|latest| latest.report) else {
+            return "尚未请求隐私模式".into();
+        };
+        format!(
+            "物理屏覆盖 {}/{}；物理键鼠{}；扬声器{}",
+            report.curtain_monitors,
+            report.physical_monitors,
+            if report.physical_input_blocked {
+                "已锁定"
+            } else {
+                "未锁定"
+            },
+            if report.local_speakers_muted {
+                "已静音"
+            } else {
+                "未静音"
+            }
+        )
+    }
+}
+
 /// One active remote-control session inside the multi-session operator cockpit.
 struct Viewer {
     /// Stable session identifier used to keep input targeting independent of tab indices.
@@ -369,8 +593,10 @@ struct Viewer {
     last_topology_display_count: usize,
     /// Request id of the last display-mapping report already announced to the operator.
     last_display_mapping_request_id: u64,
-    /// Mirrors the host's `privacy_blank_screen` topology flag for the toolbar toggle.
+    /// Mirrors only a fully confirmed host privacy state for toolbar selection.
     privacy_mode_active: bool,
+    /// Request, acknowledgement, timeout and disconnect state for host privacy mode.
+    privacy: PrivacyModeState,
     /// Whether remote audio playback is enabled for this session.
     audio_enabled: bool,
     /// Clipboard policy enforced on incoming remote clipboard payloads.
@@ -383,6 +609,26 @@ struct Viewer {
     last_frame_at: Option<Instant>,
     /// Last time each track's decoder was locally reset after an error (rate-limits retries).
     track_error_reset_at: BTreeMap<u16, Instant>,
+}
+
+/// Sends one privacy request without treating local intent as host confirmation.
+fn request_privacy_mode(viewer: &mut Viewer) {
+    let next = viewer.privacy.next_desired();
+    let request_id = viewer.privacy.begin_request(next, Instant::now());
+    viewer.privacy_mode_active = viewer.privacy.is_fully_active();
+    if let Err(err) =
+        viewer
+            .remote
+            .session
+            .send_virtual_display(VirtualDisplayCommand::SetPrivacyMode {
+                blank_physical_monitors: next,
+                block_physical_input: next,
+                mute_local_speakers: false,
+            })
+    {
+        viewer.privacy.mark_send_failed(request_id);
+        warn!(%err, "failed to queue host privacy mode request");
+    }
 }
 
 /// Identifies the configured manual peer whose first-use TOFU pin is awaiting capture after a
@@ -977,18 +1223,7 @@ impl DesktopApp {
     /// Toggles host privacy mode for the active session.
     fn toggle_active_privacy_mode(&mut self) {
         if let Some(v) = self.sessions.get_mut(self.active_session_idx) {
-            let next = !v.privacy_mode_active;
-            v.privacy_mode_active = next;
-            let _ = v.remote.session.send_virtual_display(
-                VirtualDisplayCommand::SetPrivacyMode {
-                    blank_physical_monitors: next,
-                    block_physical_input: next,
-                    mute_local_speakers: false,
-                },
-            );
-            let _ = v.remote.session.send_virtual_display(
-                VirtualDisplayCommand::SetPrivacyBlankPhysicalMonitors { enabled: next },
-            );
+            request_privacy_mode(v);
         }
     }
 
@@ -1472,6 +1707,7 @@ impl DesktopApp {
                         last_topology_display_count: initial_disp_count,
                         last_display_mapping_request_id: 0,
                         privacy_mode_active: false,
+                        privacy: PrivacyModeState::default(),
                         audio_enabled: self.cfg.audio_enabled,
                         clipboard_policy: self.cfg.clipboard_policy,
                         allow_next_clipboard_pull: false,
@@ -1742,6 +1978,38 @@ impl DesktopApp {
                 .set_clipboard_policy(viewer.clipboard_policy);
             viewer.audio_player.set_muted(!viewer.audio_enabled);
 
+            let privacy_now = Instant::now();
+            viewer.privacy.set_connected(
+                viewer.remote.session.stats().state == SessionConnectionState::Connected,
+            );
+            let mut privacy_reports = Vec::new();
+            viewer.remote.events.lock().retain(|event| match event {
+                UiEvent::PrivacyModeChanged {
+                    active,
+                    curtain_monitors,
+                    physical_input_blocked,
+                    local_speakers_muted,
+                    physical_monitors,
+                    detailed,
+                } => {
+                    privacy_reports.push(PrivacyModeReport {
+                        detailed: *detailed,
+                        active: *active,
+                        curtain_monitors: *curtain_monitors,
+                        physical_monitors: *physical_monitors,
+                        physical_input_blocked: *physical_input_blocked,
+                        local_speakers_muted: *local_speakers_muted,
+                    });
+                    false
+                }
+                _ => true,
+            });
+            for report in privacy_reports {
+                viewer.privacy.receive_report(report, privacy_now);
+            }
+            viewer.privacy.poll(privacy_now);
+            viewer.privacy_mode_active = viewer.privacy.is_fully_active();
+
             // Feed incoming 48kHz audio packets into the WASAPI renderer + AvSyncClock!
             for pkt in viewer.remote.drain_audio_packets() {
                 viewer.audio_player.push_packet(pkt);
@@ -1838,7 +2106,8 @@ impl DesktopApp {
             // Legacy mode follows OS hotplug changes. Reconciled sessions are owned by the host's
             // mapping report and must not be expanded back to every physical output here.
             if let Some(topo) = viewer.remote.session.topology() {
-                viewer.privacy_mode_active = topo.privacy_blank_screen;
+                viewer.privacy.update_topology(topo.privacy_blank_screen);
+                viewer.privacy_mode_active = viewer.privacy.is_fully_active();
                 let non_sandbox = viewer.remote.preferred_display_ids(&topo);
                 let count_changed = non_sandbox.len() != viewer.last_topology_display_count;
                 viewer.last_topology_display_count = non_sandbox.len();
@@ -2666,6 +2935,8 @@ impl DesktopApp {
         );
         let audio_enabled = viewer.audio_enabled;
         let privacy_active = viewer.privacy_mode_active;
+        let privacy_label = viewer.privacy.toolbar_label();
+        let privacy_summary = viewer.privacy.component_summary();
         let pinned = self.pin_bar.is_pinned();
         let mut exit_fullscreen = false;
         let mut toggle_pin = false;
@@ -2727,16 +2998,11 @@ impl DesktopApp {
                             {
                                 toggle_audio = true;
                             }
-                            let privacy_label = if privacy_active {
-                                "🕶 隐私模式：开"
-                            } else {
-                                "🕶 隐私模式"
-                            };
                             if ui
-                                .selectable_label(privacy_active, privacy_label)
-                                .on_hover_text(
-                                    "切换受控端隐私黑屏幕布并锁定受控机物理键鼠（快捷键 Ctrl+Alt+Shift+P）",
-                                )
+                                .selectable_label(privacy_active, &privacy_label)
+                                .on_hover_text(format!(
+                                    "{privacy_summary}（快捷键 Ctrl+Alt+Shift+P）"
+                                ))
                                 .clicked()
                             {
                                 toggle_privacy = true;
@@ -3062,28 +3328,19 @@ impl DesktopApp {
             // Row 3: Host Privacy Mode, Match Resolution/Hz, Audio Sync, Clipboard Policy & Actions, System Chords
             ui.horizontal_wrapped(|ui| {
                 // Privacy Mode Toggle
-                let priv_label = if viewer.privacy_mode_active {
-                    "🕶 Host Privacy Mode: ON"
-                } else {
-                    "🕶 Host Privacy Mode"
-                };
+                let privacy_summary = viewer.privacy.component_summary();
                 if ui
-                    .selectable_label(viewer.privacy_mode_active, priv_label)
-                    .on_hover_text("开启受控端隐私黑屏幕布并锁定受控机物理键鼠输入")
+                    .selectable_label(
+                        viewer.privacy_mode_active,
+                        viewer.privacy.toolbar_label(),
+                    )
+                    .on_hover_text(privacy_summary.clone())
                     .clicked()
                 {
-                    let next = !viewer.privacy_mode_active;
-                    viewer.privacy_mode_active = next;
-                    let _ = viewer.remote.session.send_virtual_display(
-                        VirtualDisplayCommand::SetPrivacyMode {
-                            blank_physical_monitors: next,
-                            block_physical_input: next,
-                            mute_local_speakers: false,
-                        },
-                    );
-                    let _ = viewer.remote.session.send_virtual_display(
-                        VirtualDisplayCommand::SetPrivacyBlankPhysicalMonitors { enabled: next },
-                    );
+                    request_privacy_mode(viewer);
+                }
+                if viewer.privacy.latest.is_some() {
+                    ui.small(privacy_summary);
                 }
 
                 if ui
@@ -4710,6 +4967,110 @@ mod tests {
             format_route_tier_badge(Some(TransportTier::RelayTls443)),
             "RelayTls443 E2EE"
         );
+    }
+
+    fn privacy_report(
+        detailed: bool,
+        active: bool,
+        curtain_monitors: u32,
+        physical_input_blocked: bool,
+        local_speakers_muted: bool,
+    ) -> PrivacyModeReport {
+        PrivacyModeReport {
+            detailed,
+            active,
+            curtain_monitors,
+            physical_monitors: 2,
+            physical_input_blocked,
+            local_speakers_muted,
+        }
+    }
+
+    #[test]
+    fn privacy_request_waits_for_verified_full_coverage() {
+        let t0 = Instant::now();
+        let mut state = PrivacyModeState::default();
+        state.set_connected(true);
+        state.begin_request(true, t0);
+        assert_eq!(state.phase(), PrivacyModePhase::Pending);
+        assert!(!state.is_fully_active());
+
+        state.receive_report(
+            privacy_report(true, true, 2, true, false),
+            t0 + Duration::from_millis(100),
+        );
+        assert_eq!(state.phase(), PrivacyModePhase::Active);
+        assert!(state.is_fully_active());
+    }
+
+    #[test]
+    fn privacy_partial_hook_failure_and_mute_only_never_report_active() {
+        let cases = [
+            (
+                privacy_report(true, true, 1, true, false),
+                PrivacyModePhase::Partial,
+            ),
+            (
+                privacy_report(true, true, 2, false, false),
+                PrivacyModePhase::Partial,
+            ),
+            (
+                privacy_report(true, true, 0, false, true),
+                PrivacyModePhase::Partial,
+            ),
+            (
+                privacy_report(true, false, 0, false, false),
+                PrivacyModePhase::Failed,
+            ),
+            (
+                privacy_report(false, true, 2, true, false),
+                PrivacyModePhase::Unconfirmed,
+            ),
+        ];
+        for (index, (report, expected)) in cases.into_iter().enumerate() {
+            let t0 = Instant::now();
+            let mut state = PrivacyModeState::default();
+            state.set_connected(true);
+            state.begin_request(true, t0);
+            state.receive_report(report, t0 + Duration::from_millis(100));
+            assert_eq!(state.phase(), expected, "case {index}");
+            assert!(!state.is_fully_active(), "case {index}");
+        }
+    }
+
+    #[test]
+    fn privacy_timeout_late_reply_and_disconnect_remain_unconfirmed_and_allow_undo() {
+        let t0 = Instant::now();
+        let mut state = PrivacyModeState::default();
+        state.set_connected(true);
+        state.begin_request(true, t0);
+        state.poll(t0 + PRIVACY_ACK_TIMEOUT);
+        assert_eq!(state.phase(), PrivacyModePhase::Unconfirmed);
+        assert!(!state.next_desired());
+
+        // The late ON reply belongs to the timed-out request, not to the newer OFF request.
+        state.begin_request(false, t0 + PRIVACY_ACK_TIMEOUT + Duration::from_millis(1));
+        state.receive_report(
+            privacy_report(true, true, 2, true, false),
+            t0 + PRIVACY_ACK_TIMEOUT + Duration::from_millis(2),
+        );
+        assert_eq!(state.phase(), PrivacyModePhase::Pending);
+        state.receive_report(
+            privacy_report(true, false, 0, false, false),
+            t0 + PRIVACY_ACK_TIMEOUT + Duration::from_millis(3),
+        );
+        assert_eq!(state.phase(), PrivacyModePhase::Off);
+
+        state.begin_request(true, t0 + PRIVACY_ACK_TIMEOUT + Duration::from_millis(4));
+        state.receive_report(
+            privacy_report(true, true, 2, true, false),
+            t0 + PRIVACY_ACK_TIMEOUT + Duration::from_millis(5),
+        );
+        assert_eq!(state.phase(), PrivacyModePhase::Active);
+        state.set_connected(false);
+        assert_eq!(state.phase(), PrivacyModePhase::Unconfirmed);
+        assert!(!state.is_fully_active());
+        assert!(!state.next_desired());
     }
 
     #[test]
