@@ -62,7 +62,7 @@ use crate::clipboard_win::{ClipboardError, WinClipboardManager};
 use crate::control_banner::{ControlBannerGuard, show_control_banner};
 use crate::encode_nvenc::{
     ClientCodecCaps, EncodedFrameOutput, EncoderError, GpuCapabilityProfile, NvencSessionConfig,
-    VideoEncoderBackend, create_best_encoder, probe_nvenc_driver_caps,
+    VideoEncoderBackend, create_best_encoder_checked, probe_nvenc_driver_caps,
 };
 use crate::input_power::{PowerManager, Win32InputInjector};
 use crate::net_info::local_mac_addresses;
@@ -145,11 +145,11 @@ pub struct HostConfig {
     pub service_mode: bool,
     /// When true, `PowerManager` performs no real OS power side effects.
     pub dry_run_power: bool,
-    /// Refuse to stream when the hardware NVENC encoder is unavailable instead of falling back
-    /// to the synthetic test encoder.
+    /// Legacy config flag kept for configuration-file compatibility.
     ///
-    /// Enforced when a peer session is created: the session fails if any active track is not
-    /// hardware-encoded. Defaults to `false`.
+    /// Production sessions now always require hardware-encoded tracks: `new_platform_best`,
+    /// track creation and track reconfiguration fail with a concrete error instead of streaming
+    /// synthetic test bitstreams, regardless of this flag. Defaults to `false`.
     #[serde(default)]
     pub require_hardware_encoder: bool,
 }
@@ -880,11 +880,12 @@ impl HostSessionEngine {
             let Some(disp) = self.virtual_display.find_display(display_id).cloned() else {
                 continue;
             };
-            if let Some(track) = self
+            if let Some((track_id, track)) = self
                 .tracks
-                .values_mut()
-                .find(|t| t.display_id == display_id)
+                .iter_mut()
+                .find(|(_, track)| track.display_id == display_id)
             {
+                let track_id = *track_id;
                 track.target = target;
                 let curr_cfg = track.encoder.config();
                 if curr_cfg.width != disp.width || curr_cfg.height != disp.height {
@@ -897,7 +898,26 @@ impl HostSessionEngine {
                         self.config.target_fps,
                         self.config.max_bitrate_kbps,
                     );
-                    let _ = track.encoder.reconfigure(resized_cfg);
+                    if let Err(err) = track.encoder.reconfigure(resized_cfg) {
+                        tracing::error!(
+                            track_id,
+                            display_id,
+                            "video track reconfigure failed: {err}"
+                        );
+                        return Self::track_backend_failure(format!(
+                            "video track {track_id} reconfigure failed: {err}"
+                        ));
+                    }
+                    if self.d3d11_device.is_some() && !track.encoder.is_hardware() {
+                        tracing::error!(
+                            track_id,
+                            display_id,
+                            "reconfigured video track is not backed by the hardware NVENC encoder"
+                        );
+                        return Self::track_backend_failure(format!(
+                            "video track {track_id} is not hardware-encoded after reconfigure"
+                        ));
+                    }
                 }
                 continue;
             }
@@ -915,10 +935,28 @@ impl HostSessionEngine {
                 self.config.target_fps,
                 self.config.max_bitrate_kbps,
             );
-            let encoder = create_best_encoder(
+            let allow_synthetic_test = self.d3d11_device.is_none();
+            let encoder = match create_best_encoder_checked(
                 cfg.clone(),
                 self.d3d11_device.unwrap_or(std::ptr::null_mut()),
-            );
+                allow_synthetic_test,
+            ) {
+                Ok(encoder) if allow_synthetic_test || encoder.is_hardware() => encoder,
+                Ok(encoder) => {
+                    let reason = format!(
+                        "video track {display_id} encoder {} is not hardware-encoded",
+                        encoder.backend_name()
+                    );
+                    tracing::error!(track_id, display_id, "{reason}");
+                    return Self::track_backend_failure(reason);
+                }
+                Err(err) => {
+                    let reason =
+                        format!("video track {display_id} hardware encoder unavailable: {err}");
+                    tracing::error!(track_id, display_id, "{reason}");
+                    return Self::track_backend_failure(reason);
+                }
+            };
             info!(
                 track_id,
                 display_id,
@@ -958,38 +996,71 @@ impl HostSessionEngine {
         actions
     }
 
-    /// Creates the best platform-native session engine (DXGI/WGC + NVENC + WASAPI on Windows,
-    /// synthetic RTX 5070 Ti fallback elsewhere).
+    /// Builds the outbound actions that fail a session with a concrete encoder error instead of
+    /// streaming a non-decodable synthetic test bitstream.
+    fn track_backend_failure(reason: String) -> Vec<SessionOutboundAction> {
+        vec![
+            SessionOutboundAction::Control(ControlMessage::AuthResult {
+                accepted: false,
+                reason,
+                host_gpu_name: String::new(),
+                topology: None,
+            }),
+            SessionOutboundAction::CloseSession,
+        ]
+    }
+
+    /// Creates the production platform-native session engine (DXGI/WGC + NVENC + WASAPI on
+    /// Windows).
     ///
     /// On Windows it opens the primary DXGI/WGC capture backend, derives the GPU capability
     /// profile from the first adapter name, applies probed NVENC driver caps and attaches WASAPI
-    /// capture. If the capture backend cannot be created it falls back to a synthetic 1920x1080
-    /// engine instead of failing.
+    /// capture. The initial tracks must be backed by the hardware NVENC encoder: when DXGI capture
+    /// or the hardware encoder is unavailable this returns a concrete error instead of falling
+    /// back to synthetic capture or synthetic test bitstreams. Explicit test mode goes through
+    /// [`Self::new_synthetic_rtx5070ti`] or [`Self::new`] with no D3D11 device.
     pub fn new_platform_best(config: HostConfig) -> Result<Self, HostError> {
         #[cfg(windows)]
         {
             use crate::capture_dxgi_wgc::windows_dxgi::DxgiWgcCaptureBackend;
             use windows::core::Interface;
 
-            if let Ok(dxgi) = DxgiWgcCaptureBackend::new(0) {
-                let topo = dxgi.enumerate_displays()?;
-                let gpu_name = topo
-                    .displays
-                    .first()
-                    .map(|d| d.gpu_adapter_name.clone())
-                    .unwrap_or_else(|| "NVIDIA GeForce RTX 5070 Ti".into());
-                let mut gpu = GpuCapabilityProfile::detect_from_adapter_name(&gpu_name);
-                let raw_dev = dxgi.d3d11_device().as_raw();
-                if let Some(caps) = probe_nvenc_driver_caps(raw_dev) {
-                    info!(?caps, "probed NVENC driver capabilities");
-                    gpu.apply_driver_caps(&caps);
-                }
-                let audio = create_best_audio_capturer(AudioCaptureConfig::default());
-                // One track, with its own encoder, is created per active display in `new`.
-                return Self::new(config, Box::new(dxgi), audio, gpu, Some(raw_dev));
+            let dxgi = DxgiWgcCaptureBackend::new(0)?;
+            let topo = dxgi.enumerate_displays()?;
+            if topo.displays.is_empty() {
+                return Err(HostError::Encoder(EncoderError::InvalidConfig(
+                    "hardware NVENC encoder unavailable: DXGI reported no displays".into(),
+                )));
             }
+            let gpu_name = topo
+                .displays
+                .first()
+                .map(|d| d.gpu_adapter_name.clone())
+                .unwrap_or_else(|| "NVIDIA GeForce RTX 5070 Ti".into());
+            let mut gpu = GpuCapabilityProfile::detect_from_adapter_name(&gpu_name);
+            let raw_dev = dxgi.d3d11_device().as_raw();
+            if let Some(caps) = probe_nvenc_driver_caps(raw_dev) {
+                info!(?caps, "probed NVENC driver capabilities");
+                gpu.apply_driver_caps(&caps);
+            }
+            let audio = create_best_audio_capturer(AudioCaptureConfig::default());
+            // One track, with its own encoder, is created per active display in `new`.
+            let engine = Self::new(config, Box::new(dxgi), audio, gpu, Some(raw_dev))?;
+            if !engine.all_tracks_hardware() {
+                return Err(HostError::Encoder(EncoderError::InvalidConfig(
+                    "hardware NVENC encoder unavailable: no hardware-encoded track was created"
+                        .into(),
+                )));
+            }
+            return Ok(engine);
         }
-        Self::new_synthetic_rtx5070ti(config, 1920, 1080)
+        #[cfg(not(windows))]
+        {
+            let _ = config;
+            Err(HostError::Encoder(EncoderError::InvalidConfig(
+                "hardware NVENC encoder unavailable on this platform".into(),
+            )))
+        }
     }
 
     /// Returns whether both the password check and the initial view selection succeeded.
@@ -2406,7 +2477,6 @@ async fn run_peer_session(
     }
 
     let frame_period = compute_frame_period(config.target_fps);
-    let require_hardware_encoder = config.require_hardware_encoder;
     // Newest session of THIS host device wins the physical displays: register before creating the
     // capture engine so this session can be tracked and later preempted by a newer one; older
     // sessions are told to release their DXGI duplication only when ownership is claimed.
@@ -2420,7 +2490,10 @@ async fn run_peer_session(
     // a live session.
     let mut ownership_claimed = false;
     let mut initial_engine = HostSessionEngine::new_platform_best(config)?;
-    if require_hardware_encoder && !initial_engine.all_tracks_hardware() {
+    // Production sessions never stream synthetic test payloads even when the legacy config flag
+    // `require_hardware_encoder` is false: new_platform_best already refuses a missing hardware
+    // encoder and this guard keeps every active track hardware-backed.
+    if !initial_engine.all_tracks_hardware() {
         return Err(HostError::Encoder(EncoderError::InvalidConfig(
             "hardware NVENC encoder required but unavailable".into(),
         )));
@@ -2773,6 +2846,9 @@ async fn run_peer_session(
     let _ = egress_task.await;
     control_result
 }
+
+#[cfg(test)]
+mod f06_tests;
 
 #[cfg(test)]
 mod tests {

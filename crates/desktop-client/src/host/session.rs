@@ -1536,6 +1536,8 @@ async fn sync_tracks(
     Ok(())
 }
 
+mod poll_budget;
+
 /// Owns the platform backend on the dedicated media thread and executes [`MediaCmd`]s.
 ///
 /// Startup creates the backend through the factory and reports its [`BackendInfo`] through
@@ -1544,8 +1546,9 @@ async fn sync_tracks(
 /// FEC-protected shards stamped with the shared monotonic `capture_pts_us` clock, records the
 /// shards in the retransmit cache, drains up to 16 audio packets (stamping zero PTS from the same
 /// clock), and polls host clipboard changes to emit `ClipboardOffer` plus `Clipboard`. While not
-/// streaming it wakes every 200 ms to process commands. Multiple tracks are polled with a
-/// zero timeout so an idle monitor cannot stall the others.
+/// streaming it wakes every 200 ms to process commands. Multiple tracks share the per-tick
+/// capture wait budget so every stream gets a bounded non-zero wait without an idle monitor
+/// stalling the loop for the whole period.
 ///
 /// After [`MAX_MEDIA_FAILURES`] consecutive capture / encode failures the backend is marked failed,
 /// streaming stops and a rejected `AuthResult` is sent so the peer learns why the stream ended.
@@ -1712,17 +1715,13 @@ fn media_loop(
         if streaming && Instant::now() >= next_tick {
             next_tick = Instant::now() + period;
             let capture_pts_us = session_epoch.elapsed().as_micros() as u64;
-            let multi_track = tracks.len() > 1;
-            let single_timeout_ms = ((period.as_millis() as u32) / 2).clamp(1, 8);
+            let timeout_ms = poll_budget::track_capture_timeout_ms(tracks.len(), period);
 
-            for (idx, &(track_id, display_id)) in tracks.iter().enumerate() {
-                // Avoid serial idle monitor stalls across 2..N monitors: non-blocking poll (`0`)
-                // whenever streaming multiple tracks or after the first track.
-                let timeout_ms = if multi_track || idx > 0 {
-                    0
-                } else {
-                    single_timeout_ms
-                };
+            for &(track_id, display_id) in &tracks {
+                // Every track gets a non-zero share of the per-tick wait budget so empty polls
+                // never consume a pending keyframe request before a frame is captured, and two
+                // streams can deliver their recovery frames in the same tick without an idle
+                // monitor stalling the loop for the whole period.
                 match backend.capture_and_encode(display_id, timeout_ms) {
                     Ok(frames) => {
                         failures = 0;

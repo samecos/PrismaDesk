@@ -4,8 +4,8 @@
 //! `clap`, optionally loads a JSON [`HostConfig`] from `--config-json`, applies the CLI values on
 //! top, and runs [`HostRuntime::run`] until the host exits.
 //!
-//! CLI precedence: non-optional flags (including those with clap defaults) always overwrite the
-//! value from the JSON file; `--cluster-key` and `--password` only overwrite when they are passed.
+//! CLI precedence: only flags actually passed on the command line overwrite the value from the
+//! JSON file; unset flags leave the file value (or `HostConfig::default()`) untouched.
 //! Logging uses `tracing` with the `RUST_LOG` filter when set and falls back to `info`.
 //!
 //! Passing `--service-mode` is intended for a Windows Session 0 service wrapper, which lets the
@@ -16,10 +16,7 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 use clap::{Parser, ValueEnum};
 use prismadesk_host::{HostConfig, HostRuntime};
-use prismadesk_proto::{
-    DEFAULT_SIGNALING_PORT, DEFAULT_STUN_PRIMARY_PORT, DEFAULT_STUN_SECONDARY_PORT,
-    EncodeQualityMode,
-};
+use prismadesk_proto::EncodeQualityMode;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
 
@@ -63,25 +60,25 @@ struct CliArgs {
     #[arg(long)]
     config_json: Option<PathBuf>,
 
-    /// Signaling server address (`host:port`).
-    #[arg(long, default_value_t = format!("127.0.0.1:{DEFAULT_SIGNALING_PORT}"))]
-    server: String,
+    /// Signaling server address (`host:port`); overrides the config file only when passed.
+    #[arg(long)]
+    server: Option<String>,
 
-    /// Primary STUN probe server (`host:port`).
-    #[arg(long, default_value_t = format!("127.0.0.1:{DEFAULT_STUN_PRIMARY_PORT}"))]
-    stun_primary: String,
+    /// Primary STUN probe server (`host:port`); overrides the config file only when passed.
+    #[arg(long)]
+    stun_primary: Option<String>,
 
     /// Secondary STUN probe server (`host:port`) for symmetric NAT stride analysis.
-    #[arg(long, default_value_t = format!("127.0.0.1:{DEFAULT_STUN_SECONDARY_PORT}"))]
-    stun_secondary: String,
+    #[arg(long)]
+    stun_secondary: Option<String>,
 
     /// Unique device ID registered with `prismadesk-serverd`.
-    #[arg(long, default_value = "win-host-rtx5070ti")]
-    device_id: String,
+    #[arg(long)]
+    device_id: Option<String>,
 
     /// Human-readable host name shown on Mac/iPad/mobile clients.
-    #[arg(long, default_value = "Windows RTX 5070 Ti Workstation")]
-    device_name: String,
+    #[arg(long)]
+    device_name: Option<String>,
 
     /// Directory holding the protected persistent host identity file (defaults to
     /// PRISMADESK_IDENTITY_DIR or the per-user PrismaDesk identity directory).
@@ -101,25 +98,29 @@ struct CliArgs {
     #[arg(long)]
     password: Option<String>,
 
-    /// Default encode quality profile (`lossless`, `444`, or `adaptive`).
-    #[arg(long, value_enum, default_value_t = CliQuality::Visual444)]
-    quality: CliQuality,
+    /// Default encode quality profile (`lossless`, `444`, or `adaptive`); overrides the config
+    /// file only when passed.
+    #[arg(long, value_enum)]
+    quality: Option<CliQuality>,
 
-    /// Target frame rate (Hz).
-    #[arg(long, default_value_t = 120)]
-    fps: u16,
+    /// Target frame rate (Hz); overrides the config file only when passed.
+    #[arg(long)]
+    fps: Option<u16>,
 
-    /// Maximum bitrate budget in kbps.
-    #[arg(long, default_value_t = 150_000)]
-    max_bitrate_kbps: u32,
+    /// Maximum bitrate budget in kbps; overrides the config file only when passed.
+    #[arg(long)]
+    max_bitrate_kbps: Option<u32>,
 
     /// Run in Windows Session 0 service mode (enables SAS Ctrl+Alt+Del & headless pre-logon streaming).
-    #[arg(long, default_value_t = false)]
-    service_mode: bool,
+    /// Pass `--service-mode=false` to override a true file value.
+    #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
+    service_mode: Option<bool>,
 
-    /// Fail instead of falling back to the synthetic test encoder when NVENC is unavailable.
-    #[arg(long, default_value_t = false)]
-    require_hardware_encoder: bool,
+    /// Require the hardware NVENC encoder (the default production behavior); pass
+    /// `--require-hardware-encoder=false` to override a true file value. The synthetic test encoder
+    /// is never used by production sessions.
+    #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
+    require_hardware_encoder: Option<bool>,
 }
 
 /// Initializes logging, merges CLI arguments into the host configuration, and runs the host until
@@ -140,8 +141,8 @@ async fn main() -> Result<()> {
 
     let args = CliArgs::parse();
 
-    // Load the JSON config first when requested; the CLI values below are applied afterwards, so
-    // non-optional flags (including those with clap defaults) override the file.
+    // Load the JSON config first when requested; only flags explicitly passed on the command line
+    // override the file values below, while unset flags keep the file (or default) configuration.
     let mut config = if let Some(path) = &args.config_json {
         let raw = std::fs::read_to_string(path)
             .with_context(|| format!("failed to read host config file {}", path.display()))?;
@@ -151,23 +152,7 @@ async fn main() -> Result<()> {
         HostConfig::default()
     };
 
-    config.server_addr = args.server;
-    config.stun_primary = args.stun_primary;
-    config.stun_secondary = args.stun_secondary;
-    config.device_id = args.device_id;
-    config.device_name = args.device_name;
-    // Optional flags only override the file when the user actually passed them.
-    if args.cluster_key.is_some() {
-        config.cluster_key = args.cluster_key;
-    }
-    if args.password.is_some() {
-        config.access_password = args.password;
-    }
-    config.default_quality = args.quality.into();
-    config.target_fps = args.fps;
-    config.max_bitrate_kbps = args.max_bitrate_kbps;
-    config.service_mode = args.service_mode;
-    config.require_hardware_encoder = args.require_hardware_encoder;
+    apply_cli_overrides(&mut config, &args);
 
     if args.rotate_identity {
         HostRuntime::rotate_persisted_identity(&config, args.identity_dir.as_deref())
@@ -197,4 +182,135 @@ async fn main() -> Result<()> {
         .context("load persisted host identity")?;
     runtime.run().await.context("prismadesk-host runtime exited")?;
     Ok(())
+}
+
+/// Applies only the CLI arguments that were explicitly passed on top of the file/default host
+/// configuration, so clap defaults never overwrite values from `--config-json`.
+fn apply_cli_overrides(config: &mut HostConfig, args: &CliArgs) {
+    if let Some(server) = &args.server {
+        config.server_addr = server.clone();
+    }
+    if let Some(stun_primary) = &args.stun_primary {
+        config.stun_primary = stun_primary.clone();
+    }
+    if let Some(stun_secondary) = &args.stun_secondary {
+        config.stun_secondary = stun_secondary.clone();
+    }
+    if let Some(device_id) = &args.device_id {
+        config.device_id = device_id.clone();
+    }
+    if let Some(device_name) = &args.device_name {
+        config.device_name = device_name.clone();
+    }
+    if let Some(cluster_key) = &args.cluster_key {
+        config.cluster_key = Some(cluster_key.clone());
+    }
+    if let Some(password) = &args.password {
+        config.access_password = Some(password.clone());
+    }
+    if let Some(quality) = args.quality {
+        config.default_quality = quality.into();
+    }
+    if let Some(fps) = args.fps {
+        config.target_fps = fps;
+    }
+    if let Some(max_bitrate_kbps) = args.max_bitrate_kbps {
+        config.max_bitrate_kbps = max_bitrate_kbps;
+    }
+    if let Some(service_mode) = args.service_mode {
+        config.service_mode = service_mode;
+    }
+    if let Some(require_hardware_encoder) = args.require_hardware_encoder {
+        config.require_hardware_encoder = require_hardware_encoder;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_file_fps_and_hardware_requirement_survive_absent_cli_defaults() {
+        let mut config: HostConfig = serde_json::from_str(
+            r#"{
+                "server_addr": "10.0.0.5:21116",
+                "stun_primary": "10.0.0.5:21117",
+                "stun_secondary": "10.0.0.5:21118",
+                "device_id": "file-host",
+                "device_name": "File Host",
+                "cluster_key": null,
+                "access_password": null,
+                "default_quality": "AdaptiveWan",
+                "target_fps": 45,
+                "max_bitrate_kbps": 42000,
+                "fec_overhead_percent": 20,
+                "retransmit_cache_size": 2048,
+                "service_mode": true,
+                "dry_run_power": true,
+                "require_hardware_encoder": true
+            }"#,
+        )
+        .expect("config json");
+        let args = CliArgs::try_parse_from(["prismadesk-host"]).expect("parse cli");
+        apply_cli_overrides(&mut config, &args);
+        assert_eq!(config.target_fps, 45);
+        assert!(config.require_hardware_encoder);
+        assert_eq!(config.default_quality, EncodeQualityMode::AdaptiveWan);
+        assert_eq!(config.max_bitrate_kbps, 42000);
+        assert!(config.service_mode);
+        assert_eq!(config.server_addr, "10.0.0.5:21116");
+        assert_eq!(config.device_id, "file-host");
+    }
+
+    #[test]
+    fn explicit_cli_flags_override_file_values() {
+        let mut config = HostConfig {
+            target_fps: 45,
+            require_hardware_encoder: true,
+            ..HostConfig::default()
+        };
+        let args = CliArgs::try_parse_from([
+            "prismadesk-host",
+            "--fps",
+            "60",
+            "--require-hardware-encoder=false",
+            "--quality",
+            "lossless",
+            "--max-bitrate-kbps",
+            "50000",
+            "--service-mode",
+            "--server",
+            "192.0.2.1:21116",
+            "--stun-primary",
+            "192.0.2.1:21117",
+            "--stun-secondary",
+            "192.0.2.1:21118",
+            "--device-id",
+            "cli-host",
+            "--device-name",
+            "CLI Host",
+        ])
+        .expect("parse cli");
+        apply_cli_overrides(&mut config, &args);
+        assert_eq!(config.target_fps, 60);
+        assert!(!config.require_hardware_encoder);
+        assert_eq!(config.default_quality, EncodeQualityMode::HardwareLossless);
+        assert_eq!(config.max_bitrate_kbps, 50000);
+        assert!(config.service_mode);
+        assert_eq!(config.server_addr, "192.0.2.1:21116");
+        assert_eq!(config.device_id, "cli-host");
+        assert_eq!(config.device_name, "CLI Host");
+    }
+
+    #[test]
+    fn explicit_require_hardware_encoder_flag_sets_true() {
+        let mut config = HostConfig {
+            require_hardware_encoder: false,
+            ..HostConfig::default()
+        };
+        let args = CliArgs::try_parse_from(["prismadesk-host", "--require-hardware-encoder"])
+            .expect("parse cli");
+        apply_cli_overrides(&mut config, &args);
+        assert!(config.require_hardware_encoder);
+    }
 }
