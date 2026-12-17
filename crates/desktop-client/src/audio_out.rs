@@ -123,17 +123,45 @@ impl AvSyncClock {
         self.primary_track.store(track_id, Ordering::Relaxed);
         if let Some(&pts) = self.per_track_video_pts.lock().get(&track_id) {
             self.record_video_pts(pts);
+        } else {
+            self.has_video.store(false, Ordering::Release);
+            self.video_pts_us.store(0, Ordering::Release);
         }
     }
 
     /// Drops timestamps for tracks no longer present and promotes a remaining track when needed.
     ///
-    /// The lowest remaining track id becomes the reference. If no track remains, video validity
-    /// is cleared until a new frame arrives instead of leaving audio locked to a stale primary.
+    /// The lowest remaining track id becomes the reference if the current primary was removed.
+    /// If no track remains, video validity is cleared until a new frame arrives.
     pub fn retain_video_tracks(&self, active_track_ids: &[u16]) {
+        self.retain_video_tracks_with_preference(active_track_ids, None);
+    }
+
+    /// Drops removed tracks while keeping the caller's current primary track as the A/V reference.
+    ///
+    /// An active `preferred_track_id` takes priority over the lowest-id fallback, even when it has
+    /// not reported a frame yet. Only a removed or unspecified preference permits another track to
+    /// become the reference.
+    pub fn retain_video_tracks_with_preference(
+        &self,
+        active_track_ids: &[u16],
+        preferred_track_id: Option<u16>,
+    ) {
         let mut tracks = self.per_track_video_pts.lock();
         tracks.retain(|track_id, _| active_track_ids.contains(track_id));
         let primary = self.primary_track.load(Ordering::Relaxed);
+        if let Some(preferred) = preferred_track_id.filter(|id| active_track_ids.contains(id)) {
+            if primary != preferred {
+                self.primary_track.store(preferred, Ordering::Relaxed);
+                self.has_video.store(false, Ordering::Release);
+                if let Some(&pts) = tracks.get(&preferred) {
+                    self.record_video_pts(pts);
+                } else {
+                    self.video_pts_us.store(0, Ordering::Release);
+                }
+            }
+            return;
+        }
         if active_track_ids.contains(&primary) {
             return;
         }
@@ -1281,6 +1309,31 @@ mod tests {
         assert_eq!(clock.video_pts_us(), None);
         clock.record_track_video_pts(3, 2_000_000);
         assert_eq!(clock.video_pts_us(), Some(2_000_000));
+    }
+
+    #[test]
+    fn av_sync_clock_follows_and_retains_the_preferred_primary_track() {
+        let clock = AvSyncClock::new();
+        clock.record_track_video_pts(1, 1_000_000);
+        clock.record_track_video_pts(2, 1_100_000);
+        clock.record_track_video_pts(3, 1_200_000);
+
+        clock.set_primary_track(3);
+        assert_eq!(clock.video_pts_us(), Some(1_200_000));
+        clock.retain_video_tracks_with_preference(&[2, 3], Some(3));
+        assert_eq!(clock.video_pts_us(), Some(1_200_000));
+
+        clock.record_track_video_pts(3, 1_300_000);
+        assert_eq!(clock.video_pts_us(), Some(1_300_000));
+        clock.retain_video_tracks_with_preference(&[2], Some(3));
+        assert_eq!(clock.video_pts_us(), Some(1_100_000));
+
+        let pending_primary = AvSyncClock::new();
+        pending_primary.record_track_video_pts(1, 2_000_000);
+        pending_primary.set_primary_track(3);
+        assert_eq!(pending_primary.video_pts_us(), None);
+        pending_primary.record_track_video_pts(3, 2_100_000);
+        assert_eq!(pending_primary.video_pts_us(), Some(2_100_000));
     }
 
     #[test]
