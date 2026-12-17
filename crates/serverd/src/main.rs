@@ -26,11 +26,26 @@ use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use tracing::info;
 use tracing_subscriber::EnvFilter;
 
+use prismadesk_serverd::signaling::request_pin_release;
 use prismadesk_serverd::{ServerConfig, ServerDaemon};
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Release a device pin on a running local server using PRISMA_CLUSTER_KEY.
+    /// Verify ownership and stop old instances first; restart the intended device immediately.
+    ReleasePin {
+        /// Exact registered device ID (including the -wake suffix for a wake controller).
+        #[arg(long)]
+        device_id: String,
+        /// Loopback signaling address of the running server.
+        #[arg(long, default_value = "127.0.0.1:21116")]
+        server: SocketAddr,
+    },
+}
 
 /// Command-line arguments parsed by `clap` (with environment-variable fallbacks).
 #[derive(Debug, Parser)]
@@ -40,6 +55,9 @@ use prismadesk_serverd::{ServerConfig, ServerDaemon};
     about = "Self-hosted PrismaDesk Signaling + Dual-Port STUN + UDP/TCP-443 Relay server"
 )]
 struct Args {
+    #[command(subcommand)]
+    command: Option<Command>,
+
     /// TCP rendezvous / signaling bind address.
     #[arg(
         long,
@@ -86,7 +104,12 @@ struct Args {
     public_relay_ip: Option<IpAddr>,
 
     /// Optional deployment access key required on every `Register`.
-    #[arg(long, env = "PRISMA_CLUSTER_KEY", value_name = "KEY")]
+    #[arg(
+        long,
+        env = "PRISMA_CLUSTER_KEY",
+        value_name = "KEY",
+        hide_env_values = true
+    )]
     cluster_key: Option<String>,
 
     /// Relay allocation lifetime in seconds.
@@ -135,6 +158,22 @@ struct Args {
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
+    if let Some(Command::ReleasePin { server, device_id }) = args.command {
+        let key = args
+            .cluster_key
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+            .context("release-pin requires PRISMA_CLUSTER_KEY for the running server")?;
+        let released = request_pin_release(server, &device_id, key)
+            .await
+            .context("pin release not confirmed; check server version, cluster key and audit log before retrying")?;
+        if released {
+            println!("Released pin for {device_id:?}. Restart only the intended device now.");
+        } else {
+            println!("No binding or pin found for {device_id:?}.");
+        }
+        return Ok(());
+    }
 
     // Prefer a valid `RUST_LOG` environment filter when present; otherwise fall back to the
     // already-resolved `--log` value.

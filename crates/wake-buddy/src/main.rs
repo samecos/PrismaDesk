@@ -72,12 +72,13 @@ enum Command {
         #[arg(long, env = "PRISMADESK_IDENTITY_DIR")]
         identity_dir: Option<PathBuf>,
 
-        /// Rotate the persisted wake-buddy identity after explicit user confirmation.
+        /// Confirm wake-buddy identity rotation and exit without registering. For a first upgrade,
+        /// release the old pin on serverd instead of rotating an already-created identity.
         #[arg(long, default_value_t = false)]
         rotate_identity: bool,
 
         /// Cluster access key enforced by serverd.
-        #[arg(long, env = "PRISMA_CLUSTER_KEY")]
+        #[arg(long, env = "PRISMA_CLUSTER_KEY", hide_env_values = true)]
         cluster_key: Option<String>,
 
         /// Heartbeat interval in seconds.
@@ -217,10 +218,16 @@ async fn main() -> Result<()> {
 
             if rotate_identity {
                 WakeBuddy::rotate_persisted_identity(&config, identity_dir.as_deref())?;
-                info!(
-                    device_id = %config.device_id,
-                    "rotated persisted wake-buddy identity; release any existing server pin before reconnecting"
+                println!(
+                    "Rotated the wake-buddy identity; no registration attempted.\n\
+                     1. Verify device ownership and stop any old instances.\n\
+                     2. On the server host with PRISMA_CLUSTER_KEY set, run:\n\
+                        prismadesk-serverd release-pin --device-id {:?}\n\
+                        For a custom signaling port add --server 127.0.0.1:PORT.\n\
+                     3. After confirmation, restart this wake-buddy with the same device ID and identity directory, without --rotate-identity.",
+                    config.device_id
                 );
+                return Ok(());
             }
             let buddy = WakeBuddy::try_new_with_identity_dir(config, identity_dir.as_deref())?;
             let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
