@@ -158,8 +158,8 @@ if ($RegisterService) {
     Stop-ScheduledTask -TaskName "PrismaDeskHost" -ErrorAction SilentlyContinue
     Unregister-ScheduledTask -TaskName "PrismaDeskHost" -Confirm:$false -ErrorAction SilentlyContinue
 
-    # CLI 的非可选参数会覆盖 JSON 中的同名值，因此命令行显式传同样内容；密钥只留在受 ACL 保护的 JSON 中。
-    $taskArgs = "--config-json `"$configPath`" --server `"$SignalingServer`" --stun-primary `"$StunPrimary`" --stun-secondary `"$StunSecondary`" --device-id `"$DeviceId`" --quality $DefaultQuality --service-mode"
+    # CLI 的非可选参数会覆盖 JSON 中的同名值，因此命令行显式传同样内容（含 --device-name）；密钥只留在受 ACL 保护的 JSON 中。
+    $taskArgs = "--config-json `"$configPath`" --server `"$SignalingServer`" --stun-primary `"$StunPrimary`" --stun-secondary `"$StunSecondary`" --device-id `"$DeviceId`" --device-name `"$DeviceId`" --quality $DefaultQuality --service-mode"
     Write-Host "[Service] Registering PrismaDeskHost startup scheduled task..." -ForegroundColor Cyan
     $action = New-ScheduledTaskAction -Execute $exePath -Argument $taskArgs
     $trigger = New-ScheduledTaskTrigger -AtStartup

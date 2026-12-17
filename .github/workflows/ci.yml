@@ -47,6 +47,7 @@ jobs:
           --test relay_forward
           --test stun_probe
           --test wake_flow
+          --test docs_consistency
       - name: Run wake-buddy tests
         run: cargo test --locked -p prismadesk-wake-buddy
 

@@ -54,12 +54,17 @@ struct Cli {
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Persistent daemon connected to `prismadesk-serverd`.
+    ///
+    /// Connects to `--server` and registers under `--device-id` (must match the Windows
+    /// Host's `buddy_device_id`). Pass the cluster key with `--cluster-key` or
+    /// `PRISMA_CLUSTER_KEY`; rotate an existing identity with `--rotate-identity` and
+    /// `prismadesk-serverd release-pin --device-id <id>`.
     Daemon {
-        /// `host:port` of the serverd signaling endpoint.
+        /// `host:port` of the serverd signaling endpoint (`PRISMA_SERVER`).
         #[arg(long, env = "PRISMA_SERVER", default_value = "127.0.0.1:21116")]
         server: String,
 
-        /// Stable device id (must match `buddy_device_id` on the Windows Host).
+        /// Stable device id (`PRISMA_BUDDY_ID`); must match `buddy_device_id` on the Windows Host.
         #[arg(long, env = "PRISMA_BUDDY_ID", default_value = "wake-buddy")]
         device_id: String,
 

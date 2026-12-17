@@ -44,7 +44,7 @@ use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
 use dashmap::DashMap;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use rand::RngExt;
 use socket2::{Domain, Protocol, SockRef, Socket, TcpKeepalive, Type};
 use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -142,7 +142,7 @@ pub enum RelaySource {
 pub enum RelayOutbound {
     /// A `u16` big-endian length-prefixed PrismaDesk datagram.
     Datagram(Bytes),
-    /// Raw bytes written without any framing (used for the HTTP decoy response).
+    /// Raw bytes written without any framing (HTTP decoy response and pre-framed bind acks).
     Raw(Bytes),
 }
 
@@ -175,6 +175,138 @@ impl std::fmt::Debug for RelayPeer {
         match self {
             RelayPeer::Udp(addr) => write!(f, "RelayPeer::Udp({addr})"),
             RelayPeer::Tcp { conn_id, .. } => write!(f, "RelayPeer::Tcp(conn_id={conn_id})"),
+        }
+    }
+}
+
+/// Best-effort snapshot of relay forwarding counters.
+///
+/// Counting positions are deliberately fixed so congestion drops never inflate the
+/// "forwarded" totals:
+///
+/// * `attempted`, `enqueued`, `dropped_queue_full`, `dropped_channel_closed` and
+///   `send_failed` are incremented in [`RelayManager::forward_from`] after the session and
+///   paired peer have been resolved. Every attempt ends in exactly one of those outcomes:
+///   `attempted == enqueued + dropped_queue_full + dropped_channel_closed + send_failed`
+///   for both packets and bytes.
+/// * `written` and `write_failed` are incremented when a datagram is actually written out:
+///   UDP `send_to` completions are recorded in `forward_from`, while TCP frames are recorded
+///   by the writer task through `RelayManager::account_tcp_write`. A queued frame that is
+///   never drained before its connection closes is counted in `enqueued` only.
+///
+/// All fields are loaded with relaxed ordering, so a snapshot is a best-effort diagnostic
+/// view rather than linearizable state.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ForwardStats {
+    /// Datagrams offered to a resolved paired peer.
+    pub packets_attempted: u64,
+    /// Bytes offered to a resolved paired peer.
+    pub bytes_attempted: u64,
+    /// Datagrams accepted by the transport (UDP send completed or TCP queue accepted).
+    pub packets_enqueued: u64,
+    /// Bytes accepted by the transport.
+    pub bytes_enqueued: u64,
+    /// Datagrams actually written out (completed UDP sends plus flushed TCP frames).
+    pub packets_written: u64,
+    /// Bytes actually written out.
+    pub bytes_written: u64,
+    /// Forwarded TCP datagrams whose write or flush failed or timed out.
+    pub packets_write_failed: u64,
+    /// Bytes of forwarded TCP datagrams whose write or flush failed or timed out.
+    pub bytes_write_failed: u64,
+    /// TCP datagrams dropped because the peer's outbound queue was full.
+    pub packets_dropped_queue_full: u64,
+    /// Bytes dropped because the TCP peer's outbound queue was full.
+    pub bytes_dropped_queue_full: u64,
+    /// TCP datagrams dropped because the peer's outbound channel was closed.
+    pub packets_dropped_channel_closed: u64,
+    /// Bytes dropped because the TCP peer's outbound channel was closed.
+    pub bytes_dropped_channel_closed: u64,
+    /// UDP datagrams whose `send_to` failed.
+    pub packets_send_failed: u64,
+    /// Bytes of UDP datagrams whose `send_to` failed.
+    pub bytes_send_failed: u64,
+}
+
+/// Atomic counters backing [`ForwardStats`] for one allocation or for the whole manager.
+#[derive(Default)]
+struct ForwardCounters {
+    packets_attempted: AtomicU64,
+    bytes_attempted: AtomicU64,
+    packets_enqueued: AtomicU64,
+    bytes_enqueued: AtomicU64,
+    packets_written: AtomicU64,
+    bytes_written: AtomicU64,
+    packets_write_failed: AtomicU64,
+    bytes_write_failed: AtomicU64,
+    packets_dropped_queue_full: AtomicU64,
+    bytes_dropped_queue_full: AtomicU64,
+    packets_dropped_channel_closed: AtomicU64,
+    bytes_dropped_channel_closed: AtomicU64,
+    packets_send_failed: AtomicU64,
+    bytes_send_failed: AtomicU64,
+}
+
+impl ForwardCounters {
+    fn bump(packets: &AtomicU64, bytes: &AtomicU64, len: u64) {
+        packets.fetch_add(1, Ordering::Relaxed);
+        bytes.fetch_add(len, Ordering::Relaxed);
+    }
+
+    fn record_attempt(&self, bytes: u64) {
+        Self::bump(&self.packets_attempted, &self.bytes_attempted, bytes);
+    }
+
+    fn record_enqueued(&self, bytes: u64) {
+        Self::bump(&self.packets_enqueued, &self.bytes_enqueued, bytes);
+    }
+
+    fn record_written(&self, bytes: u64) {
+        Self::bump(&self.packets_written, &self.bytes_written, bytes);
+    }
+
+    fn record_write_failed(&self, bytes: u64) {
+        Self::bump(&self.packets_write_failed, &self.bytes_write_failed, bytes);
+    }
+
+    fn record_queue_full(&self, bytes: u64) {
+        Self::bump(
+            &self.packets_dropped_queue_full,
+            &self.bytes_dropped_queue_full,
+            bytes,
+        );
+    }
+
+    fn record_channel_closed(&self, bytes: u64) {
+        Self::bump(
+            &self.packets_dropped_channel_closed,
+            &self.bytes_dropped_channel_closed,
+            bytes,
+        );
+    }
+
+    fn record_send_failed(&self, bytes: u64) {
+        Self::bump(&self.packets_send_failed, &self.bytes_send_failed, bytes);
+    }
+
+    fn snapshot(&self) -> ForwardStats {
+        ForwardStats {
+            packets_attempted: self.packets_attempted.load(Ordering::Relaxed),
+            bytes_attempted: self.bytes_attempted.load(Ordering::Relaxed),
+            packets_enqueued: self.packets_enqueued.load(Ordering::Relaxed),
+            bytes_enqueued: self.bytes_enqueued.load(Ordering::Relaxed),
+            packets_written: self.packets_written.load(Ordering::Relaxed),
+            bytes_written: self.bytes_written.load(Ordering::Relaxed),
+            packets_write_failed: self.packets_write_failed.load(Ordering::Relaxed),
+            bytes_write_failed: self.bytes_write_failed.load(Ordering::Relaxed),
+            packets_dropped_queue_full: self.packets_dropped_queue_full.load(Ordering::Relaxed),
+            bytes_dropped_queue_full: self.bytes_dropped_queue_full.load(Ordering::Relaxed),
+            packets_dropped_channel_closed: self
+                .packets_dropped_channel_closed
+                .load(Ordering::Relaxed),
+            bytes_dropped_channel_closed: self.bytes_dropped_channel_closed.load(Ordering::Relaxed),
+            packets_send_failed: self.packets_send_failed.load(Ordering::Relaxed),
+            bytes_send_failed: self.bytes_send_failed.load(Ordering::Relaxed),
         }
     }
 }
@@ -213,10 +345,8 @@ pub struct RelaySession {
     pub created_at: Instant,
     // Refreshable expiry deadline, updated on bind and on every forwarded datagram.
     expires_at: RwLock<Instant>,
-    /// Forwarded datagrams observed by this allocation.
-    pub packets_forwarded: AtomicU64,
-    /// Forwarded payload bytes observed by this allocation.
-    pub bytes_forwarded: AtomicU64,
+    // Forwarding counters for this allocation; see [`ForwardStats`] for the counting points.
+    stats: ForwardCounters,
 }
 
 impl RelaySession {
@@ -229,8 +359,7 @@ impl RelaySession {
             peers: RwLock::new([None, None]),
             created_at: now,
             expires_at: RwLock::new(now + ttl),
-            packets_forwarded: AtomicU64::new(0),
-            bytes_forwarded: AtomicU64::new(0),
+            stats: ForwardCounters::default(),
         }
     }
 
@@ -348,18 +477,24 @@ impl RelaySession {
         slots[0].is_some() && slots[1].is_some()
     }
 
-    /// Total forwarded datagrams (diagnostics / billing).
+    /// Successfully enqueued/forwarded datagrams for this allocation.
     ///
-    /// Read with relaxed ordering; the value is a best-effort snapshot.
+    /// Queue-full and closed-channel drops are excluded; see [`ForwardStats`] for the full
+    /// breakdown. Read with relaxed ordering; the value is a best-effort snapshot.
     pub fn packets(&self) -> u64 {
-        self.packets_forwarded.load(Ordering::Relaxed)
+        self.stats.packets_enqueued.load(Ordering::Relaxed)
     }
 
-    /// Total forwarded bytes (diagnostics / billing).
+    /// Successfully enqueued/forwarded bytes for this allocation.
     ///
     /// Read with relaxed ordering; the value is a best-effort snapshot.
     pub fn bytes(&self) -> u64 {
-        self.bytes_forwarded.load(Ordering::Relaxed)
+        self.stats.bytes_enqueued.load(Ordering::Relaxed)
+    }
+
+    /// Best-effort snapshot of this allocation's forwarding counters.
+    pub fn forward_stats(&self) -> ForwardStats {
+        self.stats.snapshot()
     }
 }
 
@@ -383,8 +518,7 @@ pub struct RelayManager {
     next_conn_id: AtomicU64,
     // Cumulative counters across every allocation ever served by this manager. Kept on the
     // manager (not only on allocations) so totals never regress when an allocation is reaped.
-    total_packets_forwarded: AtomicU64,
-    total_bytes_forwarded: AtomicU64,
+    stats: ForwardCounters,
 }
 
 impl RelayManager {
@@ -405,8 +539,7 @@ impl RelayManager {
             tcp_public_addr,
             ttl,
             next_conn_id: AtomicU64::new(1),
-            total_packets_forwarded: AtomicU64::new(0),
-            total_bytes_forwarded: AtomicU64::new(0),
+            stats: ForwardCounters::default(),
         }
     }
 
@@ -442,17 +575,98 @@ impl RelayManager {
         self.sessions.get(&session_id).map(|s| Arc::clone(&s))
     }
 
-    /// Cumulative aggregate `(packets, bytes)` forwarded across every allocation this manager
-    /// has served.
+    /// Cumulative aggregate `(packets, bytes)` successfully enqueued/forwarded across every
+    /// allocation this manager has served.
     ///
-    /// Counters live on the manager and only ever increase, so totals do not regress when an
-    /// allocation expires and is reaped. Read with relaxed ordering, so the value is a
-    /// best-effort snapshot.
+    /// Queue-full and closed-channel drops are excluded. Counters live on the manager and only
+    /// ever increase, so totals do not regress when an allocation expires and is reaped. Read
+    /// with relaxed ordering, so the value is a best-effort snapshot.
     pub fn total_forwarded(&self) -> (u64, u64) {
         (
-            self.total_packets_forwarded.load(Ordering::Relaxed),
-            self.total_bytes_forwarded.load(Ordering::Relaxed),
+            self.stats.packets_enqueued.load(Ordering::Relaxed),
+            self.stats.bytes_enqueued.load(Ordering::Relaxed),
         )
+    }
+
+    /// Cumulative forwarding counters across every allocation this manager has served.
+    ///
+    /// Counters live on the manager and only ever increase, so they do not regress when an
+    /// allocation expires and is reaped. See [`ForwardStats`] for the counting points.
+    pub fn total_forward_stats(&self) -> ForwardStats {
+        self.stats.snapshot()
+    }
+
+    fn record_attempt(&self, session: &RelaySession, bytes: u64) {
+        session.stats.record_attempt(bytes);
+        self.stats.record_attempt(bytes);
+    }
+
+    fn record_enqueued(&self, session: &RelaySession, bytes: u64) {
+        session.stats.record_enqueued(bytes);
+        self.stats.record_enqueued(bytes);
+    }
+
+    fn record_written(&self, session: &RelaySession, bytes: u64) {
+        session.stats.record_written(bytes);
+        self.stats.record_written(bytes);
+    }
+
+    fn record_queue_full(&self, session: &RelaySession, bytes: u64) {
+        session.stats.record_queue_full(bytes);
+        self.stats.record_queue_full(bytes);
+    }
+
+    fn record_channel_closed(&self, session: &RelaySession, bytes: u64) {
+        session.stats.record_channel_closed(bytes);
+        self.stats.record_channel_closed(bytes);
+    }
+
+    fn record_send_failed(&self, session: &RelaySession, bytes: u64) {
+        session.stats.record_send_failed(bytes);
+        self.stats.record_send_failed(bytes);
+    }
+
+    /// Accounts the result of one TCP writer write for forwarded traffic.
+    ///
+    /// Called by the per-connection writer task after [`write_outbound_frame`] finishes (and
+    /// directly by tests with a fake queue). `written`/`write_failed` are recorded on the
+    /// manager's cumulative totals and on the originating allocation when it still exists; a
+    /// reaped allocation simply stops receiving session-level updates while manager totals keep
+    /// increasing. Raw frames (decoy responses and pre-framed bind acks) carry no forwarded
+    /// bytes and are ignored here.
+    fn account_tcp_write(&self, session_id: Option<u64>, outcome: TcpFrameWrite) {
+        let session = session_id.and_then(|id| {
+            self.sessions
+                .get(&id)
+                .map(|entry| Arc::clone(entry.value()))
+        });
+        match outcome {
+            TcpFrameWrite::Written {
+                forwarded_bytes: Some(bytes),
+            } => {
+                self.stats.record_written(bytes);
+                if let Some(session) = session {
+                    session.stats.record_written(bytes);
+                }
+            }
+            TcpFrameWrite::Failed {
+                forwarded_bytes: Some(bytes),
+            }
+            | TcpFrameWrite::Oversize {
+                forwarded_bytes: bytes,
+            } => {
+                self.stats.record_write_failed(bytes);
+                if let Some(session) = session {
+                    session.stats.record_write_failed(bytes);
+                }
+            }
+            TcpFrameWrite::Written {
+                forwarded_bytes: None,
+            }
+            | TcpFrameWrite::Failed {
+                forwarded_bytes: None,
+            } => {}
+        }
     }
 
     /// Ids of every currently stored allocation, sorted ascending.
@@ -584,15 +798,18 @@ impl RelayManager {
     /// byte**, so the end-to-end AEAD tag (which authenticates the outer `WireHeader`) stays valid.
     ///
     /// UDP forwards await the shared socket directly. TCP forwards are queued with `try_send`
-    /// and dropped (logged at debug level) when the peer's queue is full, so this call never
-    /// blocks on a slow TCP peer. The session's counters and TTL are updated in both cases, and
-    /// the allocation is removed eagerly if it has already expired.
+    /// and dropped (logged at debug level) when the peer's queue is full or closed, so this call
+    /// never blocks on a slow TCP peer. Attempts are recorded before the transport send/queue
+    /// operation; only successful enqueues increment the forwarded totals, while queue-full and
+    /// closed-channel drops increment their dedicated failure counters (see [`ForwardStats`]).
+    /// The allocation TTL is refreshed on every attempt, and the allocation is removed eagerly
+    /// if it has already expired.
     ///
     /// # Errors
     ///
     /// Returns [`RelayError::UnknownSession`] or [`RelayError::Expired`] when the allocation is
     /// missing or expired, [`RelayError::NoPeer`] when the opposite slot is empty, and
-    /// [`RelayError::Io`] if the UDP send fails.
+    /// [`RelayError::Io`] if the UDP send fails (counted as a send failure, not as forwarded).
     pub async fn forward_from(
         &self,
         session_id: u64,
@@ -614,27 +831,43 @@ impl RelayManager {
             .other_peer(&source)
             .ok_or(RelayError::NoPeer(session_id))?;
 
+        let bytes = datagram.len() as u64;
         match peer {
             RelayPeer::Udp(addr) => {
-                self.udp.send_to(datagram, addr).await?;
+                self.record_attempt(&session, bytes);
+                if let Err(err) = self.udp.send_to(datagram, addr).await {
+                    self.record_send_failed(&session, bytes);
+                    return Err(err.into());
+                }
+                // UDP has no queue: a completed send is both the enqueue and the actual write.
+                self.record_enqueued(&session, bytes);
+                self.record_written(&session, bytes);
             }
             RelayPeer::Tcp { tx, .. } => {
                 // Never block the shared UDP hot loop on a slow TCP peer: media datagrams are
                 // loss-tolerant (FEC) and a full queue means the TCP peer is already congested.
+                self.record_attempt(&session, bytes);
                 let frame = RelayOutbound::Datagram(Bytes::copy_from_slice(datagram));
-                if let Err(err) = tx.try_send(frame) {
-                    debug!(session_id, error = %err, "dropping datagram for congested TCP peer");
+                match tx.try_send(frame) {
+                    Ok(()) => self.record_enqueued(&session, bytes),
+                    Err(mpsc::error::TrySendError::Full(_)) => {
+                        self.record_queue_full(&session, bytes);
+                        debug!(
+                            session_id,
+                            bytes, "dropping datagram: congested TCP peer queue full"
+                        );
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                        self.record_channel_closed(&session, bytes);
+                        debug!(
+                            session_id,
+                            bytes, "dropping datagram: TCP peer channel closed"
+                        );
+                    }
                 }
             }
         }
 
-        session.packets_forwarded.fetch_add(1, Ordering::Relaxed);
-        session
-            .bytes_forwarded
-            .fetch_add(datagram.len() as u64, Ordering::Relaxed);
-        self.total_packets_forwarded.fetch_add(1, Ordering::Relaxed);
-        self.total_bytes_forwarded
-            .fetch_add(datagram.len() as u64, Ordering::Relaxed);
         session.touch(self.ttl);
         Ok(())
     }
@@ -1015,6 +1248,59 @@ async fn write_framed_with_timeout<W: AsyncWrite + Unpin>(
     matches!(tokio::time::timeout(timeout, write).await, Ok(Ok(())))
 }
 
+/// Result of writing one [`RelayOutbound`] frame to a TCP writer.
+#[derive(Debug, Clone, Copy)]
+enum TcpFrameWrite {
+    /// Frame was fully written and flushed; `forwarded_bytes` is `Some(len)` for a forwarded
+    /// datagram and `None` for raw control/decoy frames.
+    Written { forwarded_bytes: Option<u64> },
+    /// Frame failed or timed out while writing/flushing.
+    Failed { forwarded_bytes: Option<u64> },
+    /// A forwarded datagram exceeded the `u16` frame length limit and was skipped defensively.
+    Oversize { forwarded_bytes: u64 },
+}
+
+/// Writes one outbound frame: raw bytes verbatim, datagrams with their `u16` length prefix.
+///
+/// Pure I/O without counter updates so tests can drive a fake queue and writer directly; the
+/// caller accounts the returned outcome through [`RelayManager::account_tcp_write`].
+async fn write_outbound_frame<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    frame: &RelayOutbound,
+    timeout: Duration,
+) -> TcpFrameWrite {
+    match frame {
+        RelayOutbound::Raw(bytes) => {
+            if write_raw_with_timeout(writer, bytes, timeout).await {
+                TcpFrameWrite::Written {
+                    forwarded_bytes: None,
+                }
+            } else {
+                TcpFrameWrite::Failed {
+                    forwarded_bytes: None,
+                }
+            }
+        }
+        RelayOutbound::Datagram(datagram) => {
+            let forwarded_bytes = datagram.len() as u64;
+            match u16::try_from(datagram.len()) {
+                Ok(len) => {
+                    if write_framed_with_timeout(writer, len, datagram, timeout).await {
+                        TcpFrameWrite::Written {
+                            forwarded_bytes: Some(forwarded_bytes),
+                        }
+                    } else {
+                        TcpFrameWrite::Failed {
+                            forwarded_bytes: Some(forwarded_bytes),
+                        }
+                    }
+                }
+                Err(_) => TcpFrameWrite::Oversize { forwarded_bytes },
+            }
+        }
+    }
+}
+
 /// Enables OS TCP keepalive on an accepted relay socket.
 ///
 /// Failures are non-fatal because [`TCP_IDLE_TIMEOUT`] and [`TCP_FIRST_FRAME_TIMEOUT`] still bound
@@ -1058,6 +1344,11 @@ async fn handle_tcp_connection(
     let (tx, mut rx) = mpsc::channel::<RelayOutbound>(TCP_PEER_QUEUE);
     let (writer_done_tx, mut writer_done_rx) = oneshot::channel::<()>();
     let mut writer_shutdown = shutdown.clone();
+    // Session currently bound by this connection, shared with the writer task so completed
+    // datagram writes are attributed to the originating allocation as well as the manager.
+    let active_session = Arc::new(Mutex::new(None::<u64>));
+    let writer_manager = Arc::clone(&manager);
+    let writer_active_session = Arc::clone(&active_session);
 
     let mut writer_task = tokio::spawn(async move {
         loop {
@@ -1076,29 +1367,17 @@ async fn handle_tcp_connection(
                     None => break,
                 },
             };
-            let ok = match frame {
-                RelayOutbound::Raw(bytes) => {
-                    write_raw_with_timeout(&mut writer, &bytes, TCP_WRITE_TIMEOUT).await
+            let outcome = write_outbound_frame(&mut writer, &frame, TCP_WRITE_TIMEOUT).await;
+            let session_id = *writer_active_session.lock();
+            writer_manager.account_tcp_write(session_id, outcome);
+            match outcome {
+                TcpFrameWrite::Written { .. } => {}
+                // Lengths above `u16::MAX` cannot be framed; skip such frames defensively.
+                TcpFrameWrite::Oversize { .. } => continue,
+                TcpFrameWrite::Failed { .. } => {
+                    debug!(%peer_addr, "TCP relay writer failed or timed out; closing connection");
+                    break;
                 }
-                RelayOutbound::Datagram(datagram) => {
-                    // Lengths above `u16::MAX` cannot be framed; skip such frames defensively.
-                    match u16::try_from(datagram.len()) {
-                        Ok(len) => {
-                            write_framed_with_timeout(
-                                &mut writer,
-                                len,
-                                &datagram,
-                                TCP_WRITE_TIMEOUT,
-                            )
-                            .await
-                        }
-                        Err(_) => continue,
-                    }
-                }
-            };
-            if !ok {
-                debug!(%peer_addr, "TCP relay writer failed or timed out; closing connection");
-                break;
             }
         }
         let _ = writer_done_tx.send(());
@@ -1176,6 +1455,7 @@ async fn handle_tcp_connection(
                         if let Some((prev_session, prev_device)) = &bound {
                             if *prev_session != session_id || prev_device != &device_id {
                                 manager.unbind_source(*prev_session, &RelaySource::Tcp(conn_id));
+                                *active_session.lock() = None;
                                 bound = None;
                             }
                         }
@@ -1196,11 +1476,14 @@ async fn handle_tcp_connection(
                                     "TCP relay peer bound"
                                 );
                                 bound = Some((session_id, device_id));
-                                let ack = RelayOutbound::Datagram(Bytes::from(encode_bind_ack(
-                                    session_id,
-                                    outcome.peer_bound,
-                                )));
-                                let _ = tx.try_send(ack);
+                                *active_session.lock() = Some(session_id);
+                                // Pre-frame the BindAck as raw bytes so the writer does not
+                                // count it as forwarded (data-plane) traffic in the counters.
+                                let ack = encode_bind_ack(session_id, outcome.peer_bound);
+                                let mut framed = Vec::with_capacity(2 + ack.len());
+                                framed.extend_from_slice(&(ack.len() as u16).to_be_bytes());
+                                framed.extend_from_slice(&ack);
+                                let _ = tx.try_send(RelayOutbound::Raw(Bytes::from(framed)));
                             }
                             Err(err) => {
                                 warn!(session_id, %peer_addr, error = %err, "TCP relay bind rejected");
@@ -1229,6 +1512,7 @@ async fn handle_tcp_connection(
         }
     }
 
+    *active_session.lock() = None;
     if let Some((session_id, _)) = &bound {
         // Only clears the slot if it still points at this TCP connection; a superseded slot
         // already rebound over UDP or a newer TCP connection is left untouched.
@@ -1538,5 +1822,292 @@ mod tests {
             (1, datagram.len() as u64),
             "daemon-lifetime totals must not shrink when an allocation is reaped"
         );
+        let stats = manager.total_forward_stats();
+        let len = datagram.len() as u64;
+        assert_eq!((stats.packets_attempted, stats.bytes_attempted), (1, len));
+        assert_eq!((stats.packets_enqueued, stats.bytes_enqueued), (1, len));
+        assert_eq!((stats.packets_written, stats.bytes_written), (1, len));
+        assert_eq!(
+            (
+                stats.packets_dropped_queue_full,
+                stats.bytes_dropped_queue_full
+            ),
+            (0, 0)
+        );
+        assert_eq!(
+            (
+                stats.packets_dropped_channel_closed,
+                stats.bytes_dropped_channel_closed
+            ),
+            (0, 0)
+        );
+        assert_eq!((stats.packets_send_failed, stats.bytes_send_failed), (0, 0));
+    }
+
+    struct RecordingWriter(Vec<u8>);
+
+    impl AsyncWrite for RecordingWriter {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            self.0.extend_from_slice(buf);
+            std::task::Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    struct FailingWriter;
+
+    impl AsyncWrite for FailingWriter {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            _buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::task::Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "simulated write failure",
+            )))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn tcp_relay_accounts_enqueue_full_closed_and_write_outcomes() {
+        let socket = loopback_udp(0).expect("bind");
+        let addr = socket.local_addr().expect("addr");
+        let manager = RelayManager::new(socket, addr, None, Duration::from_secs(60));
+        let session_id = 10;
+        let ticket = manager.allocate(session_id);
+        let sender = "127.0.0.1:41000".parse().unwrap();
+        let (tx, mut rx) = mpsc::channel::<RelayOutbound>(1);
+        manager
+            .bind_udp(session_id, &ticket.auth_token, "udp-sender", sender)
+            .expect("bind udp");
+        manager
+            .bind_tcp(session_id, &ticket.auth_token, "tcp-sink", 1, tx)
+            .expect("bind tcp");
+        let session = manager.session(session_id).expect("session");
+
+        // Normal: try_send succeeds, then the writer writes and flushes the queued frame.
+        manager
+            .forward_from(session_id, RelaySource::Udp(sender), b"one")
+            .await
+            .expect("forward one");
+        let frame = rx.try_recv().expect("queued frame");
+        let mut writer = RecordingWriter(Vec::new());
+        let outcome = write_outbound_frame(&mut writer, &frame, Duration::from_secs(1)).await;
+        assert!(matches!(
+            &outcome,
+            TcpFrameWrite::Written {
+                forwarded_bytes: Some(3)
+            }
+        ));
+        manager.account_tcp_write(Some(session_id), outcome);
+        assert_eq!(writer.0, [0, 3, b'o', b'n', b'e']);
+        let stats = session.forward_stats();
+        assert_eq!((stats.packets_attempted, stats.bytes_attempted), (1, 3));
+        assert_eq!((stats.packets_enqueued, stats.bytes_enqueued), (1, 3));
+        assert_eq!((stats.packets_written, stats.bytes_written), (1, 3));
+        assert_eq!(stats.packets_dropped_queue_full, 0);
+        assert_eq!(stats.packets_dropped_channel_closed, 0);
+        assert_eq!(stats.packets_write_failed, 0);
+        assert_eq!(stats.packets_send_failed, 0);
+
+        // Write failure: a queued frame that fails while writing is not counted as written.
+        manager
+            .forward_from(session_id, RelaySource::Udp(sender), b"two")
+            .await
+            .expect("forward two");
+        let frame = rx.try_recv().expect("queued frame two");
+        let mut failing = FailingWriter;
+        let outcome = write_outbound_frame(&mut failing, &frame, Duration::from_secs(1)).await;
+        assert!(matches!(
+            &outcome,
+            TcpFrameWrite::Failed {
+                forwarded_bytes: Some(3)
+            }
+        ));
+        manager.account_tcp_write(Some(session_id), outcome);
+
+        // Capacity 1: one more frame fills the queue, the next one is dropped as full.
+        manager
+            .forward_from(session_id, RelaySource::Udp(sender), b"full")
+            .await
+            .expect("forward fill");
+        manager
+            .forward_from(session_id, RelaySource::Udp(sender), b"drop")
+            .await
+            .expect("forward full");
+
+        // Closed: dropping the receiver makes the next try_send fail as closed.
+        drop(rx);
+        manager
+            .forward_from(session_id, RelaySource::Udp(sender), b"gone")
+            .await
+            .expect("forward closed");
+
+        let stats = session.forward_stats();
+        // Attempts and bytes are conserved across all enqueue outcomes.
+        assert_eq!(stats.packets_attempted, 5);
+        assert_eq!(stats.packets_enqueued, 3);
+        assert_eq!(stats.packets_dropped_queue_full, 1);
+        assert_eq!(stats.packets_dropped_channel_closed, 1);
+        assert_eq!(stats.packets_send_failed, 0);
+        assert_eq!(
+            stats.packets_attempted,
+            stats.packets_enqueued
+                + stats.packets_dropped_queue_full
+                + stats.packets_dropped_channel_closed
+                + stats.packets_send_failed
+        );
+        assert_eq!(stats.bytes_attempted, 18);
+        assert_eq!(stats.bytes_enqueued, 10);
+        assert_eq!(stats.bytes_dropped_queue_full, 4);
+        assert_eq!(stats.bytes_dropped_channel_closed, 4);
+        assert_eq!(stats.bytes_send_failed, 0);
+        assert_eq!(
+            stats.bytes_attempted,
+            stats.bytes_enqueued
+                + stats.bytes_dropped_queue_full
+                + stats.bytes_dropped_channel_closed
+                + stats.bytes_send_failed
+        );
+        assert_eq!((stats.packets_written, stats.bytes_written), (1, 3));
+        assert_eq!(
+            (stats.packets_write_failed, stats.bytes_write_failed),
+            (1, 3)
+        );
+        assert_eq!(
+            stats.packets_enqueued,
+            stats.packets_written + stats.packets_write_failed + 1,
+            "one enqueued frame remains queued in the closed channel"
+        );
+        assert_eq!(
+            stats.bytes_enqueued,
+            stats.bytes_written + stats.bytes_write_failed + 4
+        );
+
+        // Session accessors report successfully enqueued traffic, never drops or attempts.
+        assert_eq!(session.packets(), 3);
+        assert_eq!(session.bytes(), 10);
+
+        // Manager cumulative totals match the single allocation's enqueued counters.
+        assert_eq!(manager.total_forwarded(), (3, 10));
+        assert_eq!(manager.total_forward_stats(), stats);
+    }
+
+    #[tokio::test]
+    async fn congested_session_does_not_block_other_sessions_and_reaping_keeps_totals() {
+        let socket = loopback_udp(0).expect("bind");
+        let addr = socket.local_addr().expect("addr");
+        let manager = RelayManager::new(socket, addr, None, Duration::from_millis(40));
+        let congested_id = 11;
+        let congested = manager.allocate_with_ttl(congested_id, Duration::from_millis(40));
+        let sender = "127.0.0.1:42000".parse().unwrap();
+        let (tx, _rx) = mpsc::channel::<RelayOutbound>(1);
+        manager
+            .bind_udp(congested_id, &congested.auth_token, "udp-sender", sender)
+            .expect("bind udp");
+        manager
+            .bind_tcp(congested_id, &congested.auth_token, "tcp-sink", 2, tx)
+            .expect("bind tcp");
+        manager
+            .forward_from(congested_id, RelaySource::Udp(sender), b"keep")
+            .await
+            .expect("forward keep");
+        manager
+            .forward_from(congested_id, RelaySource::Udp(sender), b"drop")
+            .await
+            .expect("forward drop");
+        let congested_session = manager.session(congested_id).expect("congested session");
+        assert_eq!(congested_session.forward_stats().packets_enqueued, 1);
+        assert_eq!(
+            congested_session.forward_stats().packets_dropped_queue_full,
+            1
+        );
+        assert_eq!(manager.total_forwarded(), (1, 4));
+
+        // A healthy session sharing the same manager keeps forwarding over UDP.
+        let healthy_id = 12;
+        let healthy = manager.allocate(healthy_id);
+        let peer_a = UdpSocket::bind("127.0.0.1:0").await.expect("bind peer a");
+        let peer_b = UdpSocket::bind("127.0.0.1:0").await.expect("bind peer b");
+        let addr_a = peer_a.local_addr().expect("addr a");
+        let addr_b = peer_b.local_addr().expect("addr b");
+        manager
+            .bind_udp(healthy_id, &healthy.auth_token, "peer-a", addr_a)
+            .expect("bind a");
+        manager
+            .bind_udp(healthy_id, &healthy.auth_token, "peer-b", addr_b)
+            .expect("bind b");
+        let payload = b"healthy-path";
+        manager
+            .forward_from(healthy_id, RelaySource::Udp(addr_a), payload)
+            .await
+            .expect("healthy forward");
+        let mut buf = [0u8; 64];
+        let (len, _) = tokio::time::timeout(Duration::from_secs(2), peer_b.recv_from(&mut buf))
+            .await
+            .expect("healthy datagram within timeout")
+            .expect("recv healthy datagram");
+        assert_eq!(&buf[..len], payload);
+        let healthy_session = manager.session(healthy_id).expect("healthy session");
+        let healthy_stats = healthy_session.forward_stats();
+        assert_eq!(healthy_stats.packets_enqueued, 1);
+        assert_eq!(healthy_stats.packets_written, 1);
+        let expected_bytes = 4 + payload.len() as u64;
+        assert_eq!(manager.total_forwarded(), (2, expected_bytes));
+
+        // Reaping allocations must not regress cumulative counters; a TCP write completing
+        // after the allocation was reaped still counts on the manager totals.
+        tokio::time::sleep(Duration::from_millis(90)).await;
+        assert_eq!(manager.reap_expired(), 2);
+        assert_eq!(manager.session_count(), 0);
+        let before = manager.total_forward_stats();
+        assert_eq!(
+            (before.packets_enqueued, before.bytes_enqueued),
+            (2, expected_bytes)
+        );
+        assert_eq!(before.packets_dropped_queue_full, 1);
+        manager.account_tcp_write(
+            Some(congested_id),
+            TcpFrameWrite::Written {
+                forwarded_bytes: Some(4),
+            },
+        );
+        let after = manager.total_forward_stats();
+        assert_eq!(after.packets_written, before.packets_written + 1);
+        assert_eq!(after.bytes_written, before.bytes_written + 4);
+        assert_eq!(after.packets_attempted, before.packets_attempted);
+        assert_eq!(after.packets_enqueued, before.packets_enqueued);
     }
 }
