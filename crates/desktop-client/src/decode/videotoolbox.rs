@@ -1545,7 +1545,7 @@ mod tests {
         .unwrap();
         drop(tx);
 
-        run(rx, Arc::clone(&slot), stop, crate::decode::find_ffmpeg(""), None);
+        run(rx, Arc::clone(&slot), stop, crate::decode::find_ffmpeg(""), None, None);
         let ready = slot.take().expect("HEVC 4:4:4 lossless frame decoded");
         let info = slot.decoder_info();
         println!("HEVC 4:4:4 Lossless info: {info:?}");
@@ -1610,7 +1610,7 @@ mod tests {
         .unwrap();
         drop(tx);
 
-        run(rx, Arc::clone(&slot), stop, crate::decode::find_ffmpeg(""), None);
+        run(rx, Arc::clone(&slot), stop, crate::decode::find_ffmpeg(""), None, None);
         let ready = slot.take().expect("AV1 4:2:0 OBU frame decoded in hardware");
         let info = slot.decoder_info();
         println!("AV1 4:2:0 HW info: {info:?}");
@@ -1733,7 +1733,7 @@ mod tests {
         .unwrap();
         drop(tx);
 
-        run(rx, Arc::clone(&slot), stop, crate::decode::find_ffmpeg(""), None);
+        run(rx, Arc::clone(&slot), stop, crate::decode::find_ffmpeg(""), None, None);
         let ready = slot.take().expect("Dual-NV12 frame decoded");
         let info = slot.decoder_info();
         println!("Dual-NV12 HW + Metal info: {info:?}");
