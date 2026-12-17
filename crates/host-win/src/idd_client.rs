@@ -96,27 +96,28 @@ fn validate_response_identity(
 /// Parses one JSON response line from the IDD control pipe and validates it against
 /// `expected_request_id`.
 ///
-/// Surrounding whitespace is trimmed before parsing. When either `expected_request_id` or the
-/// response `request_id` is `0`, the stale-response check is skipped because legacy drivers may
-/// omit the field. A response with `ok = false` becomes an error that uses the driver's `error`
-/// text when non-empty and a generic message otherwise.
+/// Surrounding whitespace is trimmed before parsing. Both the expected and returned request IDs
+/// must be non-zero and equal; a missing ID deserializes as zero and is rejected. A response with
+/// `ok = false` becomes an error that uses the driver's `error` text when non-empty and a generic
+/// message otherwise.
 ///
 /// # Errors
 ///
-/// Returns an error string when the line is not valid JSON for [`IddControlResponse`], when a
-/// non-zero response `request_id` does not match `expected_request_id`, or when `ok` is `false`.
+/// Returns an error string when the line is not valid JSON for [`IddControlResponse`], when either
+/// request ID is zero or they differ, or when `ok` is `false`.
 pub fn parse_control_response(
     line: &str,
     expected_request_id: u64,
 ) -> Result<IddControlResponse, String> {
     let response: IddControlResponse =
         serde_json::from_str(line.trim()).map_err(|err| format!("invalid IDD response: {err}"))?;
-    // Zero on either side means "unspecified": legacy drivers may omit request_id and callers may
-    // not track one.
-    if expected_request_id != 0
-        && response.request_id != 0
-        && response.request_id != expected_request_id
-    {
+    if expected_request_id == 0 {
+        return Err("IDD expected request_id must be non-zero".into());
+    }
+    if response.request_id == 0 {
+        return Err("IDD response is missing a non-zero request_id".into());
+    }
+    if response.request_id != expected_request_id {
         return Err(format!(
             "stale IDD response: expected request {expected_request_id}, got {}",
             response.request_id
@@ -154,6 +155,10 @@ pub fn send_command(
     request_id: u64,
     payload: &serde_json::Value,
 ) -> Result<IddCommandOutcome, String> {
+    if request_id == 0 {
+        return Err("IDD command request_id must be non-zero".into());
+    }
+
     use std::io::{Read, Write};
     use std::os::windows::io::AsRawHandle;
     use std::time::{Duration, Instant};
@@ -260,6 +265,9 @@ pub fn send_command(
     _request_id: u64,
     _payload: &serde_json::Value,
 ) -> Result<IddCommandOutcome, String> {
+    if _request_id == 0 {
+        return Err("IDD command request_id must be non-zero".into());
+    }
     Err("PrismaDesk IDD is only available on Windows".into())
 }
 
@@ -287,5 +295,15 @@ mod tests {
             42,
         );
         assert!(failed.is_err_and(|err| err.contains("Arrival")));
+    }
+
+    #[test]
+    fn response_rejects_zero_or_missing_request_ids() {
+        let line = r#"{"request_id":42,"op":"create","display_id":100,"ok":true}"#;
+        assert!(parse_control_response(line, 0).is_err());
+        assert!(parse_control_response(line.replace("42", "0").as_str(), 42).is_err());
+        assert!(
+            parse_control_response(r#"{"op":"create","display_id":100,"ok":true}"#, 42,).is_err()
+        );
     }
 }

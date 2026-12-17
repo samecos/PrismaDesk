@@ -820,8 +820,18 @@ impl HostBackend for WinBackend {
             for attempt in 0..10 {
                 match dxgi.refresh_display_topology_with_idd_identities(&identities) {
                     Ok(actual) => {
+                        let outputs_present =
+                            virtual_display.pending_display_mapping_outputs_present(&actual);
                         refreshed = Some(actual);
-                        break;
+                        if outputs_present {
+                            break;
+                        }
+                        last_error =
+                            "one or more requested outputs have not appeared in the OS topology"
+                                .to_string();
+                        if attempt < 9 {
+                            std::thread::sleep(std::time::Duration::from_millis(50));
+                        }
                     }
                     Err(err) => {
                         last_error = err.to_string();
@@ -851,16 +861,15 @@ impl HostBackend for WinBackend {
         }
 
         if let Capture::Gdi(ref mut gdi) = self.capture {
-            let refreshed = gdi.refresh_displays();
-            // Merge dynamically refreshed physical monitors with any active virtual IDD displays.
-            let mut merged = refreshed.displays;
-            for vd in topo.displays.iter().filter(|d| d.is_virtual_idd) {
-                if !merged.iter().any(|d| d.display_id == vd.display_id) {
-                    merged.push(vd.clone());
-                }
+            let mut actual = gdi.refresh_displays();
+            actual.privacy_blank_screen = topo.privacy_blank_screen;
+            if is_reconcile {
+                // GDI ordinal IDs cannot prove an IDD identity. Revalidate only against outputs
+                // actually enumerated by the capture backend; never append provisional descriptors.
+                virtual_display.revalidate_pending_display_mapping(&actual);
             }
-            topo.displays = merged;
-            virtual_display.commit_display_topology(topo.clone());
+            virtual_display.commit_display_topology(actual.clone());
+            topo = actual;
         }
         self.topology = topo.clone();
         self.input.mapper_mut().update_from_topology(&self.topology);

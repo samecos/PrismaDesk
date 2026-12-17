@@ -572,6 +572,13 @@ bool ProcessBufferedLines(
         {
             response.op = command.op.empty() ? "invalid" : command.op;
         }
+        // A duplex success must be correlatable. Legacy write-only clients ignore this response,
+        // while duplex clients must send a non-zero request id and receive an explicit failure.
+        if (command.request_id == 0 && response.ok)
+        {
+            response.ok = false;
+            response.error = "request_id_required";
+        }
         if (!WritePipeResponse(pipe, ioEvent, stopEvent, response))
         {
             return false;
