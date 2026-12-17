@@ -72,6 +72,10 @@ impl VideoEncoderBackend for MockEncoder {
         self.frame_counter
     }
 
+    fn set_next_frame_id(&mut self, next_frame_id: u32) {
+        self.frame_counter = next_frame_id.wrapping_sub(1);
+    }
+
     fn reconfigure(&mut self, config: NvencSessionConfig) -> Result<(), EncoderError> {
         self.config = config;
         if self.fail_after_reconfigure {
@@ -651,4 +655,196 @@ fn e10_known_undecodable_flags_only_refused_h264_420() {
     assert!(!hevc.is_known_undecodable());
     hevc.codec = VideoCodec::H264;
     assert!(hevc.is_known_undecodable());
+}
+
+#[test]
+fn e10_one_shot_retry_continues_frame_ids_from_the_previous_encoder() {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    // The original encoder succeeds until reconfigure re-arms the lazy first-frame path;
+    // its next encode then fails and triggers the single H.264 4:2:0 replacement.
+    let initial =
+        MockEncoder::new(av1_444_config(), false, events.clone()).failing_after_reconfigure();
+    let factory_events = events.clone();
+    let create = move |config: NvencSessionConfig| {
+        factory_events
+            .lock()
+            .unwrap()
+            .push(EncoderEvent::Create(config.codec, config.chroma));
+        Ok(Box::new(MockEncoder::new(config, false, factory_events.clone()))
+            as Box<dyn VideoEncoderBackend>)
+    };
+    let mut encoder =
+        first_frame_fallback::OneShotEncoder::new(Box::new(initial), create, false);
+
+    let frame = test_frame();
+    assert_eq!(encoder.encode_frame(&frame, false).unwrap()[0].frame_id, 1);
+    assert_eq!(encoder.encode_frame(&frame, false).unwrap()[0].frame_id, 2);
+    assert_eq!(encoder.last_frame_id(), 2);
+
+    encoder.reconfigure(av1_444_config()).unwrap();
+    let outputs = encoder
+        .encode_frame(&frame, false)
+        .expect("the single H.264 retry succeeds");
+    assert_eq!(
+        outputs[0].frame_id, 3,
+        "the replacement must continue at old last_frame_id + 1"
+    );
+    assert_eq!(encoder.last_frame_id(), 3);
+
+    let next = encoder
+        .encode_frame(&frame, false)
+        .expect("the replacement keeps encoding");
+    assert_eq!(next[0].frame_id, 4, "ids stay contiguous after the swap");
+}
+
+#[test]
+fn e10_backends_apply_next_frame_id_for_replacement_encoders() {
+    let frame = test_frame();
+    let mut synthetic = SyntheticVideoEncoder::new(h264_420_config());
+    assert_eq!(synthetic.encode_frame(&frame, false).unwrap()[0].frame_id, 1);
+    assert_eq!(synthetic.last_frame_id(), 1);
+    synthetic.set_next_frame_id(10);
+    assert_eq!(synthetic.last_frame_id(), 9);
+    assert_eq!(synthetic.encode_frame(&frame, false).unwrap()[0].frame_id, 10);
+
+    let mut unavailable = create_best_encoder(h264_420_config(), std::ptr::null_mut());
+    assert_eq!(unavailable.last_frame_id(), 0);
+    unavailable.set_next_frame_id(12);
+    assert_eq!(unavailable.last_frame_id(), 11);
+    assert!(unavailable.encode_frame(&frame, false).is_err());
+}
+
+#[test]
+fn e10_hardware_lossless_requires_host_hevc_444_support() {
+    let mut host = GpuCapabilityProfile::rtx_5070_ti();
+    host.supports_hevc_444 = false;
+    assert!(host.supports_hevc_lossless);
+    let client = ClientCodecCaps {
+        supports_hevc_444_hw: true,
+        ..ClientCodecCaps::default()
+    };
+    let cfg = NvencSessionConfig::negotiate(
+        &host,
+        &client,
+        EncodeQualityMode::HardwareLossless,
+        1920,
+        1080,
+        60,
+        40_000,
+    );
+    assert_eq!(cfg.codec, VideoCodec::H264);
+    assert_eq!(cfg.chroma, ChromaFormat::Yuv420);
+    assert_eq!(cfg.quality_mode, EncodeQualityMode::AdaptiveWan);
+    assert_eq!(cfg.const_qp, None);
+    assert_eq!(cfg.tuning_info, NvEncTuningInfo::UltraLowLatency);
+    assert!(cfg.degradation_reason.is_some());
+}
+
+#[test]
+fn e10_negotiation_never_advertises_10bit_hdr_and_records_the_downgrade() {
+    let host = GpuCapabilityProfile::rtx_5070_ti();
+    let client_hdr = ClientCodecCaps {
+        supports_av1_444_hw: true,
+        supports_hdr10: true,
+        ..ClientCodecCaps::default()
+    };
+    let cfg = NvencSessionConfig::negotiate(
+        &host,
+        &client_hdr,
+        EncodeQualityMode::VisualLossless444,
+        1920,
+        1080,
+        60,
+        40_000,
+    );
+    assert_eq!(cfg.codec, VideoCodec::Av1);
+    assert_eq!(cfg.chroma, ChromaFormat::Yuv444Native);
+    assert_eq!(cfg.bit_depth, ColorBitDepth::Bit8Sdr);
+    assert!(cfg
+        .degradation_reason
+        .is_some_and(|reason| reason.contains("HDR10") && reason.contains("8-bit")));
+
+    // A more specific codec/chroma degradation reason is preserved over the HDR note.
+    let legacy_hdr = ClientCodecCaps {
+        supports_hdr10: true,
+        ..ClientCodecCaps::default()
+    };
+    let degraded = NvencSessionConfig::negotiate(
+        &host,
+        &legacy_hdr,
+        EncodeQualityMode::VisualLossless444,
+        1920,
+        1080,
+        60,
+        40_000,
+    );
+    assert_eq!(degraded.codec, VideoCodec::H264);
+    assert_eq!(degraded.bit_depth, ColorBitDepth::Bit8Sdr);
+    assert!(degraded.degradation_reason.is_some());
+
+    // Track configs requesting 10-bit HDR are normalized to 8-bit SDR with a reason.
+    let track_cfg = NvencSessionConfig::from_track_config(&prismadesk_proto::VideoTrackConfig {
+        track_id: 1,
+        target_id: 1,
+        codec: VideoCodec::H264,
+        chroma: ChromaFormat::Yuv420,
+        bit_depth: ColorBitDepth::Bit10Hdr,
+        quality_mode: EncodeQualityMode::AdaptiveWan,
+        width: 1920,
+        height: 1080,
+        target_fps: 60,
+        max_bitrate_kbps: 40_000,
+        intra_refresh: false,
+    });
+    assert_eq!(track_cfg.bit_depth, ColorBitDepth::Bit8Sdr);
+    assert!(track_cfg
+        .degradation_reason
+        .is_some_and(|reason| reason.contains("HDR10")));
+}
+
+#[test]
+fn e10_lossless_profiles_report_intra_refresh_false() {
+    let client = ClientCodecCaps {
+        supports_hevc_444_hw: true,
+        ..ClientCodecCaps::default()
+    };
+    let cfg = NvencSessionConfig::negotiate(
+        &GpuCapabilityProfile::rtx_5070_ti(),
+        &client,
+        EncodeQualityMode::HardwareLossless,
+        1920,
+        1080,
+        60,
+        40_000,
+    );
+    assert_eq!(cfg.codec, VideoCodec::Hevc);
+    assert_eq!(cfg.chroma, ChromaFormat::Yuv444Native);
+    assert_eq!(cfg.quality_mode, EncodeQualityMode::HardwareLossless);
+    assert!(!cfg.intra_refresh);
+
+    let track = prismadesk_proto::VideoTrackConfig {
+        track_id: 1,
+        target_id: 1,
+        codec: VideoCodec::Hevc,
+        chroma: ChromaFormat::Yuv444Native,
+        bit_depth: ColorBitDepth::Bit8Sdr,
+        quality_mode: EncodeQualityMode::HardwareLossless,
+        width: 1920,
+        height: 1080,
+        target_fps: 60,
+        max_bitrate_kbps: 40_000,
+        intra_refresh: true,
+    };
+    let from_track = NvencSessionConfig::from_track_config(&track);
+    assert_eq!(from_track.quality_mode, EncodeQualityMode::HardwareLossless);
+    assert!(!from_track.intra_refresh);
+
+    let adaptive = NvencSessionConfig::from_track_config(&prismadesk_proto::VideoTrackConfig {
+        codec: VideoCodec::H264,
+        chroma: ChromaFormat::Yuv420,
+        quality_mode: EncodeQualityMode::AdaptiveWan,
+        ..track
+    });
+    assert_eq!(adaptive.quality_mode, EncodeQualityMode::AdaptiveWan);
+    assert!(adaptive.intra_refresh);
 }

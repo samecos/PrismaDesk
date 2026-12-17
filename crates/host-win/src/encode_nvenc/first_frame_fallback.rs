@@ -113,6 +113,9 @@ where
             reason = fallback_config.degradation_reason,
             "lazy first-frame initialization failed; applying the single H.264 compatibility retry"
         );
+        // The replacement encoder starts at the frame id the old backend would have used next,
+        // so ids stay continuous across the swap.
+        let next_frame_id = self.encoder.last_frame_id().wrapping_add(1);
         let mut fallback = match (self.create)(fallback_config.clone()) {
             Ok(encoder) => encoder,
             Err(fallback_err) => {
@@ -121,6 +124,7 @@ where
                 )));
             }
         };
+        fallback.set_next_frame_id(next_frame_id);
         fallback.force_keyframe();
         self.pending_fallback_config = Some(fallback_config);
         let result = fallback.encode_frame(frame, true);
@@ -165,6 +169,12 @@ where
 
     fn last_frame_id(&self) -> u32 {
         self.encoder.last_frame_id()
+    }
+
+    fn set_next_frame_id(&mut self, next_frame_id: u32) {
+        if self.terminal_reason.is_none() {
+            self.encoder.set_next_frame_id(next_frame_id);
+        }
     }
 
     fn reconfigure(&mut self, config: NvencSessionConfig) -> Result<(), EncoderError> {

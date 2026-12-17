@@ -33,33 +33,42 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::atomic::AtomicBool;
+
+#[cfg(test)]
+
+use std::sync::atomic::Ordering;
+use std::sync::mpsc::Receiver;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+use parking_lot::Mutex;
 use prismadesk_proto::{ChromaFormat, VideoCodec};
 use tracing::{info, warn};
 use windows::Win32::Graphics::Direct3D11::{ID3D11Multithread, ID3D11Texture2D};
 use windows::Win32::Media::MediaFoundation::{
-    CLSID_MSH264DecoderMFT, CLSID_MSH265DecoderMFT, IMF2DBuffer, IMFAttributes, IMFDXGIBuffer,
-    IMFMediaBuffer, IMFSample, IMFTransform, MFCreateMediaType, MFCreateMemoryBuffer,
-    MFCreateSample, MFMediaType_Video, MFNominalRange_Wide, MFVideoFormat_AV1, MFVideoFormat_H264,
-    MFVideoFormat_H265, MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
-    MF_E_NOTACCEPTING,
+    CLSID_MSH264DecoderMFT, CLSID_MSH265DecoderMFT, IMF2DBuffer, IMFActivate, IMFAttributes,
+    IMFDXGIBuffer, IMFMediaBuffer, IMFSample, IMFTransform, MFCreateMediaType,
+    MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFNominalRange_Wide,
+    MFVideoFormat_AV1, MFVideoFormat_H264, MFVideoFormat_H265, MFVideoFormat_HEVC,
+    MFVideoFormat_NV12, MFVideoInterlace_Progressive, MF_E_NOTACCEPTING,
     MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_LOW_LATENCY,
     MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE,
     MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_MT_VIDEO_NOMINAL_RANGE,
-    MF_SA_D3D11_AWARE, MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_HARDWARE_URL_Attribute,
+    MF_SA_D3D11_AWARE, MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG, MFT_ENUM_FLAG_ASYNCMFT,
+    MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SYNCMFT, MFT_ENUM_HARDWARE_URL_Attribute,
     MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
-    MFT_MESSAGE_NOTIFY_END_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER,
-    MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
+    MFT_MESSAGE_NOTIFY_END_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
+    MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFTEnumEx,
 };
-use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
 use windows::core::{GUID, IUnknown, Interface};
 
 use super::d3d11_csc::D3d11ColorConverter;
-use super::{FrameSlot, KeyframeCallback, RECV_POLL};
+use super::{
+    DecodeGate, DecodeSupport, Decoder420Probe, FrameSlot, KeyframeCallback, RecvOutcome,
+    recv_allowed,
+};
 use crate::av1;
 use crate::mf::{self, ComGuard, DeviceManager};
 use crate::pixel::{
@@ -122,45 +131,224 @@ pub fn supports_d3d11_dual_nv12() -> bool {
     })
 }
 
+/// Outcome of enumerating hardware decoder MFTs for one codec input subtype.
+enum HardwareProbe {
+    /// At least one enumerated MFT activated successfully.
+    Activated,
+    /// Enumeration succeeded and returned no candidates.
+    None,
+    /// Candidates were returned but none could be activated.
+    ActivationFailed,
+    /// `MFTEnumEx` failed.
+    EnumerationFailed,
+}
+
+/// Outcome of instantiating the in-box Microsoft decoder for one codec.
+enum InboxProbe {
+    /// `CoCreateInstance` returned a transform.
+    Available,
+    /// The decoder COM class is not registered on this system.
+    NotRegistered,
+    /// Creation failed for another, possibly transient, reason.
+    Failed,
+}
+
+/// Enumerates hardware decoder MFTs for `subtype` and tries to activate each candidate.
+///
+/// # Safety
+///
+/// COM must be initialized on the calling thread and Media Foundation started, normally through
+/// `mf::start`.
+unsafe fn probe_hardware_decoder(subtype: GUID) -> HardwareProbe {
+    let input = MFT_REGISTER_TYPE_INFO {
+        guidMajorType: MFMediaType_Video,
+        guidSubtype: subtype,
+    };
+    // Hardware transforms may be synchronous or asynchronous; both are requested.
+    let flags = MFT_ENUM_FLAG(
+        MFT_ENUM_FLAG_HARDWARE.0 | MFT_ENUM_FLAG_SYNCMFT.0 | MFT_ENUM_FLAG_ASYNCMFT.0,
+    );
+    let mut activates: *mut Option<IMFActivate> = ptr::null_mut();
+    let mut count = 0u32;
+    // SAFETY: `activates` and `count` are valid out-pointers and `input` is a live stack local
+    // for the call; the output type is left unconstrained.
+    let enumerated = unsafe {
+        MFTEnumEx(
+            MFT_CATEGORY_VIDEO_DECODER,
+            flags,
+            Some(&input as *const MFT_REGISTER_TYPE_INFO),
+            None,
+            &mut activates,
+            &mut count,
+        )
+    };
+    if enumerated.is_err() {
+        return HardwareProbe::EnumerationFailed;
+    }
+    if count == 0 {
+        if !activates.is_null() {
+            // SAFETY: `activates` is the CoTaskMem-allocated array returned by `MFTEnumEx`.
+            unsafe { CoTaskMemFree(Some(activates.cast())) };
+        }
+        return HardwareProbe::None;
+    }
+    if activates.is_null() {
+        return HardwareProbe::ActivationFailed;
+    }
+    let mut activated = false;
+    // SAFETY: `MFTEnumEx` succeeded with `count` entries in the CoTaskMem-allocated array, which
+    // stays valid until `CoTaskMemFree` below.
+    let list = unsafe { std::slice::from_raw_parts_mut(activates, count as usize) };
+    for slot in list.iter_mut() {
+        let Some(activate) = slot.take() else {
+            continue;
+        };
+        // SAFETY: `activate` is a live `IMFActivate` moved out of the enumeration array;
+        // `ActivateObject` returns a fresh `IMFTransform` or an error.
+        if (unsafe { activate.ActivateObject::<IMFTransform>() }).is_ok() {
+            activated = true;
+            break;
+        }
+    }
+    // SAFETY: `activates` is the CoTaskMem-allocated array returned by `MFTEnumEx` and is freed
+    // exactly once after the loop no longer touches it.
+    unsafe { CoTaskMemFree(Some(activates.cast())) };
+    if activated {
+        HardwareProbe::Activated
+    } else {
+        HardwareProbe::ActivationFailed
+    }
+}
+
+/// Tries to instantiate the in-box Microsoft decoder class `clsid`.
+///
+/// # Safety
+///
+/// COM must be initialized on the calling thread and Media Foundation started.
+unsafe fn probe_inbox_decoder(clsid: GUID) -> InboxProbe {
+    // SAFETY: COM is initialized and `clsid` is an in-process Media Foundation class.
+    match CoCreateInstance::<_, IMFTransform>(&clsid, None::<&IUnknown>, CLSCTX_INPROC_SERVER) {
+        Ok(_) => InboxProbe::Available,
+        Err(err) => {
+            let code = err.code().0 as u32;
+            // REGDB_E_CLASSNOTREG (0x80040154) and CLASS_E_CLASSNOTAVAILABLE (0x80040111) both
+            // mean the decoder class is not installed, which is a conclusive absence rather
+            // than a transient activation failure.
+            if code == 0x8004_0154 || code == 0x8004_0111 {
+                InboxProbe::NotRegistered
+            } else {
+                InboxProbe::Failed
+            }
+        }
+    }
+}
+
+/// Probes one codec's 4:2:0 decoders with the three-state result.
+///
+/// Only an enumeration that succeeds and finds zero hardware candidates — plus, when the codec
+/// has an in-box decoder, a class-not-registered result from `CoCreateInstance` — yields
+/// [`DecodeSupport::Unsupported`]. Enumeration or activation failures yield
+/// [`DecodeSupport::Unknown`].
+///
+/// # Safety
+///
+/// COM must be initialized on the calling thread and Media Foundation started.
+unsafe fn probe_codec_420(subtype: GUID, inbox_clsid: Option<GUID>) -> DecodeSupport {
+    match unsafe { probe_hardware_decoder(subtype) } {
+        HardwareProbe::Activated => DecodeSupport::Supported,
+        HardwareProbe::ActivationFailed | HardwareProbe::EnumerationFailed => {
+            DecodeSupport::Unknown
+        }
+        HardwareProbe::None => match inbox_clsid {
+            None => DecodeSupport::Unsupported,
+            Some(clsid) => match unsafe { probe_inbox_decoder(clsid) } {
+                InboxProbe::Available => DecodeSupport::Supported,
+                InboxProbe::NotRegistered => DecodeSupport::Unsupported,
+                InboxProbe::Failed => DecodeSupport::Unknown,
+            },
+        },
+    }
+}
+
+/// Probes HEVC 4:2:0 through both the standard `HEVC` and legacy `H265` subtypes.
+///
+/// A `Supported` result on either subtype wins; an inconclusive result on either keeps the
+/// combined answer `Unknown`.
+///
+/// # Safety
+///
+/// COM must be initialized on the calling thread and Media Foundation started.
+unsafe fn probe_hevc_420() -> DecodeSupport {
+    let primary =
+        unsafe { probe_codec_420(MFVideoFormat_HEVC, Some(CLSID_MSH265DecoderMFT)) };
+    if primary == DecodeSupport::Supported {
+        return DecodeSupport::Supported;
+    }
+    let legacy = unsafe { probe_codec_420(MFVideoFormat_H265, Some(CLSID_MSH265DecoderMFT)) };
+    if legacy == DecodeSupport::Supported {
+        return DecodeSupport::Supported;
+    }
+    if primary == DecodeSupport::Unknown || legacy == DecodeSupport::Unknown {
+        return DecodeSupport::Unknown;
+    }
+    DecodeSupport::Unsupported
+}
+
+/// Cached per-codec probe results; `Unknown` entries are never stored so transient failures are
+/// retried on the next call.
+#[derive(Clone, Copy, Default)]
+struct ProbeCache {
+    /// Cached H.264 4:2:0 result.
+    h264: Option<DecodeSupport>,
+    /// Cached HEVC 4:2:0 result.
+    hevc: Option<DecodeSupport>,
+    /// Cached AV1 4:2:0 result.
+    av1: Option<DecodeSupport>,
+}
+
 /// Probes Media Foundation for usable 4:2:0 decoders of H.264, HEVC and AV1.
 ///
-/// Returns `None` when Media Foundation cannot be initialized, so callers cannot conclude that
-/// a codec is unsupported. H.264 and HEVC count hardware MFTs plus the in-box Microsoft
-/// decoder; AV1 has no in-box fallback. The result is cached for the lifetime of the process.
-pub fn probe_420_decoders() -> Option<super::Decoder420Probe> {
-    static CACHED: OnceLock<Option<super::Decoder420Probe>> = OnceLock::new();
-    *CACHED.get_or_init(|| {
-        let Ok(_com) = mf::start() else {
-            return None;
-        };
-        let Ok(_manager) = mf::device_manager() else {
-            return None;
-        };
-        let has_hw = |subtype: GUID| unsafe {
-            mf::hardware_transform(
-                MFT_CATEGORY_VIDEO_DECODER,
-                Some(subtype),
-                None,
-                false,
-            )
-            .is_some()
-        };
-        let has_inbox = |clsid: &GUID| unsafe {
-            CoCreateInstance::<_, IMFTransform>(
-                clsid,
-                None::<&IUnknown>,
-                CLSCTX_INPROC_SERVER,
-            )
-            .is_ok()
-        };
-        Some(super::Decoder420Probe {
-            h264: has_hw(MFVideoFormat_H264) || has_inbox(&CLSID_MSH264DecoderMFT),
-            hevc: has_hw(MFVideoFormat_HEVC)
-                || has_hw(MFVideoFormat_H265)
-                || has_inbox(&CLSID_MSH265DecoderMFT),
-            av1: has_hw(MFVideoFormat_AV1),
-        })
-    })
+/// Every codec is reported with an explicit [`DecodeSupport`] state: conclusive results
+/// (`Supported` or `Unsupported`) are cached for the lifetime of the process, while `Unknown`
+/// and a failed Media Foundation / device-manager start are returned without being cached so a
+/// later call can retry. H.264 and HEVC count hardware MFTs plus the in-box Microsoft decoder;
+/// AV1 has no in-box fallback.
+pub fn probe_420_decoders() -> Option<Decoder420Probe> {
+    static CACHED: OnceLock<Mutex<ProbeCache>> = OnceLock::new();
+    let cache = CACHED.get_or_init(|| Mutex::new(ProbeCache::default()));
+    let cached = *cache.lock();
+    if let (Some(h264), Some(hevc), Some(av1)) = (cached.h264, cached.hevc, cached.av1) {
+        return Some(Decoder420Probe { h264, hevc, av1 });
+    }
+    let all_unknown = || Decoder420Probe {
+        h264: DecodeSupport::Unknown,
+        hevc: DecodeSupport::Unknown,
+        av1: DecodeSupport::Unknown,
+    };
+    let Ok(_com) = mf::start() else {
+        return Some(all_unknown());
+    };
+    let Ok(_manager) = mf::device_manager() else {
+        return Some(all_unknown());
+    };
+    let h264 = cached.h264.unwrap_or_else(|| unsafe {
+        probe_codec_420(MFVideoFormat_H264, Some(CLSID_MSH264DecoderMFT))
+    });
+    let hevc = cached.hevc.unwrap_or_else(|| unsafe { probe_hevc_420() });
+    let av1 = cached.av1.unwrap_or_else(|| unsafe { probe_codec_420(MFVideoFormat_AV1, None) });
+    {
+        let mut guard = cache.lock();
+        if h264 != DecodeSupport::Unknown {
+            guard.h264 = Some(h264);
+        }
+        if hevc != DecodeSupport::Unknown {
+            guard.hevc = Some(hevc);
+        }
+        if av1 != DecodeSupport::Unknown {
+            guard.av1 = Some(av1);
+        }
+    }
+    Some(Decoder420Probe { h264, hevc, av1 })
 }
 
 /// What the Media Foundation decoder hands back when it cannot continue.
@@ -191,11 +379,12 @@ pub fn run(
 /// Like [`run`], with an optional keyframe recovery callback when non-keyframe packets arrive
 /// before a decoder session has been primed.
 ///
-/// Polls `rx` with `RECV_POLL`. The newest keyframe is remembered as `primed` for a possible
-/// handback. While no session exists, a chunk that is neither a keyframe nor an intra-refresh
-/// frame triggers `on_need_keyframe(track_id, frame_id)` at most once per
-/// `KEYFRAME_REQUEST_COOLDOWN`. Decoder creation and decode errors return `Err(Handback)`
-/// immediately with the receiver and the latest primed keyframe.
+/// Polls `rx` with [`super::RECV_POLL`]. Frames whose format the client did not declare
+/// decodable are dropped before any decoder session is created. The newest keyframe is
+/// remembered as `primed` for a possible handback. While no session exists, a chunk that is
+/// neither a keyframe nor an intra-refresh frame triggers `on_need_keyframe(track_id, frame_id)`
+/// at most once per `KEYFRAME_REQUEST_COOLDOWN`. Decoder creation and decode errors return
+/// `Err(Handback)` immediately with the receiver and the latest primed keyframe.
 pub fn run_with_recovery(
     rx: Receiver<EncodedChunk>,
     slot: Arc<FrameSlot>,
@@ -205,14 +394,11 @@ pub fn run_with_recovery(
     let mut session: Option<Session> = None;
     let mut primed: Option<EncodedChunk> = None;
     let mut last_kf_req: Option<Instant> = None;
+    let mut gate = DecodeGate::from_declared();
     loop {
-        if stop.load(Ordering::Relaxed) {
-            return Ok(());
-        }
-        let chunk = match rx.recv_timeout(RECV_POLL) {
-            Ok(chunk) => chunk,
-            Err(RecvTimeoutError::Timeout) => continue,
-            Err(RecvTimeoutError::Disconnected) => return Ok(()),
+        let chunk = match recv_allowed(&rx, &stop, &mut gate) {
+            RecvOutcome::Chunk(chunk) => chunk,
+            RecvOutcome::Stopped | RecvOutcome::Disconnected => return Ok(()),
         };
         if chunk.is_keyframe {
             primed = Some(chunk.clone());
@@ -1444,6 +1630,7 @@ unsafe fn colour_of(transform: &IMFTransform) -> (ColorMatrix, ColorRange) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::Ordering;
     use bytes::Bytes;
     use windows::Win32::Media::MediaFoundation::{
         CLSID_MSH264EncoderMFT, MF_MT_AVG_BITRATE, MF_MT_MPEG2_PROFILE, MF_MT_MPEG_SEQUENCE_HEADER,

@@ -27,8 +27,8 @@
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::ptr::{self, NonNull};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::atomic::AtomicBool;
+use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Once, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -66,7 +66,7 @@ use prismadesk_proto::{ChromaFormat, VideoCodec};
 use tracing::{info, warn};
 
 use super::metal_csc::{ColorHint, MetalConverter};
-use super::{DecodedFrame, FrameSlot, KeyframeCallback, RECV_POLL, ffmpeg};
+use super::{DecodeGate, DecodedFrame, FrameSlot, KeyframeCallback, RecvOutcome, ffmpeg, recv_allowed};
 use crate::annexb::{annex_b_to_avcc, is_parameter_set, nal_type, parameter_sets};
 use crate::av1::{self, Av1SequenceInfo};
 use crate::viewer::EncodedChunk;
@@ -921,7 +921,9 @@ fn fourcc_label(code: u32) -> String {
 /// failure disables Metal for the rest of the run and resets the primary session; a Dual-NV12
 /// conversion failure only logs a warning.
 ///
-/// Blocks the calling decoder thread; receives with [`RECV_POLL`] timeouts so `stop` is honoured.
+/// Frames whose format the client did not declare decodable are dropped before any session is
+/// created. Blocks the calling decoder thread; receives with [`super::RECV_POLL`] timeouts so
+/// `stop` is honoured.
 pub fn run(
     rx: Receiver<EncodedChunk>,
     slot: Arc<FrameSlot>,
@@ -955,14 +957,11 @@ pub fn run(
         }
     };
 
+    let mut gate = DecodeGate::from_declared();
     loop {
-        if stop.load(Ordering::Relaxed) {
-            break;
-        }
-        let chunk = match rx.recv_timeout(RECV_POLL) {
-            Ok(chunk) => chunk,
-            Err(RecvTimeoutError::Timeout) => continue,
-            Err(RecvTimeoutError::Disconnected) => break,
+        let chunk = match recv_allowed(&rx, &stop, &mut gate) {
+            RecvOutcome::Chunk(chunk) => chunk,
+            RecvOutcome::Stopped | RecvOutcome::Disconnected => break,
         };
 
         if chunk.is_keyframe {

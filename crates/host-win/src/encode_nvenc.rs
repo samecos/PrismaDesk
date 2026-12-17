@@ -342,7 +342,8 @@ pub struct NvencSessionConfig {
     pub codec: VideoCodec,
     /// Chroma pipeline: native 4:4:4, 4:2:0 or Dual-NV12.
     pub chroma: ChromaFormat,
-    /// Colour bit depth; `Bit10Hdr` is only used on native 4:4:4 visual-lossless profiles.
+    /// Colour bit depth; every negotiated and track-configured stream is `Bit8Sdr` because
+    /// 10-bit HDR is not advertised.
     pub bit_depth: ColorBitDepth,
     /// Quality/latency mode requested by the controller, retained across fallback.
     pub requested_quality_mode: EncodeQualityMode,
@@ -413,16 +414,17 @@ impl NvencSessionConfig {
         let height = height & !1;
         // Cap at the client's refresh rate (never below 30 Hz) and clamp to a 15 fps floor.
         let clamped_fps = target_fps.min(client.max_refresh_hz.max(30)).max(15);
-        // 10-bit HDR requires both host and client support; everything else is 8-bit SDR.
-        let bit_depth = if host_gpu.supports_10bit_hdr && client.supports_hdr10 {
-            ColorBitDepth::Bit10Hdr
-        } else {
-            ColorBitDepth::Bit8Sdr
-        };
+        // 10-bit HDR is not advertised: every encoded stream is 8-bit SDR. When the client asks
+        // for HDR10 record why the request was downgraded unless a codec/chroma reason wins.
+        let hdr10_downgrade_reason =
+            client.supports_hdr10.then_some("HDR10 is not advertised; encoding 8-bit SDR");
 
         let mut config = match requested_mode {
             EncodeQualityMode::HardwareLossless => {
-                if host_gpu.supports_hevc_lossless && client.supports_hevc_444_hw {
+                if host_gpu.supports_hevc_444
+                    && host_gpu.supports_hevc_lossless
+                    && client.supports_hevc_444_hw
+                {
                     Self {
                         codec: VideoCodec::Hevc,
                         chroma: ChromaFormat::Yuv444Native,
@@ -439,7 +441,9 @@ impl NvencSessionConfig {
                         chroma_format_idc: 3,
                         const_qp: Some(0),
                         zero_reorder_delay: true,
-                        intra_refresh: true,
+                        // Hardware-lossless uses constQP = 0; `apply_overrides` disables intra
+                        // refresh for lossless sessions, so report what is actually applied.
+                        intra_refresh: false,
                         intra_refresh_period_frames: clamped_fps as u32 * 2,
                         intra_refresh_duration_frames: 15,
                         dual_nv12_mode: false,
@@ -500,7 +504,7 @@ impl NvencSessionConfig {
                     Self {
                         codec: VideoCodec::Av1,
                         chroma: ChromaFormat::Yuv444Native,
-                        bit_depth,
+                        bit_depth: ColorBitDepth::Bit8Sdr,
                         requested_quality_mode: EncodeQualityMode::VisualLossless444,
                         quality_mode: EncodeQualityMode::VisualLossless444,
                         degradation_reason: None,
@@ -523,7 +527,7 @@ impl NvencSessionConfig {
                     Self {
                         codec: VideoCodec::Hevc,
                         chroma: ChromaFormat::Yuv444Native,
-                        bit_depth,
+                        bit_depth: ColorBitDepth::Bit8Sdr,
                         requested_quality_mode: EncodeQualityMode::VisualLossless444,
                         quality_mode: EncodeQualityMode::VisualLossless444,
                         degradation_reason: None,
@@ -676,6 +680,9 @@ impl NvencSessionConfig {
             }
         };
 
+        if config.degradation_reason.is_none() {
+            config.degradation_reason = hdr10_downgrade_reason;
+        }
         // The H.264 4:2:0 retry is only valid when the client can decode it; legacy clients
         // without per-codec 4:2:0 capabilities keep the historical compatibility retry.
         config.allow_h264_fallback = client.supports_420.map_or(true, |caps| caps.h264);
@@ -695,6 +702,10 @@ impl NvencSessionConfig {
     }
 
     /// Returns whether the host encoder can produce `codec` in 4:2:0.
+    ///
+    /// H.264 4:2:0 and HEVC 4:2:0 are always available on the hardware NVENC path (H.264 is the
+    /// protocol baseline on every NVENC generation, and every generation reachable through
+    /// `GpuCapabilityProfile` encodes HEVC 4:2:0); only AV1 4:2:0 depends on driver capability.
     fn host_can_encode_420(host_gpu: &GpuCapabilityProfile, codec: VideoCodec) -> bool {
         match codec {
             VideoCodec::H264 | VideoCodec::Hevc => true,
@@ -954,19 +965,22 @@ impl NvencSessionConfig {
         // Mirror the preset/tuning/lossless choices made by `negotiate`.
         let quality_mode = Self::actual_quality_mode(track.codec, track.chroma, track.quality_mode);
         let is_lossless = quality_mode == EncodeQualityMode::HardwareLossless;
-        let degradation_reason =
+        let mut degradation_reason =
             (quality_mode != track.quality_mode).then_some(match track.quality_mode {
                 EncodeQualityMode::VisualLossless444 => {
                     "reported chroma cannot provide visual-lossless 4:4:4; using the adaptive low-latency tier"
                 }
                 _ => "reported codec/chroma cannot provide HEVC 4:4:4 const-QP-0 lossless",
             });
+        if degradation_reason.is_none() && track.bit_depth == ColorBitDepth::Bit10Hdr {
+            degradation_reason = Some("HDR10 is not advertised; encoding 8-bit SDR");
+        }
         let is_444 = track.chroma == ChromaFormat::Yuv444Native;
         let is_dual = track.chroma == ChromaFormat::Yuv444DualNv12;
         Self {
             codec: track.codec,
             chroma: track.chroma,
-            bit_depth: track.bit_depth,
+            bit_depth: ColorBitDepth::Bit8Sdr,
             requested_quality_mode: track.quality_mode,
             quality_mode,
             degradation_reason,
@@ -987,7 +1001,9 @@ impl NvencSessionConfig {
             chroma_format_idc: if is_444 { 3 } else { 1 },
             const_qp: if is_lossless { Some(0) } else { None },
             zero_reorder_delay: true,
-            intra_refresh: track.intra_refresh,
+            // Lossless sessions run with constQP = 0 and `apply_overrides` disables intra
+            // refresh there, so the reported profile must say false.
+            intra_refresh: track.intra_refresh && !is_lossless,
             intra_refresh_period_frames: track.target_fps.max(30) as u32 * 2,
             intra_refresh_duration_frames: 20,
             dual_nv12_mode: is_dual,
@@ -1098,6 +1114,11 @@ pub trait VideoEncoderBackend: Send {
     fn last_frame_id(&self) -> u32 {
         0
     }
+    /// Sets the 1-based `frame_id` the next `encode_frame` call must emit.
+    ///
+    /// Replacement encoders use this after an earlier backend already emitted frames on the same
+    /// track so frame ids stay continuous across the swap.
+    fn set_next_frame_id(&mut self, _next: u32) {}
     /// Applies a new encoder configuration.
     ///
     /// Hardware implementations tear down existing NVENC sessions so they are recreated lazily on
@@ -2295,6 +2316,13 @@ impl VideoEncoderBackend for NvencHardwareEncoder {
         self.frame_counter
     }
 
+    fn set_next_frame_id(&mut self, next_frame_id: u32) {
+        // `frame_counter` stores the last emitted id and `encode_frame` increments it before use.
+        self.frame_counter = next_frame_id.wrapping_sub(1);
+        // Timestamps are keyed by frame id; drop entries from before the rebase.
+        self.frame_timestamps.clear();
+    }
+
     /// Probes and caches driver AV1 4:4:4 support when needed, rejects an unsupported requested
     /// codec, and destroys existing sessions when the configuration changed so they are recreated
     /// on the next frame.
@@ -2502,6 +2530,11 @@ impl VideoEncoderBackend for SyntheticVideoEncoder {
         self.next_frame_id
     }
 
+    fn set_next_frame_id(&mut self, next_frame_id: u32) {
+        // `next_frame_id` stores the last emitted id; `encode_frame` increments it first.
+        self.next_frame_id = next_frame_id.wrapping_sub(1);
+    }
+
     fn reconfigure(&mut self, config: NvencSessionConfig) -> Result<(), EncoderError> {
         if config.width == 0 || config.height == 0 {
             return Err(EncoderError::InvalidConfig(
@@ -2697,6 +2730,7 @@ pub fn create_best_encoder(
         Err(err) => Box::new(UnavailableEncoder {
             config,
             error: err.to_string(),
+            frame_counter: 0,
         }),
     }
 }
@@ -2708,6 +2742,8 @@ pub fn create_best_encoder(
 struct UnavailableEncoder {
     config: NvencSessionConfig,
     error: String,
+    /// Last emitted 1-based frame id; stays `0` because this placeholder never encodes.
+    frame_counter: u32,
 }
 
 impl VideoEncoderBackend for UnavailableEncoder {
@@ -2717,6 +2753,14 @@ impl VideoEncoderBackend for UnavailableEncoder {
 
     fn backend_name(&self) -> &'static str {
         "unavailable"
+    }
+
+    fn last_frame_id(&self) -> u32 {
+        self.frame_counter
+    }
+
+    fn set_next_frame_id(&mut self, next_frame_id: u32) {
+        self.frame_counter = next_frame_id.wrapping_sub(1);
     }
 
     fn reconfigure(&mut self, _config: NvencSessionConfig) -> Result<(), EncoderError> {
