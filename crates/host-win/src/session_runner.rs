@@ -28,7 +28,7 @@
 //! `HostConfig::dry_run_power` (forced dry-run off Windows) and seamless-window OS calls are
 //! dry-run only off Windows.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::c_void;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -60,8 +60,8 @@ use crate::audio_wasapi::{
     AudioCaptureBackend, AudioCaptureConfig, VirtualSilentAudioCapturer, create_best_audio_capturer,
 };
 use crate::capture_dxgi_wgc::{
-    CaptureError, CaptureTarget, FrameCaptureBackend, PhysicalTopologyRefresh,
-    SyntheticTestCaptureBackend,
+    CaptureError, CaptureTarget, FrameCaptureBackend, IddOsIdentity, PhysicalTopologyObservation,
+    PhysicalTopologyRefresh, SyntheticTestCaptureBackend,
 };
 use crate::clipboard_win::{ClipboardError, WinClipboardManager};
 use crate::control_banner::{ControlBannerGuard, show_control_banner};
@@ -92,6 +92,10 @@ pub enum HostError {
     /// Every active video track exhausted its independent capture/encode failure budget.
     #[error("host capture/encode failed: {0}")]
     AllVideoTracksFailed(String),
+    /// A critical reliable control message could not be admitted into the reliable queue after
+    /// its bounded retry budget, so the host ended its own session instead of dropping it.
+    #[error("critical control admission failed: {0}")]
+    ControlAdmission(String),
     /// Virtual-display / IDD control error.
     #[error("virtual display error: {0}")]
     VirtualDisplay(#[from] crate::virtual_display::VirtualDisplayError),
@@ -320,10 +324,25 @@ struct TrackState {
     /// Set by a media fence until this track actually emits a complete keyframe batch.
     /// While set, every encode attempt re-requests a keyframe and incomplete output is dropped.
     recovery_pending: bool,
+    /// Explicit host-side request state, independent of encoder-internal one-shot flags.
+    keyframe_requested: bool,
+    /// Consecutive forced recovery attempts that returned an empty or incomplete keyframe batch.
+    incomplete_recovery_attempts: u32,
+}
+
+impl TrackState {
+    /// Returns whether this track still owes an independently decodable keyframe.
+    fn needs_keyframe(&self) -> bool {
+        self.recovery_pending || self.keyframe_requested
+    }
 }
 
 /// Consecutive capture / encode failures before one track is quarantined.
 const MAX_MEDIA_FAILURES: u32 = 60;
+
+/// Forced keyframe recovery attempts allowed to return empty or incomplete keyframe batches before
+/// the track is terminated with an explicit reason instead of retrying forever.
+const MAX_INCOMPLETE_RECOVERY_ATTEMPTS: u32 = 8;
 
 /// Per-track media health. Quarantined tracks are skipped until track configuration is refreshed.
 #[derive(Debug, Default)]
@@ -340,11 +359,16 @@ struct TrackHealth {
 }
 
 impl TrackHealth {
-    fn record_success(&mut self, elapsed: Duration) {
+    /// Records polling work without erasing a previous capture or encode failure.
+    fn record_attempt(&mut self, elapsed: Duration) {
         self.attempts = self.attempts.saturating_add(1);
-        self.consecutive_failures = 0;
         self.last_capture = Some(elapsed);
         self.max_capture = self.max_capture.max(elapsed);
+    }
+
+    fn record_success(&mut self, elapsed: Duration) {
+        self.record_attempt(elapsed);
+        self.consecutive_failures = 0;
         self.last_error = None;
     }
 
@@ -694,6 +718,11 @@ pub struct HostSessionEngine {
     session_origin: Instant,
     /// Whether audio draining is enabled (updated by `ControlMessage::AudioConfig`).
     audio_enabled: bool,
+    /// Transitions produced under the engine lock and submitted to the audio lifecycle executor
+    /// only after the lock is released.
+    pending_audio_transitions: Vec<PendingAudioTransition>,
+    /// Optional background lifecycle executor attached by the peer session runtime.
+    audio_lifecycle: Option<AudioLifecycle>,
     /// Sequence number of the latest drained audio packet, reported in `MediaSyncClock`.
     last_audio_seq: u32,
     /// Probed host GPU capability profile used for encoder negotiation.
@@ -726,15 +755,33 @@ pub struct HostSessionEngine {
     ///
     /// A physical hotplug commits only after two consecutive complete observations agree, so
     /// a single transient omission cannot remove a live display.
-    pending_physical_topology: Option<DisplayTopology>,
+    pending_physical_topology: Option<PhysicalTopologyObservation>,
+    /// Old physical bindings quarantined on their first changed observation.
+    suspended_physical_displays: BTreeSet<u32>,
+    /// Virtual outputs removed by reconciliation that must never return through OS enumeration.
+    excluded_display_ids: BTreeSet<u32>,
+    /// IDs whose creation was initiated by this session, excluding pre-existing IDD outputs.
+    owned_virtual_display_ids: BTreeSet<u32>,
+    /// Single ordered FIFO for order-sensitive control messages waiting behind an earlier
+    /// deferred command. Entries keep global arrival order; `needs_capture` marks IDD/seamless
+    /// commands that require the capture guard. The queue is bounded: at most
+    /// MAX_DEFERRED_IDD_COMMANDS capture-needing entries, at most
+    /// MAX_DEFERRED_AUTHENTICATE_COMMANDS `Authenticate` entries and at most
+    /// MAX_DEFERRED_CONTROL_COMMANDS entries in total. Coalescible idempotent messages merge in
+    /// place; overflow fails closed instead of growing without bound while capture stays busy.
+    deferred_control: VecDeque<DeferredControlMessage>,
+    /// Last visible physical polling degradation warning, rate limited to one per five seconds.
+    last_physical_degradation_warning: Option<Instant>,
     /// Shared with the media pipeline so shards are recorded without the engine lock.
     retransmit_cache: Arc<Mutex<OutboundShardRetransmitCache>>,
     /// Display topology, IDD virtual monitors, privacy curtains and display-mode restore guard.
     virtual_display: VirtualDisplayController,
     /// Seamless RemoteApp scanner, launcher and window tracker.
     seamless: SeamlessAppController,
-    /// Audio capture backend (WASAPI loopback or silent synthetic capturer).
-    audio: Box<dyn AudioCaptureBackend>,
+    /// Audio capture backend shared with blocking-pool drain and lifecycle operations.
+    audio: Arc<Mutex<Box<dyn AudioCaptureBackend>>>,
+    /// Scope change deferred so WASAPI COM calls never run under the engine lock.
+    pending_audio_scope: Option<AudioCaptureScope>,
     /// Remote input injector.
     input: Win32InputInjector,
     /// Host power command handler.
@@ -759,12 +806,62 @@ unsafe impl Send for HostSessionEngine {}
 #[derive(Default)]
 struct MediaGate {
     epoch: AtomicU64,
+    /// Independent audio generation; changing video tracks must not restart audio.
+    audio_epoch: AtomicU64,
+    /// Backend generation whose enable/disable transition has completed on the lifecycle
+    /// executor. Draining is gated on this matching the current audio generation.
+    audio_applied_epoch: AtomicU64,
     direct_sends: tokio::sync::RwLock<()>,
+    /// Per-track dependency recovery requested by the egress task after logical-frame loss.
+    recovery_tracks: Mutex<BTreeSet<u16>>,
+    /// Reason the egress task ended because a critical reliable control message could not be
+    /// admitted after its bounded retry budget. Read by the control loop to end the host session.
+    egress_termination_reason: Mutex<Option<String>>,
 }
 
 impl MediaGate {
     fn current(&self) -> u64 {
         self.epoch.load(Ordering::Acquire)
+    }
+
+    fn current_audio_epoch(&self) -> u64 {
+        self.audio_epoch.load(Ordering::Acquire)
+    }
+
+    fn advance_audio_epoch(&self) -> u64 {
+        self.audio_epoch.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    fn audio_applied_epoch(&self) -> u64 {
+        self.audio_applied_epoch.load(Ordering::Acquire)
+    }
+
+    fn publish_audio_applied_epoch(&self, epoch: u64) {
+        self.audio_applied_epoch.fetch_max(epoch, Ordering::AcqRel);
+    }
+
+    /// Returns whether the audio backend has finished applying the current audio generation.
+    fn audio_is_ready(&self) -> bool {
+        self.audio_applied_epoch() == self.current_audio_epoch()
+    }
+
+    fn request_recovery(&self, track_id: u16) {
+        self.recovery_tracks.lock().insert(track_id);
+    }
+
+    fn take_recovery_request(&self, track_id: u16) -> bool {
+        self.recovery_tracks.lock().remove(&track_id)
+    }
+
+    fn record_egress_termination(&self, reason: String) {
+        let mut slot = self.egress_termination_reason.lock();
+        if slot.is_none() {
+            *slot = Some(reason);
+        }
+    }
+
+    fn egress_termination_reason(&self) -> Option<String> {
+        self.egress_termination_reason.lock().clone()
     }
 
     async fn send_if_current<T>(&self, epoch: u64, send: impl Future<Output = T>) -> Option<T> {
@@ -779,10 +876,180 @@ impl MediaGate {
         self.send_if_current(epoch, send).await
     }
 
+    async fn send_audio_direct<T>(
+        &self,
+        audio_epoch: u64,
+        send: impl Future<Output = T>,
+    ) -> Option<T> {
+        let _sending = self.direct_sends.read().await;
+        if self.current_audio_epoch() != audio_epoch {
+            return None;
+        }
+        Some(send.await)
+    }
+
     async fn wait_for_direct_sends(&self) {
         // No engine lock is held across network I/O. Old work waiting for this lock will
         // re-check its epoch after acquiring it, so only already-started sends can delay us.
         drop(self.direct_sends.write().await);
+    }
+}
+
+/// One audio enable/disable transition handed from the control loop to the background audio
+/// lifecycle executor.
+#[derive(Debug, Clone, Copy)]
+struct PendingAudioTransition {
+    epoch: u64,
+    enabled: bool,
+}
+
+/// Request serialized by the background audio lifecycle executor.
+enum AudioLifecycleRequest {
+    /// Apply one generation transition after fencing already-started direct sends.
+    SetEnabled {
+        epoch: u64,
+        enabled: bool,
+        audio: Arc<Mutex<Box<dyn AudioCaptureBackend>>>,
+    },
+    /// Reconfigure the capture source (for example seamless process-isolated audio).
+    ReconfigureScope {
+        scope: AudioCaptureScope,
+        audio: Arc<Mutex<Box<dyn AudioCaptureBackend>>>,
+    },
+    /// Completes when every earlier request has finished (used by tests and synchronous helpers).
+    #[cfg(test)]
+    Flush(tokio::sync::oneshot::Sender<()>),
+}
+
+/// Background serial executor for slow audio backend lifecycle calls.
+///
+/// The control loop only advances the audio generation and publishes the enabled flag; it never
+/// awaits WASAPI calls. Transitions preserve submission order and fence already-started sends
+/// before touching the backend, while the applied-generation marker keeps draining closed until
+/// the backend has fully applied the current generation.
+#[derive(Clone)]
+struct AudioLifecycle {
+    tx: tokio::sync::mpsc::UnboundedSender<AudioLifecycleRequest>,
+    task: Arc<tokio::task::JoinHandle<()>>,
+}
+
+impl AudioLifecycle {
+    fn spawn(media: Arc<MediaGate>) -> Self {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<AudioLifecycleRequest>();
+        let task = tokio::spawn(async move {
+            loop {
+                let Some(first) = rx.recv().await else {
+                    break;
+                };
+                let mut batch = vec![first];
+                while let Ok(next) = rx.try_recv() {
+                    batch.push(next);
+                }
+                // Adjacent scope updates only care about the newest requested scope; never merge
+                // or reorder enable transitions because mute/resume ordering is observable.
+                let mut requests: Vec<AudioLifecycleRequest> = Vec::with_capacity(batch.len());
+                for request in batch {
+                    match request {
+                        AudioLifecycleRequest::ReconfigureScope { scope, audio } => {
+                            if let Some(AudioLifecycleRequest::ReconfigureScope {
+                                scope: previous,
+                                ..
+                            }) = requests.last_mut()
+                            {
+                                *previous = scope;
+                            } else {
+                                requests.push(AudioLifecycleRequest::ReconfigureScope {
+                                    scope,
+                                    audio,
+                                });
+                            }
+                        }
+                        other => requests.push(other),
+                    }
+                }
+                for request in requests {
+                    match request {
+                        AudioLifecycleRequest::SetEnabled {
+                            epoch,
+                            enabled,
+                            audio,
+                        } => {
+                            // Wait for sends that already started in the previous generation.
+                            // New-generation sends are blocked by the applied-epoch gate until
+                            // the backend operation below finishes.
+                            media.wait_for_direct_sends().await;
+                            match tokio::task::spawn_blocking(move || {
+                                audio.lock().set_enabled(enabled)
+                            })
+                            .await
+                            {
+                                Ok(Ok(())) => {}
+                                Ok(Err(err)) => {
+                                    warn!(enabled, "audio lifecycle set_enabled failed: {err}");
+                                }
+                                Err(err) => {
+                                    warn!(enabled, "audio lifecycle task failed: {err}");
+                                }
+                            }
+                            media.publish_audio_applied_epoch(epoch);
+                        }
+                        AudioLifecycleRequest::ReconfigureScope { scope, audio } => {
+                            match tokio::task::spawn_blocking(move || {
+                                audio.lock().reconfigure_scope(scope)
+                            })
+                            .await
+                            {
+                                Ok(Ok(())) => {}
+                                Ok(Err(err)) => {
+                                    warn!(?scope, "audio lifecycle scope reconfiguration failed: {err}");
+                                }
+                                Err(err) => {
+                                    warn!(?scope, "audio lifecycle scope task failed: {err}");
+                                }
+                            }
+                        }
+                        #[cfg(test)]
+                        AudioLifecycleRequest::Flush(done) => {
+                            let _ = done.send(());
+                        }
+                    }
+                }
+            }
+        });
+        Self {
+            tx,
+            task: Arc::new(task),
+        }
+    }
+
+    fn request_transition(
+        &self,
+        epoch: u64,
+        enabled: bool,
+        audio: Arc<Mutex<Box<dyn AudioCaptureBackend>>>,
+    ) {
+        let _ = self.tx.send(AudioLifecycleRequest::SetEnabled {
+            epoch,
+            enabled,
+            audio,
+        });
+    }
+
+    fn request_scope(&self, scope: AudioCaptureScope, audio: Arc<Mutex<Box<dyn AudioCaptureBackend>>>) {
+        let _ = self.tx.send(AudioLifecycleRequest::ReconfigureScope { scope, audio });
+    }
+
+    #[cfg(test)]
+    fn flush_future(&self) -> impl Future<Output = ()> + Send + 'static {
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let _ = self.tx.send(AudioLifecycleRequest::Flush(done_tx));
+        async move {
+            let _ = done_rx.await;
+        }
+    }
+
+    fn abort(&self) {
+        self.task.abort();
     }
 }
 
@@ -823,13 +1090,43 @@ const PHYSICAL_TOPOLOGY_POLL_INTERVAL: Duration = Duration::from_millis(500);
 /// keep flowing; an in-flight guard prevents timed-out blocking tasks from piling up.
 const PHYSICAL_TOPOLOGY_POLL_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Maximum time the control path waits for one off-lock IDD topology refresh attempt.
+///
+/// A hung driver or COM deadlock is treated as one failed refresh attempt; the bounded retry
+/// budget and ownership-failure path still run, so applied commands are never lost or replayed.
+/// Residual risk: an abandoned timed-out refresh task may keep holding the capture guard for as
+/// long as the driver call blocks, stalling video while the control loop stays alive. This is
+/// the same class of residual as a timed-out physical enumeration holding its in-flight guard;
+/// the capture lock architecture is intentionally unchanged in this round.
+///
+/// Documented retry budget for one IDD command: 5 * 400 ms attempt timeouts + 4 * 50 ms retry
+/// sleeps + 49 * 5 ms validation-lock sleeps = 2.445 s.
+///
+/// This is not a hard wall-clock ceiling for the whole command: the final topology read-back and
+/// per-target capture binding confirmations are not wrapped in `timeout`, so a blocking driver
+/// call there can push actual elapsed time past this value.
+const IDD_REFRESH_ATTEMPT_TIMEOUT: Duration = Duration::from_millis(400);
+/// Maximum off-lock OS topology refresh attempts for one IDD command.
+const IDD_REFRESH_MAX_ATTEMPTS: u32 = 5;
+/// Delay between failed IDD topology refresh attempts.
+const IDD_REFRESH_RETRY_SLEEP: Duration = Duration::from_millis(50);
+/// Maximum non-blocking capture-lock validation attempts for one refreshed IDD topology.
+const IDD_VALIDATION_MAX_ATTEMPTS: u32 = 50;
+/// Delay between non-blocking capture-lock validation attempts.
+const IDD_VALIDATION_RETRY_SLEEP: Duration = Duration::from_millis(5);
+/// Documented retry budget (attempt timeouts, retry sleeps and validation-lock waits) for one IDD
+/// command; keep in sync with the comment above. Final read-back and binding confirmation are not
+/// included.
+#[cfg(test)]
+const IDD_REFRESH_WORST_CASE: Duration = Duration::from_millis(2445);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ClientCodecNegotiationState {
     /// No bound peer has authenticated; constructor-time encoder validation is still permitted.
     Inactive,
     /// Authenticated, but neither capability variant has arrived.
     WaitingForCapabilities { deadline: Instant },
-    /// Legacy capabilities are applied; V2 must arrive before this one-shot bounded grace expires.
+    /// Legacy capabilities are recorded; V2 must arrive before this one-shot bounded grace expires.
     WaitingForV2 { deadline: Instant },
     /// Initial negotiation settled; later capability messages use normal renegotiation.
     Ready,
@@ -845,6 +1142,30 @@ fn host_advertises_client_codec_caps_v2() -> bool {
 /// configuration falls outside the intersection of client-declared decoder capabilities and
 /// host encoder capabilities.
 ///
+/// Returns an explicit rejection when an explicit HEVC configuration needs host HEVC 4:2:0
+/// encode support (Dual-NV12 or single-stream 4:2:0) that the NVENC driver did not confirm.
+///
+/// `supports_hevc_420` is a driver-confirmed capability bit and is never inferred from the
+/// adapter name, so a host without it must reject the configuration instead of rebuilding its
+/// encoder. Native HEVC 4:4:4 is governed by the separate `supports_hevc_444` checks.
+fn hevc_420_host_capability_rejection_reason(
+    track_id: u16,
+    track: &VideoTrackConfig,
+    host_gpu: &GpuCapabilityProfile,
+) -> Option<String> {
+    if track.codec != VideoCodec::Hevc || host_gpu.supports_hevc_420 {
+        return None;
+    }
+    let chroma_name = match track.chroma {
+        ChromaFormat::Yuv444DualNv12 => "Dual-NV12",
+        ChromaFormat::Yuv420 => "4:2:0",
+        _ => return None,
+    };
+    Some(format!(
+        "video track {track_id} explicit configuration requests HEVC {chroma_name} but the host GPU does not support HEVC 4:2:0 encoding"
+    ))
+}
+
 /// The check mirrors `NvencSessionConfig::negotiate` for codec, chroma, the Dual-NV12
 /// reconstruction shader and bit depth. Legacy clients that only sent
 /// `ClientCodecCapabilities` keep the historical compatibility rules (H.264 4:2:0 and H.264
@@ -889,7 +1210,7 @@ fn explicit_video_track_config_rejection_reason(
                 }
                 let host_supports_codec =
                     if track.quality_mode == EncodeQualityMode::HardwareLossless {
-                        host_gpu.supports_hevc_lossless
+                        host_gpu.supports_hevc_lossless && host_gpu.supports_hevc_444
                     } else {
                         host_gpu.supports_hevc_444
                     };
@@ -933,6 +1254,11 @@ fn explicit_video_track_config_rejection_reason(
                     }
                 }
                 VideoCodec::Hevc => {
+                    if !host_gpu.supports_hevc_420 {
+                        return Some(format!(
+                            "video track {track_id} explicit configuration requests HEVC Dual-NV12 but the host GPU does not support HEVC 4:2:0 encoding"
+                        ));
+                    }
                     let client_allows = client.supports_420.is_some_and(|caps| caps.hevc);
                     if !client_allows {
                         return Some(format!(
@@ -965,6 +1291,11 @@ fn explicit_video_track_config_rejection_reason(
                 }
             }
             VideoCodec::Hevc => {
+                if !host_gpu.supports_hevc_420 {
+                    return Some(format!(
+                        "video track {track_id} explicit configuration requests HEVC 4:2:0 but the host GPU does not support HEVC 4:2:0 encoding"
+                    ));
+                }
                 let client_allows = match client.supports_420 {
                     Some(caps) => caps.hevc,
                     None => client.supports_hevc_444_hw,
@@ -999,6 +1330,134 @@ fn explicit_video_track_config_rejection_reason(
         }
     }
     None
+}
+
+/// Marks excluded mapping outputs as failed so a ghost never reaches the client as applied.
+fn sanitize_display_mapping_report(
+    report: &mut DisplayMappingReport,
+    excluded_display_ids: &BTreeSet<u32>,
+) {
+    for entry in &mut report.entries {
+        let excluded = entry.applied.as_ref().is_some_and(|display| {
+            excluded_display_ids.contains(&display.display_id)
+        });
+        if excluded {
+            entry.applied = None;
+            entry.status = DisplayMappingStatus::Failed;
+            entry.detail.push_str("; excluded removed host output");
+        }
+    }
+}
+
+/// Positive controller/OS evidence for IDD ownership transitions after one command.
+///
+/// `virtual_display.topology()` is the advertised, capture-validated view and is never enough
+/// by itself to prove controller removal. An owned output is tombstoned only on positive
+/// evidence:
+/// 1. the command explicitly requested `RemoveMonitor` for it, the controller reports the
+///    output absent and the controller released session ownership (a confirmed remove rather
+///    than an unconfirmed `RemovalPending` transition);
+/// 2. the command created it and it disappeared from the controller topology during
+///    revalidation (reclaimed by `remove_unusable_created_display`);
+/// 3. it was present in the controller topology before the command (or remained session-owned
+///    while hidden from the advertised validated view) and is absent from both the controller
+///    topology after the command and a complete (`complete == true`) OS snapshot.
+///
+/// Every other disappearance from the validated view (temporary capture binding failure,
+/// incomplete OS snapshot, failed refresh) keeps ownership and only withholds the output from
+/// advertising; it may be bound and advertised again later.
+#[derive(Clone, Default)]
+struct IddRemovalEvidence {
+    /// Controller virtual IDs after the command and revalidation, snapshotted before the
+    /// advertised validated view replaces controller state.
+    controller_virtual_ids_after: BTreeSet<u32>,
+    /// Session-owned controller IDs after the command and revalidation. Evidence 1 requires the
+    /// controller to have released ownership (confirmed remove); an unconfirmed remove keeps the
+    /// ID as `RemovalPending` and must not tombstone immediately.
+    controller_owned_ids_after: BTreeSet<u32>,
+    /// Display IDs present in a complete OS observation snapshot (`complete == true`);
+    /// `None` when the snapshot was incomplete, failed or not taken.
+    complete_observed_display_ids: Option<BTreeSet<u32>>,
+}
+
+/// One deferred order-sensitive control message paired with its observed peer source.
+#[derive(Clone)]
+struct DeferredControlMessage {
+    message: ControlMessage,
+    auth_peer_source: AuthPeerSource,
+    /// Whether executing this message needs the capture guard (`VirtualDisplay` or
+    /// `SeamlessCommand`). The drain only advances a capture-needing head while capture is free.
+    needs_capture: bool,
+}
+
+/// Coalescing key for deferred idempotent control messages.
+///
+/// Messages sharing a key supersede each other before they can run, so the queue keeps only the
+/// newest content and source at the position of the first queued occurrence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DeferredControlKey {
+    VideoTrack(u16),
+    AudioConfig,
+    SwitchViewMode,
+    ClientCodecCapabilities,
+    ClientCodecCapabilitiesV2,
+}
+
+/// Applies session IDD ownership and ghost-tombstone transitions after one controller command.
+///
+/// A tombstone requires both session ownership and positive controller/OS removal evidence, so
+/// a pre-existing IDD output or an OS-enumerated ghost can never be excluded merely because it
+/// is missing from a mapping request or from the capture-filtered validated topology. A
+/// controller-confirmed creation of an ID is legitimate reappearance: it records ownership and
+/// clears any stale tombstone for that ID.
+fn apply_idd_ownership_transitions(
+    virtual_ids_before: &BTreeSet<u32>,
+    evidence: &IddRemovalEvidence,
+    controller_created_ids: &[u32],
+    requested_removal: Option<u32>,
+    owned_virtual_display_ids: &mut BTreeSet<u32>,
+    excluded_display_ids: &mut BTreeSet<u32>,
+) {
+    for display_id in controller_created_ids {
+        owned_virtual_display_ids.insert(*display_id);
+        excluded_display_ids.remove(display_id);
+    }
+    // Evidence 2: a controller-confirmed create reclaimed by revalidation is absent from the
+    // controller topology even though it was never present before the command.
+    for display_id in controller_created_ids {
+        if owned_virtual_display_ids.contains(display_id)
+            && !evidence.controller_virtual_ids_after.contains(display_id)
+        {
+            excluded_display_ids.insert(*display_id);
+        }
+    }
+    // Evidence 1: an explicit RemoveMonitor whose controller command succeeded, released
+    // controller ownership and left the output absent from the controller topology. An
+    // unconfirmed remove stays `RemovalPending` (still controller-owned) and must not tombstone.
+    if let Some(display_id) = requested_removal.filter(|display_id| {
+        owned_virtual_display_ids.contains(display_id)
+            && !evidence.controller_virtual_ids_after.contains(display_id)
+            && !evidence.controller_owned_ids_after.contains(display_id)
+    }) {
+        excluded_display_ids.insert(display_id);
+    }
+    // Evidence 3: present in the controller topology before the command (or still session-owned
+    // while hidden from the advertised validated view), absent from the controller topology after
+    // it, and confirmed absent by a complete OS observation snapshot.
+    if let Some(complete_display_ids) = &evidence.complete_observed_display_ids {
+        let candidates: BTreeSet<u32> = virtual_ids_before
+            .union(&*owned_virtual_display_ids)
+            .copied()
+            .collect();
+        for display_id in &candidates {
+            if owned_virtual_display_ids.contains(display_id)
+                && !evidence.controller_virtual_ids_after.contains(display_id)
+                && !complete_display_ids.contains(display_id)
+            {
+                excluded_display_ids.insert(*display_id);
+            }
+        }
+    }
 }
 
 /// Fields that identify one physical display hotplug state.
@@ -1116,7 +1575,7 @@ async fn refresh_physical_topology_off_lock(
     capture: Arc<Mutex<Box<dyn FrameCaptureBackend>>>,
     in_flight: Arc<AtomicBool>,
     timeout: Duration,
-) -> Result<PhysicalTopologyRefresh, CaptureError> {
+) -> Result<PhysicalTopologyObservation, CaptureError> {
     if in_flight.swap(true, Ordering::AcqRel) {
         return Err(CaptureError::Platform(
             "a previous physical display topology poll is still running".into(),
@@ -1130,7 +1589,7 @@ async fn refresh_physical_topology_off_lock(
     }
     let guard = InFlightGuard(in_flight);
     let mut task = tokio::task::spawn_blocking(move || {
-        let result = capture.lock().refresh_physical_display_topology();
+        let result = capture.lock().observe_physical_display_topology();
         drop(guard);
         result
     });
@@ -1144,6 +1603,950 @@ async fn refresh_physical_topology_off_lock(
             timeout.as_millis()
         ))),
     }
+}
+
+/// Maximum deferred IDD controller commands kept in the single deferred queue while capture
+/// enumeration is busy. Exceeding it fails closed.
+const MAX_DEFERRED_IDD_COMMANDS: usize = 8;
+
+/// Maximum deferred `Authenticate` commands kept behind earlier deferred control work.
+const MAX_DEFERRED_AUTHENTICATE_COMMANDS: usize = 4;
+
+/// Defensive total cap for the single deferred order-sensitive queue. A burst of non-coalescible
+/// traffic that reaches it fails closed instead of growing without bound while capture is busy.
+const MAX_DEFERRED_CONTROL_COMMANDS: usize = 1024;
+
+/// Returns whether a control message must stay ordered behind deferred IDD commands.
+///
+/// These messages either mutate the controller/view state, publish that state back to the
+/// client (Authenticate returns AuthResult.topology), commit audio scope changes (AudioConfig
+/// follows a view switch's SystemGlobal scope), or renegotiate the track layout
+/// (ConfigureVideoTrack and codec capability feedback). VideoFeedback variants that only
+/// retransmit or repair the current stream (NACK variants, RequestKeyframe,
+/// InvalidateReferenceFrame) deliberately stay immediate: deferring them behind IDD retries
+/// would delay recovery and they are epoch/track scoped, so a stale target is harmless.
+fn is_order_sensitive_control_message(message: &ControlMessage) -> bool {
+    matches!(
+        message,
+        ControlMessage::Authenticate { .. }
+            | ControlMessage::VirtualDisplay(_)
+            | ControlMessage::SeamlessCommand(_)
+            | ControlMessage::SwitchViewMode(_)
+            | ControlMessage::AudioConfig { .. }
+            | ControlMessage::ConfigureVideoTrack(_)
+            | ControlMessage::VideoFeedback(
+                VideoFeedback::ClientCodecCapabilities { .. }
+                    | VideoFeedback::ClientCodecCapabilitiesV2 { .. }
+            )
+    )
+}
+
+/// Returns whether an order-sensitive message is an IDD controller command that needs the
+/// capture guard. Such entries count against MAX_DEFERRED_IDD_COMMANDS in the single queue.
+fn is_idd_control_message(message: &ControlMessage) -> bool {
+    matches!(
+        message,
+        ControlMessage::VirtualDisplay(_) | ControlMessage::SeamlessCommand(_)
+    )
+}
+
+/// Returns the state-replacement key for coalescible deferred control messages.
+///
+/// Only messages whose newest instance fully supersedes earlier ones are coalesced: per-track
+/// explicit configuration, audio configuration, view mode switches and codec capability
+/// feedback. Controller commands, seamless commands and `Authenticate` are never coalesced.
+fn deferred_control_coalesce_key(message: &ControlMessage) -> Option<DeferredControlKey> {
+    match message {
+        ControlMessage::ConfigureVideoTrack(config) => {
+            Some(DeferredControlKey::VideoTrack(config.track_id))
+        }
+        ControlMessage::AudioConfig { .. } => Some(DeferredControlKey::AudioConfig),
+        ControlMessage::SwitchViewMode(_) => Some(DeferredControlKey::SwitchViewMode),
+        ControlMessage::VideoFeedback(VideoFeedback::ClientCodecCapabilities { .. }) => {
+            Some(DeferredControlKey::ClientCodecCapabilities)
+        }
+        ControlMessage::VideoFeedback(VideoFeedback::ClientCodecCapabilitiesV2 { .. }) => {
+            Some(DeferredControlKey::ClientCodecCapabilitiesV2)
+        }
+        _ => None,
+    }
+}
+
+/// Virtual IDD outputs present in one controller topology snapshot.
+fn idd_virtual_ids(topology: &DisplayTopology) -> BTreeSet<u32> {
+    topology
+        .displays
+        .iter()
+        .filter(|display| display.is_virtual_idd)
+        .map(|display| display.display_id)
+        .collect()
+}
+
+/// Returns whether a virtual-display command can change IDD outputs and needs an OS refresh.
+fn virtual_display_changes_idd_outputs(cmd: &VirtualDisplayCommand) -> bool {
+    matches!(
+        cmd,
+        VirtualDisplayCommand::CreateMonitor { .. }
+            | VirtualDisplayCommand::ResizeMonitor { .. }
+            | VirtualDisplayCommand::RemoveMonitor { .. }
+            | VirtualDisplayCommand::MatchClientDisplays { .. }
+            | VirtualDisplayCommand::ReconcileClientDisplays { .. }
+    )
+}
+
+/// Controller-side IDD identities captured immediately after one command.
+#[derive(Clone, Default)]
+struct IddControllerIds {
+    controller_virtual_ids: BTreeSet<u32>,
+    controller_created_ids: Vec<u32>,
+    /// Session-owned controller IDs (including hidden and `RemovalPending` outputs).
+    controller_owned_ids: BTreeSet<u32>,
+}
+
+impl IddControllerIds {
+    /// Snapshots IDs currently present in the controller topology, plus IDs the controller
+    /// produced during this command, and the controller's session-owned IDs. Only
+    /// controller-confirmed creations establish ownership; OS re-enumeration ghosts never enter
+    /// this set.
+    fn snapshot(
+        virtual_display: &VirtualDisplayController,
+        virtual_ids_before: &BTreeSet<u32>,
+        topology: &DisplayTopology,
+        changes_idd_outputs: bool,
+    ) -> Self {
+        let controller_virtual_ids = idd_virtual_ids(topology);
+        let controller_created_ids = if changes_idd_outputs {
+            controller_virtual_ids
+                .iter()
+                .filter(|display_id| !virtual_ids_before.contains(display_id))
+                .copied()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let controller_owned_ids = virtual_display.session_owned_display_ids();
+        Self {
+            controller_virtual_ids,
+            controller_created_ids,
+            controller_owned_ids,
+        }
+    }
+}
+
+/// How an IDD-producing command completes after controller state has been captured.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum IddCompletion {
+    VirtualDisplay,
+    SeamlessSandbox,
+}
+
+/// Controller and request context for one IDD-producing command.
+#[derive(Clone)]
+struct IddCommandContext {
+    virtual_ids_before: BTreeSet<u32>,
+    changes_idd_outputs: bool,
+    requested_removal: Option<u32>,
+    requested_resize: Option<u32>,
+    reconcile_request: Option<(u64, Vec<prismadesk_proto::ClientMonitorSpec>)>,
+    is_privacy_cmd: bool,
+    completion: IddCompletion,
+}
+
+impl IddCommandContext {
+    fn for_virtual_display(cmd: &VirtualDisplayCommand, virtual_ids_before: BTreeSet<u32>) -> Self {
+        let reconcile_request = match cmd {
+            VirtualDisplayCommand::ReconcileClientDisplays {
+                request_id,
+                displays,
+                ..
+            } => Some((*request_id, displays.clone())),
+            _ => None,
+        };
+        let requested_removal = match cmd {
+            VirtualDisplayCommand::RemoveMonitor { display_id } => Some(*display_id),
+            _ => None,
+        };
+        let requested_resize = match cmd {
+            VirtualDisplayCommand::ResizeMonitor { display_id, .. } => Some(*display_id),
+            _ => None,
+        };
+        let is_privacy_cmd = matches!(
+            cmd,
+            VirtualDisplayCommand::SetPrivacyMode { .. }
+                | VirtualDisplayCommand::SetPrivacyBlankPhysicalMonitors { .. }
+        );
+        Self {
+            changes_idd_outputs: virtual_display_changes_idd_outputs(cmd),
+            virtual_ids_before,
+            requested_removal,
+            requested_resize,
+            reconcile_request,
+            is_privacy_cmd,
+            completion: IddCompletion::VirtualDisplay,
+        }
+    }
+
+    fn for_seamless_sandbox(virtual_ids_before: BTreeSet<u32>) -> Self {
+        Self {
+            virtual_ids_before,
+            changes_idd_outputs: true,
+            requested_removal: None,
+            requested_resize: None,
+            reconcile_request: None,
+            is_privacy_cmd: false,
+            completion: IddCompletion::SeamlessSandbox,
+        }
+    }
+}
+
+/// Result of applying one controller command without touching capture.
+struct IddControllerUpdate {
+    updated: DisplayTopology,
+    controller: IddControllerIds,
+}
+
+/// Pending IDD-producing command whose OS refresh and capture validation run off-lock.
+struct PendingIddCommand {
+    context: IddCommandContext,
+    controller: IddControllerIds,
+    identities: Vec<IddOsIdentity>,
+    provisional: DisplayTopology,
+    prelude_actions: Vec<SessionOutboundAction>,
+}
+
+/// Outcome of applying one control message while holding a short engine lock.
+enum ControlStep {
+    Done(Vec<SessionOutboundAction>),
+    PendingIdd(PendingIddCommand),
+}
+
+/// Successful synchronous OS refresh plus its controller removal evidence.
+struct RefreshedIddTopology {
+    updated: DisplayTopology,
+    evidence: IddRemovalEvidence,
+}
+
+/// Why the synchronous IDD refresh/validation path could not commit a topology.
+enum IddRefreshError {
+    RefreshFailed {
+        detail: String,
+        evidence: IddRemovalEvidence,
+    },
+    ValidationFailed {
+        error: crate::virtual_display::VirtualDisplayError,
+        evidence: IddRemovalEvidence,
+    },
+}
+
+/// Outcome of applying one IDD-touching virtual-display command synchronously.
+struct IddPreparedUpdate {
+    /// Final topology after optional OS re-enumeration and capture validation.
+    updated: DisplayTopology,
+    controller: IddControllerIds,
+    evidence: IddRemovalEvidence,
+}
+
+/// Why an IDD command could not produce a committed topology.
+enum IddPrepareError {
+    /// Controller-level command failure before controller state changed.
+    Virtual(crate::virtual_display::VirtualDisplayError),
+    /// Real OS re-enumeration did not yield a stable topology.
+    RefreshFailed {
+        detail: String,
+        controller: IddControllerIds,
+        evidence: IddRemovalEvidence,
+    },
+    /// Capture target or mapping validation failed after controller state changed.
+    ValidationFailed {
+        error: crate::virtual_display::VirtualDisplayError,
+        controller: IddControllerIds,
+        evidence: IddRemovalEvidence,
+    },
+}
+
+/// Applies one controller command and snapshots the controller IDs it produced.
+fn apply_idd_controller_command(
+    virtual_display: &mut VirtualDisplayController,
+    cmd: VirtualDisplayCommand,
+    context: &IddCommandContext,
+) -> Result<IddControllerUpdate, crate::virtual_display::VirtualDisplayError> {
+    let updated = virtual_display.apply_command(cmd)?;
+    let controller = IddControllerIds::snapshot(
+        virtual_display,
+        &context.virtual_ids_before,
+        &updated,
+        context.changes_idd_outputs,
+    );
+    Ok(IddControllerUpdate {
+        updated,
+        controller,
+    })
+}
+
+/// One refresh/revalidation pass plus the controller removal evidence captured before the
+/// advertised validated view replaces controller state.
+struct RefreshedIddUpdate {
+    /// Advertised validated topology on success, or the validation error.
+    result: Result<DisplayTopology, crate::virtual_display::VirtualDisplayError>,
+    /// Positive controller/OS evidence for tombstone transitions.
+    evidence: IddRemovalEvidence,
+}
+
+/// Copies the non-OS flags that enumeration cannot report from `provisional` into `actual`:
+/// privacy blanking and which virtual outputs are Seamless sandbox displays.
+fn carry_forward_non_os_display_flags(actual: &mut DisplayTopology, provisional: &DisplayTopology) {
+    actual.privacy_blank_screen = provisional.privacy_blank_screen;
+    for display in &mut actual.displays {
+        if provisional.displays.iter().any(|previous| {
+            previous.display_id == display.display_id && previous.is_seamless_sandbox
+        }) {
+            display.is_seamless_sandbox = true;
+        }
+    }
+}
+
+/// Returns whether two already-normalized snapshots describe the same public OS display
+/// generation: identical `DisplayDescriptor` values (display IDs, names, adapter names, virtual
+/// flags, geometry, mode and layout).
+///
+/// Only the public descriptor is compared; it carries no adapter LUID, monitor path, ContainerId
+/// or OS target ID. Identity changes confined to those private fields are not detected here and
+/// rely on the per-target capture binding checks.
+fn same_display_generation(left: &DisplayTopology, right: &DisplayTopology) -> bool {
+    if left.displays.len() != right.displays.len() {
+        return false;
+    }
+    let mut left_displays: Vec<&DisplayDescriptor> = left.displays.iter().collect();
+    let mut right_displays: Vec<&DisplayDescriptor> = right.displays.iter().collect();
+    left_displays.sort_by_key(|display| display.display_id);
+    right_displays.sort_by_key(|display| display.display_id);
+    left_displays == right_displays
+}
+
+/// Final same-generation read-back barrier run after the per-target capture rebindings and
+/// before any refreshed topology is committed.
+///
+/// Re-enumerates the OS once and rejects the commit when the snapshot no longer matches the
+/// refreshed generation (or when a snapshot that claimed completeness read back incomplete).
+/// Then confirms each target whose rebinding succeeded by re-issuing `reconfigure_target`.
+///
+/// That confirmation only proves each target was still bindable when its own check ran. The
+/// checks are sequential and each real `reconfigure_target` re-enumerates and prunes existing
+/// bindings against the latest identities, so a target confirmed earlier can lose its binding
+/// while a later target is confirmed. This loop does not prove that every target remains
+/// simultaneously bound once the loop finishes; that guarantee requires batched binding over an
+/// immutable identity snapshot in the capture backend.
+fn verify_refreshed_idd_capture_generation(
+    capture: &mut dyn FrameCaptureBackend,
+    provisional: &DisplayTopology,
+    actual: &DisplayTopology,
+    validated: &DisplayTopology,
+    os_complete: bool,
+    identities: &[IddOsIdentity],
+    capture_confirmed_ids: &BTreeSet<u32>,
+) -> Result<(), crate::virtual_display::VirtualDisplayError> {
+    let final_refresh = capture
+        .refresh_display_topology_with_idd_identities_complete(identities)
+        .map_err(|err| {
+            crate::virtual_display::VirtualDisplayError::DriverIo(format!(
+                "final IDD topology read-back failed before commit: {err}"
+            ))
+        })?;
+    let mut final_topology = final_refresh.topology;
+    carry_forward_non_os_display_flags(&mut final_topology, provisional);
+    if !same_display_generation(actual, &final_topology) {
+        return Err(crate::virtual_display::VirtualDisplayError::DriverIo(
+            "OS display topology changed while validating the refreshed IDD generation".into(),
+        ));
+    }
+    if os_complete && !final_refresh.complete {
+        return Err(crate::virtual_display::VirtualDisplayError::DriverIo(
+            "final IDD topology read-back was incomplete before commit".into(),
+        ));
+    }
+    for display in &validated.displays {
+        if !capture_confirmed_ids.contains(&display.display_id) {
+            continue;
+        }
+        capture
+            .reconfigure_target(CaptureTarget::DesktopDisplay {
+                display_id: display.display_id,
+            })
+            .map_err(|err| {
+                crate::virtual_display::VirtualDisplayError::DriverIo(format!(
+                    "capture binding for display {} disappeared after IDD rebinding: {err}",
+                    display.display_id
+                ))
+            })?;
+    }
+    Ok(())
+}
+
+/// Carries forward non-OS flags and validates capture targets for one refreshed topology.
+///
+/// The controller topology is snapshotted after revalidation and before
+/// `commit_display_topology_with_observed_and_completeness` replaces it with the advertised
+/// validated view; that snapshot is controller removal evidence, while the capture-filtered
+/// validated view is only used for advertising, tracks and reports. A validated view is committed
+/// only after the same-generation read-back and binding confirmation succeed, and the committed
+/// controller topology is returned so input mapping, tracks and broadcasts can never diverge
+/// from it. The commit receives `os_complete`, so an incomplete OS snapshot never releases
+/// `RemovalPending` ownership, driver identities or pending cleanup on unproven absence.
+fn complete_refreshed_idd_update(
+    virtual_display: &mut VirtualDisplayController,
+    capture: &mut dyn FrameCaptureBackend,
+    provisional: &DisplayTopology,
+    mut actual: DisplayTopology,
+    os_complete: bool,
+    identities: &[IddOsIdentity],
+) -> RefreshedIddUpdate {
+    carry_forward_non_os_display_flags(&mut actual, provisional);
+    let complete_observed_display_ids = os_complete.then(|| {
+        actual
+            .displays
+            .iter()
+            .map(|display| display.display_id)
+            .collect::<BTreeSet<u32>>()
+    });
+    // Replace provisional descriptors in the pending report with the actual OS generation
+    // before committing it for input and tracks. Reuse the same guard for target validation and
+    // remember every target whose rebinding succeeded for the final binding verification.
+    let mut capture_confirmed_ids = BTreeSet::new();
+    let validation = virtual_display
+        .try_revalidate_pending_display_mapping_with_capture(&actual, |display_id| {
+            let result = capture
+                .reconfigure_target(CaptureTarget::DesktopDisplay { display_id })
+                .map_err(|err| err.to_string());
+            if result.is_ok() {
+                capture_confirmed_ids.insert(display_id);
+            }
+            result
+        });
+    // Snapshot the controller topology after revalidation (reclaimed created outputs are
+    // already gone) and before the commit overwrites it with the advertised validated view.
+    let controller_virtual_ids_after = idd_virtual_ids(virtual_display.topology());
+    let controller_owned_ids_after = virtual_display.session_owned_display_ids();
+    let mut evidence = IddRemovalEvidence {
+        controller_virtual_ids_after,
+        controller_owned_ids_after,
+        complete_observed_display_ids,
+    };
+    let result = match validation {
+        Ok(validated) => match verify_refreshed_idd_capture_generation(
+            capture,
+            provisional,
+            &actual,
+            &validated,
+            os_complete,
+            identities,
+            &capture_confirmed_ids,
+        ) {
+            Ok(()) => {
+                virtual_display.commit_display_topology_with_observed_and_completeness(
+                    &actual,
+                    validated.clone(),
+                    os_complete,
+                );
+                Ok(virtual_display.topology().clone())
+            }
+            Err(error) => {
+                // A stale generation or lost binding is not removal evidence.
+                evidence.complete_observed_display_ids = None;
+                Err(error)
+            }
+        },
+        Err(error) => Err(error),
+    };
+    RefreshedIddUpdate { result, evidence }
+}
+
+/// Synchronously refreshes the OS topology and validates capture targets, used by direct engine
+/// API calls and tests. Production control traffic uses the asynchronous off-lock path instead.
+fn refresh_provisional_idd_topology(
+    virtual_display: &mut VirtualDisplayController,
+    capture: &mut dyn FrameCaptureBackend,
+    provisional: DisplayTopology,
+    identities: &[IddOsIdentity],
+) -> Result<RefreshedIddTopology, IddRefreshError> {
+    let mut refreshed = None;
+    let mut last_error = String::new();
+    // IDD arrival and mode changes are asynchronous in the OS: retry briefly until the
+    // topology stabilizes, within the same bounded retry budget as the asynchronous path.
+    for attempt in 0..IDD_REFRESH_MAX_ATTEMPTS {
+        match capture.refresh_display_topology_with_idd_identities_complete(identities) {
+            Ok(refresh) => {
+                let actual = refresh.topology;
+                let outputs_present = virtual_display
+                    .pending_display_mapping_outputs_present(&actual)
+                    && virtual_display.idd_output_ids_match_actual(&actual);
+                refreshed = Some((actual, refresh.complete));
+                if outputs_present {
+                    break;
+                }
+                // Keep the latest real snapshot and retry until every applied output appears, so
+                // only missing screens degrade.
+                last_error =
+                    "one or more requested outputs have not appeared in the OS topology".to_string();
+                if attempt + 1 < IDD_REFRESH_MAX_ATTEMPTS {
+                    std::thread::sleep(IDD_REFRESH_RETRY_SLEEP);
+                }
+            }
+            Err(err) => {
+                // Only a snapshot from the final successful enumeration may be committed: a
+                // later failure clears any earlier result so the command takes the refresh
+                // failure path instead of committing a stale generation.
+                refreshed = None;
+                last_error = err.to_string();
+                if attempt + 1 < IDD_REFRESH_MAX_ATTEMPTS {
+                    std::thread::sleep(IDD_REFRESH_RETRY_SLEEP);
+                }
+            }
+        }
+    }
+    let Some((actual, os_complete)) = refreshed else {
+        let _ = virtual_display.take_display_mapping_report();
+        // Any IDD command entering a failure finish first attempts one no-output
+        // revalidation/reclaim, including reconciliation requests. Unreported created outputs
+        // are reclaimed immediately; reconciliation-created outputs stay in the controller
+        // topology, remain owned and are never tombstoned without positive removal evidence.
+        let revalidation = virtual_display
+            .try_revalidate_pending_display_mapping_with_capture(
+                &DisplayTopology {
+                    displays: Vec::new(),
+                    privacy_blank_screen: false,
+                },
+                |_| Ok(()),
+            );
+        let evidence = IddRemovalEvidence {
+            controller_virtual_ids_after: idd_virtual_ids(virtual_display.topology()),
+            controller_owned_ids_after: virtual_display.session_owned_display_ids(),
+            complete_observed_display_ids: None,
+        };
+        return match revalidation {
+            Ok(_) => Err(IddRefreshError::RefreshFailed {
+                detail: last_error,
+                evidence,
+            }),
+            Err(error) => Err(IddRefreshError::ValidationFailed { error, evidence }),
+        };
+    };
+    let refreshed = complete_refreshed_idd_update(
+        virtual_display,
+        capture,
+        &provisional,
+        actual,
+        os_complete,
+        identities,
+    );
+    match refreshed.result {
+        Ok(updated) => Ok(RefreshedIddTopology {
+            updated,
+            evidence: refreshed.evidence,
+        }),
+        Err(error) => Err(IddRefreshError::ValidationFailed {
+            error,
+            evidence: refreshed.evidence,
+        }),
+    }
+}
+
+/// Applies one virtual-display command and, when a real capture guard is supplied, performs the
+/// OS topology re-read and target reconfiguration through that same non-blocking guard.
+///
+/// Only the controller and capture backend are borrowed so the guard can be released before the
+/// caller mutates engine tracks, privacy state or mapping ownership.
+fn prepare_idd_update(
+    virtual_display: &mut VirtualDisplayController,
+    mut capture: Option<&mut dyn FrameCaptureBackend>,
+    cmd: VirtualDisplayCommand,
+    context: &IddCommandContext,
+) -> Result<IddPreparedUpdate, IddPrepareError> {
+    let update = apply_idd_controller_command(virtual_display, cmd, context)
+        .map_err(IddPrepareError::Virtual)?;
+    // A real capture backend must re-read the OS topology after IDD changes; the synthetic
+    // backend has no OS outputs to refresh and keeps the descriptors from apply_command.
+    if let Some(capture) = capture.as_deref_mut() {
+        let identities = virtual_display.idd_os_identity_snapshot();
+        let refreshed = match refresh_provisional_idd_topology(
+            virtual_display,
+            capture,
+            update.updated,
+            &identities,
+        ) {
+            Ok(refreshed) => refreshed,
+            Err(IddRefreshError::RefreshFailed { detail, evidence }) => {
+                return Err(IddPrepareError::RefreshFailed {
+                    detail,
+                    controller: update.controller,
+                    evidence,
+                });
+            }
+            Err(IddRefreshError::ValidationFailed { error, evidence }) => {
+                return Err(IddPrepareError::ValidationFailed {
+                    error,
+                    controller: update.controller,
+                    evidence,
+                });
+            }
+        };
+        Ok(IddPreparedUpdate {
+            updated: refreshed.updated,
+            controller: update.controller,
+            evidence: refreshed.evidence,
+        })
+    } else {
+        // Synthetic/no-capture path: controller topology from apply_command is the only
+        // topology evidence; no OS observation was taken.
+        let evidence = IddRemovalEvidence {
+            controller_virtual_ids_after: update.controller.controller_virtual_ids.clone(),
+            controller_owned_ids_after: update.controller.controller_owned_ids.clone(),
+            complete_observed_display_ids: None,
+        };
+        Ok(IddPreparedUpdate {
+            updated: update.updated,
+            controller: update.controller,
+            evidence,
+        })
+    }
+}
+
+/// Runs one asynchronous OS topology refresh with the controller identity hints on the blocking
+/// pool, taking only the capture lock and never the engine lock.
+async fn refresh_idd_topology_attempt_off_lock(
+    capture_handle: &Arc<Mutex<Box<dyn FrameCaptureBackend>>>,
+    identities: &[IddOsIdentity],
+) -> Result<PhysicalTopologyRefresh, CaptureError> {
+    let capture_handle = Arc::clone(capture_handle);
+    let identities = identities.to_vec();
+    match tokio::task::spawn_blocking(move || {
+        let mut capture = capture_handle.try_lock().ok_or_else(|| {
+            CaptureError::Platform("capture is busy during IDD topology refresh".into())
+        })?;
+        capture.refresh_display_topology_with_idd_identities_complete(&identities)
+    })
+    .await
+    {
+        Ok(result) => result,
+        Err(err) => Err(CaptureError::Platform(format!(
+            "IDD topology refresh task failed: {err}"
+        ))),
+    }
+}
+
+/// Completes a pending IDD command off-lock: retries OS refresh with asynchronous sleeps, then
+/// briefly locks the engine (and non-blocking capture guard) to validate and commit state.
+async fn finish_pending_idd_command_off_lock(
+    engine: &Arc<Mutex<HostSessionEngine>>,
+    capture_handle: &Arc<Mutex<Box<dyn FrameCaptureBackend>>>,
+    pending: PendingIddCommand,
+) -> Result<Vec<SessionOutboundAction>, HostError> {
+    let PendingIddCommand {
+        context,
+        controller,
+        identities,
+        provisional,
+        prelude_actions,
+    } = pending;
+    let mut prelude_actions = Some(prelude_actions);
+    let mut refreshed: Option<(DisplayTopology, bool)> = None;
+    let mut last_error = String::new();
+    for attempt in 0..IDD_REFRESH_MAX_ATTEMPTS {
+        // Bound one refresh attempt only. The command context and controller state stay owned by
+        // this task, so a timeout is just one failed attempt and the existing retry/failure
+        // path below still completes cleanup exactly once.
+        let refresh_result = tokio::time::timeout(
+            IDD_REFRESH_ATTEMPT_TIMEOUT,
+            refresh_idd_topology_attempt_off_lock(capture_handle, &identities),
+        )
+        .await;
+        match refresh_result {
+            Ok(Ok(refresh)) => {
+                let actual = refresh.topology;
+                let os_complete = refresh.complete;
+                let outputs_present = {
+                    let guard = engine.lock();
+                    guard
+                        .virtual_display
+                        .pending_display_mapping_outputs_present(&actual)
+                        && guard.virtual_display.idd_output_ids_match_actual(&actual)
+                };
+                refreshed = Some((actual, os_complete));
+                if outputs_present {
+                    break;
+                }
+                last_error =
+                    "one or more requested outputs have not appeared in the OS topology".to_string();
+                if attempt + 1 < IDD_REFRESH_MAX_ATTEMPTS {
+                    tokio::time::sleep(IDD_REFRESH_RETRY_SLEEP).await;
+                }
+            }
+            Ok(Err(err)) => {
+                // Only the snapshot from the final successful enumeration may be committed: a
+                // later failure clears any earlier result so no stale snapshot is committed.
+                refreshed = None;
+                last_error = err.to_string();
+                if attempt + 1 < IDD_REFRESH_MAX_ATTEMPTS {
+                    tokio::time::sleep(IDD_REFRESH_RETRY_SLEEP).await;
+                }
+            }
+            Err(_) => {
+                refreshed = None;
+                last_error = format!(
+                    "IDD topology refresh attempt timed out after {} ms",
+                    IDD_REFRESH_ATTEMPT_TIMEOUT.as_millis()
+                );
+                if attempt + 1 < IDD_REFRESH_MAX_ATTEMPTS {
+                    tokio::time::sleep(IDD_REFRESH_RETRY_SLEEP).await;
+                }
+            }
+        }
+    }
+    let Some((actual, os_complete)) = refreshed else {
+        let finish = {
+            let mut guard = engine.lock();
+            // Capture is not held by this task when the refresh phase fails; still run one
+            // empty-topology revalidation/reclaim for every command (including reconciliation)
+            // so unreported created outputs are reclaimed while owned outputs stay tombstone-free.
+            guard.finish_idd_failure_without_outputs(&context, &controller, last_error, true)
+        };
+        let mut actions = prelude_actions.take().unwrap_or_default();
+        actions.append(&mut finish?);
+        engine
+            .lock()
+            .sanitize_seamless_sandbox_launch_actions(&mut actions, false);
+        return Ok(actions);
+    };
+    finish_pending_idd_refreshed_off_lock(
+        engine,
+        &context,
+        &controller,
+        &provisional,
+        actual,
+        os_complete,
+        &identities,
+        prelude_actions.take().unwrap_or_default(),
+    )
+    .await
+}
+
+/// Validates and commits one refreshed IDD topology off-lock, retrying briefly while capture is
+/// busy. When capture stays busy for the whole validation budget, revalidation is skipped and no
+/// removal evidence is fabricated: unverified outputs keep ownership in the controller topology
+/// (the advertised track view is withheld and launch events drop the sandbox ID) and later track
+/// failures are isolated by the media failure budget rather than permanently tombstoning an output.
+async fn finish_pending_idd_refreshed_off_lock(
+    engine: &Arc<Mutex<HostSessionEngine>>,
+    context: &IddCommandContext,
+    controller: &IddControllerIds,
+    provisional: &DisplayTopology,
+    actual: DisplayTopology,
+    os_complete: bool,
+    identities: &[IddOsIdentity],
+    prelude_actions: Vec<SessionOutboundAction>,
+) -> Result<Vec<SessionOutboundAction>, HostError> {
+    let mut prelude_actions = Some(prelude_actions);
+    for attempt in 0..IDD_VALIDATION_MAX_ATTEMPTS {
+        let finish = {
+            let mut guard = engine.lock();
+            let completion = {
+                let HostSessionEngine {
+                    capture,
+                    virtual_display,
+                    ..
+                } = &mut *guard;
+                capture.try_lock().map(|mut capture_guard| {
+                    complete_refreshed_idd_update(
+                        virtual_display,
+                        &mut **capture_guard,
+                        provisional,
+                        actual.clone(),
+                        os_complete,
+                        identities,
+                    )
+                })
+            };
+            match completion {
+                Some(RefreshedIddUpdate {
+                    result: Ok(validated),
+                    evidence,
+                }) => Some((
+                    Ok(guard.finish_idd_success(context, controller, &evidence, validated)),
+                    true,
+                )),
+                Some(RefreshedIddUpdate {
+                    result: Err(error),
+                    evidence,
+                }) => Some((
+                    guard.finish_idd_validation_failure(context, controller, &evidence, error),
+                    false,
+                )),
+                None => None,
+            }
+        };
+        if let Some((result, sandbox_creation_confirmed)) = finish {
+            let mut actions = prelude_actions
+                .take()
+                .expect("prelude actions stay available until completion");
+            let mut result = result?;
+            engine.lock().sanitize_seamless_sandbox_launch_actions(
+                &mut actions,
+                sandbox_creation_confirmed,
+            );
+            actions.append(&mut result);
+            return Ok(actions);
+        }
+        if attempt + 1 < IDD_VALIDATION_MAX_ATTEMPTS {
+            tokio::time::sleep(IDD_VALIDATION_RETRY_SLEEP).await;
+        }
+    }
+    let mut actions = prelude_actions.take().unwrap_or_default();
+    let finish = {
+        let mut guard = engine.lock();
+        // Path A (validation busy): the capture guard stayed busy through the whole validation
+        // budget. Treat capture uniformly as unavailable instead of sampling `try_lock` one
+        // last time: the last sample would race with a capture user resuming at the budget edge
+        // and decide between "keep the output and stay alive" and "reclaim it and close the
+        // session". Skipping empty-topology revalidation also avoids fabricating removal
+        // evidence from a busy camera, leaving unverified outputs owned in the controller
+        // topology and withheld only from the advertised view. Path B (refresh failed or timed
+        // out in `finish_pending_idd_command_off_lock`) keeps `capture_available = true`
+        // because the capture guard is free there and one empty-topology revalidation must still
+        // reclaim unreported created outputs.
+        guard.finish_idd_failure_without_outputs(
+            context,
+            controller,
+            "capture remained busy during IDD target validation".into(),
+            false,
+        )
+    };
+    actions.append(&mut finish?);
+    engine
+        .lock()
+        .sanitize_seamless_sandbox_launch_actions(&mut actions, false);
+    Ok(actions)
+}
+
+/// Submits audio effects from one control step and completes any pending off-lock IDD work.
+async fn complete_control_step(
+    engine: &Arc<Mutex<HostSessionEngine>>,
+    capture_handle: &Arc<Mutex<Box<dyn FrameCaptureBackend>>>,
+    lifecycle: &AudioLifecycle,
+    step: Result<ControlStep, HostError>,
+    transitions: Vec<PendingAudioTransition>,
+    audio: Arc<Mutex<Box<dyn AudioCaptureBackend>>>,
+) -> Result<Vec<SessionOutboundAction>, HostError> {
+    submit_pending_audio_transitions(lifecycle, transitions, &audio);
+    let actions = match step? {
+        ControlStep::Done(actions) => actions,
+        ControlStep::PendingIdd(pending) => {
+            finish_pending_idd_command_off_lock(engine, capture_handle, pending).await?
+        }
+    };
+    submit_pending_audio_scope(engine, lifecycle);
+    Ok(actions)
+}
+
+/// Drains the single deferred order-sensitive queue as far as capture allows without holding
+/// the engine lock across OS refresh retries or validation.
+///
+/// Only the queue head is inspected: when the head needs capture and capture is busy, it stays
+/// in place and the drain returns immediately so no later message can overtake it. Otherwise the
+/// head is popped and executed, restoring the peer source observed when it arrived, and the
+/// drain continues in global arrival order.
+async fn retry_deferred_idd_command_off_lock(
+    engine: &Arc<Mutex<HostSessionEngine>>,
+    capture_handle: &Arc<Mutex<Box<dyn FrameCaptureBackend>>>,
+    lifecycle: &AudioLifecycle,
+) -> Result<Vec<SessionOutboundAction>, HostError> {
+    let mut actions = Vec::new();
+    loop {
+        let (step, transitions, audio, requeued) = {
+            let mut guard = engine.lock();
+            let Some(front) = guard.deferred_control.front() else {
+                break;
+            };
+            let needs_capture = front.needs_capture;
+            if needs_capture && guard.capture.try_lock().is_none() {
+                // Capture is still owned by an off-lock enumeration or refresh: keep the head
+                // untouched and stop before any later entry.
+                break;
+            }
+            let deferred = guard
+                .deferred_control
+                .pop_front()
+                .expect("deferred control head exists");
+            guard.set_auth_peer_source(deferred.auth_peer_source);
+            let queued_after_pop = guard.deferred_control.len();
+            let step = guard.apply_control_message_step(deferred.message, Instant::now());
+            let transitions = guard.take_pending_audio_transitions();
+            let audio = guard.audio_handle();
+            let requeued = guard.deferred_control.len() > queued_after_pop;
+            if requeued {
+                // The handler raced with another capture user and deferred the same message to
+                // the back; restore it to the front to preserve global arrival order.
+                if let Some(requeued_message) = guard.deferred_control.pop_back() {
+                    guard.deferred_control.push_front(requeued_message);
+                }
+            }
+            (step, transitions, audio, requeued)
+        };
+        let mut step_actions =
+            complete_control_step(engine, capture_handle, lifecycle, step, transitions, audio)
+                .await?;
+        actions.append(&mut step_actions);
+        if requeued {
+            return Ok(actions);
+        }
+        if actions
+            .iter()
+            .any(|action| matches!(action, SessionOutboundAction::CloseSession))
+        {
+            return Ok(actions);
+        }
+    }
+    Ok(actions)
+}
+
+/// Handles one inbound control message on the production control path: retries the deferred FIFO
+/// first, preserves arrival order for order-sensitive commands and runs IDD refresh off-lock.
+async fn process_inbound_control_off_lock(
+    engine: &Arc<Mutex<HostSessionEngine>>,
+    capture_handle: &Arc<Mutex<Box<dyn FrameCaptureBackend>>>,
+    lifecycle: &AudioLifecycle,
+    auth_peer: AuthPeerSource,
+    msg: ControlMessage,
+) -> Result<Vec<SessionOutboundAction>, HostError> {
+    let mut actions =
+        retry_deferred_idd_command_off_lock(engine, capture_handle, lifecycle).await?;
+    if actions
+        .iter()
+        .any(|action| matches!(action, SessionOutboundAction::CloseSession))
+    {
+        return Ok(actions);
+    }
+    let is_auth = matches!(&msg, ControlMessage::Authenticate { .. });
+    let (step, transitions, audio) = {
+        let mut guard = engine.lock();
+        if guard.has_deferred_control() && is_order_sensitive_control_message(&msg) {
+            let mut defer_actions = guard.defer_order_sensitive_control(msg, auth_peer);
+            actions.append(&mut defer_actions);
+            return Ok(actions);
+        }
+        // Only an immediately executed Authenticate records the observed peer source. Ping,
+        // NACK and other traffic must not overwrite the source captured by a deferred
+        // Authenticate.
+        if is_auth {
+            guard.set_auth_peer_source(auth_peer);
+        }
+        let step = guard.apply_control_message_step(msg, Instant::now());
+        let transitions = guard.take_pending_audio_transitions();
+        let audio = guard.audio_handle();
+        (step, transitions, audio)
+    };
+    let mut step_actions =
+        complete_control_step(engine, capture_handle, lifecycle, step, transitions, audio).await?;
+    actions.append(&mut step_actions);
+    Ok(actions)
 }
 
 impl HostSessionEngine {
@@ -1206,6 +2609,8 @@ impl HostSessionEngine {
             auth_peer_source: AuthPeerSource::SharedOrUnknown,
             session_origin,
             audio_enabled: true,
+            pending_audio_transitions: Vec::new(),
+            audio_lifecycle: None,
             last_audio_seq: 0,
             gpu_profile,
             client_caps: ClientCodecCaps::default(),
@@ -1220,10 +2625,16 @@ impl HostSessionEngine {
             d3d11_device,
             capture: Arc::new(Mutex::new(capture)),
             pending_physical_topology: None,
+            suspended_physical_displays: BTreeSet::new(),
+            excluded_display_ids: BTreeSet::new(),
+            owned_virtual_display_ids: BTreeSet::new(),
+            deferred_control: VecDeque::new(),
+            last_physical_degradation_warning: None,
             retransmit_cache,
             virtual_display,
             seamless: SeamlessAppController::new(),
-            audio,
+            audio: Arc::new(Mutex::new(audio)),
+            pending_audio_scope: None,
             input,
             power,
             clipboard,
@@ -1285,6 +2696,780 @@ impl HostSessionEngine {
         Arc::clone(&self.capture)
     }
 
+    fn audio_handle(&self) -> Arc<Mutex<Box<dyn AudioCaptureBackend>>> {
+        Arc::clone(&self.audio)
+    }
+
+    fn set_audio_lifecycle(&mut self, lifecycle: AudioLifecycle) {
+        self.audio_lifecycle = Some(lifecycle);
+    }
+
+    fn take_pending_audio_transitions(&mut self) -> Vec<PendingAudioTransition> {
+        std::mem::take(&mut self.pending_audio_transitions)
+    }
+
+    fn take_pending_audio_scope(&mut self) -> Option<AudioCaptureScope> {
+        self.pending_audio_scope.take()
+    }
+
+    fn record_drained_audio_packets(&mut self, packets: &[AudioPacket]) {
+        if let Some(last) = packets.last() {
+            self.last_audio_seq = last.sequence;
+        }
+    }
+
+    /// Returns whether any order-sensitive control message is waiting in the single deferred
+    /// queue.
+    fn has_deferred_control(&self) -> bool {
+        !self.deferred_control.is_empty()
+    }
+
+    /// Queues an order-sensitive control message behind earlier deferred commands in the single
+    /// ordered FIFO. Coalescible idempotent messages replace an existing entry in place; bounded
+    /// capture-needing, `Authenticate` and total limits fail closed on overflow.
+    fn defer_order_sensitive_control(
+        &mut self,
+        message: ControlMessage,
+        auth_peer_source: AuthPeerSource,
+    ) -> Vec<SessionOutboundAction> {
+        self.defer_control_message(message, auth_peer_source)
+    }
+
+    /// Single enqueue path for deferred order-sensitive control messages.
+    ///
+    /// The queue preserves global arrival order. A coalescible message replaces the newest
+    /// earlier entry with the same key at its original position, keeping the latest content and
+    /// observed peer source. New entries are checked against the capture-needing,
+    /// `Authenticate` and total caps and fail closed when any cap is reached.
+    fn defer_control_message(
+        &mut self,
+        message: ControlMessage,
+        auth_peer_source: AuthPeerSource,
+    ) -> Vec<SessionOutboundAction> {
+        let needs_capture = is_idd_control_message(&message);
+        if let Some(key) = deferred_control_coalesce_key(&message) {
+            if let Some(existing) = self.deferred_control.iter_mut().find(|deferred| {
+                deferred_control_coalesce_key(&deferred.message) == Some(key.clone())
+            }) {
+                existing.message = message;
+                existing.auth_peer_source = auth_peer_source;
+                existing.needs_capture = needs_capture;
+                debug!(?key, "coalescing deferred order-sensitive control message in place");
+                return Vec::new();
+            }
+        }
+        if matches!(message, ControlMessage::Authenticate { .. }) {
+            let deferred_authenticate = self
+                .deferred_control
+                .iter()
+                .filter(|deferred| matches!(deferred.message, ControlMessage::Authenticate { .. }))
+                .count();
+            if deferred_authenticate >= MAX_DEFERRED_AUTHENTICATE_COMMANDS {
+                return Self::track_backend_failure(format!(
+                    "host capture/encode failed: too many Authenticate commands deferred behind pending control work (limit {MAX_DEFERRED_AUTHENTICATE_COMMANDS})"
+                ));
+            }
+        }
+        if needs_capture {
+            let deferred_idd = self
+                .deferred_control
+                .iter()
+                .filter(|deferred| deferred.needs_capture)
+                .count();
+            if deferred_idd >= MAX_DEFERRED_IDD_COMMANDS {
+                return Self::track_backend_failure(
+                    "host capture/encode failed: too many IDD commands deferred behind topology enumeration"
+                        .into(),
+                );
+            }
+        }
+        if self.deferred_control.len() >= MAX_DEFERRED_CONTROL_COMMANDS {
+            return Self::track_backend_failure(format!(
+                "host capture/encode failed: too many control messages deferred behind pending control work (limit {MAX_DEFERRED_CONTROL_COMMANDS})"
+            ));
+        }
+        self.deferred_control.push_back(DeferredControlMessage {
+            message,
+            auth_peer_source,
+            needs_capture,
+        });
+        debug!("deferring order-sensitive control message behind pending deferred control");
+        Vec::new()
+    }
+
+    /// Retries deferred order-sensitive commands FIFO without ever waiting for capture under the
+    /// engine lock. Only the queue head is inspected: a capture-needing head stays in place while
+    /// capture is busy so no later entry can overtake it; otherwise the head runs with the peer
+    /// source captured when it arrived.
+    fn retry_deferred_idd_command(&mut self) -> Result<Vec<SessionOutboundAction>, HostError> {
+        let mut actions = Vec::new();
+        loop {
+            let Some(front) = self.deferred_control.front() else {
+                break;
+            };
+            let needs_capture = front.needs_capture;
+            if needs_capture && self.capture.try_lock().is_none() {
+                // Capture is still busy: leave the head in place and stop the drain.
+                break;
+            }
+            let deferred = self
+                .deferred_control
+                .pop_front()
+                .expect("deferred control head exists");
+            self.set_auth_peer_source(deferred.auth_peer_source);
+            let queued_after_pop = self.deferred_control.len();
+            let mut command_actions =
+                self.handle_control_message_inner(deferred.message, Instant::now())?;
+            actions.append(&mut command_actions);
+            if self.deferred_control.len() > queued_after_pop {
+                // Capture was still busy when the handler ran and it appended the same message
+                // at the back; restore it to the front to preserve arrival order.
+                if let Some(requeued) = self.deferred_control.pop_back() {
+                    self.deferred_control.push_front(requeued);
+                }
+                return Ok(actions);
+            }
+            if actions
+                .iter()
+                .any(|action| matches!(action, SessionOutboundAction::CloseSession))
+            {
+                return Ok(actions);
+            }
+        }
+        Ok(actions)
+    }
+
+    /// Queues an IDD command behind capture enumeration or fails closed when the capture-needing
+    /// budget is full. Shares the single ordered FIFO with ordinary order-sensitive messages.
+    fn defer_idd_command(&mut self, message: ControlMessage) -> Vec<SessionOutboundAction> {
+        let auth_peer_source = self.auth_peer_source;
+        self.defer_control_message(message, auth_peer_source)
+    }
+
+    /// Applies session ownership/tombstone transitions and removes excluded outputs from one
+    /// topology snapshot.
+    fn apply_idd_ownership_and_filter(
+        &mut self,
+        context: &IddCommandContext,
+        controller: &IddControllerIds,
+        evidence: &IddRemovalEvidence,
+        updated: &mut DisplayTopology,
+    ) {
+        if context.changes_idd_outputs {
+            apply_idd_ownership_transitions(
+                &context.virtual_ids_before,
+                evidence,
+                &controller.controller_created_ids,
+                context.requested_removal,
+                &mut self.owned_virtual_display_ids,
+                &mut self.excluded_display_ids,
+            );
+        }
+        updated
+            .displays
+            .retain(|display| !self.excluded_display_ids.contains(&display.display_id));
+    }
+
+    /// Handles a controller-level command failure before any controller state changed.
+    ///
+    /// `RemoveMonitor` is idempotent: a target that is already absent, is not a virtual display
+    /// or is not owned by this session is ignored without side effects. `ResizeMonitor` treats
+    /// the same command-level failures (`DisplayNotFound`, `NotVirtualDisplay`,
+    /// `NotOwnedVirtualDisplay`) as a harmless no-op with a log instead of ending the session;
+    /// other resize errors (invalid geometry, driver I/O) keep their existing behavior. Other
+    /// controller errors (including invalid `ReconcileClientDisplays` geometry) still fail as
+    /// before.
+    fn finish_idd_controller_failure(
+        &mut self,
+        context: &IddCommandContext,
+        error: crate::virtual_display::VirtualDisplayError,
+    ) -> Result<Vec<SessionOutboundAction>, HostError> {
+        let benign_id_lookup_failure = matches!(
+            &error,
+            crate::virtual_display::VirtualDisplayError::DisplayNotFound(_)
+                | crate::virtual_display::VirtualDisplayError::NotVirtualDisplay(_)
+                | crate::virtual_display::VirtualDisplayError::NotOwnedVirtualDisplay(_)
+        );
+        if let Some(display_id) = context.requested_removal
+            && benign_id_lookup_failure
+        {
+            warn!(
+                ?error,
+                display_id,
+                "ignoring RemoveMonitor for unknown, non-virtual or unowned display"
+            );
+            return Ok(Vec::new());
+        }
+        if let Some(display_id) = context.requested_resize
+            && benign_id_lookup_failure
+        {
+            warn!(
+                ?error,
+                display_id,
+                "ignoring ResizeMonitor target that is unknown, non-virtual or unowned"
+            );
+            return Ok(Vec::new());
+        }
+        if let Some((request_id, displays)) = &context.reconcile_request {
+            let detail = error.to_string();
+            self.mapped_display_ids = Some(Vec::new());
+            let mut actions = self.ensure_tracks();
+            actions.push(SessionOutboundAction::Control(
+                ControlMessage::DisplayMappingReport(DisplayMappingReport::failed(
+                    *request_id, displays, detail,
+                )),
+            ));
+            Ok(actions)
+        } else {
+            Err(error.into())
+        }
+    }
+
+    /// Keeps seamless input coordinate mapping aligned when a sandbox display exists.
+    fn update_seamless_input_mapper(&mut self, updated: &DisplayTopology) {
+        if self.seamless.sandbox_display_id().is_some() {
+            self.input.mapper_mut().update_from_topology(updated);
+        }
+    }
+
+    /// Clears sandbox display IDs from seamless launch events when the sandbox creation did not
+    /// survive refresh/validation or the ID is no longer a live controller sandbox output. The
+    /// launch still succeeds without a sandbox (matching allocation failure), and the client
+    /// never receives an ID that a later RemoveMonitor would resolve as DisplayNotFound.
+    fn sanitize_seamless_sandbox_launch_actions(
+        &self,
+        actions: &mut [SessionOutboundAction],
+        sandbox_creation_confirmed: bool,
+    ) {
+        for action in actions {
+            let SessionOutboundAction::Control(ControlMessage::SeamlessEvent(
+                SeamlessWindowEvent::AppLaunchSucceeded {
+                    sandbox_display_id,
+                    ..
+                },
+            )) = action
+            else {
+                continue;
+            };
+            let Some(display_id) = *sandbox_display_id else {
+                continue;
+            };
+            let display_valid = sandbox_creation_confirmed
+                && !self.excluded_display_ids.contains(&display_id)
+                && self.virtual_display.find_display(display_id).is_some_and(
+                    |display| display.is_virtual_idd && display.is_seamless_sandbox,
+                );
+            if !display_valid {
+                *sandbox_display_id = None;
+            }
+        }
+    }
+
+    /// Commits one successfully validated IDD-producing command.
+    fn finish_idd_success(
+        &mut self,
+        context: &IddCommandContext,
+        controller: &IddControllerIds,
+        evidence: &IddRemovalEvidence,
+        mut updated: DisplayTopology,
+    ) -> Vec<SessionOutboundAction> {
+        self.apply_idd_ownership_and_filter(context, controller, evidence, &mut updated);
+        let mut actions = Vec::new();
+        match context.completion {
+            IddCompletion::VirtualDisplay => {
+                let mut mapping_report = self.virtual_display.take_display_mapping_report();
+                if let Some(report) = &mut mapping_report {
+                    sanitize_display_mapping_report(report, &self.excluded_display_ids);
+                    let mut seen = BTreeSet::new();
+                    self.mapped_display_ids = Some(
+                        report
+                            .entries
+                            .iter()
+                            .filter(|entry| entry.status != DisplayMappingStatus::Failed)
+                            .filter_map(|entry| entry.applied.as_ref())
+                            .filter(|display| !display.is_seamless_sandbox)
+                            .map(|display| display.display_id)
+                            .filter(|display_id| seen.insert(*display_id))
+                            .collect(),
+                    );
+                }
+                if let Some(mapped) = &mut self.mapped_display_ids {
+                    mapped.retain(|display_id| !self.excluded_display_ids.contains(display_id));
+                }
+                self.input.mapper_mut().update_from_topology(&updated);
+                actions.push(SessionOutboundAction::Control(
+                    ControlMessage::DisplayTopologyChanged(updated),
+                ));
+                if let Some(report) = mapping_report {
+                    actions.push(SessionOutboundAction::Control(
+                        ControlMessage::DisplayMappingReport(report),
+                    ));
+                }
+                if context.is_privacy_cmd {
+                    actions.extend(
+                        self.poll_privacy_updates(Instant::now())
+                            .into_iter()
+                            .map(SessionOutboundAction::Control),
+                    );
+                }
+                actions.extend(self.ensure_tracks());
+            }
+            IddCompletion::SeamlessSandbox => {
+                // Seamless sandbox allocations keep their existing wire behavior (no desktop
+                // topology broadcast); only input mapping follows the filtered topology.
+                self.update_seamless_input_mapper(&updated);
+            }
+        }
+        actions
+    }
+
+    /// Finalizes an IDD-producing command whose OS refresh failed. Ownership transitions run even
+    /// without a refreshed topology so a controller-confirmed removal still tombstones the ghost.
+    fn finish_idd_refresh_failure(
+        &mut self,
+        context: &IddCommandContext,
+        controller: &IddControllerIds,
+        evidence: &IddRemovalEvidence,
+        detail: String,
+    ) -> Vec<SessionOutboundAction> {
+        if context.changes_idd_outputs {
+            apply_idd_ownership_transitions(
+                &context.virtual_ids_before,
+                evidence,
+                &controller.controller_created_ids,
+                context.requested_removal,
+                &mut self.owned_virtual_display_ids,
+                &mut self.excluded_display_ids,
+            );
+        }
+        let mut actions = Vec::new();
+        match context.completion {
+            IddCompletion::VirtualDisplay => {
+                self.mapped_display_ids = Some(Vec::new());
+                actions.extend(self.ensure_tracks());
+                if let Some((request_id, displays)) = &context.reconcile_request {
+                    actions.push(SessionOutboundAction::Control(
+                        ControlMessage::DisplayMappingReport(DisplayMappingReport::failed(
+                            *request_id,
+                            displays,
+                            format!(
+                                "OS display topology did not stabilize after IDD changes: {detail}"
+                            ),
+                        )),
+                    ));
+                }
+            }
+            IddCompletion::SeamlessSandbox => {
+                let mut topology = self.virtual_display.topology().clone();
+                topology
+                    .displays
+                    .retain(|display| !self.excluded_display_ids.contains(&display.display_id));
+                self.update_seamless_input_mapper(&topology);
+            }
+        }
+        actions
+    }
+
+    /// Finalizes an IDD-producing command whose capture validation failed.
+    fn finish_idd_validation_failure(
+        &mut self,
+        context: &IddCommandContext,
+        controller: &IddControllerIds,
+        evidence: &IddRemovalEvidence,
+        error: crate::virtual_display::VirtualDisplayError,
+    ) -> Result<Vec<SessionOutboundAction>, HostError> {
+        if context.changes_idd_outputs {
+            apply_idd_ownership_transitions(
+                &context.virtual_ids_before,
+                evidence,
+                &controller.controller_created_ids,
+                context.requested_removal,
+                &mut self.owned_virtual_display_ids,
+                &mut self.excluded_display_ids,
+            );
+        }
+        match context.completion {
+            IddCompletion::VirtualDisplay => {
+                if let Some((request_id, displays)) = &context.reconcile_request {
+                    let detail = error.to_string();
+                    self.mapped_display_ids = Some(Vec::new());
+                    let mut actions = self.ensure_tracks();
+                    actions.push(SessionOutboundAction::Control(
+                        ControlMessage::DisplayMappingReport(DisplayMappingReport::failed(
+                            *request_id, displays, detail,
+                        )),
+                    ));
+                    Ok(actions)
+                } else {
+                    Err(error.into())
+                }
+            }
+            IddCompletion::SeamlessSandbox => {
+                warn!(?error, "seamless sandbox display validation failed");
+                let mut topology = self.virtual_display.topology().clone();
+                topology
+                    .displays
+                    .retain(|display| !self.excluded_display_ids.contains(&display.display_id));
+                self.update_seamless_input_mapper(&topology);
+                Ok(Vec::new())
+            }
+        }
+    }
+
+    /// Maps one synchronous IDD preparation result into engine actions.
+    fn finish_idd_prepared(
+        &mut self,
+        context: &IddCommandContext,
+        prepared: Result<IddPreparedUpdate, IddPrepareError>,
+    ) -> Result<Vec<SessionOutboundAction>, HostError> {
+        match prepared {
+            Ok(prepared) => Ok(self.finish_idd_success(
+                context,
+                &prepared.controller,
+                &prepared.evidence,
+                prepared.updated,
+            )),
+            Err(IddPrepareError::Virtual(error)) => {
+                self.finish_idd_controller_failure(context, error)
+            }
+            Err(IddPrepareError::RefreshFailed {
+                detail,
+                controller,
+                evidence,
+            }) => Ok(self.finish_idd_refresh_failure(
+                context,
+                &controller,
+                &evidence,
+                detail,
+            )),
+            Err(IddPrepareError::ValidationFailed {
+                error,
+                controller,
+                evidence,
+            }) => self.finish_idd_validation_failure(context, &controller, &evidence, error),
+        }
+    }
+
+    /// Finalizes an IDD command that has no committed validated topology.
+    ///
+    /// When `capture_available` is true (refresh failed or timed out with the capture guard
+    /// free), one empty-topology revalidation runs so unreported created outputs are reclaimed;
+    /// a reconciliation-created output stays in the controller topology and no tombstone is
+    /// fabricated without positive removal evidence. When `capture_available` is false (capture
+    /// stayed busy through validation), revalidation is skipped and unverified outputs keep
+    /// ownership in the controller topology; only the advertised/sandbox view is withheld, and
+    /// later capture failures are isolated by the media failure budget instead of permanently
+    /// hiding the output.
+    fn finish_idd_failure_without_outputs(
+        &mut self,
+        context: &IddCommandContext,
+        controller: &IddControllerIds,
+        detail: String,
+        capture_available: bool,
+    ) -> Result<Vec<SessionOutboundAction>, HostError> {
+        let _ = self.virtual_display.take_display_mapping_report();
+        let revalidation = capture_available.then(|| {
+            self.virtual_display
+                .try_revalidate_pending_display_mapping_with_capture(
+                    &DisplayTopology {
+                        displays: Vec::new(),
+                        privacy_blank_screen: false,
+                    },
+                    |_| Ok(()),
+                )
+        });
+        let evidence = IddRemovalEvidence {
+            controller_virtual_ids_after: idd_virtual_ids(self.virtual_display.topology()),
+            controller_owned_ids_after: self.virtual_display.session_owned_display_ids(),
+            complete_observed_display_ids: None,
+        };
+        match revalidation {
+            Some(Err(error)) => {
+                self.finish_idd_validation_failure(context, controller, &evidence, error)
+            }
+            Some(Ok(_)) | None => {
+                Ok(self.finish_idd_refresh_failure(context, controller, &evidence, detail))
+            }
+        }
+    }
+
+    /// Applies one virtual-display command. In off-lock control mode a real-capture IDD-changing
+    /// command stops after the controller call so OS refresh and validation run asynchronously.
+    fn handle_virtual_display_command(
+        &mut self,
+        cmd: VirtualDisplayCommand,
+        defer_off_lock: bool,
+    ) -> Result<ControlStep, HostError> {
+        let virtual_ids_before = idd_virtual_ids(self.virtual_display.topology());
+        let context = IddCommandContext::for_virtual_display(&cmd, virtual_ids_before);
+        let real_capture_required = context.changes_idd_outputs && self.d3d11_device.is_some();
+        if defer_off_lock && real_capture_required {
+            let Some(capture_guard) = self.capture.try_lock() else {
+                let actions = self.defer_idd_command(ControlMessage::VirtualDisplay(cmd));
+                return Ok(ControlStep::Done(actions));
+            };
+            let applied = self.virtual_display.apply_command(cmd);
+            drop(capture_guard);
+            return match applied {
+                Ok(topology) => {
+                    let controller = IddControllerIds::snapshot(
+                        &self.virtual_display,
+                        &context.virtual_ids_before,
+                        &topology,
+                        context.changes_idd_outputs,
+                    );
+                    let identities = self.virtual_display.idd_os_identity_snapshot();
+                    Ok(ControlStep::PendingIdd(PendingIddCommand {
+                        context,
+                        controller,
+                        identities,
+                        provisional: topology,
+                        prelude_actions: Vec::new(),
+                    }))
+                }
+                Err(error) => self
+                    .finish_idd_controller_failure(&context, error)
+                    .map(ControlStep::Done),
+            };
+        }
+        let prepared = if real_capture_required {
+            let Some(mut capture) = self.capture.try_lock() else {
+                let actions = self.defer_idd_command(ControlMessage::VirtualDisplay(cmd));
+                return Ok(ControlStep::Done(actions));
+            };
+            let prepared = prepare_idd_update(
+                &mut self.virtual_display,
+                Some(&mut **capture),
+                cmd,
+                &context,
+            );
+            drop(capture);
+            prepared
+        } else {
+            prepare_idd_update(&mut self.virtual_display, None, cmd, &context)
+        };
+        self.finish_idd_prepared(&context, prepared)
+            .map(ControlStep::Done)
+    }
+
+    /// Processes Seamless window events into input mapping, audio scope and outbound actions.
+    fn process_seamless_events(
+        &mut self,
+        events: Vec<SeamlessWindowEvent>,
+        isolate_audio_requested: bool,
+    ) -> Vec<SessionOutboundAction> {
+        let mut actions = Vec::new();
+        for ev in events {
+            if let SeamlessWindowEvent::AppLaunchSucceeded {
+                root_process_id, ..
+            } = &ev
+            {
+                if isolate_audio_requested {
+                    self.pending_audio_scope = Some(AudioCaptureScope::ProcessIsolated {
+                        root_pid: *root_process_id,
+                    });
+                }
+            }
+            if let SeamlessWindowEvent::WindowCreated { meta } = &ev {
+                self.input.mapper_mut().register_seamless_window(meta);
+            }
+            if let SeamlessWindowEvent::WindowClosed { window_id } = &ev {
+                self.input.mapper_mut().remove_surface(*window_id);
+            }
+            actions.push(SessionOutboundAction::Control(
+                ControlMessage::SeamlessEvent(ev),
+            ));
+        }
+        actions
+    }
+
+    /// Applies one Seamless command. Sandbox-creating launches enter the same IDD ownership,
+    /// filtering and (for real capture) OS refresh/validation pipeline as virtual-display commands.
+    fn handle_seamless_command(
+        &mut self,
+        cmd: SeamlessClientCommand,
+        defer_off_lock: bool,
+    ) -> Result<ControlStep, HostError> {
+        let isolate_audio_requested = matches!(
+            &cmd,
+            SeamlessClientCommand::LaunchApp {
+                isolate_process_audio: true,
+                ..
+            }
+        );
+        let sandbox_launch = matches!(
+            &cmd,
+            SeamlessClientCommand::LaunchApp {
+                use_virtual_display_sandbox: true,
+                ..
+            }
+        );
+        if !sandbox_launch {
+            let events = self.seamless.handle_command(cmd, &mut self.virtual_display);
+            let actions = self.process_seamless_events(events, isolate_audio_requested);
+            let topology = self.virtual_display.topology().clone();
+            self.update_seamless_input_mapper(&topology);
+            return Ok(ControlStep::Done(actions));
+        }
+        let virtual_ids_before = idd_virtual_ids(self.virtual_display.topology());
+        let existing_sandbox = self
+            .virtual_display
+            .topology()
+            .displays
+            .iter()
+            .any(|display| display.is_virtual_idd && display.is_seamless_sandbox);
+        let real_capture_required = !existing_sandbox && self.d3d11_device.is_some();
+        if defer_off_lock && real_capture_required {
+            let Some(capture_guard) = self.capture.try_lock() else {
+                let actions = self.defer_idd_command(ControlMessage::SeamlessCommand(cmd));
+                return Ok(ControlStep::Done(actions));
+            };
+            let events = self.seamless.handle_command(cmd, &mut self.virtual_display);
+            drop(capture_guard);
+            let prelude_actions = self.process_seamless_events(events, isolate_audio_requested);
+            let topology = self.virtual_display.topology().clone();
+            let context = IddCommandContext::for_seamless_sandbox(virtual_ids_before);
+            let controller = IddControllerIds::snapshot(
+                &self.virtual_display,
+                &context.virtual_ids_before,
+                &topology,
+                context.changes_idd_outputs,
+            );
+            if controller.controller_created_ids.is_empty() {
+                let evidence = IddRemovalEvidence {
+                    controller_virtual_ids_after: controller.controller_virtual_ids.clone(),
+                    controller_owned_ids_after: controller.controller_owned_ids.clone(),
+                    complete_observed_display_ids: None,
+                };
+                let mut actions = prelude_actions;
+                actions.extend(self.finish_idd_success(&context, &controller, &evidence, topology));
+                self.sanitize_seamless_sandbox_launch_actions(&mut actions, true);
+                return Ok(ControlStep::Done(actions));
+            }
+            let identities = self.virtual_display.idd_os_identity_snapshot();
+            return Ok(ControlStep::PendingIdd(PendingIddCommand {
+                context,
+                controller,
+                identities,
+                provisional: topology,
+                prelude_actions,
+            }));
+        }
+        if real_capture_required {
+            let Some(mut capture_guard) = self.capture.try_lock() else {
+                let actions = self.defer_idd_command(ControlMessage::SeamlessCommand(cmd));
+                return Ok(ControlStep::Done(actions));
+            };
+            let events = self.seamless.handle_command(cmd, &mut self.virtual_display);
+            let topology = self.virtual_display.topology().clone();
+            let context = IddCommandContext::for_seamless_sandbox(virtual_ids_before);
+            let controller = IddControllerIds::snapshot(
+                &self.virtual_display,
+                &context.virtual_ids_before,
+                &topology,
+                context.changes_idd_outputs,
+            );
+            let refresh_result = if !controller.controller_created_ids.is_empty() {
+                let identities = self.virtual_display.idd_os_identity_snapshot();
+                Some(refresh_provisional_idd_topology(
+                    &mut self.virtual_display,
+                    &mut **capture_guard,
+                    topology.clone(),
+                    &identities,
+                ))
+            } else {
+                None
+            };
+            drop(capture_guard);
+            let mut actions = self.process_seamless_events(events, isolate_audio_requested);
+            let sandbox_creation_confirmed = match refresh_result {
+                Some(Ok(refreshed)) => {
+                    actions.extend(self.finish_idd_success(
+                        &context,
+                        &controller,
+                        &refreshed.evidence,
+                        refreshed.updated,
+                    ));
+                    true
+                }
+                Some(Err(IddRefreshError::RefreshFailed { detail, evidence })) => {
+                    actions.extend(self.finish_idd_refresh_failure(
+                        &context,
+                        &controller,
+                        &evidence,
+                        detail,
+                    ));
+                    false
+                }
+                Some(Err(IddRefreshError::ValidationFailed { error, evidence })) => {
+                    actions.extend(self.finish_idd_validation_failure(
+                        &context,
+                        &controller,
+                        &evidence,
+                        error,
+                    )?);
+                    false
+                }
+                None => {
+                    let evidence = IddRemovalEvidence {
+                        controller_virtual_ids_after: controller.controller_virtual_ids.clone(),
+                        controller_owned_ids_after: controller.controller_owned_ids.clone(),
+                        complete_observed_display_ids: None,
+                    };
+                    actions.extend(self.finish_idd_success(
+                        &context,
+                        &controller,
+                        &evidence,
+                        topology,
+                    ));
+                    true
+                }
+            };
+            self.sanitize_seamless_sandbox_launch_actions(
+                &mut actions,
+                sandbox_creation_confirmed,
+            );
+            return Ok(ControlStep::Done(actions));
+        }
+        let events = self.seamless.handle_command(cmd, &mut self.virtual_display);
+        let topology = self.virtual_display.topology().clone();
+        let context = IddCommandContext::for_seamless_sandbox(virtual_ids_before);
+        let controller = IddControllerIds::snapshot(
+            &self.virtual_display,
+            &context.virtual_ids_before,
+            &topology,
+            context.changes_idd_outputs,
+        );
+        let mut actions = self.process_seamless_events(events, isolate_audio_requested);
+        let evidence = IddRemovalEvidence {
+            controller_virtual_ids_after: controller.controller_virtual_ids.clone(),
+            controller_owned_ids_after: controller.controller_owned_ids.clone(),
+            complete_observed_display_ids: None,
+        };
+        actions.extend(self.finish_idd_success(&context, &controller, &evidence, topology));
+        self.sanitize_seamless_sandbox_launch_actions(&mut actions, true);
+        Ok(ControlStep::Done(actions))
+    }
+
+    /// Applies one control message for the asynchronous control loop under a short engine lock.
+    fn apply_control_message_step(
+        &mut self,
+        msg: ControlMessage,
+        now: Instant,
+    ) -> Result<ControlStep, HostError> {
+        if msg.requires_authenticated_session() && !self.is_authenticated() {
+            warn!(?msg, "rejecting unauthenticated control command");
+            return Ok(ControlStep::Done(Vec::new()));
+        }
+        match msg {
+            ControlMessage::VirtualDisplay(cmd) => self.handle_virtual_display_command(cmd, true),
+            ControlMessage::SeamlessCommand(cmd) => self.handle_seamless_command(cmd, true),
+            other => self
+                .handle_control_message_inner(other, now)
+                .map(ControlStep::Done),
+        }
+    }
+
     /// Brings the track set in line with the view mode and topology: one track, with its own
     /// encoder, per active display. Returns `RemoveVideoTrack` for closed tracks plus
     /// `ConfigureVideoTrack` per active track so the client learns the track layout, codec and geometry.
@@ -1338,6 +3523,7 @@ impl HostSessionEngine {
                         active_display_ids.clone()
                     };
                     ids.into_iter()
+                        .filter(|id| !self.excluded_display_ids.contains(id))
                         .filter(|id| self.virtual_display.find_display(*id).is_some())
                         .map(|id| (id, CaptureTarget::DesktopDisplay { display_id: id }))
                         .collect()
@@ -1484,6 +3670,7 @@ impl HostSessionEngine {
                         continue;
                     }
                     track.health = TrackHealth::default();
+                    track.incomplete_recovery_attempts = 0;
                 }
                 // Quarantined tracks that were not reconfigured stay isolated and are skipped by
                 // the announcement loop below; the client already received RemoveVideoTrack.
@@ -1576,6 +3763,8 @@ impl HostSessionEngine {
                     encoder,
                     health,
                     recovery_pending: false,
+                    keyframe_requested: false,
+                    incomplete_recovery_attempts: 0,
                 },
             );
         }
@@ -1741,7 +3930,21 @@ impl HostSessionEngine {
             waited_for_v2,
             "client codec negotiation wait expired; announcing the currently negotiated tracks"
         );
-        self.ensure_tracks()
+        if waited_for_v2 {
+            // Legacy capabilities were only candidates during the V2 grace. Apply them now that
+            // negotiation has settled, before any track can produce media.
+            match self.apply_client_codec_caps(self.client_caps.clone()) {
+                Ok(actions) => actions,
+                Err(err) => {
+                    warn!("failed to apply codec capabilities after the V2 grace: {err}");
+                    Self::track_backend_failure(format!(
+                        "host capture/encode failed while applying settled codec capabilities: {err}"
+                    ))
+                }
+            }
+        } else {
+            self.ensure_tracks()
+        }
     }
 
     /// Advances the media epoch, swaps in an empty retransmit cache and resets reference chains.
@@ -1756,6 +3959,11 @@ impl HostSessionEngine {
             self.config.retransmit_cache_size,
         )));
         for track in self.tracks.values_mut() {
+            // A new generation or encoder configuration supersedes any older explicit request
+            // and resets the incomplete-recovery budget for every track, including isolated and
+            // terminal ones, so a later reconfigure starts a full new attempt budget.
+            track.keyframe_requested = false;
+            track.incomplete_recovery_attempts = 0;
             if !track.health.quarantined {
                 track.recovery_pending = true;
                 track.encoder.force_keyframe();
@@ -1929,10 +4137,13 @@ impl HostSessionEngine {
         else {
             return Vec::new();
         };
-        let topology = self.virtual_display.topology();
+        let mut filtered = self.virtual_display.topology().clone();
+        filtered
+            .displays
+            .retain(|display| !self.excluded_display_ids.contains(&display.display_id));
         let mut updates = Vec::new();
-        if blank != topology.privacy_blank_screen {
-            updates.push(ControlMessage::DisplayTopologyChanged(topology.clone()));
+        if blank != filtered.privacy_blank_screen {
+            updates.push(ControlMessage::DisplayTopologyChanged(filtered));
         }
         updates.push(ControlMessage::PrivacyModeStatus {
             active,
@@ -1953,67 +4164,170 @@ impl HostSessionEngine {
     /// markers and every IDD lifecycle state. The confirmed change queues
     /// `DisplayTopologyChanged` and reconciles tracks through `ensure_tracks` (including its
     /// codec-capability barrier).
+    #[cfg(test)]
     fn poll_physical_topology_updates(
         &mut self,
         observation: Result<PhysicalTopologyRefresh, CaptureError>,
     ) -> Vec<SessionOutboundAction> {
+        self.poll_physical_topology_observation(observation.map(Into::into))
+    }
+
+    fn note_physical_topology_degradation(&mut self, detail: &str) {
+        let now = Instant::now();
+        if self
+            .last_physical_degradation_warning
+            .is_none_or(|last| now.saturating_duration_since(last) >= Duration::from_secs(5))
+        {
+            self.last_physical_degradation_warning = Some(now);
+            warn!("{detail}");
+        } else {
+            debug!("{detail}");
+        }
+    }
+
+    /// Reconciles one read-only observation and commits capture bindings only after confirmation.
+    fn poll_physical_topology_observation(
+        &mut self,
+        observation: Result<PhysicalTopologyObservation, CaptureError>,
+    ) -> Vec<SessionOutboundAction> {
         if !self.is_authenticated() {
             return Vec::new();
         }
-        let refresh = match observation {
-            Ok(refresh) => refresh,
+        let observation = match observation {
+            Ok(observation) => observation,
             Err(err) => {
                 self.pending_physical_topology = None;
-                debug!(
-                    error = %err,
-                    "physical display topology poll failed; keeping previous topology"
-                );
+                self.note_physical_topology_degradation(&format!(
+                    "physical display topology poll failed; keeping previous topology: {err}"
+                ));
                 return Vec::new();
             }
         };
-        if !refresh.complete {
-            // A partial snapshot may omit an output whose identity failed to resolve. Never
-            // treat that omission as a removal, and restart confirmation after it.
+        if !observation.complete {
+            // A partial snapshot may omit an output whose identity failed to resolve. Never treat
+            // that omission as a removal, and never resume a binding quarantined by an earlier poll.
             self.pending_physical_topology = None;
-            debug!(
-                "physical display topology poll returned a partial snapshot; keeping previous topology"
+            self.note_physical_topology_degradation(
+                "physical display topology poll returned a partial snapshot; keeping previous topology",
             );
             return Vec::new();
         }
-        let observed = refresh.topology;
+        let observed = observation.topology.clone();
         let previous = self.virtual_display.topology().clone();
-        let merged = merge_physical_topology(&previous, &observed);
-        if !physical_display_topology_changed(&previous, &merged) {
+        let mut merged = merge_physical_topology(&previous, &observed);
+        merged
+            .displays
+            .retain(|display| !self.excluded_display_ids.contains(&display.display_id));
+        if !physical_display_topology_changed(&previous, &merged)
+            && observation.changed_display_ids.is_empty()
+        {
             self.pending_physical_topology = None;
+            if !self.suspended_physical_displays.is_empty() {
+                self.suspended_physical_displays.clear();
+                self.input.mapper_mut().update_from_topology(&previous);
+            }
             return Vec::new();
         }
         let observed_states = physical_display_states(&observed);
         let confirmed = self
             .pending_physical_topology
             .as_ref()
-            .is_some_and(|pending| physical_display_states(pending) == observed_states);
+            .is_some_and(|pending| {
+                physical_display_states(&pending.topology) == observed_states
+                    && pending.identities == observation.identities
+            });
+        let observed_physical_ids: BTreeSet<u32> = observed
+            .displays
+            .iter()
+            .filter(|display| !display.is_virtual_idd)
+            .map(|display| display.display_id)
+            .collect();
+        let mut affected = observation.changed_display_ids.clone();
+        for display in previous
+            .displays
+            .iter()
+            .filter(|display| !display.is_virtual_idd)
+        {
+            if !observed_physical_ids.contains(&display.display_id) {
+                affected.insert(display.display_id);
+            }
+        }
         if !confirmed {
-            self.pending_physical_topology = Some(observed);
+            let new_suspension = affected
+                .iter()
+                .any(|display_id| !self.suspended_physical_displays.contains(display_id));
+            self.suspended_physical_displays.extend(affected);
+            if new_suspension {
+                // Revoke already queued shards and reference chains as well as stopping new capture.
+                self.invalidate_media_state();
+            }
+            if !self.suspended_physical_displays.is_empty() {
+                // Revoke input immediately, but do not expose the candidate topology or new output
+                // identities until the second consistent observation arrives.
+                let mut paused = previous.clone();
+                paused.displays.retain(|display| {
+                    !self
+                        .suspended_physical_displays
+                        .contains(&display.display_id)
+                });
+                self.input.mapper_mut().update_from_topology(&paused);
+            }
+            self.pending_physical_topology = Some(observation);
             debug!(
                 previous_displays = previous.displays.len(),
                 pending_displays = observed_states.len(),
+                suspended_displays = self.suspended_physical_displays.len(),
                 "physical display topology changed; waiting for a second consistent poll"
             );
             return Vec::new();
         }
+
+        // Never wait for a stalled enumeration while holding the engine lock. Keeping the candidate
+        // and suspension in place makes a busy or stale commit retryable on the next poll.
+        let commit_result = {
+            let Some(mut capture) = self.capture.try_lock() else {
+                warn!("physical observation commit deferred because capture is busy");
+                return Vec::new();
+            };
+            capture.commit_physical_display_observation(observation.observation_id)
+        };
+        if let Err(err) = commit_result {
+            warn!("failed to commit confirmed physical observation: {err}");
+            return Vec::new();
+        }
         self.pending_physical_topology = None;
+
+        // A display ID can be reused by a different physical output. Remove every affected old
+        // track so confirmation creates fresh track IDs instead of silently rebinding a decoder.
+        let stale: Vec<(u16, bool)> = self
+            .tracks
+            .iter()
+            .filter(|(_, track)| affected.contains(&track.display_id))
+            .map(|(track_id, track)| (*track_id, track.health.terminal || track.health.quarantined))
+            .collect();
+        let mut actions = Vec::new();
+        for (track_id, isolated) in stale {
+            self.tracks.remove(&track_id);
+            if !isolated {
+                actions.push(SessionOutboundAction::Control(
+                    ControlMessage::RemoveVideoTrack { track_id },
+                ));
+            }
+        }
+        self.invalidate_media_state();
+        self.suspended_physical_displays.clear();
         info!(
             previous_displays = previous.displays.len(),
             next_displays = merged.displays.len(),
-            "physical display topology changed; announcing updated topology"
+            "physical display topology changed; committing capture identities and new track generations"
         );
         self.virtual_display
             .commit_physical_display_topology(merged.clone());
         self.input.mapper_mut().update_from_topology(&merged);
-        let mut actions = vec![SessionOutboundAction::Control(
+        actions.push(SessionOutboundAction::Control(
             ControlMessage::DisplayTopologyChanged(merged),
-        )];
-        actions.extend(self.ensure_tracks());
+        ));
+        actions.extend(self.ensure_tracks_with_invalidation(false));
         actions
     }
 
@@ -2195,7 +4509,34 @@ impl HostSessionEngine {
 
     /// Same as [`Self::handle_control_message`] with an explicit clock for the authentication
     /// throttle, so tests can advance time without sleeping.
+    ///
+    /// Ordering rule: before handling any new control message, retry the single deferred
+    /// order-sensitive queue. If earlier commands are still blocked and the new message is
+    /// order-sensitive, enqueue (or coalesce) it behind them in that single bounded FIFO instead
+    /// of letting it overtake them.
     pub(crate) fn handle_control_message_at(
+        &mut self,
+        msg: ControlMessage,
+        now: Instant,
+    ) -> Result<Vec<SessionOutboundAction>, HostError> {
+        let mut actions = self.retry_deferred_idd_command()?;
+        if actions
+            .iter()
+            .any(|action| matches!(action, SessionOutboundAction::CloseSession))
+        {
+            return Ok(actions);
+        }
+        if self.has_deferred_control() && is_order_sensitive_control_message(&msg) {
+            let auth_peer_source = self.auth_peer_source;
+            actions.extend(self.defer_order_sensitive_control(msg, auth_peer_source));
+            return Ok(actions);
+        }
+        actions.extend(self.handle_control_message_inner(msg, now)?);
+        Ok(actions)
+    }
+
+    /// Handles one control message directly without retrying or enqueueing the deferred IDD FIFO.
+    fn handle_control_message_inner(
         &mut self,
         msg: ControlMessage,
         now: Instant,
@@ -2338,7 +4679,11 @@ impl HostSessionEngine {
                         true,
                     ),
                     topology: if accepted {
-                        Some(self.virtual_display.topology().clone())
+                        let mut topology = self.virtual_display.topology().clone();
+                        topology
+                            .displays
+                            .retain(|display| !self.excluded_display_ids.contains(&display.display_id));
+                        Some(topology)
                     } else {
                         None
                     },
@@ -2370,7 +4715,16 @@ impl HostSessionEngine {
                     &track_cfg,
                     &self.gpu_profile,
                     &self.client_caps,
-                );
+                )
+                .or_else(|| {
+                    // Defense in depth on the reconfigure path: never rebuild the encoder for a
+                    // HEVC 4:2:0 configuration the host GPU is not confirmed to encode.
+                    hevc_420_host_capability_rejection_reason(
+                        track_id,
+                        &track_cfg,
+                        &self.gpu_profile,
+                    )
+                });
                 let mut media_state_changed = false;
                 if let Some(track) = self.tracks.get_mut(&track_id) {
                     if track.health.terminal {
@@ -2392,6 +4746,7 @@ impl HostSessionEngine {
                         media_state_changed = true;
                     } else {
                         let was_quarantined = track.health.quarantined;
+                        let previous_config = track.encoder.config().clone();
                         let mut nvenc_cfg = NvencSessionConfig::from_track_config(&track_cfg);
                         // `from_track_config` cannot know the client decoder profile; enforce the
                         // negotiated H.264 capability so an explicit H.264 4:2:0 command cannot
@@ -2419,18 +4774,36 @@ impl HostSessionEngine {
                                             ControlMessage::RemoveVideoTrack { track_id },
                                         ));
                                     }
-                                } else if was_quarantined {
-                                    // Explicit `ConfigureVideoTrack` is the retry opportunity for
-                                    // a quarantined track: a successful reconfigure lifts the
-                                    // quarantine and re-announces the track's actual configuration.
-                                    track.health = TrackHealth::default();
-                                    actions.push(SessionOutboundAction::Control(
-                                        Self::video_track_config_message(
-                                            track_id,
-                                            track.display_id,
-                                            track.encoder.config(),
-                                        ),
-                                    ));
+                                } else {
+                                    let actual_config = track.encoder.config();
+                                    let actual_announcement = Self::video_track_config_message(
+                                        track_id,
+                                        track.display_id,
+                                        actual_config,
+                                    );
+                                    let differs_from_request = match &actual_announcement {
+                                        ControlMessage::ConfigureVideoTrack(actual) => {
+                                            actual != &track_cfg
+                                        }
+                                        _ => unreachable!(),
+                                    };
+                                    let config_changed =
+                                        actual_config != &previous_config || differs_from_request;
+                                    if was_quarantined {
+                                        // Explicit configuration is the retry opportunity for an
+                                        // isolated track; a successful reconfigure lifts quarantine
+                                        // and starts a fresh incomplete-recovery budget.
+                                        track.health = TrackHealth::default();
+                                        track.incomplete_recovery_attempts = 0;
+                                    }
+                                    if was_quarantined || config_changed {
+                                        // Reconfiguration may downgrade bit depth, quality or
+                                        // intra-refresh. Announce every actual change, but never
+                                        // repeat an identical configuration as a new generation.
+                                        actions.push(SessionOutboundAction::Control(
+                                            actual_announcement,
+                                        ));
+                                    }
                                 }
                             }
                             Err(err) if err.is_terminal() => {
@@ -2533,6 +4906,8 @@ impl HostSessionEngine {
                 }
                 VideoFeedback::RequestKeyframe { track_id } => {
                     if let Some(track) = self.tracks.get_mut(&track_id) {
+                        track.recovery_pending = true;
+                        track.keyframe_requested = true;
                         track.encoder.force_keyframe();
                     }
                 }
@@ -2555,16 +4930,23 @@ impl HostSessionEngine {
                             ClientCodecNegotiationState::Ready
                         };
                     }
-                    // Duplicate legacy messages during WaitingForV2 are applied without extending
-                    // the original grace deadline. After Ready this is the normal renegotiation path.
-                    actions.extend(self.apply_client_codec_caps(ClientCodecCaps {
+                    let caps = ClientCodecCaps {
                         supports_hevc_444_hw,
                         supports_av1_444_hw,
                         supports_dual_nv12_shader,
                         supports_hdr10,
                         max_refresh_hz,
                         supports_420: None,
-                    })?);
+                    };
+                    // Duplicate legacy messages update only the candidate and never extend the
+                    // original grace. Applying them early could quarantine a prebuilt track before
+                    // V2 arrives; after Ready this is the normal renegotiation path.
+                    self.client_caps = caps;
+                    if self.waiting_for_client_codec_caps() {
+                        debug!("recording legacy codec capabilities until the V2 grace expires");
+                    } else {
+                        actions.extend(self.apply_client_codec_caps(caps)?);
+                    }
                 }
                 VideoFeedback::ClientCodecCapabilitiesV2 {
                     supports_hevc_444_hw,
@@ -2610,222 +4992,25 @@ impl HostSessionEngine {
                 // Queued video and cached shards belong to the previous view; fence them before
                 // the new track layout starts streaming.
                 self.invalidate_media_state();
-                let _ = self
-                    .audio
-                    .reconfigure_scope(AudioCaptureScope::SystemGlobal);
+                self.pending_audio_scope = Some(AudioCaptureScope::SystemGlobal);
                 actions.extend(self.ensure_tracks_with_invalidation(false));
             }
             ControlMessage::VirtualDisplay(cmd) => {
-                let reconcile_request = match &cmd {
-                    VirtualDisplayCommand::ReconcileClientDisplays {
-                        request_id,
-                        displays,
-                        ..
-                    } => Some((*request_id, displays.clone())),
-                    _ => None,
-                };
-                let changes_idd_outputs = matches!(
-                    &cmd,
-                    VirtualDisplayCommand::CreateMonitor { .. }
-                        | VirtualDisplayCommand::ResizeMonitor { .. }
-                        | VirtualDisplayCommand::RemoveMonitor { .. }
-                        | VirtualDisplayCommand::MatchClientDisplays { .. }
-                        | VirtualDisplayCommand::ReconcileClientDisplays { .. }
-                );
-                let is_privacy_cmd = matches!(
-                    cmd,
-                    VirtualDisplayCommand::SetPrivacyMode { .. }
-                        | VirtualDisplayCommand::SetPrivacyBlankPhysicalMonitors { .. }
-                );
-                let mut updated = match self.virtual_display.apply_command(cmd) {
-                    Ok(updated) => updated,
-                    Err(err) => {
-                        if let Some((request_id, displays)) = reconcile_request {
-                            let detail = err.to_string();
-                            self.mapped_display_ids = Some(Vec::new());
-                            actions.extend(self.ensure_tracks());
-                            actions.push(SessionOutboundAction::Control(
-                                ControlMessage::DisplayMappingReport(DisplayMappingReport::failed(
-                                    request_id, &displays, detail,
-                                )),
-                            ));
-                            return Ok(actions);
-                        }
-                        return Err(err.into());
+                let step = self.handle_virtual_display_command(cmd, false)?;
+                match step {
+                    ControlStep::Done(step_actions) => actions.extend(step_actions),
+                    ControlStep::PendingIdd(_) => {
+                        unreachable!("synchronous virtual-display command cannot stay pending")
                     }
-                };
-                // A real capture backend must re-read the OS topology after IDD changes; the
-                // synthetic backend has no OS outputs to refresh and keeps the descriptors
-                // returned by `apply_command`.
-                if changes_idd_outputs && self.d3d11_device.is_some() {
-                    let identities = self.virtual_display.idd_os_identity_snapshot();
-                    let mut refreshed = None;
-                    let mut last_error = String::new();
-                    // IDD arrival and mode changes are asynchronous in the OS: retry briefly
-                    // until the topology stabilizes.
-                    for attempt in 0..10 {
-                        let refreshed_result = self
-                            .capture
-                            .lock()
-                            .refresh_display_topology_with_idd_identities(&identities);
-                        match refreshed_result {
-                            Ok(actual) => {
-                                let outputs_present = self
-                                    .virtual_display
-                                    .pending_display_mapping_outputs_present(&actual)
-                                    && self.virtual_display.idd_output_ids_match_actual(&actual);
-                                refreshed = Some(actual);
-                                if outputs_present {
-                                    break;
-                                }
-                                // IDD arrival is asynchronous: keep the latest real snapshot
-                                // and retry until every applied output has appeared, so only
-                                // the missing screens degrade when the window runs out.
-                                last_error =
-                                    "one or more requested outputs have not appeared in the OS topology"
-                                        .to_string();
-                                if attempt < 9 {
-                                    std::thread::sleep(std::time::Duration::from_millis(50));
-                                }
-                            }
-                            Err(err) => {
-                                last_error = err.to_string();
-                                if attempt < 9 {
-                                    std::thread::sleep(std::time::Duration::from_millis(50));
-                                }
-                            }
-                        }
-                    }
-                    let Some(mut actual) = refreshed else {
-                        let _ = self.virtual_display.take_display_mapping_report();
-                        if reconcile_request.is_none() {
-                            // A total refresh failure provides no capturable output. Run the same
-                            // standalone/legacy failure path so a confirmed create is reclaimed now.
-                            let _ = self
-                                .virtual_display
-                                .try_revalidate_pending_display_mapping_with_capture(
-                                    &prismadesk_proto::DisplayTopology {
-                                        displays: Vec::new(),
-                                        privacy_blank_screen: false,
-                                    },
-                                    |_| Ok(()),
-                                )?;
-                        }
-                        self.mapped_display_ids = Some(Vec::new());
-                        actions.extend(self.ensure_tracks());
-                        if let Some((request_id, displays)) = reconcile_request {
-                            actions.push(SessionOutboundAction::Control(
-                                ControlMessage::DisplayMappingReport(DisplayMappingReport::failed(
-                                    request_id,
-                                    &displays,
-                                    format!(
-                                        "OS display topology did not stabilize after IDD changes: {last_error}"
-                                    ),
-                                )),
-                            ));
-                        }
-                        return Ok(actions);
-                    };
-                    // Carry forward flags the OS enumeration cannot report: privacy blanking and
-                    // which virtual outputs are Seamless sandbox displays.
-                    actual.privacy_blank_screen = updated.privacy_blank_screen;
-                    for display in &mut actual.displays {
-                        if updated.displays.iter().any(|previous| {
-                            previous.display_id == display.display_id
-                                && previous.is_seamless_sandbox
-                        }) {
-                            display.is_seamless_sandbox = true;
-                        }
-                    }
-                    // Replace provisional descriptors in the pending report with the actual OS
-                    // generation before committing it for input and tracks.
-                    let capture = Arc::clone(&self.capture);
-                    let validated = self
-                        .virtual_display
-                        .try_revalidate_pending_display_mapping_with_capture(
-                            &actual,
-                            |display_id| {
-                                capture
-                                    .lock()
-                                    .reconfigure_target(CaptureTarget::DesktopDisplay {
-                                        display_id,
-                                    })
-                                    .map_err(|err| err.to_string())
-                            },
-                        )?;
-                    self.virtual_display
-                        .commit_display_topology_with_observed(&actual, validated.clone());
-                    updated = validated;
                 }
-                self.input.mapper_mut().update_from_topology(&updated);
-                actions.push(SessionOutboundAction::Control(
-                    ControlMessage::DisplayTopologyChanged(updated),
-                ));
-                // The newest reconciliation report also defines which displays may carry video
-                // tracks: failed entries never become active and sandbox displays stay internal.
-                if let Some(report) = self.virtual_display.take_display_mapping_report() {
-                    let mut seen = std::collections::BTreeSet::new();
-                    self.mapped_display_ids = Some(
-                        report
-                            .entries
-                            .iter()
-                            .filter(|entry| entry.status != DisplayMappingStatus::Failed)
-                            .filter_map(|entry| entry.applied.as_ref())
-                            .filter(|display| !display.is_seamless_sandbox)
-                            .map(|display| display.display_id)
-                            .filter(|display_id| seen.insert(*display_id))
-                            .collect(),
-                    );
-                    actions.push(SessionOutboundAction::Control(
-                        ControlMessage::DisplayMappingReport(report),
-                    ));
-                }
-                if is_privacy_cmd {
-                    actions.extend(
-                        self.poll_privacy_updates(Instant::now())
-                            .into_iter()
-                            .map(SessionOutboundAction::Control),
-                    );
-                }
-                actions.extend(self.ensure_tracks());
             }
             ControlMessage::SeamlessCommand(cmd) => {
-                let isolate_audio_requested = matches!(
-                    cmd,
-                    SeamlessClientCommand::LaunchApp {
-                        isolate_process_audio: true,
-                        ..
+                let step = self.handle_seamless_command(cmd, false)?;
+                match step {
+                    ControlStep::Done(step_actions) => actions.extend(step_actions),
+                    ControlStep::PendingIdd(_) => {
+                        unreachable!("synchronous seamless command cannot stay pending")
                     }
-                );
-                let events = self.seamless.handle_command(cmd, &mut self.virtual_display);
-                for ev in events {
-                    if let SeamlessWindowEvent::AppLaunchSucceeded {
-                        root_process_id, ..
-                    } = &ev
-                    {
-                        if isolate_audio_requested {
-                            let _ =
-                                self.audio
-                                    .reconfigure_scope(AudioCaptureScope::ProcessIsolated {
-                                        root_pid: *root_process_id,
-                                    });
-                        }
-                    }
-                    if let SeamlessWindowEvent::WindowCreated { meta } = &ev {
-                        self.input.mapper_mut().register_seamless_window(meta);
-                    }
-                    if let SeamlessWindowEvent::WindowClosed { window_id } = &ev {
-                        self.input.mapper_mut().remove_surface(*window_id);
-                    }
-                    actions.push(SessionOutboundAction::Control(
-                        ControlMessage::SeamlessEvent(ev),
-                    ));
-                }
-                // If a sandbox display was created, keep input coordinate mapping aligned with
-                // the updated topology.
-                if self.seamless.sandbox_display_id().is_some() {
-                    let topo = self.virtual_display.topology().clone();
-                    self.input.mapper_mut().update_from_topology(&topo);
                 }
             }
             ControlMessage::InputBatch(events) => {
@@ -2870,7 +5055,19 @@ impl HostSessionEngine {
                 sample_rate_hz,
                 channels,
             } => {
-                self.audio_enabled = enabled;
+                if self.audio_enabled != enabled {
+                    self.audio_enabled = enabled;
+                    // Publish the new generation and flag under the engine lock; the backend
+                    // transition runs on the audio lifecycle executor after the lock is released.
+                    let epoch = self.media.advance_audio_epoch();
+                    self.pending_audio_transitions
+                        .push(PendingAudioTransition { epoch, enabled });
+                    if self.audio_lifecycle.is_none() {
+                        // Direct synchronous engine use has no executor; keep drain readiness in
+                        // step with the flag so legacy synchronous callers keep working.
+                        self.media.publish_audio_applied_epoch(epoch);
+                    }
+                }
                 info!(
                     enabled,
                     ?codec,
@@ -2913,13 +5110,14 @@ impl HostSessionEngine {
     ///
     /// Returns an error when the audio backend fails to read packets.
     pub fn drain_audio_packets(&mut self) -> Result<Vec<AudioPacket>, HostError> {
-        if !self.can_stream() || !self.audio_enabled {
+        if !self.can_stream() || !self.audio_enabled || !self.media.audio_is_ready() {
             return Ok(Vec::new());
         }
-        let packets = self.audio.drain_packets()?;
-        if let Some(last) = packets.last() {
-            self.last_audio_seq = last.sequence;
-        }
+        let packets = match self.audio.try_lock() {
+            Some(mut audio) => audio.drain_packets()?,
+            None => return Ok(Vec::new()),
+        };
+        self.record_drained_audio_packets(&packets);
         Ok(packets)
     }
 
@@ -3023,6 +5221,13 @@ impl HostSessionEngine {
         let mut pending_configs: Vec<ControlMessage> = Vec::new();
         let mut newly_terminal_tracks: Vec<u16> = Vec::new();
         for (track_id, target) in targets {
+            if self
+                .tracks
+                .get(&track_id)
+                .is_some_and(|track| self.suspended_physical_displays.contains(&track.display_id))
+            {
+                continue;
+            }
             if let Some(track) = self.tracks.get(&track_id) {
                 if let Some(reason) = undecodable_h264_420_reason(track_id, track.encoder.config())
                 {
@@ -3042,7 +5247,34 @@ impl HostSessionEngine {
                 CaptureTarget::SeamlessWindow { hwnd, .. } => hwnd,
             };
             let started = Instant::now();
-            let capture_result = self.capture.lock().capture_next_frame(target, timeout_ms);
+            // Keep one non-blocking guard through capture, last-frame recovery and cursor drain.
+            // No path may release it and then wait to reacquire capture while holding the engine.
+            let Some(mut capture) = self.capture.try_lock() else {
+                debug!(
+                    track_id,
+                    "skipping media capture while topology enumeration owns capture"
+                );
+                continue;
+            };
+            if self.media.take_recovery_request(track_id)
+                && let Some(track) = self.tracks.get_mut(&track_id)
+            {
+                track.recovery_pending = true;
+                track.keyframe_requested = true;
+            }
+            let mut capture_result = capture.capture_next_frame(target, timeout_ms);
+            if capture_result.as_ref().is_ok_and(Option::is_none)
+                && self
+                    .tracks
+                    .get(&track_id)
+                    .is_some_and(TrackState::needs_keyframe)
+            {
+                // A static desktop can still satisfy an IDR request from its last copied image.
+                // Missing history leaves the request pending and follows the empty-tick path.
+                if let Some(frame) = capture.last_captured_frame(target) {
+                    capture_result = Ok(Some(frame));
+                }
+            }
             match capture_result {
                 Ok(Some(mut frame)) => {
                     // All tracks sampled in one tick share the same presentation timestamp.
@@ -3053,14 +5285,14 @@ impl HostSessionEngine {
                     let Some(track) = self.tracks.get_mut(&track_id) else {
                         continue;
                     };
-                    if track.recovery_pending {
+                    let recovery_required = track.needs_keyframe();
+                    if recovery_required {
                         // Re-arm on every attempt: hardware consumes `force_idr_next` before the
                         // encode can fail, so a previous failed attempt must not lose the request.
                         track.encoder.force_keyframe();
                     }
                     match track.encoder.encode_frame(&frame, false) {
                         Ok(encoded_frames) => {
-                            track.health.record_success(started.elapsed());
                             if let Some(actual) = track.encoder.take_fallback_config() {
                                 let display_id = track.display_id;
                                 info!(
@@ -3078,28 +5310,52 @@ impl HostSessionEngine {
                                 ));
                             }
                             let dual_nv12 = track.encoder.config().dual_nv12_mode;
-                            if track.recovery_pending
-                                && !Self::is_complete_keyframe_recovery_batch(
+                            let complete_recovery = !recovery_required
+                                || Self::is_complete_keyframe_recovery_batch(
                                     &encoded_frames,
                                     dual_nv12,
-                                )
-                            {
-                                // Keep recovery pending and drop the batch: predicted or partial
-                                // output cannot serve as the first decodable frame of the new epoch.
-                                debug!(
-                                    track_id,
-                                    "discarding incomplete keyframe batch while awaiting fence recovery"
                                 );
-                            } else {
-                                if track.recovery_pending {
-                                    track.recovery_pending = false;
-                                }
+                            if complete_recovery && !encoded_frames.is_empty() {
+                                // Only a real emitted batch clears failures and the explicit request.
+                                track.health.record_success(started.elapsed());
+                                track.recovery_pending = false;
+                                track.keyframe_requested = false;
+                                track.incomplete_recovery_attempts = 0;
                                 for encoded in encoded_frames {
                                     out.frames.push(TrackFrame {
                                         track_id,
                                         frame: encoded,
                                     });
                                 }
+                            } else if recovery_required {
+                                // Predicted, empty or partial output cannot complete recovery. Bound
+                                // this forced-retry loop independently of transient error budgets.
+                                track.incomplete_recovery_attempts =
+                                    track.incomplete_recovery_attempts.saturating_add(1);
+                                if track.incomplete_recovery_attempts
+                                    >= MAX_INCOMPLETE_RECOVERY_ATTEMPTS
+                                {
+                                    let reason = format!(
+                                        "forced keyframe recovery produced incomplete or empty output {MAX_INCOMPLETE_RECOVERY_ATTEMPTS} consecutive times while awaiting fence recovery"
+                                    );
+                                    Self::record_media_terminal_failure(
+                                        track_id,
+                                        track.display_id,
+                                        &mut track.health,
+                                        started.elapsed(),
+                                        &reason,
+                                    );
+                                    newly_terminal_tracks.push(track_id);
+                                } else {
+                                    track.health.record_attempt(started.elapsed());
+                                    debug!(
+                                        track_id,
+                                        attempts = track.incomplete_recovery_attempts,
+                                        "discarding incomplete keyframe batch while awaiting fence recovery"
+                                    );
+                                }
+                            } else {
+                                track.health.record_attempt(started.elapsed());
                             }
                         }
                         Err(err) => {
@@ -3126,10 +5382,12 @@ impl HostSessionEngine {
                 }
                 Ok(None) => {
                     if let Some(track) = self.tracks.get_mut(&track_id) {
-                        track.health.record_success(started.elapsed());
+                        // Empty polling preserves both consecutive failures and the last error.
+                        track.health.record_attempt(started.elapsed());
                     }
-                    // Initial / pointer-only / keepalive cursor state without a new desktop image.
-                    if let Some(cursor) = self.capture.lock().take_cursor_update(surface_id) {
+                    // Reuse the capture guard acquired above; a busy enumerator can never cause a
+                    // second lock wait while the engine is held.
+                    if let Some(cursor) = capture.take_cursor_update(surface_id) {
                         out.cursors.push(cursor);
                     }
                 }
@@ -3888,6 +6146,14 @@ const EGRESS_FLUSH_TIMEOUT: Duration = Duration::from_millis(2000);
 const EGRESS_FLUSH_GRACE: Duration = Duration::from_millis(250);
 /// Poll interval while the egress task waits for unacknowledged reliable control messages.
 const EGRESS_FLUSH_POLL_INTERVAL: Duration = Duration::from_millis(10);
+/// Bounded admission attempts for reliable track configuration (`ConfigureVideoTrack`).
+const TRACK_CONFIG_ADMISSION_ATTEMPTS: u32 = 3;
+/// Delay between failed reliable track configuration admission attempts.
+const TRACK_CONFIG_ADMISSION_RETRY_INTERVAL: Duration = Duration::from_millis(5);
+/// Bounded FIFO admission attempts for critical reliable control messages.
+const CRITICAL_CONTROL_ADMISSION_ATTEMPTS: u32 = 10;
+/// Delay between failed critical reliable control admission attempts.
+const CRITICAL_CONTROL_RETRY_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Outbound item queued for the single egress task.
 enum EgressItem {
@@ -3900,6 +6166,273 @@ enum EgressItem {
     /// Barrier that reports once earlier reliable control replies are acknowledged (or the
     /// bounded timeout expires).
     Flush(tokio::sync::oneshot::Sender<EgressFlushOutcome>),
+}
+
+/// Groups every substream and FEC shard by logical video frame before bounded-queue admission.
+fn group_logical_video_frames(
+    shards: Vec<EncodedVideoShard>,
+) -> BTreeMap<(u16, u32), Vec<EncodedVideoShard>> {
+    let mut frames = BTreeMap::new();
+    for shard in shards {
+        frames
+            .entry((shard.header.track_id, shard.header.frame_id))
+            .or_insert_with(Vec::new)
+            .push(shard);
+    }
+    frames
+}
+
+const MAX_QUEUED_VIDEO_BYTES: usize = 64 * 1024 * 1024;
+
+struct QueuedLogicalFrame {
+    epoch: u64,
+    batch: Vec<EncodedVideoShard>,
+    queued_at: Instant,
+    bytes: usize,
+    is_keyframe: bool,
+}
+
+#[derive(Default)]
+struct LatestMediaQueueState {
+    slots: BTreeMap<u16, QueuedLogicalFrame>,
+    bytes: usize,
+    /// Bytes reserved by frames popped from slots and currently in flight in the egress task.
+    inflight_bytes: usize,
+    next_track_id: u16,
+}
+
+/// Per-track latest-frame slots with a global byte bound and round-robin scheduling.
+///
+/// The global budget covers queued slots plus in-flight egress pending bytes; a frame popped by
+/// try_pop keeps its reservation until the egress task finishes, drops or requeues it.
+struct LatestMediaQueue {
+    media: Arc<MediaGate>,
+    state: Mutex<LatestMediaQueueState>,
+    notify: tokio::sync::Notify,
+}
+
+impl LatestMediaQueue {
+    fn new(media: Arc<MediaGate>) -> Arc<Self> {
+        Arc::new(Self {
+            media,
+            state: Mutex::new(LatestMediaQueueState::default()),
+            notify: tokio::sync::Notify::new(),
+        })
+    }
+
+    fn push(&self, item: EgressItem) {
+        self.push_with_reservation(item, 0);
+    }
+
+    /// Re-inserts a frame whose bytes are already reserved in inflight_bytes (for example when
+    /// the egress task found an older frame still sending on the same track).
+    fn requeue_reserved(&self, item: EgressItem, reserved_bytes: usize) {
+        self.push_with_reservation(item, reserved_bytes);
+    }
+
+    fn push_with_reservation(&self, item: EgressItem, reserved_bytes: usize) {
+        let EgressItem::Shards(epoch, batch, queued_at) = item else {
+            return;
+        };
+        let Some(first) = batch.first() else {
+            return;
+        };
+        let track_id = first.header.track_id;
+        let bytes: usize = batch.iter().map(|shard| shard.payload.len()).sum();
+        let is_keyframe = first.header.is_keyframe();
+        let reserved_bytes = reserved_bytes.min(bytes);
+        let mut state = self.state.lock();
+        let previous = state.slots.remove(&track_id);
+        let previous_bytes = previous.as_ref().map_or(0, |frame| frame.bytes);
+        let keep_previous_keyframe = previous
+            .as_ref()
+            .is_some_and(|frame| frame.is_keyframe && !is_keyframe);
+        if keep_previous_keyframe {
+            // Preserve the unsent recovery point; the newer predicted frame is dropped, so its
+            // successors need a fresh keyframe rather than an undecodable reference chain.
+            if let Some(frame) = previous {
+                state.slots.insert(track_id, frame);
+            }
+            state.inflight_bytes = state.inflight_bytes.saturating_sub(reserved_bytes);
+            drop(state);
+            self.media.request_recovery(track_id);
+            return;
+        }
+        let projected_bytes = state
+            .bytes
+            .saturating_sub(previous_bytes)
+            .saturating_add(bytes);
+        let projected_inflight = state.inflight_bytes.saturating_sub(reserved_bytes);
+        let projected_total = projected_bytes.saturating_add(projected_inflight);
+        if bytes > MAX_QUEUED_VIDEO_BYTES || projected_total > MAX_QUEUED_VIDEO_BYTES {
+            // Keep any existing slot on byte-bound rejection; only the new frame is dropped.
+            if let Some(frame) = previous {
+                state.slots.insert(track_id, frame);
+            }
+            state.inflight_bytes = projected_inflight;
+            drop(state);
+            self.media.request_recovery(track_id);
+            return;
+        }
+        let request_recovery = previous
+            .as_ref()
+            .is_some_and(|frame| !frame.is_keyframe && !is_keyframe);
+        state.bytes = projected_bytes;
+        state.inflight_bytes = projected_inflight;
+        state.slots.insert(
+            track_id,
+            QueuedLogicalFrame {
+                epoch,
+                batch,
+                queued_at,
+                bytes,
+                is_keyframe,
+            },
+        );
+        drop(state);
+        if request_recovery {
+            self.media.request_recovery(track_id);
+        }
+        self.notify.notify_one();
+    }
+
+    /// Reserves budget for a frame entering egress pending that was not popped from a slot.
+    fn try_reserve_inflight(&self, track_id: u16, bytes: usize) -> bool {
+        let mut state = self.state.lock();
+        let projected_total = state
+            .bytes
+            .saturating_add(state.inflight_bytes)
+            .saturating_add(bytes);
+        if bytes > MAX_QUEUED_VIDEO_BYTES || projected_total > MAX_QUEUED_VIDEO_BYTES {
+            drop(state);
+            self.media.request_recovery(track_id);
+            false
+        } else {
+            state.inflight_bytes = state.inflight_bytes.saturating_add(bytes);
+            true
+        }
+    }
+
+    fn release_inflight(&self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        let mut state = self.state.lock();
+        state.inflight_bytes = state.inflight_bytes.saturating_sub(bytes);
+    }
+
+    #[cfg(test)]
+    fn total_bytes(&self) -> usize {
+        let state = self.state.lock();
+        state.bytes.saturating_add(state.inflight_bytes)
+    }
+
+    fn try_pop(&self) -> Option<EgressItem> {
+        let mut state = self.state.lock();
+        let start = state.next_track_id;
+        let track_id = state
+            .slots
+            .range(start..)
+            .next()
+            .map(|(track_id, _)| *track_id)
+            .or_else(|| state.slots.keys().next().copied())?;
+        let frame = state.slots.remove(&track_id).expect("selected slot exists");
+        state.bytes = state.bytes.saturating_sub(frame.bytes);
+        // Keep the popped frame reserved until egress finishes or drops it.
+        state.inflight_bytes = state.inflight_bytes.saturating_add(frame.bytes);
+        state.next_track_id = track_id.saturating_add(1);
+        Some(EgressItem::Shards(
+            frame.epoch,
+            frame.batch,
+            frame.queued_at,
+        ))
+    }
+
+    async fn pop(&self) -> EgressItem {
+        loop {
+            if let Some(item) = self.try_pop() {
+                return item;
+            }
+            self.notify.notified().await;
+        }
+    }
+}
+
+/// Submits audio transitions produced under the engine lock to the lifecycle executor.
+fn submit_pending_audio_transitions(
+    lifecycle: &AudioLifecycle,
+    transitions: Vec<PendingAudioTransition>,
+    audio: &Arc<Mutex<Box<dyn AudioCaptureBackend>>>,
+) {
+    for transition in transitions {
+        lifecycle.request_transition(transition.epoch, transition.enabled, Arc::clone(audio));
+    }
+}
+
+/// Submits any deferred audio scope change produced by a handled control message.
+fn submit_pending_audio_scope(engine: &Arc<Mutex<HostSessionEngine>>, lifecycle: &AudioLifecycle) {
+    let pending = {
+        let mut guard = engine.lock();
+        guard
+            .take_pending_audio_scope()
+            .map(|scope| (scope, guard.audio_handle()))
+    };
+    if let Some((scope, audio)) = pending {
+        lifecycle.request_scope(scope, audio);
+    }
+}
+
+/// Applies one audio config command to the engine and completes its backend transition through
+/// the attached audio lifecycle executor (or a temporary executor for synchronous tests).
+#[cfg(test)]
+async fn apply_audio_config_command(
+    engine: &Arc<Mutex<HostSessionEngine>>,
+    message: ControlMessage,
+) -> Result<Vec<SessionOutboundAction>, HostError> {
+    let (actions, transitions, audio, media, attached) = {
+        let mut guard = engine.lock();
+        let actions = guard.handle_control_message(message)?;
+        let transitions = guard.take_pending_audio_transitions();
+        let audio = guard.audio_handle();
+        let media = Arc::clone(&guard.media);
+        let attached = guard.audio_lifecycle.clone();
+        (actions, transitions, audio, media, attached)
+    };
+    if transitions.is_empty() && attached.is_none() {
+        return Ok(actions);
+    }
+    let temporary = attached.is_none();
+    let lifecycle = attached.unwrap_or_else(|| AudioLifecycle::spawn(media));
+    submit_pending_audio_transitions(&lifecycle, transitions, &audio);
+    lifecycle.flush_future().await;
+    if temporary {
+        lifecycle.abort();
+    }
+    Ok(actions)
+}
+
+/// Sends one drained audio batch through the generation-gated direct-send barrier.
+///
+/// Stops at the first stale-generation packet so buffered packets from an older generation can
+/// never drain after mute or after a rapid resume moved to the next generation.
+async fn forward_audio_packets<'a, F, Fut, T>(
+    media: &MediaGate,
+    audio_epoch: u64,
+    packets: &'a [AudioPacket],
+    mut send: F,
+) where
+    F: FnMut(&'a AudioPacket) -> Fut,
+    Fut: Future<Output = T>,
+{
+    for packet in packets {
+        if media
+            .send_audio_direct(audio_epoch, send(packet))
+            .await
+            .is_none()
+        {
+            break;
+        }
+    }
 }
 
 /// Enqueues the control replies from one handled control message while the caller holds the
@@ -3929,40 +6462,317 @@ struct EgressFlushOutcome {
     acknowledged: bool,
     /// Number of reliable control messages still awaiting acknowledgement.
     pending_control: usize,
-    /// Last `send_control` error observed before the barrier, if any.
+    /// Last reliable-control admission failure observed before the barrier, if any.
+    ///
+    /// Only failures to admit (queue) a reliable control message are recorded here. An initial
+    /// send failure after reliable-queue ownership, unreliable control (Ping/Pong, pure pointer
+    /// move) send failures and video/audio traffic failures never feed this field.
     send_error: Option<String>,
 }
 
 /// Spawns the single egress task that serializes control replies, NACK retransmissions and
 /// video bursts. Returns the last unflushed `send_control` error when the task exits on its own.
+/// One admitted logical video frame currently being sent by the egress task.
+struct PendingEgressFrame {
+    epoch: u64,
+    batch: Vec<EncodedVideoShard>,
+    offset: usize,
+    queued_at: Instant,
+    reserved_bytes: usize,
+}
+
+/// Egress pending frames that release their in-flight byte reservations on removal or drop.
+struct PendingEgressFrames {
+    frames: BTreeMap<u16, PendingEgressFrame>,
+    media_queue: Arc<LatestMediaQueue>,
+}
+
+impl PendingEgressFrames {
+    fn new(media_queue: Arc<LatestMediaQueue>) -> Self {
+        Self {
+            frames: BTreeMap::new(),
+            media_queue,
+        }
+    }
+
+    fn contains_key(&self, track_id: u16) -> bool {
+        self.frames.contains_key(&track_id)
+    }
+
+    fn insert(&mut self, track_id: u16, frame: PendingEgressFrame) {
+        self.frames.insert(track_id, frame);
+    }
+
+    fn next_track(&self, start: u16) -> Option<u16> {
+        self.frames
+            .range(start..)
+            .next()
+            .map(|(track_id, _)| *track_id)
+            .or_else(|| self.frames.keys().next().copied())
+    }
+
+    fn get_mut(&mut self, track_id: u16) -> Option<&mut PendingEgressFrame> {
+        self.frames.get_mut(&track_id)
+    }
+
+    fn remove(&mut self, track_id: u16) -> Option<PendingEgressFrame> {
+        let frame = self.frames.remove(&track_id)?;
+        self.media_queue.release_inflight(frame.reserved_bytes);
+        Some(frame)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.frames.is_empty()
+    }
+}
+
+impl Drop for PendingEgressFrames {
+    fn drop(&mut self) {
+        let reserved: usize = self.frames.values().map(|frame| frame.reserved_bytes).sum();
+        if reserved > 0 {
+            self.media_queue.release_inflight(reserved);
+        }
+    }
+}
+
+/// Returns whether losing `message` would leave the peer with stale session or track state.
+///
+/// Mirrors the desktop host's critical set: track removal, every `AuthResult`, topology updates
+/// and mapping reports.
+fn is_critical_control_message(message: &ControlMessage) -> bool {
+    matches!(
+        message,
+        ControlMessage::RemoveVideoTrack { .. }
+            | ControlMessage::AuthResult { .. }
+            | ControlMessage::DisplayTopologyChanged(_)
+            | ControlMessage::DisplayMappingReport(_)
+    )
+}
+
+/// Short message kind used in logs and the host-side session-ending reason.
+fn critical_control_label(message: &ControlMessage) -> &'static str {
+    match message {
+        ControlMessage::RemoveVideoTrack { .. } => "RemoveVideoTrack",
+        ControlMessage::AuthResult {
+            accepted: false, ..
+        } => "rejected AuthResult",
+        ControlMessage::AuthResult { .. } => "AuthResult",
+        ControlMessage::DisplayTopologyChanged(_) => "DisplayTopologyChanged",
+        ControlMessage::DisplayMappingReport(_) => "DisplayMappingReport",
+        _ => "control message",
+    }
+}
+
+/// Returns whether `message` takes the transport's unreliable early-exit path.
+///
+/// Delegates to the transport's own classification (`Ping`/`Pong` liveness, or pure pointer
+/// movement batches) so host and transport cannot disagree.
+fn uses_unreliable_control_path(message: &ControlMessage) -> bool {
+    prismadesk_net::uses_unreliable_control_path(message)
+}
+
+/// Admits one critical reliable control message into the reliable queue, retrying in place.
+///
+/// The egress task waits in FIFO order while retrying (10 attempts, 100 ms apart), preserving
+/// order with later control messages. A message taken by the reliable queue is accepted even
+/// when its initial network send fails, because retransmission then owns delivery. Exhausting
+/// the bounded attempts returns a reason that ends the host-side session (teardown and local
+/// `SessionEnded`) instead of silently dropping the message.
+///
+/// Client visibility boundary: when a critical message (for example `RemoveVideoTrack` or a
+/// rejected `AuthResult`) cannot be queued, nothing about it reaches the peer. The host sends
+/// no close packet; the peer can only learn of host loss through its inbound idle timeout
+/// (10 s by default), and the client enters `Failed` only from that timeout or an
+/// `AuthResult { accepted: false }`. The client treats `recv_event` errors as transient, and a
+/// relay TCP disconnect is treated as transient and fails back to the UDP relay when an active
+/// `RelayTls443` path with a valid relay ticket exists. During that window the peer keeps
+/// rendering its last received frame. Ending the host session must not be read as the peer
+/// having already removed the track.
+async fn admit_critical_control(
+    transport: &HybridSessionTransport,
+    message: &ControlMessage,
+) -> Result<(), String> {
+    let label = critical_control_label(message);
+    let mut last_error = None;
+    for attempt in 1..=CRITICAL_CONTROL_ADMISSION_ATTEMPTS {
+        match transport.admit_control_for_recovery(message).await {
+            Ok(admission) => {
+                if let Err(error) = admission.first_send_result {
+                    debug!(
+                        %error,
+                        control = label,
+                        "critical control initial send failed; reliable queue owns retransmission"
+                    );
+                }
+                return Ok(());
+            }
+            Err(error) => {
+                last_error = Some(error.to_string());
+                if attempt < CRITICAL_CONTROL_ADMISSION_ATTEMPTS {
+                    debug!(
+                        %error,
+                        control = label,
+                        attempt,
+                        "critical control was not admitted yet; retrying in order"
+                    );
+                    tokio::time::sleep(CRITICAL_CONTROL_RETRY_INTERVAL).await;
+                }
+            }
+        }
+    }
+    Err(format!(
+        "failed to queue critical control message {label} after {CRITICAL_CONTROL_ADMISSION_ATTEMPTS} attempts: {}",
+        last_error.unwrap_or_else(|| "reliable control admission failed".into())
+    ))
+}
+
+/// Admits one reliable track configuration message into the reliable queue with bounded retries.
+///
+/// Only an outer admission error (for example a full reliable queue) is retried; an accepted
+/// message is never enqueued twice. An initial-send error after admission is logged at debug
+/// level only because reliable retransmission owns delivery.
+async fn admit_track_configuration(
+    transport: &HybridSessionTransport,
+    message: &ControlMessage,
+) -> Result<(), String> {
+    let mut last_error = None;
+    for attempt in 1..=TRACK_CONFIG_ADMISSION_ATTEMPTS {
+        match transport.admit_control_for_recovery(message).await {
+            Ok(admission) => {
+                if let Err(error) = admission.first_send_result {
+                    debug!(
+                        %error,
+                        "reliable track configuration initial send failed; reliable queue owns retransmission"
+                    );
+                }
+                return Ok(());
+            }
+            Err(error) => {
+                last_error = Some(error.to_string());
+                if attempt < TRACK_CONFIG_ADMISSION_ATTEMPTS {
+                    debug!(
+                        %error,
+                        attempt,
+                        "reliable track configuration was not admitted yet; retrying"
+                    );
+                    tokio::time::sleep(TRACK_CONFIG_ADMISSION_RETRY_INTERVAL).await;
+                }
+            }
+        }
+    }
+    Err(last_error.unwrap_or_else(|| "reliable track configuration admission failed".into()))
+}
+
 fn spawn_egress_task(
     transport: Arc<HybridSessionTransport>,
     media: Arc<MediaGate>,
     mut control_rx: tokio::sync::mpsc::UnboundedReceiver<EgressItem>,
     mut retransmit_rx: tokio::sync::mpsc::Receiver<EgressItem>,
-    mut media_rx: tokio::sync::mpsc::Receiver<EgressItem>,
+    media_queue: Arc<LatestMediaQueue>,
 ) -> tokio::task::JoinHandle<Option<String>> {
     tokio::spawn(async move {
-        let mut pending: Option<(u64, Vec<EncodedVideoShard>, usize, Instant)> = None;
+        let mut pending = PendingEgressFrames::new(Arc::clone(&media_queue));
+        let mut next_track_id = 0_u16;
         let mut last_send_error: Option<String> = None;
+        // A track becomes eligible only after its actual configuration entered reliable transport.
+        let mut ready_tracks = BTreeSet::new();
         loop {
-            let item = tokio::select! {
-                // Biased polling checks control first, then retransmits, then video. A pending
-                // burst returns here after every eight shards and rechecks reliable control.
+            let (item, from_media_queue) = tokio::select! {
+                // Reliable control remains first. Video bursts from different tracks rotate every
+                // eight shards, and new tracks may be admitted while another burst is in flight.
                 biased;
-                Some(item) = control_rx.recv() => Some(item),
-                Some(item) = retransmit_rx.recv(), if pending.is_none() => Some(item),
-                Some(item) = media_rx.recv(), if pending.is_none() => Some(item),
-                _ = tokio::task::yield_now(), if pending.is_some() => None,
-                else => break,
+                item = control_rx.recv() => {
+                    let Some(item) = item else { break };
+                    (Some(item), false)
+                }
+                Some(item) = retransmit_rx.recv() => (Some(item), false),
+                item = media_queue.pop() => (Some(item), true),
+                _ = tokio::task::yield_now(), if !pending.is_empty() => (None, false),
             };
             let mut control_handled = false;
             match item {
                 Some(EgressItem::Control(msg)) => {
                     control_handled = true;
-                    if let Err(err) = transport.send_control(&msg).await {
-                        warn!(?err, "egress failed to send reliable control message");
-                        last_send_error = Some(err.to_string());
+                    let config_track = match &msg {
+                        ControlMessage::ConfigureVideoTrack(config) => Some(config.track_id),
+                        _ => None,
+                    };
+                    if let ControlMessage::RemoveVideoTrack { track_id } = &msg {
+                        ready_tracks.remove(track_id);
+                    }
+                    if let Some(track_id) = config_track {
+                        // Block both old and new media until this configuration is reliably queued.
+                        ready_tracks.remove(&track_id);
+                        match admit_track_configuration(&transport, &msg).await {
+                            Ok(()) => {
+                                ready_tracks.insert(track_id);
+                                // A configuration change or a period with failed configuration
+                                // delivery always restarts this track from a keyframe.
+                                media.request_recovery(track_id);
+                            }
+                            Err(error) => {
+                                warn!(
+                                    %error,
+                                    track_id,
+                                    "video track configuration was not admitted; isolating track and removing it at the client"
+                                );
+                                last_send_error = Some(error);
+                                // Explicitly terminate the affected track instead of leaving it
+                                // silently blocked forever: keep it out of `ready_tracks` so no
+                                // media escapes, and send `RemoveVideoTrack` over the critical
+                                // path. A later admitted `ConfigureVideoTrack` starts a new track
+                                // lifetime. If the removal itself cannot be queued, egress ends and
+                                // the host session tears down with that reason.
+                                let removal = ControlMessage::RemoveVideoTrack { track_id };
+                                if let Err(reason) =
+                                    admit_critical_control(&transport, &removal).await
+                                {
+                                    warn!(
+                                        %reason,
+                                        track_id,
+                                        "critical RemoveVideoTrack could not be queued; ending host session"
+                                    );
+                                    media.record_egress_termination(reason.clone());
+                                    return Some(reason);
+                                }
+                            }
+                        }
+                    } else if is_critical_control_message(&msg) {
+                        if let Err(reason) = admit_critical_control(&transport, &msg).await {
+                            warn!(
+                                %reason,
+                                control = critical_control_label(&msg),
+                                "critical control message could not be queued; ending host session"
+                            );
+                            media.record_egress_termination(reason.clone());
+                            return Some(reason);
+                        }
+                    } else {
+                        match transport.admit_control_for_recovery(&msg).await {
+                            Ok(admission) => {
+                                if let Err(error) = admission.first_send_result {
+                                    debug!(
+                                        %error,
+                                        "reliable control initial send failed; reliable queue owns retransmission"
+                                    );
+                                }
+                            }
+                            Err(error)
+                                if uses_unreliable_control_path(&msg)
+                                    && matches!(&error, prismadesk_net::NetError::Protocol(_)) =>
+                            {
+                                // Ping/Pong and pure pointer-move batches use the unreliable
+                                // early-exit path. Their send failures are not reliable-control
+                                // admission failures and never feed Flush `send_error`.
+                                if let Err(error) = transport.send_control(&msg).await {
+                                    debug!(%error, "unreliable control send failed");
+                                }
+                            }
+                            Err(error) => {
+                                warn!(%error, "reliable control was not admitted");
+                                last_send_error = Some(error.to_string());
+                            }
+                        }
                     }
                 }
                 Some(EgressItem::MediaBarrier) => {
@@ -3970,7 +6780,55 @@ fn spawn_egress_task(
                     media.wait_for_direct_sends().await;
                 }
                 Some(EgressItem::Shards(epoch, batch, queued_at)) => {
-                    pending = Some((epoch, batch, 0, queued_at));
+                    let bytes: usize = batch.iter().map(|shard| shard.payload.len()).sum();
+                    let ready = batch
+                        .first()
+                        .is_some_and(|shard| ready_tracks.contains(&shard.header.track_id));
+                    if !ready {
+                        debug!(
+                            "dropping video from a track whose configuration is not reliably queued"
+                        );
+                        if from_media_queue {
+                            media_queue.release_inflight(bytes);
+                        }
+                        continue;
+                    }
+                    let Some(track_id) = batch.first().map(|shard| shard.header.track_id) else {
+                        if from_media_queue {
+                            media_queue.release_inflight(bytes);
+                        }
+                        continue;
+                    };
+                    let reserved_bytes = if from_media_queue {
+                        bytes
+                    } else if media_queue.try_reserve_inflight(track_id, bytes) {
+                        bytes
+                    } else {
+                        debug!(
+                            track_id,
+                            bytes,
+                            "dropping video frame that exceeds the queue and in-flight byte budget"
+                        );
+                        continue;
+                    };
+                    if pending.contains_key(track_id) {
+                        // Never mix a newer logical frame into an offset that is already sending.
+                        media_queue.requeue_reserved(
+                            EgressItem::Shards(epoch, batch, queued_at),
+                            reserved_bytes,
+                        );
+                    } else {
+                        pending.insert(
+                            track_id,
+                            PendingEgressFrame {
+                                epoch,
+                                batch,
+                                offset: 0,
+                                queued_at,
+                                reserved_bytes,
+                            },
+                        );
+                    }
                 }
                 Some(EgressItem::Flush(ack)) => {
                     control_handled = true;
@@ -3997,40 +6855,59 @@ fn spawn_egress_task(
                 }
                 None => {}
             }
+            let mut recovery_track = None;
             if !control_handled {
-                let finished = if let Some((epoch, batch, offset, queued_at)) = pending.as_mut() {
-                    let end = (*offset + 8).min(batch.len());
-                    let is_keyframe = batch
-                        .first()
-                        .is_some_and(|shard| shard.header.is_keyframe());
-                    // Stale predicted frames are useless and their successors are not safely
-                    // decodable. A keyframe remains eligible as the recovery restart point.
-                    let expired = !is_keyframe && queued_at.elapsed() > Duration::from_millis(100);
-                    let mut valid = !expired;
-                    if valid {
-                        for shard in &batch[*offset..end] {
-                            let Some(result) = media
-                                .send_if_current(*epoch, transport.send_video_shard(shard))
-                                .await
-                            else {
-                                valid = false;
-                                break;
-                            };
-                            if let Err(err) = result {
-                                debug!("video shard send failed: {err}");
-                                valid = false;
-                                break;
+                if let Some(track_id) = pending.next_track(next_track_id) {
+                    next_track_id = track_id.saturating_add(1);
+                    let done;
+                    {
+                        let frame = pending
+                            .get_mut(track_id)
+                            .expect("selected pending track exists");
+                        let end = (frame.offset + 8).min(frame.batch.len());
+                        let is_keyframe = frame
+                            .batch
+                            .first()
+                            .is_some_and(|shard| shard.header.is_keyframe());
+                        // Stale predicted frames are useless and their successors are not safely
+                        // decodable. A keyframe remains eligible as the recovery restart point.
+                        let expired = !is_keyframe
+                            && frame.queued_at.elapsed() > Duration::from_millis(100);
+                        if expired {
+                            recovery_track = Some(track_id);
+                        }
+                        let ready = frame
+                            .batch
+                            .first()
+                            .is_some_and(|shard| ready_tracks.contains(&shard.header.track_id));
+                        let mut valid = ready && !expired;
+                        if valid {
+                            for shard in &frame.batch[frame.offset..end] {
+                                let Some(result) = media
+                                    .send_if_current(frame.epoch, transport.send_video_shard(shard))
+                                    .await
+                                else {
+                                    valid = false;
+                                    break;
+                                };
+                                if let Err(err) = result {
+                                    debug!("video shard send failed: {err}");
+                                    recovery_track = Some(shard.header.track_id);
+                                    valid = false;
+                                    break;
+                                }
                             }
                         }
+                        frame.offset = end;
+                        done = !valid || frame.offset >= frame.batch.len();
                     }
-                    *offset = end;
-                    !valid || *offset >= batch.len()
-                } else {
-                    false
-                };
-                if finished {
-                    pending = None;
+                    if done {
+                        let _ = pending.remove(track_id);
+                    }
                 }
+            }
+            if let Some(track_id) = recovery_track {
+                media.request_recovery(track_id);
             }
         }
         last_send_error
@@ -4231,6 +7108,9 @@ async fn run_peer_session(
     initial_engine.set_session_id(session_id);
     let media = Arc::clone(&initial_engine.media);
     let capture_handle = initial_engine.capture_handle();
+    let audio_handle = initial_engine.audio_handle();
+    let audio_lifecycle = AudioLifecycle::spawn(Arc::clone(&media));
+    initial_engine.set_audio_lifecycle(audio_lifecycle.clone());
     let engine = Arc::new(Mutex::new(initial_engine));
 
     // One egress task serializes every burst: control replies first, then NACK retransmissions,
@@ -4238,8 +7118,8 @@ async fn run_peer_session(
     // senders can never multiply a burst.
     let (control_tx, control_rx) = tokio::sync::mpsc::unbounded_channel::<EgressItem>();
     let (retransmit_tx, retransmit_rx) = tokio::sync::mpsc::channel::<EgressItem>(8);
-    // One queued frame at most: the media task waits instead of piling up multi-megabyte batches.
-    let (media_tx, media_rx) = tokio::sync::mpsc::channel::<EgressItem>(1);
+    // Per-track latest slots prevent one large keyframe from blocking unrelated tracks.
+    let media_queue = LatestMediaQueue::new(Arc::clone(&media));
     // Set only after the media task flushed its terminal rejection through the reliable control
     // FIFO; the control loop watches it to stop the session and tear down all tasks.
     let session_terminated = Arc::new(AtomicBool::new(false));
@@ -4248,7 +7128,7 @@ async fn run_peer_session(
         Arc::clone(&media),
         control_rx,
         retransmit_rx,
-        media_rx,
+        Arc::clone(&media_queue),
     );
 
     // Independent fast 5ms audio drain + periodic MediaSyncClock + OS clipboard change poller:
@@ -4256,6 +7136,7 @@ async fn run_peer_session(
     let audio_aux_task = {
         let media = Arc::clone(&media);
         let engine = Arc::clone(&engine);
+        let audio_handle = Arc::clone(&audio_handle);
         let transport = Arc::clone(&transport);
         let control_tx = control_tx.clone();
         let session_terminated = Arc::clone(&session_terminated);
@@ -4272,12 +7153,11 @@ async fn run_peer_session(
                     continue;
                 }
                 tick_count = tick_count.wrapping_add(1);
-                let (epoch, audio_packets, clip_msgs, sync_clock) = {
+                let (audio_allowed, epoch, clip_msgs, sync_clock) = {
                     let mut guard = engine.lock();
                     if !guard.can_stream() {
                         continue;
                     }
-                    let pkts = guard.drain_audio_packets().unwrap_or_default();
                     // At 5 ms per tick: clipboard poll every ~150 ms, sync clock every ~250 ms.
                     let clips = if tick_count.is_multiple_of(30) {
                         guard.poll_clipboard_updates()
@@ -4289,18 +7169,53 @@ async fn run_peer_session(
                     } else {
                         None
                     };
-                    (media.current(), pkts, clips, sync)
+                    (
+                        guard.audio_enabled && media.audio_is_ready(),
+                        media.current_audio_epoch(),
+                        clips,
+                        sync,
+                    )
                 };
-
-                for pkt in &audio_packets {
-                    if media
-                        .send_direct(epoch, transport.send_audio(pkt))
-                        .await
-                        .is_none()
+                let audio_packets = if audio_allowed {
+                    let audio = Arc::clone(&audio_handle);
+                    let drain_media = Arc::clone(&media);
+                    match tokio::task::spawn_blocking(move || {
+                        let mut audio = audio.lock();
+                        // Re-check after taking the audio lock: a mute/resume generation that
+                        // advanced while this task was queued must not drain and forward a batch
+                        // captured under the old epoch.
+                        if drain_media.current_audio_epoch() != epoch
+                            || !drain_media.audio_is_ready()
+                        {
+                            return Ok(Vec::new());
+                        }
+                        audio.drain_packets()
+                    })
+                    .await
                     {
-                        break;
+                        Ok(Ok(packets)) => packets,
+                        Ok(Err(err)) => {
+                            debug!("audio drain failed: {err}");
+                            Vec::new()
+                        }
+                        Err(err) => {
+                            warn!("audio drain task failed: {err}");
+                            Vec::new()
+                        }
+                    }
+                } else {
+                    Vec::new()
+                };
+                if media.current_audio_epoch() == epoch && media.audio_is_ready() {
+                    let mut guard = engine.lock();
+                    if guard.audio_enabled {
+                        guard.record_drained_audio_packets(&audio_packets);
                     }
                 }
+                forward_audio_packets(&media, epoch, &audio_packets, |packet| {
+                    transport.send_audio(packet)
+                })
+                .await;
                 for msg in clip_msgs {
                     let _ = control_tx.send(EgressItem::Control(msg));
                 }
@@ -4407,68 +7322,19 @@ async fn run_peer_session(
                         continue;
                     }
                 };
-                // Keep the existing one-batch channel, but make each item one encoded frame
-                // (one substream for Dual-NV12) with independent byte and age accounting.
-                let mut frames = BTreeMap::<(u16, u8, u32), Vec<EncodedVideoShard>>::new();
-                for shard in shards {
-                    frames
-                        .entry((
-                            shard.header.track_id,
-                            shard.header.substream_id,
-                            shard.header.frame_id,
-                        ))
-                        .or_default()
-                        .push(shard);
-                }
-                let mut closed = false;
-                for ((track_id, _, _), batch) in frames {
+                // One channel item is one complete logical frame, including every Dual-NV12
+                // substream. Capacity, expiry and dependency recovery therefore apply atomically.
+                let frames = group_logical_video_frames(shards);
+                for ((track_id, _), batch) in frames {
                     let bytes: usize = batch.iter().map(|shard| shard.payload.len()).sum();
-                    let is_keyframe = batch
-                        .first()
-                        .is_some_and(|shard| shard.header.is_keyframe());
-                    if bytes > 64 * 1024 * 1024 {
+                    if bytes > MAX_QUEUED_VIDEO_BYTES {
                         debug!(track_id, bytes, "oversized video frame dropped");
-                        let _ =
-                            engine
-                                .lock()
-                                .handle_control_message(ControlMessage::VideoFeedback(
-                                    VideoFeedback::RequestKeyframe { track_id },
-                                ));
+                        media.request_recovery(track_id);
                         continue;
                     }
-                    let item = EgressItem::Shards(epoch, batch, Instant::now());
-                    if is_keyframe {
-                        // Never discard the recovery point. The one-slot queue still bounds memory;
-                        // egress rechecks reliable control every eight shards while sending it.
-                        if media_tx.send(item).await.is_err() {
-                            closed = true;
-                            break;
-                        }
-                    } else {
-                        match media_tx.try_send(item) {
-                            Ok(()) => {}
-                            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-                                // A dropped predicted frame invalidates its successors. Recover at
-                                // the next keyframe instead of queueing an undecodable suffix.
-                                debug!(
-                                    track_id,
-                                    bytes, "video queue full; predicted frame dropped"
-                                );
-                                let _ = engine.lock().handle_control_message(
-                                    ControlMessage::VideoFeedback(VideoFeedback::RequestKeyframe {
-                                        track_id,
-                                    }),
-                                );
-                            }
-                            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
-                                closed = true;
-                                break;
-                            }
-                        }
-                    }
-                }
-                if closed {
-                    break;
+                    // Admission is non-blocking for every track, including keyframes. Per-track
+                    // replacement and the shared byte bound are handled by the queue itself.
+                    media_queue.push(EgressItem::Shards(epoch, batch, Instant::now()));
                 }
             }
         })
@@ -4495,6 +7361,37 @@ async fn run_peer_session(
                 info!(session_id, "all active video tracks failed; ending session");
                 break;
             }
+            if let Some(reason) = media.egress_termination_reason() {
+                warn!(
+                    %reason,
+                    session_id,
+                    "egress stopped after critical control admission failed; ending session"
+                );
+                break;
+            }
+            let deferred_epoch = media.current();
+            let deferred_actions = retry_deferred_idd_command_off_lock(
+                &engine,
+                &capture_handle,
+                &audio_lifecycle,
+            )
+            .await?;
+            if deferred_epoch != media.current() {
+                let _ = control_tx.send(EgressItem::MediaBarrier);
+            }
+            let (retransmit, close_after_deferred) =
+                enqueue_control_actions(deferred_actions, &control_tx);
+            debug_assert!(retransmit.is_empty());
+            if close_after_deferred {
+                let outcome = flush_egress_pumping_inbound(
+                    &transport,
+                    &control_tx,
+                    EGRESS_FLUSH_TIMEOUT + EGRESS_FLUSH_GRACE,
+                )
+                .await;
+                log_egress_flush_outcome(&outcome, "deferred IDD command close flush");
+                break;
+            }
             let now = Instant::now();
             if now >= next_privacy_poll {
                 next_privacy_poll = now + Duration::from_millis(200);
@@ -4518,13 +7415,13 @@ async fn run_peer_session(
                     let epoch = media.current();
                     let close_session = {
                         let mut guard = engine.lock();
-                        let actions = guard.poll_physical_topology_updates(observation);
+                        let actions = guard.poll_physical_topology_observation(observation);
+                        if epoch != media.current() {
+                            let _ = control_tx.send(EgressItem::MediaBarrier);
+                        }
                         if actions.is_empty() {
                             false
                         } else {
-                            if epoch != media.current() {
-                                let _ = control_tx.send(EgressItem::MediaBarrier);
-                            }
                             let (_, close_session) = enqueue_control_actions(actions, &control_tx);
                             close_session
                         }
@@ -4567,19 +7464,24 @@ async fn run_peer_session(
                     // report the shared relay address, so they are bucketed globally only.
                     let auth_peer = auth_peer_source_from_path(transport.active_path());
                     let epoch = media.current();
+                    let actions = process_inbound_control_off_lock(
+                        &engine,
+                        &capture_handle,
+                        &audio_lifecycle,
+                        auth_peer,
+                        ctrl_msg,
+                    )
+                    .await?;
                     let (retransmit, close_session, authenticated_now) = {
-                        let mut guard = engine.lock();
-                        guard.set_auth_peer_source(auth_peer);
-                        let actions = guard.handle_control_message(ctrl_msg)?;
+                        let guard = engine.lock();
                         let mut authenticated_now = false;
                         if !ownership_claimed && guard.is_authenticated() {
                             ownership_claimed = true;
                             claim_host_display_ownership(&host_device_id, session_id);
                             authenticated_now = true;
                         }
-                        // Only this control loop advances the epoch. Queue the barrier and all
-                        // track-notification control replies on the reliable FIFO while still
-                        // holding the engine lock, matching the media task's locked enqueue order.
+                        // Only this control loop advances the video epoch. Audio has an independent
+                        // generation and an ordered direct-send barrier in its command helper.
                         if epoch != media.current() {
                             let _ = control_tx.send(EgressItem::MediaBarrier);
                         }
@@ -4674,6 +7576,7 @@ async fn run_peer_session(
     drop(banner_guard);
     media_task.abort();
     audio_aux_task.abort();
+    audio_lifecycle.abort();
     let _ = media_task.await;
     let _ = audio_aux_task.await;
     // Never abort the egress task before its queued reliable control replies are acknowledged
@@ -4704,6 +7607,10 @@ async fn run_peer_session(
                 "all active video tracks exhausted their failure budget".into(),
             ))
         }
+        Ok(()) => match media.egress_termination_reason() {
+            Some(reason) => Err(HostError::ControlAdmission(reason)),
+            None => Ok(()),
+        },
         other => other,
     }
 }
@@ -4864,6 +7771,292 @@ mod tests {
         (engine, topology)
     }
 
+    struct ControlledRefreshState {
+        topology: DisplayTopology,
+        complete: bool,
+        fail: bool,
+        refresh_calls: usize,
+        block_first: bool,
+        reconfigure_fail_ids: BTreeSet<u32>,
+        capture_error_display: Option<u32>,
+    }
+
+    struct ControlledRefreshCapture {
+        state: Arc<Mutex<ControlledRefreshState>>,
+        entered: Option<tokio::sync::oneshot::Sender<()>>,
+        release: Option<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl ControlledRefreshCapture {
+        fn refresh_impl(
+            &mut self,
+            _identities: &[IddOsIdentity],
+        ) -> Result<PhysicalTopologyRefresh, CaptureError> {
+            let should_block = {
+                let mut state = self.state.lock();
+                state.refresh_calls += 1;
+                std::mem::replace(&mut state.block_first, false)
+            };
+            if should_block {
+                if let Some(entered) = self.entered.take() {
+                    let _ = entered.send(());
+                }
+                if let Some(release) = self.release.take() {
+                    let _ = release.recv_timeout(Duration::from_secs(5));
+                }
+            }
+            let state = self.state.lock();
+            if state.fail {
+                Err(CaptureError::Platform(
+                    "injected IDD topology refresh failure".into(),
+                ))
+            } else {
+                Ok(PhysicalTopologyRefresh {
+                    topology: state.topology.clone(),
+                    complete: state.complete,
+                })
+            }
+        }
+    }
+
+    impl FrameCaptureBackend for ControlledRefreshCapture {
+        fn enumerate_displays(&self) -> Result<DisplayTopology, CaptureError> {
+            Ok(self.state.lock().topology.clone())
+        }
+
+        fn refresh_display_topology_with_idd_identities(
+            &mut self,
+            identities: &[IddOsIdentity],
+        ) -> Result<DisplayTopology, CaptureError> {
+            self.refresh_impl(identities).map(|refresh| refresh.topology)
+        }
+
+        fn refresh_display_topology_with_idd_identities_complete(
+            &mut self,
+            identities: &[IddOsIdentity],
+        ) -> Result<PhysicalTopologyRefresh, CaptureError> {
+            self.refresh_impl(identities)
+        }
+
+        fn capture_next_frame(
+            &mut self,
+            target: CaptureTarget,
+            _timeout_ms: u32,
+        ) -> Result<Option<CapturedFrame>, CaptureError> {
+            let state = self.state.lock();
+            if let (CaptureTarget::DesktopDisplay { display_id }, Some(fail_id)) =
+                (target, state.capture_error_display)
+            {
+                if display_id == fail_id {
+                    return Err(CaptureError::Platform(format!(
+                        "injected capture failure for display {display_id}"
+                    )));
+                }
+            }
+            Ok(None)
+        }
+
+        fn reconfigure_target(&mut self, target: CaptureTarget) -> Result<(), CaptureError> {
+            let state = self.state.lock();
+            if let CaptureTarget::DesktopDisplay { display_id } = target {
+                if state.reconfigure_fail_ids.contains(&display_id) {
+                    return Err(CaptureError::Platform(format!(
+                        "injected target reconfigure failure for display {display_id}"
+                    )));
+                }
+            }
+            Ok(())
+        }
+    }
+
+    fn controlled_refresh_engine(
+        initial: DisplayTopology,
+    ) -> (
+        HostSessionEngine,
+        Arc<Mutex<ControlledRefreshState>>,
+        tokio::sync::oneshot::Receiver<()>,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        let gpu = GpuCapabilityProfile::rtx_5070_ti();
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let state = Arc::new(Mutex::new(ControlledRefreshState {
+            topology: initial,
+            complete: true,
+            fail: false,
+            refresh_calls: 0,
+            block_first: false,
+            reconfigure_fail_ids: BTreeSet::new(),
+            capture_error_display: None,
+        }));
+        let capture = Box::new(ControlledRefreshCapture {
+            state: Arc::clone(&state),
+            entered: Some(entered_tx),
+            release: Some(release_rx),
+        });
+        let engine = HostSessionEngine::new(
+            HostConfig {
+                access_password: None,
+                dry_run_power: true,
+                ..HostConfig::default()
+            },
+            capture,
+            Box::new(VirtualSilentAudioCapturer::new(
+                AudioCaptureConfig::default(),
+            )),
+            gpu,
+            None,
+        )
+        .expect("controlled refresh synthetic engine");
+        (engine, state, entered_rx, release_tx)
+    }
+
+    struct SequencedRefreshState {
+        topology: DisplayTopology,
+        queued: VecDeque<DisplayTopology>,
+        refresh_calls: usize,
+    }
+
+    struct SequencedRefreshCapture {
+        state: Arc<Mutex<SequencedRefreshState>>,
+    }
+
+    impl FrameCaptureBackend for SequencedRefreshCapture {
+        fn enumerate_displays(&self) -> Result<DisplayTopology, CaptureError> {
+            let state = self.state.lock();
+            Ok(state
+                .queued
+                .front()
+                .cloned()
+                .unwrap_or_else(|| state.topology.clone()))
+        }
+
+        fn refresh_display_topology_with_idd_identities(
+            &mut self,
+            _identities: &[IddOsIdentity],
+        ) -> Result<DisplayTopology, CaptureError> {
+            let mut state = self.state.lock();
+            state.refresh_calls += 1;
+            if let Some(next) = state.queued.pop_front() {
+                state.topology = next.clone();
+                Ok(next)
+            } else {
+                Ok(state.topology.clone())
+            }
+        }
+
+        fn capture_next_frame(
+            &mut self,
+            _target: CaptureTarget,
+            _timeout_ms: u32,
+        ) -> Result<Option<CapturedFrame>, CaptureError> {
+            Ok(None)
+        }
+
+        fn reconfigure_target(&mut self, _target: CaptureTarget) -> Result<(), CaptureError> {
+            Ok(())
+        }
+    }
+
+    enum ScriptedRefreshResult {
+        Ok {
+            topology: DisplayTopology,
+            complete: bool,
+        },
+        Err(String),
+    }
+
+    struct ScriptedRefreshState {
+        default_topology: DisplayTopology,
+        refreshes: VecDeque<ScriptedRefreshResult>,
+        refresh_calls: usize,
+        reconfigure_calls: Vec<u32>,
+        reconfigure_outcomes: BTreeMap<u32, VecDeque<Result<(), String>>>,
+    }
+
+    /// Capture backend that serves scripted enumeration results and per-display rebind outcomes,
+    /// so tests can drive retry boundaries, read-back mismatches and lost bindings.
+    struct ScriptedRefreshCapture {
+        state: Arc<Mutex<ScriptedRefreshState>>,
+    }
+
+    impl FrameCaptureBackend for ScriptedRefreshCapture {
+        fn enumerate_displays(&self) -> Result<DisplayTopology, CaptureError> {
+            Ok(self.state.lock().default_topology.clone())
+        }
+
+        fn refresh_display_topology_with_idd_identities_complete(
+            &mut self,
+            _identities: &[IddOsIdentity],
+        ) -> Result<PhysicalTopologyRefresh, CaptureError> {
+            let mut state = self.state.lock();
+            state.refresh_calls += 1;
+            match state.refreshes.pop_front() {
+                Some(ScriptedRefreshResult::Ok {
+                    topology,
+                    complete,
+                }) => Ok(PhysicalTopologyRefresh { topology, complete }),
+                Some(ScriptedRefreshResult::Err(detail)) => Err(CaptureError::Platform(detail)),
+                None => Ok(PhysicalTopologyRefresh {
+                    topology: state.default_topology.clone(),
+                    complete: true,
+                }),
+            }
+        }
+
+        fn capture_next_frame(
+            &mut self,
+            _target: CaptureTarget,
+            _timeout_ms: u32,
+        ) -> Result<Option<CapturedFrame>, CaptureError> {
+            Ok(None)
+        }
+
+        fn reconfigure_target(&mut self, target: CaptureTarget) -> Result<(), CaptureError> {
+            let CaptureTarget::DesktopDisplay { display_id } = target else {
+                return Ok(());
+            };
+            let mut state = self.state.lock();
+            state.reconfigure_calls.push(display_id);
+            if let Some(outcomes) = state.reconfigure_outcomes.get_mut(&display_id)
+                && let Some(outcome) = outcomes.pop_front()
+            {
+                return outcome.map_err(CaptureError::Platform);
+            }
+            Ok(())
+        }
+    }
+
+    fn scripted_refresh_engine(
+        initial: DisplayTopology,
+    ) -> (HostSessionEngine, Arc<Mutex<ScriptedRefreshState>>) {
+        let gpu = GpuCapabilityProfile::rtx_5070_ti();
+        let state = Arc::new(Mutex::new(ScriptedRefreshState {
+            default_topology: initial,
+            refreshes: VecDeque::new(),
+            refresh_calls: 0,
+            reconfigure_calls: Vec::new(),
+            reconfigure_outcomes: BTreeMap::new(),
+        }));
+        let engine = HostSessionEngine::new(
+            HostConfig {
+                access_password: None,
+                dry_run_power: true,
+                ..HostConfig::default()
+            },
+            Box::new(ScriptedRefreshCapture {
+                state: Arc::clone(&state),
+            }),
+            Box::new(VirtualSilentAudioCapturer::new(
+                AudioCaptureConfig::default(),
+            )),
+            gpu,
+            None,
+        )
+        .expect("scripted refresh synthetic engine");
+        (engine, state)
+    }
+
     struct BlockingRefreshCapture {
         topology: DisplayTopology,
         refresh_calls: Arc<Mutex<usize>>,
@@ -4920,12 +8113,26 @@ mod tests {
             Ok(self.topology.lock().clone())
         }
 
-        fn refresh_physical_display_topology(
+        fn observe_physical_display_topology(
             &mut self,
-        ) -> Result<PhysicalTopologyRefresh, CaptureError> {
+        ) -> Result<PhysicalTopologyObservation, CaptureError> {
             *self.refresh_calls.lock() += 1;
+            Ok(PhysicalTopologyObservation {
+                topology: self.topology.lock().clone(),
+                complete: true,
+                observation_id: 1,
+                identities: BTreeMap::new(),
+                changed_display_ids: BTreeSet::new(),
+            })
+        }
+
+        fn commit_physical_display_observation(
+            &mut self,
+            observation_id: u64,
+        ) -> Result<(), CaptureError> {
+            assert_eq!(observation_id, 1);
             let topology = self.topology.lock().clone();
-            let live_ids: std::collections::BTreeSet<u32> = topology
+            let live_ids: BTreeSet<u32> = topology
                 .displays
                 .iter()
                 .map(|display| display.display_id)
@@ -4933,10 +8140,7 @@ mod tests {
             self.bound_display_ids
                 .lock()
                 .retain(|display_id| live_ids.contains(display_id));
-            Ok(PhysicalTopologyRefresh {
-                topology,
-                complete: true,
-            })
+            Ok(())
         }
 
         fn capture_next_frame(
@@ -5505,6 +8709,53 @@ mod tests {
     }
 
     #[test]
+    fn e06_ghost_display_tombstone_filters_switch_and_privacy_topology() {
+        let initial = DisplayTopology {
+            displays: vec![
+                hotplug_descriptor(0, 0, 0, 640, 360),
+                hotplug_virtual_descriptor(100, 640, 0, 1280, 720),
+            ],
+            privacy_blank_screen: false,
+        };
+        let (mut engine, _) = mutable_topology_engine(initial);
+        authenticate_passwordless_engine(&mut engine, 0xE06, Vec::new());
+        assert!(engine.tracks.values().any(|track| track.display_id == 100));
+        // Simulate a removed IDD output that one OS revalidation branch still returns.
+        engine.excluded_display_ids.insert(100);
+        engine.mapped_display_ids = Some(vec![100]);
+
+        let switched = engine
+            .handle_control_message(ControlMessage::SwitchViewMode(
+                SessionViewMode::FullDesktop {
+                    active_display_ids: Vec::new(),
+                },
+            ))
+            .expect("ordinary view switch");
+        assert!(engine.mapped_display_ids.is_none());
+        assert!(!engine.tracks.values().any(|track| track.display_id == 100));
+        assert!(!switched.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::Control(ControlMessage::ConfigureVideoTrack(config))
+                if config.target_id == 100
+        )));
+
+        let privacy = engine
+            .handle_control_message(ControlMessage::VirtualDisplay(
+                VirtualDisplayCommand::SetPrivacyBlankPhysicalMonitors { enabled: true },
+            ))
+            .expect("privacy topology update");
+        assert!(privacy.iter().all(|action| match action {
+            SessionOutboundAction::Control(ControlMessage::DisplayTopologyChanged(topology)) => {
+                topology
+                    .displays
+                    .iter()
+                    .all(|display| display.display_id != 100)
+            }
+            _ => true,
+        }));
+    }
+
+    #[test]
     fn e06_physical_transient_absence_is_debounced_until_two_consistent_polls() {
         let initial = DisplayTopology {
             displays: vec![
@@ -5650,6 +8901,73 @@ mod tests {
         assert_eq!(engine.virtual_display.topology().displays.len(), 1);
     }
 
+    #[test]
+    fn e06_identity_reuse_pauses_old_track_before_confirmation_and_replaces_generation() {
+        let initial = DisplayTopology {
+            displays: vec![hotplug_descriptor(0, 0, 0, 640, 360)],
+            privacy_blank_screen: false,
+        };
+        let (mut engine, _) = mutable_topology_engine(initial.clone());
+        authenticate_passwordless_engine(&mut engine, 0xE06, vec![0]);
+        let old_track_id = engine.track_ids()[0];
+        let mut replacement = hotplug_descriptor(0, 0, 0, 640, 360);
+        replacement.name = r"\\.\DISPLAY2".into();
+        let observed = DisplayTopology {
+            displays: vec![replacement],
+            privacy_blank_screen: false,
+        };
+        let observation = PhysicalTopologyObservation {
+            topology: observed,
+            complete: true,
+            observation_id: 7,
+            identities: BTreeMap::from([(
+                0,
+                crate::capture_dxgi_wgc::PhysicalOutputIdentity {
+                    adapter_luid_high: 2,
+                    adapter_luid_low: 3,
+                    device_name: r"\\.\DISPLAY2".into(),
+                    monitor_device_path: Some("monitor-b".into()),
+                    container_id: Some(0xB),
+                },
+            )]),
+            changed_display_ids: BTreeSet::from([0]),
+        };
+
+        let epoch_before_observation = engine.media.current();
+        assert!(
+            engine
+                .poll_physical_topology_observation(Ok(observation.clone()))
+                .is_empty()
+        );
+        assert_eq!(engine.media.current(), epoch_before_observation + 1);
+        assert_eq!(engine.track_ids(), vec![old_track_id]);
+        assert_eq!(engine.virtual_display.topology(), &initial);
+        assert!(engine.suspended_physical_displays.contains(&0));
+        assert!(
+            engine
+                .capture_and_encode_video_only()
+                .expect("suspended old track yields an empty tick")
+                .frames
+                .is_empty(),
+            "the first changed observation must stop the old physical binding"
+        );
+
+        let actions = engine.poll_physical_topology_observation(Ok(observation));
+        assert!(actions.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::Control(ControlMessage::RemoveVideoTrack { track_id })
+                if *track_id == old_track_id
+        )));
+        let new_track_id = engine.track_ids()[0];
+        assert_ne!(new_track_id, old_track_id);
+        assert!(actions.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::Control(ControlMessage::ConfigureVideoTrack(config))
+                if config.track_id == new_track_id
+        )));
+        assert!(engine.suspended_physical_displays.is_empty());
+    }
+
     #[tokio::test]
     async fn e06_physical_refresh_timeout_keeps_topology_and_prevents_overlapping_polls() {
         struct ReleaseGuard(std::sync::mpsc::Sender<()>);
@@ -5741,7 +9059,85 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn e06_physical_refresh_entry_prunes_disappeared_bindings_without_enumerating() {
+    async fn e06_stalled_enumeration_does_not_trap_engine_lock_in_video_thread() {
+        struct ReleaseGuard(std::sync::mpsc::Sender<()>);
+        impl Drop for ReleaseGuard {
+            fn drop(&mut self) {
+                let _ = self.0.send(());
+            }
+        }
+
+        let initial = DisplayTopology {
+            displays: vec![hotplug_descriptor(0, 0, 0, 640, 360)],
+            privacy_blank_screen: false,
+        };
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_guard = ReleaseGuard(release_tx);
+        let (finished_tx, _finished_rx) = tokio::sync::oneshot::channel();
+        let refresh_calls = Arc::new(Mutex::new(0usize));
+        let capture = BlockingRefreshCapture {
+            topology: initial,
+            refresh_calls,
+            entered: Some(entered_tx),
+            release: release_rx,
+            finished: Some(finished_tx),
+        };
+        let gpu = GpuCapabilityProfile::rtx_5070_ti();
+        let mut engine = HostSessionEngine::new(
+            HostConfig {
+                access_password: None,
+                dry_run_power: true,
+                ..HostConfig::default()
+            },
+            Box::new(capture),
+            Box::new(VirtualSilentAudioCapturer::new(
+                AudioCaptureConfig::default(),
+            )),
+            gpu,
+            None,
+        )
+        .expect("engine with blocking topology capture");
+        authenticate_passwordless_engine(&mut engine, 0xE06, vec![0]);
+        let capture_handle = engine.capture_handle();
+        let engine = Arc::new(Mutex::new(engine));
+        let in_flight = Arc::new(AtomicBool::new(false));
+        let poll = tokio::spawn(refresh_physical_topology_off_lock(
+            capture_handle,
+            Arc::clone(&in_flight),
+            Duration::from_secs(5),
+        ));
+        tokio::time::timeout(Duration::from_secs(1), entered_rx)
+            .await
+            .expect("enumeration entered")
+            .expect("enumeration signal");
+
+        let media_engine = Arc::clone(&engine);
+        let media_task = tokio::task::spawn_blocking(move || {
+            let mut guard = media_engine.lock();
+            guard.capture_and_encode_video_only()
+        });
+        let media = tokio::time::timeout(Duration::from_millis(250), media_task)
+            .await
+            .expect("video thread must skip a busy capture lock while holding the engine lock")
+            .expect("media task join")
+            .expect("media tick");
+        assert!(media.frames.is_empty());
+        assert!(
+            engine.try_lock().is_some(),
+            "control must recover the engine lock while enumeration remains stalled"
+        );
+
+        drop(release_guard);
+        tokio::time::timeout(Duration::from_secs(1), poll)
+            .await
+            .expect("released enumeration finishes")
+            .expect("poll task join")
+            .expect("poll result");
+    }
+
+    #[tokio::test]
+    async fn e06_physical_observation_prunes_bindings_only_after_explicit_commit() {
         let initial = DisplayTopology {
             displays: vec![
                 hotplug_descriptor(0, 0, 0, 640, 360),
@@ -5775,7 +9171,7 @@ mod tests {
         assert_eq!(
             *enumerate_calls.lock(),
             0,
-            "physical polling must use the binding-pruning refresh entry"
+            "physical polling must use the dedicated observation entry"
         );
         assert_eq!(
             *bound_display_ids.lock(),
@@ -5799,8 +9195,17 @@ mod tests {
         assert_eq!(*enumerate_calls.lock(), 0);
         assert_eq!(
             *bound_display_ids.lock(),
+            std::collections::BTreeSet::from([0u32, 1]),
+            "read-only observation must not release a live binding"
+        );
+        capture
+            .lock()
+            .commit_physical_display_observation(after_removal.observation_id)
+            .expect("commit confirmed observation");
+        assert_eq!(
+            *bound_display_ids.lock(),
             std::collections::BTreeSet::from([0u32]),
-            "disappeared display binding must be released during physical polling"
+            "only the explicit commit releases the disappeared binding"
         );
     }
 
@@ -5833,6 +9238,112 @@ mod tests {
             a,
             SessionOutboundAction::Control(ControlMessage::AuthResult { accepted: true, .. })
         )));
+    }
+
+    #[derive(Default)]
+    struct AudioGenerationState {
+        transitions: Vec<bool>,
+        pending_old_packets: usize,
+    }
+
+    struct AudioGenerationCapture {
+        state: Arc<Mutex<AudioGenerationState>>,
+        scope: AudioCaptureScope,
+    }
+
+    impl AudioCaptureBackend for AudioGenerationCapture {
+        fn reconfigure_scope(
+            &mut self,
+            scope: AudioCaptureScope,
+        ) -> Result<(), crate::audio_wasapi::AudioError> {
+            self.scope = scope;
+            self.state.lock().pending_old_packets = 0;
+            Ok(())
+        }
+
+        fn set_enabled(&mut self, enabled: bool) -> Result<(), crate::audio_wasapi::AudioError> {
+            let mut state = self.state.lock();
+            state.transitions.push(enabled);
+            state.pending_old_packets = 0;
+            Ok(())
+        }
+
+        fn current_scope(&self) -> AudioCaptureScope {
+            self.scope
+        }
+
+        fn read_next_packet(
+            &mut self,
+        ) -> Result<Option<AudioPacket>, crate::audio_wasapi::AudioError> {
+            Ok(None)
+        }
+    }
+
+    #[tokio::test]
+    async fn audio_mute_and_resume_clear_old_capture_generations() {
+        let state = Arc::new(Mutex::new(AudioGenerationState::default()));
+        let gpu = GpuCapabilityProfile::rtx_5070_ti();
+        let capture = SyntheticTestCaptureBackend::new(640, 360, gpu.adapter_name.clone());
+        let audio = AudioGenerationCapture {
+            state: Arc::clone(&state),
+            scope: AudioCaptureScope::SystemGlobal,
+        };
+        let mut engine = HostSessionEngine::new(
+            HostConfig {
+                access_password: None,
+                dry_run_power: true,
+                ..HostConfig::default()
+            },
+            Box::new(capture),
+            Box::new(audio),
+            gpu,
+            None,
+        )
+        .expect("audio generation engine");
+        engine.set_session_id(0xA010);
+        engine
+            .handle_control_message(auth_message("audio-generation", [0; 32]))
+            .expect("authenticate");
+        settle_legacy_caps(&mut engine);
+        let audio_config = |enabled| ControlMessage::AudioConfig {
+            enabled,
+            codec: AudioCodec::PcmI16Lossless,
+            sample_rate_hz: 48_000,
+            channels: 2,
+        };
+        let engine = Arc::new(Mutex::new(engine));
+
+        state.lock().pending_old_packets = 1;
+        apply_audio_config_command(&engine, audio_config(false))
+            .await
+            .expect("mute audio");
+        assert!(!engine.lock().audio_enabled);
+        assert_eq!(state.lock().pending_old_packets, 0);
+        assert!(
+            engine
+                .lock()
+                .drain_audio_packets()
+                .expect("muted drain")
+                .is_empty()
+        );
+
+        state.lock().pending_old_packets = 1;
+        apply_audio_config_command(&engine, audio_config(true))
+            .await
+            .expect("resume audio");
+        assert!(engine.lock().audio_enabled);
+        assert_eq!(state.lock().pending_old_packets, 0);
+        apply_audio_config_command(&engine, audio_config(true))
+            .await
+            .expect("duplicate audio enable");
+        assert_eq!(state.lock().transitions, vec![false, true]);
+        assert!(
+            engine
+                .lock()
+                .drain_audio_packets()
+                .expect("new generation drain")
+                .is_empty()
+        );
     }
 
     fn session_mode() -> SessionViewMode {
@@ -6015,6 +9526,13 @@ mod tests {
             .expect("authenticate");
         let legacy_at = t0 + Duration::from_millis(1);
         let grace_deadline = legacy_at + CAPS_V2_GRACE;
+        let track_id = engine.track_ids()[0];
+        let config_before_legacy = engine
+            .track_encoder(track_id)
+            .expect("prebuilt track")
+            .config()
+            .clone();
+        let epoch_before_legacy = engine.media.current();
         let actions = engine
             .handle_control_message_at(legacy_caps_message(), legacy_at)
             .expect("first legacy capabilities");
@@ -6028,6 +9546,16 @@ mod tests {
                 deadline: grace_deadline
             }
         );
+        assert_eq!(
+            engine
+                .track_encoder(track_id)
+                .expect("prebuilt track")
+                .config(),
+            &config_before_legacy,
+            "legacy candidates must not reconfigure an encoder during the V2 grace"
+        );
+        assert_eq!(engine.media.current(), epoch_before_legacy);
+        assert!(!engine.tracks[&track_id].health.quarantined);
         assert!(
             engine
                 .capture_and_encode_video_only()
@@ -8595,6 +12123,15 @@ mod tests {
         }
     }
 
+    /// Bounded recovery regression mode: forced encodes keep returning an output that cannot
+    /// complete recovery.
+    #[derive(Clone, Copy)]
+    enum StuckRecoveryMode {
+        Empty,
+        Predicted,
+        SingleSubstream,
+    }
+
     /// Scripted encoder that mirrors hardware keyframe-request consumption.
     ///
     /// `force_keyframe` arms a one-shot flag and `encode_frame` consumes it before it can fail.
@@ -8609,6 +12146,7 @@ mod tests {
         fail_next_forced: bool,
         ignore_next_forced: bool,
         partial_dual_keyframe_once: bool,
+        stuck_recovery: Option<StuckRecoveryMode>,
     }
 
     impl ScriptedRecoveryEncoder {
@@ -8626,6 +12164,7 @@ mod tests {
                 fail_next_forced: false,
                 ignore_next_forced: false,
                 partial_dual_keyframe_once: false,
+                stuck_recovery: None,
             }
         }
 
@@ -8646,6 +12185,11 @@ mod tests {
 
         fn with_partial_dual_keyframe_once(mut self) -> Self {
             self.partial_dual_keyframe_once = true;
+            self
+        }
+
+        fn with_stuck_recovery(mut self, mode: StuckRecoveryMode) -> Self {
+            self.stuck_recovery = Some(mode);
             self
         }
     }
@@ -8677,6 +12221,37 @@ mod tests {
                 return Err(EncoderError::InvalidConfig(
                     "scripted non-terminal recovery encode failure".into(),
                 ));
+            }
+            if let Some(mode) = self.stuck_recovery {
+                if forced {
+                    self.frame_id = self.frame_id.saturating_add(1);
+                    let frame_id = self.frame_id;
+                    let format_tag = self.config.format_tag();
+                    let outputs = match mode {
+                        StuckRecoveryMode::Empty => Vec::new(),
+                        StuckRecoveryMode::Predicted => vec![EncodedFrameOutput {
+                            substream_id: 0,
+                            frame_id,
+                            is_keyframe: false,
+                            is_intra_refresh: false,
+                            host_encode_us: 1,
+                            format_tag,
+                            capture_pts_us: frame.capture_timestamp_us,
+                            bitstream: vec![0x5C; 8].into(),
+                        }],
+                        StuckRecoveryMode::SingleSubstream => vec![EncodedFrameOutput {
+                            substream_id: 0,
+                            frame_id,
+                            is_keyframe: true,
+                            is_intra_refresh: false,
+                            host_encode_us: 1,
+                            format_tag,
+                            capture_pts_us: frame.capture_timestamp_us,
+                            bitstream: vec![0x5D; 8].into(),
+                        }],
+                    };
+                    return Ok(outputs);
+                }
             }
             self.frame_id = self.frame_id.saturating_add(1);
             let frame_id = self.frame_id;
@@ -8783,20 +12358,21 @@ mod tests {
     ) -> (
         tokio::sync::mpsc::UnboundedSender<EgressItem>,
         tokio::sync::mpsc::Sender<EgressItem>,
-        tokio::sync::mpsc::Sender<EgressItem>,
+        Arc<LatestMediaQueue>,
         tokio::task::JoinHandle<Option<String>>,
     ) {
         let (control_tx, control_rx) = tokio::sync::mpsc::unbounded_channel::<EgressItem>();
         let (retransmit_tx, retransmit_rx) = tokio::sync::mpsc::channel::<EgressItem>(8);
-        let (media_tx, media_rx) = tokio::sync::mpsc::channel::<EgressItem>(1);
+        let media = Arc::new(MediaGate::default());
+        let media_queue = LatestMediaQueue::new(Arc::clone(&media));
         let task = spawn_egress_task(
             Arc::clone(transport),
-            Arc::new(MediaGate::default()),
+            media,
             control_rx,
             retransmit_rx,
-            media_rx,
+            Arc::clone(&media_queue),
         );
-        (control_tx, retransmit_tx, media_tx, task)
+        (control_tx, retransmit_tx, media_queue, task)
     }
 
     fn undecodable_h264_420_config() -> NvencSessionConfig {
@@ -9402,26 +12978,50 @@ mod tests {
 
     #[tokio::test]
     async fn egress_flush_reports_unacknowledged_control_and_send_error_after_bounded_timeout() {
-        let TestTransportPair { host, .. } =
-            test_transport_pair(0xE107, "flush-host", "flush-client");
+        let TestTransportPair {
+            host,
+            client: _client,
+            client_addr,
+        } = test_transport_pair(0xE107, "flush-host", "flush-client");
+        host.set_direct_peer(client_addr, prismadesk_proto::TransportTier::LanDirect);
+        // Fill the reliable control queue without pumping client ACKs, so the next reliable
+        // admission fails before queueing.
+        for track_id in 0..prismadesk_net::MAX_PENDING_RELIABLE_CONTROL_MESSAGES {
+            host.send_control(&ControlMessage::VideoFeedback(
+                VideoFeedback::RequestKeyframe {
+                    track_id: track_id as u16,
+                },
+            ))
+            .await
+            .expect("fill reliable control queue");
+        }
         let (control_tx, _retransmit_tx, _media_tx, egress_task) = spawn_test_egress_task(&host);
+        let non_critical = ControlMessage::PrivacyModeStatus {
+            active: false,
+            curtain_monitors: 0,
+            physical_input_blocked: false,
+            local_speakers_muted: false,
+        };
+        assert!(!is_critical_control_message(&non_critical));
+        assert!(!uses_unreliable_control_path(&non_critical));
         control_tx
-            .send(EgressItem::Control(ControlMessage::AuthResult {
-                accepted: false,
-                reason: "host capture/encode failed: timeout".into(),
-                host_gpu_name: String::new(),
-                topology: None,
-            }))
-            .expect("queue rejection");
+            .send(EgressItem::Control(non_critical))
+            .expect("queue non-critical reliable control");
         let started = Instant::now();
         let outcome = await_egress_flush(&control_tx, EGRESS_FLUSH_TIMEOUT + EGRESS_FLUSH_GRACE)
             .await
             .expect("egress flush must report an outcome after the bounded wait");
         assert!(!outcome.acknowledged);
-        assert_eq!(outcome.pending_control, 1);
+        assert_eq!(
+            outcome.pending_control,
+            prismadesk_net::MAX_PENDING_RELIABLE_CONTROL_MESSAGES
+        );
         assert!(
-            outcome.send_error.is_some(),
-            "send_control error must be propagated upward: {outcome:?}"
+            outcome
+                .send_error
+                .as_deref()
+                .is_some_and(|error| error.contains("reliable control queue full")),
+            "outer reliable admission error must be propagated upward: {outcome:?}"
         );
         assert!(
             started.elapsed() >= EGRESS_FLUSH_TIMEOUT - Duration::from_millis(100),
@@ -9435,6 +13035,419 @@ mod tests {
         );
         egress_task.abort();
         let _ = egress_task.await;
+    }
+
+    fn non_critical_reliable_control() -> ControlMessage {
+        ControlMessage::PrivacyModeStatus {
+            active: false,
+            curtain_monitors: 0,
+            physical_input_blocked: false,
+            local_speakers_muted: false,
+        }
+    }
+
+    fn track_7_config() -> VideoTrackConfig {
+        VideoTrackConfig {
+            track_id: 7,
+            target_id: 0,
+            codec: VideoCodec::H264,
+            chroma: ChromaFormat::Yuv420,
+            bit_depth: ColorBitDepth::Bit8Sdr,
+            quality_mode: EncodeQualityMode::AdaptiveWan,
+            width: 640,
+            height: 360,
+            target_fps: 60,
+            max_bitrate_kbps: 1_000,
+            intra_refresh: false,
+        }
+    }
+
+    fn track_7_shards() -> Vec<EncodedVideoShard> {
+        packetize_media_tick(&RawMediaTick {
+            frames: vec![TrackFrame {
+                track_id: 7,
+                frame: EncodedFrameOutput {
+                    substream_id: 0,
+                    frame_id: 1,
+                    is_keyframe: true,
+                    is_intra_refresh: false,
+                    host_encode_us: 1,
+                    format_tag: 0,
+                    capture_pts_us: 1,
+                    bitstream: vec![1; 32].into(),
+                },
+            }],
+            ..RawMediaTick::default()
+        })
+        .expect("packetize track 7")
+    }
+
+    async fn fill_reliable_control_queue(host: &HybridSessionTransport) {
+        for track_id in 0..prismadesk_net::MAX_PENDING_RELIABLE_CONTROL_MESSAGES {
+            host.send_control(&ControlMessage::VideoFeedback(
+                VideoFeedback::RequestKeyframe {
+                    track_id: track_id as u16,
+                },
+            ))
+            .await
+            .expect("fill reliable control queue");
+        }
+    }
+
+    #[tokio::test]
+    async fn egress_reliable_non_critical_initial_send_failure_is_not_reported_to_flush() {
+        let TestTransportPair { host, .. } =
+            test_transport_pair(0xE108, "flush-host", "flush-client");
+        assert!(host.active_path().is_none());
+        let (control_tx, _retransmit_tx, _media_tx, egress_task) = spawn_test_egress_task(&host);
+        let message = non_critical_reliable_control();
+        assert!(!is_critical_control_message(&message));
+        assert!(!uses_unreliable_control_path(&message));
+        control_tx
+            .send(EgressItem::Control(message))
+            .expect("queue non-critical reliable control");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while host.pending_reliable_control_count() == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "the reliable queue must own the message even when its initial send fails"
+            );
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert_eq!(host.pending_reliable_control_count(), 1);
+        let outcome = await_egress_flush(&control_tx, EGRESS_FLUSH_TIMEOUT + EGRESS_FLUSH_GRACE)
+            .await
+            .expect("flush outcome");
+        assert!(!outcome.acknowledged);
+        assert_eq!(outcome.pending_control, 1);
+        assert!(
+            outcome.send_error.is_none(),
+            "a queue-owned initial send failure must not be reported to Flush: {:?}",
+            outcome.send_error
+        );
+        assert!(
+            !egress_task.is_finished(),
+            "a queue-owned non-critical control must not end egress"
+        );
+        egress_task.abort();
+        let _ = egress_task.await;
+    }
+
+    #[tokio::test]
+    async fn egress_unreliable_pong_fallback_does_not_feed_flush_send_error() {
+        let TestTransportPair { host, .. } =
+            test_transport_pair(0xE109, "flush-host", "flush-client");
+        assert!(host.active_path().is_none());
+        let (control_tx, _retransmit_tx, _media_tx, egress_task) = spawn_test_egress_task(&host);
+        let pong = ControlMessage::Pong {
+            client_send_us: 1,
+            host_recv_us: 2,
+        };
+        assert!(uses_unreliable_control_path(&pong));
+        assert!(!is_critical_control_message(&pong));
+        control_tx
+            .send(EgressItem::Control(pong))
+            .expect("queue unreliable Pong");
+        let outcome = await_egress_flush(&control_tx, Duration::from_secs(2))
+            .await
+            .expect("flush outcome");
+        assert!(outcome.acknowledged);
+        assert_eq!(outcome.pending_control, 0);
+        assert!(
+            outcome.send_error.is_none(),
+            "an unreliable Pong send failure must not feed Flush send_error: {:?}",
+            outcome.send_error
+        );
+        assert!(!egress_task.is_finished());
+        egress_task.abort();
+        let _ = egress_task.await;
+    }
+
+    #[tokio::test]
+    async fn egress_critical_control_retries_in_order_until_queue_drains() {
+        let TestTransportPair {
+            host,
+            client,
+            client_addr,
+        } = test_transport_pair(0xE10B, "flush-host", "flush-client");
+        host.set_direct_peer(client_addr, prismadesk_proto::TransportTier::LanDirect);
+        fill_reliable_control_queue(&host).await;
+        let media = Arc::new(MediaGate::default());
+        let (control_tx, control_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_retransmit_tx, retransmit_rx) = tokio::sync::mpsc::channel(1);
+        let media_queue = LatestMediaQueue::new(Arc::clone(&media));
+        let egress = spawn_egress_task(
+            Arc::clone(&host),
+            Arc::clone(&media),
+            control_rx,
+            retransmit_rx,
+            Arc::clone(&media_queue),
+        );
+        let (seen_tx, seen_rx) = tokio::sync::oneshot::channel();
+        let client_task = tokio::spawn(async move {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+            loop {
+                if tokio::time::Instant::now() >= deadline {
+                    break;
+                }
+                match tokio::time::timeout(Duration::from_millis(100), client.recv_event()).await {
+                    Ok(Ok(InboundMediaEvent::Control(ControlMessage::RemoveVideoTrack {
+                        track_id: 7,
+                    }))) => {
+                        let _ = seen_tx.send(());
+                        break;
+                    }
+                    Ok(Ok(_)) => {}
+                    Ok(Err(_)) => tokio::time::sleep(Duration::from_millis(1)).await,
+                    Err(_) => {}
+                }
+            }
+        });
+        let host_pump = {
+            let host = Arc::clone(&host);
+            tokio::spawn(async move {
+                loop {
+                    let _ = host.recv_event().await;
+                }
+            })
+        };
+        control_tx
+            .send(EgressItem::Control(ControlMessage::RemoveVideoTrack {
+                track_id: 7,
+            }))
+            .expect("queue critical RemoveVideoTrack");
+        tokio::time::timeout(Duration::from_secs(4), seen_rx)
+            .await
+            .expect("critical control must be admitted after retrying until the queue drains")
+            .expect("client must receive the retried critical message");
+        assert!(
+            media.egress_termination_reason().is_none(),
+            "retry success must not terminate the host session"
+        );
+        assert!(!egress.is_finished());
+        host_pump.abort();
+        let _ = host_pump.await;
+        client_task.abort();
+        let _ = client_task.await;
+        egress.abort();
+        let _ = egress.await;
+    }
+
+    #[tokio::test]
+    async fn egress_critical_control_exhaustion_returns_reason_and_records_termination() {
+        let TestTransportPair {
+            host,
+            client: _client,
+            client_addr,
+        } = test_transport_pair(0xE10C, "flush-host", "flush-client");
+        host.set_direct_peer(client_addr, prismadesk_proto::TransportTier::LanDirect);
+        fill_reliable_control_queue(&host).await;
+        let media = Arc::new(MediaGate::default());
+        let (control_tx, control_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_retransmit_tx, retransmit_rx) = tokio::sync::mpsc::channel(1);
+        let media_queue = LatestMediaQueue::new(Arc::clone(&media));
+        let egress = spawn_egress_task(
+            Arc::clone(&host),
+            Arc::clone(&media),
+            control_rx,
+            retransmit_rx,
+            Arc::clone(&media_queue),
+        );
+        control_tx
+            .send(EgressItem::Control(ControlMessage::RemoveVideoTrack {
+                track_id: 7,
+            }))
+            .expect("queue critical RemoveVideoTrack");
+        let reason = tokio::time::timeout(Duration::from_secs(4), egress)
+            .await
+            .expect("critical admission must be bounded")
+            .expect("egress join")
+            .expect("exhausted critical admission must return an explicit reason");
+        assert!(
+            reason.contains("RemoveVideoTrack")
+                && reason.contains("10 attempts")
+                && reason.contains("reliable control queue full"),
+            "unexpected critical admission reason: {reason:?}"
+        );
+        assert_eq!(
+            media.egress_termination_reason().as_deref(),
+            Some(reason.as_str()),
+            "the shared termination reason must let the control loop end the host session"
+        );
+    }
+
+    #[tokio::test]
+    async fn egress_track_config_admission_failure_isolates_track_and_removes_it() {
+        let TestTransportPair {
+            host,
+            client,
+            client_addr,
+        } = test_transport_pair(0xE10E, "flush-host", "flush-client");
+        host.set_direct_peer(client_addr, prismadesk_proto::TransportTier::LanDirect);
+        fill_reliable_control_queue(&host).await;
+        let media = Arc::new(MediaGate::default());
+        let (control_tx, control_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_retransmit_tx, retransmit_rx) = tokio::sync::mpsc::channel(1);
+        let media_queue = LatestMediaQueue::new(Arc::clone(&media));
+        let egress = spawn_egress_task(
+            Arc::clone(&host),
+            Arc::clone(&media),
+            control_rx,
+            retransmit_rx,
+            Arc::clone(&media_queue),
+        );
+        control_tx
+            .send(EgressItem::Control(ControlMessage::ConfigureVideoTrack(
+                track_7_config(),
+            )))
+            .expect("queue track configuration");
+        media_queue.push(EgressItem::Shards(0, track_7_shards(), Instant::now()));
+        // Let all three track-config admission attempts fail while the queue stays full and the
+        // critical removal enters its in-place retry sleep before ACKs are pumped.
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let (remove_tx, remove_rx) = tokio::sync::oneshot::channel();
+        let client_task = tokio::spawn(async move {
+            let mut saw_video = false;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+            loop {
+                if tokio::time::Instant::now() >= deadline {
+                    break;
+                }
+                match tokio::time::timeout(Duration::from_millis(100), client.recv_event()).await {
+                    Ok(Ok(InboundMediaEvent::Control(ControlMessage::RemoveVideoTrack {
+                        track_id: 7,
+                    }))) => {
+                        let _ = remove_tx.send(saw_video);
+                        break;
+                    }
+                    Ok(Ok(InboundMediaEvent::VideoShard { shard_header, .. }))
+                        if shard_header.track_id == 7 =>
+                    {
+                        saw_video = true;
+                    }
+                    Ok(Ok(_)) => {}
+                    Ok(Err(_)) => tokio::time::sleep(Duration::from_millis(1)).await,
+                    Err(_) => {}
+                }
+            }
+        });
+        let host_pump = {
+            let host = Arc::clone(&host);
+            tokio::spawn(async move {
+                loop {
+                    let _ = host.recv_event().await;
+                }
+            })
+        };
+        let saw_video = tokio::time::timeout(Duration::from_secs(4), remove_rx)
+            .await
+            .expect("rejected track config must send RemoveVideoTrack over the critical path")
+            .expect("client must receive RemoveVideoTrack");
+        assert!(
+            !saw_video,
+            "video from a track whose configuration was never admitted must not escape"
+        );
+        assert!(media.egress_termination_reason().is_none());
+        assert!(!egress.is_finished());
+        host_pump.abort();
+        let _ = host_pump.await;
+        client_task.abort();
+        let _ = client_task.await;
+        egress.abort();
+        let _ = egress.await;
+    }
+
+    #[tokio::test]
+    async fn egress_track_config_initial_send_failure_after_admission_still_ready() {
+        let TestTransportPair {
+            host,
+            client,
+            client_addr,
+        } = test_transport_pair(0xE10F, "flush-host", "flush-client");
+        assert!(host.active_path().is_none());
+        let media = Arc::new(MediaGate::default());
+        let (control_tx, control_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_retransmit_tx, retransmit_rx) = tokio::sync::mpsc::channel(1);
+        let media_queue = LatestMediaQueue::new(Arc::clone(&media));
+        let egress = spawn_egress_task(
+            Arc::clone(&host),
+            Arc::clone(&media),
+            control_rx,
+            retransmit_rx,
+            Arc::clone(&media_queue),
+        );
+        control_tx
+            .send(EgressItem::Control(ControlMessage::ConfigureVideoTrack(
+                track_7_config(),
+            )))
+            .expect("queue track configuration");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while host.pending_reliable_control_count() == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "reliable queue must own the track configuration after admission"
+            );
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert_eq!(
+            host.pending_reliable_control_count(),
+            1,
+            "initial send failure must not duplicate or drop the admitted configuration"
+        );
+        // The initial send failed only because no path was active; the admitted configuration
+        // still marks the track ready and retransmission delivers it once a path exists.
+        host.set_direct_peer(client_addr, prismadesk_proto::TransportTier::LanDirect);
+        media_queue.push(EgressItem::Shards(0, track_7_shards(), Instant::now()));
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let client_task = tokio::spawn(async move {
+            let mut saw_config = false;
+            let mut saw_video = false;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+            while !(saw_config && saw_video) && tokio::time::Instant::now() < deadline {
+                match tokio::time::timeout(Duration::from_millis(100), client.recv_event()).await {
+                    Ok(Ok(InboundMediaEvent::Control(ControlMessage::ConfigureVideoTrack(
+                        config,
+                    )))) if config.track_id == 7 => saw_config = true,
+                    Ok(Ok(InboundMediaEvent::VideoShard { shard_header, .. }))
+                        if shard_header.track_id == 7 =>
+                    {
+                        saw_video = true;
+                    }
+                    Ok(Ok(_)) => {}
+                    Ok(Err(_)) => tokio::time::sleep(Duration::from_millis(1)).await,
+                    Err(_) => {}
+                }
+            }
+            let _ = done_tx.send((saw_config, saw_video));
+        });
+        let host_pump = {
+            let host = Arc::clone(&host);
+            tokio::spawn(async move {
+                loop {
+                    let _ = host.recv_event().await;
+                }
+            })
+        };
+        let (saw_config, saw_video) = tokio::time::timeout(Duration::from_secs(4), done_rx)
+            .await
+            .expect("track config delivery must complete")
+            .expect("client task result");
+        assert!(
+            saw_config,
+            "reliable retransmission must deliver the admitted configuration once a path exists"
+        );
+        assert!(
+            saw_video,
+            "a configuration whose initial send failed after admission must still mark the track ready"
+        );
+        assert!(media.egress_termination_reason().is_none());
+        assert!(!egress.is_finished());
+        host_pump.abort();
+        let _ = host_pump.await;
+        client_task.abort();
+        let _ = client_task.await;
+        egress.abort();
+        let _ = egress.await;
     }
 
     #[test]
@@ -10208,6 +14221,10 @@ mod tests {
         PlatformError(String),
         BindFailureWithBackoff { reason: String, deferred_ticks: u32 },
         NoFrame,
+        /// Odd calls return a synthetic frame; even calls report an empty poll.
+        AlternatingFrameAndNoFrame,
+        /// Every call returns a fresh synthetic frame.
+        AlwaysFrame,
     }
 
     impl FrameCaptureBackend for ScriptedCaptureBackend {
@@ -10217,10 +14234,10 @@ mod tests {
 
         fn capture_next_frame(
             &mut self,
-            _target: CaptureTarget,
-            _timeout_ms: u32,
+            target: CaptureTarget,
+            timeout_ms: u32,
         ) -> Result<Option<CapturedFrame>, CaptureError> {
-            self.calls.fetch_add(1, Ordering::Relaxed);
+            let call = self.calls.fetch_add(1, Ordering::Relaxed) + 1;
             match &self.result {
                 ScriptedCaptureResult::PlatformError(reason) => {
                     Err(CaptureError::Platform(reason.clone()))
@@ -10240,6 +14257,14 @@ mod tests {
                     }
                 }
                 ScriptedCaptureResult::NoFrame => Ok(None),
+                ScriptedCaptureResult::AlwaysFrame => self.inner.capture_next_frame(target, timeout_ms),
+                ScriptedCaptureResult::AlternatingFrameAndNoFrame => {
+                    if call % 2 == 1 {
+                        self.inner.capture_next_frame(target, timeout_ms)
+                    } else {
+                        Ok(None)
+                    }
+                }
             }
         }
 
@@ -10562,16 +14587,17 @@ mod tests {
         let (mut engine, track_id, calls) =
             scripted_single_track_engine(ScriptedCaptureResult::NoFrame);
         let total = MAX_MEDIA_FAILURES + 10;
-        for _ in 0..total {
+        for tick in 1..=total {
             let raw = engine
                 .capture_and_encode_video_only()
-                .expect("no new image is not a failure");
+                .expect("only empty polls never spend the failure budget");
             assert!(raw.frames.is_empty());
             let health = &engine.tracks[&track_id].health;
             assert!(!health.quarantined && !health.terminal);
             assert_eq!(health.consecutive_failures, 0);
             assert_eq!(health.failures, 0);
             assert!(health.last_error.is_none());
+            assert_eq!(health.attempts, u64::from(tick));
         }
         assert!(engine.take_pending_track_configs().is_empty());
         assert_eq!(calls.load(Ordering::Relaxed), u64::from(total));
@@ -10716,6 +14742,129 @@ mod tests {
         );
     }
 
+    #[test]
+    fn logical_frame_grouping_keeps_dual_nv12_substreams_atomic() {
+        let frames = (0..2)
+            .map(|substream_id| TrackFrame {
+                track_id: 7,
+                frame: EncodedFrameOutput {
+                    substream_id,
+                    frame_id: 42,
+                    is_keyframe: false,
+                    is_intra_refresh: false,
+                    host_encode_us: 1,
+                    format_tag: 0,
+                    capture_pts_us: 100,
+                    bitstream: vec![substream_id; 32].into(),
+                },
+            })
+            .collect();
+        let shards = packetize_media_tick(&RawMediaTick {
+            frames,
+            ..RawMediaTick::default()
+        })
+        .expect("packetize dual-substream logical frame");
+        let grouped = group_logical_video_frames(shards);
+        assert_eq!(grouped.len(), 1);
+        let batch = grouped.get(&(7, 42)).expect("one logical frame");
+        assert_eq!(
+            batch
+                .iter()
+                .map(|shard| shard.header.substream_id)
+                .collect::<BTreeSet<_>>(),
+            BTreeSet::from([0, 1])
+        );
+    }
+
+    #[tokio::test]
+    async fn reliable_config_queue_failure_blocks_all_track_media() {
+        let TestTransportPair {
+            host,
+            client,
+            client_addr,
+        } = test_transport_pair(0xE110, "full-config-host", "full-config-client");
+        host.set_direct_peer(client_addr, prismadesk_proto::TransportTier::LanDirect);
+        for track_id in 0..prismadesk_net::MAX_PENDING_RELIABLE_CONTROL_MESSAGES {
+            host.send_control(&ControlMessage::VideoFeedback(
+                VideoFeedback::RequestKeyframe {
+                    track_id: track_id as u16,
+                },
+            ))
+            .await
+            .expect("fill reliable control queue");
+        }
+
+        let media = Arc::new(MediaGate::default());
+        let (control_tx, control_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (retransmit_tx, retransmit_rx) = tokio::sync::mpsc::channel(1);
+        let media_queue = LatestMediaQueue::new(Arc::clone(&media));
+        let egress = spawn_egress_task(
+            Arc::clone(&host),
+            Arc::clone(&media),
+            control_rx,
+            retransmit_rx,
+            Arc::clone(&media_queue),
+        );
+        control_tx
+            .send(EgressItem::Control(ControlMessage::ConfigureVideoTrack(
+                VideoTrackConfig {
+                    track_id: 7,
+                    target_id: 0,
+                    codec: VideoCodec::H264,
+                    chroma: ChromaFormat::Yuv420,
+                    bit_depth: ColorBitDepth::Bit8Sdr,
+                    quality_mode: EncodeQualityMode::AdaptiveWan,
+                    width: 640,
+                    height: 360,
+                    target_fps: 60,
+                    max_bitrate_kbps: 1_000,
+                    intra_refresh: false,
+                },
+            )))
+            .expect("queue blocked track configuration");
+        let shards = packetize_media_tick(&RawMediaTick {
+            frames: vec![TrackFrame {
+                track_id: 7,
+                frame: EncodedFrameOutput {
+                    substream_id: 0,
+                    frame_id: 1,
+                    is_keyframe: true,
+                    is_intra_refresh: false,
+                    host_encode_us: 1,
+                    format_tag: 0,
+                    capture_pts_us: 1,
+                    bitstream: vec![1; 32].into(),
+                },
+            }],
+            ..RawMediaTick::default()
+        })
+        .expect("packetize blocked track");
+        media_queue.push(EgressItem::Shards(0, shards, Instant::now()));
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let mut saw_video = false;
+        loop {
+            match tokio::time::timeout(Duration::from_millis(10), client.recv_event()).await {
+                Ok(Ok(InboundMediaEvent::VideoShard { .. })) => saw_video = true,
+                Ok(Ok(_)) | Ok(Err(_)) => {}
+                Err(_) => break,
+            }
+        }
+        assert!(
+            !saw_video,
+            "media must not escape after reliable configuration enqueue fails"
+        );
+        drop(control_tx);
+        drop(retransmit_tx);
+        let send_error = egress.await.expect("egress task join");
+        assert!(
+            send_error
+                .as_deref()
+                .is_some_and(|error| error.contains("reliable control queue full")),
+            "the configuration failure must be observed by egress: {send_error:?}"
+        );
+    }
+
     #[tokio::test]
     async fn e10_track_isolation_fences_queued_shards_before_remove() {
         let failing_displays = Arc::new(Mutex::new(std::collections::BTreeSet::new()));
@@ -10724,7 +14873,7 @@ mod tests {
         let media = Arc::clone(&engine.media);
         let (control_tx, control_rx) = tokio::sync::mpsc::unbounded_channel::<EgressItem>();
         let (_retransmit_tx, retransmit_rx) = tokio::sync::mpsc::channel::<EgressItem>(8);
-        let (media_tx, media_rx) = tokio::sync::mpsc::channel::<EgressItem>(8);
+        let media_queue = LatestMediaQueue::new(Arc::clone(&media));
 
         let (old_epoch, old_cache, initial, close_session) = engine
             .capture_and_enqueue_video_only(&media, &control_tx)
@@ -10740,10 +14889,16 @@ mod tests {
         let old_frame = old_shards[0].header.frame_id;
         let old_shard = old_shards[0].header.shard_index;
         old_cache.lock().record_all(old_shards.clone());
-        media_tx
-            .send(EgressItem::Shards(old_epoch, old_shards, Instant::now()))
-            .await
-            .expect("queue old track shards");
+        control_tx
+            .send(EgressItem::Control(
+                HostSessionEngine::video_track_config_message(
+                    old_track,
+                    engine.tracks[&old_track].display_id,
+                    engine.track_encoder(old_track).expect("old track").config(),
+                ),
+            ))
+            .expect("queue old track reliable configuration");
+        media_queue.push(EgressItem::Shards(old_epoch, old_shards, Instant::now()));
         let stale_nack = || {
             ControlMessage::VideoFeedback(VideoFeedback::SelectiveNack {
                 track_id: old_track,
@@ -10797,14 +14952,20 @@ mod tests {
         assert!(!fresh_shards.is_empty());
         assert!(fresh_shards.iter().all(|shard| shard.header.is_keyframe()));
         isolated_cache.lock().record_all(fresh_shards.clone());
-        media_tx
-            .send(EgressItem::Shards(
-                isolated_epoch,
-                fresh_shards,
-                Instant::now(),
+        control_tx
+            .send(EgressItem::Control(
+                HostSessionEngine::video_track_config_message(
+                    2,
+                    engine.tracks[&2].display_id,
+                    engine.track_encoder(2).expect("survivor").config(),
+                ),
             ))
-            .await
-            .expect("queue fresh survivor shards behind stale shards");
+            .expect("queue survivor reliable configuration");
+        media_queue.push(EgressItem::Shards(
+            isolated_epoch,
+            fresh_shards,
+            Instant::now(),
+        ));
 
         let TestTransportPair {
             host,
@@ -10817,7 +14978,7 @@ mod tests {
             Arc::clone(&media),
             control_rx,
             retransmit_rx,
-            media_rx,
+            Arc::clone(&media_queue),
         );
         let mut client_tracks = std::collections::BTreeSet::from([1_u16, 2_u16]);
         let mut saw_remove = false;
@@ -10825,6 +14986,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(2), async {
             loop {
                 match client.recv_event().await.expect("receive host event") {
+                    InboundMediaEvent::Control(ControlMessage::ConfigureVideoTrack(_)) => {}
                     InboundMediaEvent::Control(ControlMessage::RemoveVideoTrack {
                         track_id: 1,
                     }) => {
@@ -11149,8 +15311,12 @@ mod tests {
             .handle_control_message(ControlMessage::ConfigureVideoTrack(track_cfg))
             .expect("valid explicit reconfigure");
         assert!(
-            actions.is_empty(),
-            "healthy reconfigure must not remove or reject the track: {actions:?}"
+            matches!(
+                actions.as_slice(),
+                [SessionOutboundAction::Control(ControlMessage::ConfigureVideoTrack(config))]
+                    if config.track_id == track_id && config.target_fps == 60
+            ),
+            "the changed target FPS must be announced without removal or rejection: {actions:?}"
         );
         assert_eq!(
             engine
@@ -11189,6 +15355,85 @@ mod tests {
                 .iter()
                 .any(|frame| { frame.track_id == track_id && frame.frame.is_keyframe })
         );
+    }
+
+    #[test]
+    fn e10_explicit_hevc_420_requires_host_capability_bit() {
+        let client = client_caps_v2(true, false, true, false, true, true, false);
+
+        // Host GPU without the driver-confirmed HEVC 4:2:0 bit rejects Dual-NV12.
+        let mut gpu = GpuCapabilityProfile::rtx_5070_ti();
+        gpu.supports_hevc_420 = false;
+        let (engine, track_id, encode_attempts) = single_track_engine_with_caps(gpu, client.clone());
+        let dual = explicit_config_for(
+            &engine,
+            track_id,
+            VideoCodec::Hevc,
+            ChromaFormat::Yuv444DualNv12,
+            ColorBitDepth::Bit8Sdr,
+            EncodeQualityMode::AdaptiveWan,
+        );
+        assert_explicit_config_rejected(
+            engine,
+            track_id,
+            &encode_attempts,
+            dual,
+            &["HEVC Dual-NV12", "host GPU does not support HEVC 4:2:0 encoding"],
+        );
+
+        // Host GPU without the bit rejects single-stream HEVC 4:2:0 as well.
+        let mut gpu = GpuCapabilityProfile::rtx_5070_ti();
+        gpu.supports_hevc_420 = false;
+        let (engine, track_id, encode_attempts) =
+            single_track_engine_with_caps(gpu, client.clone());
+        let single_stream = explicit_config_for(
+            &engine,
+            track_id,
+            VideoCodec::Hevc,
+            ChromaFormat::Yuv420,
+            ColorBitDepth::Bit8Sdr,
+            EncodeQualityMode::AdaptiveWan,
+        );
+        assert_explicit_config_rejected(
+            engine,
+            track_id,
+            &encode_attempts,
+            single_stream,
+            &["HEVC 4:2:0", "host GPU does not support HEVC 4:2:0 encoding"],
+        );
+
+        // With the host bit present, the same explicit HEVC 4:2:0 configuration still succeeds.
+        let gpu = GpuCapabilityProfile::rtx_5070_ti();
+        assert!(gpu.supports_hevc_420);
+        let (mut engine, track_id, _encode_attempts) =
+            single_track_engine_with_caps(gpu, client);
+        let accepted = explicit_config_for(
+            &engine,
+            track_id,
+            VideoCodec::Hevc,
+            ChromaFormat::Yuv420,
+            ColorBitDepth::Bit8Sdr,
+            EncodeQualityMode::AdaptiveWan,
+        );
+        let actions = engine
+            .handle_control_message(ControlMessage::ConfigureVideoTrack(accepted))
+            .expect("explicit HEVC 4:2:0 with host capability must reconfigure");
+        assert!(
+            !actions.iter().any(|action| matches!(
+                action,
+                SessionOutboundAction::Control(ControlMessage::RemoveVideoTrack { .. })
+            )),
+            "supported host bit must not isolate the track: {actions:?}"
+        );
+        assert!(!engine.tracks[&track_id].health.terminal);
+        assert!(!engine.tracks[&track_id].health.quarantined);
+        let configured = engine
+            .track_encoder(track_id)
+            .expect("track")
+            .config()
+            .clone();
+        assert_eq!(configured.codec, VideoCodec::Hevc);
+        assert_eq!(configured.chroma, ChromaFormat::Yuv420);
     }
 
     #[test]
@@ -11485,6 +15730,27 @@ mod tests {
             &["HEVC native 4:4:4", "host GPU"],
         );
 
+        // Hardware lossless requires both the lossless profile and native HEVC 4:4:4 support.
+        let mut gpu = GpuCapabilityProfile::rtx_5070_ti();
+        gpu.supports_hevc_444 = false;
+        assert!(gpu.supports_hevc_lossless);
+        let (engine, track_id, encode_attempts) = single_track_engine_with_caps(gpu, caps.clone());
+        let track_cfg = explicit_config_for(
+            &engine,
+            track_id,
+            VideoCodec::Hevc,
+            ChromaFormat::Yuv444Native,
+            ColorBitDepth::Bit8Sdr,
+            EncodeQualityMode::HardwareLossless,
+        );
+        assert_explicit_config_rejected(
+            engine,
+            track_id,
+            &encode_attempts,
+            track_cfg,
+            &["HEVC native 4:4:4", "host GPU"],
+        );
+
         // H.264 has no supported native 4:4:4 encode path.
         let (engine, track_id, encode_attempts) =
             single_track_engine_with_caps(GpuCapabilityProfile::rtx_5070_ti(), caps.clone());
@@ -11525,7 +15791,7 @@ mod tests {
     }
 
     #[test]
-    fn e10_explicit_valid_av1_native_hdr_config_reconfigures_and_fences() {
+    fn e10_explicit_av1_hdr_downgrade_announces_actual_config_and_fences() {
         let caps = client_caps_v2(true, true, true, true, true, true, true);
         let (mut engine, track_id, encode_attempts) =
             single_track_engine_with_caps(GpuCapabilityProfile::rtx_5070_ti(), caps);
@@ -11543,8 +15809,15 @@ mod tests {
             .handle_control_message(ControlMessage::ConfigureVideoTrack(track_cfg))
             .expect("valid explicit AV1 native HDR config");
         assert!(
-            actions.is_empty(),
-            "a valid healthy reconfigure must not emit extra actions: {actions:?}"
+            matches!(
+                actions.as_slice(),
+                [SessionOutboundAction::Control(ControlMessage::ConfigureVideoTrack(config))]
+                    if config.track_id == track_id
+                        && config.codec == VideoCodec::Av1
+                        && config.chroma == ChromaFormat::Yuv444Native
+                        && config.bit_depth == ColorBitDepth::Bit8Sdr
+            ),
+            "the actual degraded configuration must be announced exactly once: {actions:?}"
         );
         let after_cfg = engine
             .track_encoder(track_id)
@@ -11940,5 +16213,6684 @@ mod tests {
                 .any(|frame| frame.frame.substream_id == 1)
         );
         assert!(!engine.tracks[&2].recovery_pending);
+    }
+
+    #[test]
+    fn recovery_incomplete_keyframe_outputs_are_bounded_per_mode() {
+        for mode in [
+            StuckRecoveryMode::Empty,
+            StuckRecoveryMode::Predicted,
+            StuckRecoveryMode::SingleSubstream,
+        ] {
+            let (mut engine, track_id, capture_calls) =
+                scripted_single_track_engine(ScriptedCaptureResult::AlwaysFrame);
+            let mut config = engine
+                .track_encoder(track_id)
+                .expect("track")
+                .config()
+                .clone();
+            if matches!(mode, StuckRecoveryMode::SingleSubstream) {
+                config.chroma = ChromaFormat::Yuv444DualNv12;
+                config.dual_nv12_mode = true;
+            }
+            let force_requests = Arc::new(AtomicU64::new(0));
+            let encode_attempts = Arc::new(AtomicU64::new(0));
+            engine.tracks.get_mut(&track_id).expect("track").encoder = Box::new(
+                ScriptedRecoveryEncoder::new(
+                    config,
+                    Arc::clone(&force_requests),
+                    Arc::clone(&encode_attempts),
+                )
+                .with_last_frame_id(1)
+                .with_stuck_recovery(mode),
+            );
+            let epoch_before_request = engine.media.current();
+            engine
+                .handle_control_message(ControlMessage::VideoFeedback(
+                    VideoFeedback::RequestKeyframe { track_id },
+                ))
+                .expect("request keyframe");
+            assert!(engine.tracks[&track_id].recovery_pending);
+            assert!(engine.tracks[&track_id].keyframe_requested);
+
+            for tick in 1..MAX_INCOMPLETE_RECOVERY_ATTEMPTS {
+                let raw = engine
+                    .capture_and_encode_video_only()
+                    .unwrap_or_else(|err| {
+                        panic!("tick {tick}: incomplete recovery output must stay non-fatal below the bound: {err}")
+                    });
+                assert!(
+                    raw.frames.is_empty(),
+                    "tick {tick}: incomplete recovery output must not escape"
+                );
+                let track = &engine.tracks[&track_id];
+                assert!(
+                    track.recovery_pending && track.keyframe_requested,
+                    "tick {tick}: recovery must stay pending"
+                );
+                assert_eq!(track.incomplete_recovery_attempts, tick);
+                assert_eq!(track.health.failures, 0);
+                assert_eq!(track.health.consecutive_failures, 0);
+                assert!(track.health.last_error.is_none());
+                assert_eq!(track.health.attempts, u64::from(tick));
+                assert!(!track.health.quarantined && !track.health.terminal);
+                assert_eq!(encode_attempts.load(Ordering::Relaxed), u64::from(tick));
+                assert_eq!(capture_calls.load(Ordering::Relaxed), u64::from(tick));
+                assert_eq!(engine.media.current(), epoch_before_request);
+                assert!(force_requests.load(Ordering::Relaxed) >= u64::from(tick));
+            }
+            assert!(engine.take_pending_track_configs().is_empty());
+
+            let terminal = match engine.capture_and_encode_video_only() {
+                Ok(_) => panic!("the bounded recovery attempt must terminate the track"),
+                Err(err) => err,
+            };
+            let HostError::AllVideoTracksFailed(detail) = terminal else {
+                panic!("expected AllVideoTracksFailed, got {terminal:?}");
+            };
+            assert!(
+                detail.contains(
+                    "forced keyframe recovery produced incomplete or empty output 8 consecutive times while awaiting fence recovery"
+                ),
+                "terminal detail must name the recovery bound: {detail}"
+            );
+            let track = &engine.tracks[&track_id];
+            assert!(track.health.terminal && track.health.quarantined);
+            assert_eq!(track.health.failures, 1);
+            assert_eq!(
+                track.health.attempts,
+                u64::from(MAX_INCOMPLETE_RECOVERY_ATTEMPTS)
+            );
+            assert_eq!(
+                encode_attempts.load(Ordering::Relaxed),
+                u64::from(MAX_INCOMPLETE_RECOVERY_ATTEMPTS)
+            );
+            assert_eq!(
+                capture_calls.load(Ordering::Relaxed),
+                u64::from(MAX_INCOMPLETE_RECOVERY_ATTEMPTS)
+            );
+            let pending = engine.take_pending_track_configs();
+            assert!(
+                pending
+                    .iter()
+                    .any(|message| matches!(message, ControlMessage::RemoveVideoTrack { track_id: removed } if *removed == track_id)),
+                "terminal recovery must announce RemoveVideoTrack: {pending:?}"
+            );
+
+            let repeated = match engine.capture_and_encode_video_only() {
+                Ok(_) => panic!("a terminal track must fail closed on later ticks"),
+                Err(err) => err,
+            };
+            assert!(matches!(repeated, HostError::AllVideoTracksFailed(_)));
+            assert_eq!(
+                encode_attempts.load(Ordering::Relaxed),
+                u64::from(MAX_INCOMPLETE_RECOVERY_ATTEMPTS)
+            );
+            assert_eq!(
+                capture_calls.load(Ordering::Relaxed),
+                u64::from(MAX_INCOMPLETE_RECOVERY_ATTEMPTS)
+            );
+            assert!(engine.take_pending_track_configs().is_empty());
+        }
+    }
+
+    /// Capture backend that enters one empty poll while the test drives a competing lock waiter.
+    struct EmptyFrameContentionCapture {
+        topology: DisplayTopology,
+        entered: Option<std::sync::mpsc::Sender<()>>,
+        proceed: Option<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl FrameCaptureBackend for EmptyFrameContentionCapture {
+        fn enumerate_displays(&self) -> Result<DisplayTopology, CaptureError> {
+            Ok(self.topology.clone())
+        }
+
+        fn capture_next_frame(
+            &mut self,
+            _target: CaptureTarget,
+            _timeout_ms: u32,
+        ) -> Result<Option<CapturedFrame>, CaptureError> {
+            if let Some(entered) = self.entered.take() {
+                let _ = entered.send(());
+                if let Some(proceed) = self.proceed.take() {
+                    let _ = proceed.recv_timeout(Duration::from_secs(2));
+                }
+            }
+            Ok(None)
+        }
+
+        fn reconfigure_target(&mut self, _target: CaptureTarget) -> Result<(), CaptureError> {
+            Ok(())
+        }
+    }
+
+    /// Copy-once synthetic backend whose later polls are empty and whose last image replays.
+    struct StaticAfterFirstFrameCapture {
+        inner: SyntheticTestCaptureBackend,
+        has_frame: bool,
+        last_frame_lookups: Arc<AtomicU64>,
+    }
+
+    impl FrameCaptureBackend for StaticAfterFirstFrameCapture {
+        fn enumerate_displays(&self) -> Result<DisplayTopology, CaptureError> {
+            self.inner.enumerate_displays()
+        }
+
+        fn capture_next_frame(
+            &mut self,
+            target: CaptureTarget,
+            timeout_ms: u32,
+        ) -> Result<Option<CapturedFrame>, CaptureError> {
+            if self.has_frame {
+                return Ok(None);
+            }
+            let frame = self.inner.capture_next_frame(target, timeout_ms)?;
+            if frame.is_some() {
+                self.has_frame = true;
+            }
+            Ok(frame)
+        }
+
+        fn last_captured_frame(&self, target: CaptureTarget) -> Option<CapturedFrame> {
+            self.last_frame_lookups.fetch_add(1, Ordering::Relaxed);
+            self.inner.last_captured_frame(target)
+        }
+
+        fn reconfigure_target(&mut self, target: CaptureTarget) -> Result<(), CaptureError> {
+            self.inner.reconfigure_target(target)
+        }
+    }
+
+    #[tokio::test]
+    async fn e06_empty_poll_does_not_wait_for_enumeration_that_takes_capture() {
+        let topology = DisplayTopology {
+            displays: vec![hotplug_descriptor(0, 0, 0, 640, 360)],
+            privacy_blank_screen: false,
+        };
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (proceed_tx, proceed_rx) = std::sync::mpsc::channel();
+        let capture = EmptyFrameContentionCapture {
+            topology,
+            entered: Some(entered_tx),
+            proceed: Some(proceed_rx),
+        };
+        let gpu = GpuCapabilityProfile::rtx_5070_ti();
+        let mut engine = HostSessionEngine::new(
+            HostConfig {
+                access_password: None,
+                dry_run_power: true,
+                ..HostConfig::default()
+            },
+            Box::new(capture),
+            Box::new(VirtualSilentAudioCapturer::new(
+                AudioCaptureConfig::default(),
+            )),
+            gpu,
+            None,
+        )
+        .expect("engine with controlled empty capture");
+        authenticate_passwordless_engine(&mut engine, 0xE061, vec![0]);
+        let capture_handle = engine.capture_handle();
+        let engine = Arc::new(Mutex::new(engine));
+
+        let media_engine = Arc::clone(&engine);
+        let media_task = tokio::task::spawn_blocking(move || {
+            let mut guard = media_engine.lock();
+            guard.capture_and_encode_video_only()
+        });
+        tokio::task::spawn_blocking(move || entered_rx.recv_timeout(Duration::from_secs(2)))
+            .await
+            .expect("entered wait join")
+            .expect("capture call entered");
+
+        let (helper_started_tx, helper_started_rx) = std::sync::mpsc::channel();
+        let (helper_acquired_tx, helper_acquired_rx) = std::sync::mpsc::channel();
+        let (helper_release_tx, helper_release_rx) = std::sync::mpsc::channel::<()>();
+        let helper_capture = Arc::clone(&capture_handle);
+        let helper = std::thread::spawn(move || {
+            let _ = helper_started_tx.send(());
+            let guard = helper_capture.lock();
+            let _ = helper_acquired_tx.send(());
+            let _ = helper_release_rx.recv();
+            drop(guard);
+        });
+        helper_started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("helper started");
+        // Let the competing waiter queue on the capture mutex while capture_next_frame still
+        // holds it, so only a second media-side lock acquisition could block the media thread.
+        std::thread::sleep(Duration::from_millis(20));
+        proceed_tx.send(()).expect("finish empty capture call");
+
+        let raw = tokio::time::timeout(Duration::from_millis(500), media_task)
+            .await
+            .expect("empty poll must reuse its single capture guard instead of re-locking")
+            .expect("media task join")
+            .expect("media tick");
+        assert!(raw.frames.is_empty());
+        assert!(
+            engine.try_lock().is_some(),
+            "engine lock must be released after the empty poll"
+        );
+        helper_acquired_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("competing waiter acquires capture only after the media tick");
+        helper_release_tx.send(()).expect("release helper");
+        helper.join().expect("helper join");
+    }
+
+    #[tokio::test]
+    async fn e06_idd_command_defers_without_blocking_while_enumeration_holds_capture() {
+        let initial = DisplayTopology {
+            displays: vec![hotplug_descriptor(0, 0, 0, 640, 360)],
+            privacy_blank_screen: false,
+        };
+        let (mut engine, os_topology) = mutable_topology_engine(initial);
+        authenticate_passwordless_engine(&mut engine, 0xE062, vec![0]);
+        // Route IDD commands through the real-capture validation branch with a test-only null
+        // device pointer; the deferred command must never touch it.
+        engine.d3d11_device = Some(std::ptr::null_mut());
+        let capture_handle = engine.capture_handle();
+        let engine = Arc::new(Mutex::new(engine));
+
+        let held_capture = capture_handle.lock();
+        let control_engine = Arc::clone(&engine);
+        let control_task = tokio::task::spawn_blocking(move || {
+            let mut guard = control_engine.lock();
+            guard.handle_control_message(ControlMessage::VirtualDisplay(
+                VirtualDisplayCommand::CreateMonitor {
+                    width: 1280,
+                    height: 720,
+                    refresh_hz: 60,
+                    dpi_scale_percent: 100,
+                    hdr: false,
+                    for_seamless_sandbox: false,
+                },
+            ))
+        });
+        let actions = tokio::time::timeout(Duration::from_millis(250), control_task)
+            .await
+            .expect("IDD command must not wait for the capture lock while the engine is locked")
+            .expect("control task join")
+            .expect("deferred IDD command returns Ok");
+        assert!(actions.is_empty());
+        {
+            let mut guard = engine.lock();
+            assert_eq!(guard.deferred_control.len(), 1);
+            assert!(
+                guard
+                    .retry_deferred_idd_command()
+                    .expect("busy retry returns Ok")
+                    .is_empty(),
+                "retrying while capture is still busy must re-defer"
+            );
+            assert_eq!(
+                guard.deferred_control.len(),
+                1,
+                "a deferred command must keep its FIFO position"
+            );
+        }
+        assert!(
+            engine.try_lock().is_some(),
+            "control must release the engine lock while capture stays busy"
+        );
+
+        let media_engine = Arc::clone(&engine);
+        let media_task = tokio::task::spawn_blocking(move || {
+            let mut guard = media_engine.lock();
+            guard.capture_and_encode_video_only()
+        });
+        let raw = tokio::time::timeout(Duration::from_millis(250), media_task)
+            .await
+            .expect("media thread must not block while enumeration owns capture")
+            .expect("media task join")
+            .expect("media tick");
+        assert!(raw.frames.is_empty());
+        drop(held_capture);
+
+        {
+            let mut guard = engine.lock();
+            // Leave the test-only real-capture branch so retry cannot try to create an encoder
+            // from the null D3D device.
+            guard.d3d11_device = None;
+            let actions = guard
+                .retry_deferred_idd_command()
+                .expect("deferred IDD command executes once capture is free");
+            assert!(guard.deferred_control.is_empty());
+            assert!(guard.virtual_display.find_display(100).is_some());
+            assert!(guard.owned_virtual_display_ids.contains(&100));
+            assert!(actions.iter().any(|action| matches!(
+                action,
+                SessionOutboundAction::Control(ControlMessage::DisplayTopologyChanged(topology))
+                    if topology
+                        .displays
+                        .iter()
+                        .any(|display| display.display_id == 100)
+            )));
+        }
+        let _ = os_topology;
+    }
+
+    #[test]
+    fn recovery_config_change_encodes_last_frame_after_static_empty_polls() {
+        let gpu = GpuCapabilityProfile::rtx_5070_ti();
+        let lookups = Arc::new(AtomicU64::new(0));
+        let capture = StaticAfterFirstFrameCapture {
+            inner: SyntheticTestCaptureBackend::new(640, 360, gpu.adapter_name.clone()),
+            has_frame: false,
+            last_frame_lookups: Arc::clone(&lookups),
+        };
+        let mut engine = HostSessionEngine::new(
+            HostConfig {
+                access_password: None,
+                dry_run_power: true,
+                ..HostConfig::default()
+            },
+            Box::new(capture),
+            Box::new(VirtualSilentAudioCapturer::new(
+                AudioCaptureConfig::default(),
+            )),
+            gpu,
+            None,
+        )
+        .expect("static-after-first-frame engine");
+        authenticate_passwordless_engine(&mut engine, 0xE063, vec![0]);
+        let track_id = engine.track_ids()[0];
+        let config = engine
+            .track_encoder(track_id)
+            .expect("track")
+            .config()
+            .clone();
+        let force_requests = Arc::new(AtomicU64::new(0));
+        let encode_attempts = Arc::new(AtomicU64::new(0));
+        engine.tracks.get_mut(&track_id).expect("track").encoder = Box::new(
+            ScriptedRecoveryEncoder::new(
+                config.clone(),
+                Arc::clone(&force_requests),
+                Arc::clone(&encode_attempts),
+            ),
+        );
+
+        let first = engine
+            .capture_and_encode_video_only()
+            .expect("first captured frame");
+        let first_frame = first
+            .frames
+            .iter()
+            .find(|frame| frame.track_id == track_id)
+            .expect("first track frame");
+        assert!(first_frame.frame.is_keyframe);
+        assert_eq!(encode_attempts.load(Ordering::Relaxed), 1);
+        assert!(!engine.tracks[&track_id].recovery_pending);
+        assert!(!engine.tracks[&track_id].keyframe_requested);
+        assert_eq!(lookups.load(Ordering::Relaxed), 0);
+
+        // No pending request: an empty poll neither reads the last image nor encodes.
+        let idle = engine
+            .capture_and_encode_video_only()
+            .expect("idle empty poll");
+        assert!(idle.frames.is_empty());
+        assert_eq!(encode_attempts.load(Ordering::Relaxed), 1);
+        assert_eq!(lookups.load(Ordering::Relaxed), 0);
+
+        // A real configuration change fences the track while every poll now returns Ok(None).
+        let track_cfg = VideoTrackConfig {
+            track_id,
+            target_id: engine.tracks[&track_id].display_id as u64,
+            codec: config.codec,
+            chroma: config.chroma,
+            bit_depth: config.bit_depth,
+            quality_mode: config.quality_mode,
+            width: config.width,
+            height: config.height,
+            target_fps: 60,
+            max_bitrate_kbps: config.max_bitrate_kbps,
+            intra_refresh: config.intra_refresh,
+        };
+        let actions = engine
+            .handle_control_message(ControlMessage::ConfigureVideoTrack(track_cfg))
+            .expect("valid explicit reconfigure");
+        assert!(actions.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::Control(ControlMessage::ConfigureVideoTrack(config))
+                if config.track_id == track_id
+        )));
+        assert!(engine.tracks[&track_id].recovery_pending);
+        assert!(!engine.tracks[&track_id].keyframe_requested);
+        let epoch_after_reconfigure = engine.media.current();
+        let encoded_before = encode_attempts.load(Ordering::Relaxed);
+        let forces_before = force_requests.load(Ordering::Relaxed);
+
+        let recovered = engine
+            .capture_and_encode_video_only()
+            .expect("static recovery tick");
+        let recovered_frame = recovered
+            .frames
+            .iter()
+            .find(|frame| frame.track_id == track_id)
+            .expect("forced keyframe from the last captured frame");
+        assert!(
+            recovered_frame.frame.is_keyframe,
+            "static recovery must emit a real keyframe, not a predicted frame"
+        );
+        assert!(recovered_frame.frame.frame_id > 1);
+        assert!(recovered_frame.frame.capture_pts_us > 0);
+        assert_eq!(encode_attempts.load(Ordering::Relaxed), encoded_before + 1);
+        assert!(force_requests.load(Ordering::Relaxed) > forces_before);
+        assert_eq!(lookups.load(Ordering::Relaxed), 1);
+        assert!(!engine.tracks[&track_id].recovery_pending);
+        assert!(!engine.tracks[&track_id].keyframe_requested);
+        assert_eq!(engine.media.current(), epoch_after_reconfigure);
+
+        let idle_after = engine
+            .capture_and_encode_video_only()
+            .expect("idle poll after recovery");
+        assert!(idle_after.frames.is_empty());
+        assert_eq!(encode_attempts.load(Ordering::Relaxed), encoded_before + 1);
+        assert_eq!(lookups.load(Ordering::Relaxed), 1);
+
+        // Explicit RequestKeyframe is also answered from the last captured image.
+        engine
+            .handle_control_message(ControlMessage::VideoFeedback(
+                VideoFeedback::RequestKeyframe { track_id },
+            ))
+            .expect("request keyframe");
+        assert!(engine.tracks[&track_id].recovery_pending);
+        assert!(engine.tracks[&track_id].keyframe_requested);
+        let forced = engine
+            .capture_and_encode_video_only()
+            .expect("explicit request recovery tick");
+        let forced_frame = forced
+            .frames
+            .iter()
+            .find(|frame| frame.track_id == track_id)
+            .expect("explicitly requested keyframe");
+        assert!(forced_frame.frame.is_keyframe);
+        assert_eq!(lookups.load(Ordering::Relaxed), 2);
+        assert!(!engine.tracks[&track_id].recovery_pending);
+        assert!(!engine.tracks[&track_id].keyframe_requested);
+    }
+
+    #[test]
+    fn recovery_request_without_any_captured_image_stays_pending_without_failure() {
+        let (mut engine, track_id, calls) =
+            scripted_single_track_engine(ScriptedCaptureResult::NoFrame);
+        let config = engine
+            .track_encoder(track_id)
+            .expect("track")
+            .config()
+            .clone();
+        let force_requests = Arc::new(AtomicU64::new(0));
+        let encode_attempts = Arc::new(AtomicU64::new(0));
+        engine.tracks.get_mut(&track_id).expect("track").encoder = Box::new(
+            ScriptedRecoveryEncoder::new(
+                config,
+                Arc::clone(&force_requests),
+                Arc::clone(&encode_attempts),
+            ),
+        );
+        engine
+            .handle_control_message(ControlMessage::VideoFeedback(
+                VideoFeedback::RequestKeyframe { track_id },
+            ))
+            .expect("request keyframe");
+        assert!(engine.tracks[&track_id].recovery_pending);
+        assert!(engine.tracks[&track_id].keyframe_requested);
+        let forces_after_request = force_requests.load(Ordering::Relaxed);
+        for tick in 1..=5_u64 {
+            let raw = engine
+                .capture_and_encode_video_only()
+                .expect("missing last image is not an error");
+            assert!(
+                raw.frames.is_empty(),
+                "tick {tick}: no frame may be fabricated without an image"
+            );
+            let track = &engine.tracks[&track_id];
+            assert!(
+                track.recovery_pending && track.keyframe_requested,
+                "tick {tick}: the keyframe request must stay pending"
+            );
+            assert_eq!(track.health.consecutive_failures, 0);
+            assert_eq!(track.health.failures, 0);
+            assert!(track.health.last_error.is_none());
+            assert_eq!(track.health.attempts, tick);
+            assert_eq!(
+                encode_attempts.load(Ordering::Relaxed),
+                0,
+                "tick {tick}: no encoder call without an image"
+            );
+        }
+        assert_eq!(
+            force_requests.load(Ordering::Relaxed),
+            forces_after_request,
+            "no repeated force call without an encode attempt"
+        );
+        assert!(engine.take_pending_track_configs().is_empty());
+        assert_eq!(calls.load(Ordering::Relaxed), 5);
+    }
+
+    #[test]
+    fn e06_reconcile_preserves_preexisting_non_session_virtual_output() {
+        let initial = DisplayTopology {
+            displays: vec![
+                hotplug_descriptor(0, 0, 0, 640, 480),
+                hotplug_virtual_descriptor(5, 640, 0, 640, 480),
+            ],
+            privacy_blank_screen: false,
+        };
+        let (mut engine, _) = mutable_topology_engine(initial);
+        authenticate_passwordless_engine(&mut engine, 0xE064, vec![0, 5]);
+        assert!(engine.tracks.values().any(|track| track.display_id == 5));
+
+        let actions = engine
+            .handle_control_message(ControlMessage::VirtualDisplay(
+                VirtualDisplayCommand::ReconcileClientDisplays {
+                    request_id: 77,
+                    displays: vec![prismadesk_proto::ClientMonitorSpec {
+                        display_index: 0,
+                        desktop_x: 0,
+                        desktop_y: 0,
+                        width: 640,
+                        height: 480,
+                        refresh_hz: 120,
+                        dpi_scale_percent: 150,
+                        is_primary: true,
+                    }],
+                    restore_on_disconnect: true,
+                },
+            ))
+            .expect("reconcile client displays");
+        let report = actions
+            .iter()
+            .find_map(|action| match action {
+                SessionOutboundAction::Control(ControlMessage::DisplayMappingReport(report)) => {
+                    Some(report.clone())
+                }
+                _ => None,
+            })
+            .expect("mapping report");
+        assert_eq!(report.request_id, 77);
+        assert_eq!(report.entries.len(), 1);
+        assert_eq!(
+            report.entries[0]
+                .applied
+                .as_ref()
+                .map(|display| display.display_id),
+            Some(0),
+            "status {:?}, detail {}",
+            report.entries[0].status,
+            report.entries[0].detail
+        );
+        assert!(!report.entries.iter().any(|entry| {
+            entry
+                .applied
+                .as_ref()
+                .is_some_and(|display| display.display_id == 5)
+        }));
+        assert!(
+            !engine.excluded_display_ids.contains(&5),
+            "a pre-existing IDD output must not be tombstoned by a mapping request"
+        );
+        assert!(engine.owned_virtual_display_ids.is_empty());
+        assert!(engine.virtual_display.find_display(5).is_some());
+        let topology = actions
+            .iter()
+            .find_map(|action| match action {
+                SessionOutboundAction::Control(ControlMessage::DisplayTopologyChanged(
+                    topology,
+                )) => Some(topology.clone()),
+                _ => None,
+            })
+            .expect("topology changed");
+        assert!(
+            topology
+                .displays
+                .iter()
+                .any(|display| display.display_id == 5)
+        );
+    }
+
+    #[test]
+    fn e06_owned_removed_idd_ghost_is_filtered_and_legal_recreation_is_allowed() {
+        let initial = DisplayTopology {
+            displays: vec![hotplug_descriptor(0, 0, 0, 640, 480)],
+            privacy_blank_screen: false,
+        };
+        let (mut engine, _) = mutable_topology_engine(initial);
+        authenticate_passwordless_engine(&mut engine, 0xE065, Vec::new());
+        let create_command = || {
+            ControlMessage::VirtualDisplay(VirtualDisplayCommand::CreateMonitor {
+                width: 1280,
+                height: 720,
+                refresh_hz: 60,
+                dpi_scale_percent: 100,
+                hdr: false,
+                for_seamless_sandbox: false,
+            })
+        };
+
+        let actions = engine
+            .handle_control_message(create_command())
+            .expect("create owned monitor");
+        let created_id = engine
+            .virtual_display
+            .topology()
+            .displays
+            .iter()
+            .find(|display| display.is_virtual_idd)
+            .expect("created virtual output")
+            .display_id;
+        assert_eq!(created_id, 100);
+        assert!(engine.owned_virtual_display_ids.contains(&100));
+        assert!(!engine.excluded_display_ids.contains(&100));
+        assert!(actions.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::Control(ControlMessage::DisplayTopologyChanged(topology))
+                if topology
+                    .displays
+                    .iter()
+                    .any(|display| display.display_id == 100)
+        )));
+        assert!(engine.tracks.values().any(|track| track.display_id == 100));
+
+        let removed = engine
+            .handle_control_message(ControlMessage::VirtualDisplay(
+                VirtualDisplayCommand::RemoveMonitor { display_id: 100 },
+            ))
+            .expect("remove owned monitor");
+        assert!(engine.excluded_display_ids.contains(&100));
+        assert!(engine.virtual_display.find_display(100).is_none());
+        assert!(!engine.tracks.values().any(|track| track.display_id == 100));
+        assert!(removed.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::Control(ControlMessage::DisplayTopologyChanged(topology))
+                if topology
+                    .displays
+                    .iter()
+                    .all(|display| display.display_id != 100)
+        )));
+
+        // Simulate the OS still enumerating the removed owned output as a ghost while a complete
+        // reconcile maps client displays onto the current host topology.
+        let mut ghost_topology = engine.virtual_display.topology().clone();
+        ghost_topology
+            .displays
+            .push(hotplug_virtual_descriptor(100, 640, 0, 1280, 720));
+        engine.virtual_display.commit_display_topology(ghost_topology);
+        assert!(engine.virtual_display.find_display(100).is_some());
+
+        let actions = engine
+            .handle_control_message(ControlMessage::VirtualDisplay(
+                VirtualDisplayCommand::ReconcileClientDisplays {
+                    request_id: 88,
+                    displays: vec![
+                        prismadesk_proto::ClientMonitorSpec {
+                            display_index: 0,
+                            desktop_x: 0,
+                            desktop_y: 0,
+                            width: 640,
+                            height: 480,
+                            refresh_hz: 120,
+                            dpi_scale_percent: 150,
+                            is_primary: true,
+                        },
+                        prismadesk_proto::ClientMonitorSpec {
+                            display_index: 1,
+                            desktop_x: 640,
+                            desktop_y: 0,
+                            width: 1280,
+                            height: 720,
+                            refresh_hz: 120,
+                            dpi_scale_percent: 150,
+                            is_primary: false,
+                        },
+                    ],
+                    restore_on_disconnect: true,
+                },
+            ))
+            .expect("reconcile with ghost output present");
+        let report = actions
+            .iter()
+            .find_map(|action| match action {
+                SessionOutboundAction::Control(ControlMessage::DisplayMappingReport(report)) => {
+                    Some(report.clone())
+                }
+                _ => None,
+            })
+            .expect("mapping report");
+        assert_eq!(report.entries.len(), 2);
+        assert_eq!(report.entries[0].status, DisplayMappingStatus::Exact);
+        assert_eq!(
+            report.entries[0]
+                .applied
+                .as_ref()
+                .map(|display| display.display_id),
+            Some(0)
+        );
+        assert_eq!(report.entries[1].status, DisplayMappingStatus::Failed);
+        assert!(report.entries[1].applied.is_none());
+        assert!(
+            report.entries[1]
+                .detail
+                .contains("excluded removed host output"),
+            "ghost entry must be marked failed: {}",
+            report.entries[1].detail
+        );
+        assert!(!report.entries.iter().any(|entry| {
+            entry
+                .applied
+                .as_ref()
+                .is_some_and(|display| display.display_id == 100)
+        }));
+        assert_eq!(engine.mapped_display_ids, Some(vec![0]));
+        let topology = actions
+            .iter()
+            .find_map(|action| match action {
+                SessionOutboundAction::Control(ControlMessage::DisplayTopologyChanged(
+                    topology,
+                )) => Some(topology.clone()),
+                _ => None,
+            })
+            .expect("topology changed");
+        assert!(
+            topology
+                .displays
+                .iter()
+                .all(|display| display.display_id != 100)
+        );
+        assert!(!engine.tracks.values().any(|track| track.display_id == 100));
+
+        // A legal recreation gets a fresh controller ID that is not tombstoned, while the old
+        // ghost ID stays filtered.
+        let actions = engine
+            .handle_control_message(create_command())
+            .expect("recreate monitor");
+        let recreated_id = engine
+            .virtual_display
+            .topology()
+            .displays
+            .iter()
+            .find(|display| display.is_virtual_idd && display.display_id != 100)
+            .expect("recreated virtual output")
+            .display_id;
+        assert_eq!(recreated_id, 101);
+        assert!(engine.owned_virtual_display_ids.contains(&101));
+        assert!(!engine.excluded_display_ids.contains(&101));
+        assert!(engine.excluded_display_ids.contains(&100));
+        let topology = actions
+            .iter()
+            .find_map(|action| match action {
+                SessionOutboundAction::Control(ControlMessage::DisplayTopologyChanged(
+                    topology,
+                )) => Some(topology.clone()),
+                _ => None,
+            })
+            .expect("recreation topology");
+        assert!(
+            topology
+                .displays
+                .iter()
+                .any(|display| display.display_id == 101)
+        );
+        assert!(
+            topology
+                .displays
+                .iter()
+                .all(|display| display.display_id != 100)
+        );
+        engine
+            .handle_control_message(ControlMessage::SwitchViewMode(SessionViewMode::FullDesktop {
+                active_display_ids: Vec::new(),
+            }))
+            .expect("clear mapping selection");
+        assert!(engine.tracks.values().any(|track| track.display_id == 101));
+        assert!(!engine.tracks.values().any(|track| track.display_id == 100));
+    }
+
+    #[test]
+    fn auth_result_filters_tombstoned_ghost_outputs_after_reauthentication() {
+        let initial = DisplayTopology {
+            displays: vec![hotplug_descriptor(0, 0, 0, 640, 480)],
+            privacy_blank_screen: false,
+        };
+        let (mut engine, _) = mutable_topology_engine(initial);
+        authenticate_passwordless_engine(&mut engine, 0xE06A, vec![0]);
+        engine
+            .handle_control_message(ControlMessage::VirtualDisplay(
+                VirtualDisplayCommand::CreateMonitor {
+                    width: 1280,
+                    height: 720,
+                    refresh_hz: 60,
+                    dpi_scale_percent: 100,
+                    hdr: false,
+                    for_seamless_sandbox: false,
+                },
+            ))
+            .expect("create owned monitor");
+        engine
+            .handle_control_message(ControlMessage::VirtualDisplay(
+                VirtualDisplayCommand::RemoveMonitor { display_id: 100 },
+            ))
+            .expect("remove owned monitor");
+        assert!(engine.excluded_display_ids.contains(&100));
+        let mut ghost_topology = engine.virtual_display.topology().clone();
+        ghost_topology
+            .displays
+            .push(hotplug_virtual_descriptor(100, 640, 0, 1280, 720));
+        engine.virtual_display.commit_display_topology(ghost_topology);
+        assert!(
+            engine.virtual_display.find_display(100).is_some(),
+            "the ghost output must still be present in the controller topology before filtering"
+        );
+
+        engine.set_session_id(0xE06B);
+        let actions = engine
+            .handle_control_message(auth_message("auth-filter-ghost", [0; 32]))
+            .expect("reauthenticate");
+        let topology = actions
+            .iter()
+            .find_map(|action| match action {
+                SessionOutboundAction::Control(ControlMessage::AuthResult {
+                    accepted: true,
+                    topology: Some(topology),
+                    ..
+                }) => Some(topology),
+                _ => None,
+            })
+            .expect("accepted AuthResult topology");
+        assert!(topology.displays.iter().any(|d| d.display_id == 0));
+        assert!(
+            topology.displays.iter().all(|d| d.display_id != 100),
+            "AuthResult.topology must filter tombstoned outputs: {topology:?}"
+        );
+    }
+
+    #[test]
+    fn e06_seamless_sandbox_idd_joins_ownership_tombstones_and_filters_replayed_ghost() {
+        let initial = DisplayTopology {
+            displays: vec![hotplug_descriptor(0, 0, 0, 640, 480)],
+            privacy_blank_screen: false,
+        };
+        let (mut engine, _) = mutable_topology_engine(initial);
+        authenticate_passwordless_engine(&mut engine, 0xE06C, vec![0]);
+        let launch_actions = engine
+            .handle_control_message(ControlMessage::SeamlessCommand(
+                SeamlessClientCommand::LaunchApp {
+                    app_id: "sandbox-ownership-test".into(),
+                    override_path: Some("C:/prismadesk-nonexistent/missing-app.exe".into()),
+                    args: Vec::new(),
+                    initial_viewport: None,
+                    use_virtual_display_sandbox: true,
+                    isolate_process_audio: false,
+                },
+            ))
+            .expect("seamless sandbox launch");
+        assert_eq!(engine.seamless.sandbox_display_id(), Some(100));
+        assert!(
+            engine.owned_virtual_display_ids.contains(&100),
+            "a seamless sandbox IDD must enter the session ownership set"
+        );
+        assert!(!engine.excluded_display_ids.contains(&100));
+        assert!(engine.virtual_display.find_display(100).is_some());
+        assert!(
+            !launch_actions.iter().any(|action| matches!(
+                action,
+                SessionOutboundAction::Control(ControlMessage::DisplayTopologyChanged(_))
+            )),
+            "seamless sandbox launch keeps its existing wire behavior"
+        );
+
+        let removed = engine
+            .handle_control_message(ControlMessage::VirtualDisplay(
+                VirtualDisplayCommand::RemoveMonitor { display_id: 100 },
+            ))
+            .expect("remove seamless sandbox");
+        assert!(
+            engine.excluded_display_ids.contains(&100),
+            "removing an owned seamless sandbox must tombstone it"
+        );
+        assert!(engine.owned_virtual_display_ids.contains(&100));
+        assert!(engine.virtual_display.find_display(100).is_none());
+        assert!(removed.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::Control(ControlMessage::DisplayTopologyChanged(topology))
+                if topology.displays.iter().all(|display| display.display_id != 100)
+        )));
+
+        let mut ghost_topology = engine.virtual_display.topology().clone();
+        ghost_topology
+            .displays
+            .push(hotplug_virtual_descriptor(100, 640, 0, 1280, 720));
+        engine.virtual_display.commit_display_topology(ghost_topology);
+        let actions = engine
+            .handle_control_message(ControlMessage::VirtualDisplay(
+                VirtualDisplayCommand::ReconcileClientDisplays {
+                    request_id: 90,
+                    displays: vec![
+                        prismadesk_proto::ClientMonitorSpec {
+                            display_index: 0,
+                            desktop_x: 0,
+                            desktop_y: 0,
+                            width: 640,
+                            height: 480,
+                            refresh_hz: 120,
+                            dpi_scale_percent: 150,
+                            is_primary: true,
+                        },
+                        prismadesk_proto::ClientMonitorSpec {
+                            display_index: 1,
+                            desktop_x: 640,
+                            desktop_y: 0,
+                            width: 1280,
+                            height: 720,
+                            refresh_hz: 120,
+                            dpi_scale_percent: 150,
+                            is_primary: false,
+                        },
+                    ],
+                    restore_on_disconnect: true,
+                },
+            ))
+            .expect("reconcile with replayed sandbox ghost");
+        let report = actions
+            .iter()
+            .find_map(|action| match action {
+                SessionOutboundAction::Control(ControlMessage::DisplayMappingReport(report)) => {
+                    Some(report.clone())
+                }
+                _ => None,
+            })
+            .expect("mapping report");
+        assert_eq!(report.entries.len(), 2);
+        assert_eq!(report.entries[0].status, DisplayMappingStatus::Exact);
+        assert_eq!(
+            report.entries[0]
+                .applied
+                .as_ref()
+                .map(|display| display.display_id),
+            Some(0)
+        );
+        assert_eq!(report.entries[1].status, DisplayMappingStatus::Failed);
+        assert!(report.entries[1].applied.is_none());
+        assert!(
+            report.entries[1]
+                .detail
+                .contains("excluded removed host output"),
+            "{}",
+            report.entries[1].detail
+        );
+        assert!(!report.entries.iter().any(|entry| entry
+            .applied
+            .as_ref()
+            .is_some_and(|display| display.display_id == 100)));
+        let topology = actions
+            .iter()
+            .find_map(|action| match action {
+                SessionOutboundAction::Control(ControlMessage::DisplayTopologyChanged(
+                    topology,
+                )) => Some(topology),
+                _ => None,
+            })
+            .expect("filtered topology");
+        assert!(
+            topology
+                .displays
+                .iter()
+                .all(|display| display.display_id != 100)
+        );
+        assert_eq!(engine.mapped_display_ids, Some(vec![0]));
+    }
+
+    #[test]
+    fn e06_deferred_idd_commands_keep_arrival_order_ahead_of_new_commands() {
+        let initial = DisplayTopology {
+            displays: vec![hotplug_descriptor(0, 0, 0, 640, 480)],
+            privacy_blank_screen: false,
+        };
+        let (mut engine, _) = mutable_topology_engine(initial);
+        authenticate_passwordless_engine(&mut engine, 0xE06D, vec![0]);
+        engine.d3d11_device = Some(std::ptr::null_mut());
+        let capture_handle = engine.capture_handle();
+        let held = capture_handle.lock();
+        let create = || {
+            ControlMessage::VirtualDisplay(VirtualDisplayCommand::CreateMonitor {
+                width: 1280,
+                height: 720,
+                refresh_hz: 60,
+                dpi_scale_percent: 100,
+                hdr: false,
+                for_seamless_sandbox: false,
+            })
+        };
+        let resize = || {
+            ControlMessage::VirtualDisplay(VirtualDisplayCommand::ResizeMonitor {
+                display_id: 100,
+                width: 800,
+                height: 600,
+                refresh_hz: 60,
+                dpi_scale_percent: 100,
+            })
+        };
+
+        let defer_a = engine
+            .handle_control_message(create())
+            .expect("defer create while capture is held");
+        assert!(defer_a.is_empty());
+        let defer_b = engine
+            .handle_control_message(resize())
+            .expect("defer later resize behind the held create");
+        assert!(defer_b.is_empty());
+        {
+            let deferred: Vec<_> = engine
+                .deferred_control
+                .iter()
+                .map(|deferred| deferred.message.clone())
+                .collect();
+            assert_eq!(deferred.len(), 2);
+            assert!(matches!(
+                deferred[0],
+                ControlMessage::VirtualDisplay(VirtualDisplayCommand::CreateMonitor {
+                    width: 1280,
+                    height: 720,
+                    ..
+                })
+            ));
+            assert!(matches!(
+                deferred[1],
+                ControlMessage::VirtualDisplay(VirtualDisplayCommand::ResizeMonitor {
+                    display_id: 100,
+                    width: 800,
+                    height: 600,
+                    ..
+                })
+            ));
+            assert!(
+                engine.virtual_display.find_display(100).is_none(),
+                "neither deferred command may execute while capture stays busy"
+            );
+        }
+
+        let ping_actions = engine
+            .handle_control_message(ControlMessage::Ping { client_send_us: 55 })
+            .expect("ping while IDD commands are deferred");
+        assert!(ping_actions.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::Control(ControlMessage::Pong {
+                client_send_us: 55,
+                ..
+            })
+        )));
+        {
+            let deferred: Vec<_> = engine
+                .deferred_control
+                .iter()
+                .map(|deferred| deferred.message.clone())
+                .collect();
+            assert_eq!(deferred.len(), 2);
+            assert!(matches!(
+                deferred[0],
+                ControlMessage::VirtualDisplay(VirtualDisplayCommand::CreateMonitor { .. })
+            ));
+            assert!(matches!(
+                deferred[1],
+                ControlMessage::VirtualDisplay(VirtualDisplayCommand::ResizeMonitor {
+                    display_id: 100,
+                    ..
+                })
+            ));
+        }
+
+        drop(held);
+        // Leave the test-only real-capture branch so the FIFO drains synchronously in order.
+        engine.d3d11_device = None;
+        let actions = engine
+            .handle_control_message(ControlMessage::Ping { client_send_us: 66 })
+            .expect("drain deferred IDD commands in arrival order");
+        let topologies: Vec<DisplayTopology> = actions
+            .iter()
+            .filter_map(|action| match action {
+                SessionOutboundAction::Control(ControlMessage::DisplayTopologyChanged(topology))
+                    if topology
+                        .displays
+                        .iter()
+                        .any(|display| display.display_id == 100) =>
+                {
+                    Some(topology.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            topologies.len(),
+            2,
+            "the create and resize must each execute once: {actions:?}"
+        );
+        let dims = |topology: &DisplayTopology| {
+            topology
+                .displays
+                .iter()
+                .find(|display| display.display_id == 100)
+                .map(|display| (display.width, display.height))
+        };
+        assert_eq!(
+            dims(&topologies[0]),
+            Some((1280, 720)),
+            "the earlier deferred create must execute before the later resize"
+        );
+        assert_eq!(dims(&topologies[1]), Some((800, 600)));
+        let pong_index = actions
+            .iter()
+            .position(|action| {
+                matches!(
+                    action,
+                    SessionOutboundAction::Control(ControlMessage::Pong {
+                        client_send_us: 66,
+                        ..
+                    })
+                )
+            })
+            .expect("pong follows deferred commands");
+        assert_eq!(
+            pong_index,
+            actions.len() - 1,
+            "new order-sensitive traffic must not overtake deferred commands"
+        );
+        assert!(engine.deferred_control.is_empty());
+        assert!(engine.owned_virtual_display_ids.contains(&100));
+        let display = engine
+            .virtual_display
+            .find_display(100)
+            .expect("created display exists");
+        assert_eq!((display.width, display.height), (800, 600));
+    }
+
+    #[tokio::test]
+    async fn e06_deferred_idd_commands_keep_arrival_order_through_async_control_path() {
+        let initial = DisplayTopology {
+            displays: vec![hotplug_descriptor(0, 0, 0, 640, 480)],
+            privacy_blank_screen: false,
+        };
+        let state = Arc::new(Mutex::new(SequencedRefreshState {
+            topology: initial.clone(),
+            queued: VecDeque::new(),
+            refresh_calls: 0,
+        }));
+        let gpu = GpuCapabilityProfile::rtx_5070_ti();
+        let mut engine = HostSessionEngine::new(
+            HostConfig {
+                access_password: None,
+                dry_run_power: true,
+                ..HostConfig::default()
+            },
+            Box::new(SequencedRefreshCapture {
+                state: Arc::clone(&state),
+            }),
+            Box::new(VirtualSilentAudioCapturer::new(
+                AudioCaptureConfig::default(),
+            )),
+            gpu,
+            None,
+        )
+        .expect("sequenced refresh synthetic engine");
+        authenticate_passwordless_engine(&mut engine, 0xE06E, vec![0]);
+        engine.d3d11_device = Some(std::ptr::null_mut());
+        let capture_handle = engine.capture_handle();
+        let media = Arc::clone(&engine.media);
+        let lifecycle = AudioLifecycle::spawn(Arc::clone(&media));
+        engine.set_audio_lifecycle(lifecycle.clone());
+        let engine = Arc::new(Mutex::new(engine));
+        let peer = AuthPeerSource::SharedOrUnknown;
+        let held = capture_handle.lock();
+
+        let create = ControlMessage::VirtualDisplay(VirtualDisplayCommand::CreateMonitor {
+            width: 1280,
+            height: 720,
+            refresh_hz: 60,
+            dpi_scale_percent: 100,
+            hdr: false,
+            for_seamless_sandbox: false,
+        });
+        let resize = ControlMessage::VirtualDisplay(VirtualDisplayCommand::ResizeMonitor {
+            display_id: 100,
+            width: 800,
+            height: 600,
+            refresh_hz: 60,
+            dpi_scale_percent: 100,
+        });
+        let actions_a = process_inbound_control_off_lock(
+            &engine,
+            &capture_handle,
+            &lifecycle,
+            peer,
+            create,
+        )
+        .await
+        .expect("defer create");
+        assert!(actions_a.is_empty());
+        let actions_b = process_inbound_control_off_lock(
+            &engine,
+            &capture_handle,
+            &lifecycle,
+            peer,
+            resize,
+        )
+        .await
+        .expect("defer resize behind create");
+        assert!(actions_b.is_empty());
+        {
+            let deferred: Vec<_> = engine
+                .lock()
+                .deferred_control
+                .iter()
+                .map(|deferred| deferred.message.clone())
+                .collect();
+            assert_eq!(deferred.len(), 2);
+            assert!(matches!(
+                deferred[0],
+                ControlMessage::VirtualDisplay(VirtualDisplayCommand::CreateMonitor {
+                    width: 1280,
+                    height: 720,
+                    ..
+                })
+            ));
+            assert!(matches!(
+                deferred[1],
+                ControlMessage::VirtualDisplay(VirtualDisplayCommand::ResizeMonitor {
+                    display_id: 100,
+                    width: 800,
+                    height: 600,
+                    ..
+                })
+            ));
+            assert!(engine.lock().virtual_display.find_display(100).is_none());
+        }
+        let ping_actions = process_inbound_control_off_lock(
+            &engine,
+            &capture_handle,
+            &lifecycle,
+            peer,
+            ControlMessage::Ping { client_send_us: 55 },
+        )
+        .await
+        .expect("ping while deferred");
+        assert!(ping_actions.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::Control(ControlMessage::Pong {
+                client_send_us: 55,
+                ..
+            })
+        )));
+        {
+            let guard = engine.lock();
+            assert_eq!(guard.deferred_control.len(), 2);
+            assert!(matches!(
+                guard.deferred_control.front().map(|deferred| &deferred.message),
+                Some(ControlMessage::VirtualDisplay(
+                    VirtualDisplayCommand::CreateMonitor { .. }
+                ))
+            ));
+            assert!(matches!(
+                guard.deferred_control.back().map(|deferred| &deferred.message),
+                Some(ControlMessage::VirtualDisplay(
+                    VirtualDisplayCommand::ResizeMonitor {
+                        display_id: 100,
+                        ..
+                    }
+                ))
+            ));
+        }
+
+        let virtual_100 = |width, height| {
+            let mut descriptor = hotplug_virtual_descriptor(100, 640, 0, width, height);
+            descriptor.refresh_hz = 60;
+            descriptor.dpi_scale_percent = 100;
+            descriptor
+        };
+        let with_created = DisplayTopology {
+            displays: vec![
+                hotplug_descriptor(0, 0, 0, 640, 480),
+                virtual_100(1280, 720),
+            ],
+            privacy_blank_screen: false,
+        };
+        let with_resized = DisplayTopology {
+            displays: vec![
+                hotplug_descriptor(0, 0, 0, 640, 480),
+                virtual_100(800, 600),
+            ],
+            privacy_blank_screen: false,
+        };
+        // Each successful command consumes one refresh snapshot and one final read-back
+        // verification snapshot of the same generation.
+        state
+            .lock()
+            .queued
+            .extend([with_created.clone(), with_created, with_resized.clone(), with_resized]);
+        drop(held);
+        let drain_actions = process_inbound_control_off_lock(
+            &engine,
+            &capture_handle,
+            &lifecycle,
+            peer,
+            ControlMessage::Ping { client_send_us: 66 },
+        )
+        .await
+        .expect("drain deferred IDD commands");
+        let topologies: Vec<DisplayTopology> = drain_actions
+            .iter()
+            .filter_map(|action| match action {
+                SessionOutboundAction::Control(ControlMessage::DisplayTopologyChanged(topology))
+                    if topology
+                        .displays
+                        .iter()
+                        .any(|display| display.display_id == 100) =>
+                {
+                    Some(topology.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            topologies.len(),
+            2,
+            "both deferred commands must complete in arrival order: {drain_actions:?}"
+        );
+        let dims = |topology: &DisplayTopology| {
+            topology
+                .displays
+                .iter()
+                .find(|display| display.display_id == 100)
+                .map(|display| (display.width, display.height))
+        };
+        assert_eq!(
+            dims(&topologies[0]),
+            Some((1280, 720)),
+            "the earlier create must run before the later resize"
+        );
+        assert_eq!(dims(&topologies[1]), Some((800, 600)));
+        let pong_index = drain_actions
+            .iter()
+            .position(|action| {
+                matches!(
+                    action,
+                    SessionOutboundAction::Control(ControlMessage::Pong {
+                        client_send_us: 66,
+                        ..
+                    })
+                )
+            })
+            .expect("pong follows deferred commands");
+        assert_eq!(
+            pong_index,
+            drain_actions.len() - 1,
+            "new traffic must not overtake deferred IDD commands"
+        );
+        {
+            let guard = engine.lock();
+            assert!(guard.deferred_control.is_empty());
+            assert!(guard.owned_virtual_display_ids.contains(&100));
+            let display = guard
+                .virtual_display
+                .find_display(100)
+                .expect("created display exists");
+            assert_eq!((display.width, display.height), (800, 600));
+        }
+        assert_eq!(
+            state.lock().refresh_calls,
+            4,
+            "each deferred command must refresh once plus one final read-back in order"
+        );
+        lifecycle.abort();
+    }
+
+    #[tokio::test]
+    async fn e06_idd_refresh_failure_keeps_engine_free_tombstones_and_filters_replayed_ghost() {
+        let initial = DisplayTopology {
+            displays: vec![hotplug_descriptor(0, 0, 0, 640, 480)],
+            privacy_blank_screen: false,
+        };
+        let (mut engine, refresh_state, entered_rx, release_tx) =
+            controlled_refresh_engine(initial);
+        authenticate_passwordless_engine(&mut engine, 0xE06F, vec![0]);
+        let created = engine
+            .handle_control_message(ControlMessage::VirtualDisplay(
+                VirtualDisplayCommand::CreateMonitor {
+                    width: 1280,
+                    height: 720,
+                    refresh_hz: 60,
+                    dpi_scale_percent: 100,
+                    hdr: false,
+                    for_seamless_sandbox: false,
+                },
+            ))
+            .expect("create owned monitor");
+        assert!(engine.owned_virtual_display_ids.contains(&100));
+        assert!(created.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::Control(ControlMessage::DisplayTopologyChanged(topology))
+                if topology
+                    .displays
+                    .iter()
+                    .any(|display| display.display_id == 100)
+        )));
+
+        engine.d3d11_device = Some(std::ptr::null_mut());
+        {
+            let mut state = refresh_state.lock();
+            state.fail = true;
+            state.block_first = true;
+        }
+        let capture_handle = engine.capture_handle();
+        let media = Arc::clone(&engine.media);
+        let lifecycle = AudioLifecycle::spawn(Arc::clone(&media));
+        engine.set_audio_lifecycle(lifecycle.clone());
+        let engine = Arc::new(Mutex::new(engine));
+        let peer = AuthPeerSource::SharedOrUnknown;
+        let remove_engine = Arc::clone(&engine);
+        let remove_capture = Arc::clone(&capture_handle);
+        let remove_lifecycle = lifecycle.clone();
+        let remove_task = tokio::spawn(async move {
+            process_inbound_control_off_lock(
+                &remove_engine,
+                &remove_capture,
+                &remove_lifecycle,
+                peer,
+                ControlMessage::VirtualDisplay(VirtualDisplayCommand::RemoveMonitor {
+                    display_id: 100,
+                }),
+            )
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(1), entered_rx)
+            .await
+            .expect("first refresh must start")
+            .expect("refresh entered");
+        assert!(
+            engine.try_lock().is_some(),
+            "a blocked OS topology refresh must not hold the engine lock"
+        );
+        assert!(
+            capture_handle.try_lock().is_none(),
+            "the blocked refresh owns the capture backend while the engine lock stays free"
+        );
+        release_tx.send(()).expect("release first refresh");
+        let _remove_actions = tokio::time::timeout(Duration::from_secs(3), remove_task)
+            .await
+            .expect("remove must finish after bounded refresh retries")
+            .expect("remove task join")
+            .expect("remove command");
+        assert_eq!(
+            refresh_state.lock().refresh_calls,
+            IDD_REFRESH_MAX_ATTEMPTS as usize,
+            "remove must retry the OS refresh exactly the bounded maximum"
+        );
+        {
+            let guard = engine.lock();
+            assert!(
+                guard.excluded_display_ids.contains(&100),
+                "controller-confirmed removal must tombstone even when refresh fails"
+            );
+            assert!(guard.owned_virtual_display_ids.contains(&100));
+            assert!(guard.virtual_display.find_display(100).is_none());
+            assert!(!guard.tracks.values().any(|track| track.display_id == 100));
+        }
+
+        // Simulate the OS later enumerating the removed output as a ghost, then reconcile.
+        {
+            let mut state = refresh_state.lock();
+            state.fail = false;
+            state.topology = DisplayTopology {
+                displays: vec![
+                    hotplug_descriptor(0, 0, 0, 640, 480),
+                    hotplug_virtual_descriptor(100, 640, 0, 1280, 720),
+                ],
+                privacy_blank_screen: false,
+            };
+        }
+        {
+            let mut guard = engine.lock();
+            let mut ghost_topology = guard.virtual_display.topology().clone();
+            ghost_topology
+                .displays
+                .push(hotplug_virtual_descriptor(100, 640, 0, 1280, 720));
+            guard.virtual_display.commit_display_topology(ghost_topology);
+        }
+        let reconcile_actions = process_inbound_control_off_lock(
+            &engine,
+            &capture_handle,
+            &lifecycle,
+            peer,
+            ControlMessage::VirtualDisplay(VirtualDisplayCommand::ReconcileClientDisplays {
+                request_id: 89,
+                displays: vec![
+                    prismadesk_proto::ClientMonitorSpec {
+                        display_index: 0,
+                        desktop_x: 0,
+                        desktop_y: 0,
+                        width: 640,
+                        height: 480,
+                        refresh_hz: 120,
+                        dpi_scale_percent: 150,
+                        is_primary: true,
+                    },
+                    prismadesk_proto::ClientMonitorSpec {
+                        display_index: 1,
+                        desktop_x: 640,
+                        desktop_y: 0,
+                        width: 1280,
+                        height: 720,
+                        refresh_hz: 120,
+                        dpi_scale_percent: 150,
+                        is_primary: false,
+                    },
+                ],
+                restore_on_disconnect: true,
+            }),
+        )
+        .await
+        .expect("reconcile with replayed ghost");
+        let report = reconcile_actions
+            .iter()
+            .find_map(|action| match action {
+                SessionOutboundAction::Control(ControlMessage::DisplayMappingReport(report)) => {
+                    Some(report.clone())
+                }
+                _ => None,
+            })
+            .expect("mapping report");
+        assert_eq!(report.entries.len(), 2);
+        assert_eq!(report.entries[0].status, DisplayMappingStatus::Exact);
+        assert_eq!(
+            report.entries[0]
+                .applied
+                .as_ref()
+                .map(|display| display.display_id),
+            Some(0)
+        );
+        assert_eq!(report.entries[1].status, DisplayMappingStatus::Failed);
+        assert!(report.entries[1].applied.is_none());
+        assert!(
+            report.entries[1]
+                .detail
+                .contains("excluded removed host output"),
+            "{}",
+            report.entries[1].detail
+        );
+        assert!(!report.entries.iter().any(|entry| entry
+            .applied
+            .as_ref()
+            .is_some_and(|display| display.display_id == 100)));
+        let topology = reconcile_actions
+            .iter()
+            .find_map(|action| match action {
+                SessionOutboundAction::Control(ControlMessage::DisplayTopologyChanged(
+                    topology,
+                )) => Some(topology),
+                _ => None,
+            })
+            .expect("filtered topology");
+        assert!(
+            topology
+                .displays
+                .iter()
+                .all(|display| display.display_id != 100)
+        );
+        assert_eq!(engine.lock().mapped_display_ids, Some(vec![0]));
+        assert!(engine.lock().excluded_display_ids.contains(&100));
+        assert_eq!(
+            refresh_state.lock().refresh_calls,
+            IDD_REFRESH_MAX_ATTEMPTS as usize + 2,
+            "reconcile must refresh once plus one final read-back verification after the tombstone is established"
+        );
+        lifecycle.abort();
+    }
+
+    #[test]
+    fn idd_ownership_transitions_tombstone_only_owned_removed_outputs_and_clear_on_create() {
+        // Evidence 3: present before, owned, absent from the controller topology after the
+        // command, and confirmed absent by a complete OS observation snapshot.
+        let mut owned = BTreeSet::from([100_u32]);
+        let mut excluded = BTreeSet::new();
+        apply_idd_ownership_transitions(
+            &BTreeSet::from([5, 100, 101]),
+            &IddRemovalEvidence {
+                controller_virtual_ids_after: BTreeSet::from([5]),
+                controller_owned_ids_after: BTreeSet::from([100]),
+                complete_observed_display_ids: Some(BTreeSet::from([0, 5])),
+            },
+            &[],
+            None,
+            &mut owned,
+            &mut excluded,
+        );
+        assert_eq!(excluded, BTreeSet::from([100]));
+        assert_eq!(owned, BTreeSet::from([100]));
+
+        // Evidence 3 needs a complete OS snapshot, and an output still visible in that snapshot
+        // is not tombstoned.
+        for complete in [None, Some(BTreeSet::from([0, 5, 100]))] {
+            let mut owned = BTreeSet::from([100_u32]);
+            let mut excluded = BTreeSet::new();
+            apply_idd_ownership_transitions(
+                &BTreeSet::from([5, 100]),
+                &IddRemovalEvidence {
+                    controller_virtual_ids_after: BTreeSet::from([5]),
+                    controller_owned_ids_after: BTreeSet::from([100]),
+                    complete_observed_display_ids: complete,
+                },
+                &[],
+                None,
+                &mut owned,
+                &mut excluded,
+            );
+            assert!(
+                excluded.is_empty(),
+                "incomplete or still-present OS observation must not tombstone: {excluded:?}"
+            );
+            assert_eq!(owned, BTreeSet::from([100]));
+        }
+
+        // Evidence 1: explicit removal of an owned output absent from the controller topology.
+        let mut owned = BTreeSet::from([100_u32]);
+        let mut excluded = BTreeSet::new();
+        apply_idd_ownership_transitions(
+            &BTreeSet::from([100]),
+            &IddRemovalEvidence {
+                controller_virtual_ids_after: BTreeSet::new(),
+                controller_owned_ids_after: BTreeSet::new(),
+                complete_observed_display_ids: None,
+            },
+            &[],
+            Some(100),
+            &mut owned,
+            &mut excluded,
+        );
+        assert_eq!(excluded, BTreeSet::from([100]));
+
+        // Explicit removal never tombstones a non-owned pre-existing output.
+        let mut owned = BTreeSet::new();
+        let mut excluded = BTreeSet::new();
+        apply_idd_ownership_transitions(
+            &BTreeSet::from([5]),
+            &IddRemovalEvidence {
+                controller_virtual_ids_after: BTreeSet::new(),
+                controller_owned_ids_after: BTreeSet::new(),
+                complete_observed_display_ids: None,
+            },
+            &[],
+            Some(5),
+            &mut owned,
+            &mut excluded,
+        );
+        assert!(
+            excluded.is_empty(),
+            "an explicitly removed non-owned output must not be tombstoned"
+        );
+
+        // Evidence 2: controller-confirmed create reclaimed by revalidation (absent from the
+        // controller topology after the command).
+        let mut owned = BTreeSet::new();
+        let mut excluded = BTreeSet::new();
+        apply_idd_ownership_transitions(
+            &BTreeSet::from([0]),
+            &IddRemovalEvidence {
+                controller_virtual_ids_after: BTreeSet::new(),
+                controller_owned_ids_after: BTreeSet::from([100]),
+                complete_observed_display_ids: Some(BTreeSet::from([0])),
+            },
+            &[100],
+            None,
+            &mut owned,
+            &mut excluded,
+        );
+        assert_eq!(owned, BTreeSet::from([100]));
+        assert_eq!(excluded, BTreeSet::from([100]));
+
+        // Controller-confirmed creation of the same ID clears the stale tombstone.
+        let mut owned = BTreeSet::from([100]);
+        let mut excluded = BTreeSet::from([100, 200]);
+        apply_idd_ownership_transitions(
+            &BTreeSet::new(),
+            &IddRemovalEvidence {
+                controller_virtual_ids_after: BTreeSet::from([100]),
+                controller_owned_ids_after: BTreeSet::from([100]),
+                complete_observed_display_ids: None,
+            },
+            &[100],
+            None,
+            &mut owned,
+            &mut excluded,
+        );
+        assert!(!excluded.contains(&100));
+        assert!(excluded.contains(&200));
+        assert!(owned.contains(&100));
+    }
+
+    #[derive(Default)]
+    struct QueuedAudioState {
+        transitions: Vec<bool>,
+        queued: VecDeque<AudioPacket>,
+    }
+
+    struct QueuedAudioCapture {
+        state: Arc<Mutex<QueuedAudioState>>,
+        scope: AudioCaptureScope,
+    }
+
+    impl AudioCaptureBackend for QueuedAudioCapture {
+        fn reconfigure_scope(
+            &mut self,
+            scope: AudioCaptureScope,
+        ) -> Result<(), crate::audio_wasapi::AudioError> {
+            self.scope = scope;
+            self.state.lock().queued.clear();
+            Ok(())
+        }
+
+        fn set_enabled(
+            &mut self,
+            enabled: bool,
+        ) -> Result<(), crate::audio_wasapi::AudioError> {
+            let mut state = self.state.lock();
+            state.transitions.push(enabled);
+            state.queued.clear();
+            Ok(())
+        }
+
+        fn current_scope(&self) -> AudioCaptureScope {
+            self.scope
+        }
+
+        fn read_next_packet(
+            &mut self,
+        ) -> Result<Option<AudioPacket>, crate::audio_wasapi::AudioError> {
+            // Packets stay readable regardless of the enabled flag so the test can model samples
+            // produced during the disable race window.
+            Ok(self.state.lock().queued.pop_front())
+        }
+    }
+
+    fn queued_audio_packet(sequence: u32) -> AudioPacket {
+        AudioPacket {
+            sequence,
+            codec: AudioCodec::PcmI16Lossless,
+            scope: AudioCaptureScope::SystemGlobal,
+            sample_rate_hz: 48_000,
+            channels: 2,
+            frame_duration_us: 20_000,
+            capture_pts_us: u64::from(sequence) * 20_000,
+            payload: vec![sequence as u8; 8],
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum AudioLifecycleCall {
+        SetEnabled(bool),
+        ReconfigureScope(AudioCaptureScope),
+    }
+
+    #[derive(Default)]
+    struct PausableAudioState {
+        calls: Vec<AudioLifecycleCall>,
+    }
+
+    struct PausableAudioCapture {
+        state: Arc<Mutex<PausableAudioState>>,
+        entered_tx: tokio::sync::mpsc::UnboundedSender<AudioLifecycleCall>,
+        release_rx: Mutex<std::sync::mpsc::Receiver<()>>,
+        pause: bool,
+        fail: bool,
+        scope: AudioCaptureScope,
+    }
+
+    impl AudioCaptureBackend for PausableAudioCapture {
+        fn reconfigure_scope(
+            &mut self,
+            scope: AudioCaptureScope,
+        ) -> Result<(), crate::audio_wasapi::AudioError> {
+            let call = AudioLifecycleCall::ReconfigureScope(scope);
+            let _ = self.entered_tx.send(call.clone());
+            self.scope = scope;
+            self.state.lock().calls.push(call);
+            if self.fail {
+                Err(crate::audio_wasapi::AudioError::CaptureFailed(
+                    "scripted audio scope failure".into(),
+                ))
+            } else {
+                Ok(())
+            }
+        }
+
+        fn set_enabled(
+            &mut self,
+            enabled: bool,
+        ) -> Result<(), crate::audio_wasapi::AudioError> {
+            let call = AudioLifecycleCall::SetEnabled(enabled);
+            let _ = self.entered_tx.send(call.clone());
+            if self.pause {
+                let _ = self
+                    .release_rx
+                    .lock()
+                    .recv_timeout(Duration::from_secs(2));
+            }
+            self.state.lock().calls.push(call);
+            if self.fail {
+                Err(crate::audio_wasapi::AudioError::CaptureFailed(
+                    "scripted audio set_enabled failure".into(),
+                ))
+            } else {
+                Ok(())
+            }
+        }
+
+        fn current_scope(&self) -> AudioCaptureScope {
+            self.scope
+        }
+
+        fn read_next_packet(
+            &mut self,
+        ) -> Result<Option<AudioPacket>, crate::audio_wasapi::AudioError> {
+            Ok(None)
+        }
+    }
+
+    async fn send_paused_audio(
+        sequence: u32,
+        sent: Arc<Mutex<Vec<u32>>>,
+        starts: Arc<AtomicU64>,
+        gate: Arc<tokio::sync::Semaphore>,
+        started: tokio::sync::mpsc::UnboundedSender<u32>,
+    ) {
+        starts.fetch_add(1, Ordering::Relaxed);
+        let _ = started.send(sequence);
+        let permit = gate.acquire().await.expect("test send gate stays open");
+        permit.forget();
+        sent.lock().push(sequence);
+    }
+
+    #[tokio::test]
+    async fn audio_mute_barrier_fences_paused_queued_and_rapid_resume_packets() {
+        let state = Arc::new(Mutex::new(QueuedAudioState::default()));
+        let gpu = GpuCapabilityProfile::rtx_5070_ti();
+        let mut engine = HostSessionEngine::new(
+            HostConfig {
+                access_password: None,
+                dry_run_power: true,
+                ..HostConfig::default()
+            },
+            Box::new(SyntheticTestCaptureBackend::new(
+                640,
+                360,
+                gpu.adapter_name.clone(),
+            )),
+            Box::new(QueuedAudioCapture {
+                state: Arc::clone(&state),
+                scope: AudioCaptureScope::SystemGlobal,
+            }),
+            gpu,
+            None,
+        )
+        .expect("queued audio engine");
+        engine.set_session_id(0xA011);
+        engine
+            .handle_control_message(auth_message("audio-barrier", [0; 32]))
+            .expect("authenticate");
+        settle_legacy_caps(&mut engine);
+        let audio_config = |enabled| ControlMessage::AudioConfig {
+            enabled,
+            codec: AudioCodec::PcmI16Lossless,
+            sample_rate_hz: 48_000,
+            channels: 2,
+        };
+        let media = Arc::clone(&engine.media);
+        let audio_handle = engine.audio_handle();
+        let lifecycle = AudioLifecycle::spawn(Arc::clone(&media));
+        engine.set_audio_lifecycle(lifecycle.clone());
+        let engine = Arc::new(Mutex::new(engine));
+        let sent = Arc::new(Mutex::new(Vec::<u32>::new()));
+        let starts = Arc::new(AtomicU64::new(0));
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel::<u32>();
+
+        // Phase 1: packets drained before mute, with the first send paused in flight.
+        let epoch0 = media.current_audio_epoch();
+        state.lock().queued.extend([
+            queued_audio_packet(101),
+            queued_audio_packet(102),
+            queued_audio_packet(103),
+        ]);
+        let queued = audio_handle.lock().drain_packets().expect("drain queued audio");
+        assert_eq!(
+            queued
+                .iter()
+                .map(|packet| packet.sequence)
+                .collect::<Vec<_>>(),
+            vec![101, 102, 103]
+        );
+        let forward = forward_audio_packets(&media, epoch0, &queued, |packet| {
+            send_paused_audio(
+                packet.sequence,
+                Arc::clone(&sent),
+                Arc::clone(&starts),
+                Arc::clone(&gate),
+                started_tx.clone(),
+            )
+        });
+        tokio::pin!(forward);
+        tokio::select! {
+            biased;
+            _ = &mut forward => panic!("the paused send must still be in flight"),
+            started = started_rx.recv() => assert_eq!(started, Some(101)),
+        }
+        assert!(sent.lock().is_empty());
+        assert_eq!(starts.load(Ordering::Relaxed), 1);
+
+        let mute_engine = Arc::clone(&engine);
+        let mute_task = tokio::spawn(async move {
+            apply_audio_config_command(&mute_engine, audio_config(false)).await
+        });
+        for _ in 0..1_000 {
+            if media.current_audio_epoch() == epoch0 + 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            media.current_audio_epoch(),
+            epoch0 + 1,
+            "mute must advance the audio generation before the barrier"
+        );
+        assert!(
+            !mute_task.is_finished(),
+            "mute must wait for the in-flight send"
+        );
+        assert!(!engine.lock().audio_enabled);
+        assert!(
+            state.lock().transitions.is_empty(),
+            "backend stop must wait for the send barrier"
+        );
+
+        gate.add_permits(1);
+        tokio::select! {
+            biased;
+            _ = &mut forward => {}
+            _ = tokio::time::sleep(Duration::from_secs(2)) => {
+                panic!("released old send chain must complete")
+            }
+        }
+        mute_task.await.expect("mute task join").expect("mute completes");
+        assert_eq!(
+            *sent.lock(),
+            vec![101],
+            "queued old packets must not be sent after mute"
+        );
+        assert_eq!(starts.load(Ordering::Relaxed), 1);
+        assert!(started_rx.try_recv().is_err());
+        assert!(!engine.lock().audio_enabled);
+        assert_eq!(media.current_audio_epoch(), epoch0 + 1);
+        assert_eq!(state.lock().transitions, vec![false]);
+        assert!(
+            engine
+                .lock()
+                .drain_audio_packets()
+                .expect("muted drain")
+                .is_empty()
+        );
+
+        // Phase 2: packets generated during the disabled window cannot escape under the old
+        // generation, and a resume clears buffered disabled samples.
+        state.lock().queued.extend([
+            queued_audio_packet(104),
+            queued_audio_packet(105),
+        ]);
+        let disabled_generation = audio_handle
+            .lock()
+            .drain_packets()
+            .expect("drain disabled-window audio");
+        assert_eq!(
+            disabled_generation
+                .iter()
+                .map(|packet| packet.sequence)
+                .collect::<Vec<_>>(),
+            vec![104, 105]
+        );
+        forward_audio_packets(&media, epoch0, &disabled_generation, |packet| {
+            send_paused_audio(
+                packet.sequence,
+                Arc::clone(&sent),
+                Arc::clone(&starts),
+                Arc::clone(&gate),
+                started_tx.clone(),
+            )
+        })
+        .await;
+        assert_eq!(
+            starts.load(Ordering::Relaxed),
+            1,
+            "old-generation packets must not start sending after mute"
+        );
+        assert_eq!(*sent.lock(), vec![101]);
+
+        state.lock().queued.push_back(queued_audio_packet(106));
+        apply_audio_config_command(&engine, audio_config(true))
+            .await
+            .expect("resume audio");
+        assert!(engine.lock().audio_enabled);
+        assert_eq!(media.current_audio_epoch(), epoch0 + 2);
+        assert_eq!(state.lock().transitions, vec![false, true]);
+        assert!(
+            state.lock().queued.is_empty(),
+            "resume must clear disabled-window backend samples"
+        );
+        assert!(
+            engine
+                .lock()
+                .drain_audio_packets()
+                .expect("resumed drain")
+                .is_empty()
+        );
+        forward_audio_packets(&media, epoch0, &disabled_generation, |packet| {
+            send_paused_audio(
+                packet.sequence,
+                Arc::clone(&sent),
+                Arc::clone(&starts),
+                Arc::clone(&gate),
+                started_tx.clone(),
+            )
+        })
+        .await;
+        assert_eq!(
+            starts.load(Ordering::Relaxed),
+            1,
+            "old-generation packets must not send after resume"
+        );
+        assert_eq!(*sent.lock(), vec![101]);
+
+        // Phase 3: rapid mute then resume while old-generation packets are still queued and one
+        // send is paused. Resume must wait for the old drain and never release stale packets.
+        let epoch_before_rapid = media.current_audio_epoch();
+        state.lock().queued.extend([
+            queued_audio_packet(201),
+            queued_audio_packet(202),
+            queued_audio_packet(203),
+        ]);
+        let rapid_packets = audio_handle
+            .lock()
+            .drain_packets()
+            .expect("drain rapid packets");
+        let forward = forward_audio_packets(&media, epoch_before_rapid, &rapid_packets, |packet| {
+            send_paused_audio(
+                packet.sequence,
+                Arc::clone(&sent),
+                Arc::clone(&starts),
+                Arc::clone(&gate),
+                started_tx.clone(),
+            )
+        });
+        tokio::pin!(forward);
+        tokio::select! {
+            biased;
+            _ = &mut forward => panic!("rapid mute send should still be paused"),
+            started = started_rx.recv() => assert_eq!(started, Some(201)),
+        }
+        let mute_engine = Arc::clone(&engine);
+        let mute_task = tokio::spawn(async move {
+            apply_audio_config_command(&mute_engine, audio_config(false)).await
+        });
+        for _ in 0..1_000 {
+            if media.current_audio_epoch() == epoch_before_rapid + 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(media.current_audio_epoch(), epoch_before_rapid + 1);
+        assert!(!mute_task.is_finished());
+        let resume_engine = Arc::clone(&engine);
+        let resume_task = tokio::spawn(async move {
+            apply_audio_config_command(&resume_engine, audio_config(true)).await
+        });
+        for _ in 0..1_000 {
+            if media.current_audio_epoch() == epoch_before_rapid + 2 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(media.current_audio_epoch(), epoch_before_rapid + 2);
+        assert!(
+            !resume_task.is_finished(),
+            "resume must wait for the old generation drain"
+        );
+        assert!(
+            engine.lock().audio_enabled,
+            "the control loop publishes the enabled flag immediately while the backend stays fenced"
+        );
+        assert_eq!(
+            media.audio_applied_epoch(),
+            epoch_before_rapid,
+            "neither the paused mute nor the queued resume is applied yet"
+        );
+        assert!(!media.audio_is_ready());
+        assert!(
+            engine
+                .lock()
+                .drain_audio_packets()
+                .expect("gated drain")
+                .is_empty(),
+            "draining must stay closed until the backend applies the current generation"
+        );
+        assert_eq!(
+            state.lock().transitions,
+            vec![false, true],
+            "backend transitions must not run ahead of the barrier"
+        );
+
+        gate.add_permits(1);
+        tokio::select! {
+            biased;
+            _ = &mut forward => {}
+            _ = tokio::time::sleep(Duration::from_secs(2)) => {
+                panic!("rapid old send chain must complete after release")
+            }
+        }
+        mute_task
+            .await
+            .expect("rapid mute task join")
+            .expect("rapid mute completes");
+        resume_task
+            .await
+            .expect("rapid resume task join")
+            .expect("rapid resume completes");
+        assert_eq!(
+            *sent.lock(),
+            vec![101, 201],
+            "stale queued packets must not drain after mute or rapid resume"
+        );
+        assert_eq!(starts.load(Ordering::Relaxed), 2);
+        assert!(started_rx.try_recv().is_err());
+        assert!(engine.lock().audio_enabled);
+        assert_eq!(media.current_audio_epoch(), epoch_before_rapid + 2);
+        assert_eq!(state.lock().transitions, vec![false, true, false, true]);
+        assert!(state.lock().queued.is_empty());
+
+        // A packet from the final generation is delivered normally.
+        state.lock().queued.push_back(queued_audio_packet(301));
+        let fresh = audio_handle.lock().drain_packets().expect("drain fresh packet");
+        assert_eq!(
+            fresh
+                .iter()
+                .map(|packet| packet.sequence)
+                .collect::<Vec<_>>(),
+            vec![301]
+        );
+        let epoch_now = media.current_audio_epoch();
+        gate.add_permits(1);
+        forward_audio_packets(&media, epoch_now, &fresh, |packet| {
+            send_paused_audio(
+                packet.sequence,
+                Arc::clone(&sent),
+                Arc::clone(&starts),
+                Arc::clone(&gate),
+                started_tx.clone(),
+            )
+        })
+        .await;
+        assert_eq!(*sent.lock(), vec![101, 201, 301]);
+        assert_eq!(starts.load(Ordering::Relaxed), 3);
+        apply_audio_config_command(&engine, audio_config(true))
+            .await
+            .expect("duplicate enable");
+        assert_eq!(
+            state.lock().transitions,
+            vec![false, true, false, true],
+            "repeated enable must not restart the backend"
+        );
+        lifecycle.abort();
+    }
+
+    #[tokio::test]
+    async fn audio_config_transitions_run_off_control_loop_and_preserve_order() {
+        let state = Arc::new(Mutex::new(PausableAudioState::default()));
+        let (entered_tx, mut entered_rx) =
+            tokio::sync::mpsc::unbounded_channel::<AudioLifecycleCall>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let gpu = GpuCapabilityProfile::rtx_5070_ti();
+        let mut engine = HostSessionEngine::new(
+            HostConfig {
+                access_password: None,
+                dry_run_power: true,
+                ..HostConfig::default()
+            },
+            Box::new(SyntheticTestCaptureBackend::new(
+                640,
+                360,
+                gpu.adapter_name.clone(),
+            )),
+            Box::new(PausableAudioCapture {
+                state: Arc::clone(&state),
+                entered_tx,
+                release_rx: Mutex::new(release_rx),
+                pause: true,
+                fail: false,
+                scope: AudioCaptureScope::SystemGlobal,
+            }),
+            gpu,
+            None,
+        )
+        .expect("pausable audio engine");
+        engine.set_session_id(0xA012);
+        engine
+            .handle_control_message(auth_message("audio-off-loop", [0; 32]))
+            .expect("authenticate");
+        settle_legacy_caps(&mut engine);
+        let capture_handle = engine.capture_handle();
+        let media = Arc::clone(&engine.media);
+        let lifecycle = AudioLifecycle::spawn(Arc::clone(&media));
+        engine.set_audio_lifecycle(lifecycle.clone());
+        let engine = Arc::new(Mutex::new(engine));
+        let audio_config = |enabled| ControlMessage::AudioConfig {
+            enabled,
+            codec: AudioCodec::PcmI16Lossless,
+            sample_rate_hz: 48_000,
+            channels: 2,
+        };
+        let peer = AuthPeerSource::SharedOrUnknown;
+        let epoch0 = media.current_audio_epoch();
+
+        let actions = tokio::time::timeout(
+            Duration::from_millis(500),
+            process_inbound_control_off_lock(
+                &engine,
+                &capture_handle,
+                &lifecycle,
+                peer,
+                audio_config(false),
+            ),
+        )
+        .await
+        .expect("audio mute must not wait for the paused backend")
+        .expect("audio mute");
+        assert!(actions.is_empty());
+        assert!(!engine.lock().audio_enabled);
+        assert_eq!(media.current_audio_epoch(), epoch0 + 1);
+        assert_eq!(media.audio_applied_epoch(), epoch0);
+        assert!(!media.audio_is_ready());
+        let entered = tokio::time::timeout(Duration::from_secs(1), entered_rx.recv())
+            .await
+            .expect("backend transition must start")
+            .expect("entered event");
+        assert_eq!(entered, AudioLifecycleCall::SetEnabled(false));
+        assert!(
+            state.lock().calls.is_empty(),
+            "paused backend must not finish the transition"
+        );
+
+        let ping_actions = tokio::time::timeout(
+            Duration::from_millis(500),
+            process_inbound_control_off_lock(
+                &engine,
+                &capture_handle,
+                &lifecycle,
+                peer,
+                ControlMessage::Ping {
+                    client_send_us: 4242,
+                },
+            ),
+        )
+        .await
+        .expect("ping must be processed while the backend transition is paused")
+        .expect("ping");
+        assert!(ping_actions.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::Control(ControlMessage::Pong {
+                client_send_us: 4242,
+                ..
+            })
+        )));
+        assert!(state.lock().calls.is_empty());
+        assert!(engine.try_lock().is_some());
+
+        let duplicate = tokio::time::timeout(
+            Duration::from_millis(500),
+            process_inbound_control_off_lock(
+                &engine,
+                &capture_handle,
+                &lifecycle,
+                peer,
+                audio_config(false),
+            ),
+        )
+        .await
+        .expect("duplicate mute must return immediately")
+        .expect("duplicate mute");
+        assert!(duplicate.is_empty());
+        assert!(
+            entered_rx.try_recv().is_err(),
+            "duplicate mute must not call the backend"
+        );
+        assert_eq!(media.current_audio_epoch(), epoch0 + 1);
+        assert_eq!(media.audio_applied_epoch(), epoch0);
+        assert!(state.lock().calls.is_empty());
+
+        release_tx.send(()).expect("release initial mute");
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !media.audio_is_ready() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("initial mute must publish its applied generation");
+        assert_eq!(media.audio_applied_epoch(), epoch0 + 1);
+        assert_eq!(
+            state.lock().calls,
+            vec![AudioLifecycleCall::SetEnabled(false)]
+        );
+
+        // Rapid resume then mute while the first transition stays paused on the backend.
+        let resume_actions = tokio::time::timeout(
+            Duration::from_millis(500),
+            process_inbound_control_off_lock(
+                &engine,
+                &capture_handle,
+                &lifecycle,
+                peer,
+                audio_config(true),
+            ),
+        )
+        .await
+        .expect("resume must not block the control loop")
+        .expect("resume");
+        assert!(resume_actions.is_empty());
+        let entered = tokio::time::timeout(Duration::from_secs(1), entered_rx.recv())
+            .await
+            .expect("resume transition must start")
+            .expect("resume entered");
+        assert_eq!(entered, AudioLifecycleCall::SetEnabled(true));
+        assert!(engine.lock().audio_enabled);
+        assert_eq!(media.current_audio_epoch(), epoch0 + 2);
+        assert_eq!(media.audio_applied_epoch(), epoch0 + 1);
+        assert_eq!(
+            state.lock().calls,
+            vec![AudioLifecycleCall::SetEnabled(false)]
+        );
+
+        let mute_actions = tokio::time::timeout(
+            Duration::from_millis(500),
+            process_inbound_control_off_lock(
+                &engine,
+                &capture_handle,
+                &lifecycle,
+                peer,
+                audio_config(false),
+            ),
+        )
+        .await
+        .expect("queued mute must not block the control loop")
+        .expect("mute");
+        assert!(mute_actions.is_empty());
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            entered_rx.try_recv().is_err(),
+            "the second transition must wait behind the paused one in FIFO order"
+        );
+        assert!(
+            !engine.lock().audio_enabled,
+            "the control loop publishes the disabled flag immediately"
+        );
+        assert_eq!(media.current_audio_epoch(), epoch0 + 3);
+        assert_eq!(media.audio_applied_epoch(), epoch0 + 1);
+        assert_eq!(
+            state.lock().calls,
+            vec![AudioLifecycleCall::SetEnabled(false)]
+        );
+        let ping_while_paused = tokio::time::timeout(
+            Duration::from_millis(500),
+            process_inbound_control_off_lock(
+                &engine,
+                &capture_handle,
+                &lifecycle,
+                peer,
+                ControlMessage::Ping {
+                    client_send_us: 4343,
+                },
+            ),
+        )
+        .await
+        .expect("ping must still flow during rapid mute/resume")
+        .expect("ping");
+        assert!(ping_while_paused.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::Control(ControlMessage::Pong {
+                client_send_us: 4343,
+                ..
+            })
+        )));
+
+        release_tx.send(()).expect("release resume");
+        let entered = tokio::time::timeout(Duration::from_secs(1), entered_rx.recv())
+            .await
+            .expect("mute transition must start after resume completes")
+            .expect("mute entered");
+        assert_eq!(entered, AudioLifecycleCall::SetEnabled(false));
+        assert_eq!(
+            media.audio_applied_epoch(),
+            epoch0 + 2,
+            "resume publishes its applied generation before mute starts"
+        );
+        assert_eq!(
+            state.lock().calls,
+            vec![
+                AudioLifecycleCall::SetEnabled(false),
+                AudioLifecycleCall::SetEnabled(true)
+            ]
+        );
+        assert!(!media.audio_is_ready());
+
+        release_tx.send(()).expect("release mute");
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !media.audio_is_ready() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("mute must publish its applied generation");
+        assert_eq!(media.audio_applied_epoch(), epoch0 + 3);
+        assert!(!engine.lock().audio_enabled);
+        assert_eq!(
+            state.lock().calls,
+            vec![
+                AudioLifecycleCall::SetEnabled(false),
+                AudioLifecycleCall::SetEnabled(true),
+                AudioLifecycleCall::SetEnabled(false)
+            ]
+        );
+        lifecycle.abort();
+    }
+
+    #[tokio::test]
+    async fn audio_lifecycle_reports_backend_errors_and_keeps_applying_generations() {
+        let state = Arc::new(Mutex::new(PausableAudioState::default()));
+        let (entered_tx, mut entered_rx) =
+            tokio::sync::mpsc::unbounded_channel::<AudioLifecycleCall>();
+        let (_release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let gpu = GpuCapabilityProfile::rtx_5070_ti();
+        let mut engine = HostSessionEngine::new(
+            HostConfig {
+                access_password: None,
+                dry_run_power: true,
+                ..HostConfig::default()
+            },
+            Box::new(SyntheticTestCaptureBackend::new(
+                640,
+                360,
+                gpu.adapter_name.clone(),
+            )),
+            Box::new(PausableAudioCapture {
+                state: Arc::clone(&state),
+                entered_tx,
+                release_rx: Mutex::new(release_rx),
+                pause: false,
+                fail: true,
+                scope: AudioCaptureScope::SystemGlobal,
+            }),
+            gpu,
+            None,
+        )
+        .expect("failing audio engine");
+        engine.set_session_id(0xA013);
+        engine
+            .handle_control_message(auth_message("audio-errors", [0; 32]))
+            .expect("authenticate");
+        settle_legacy_caps(&mut engine);
+        let capture_handle = engine.capture_handle();
+        let media = Arc::clone(&engine.media);
+        let lifecycle = AudioLifecycle::spawn(Arc::clone(&media));
+        engine.set_audio_lifecycle(lifecycle.clone());
+        let engine = Arc::new(Mutex::new(engine));
+        let audio_config = |enabled| ControlMessage::AudioConfig {
+            enabled,
+            codec: AudioCodec::PcmI16Lossless,
+            sample_rate_hz: 48_000,
+            channels: 2,
+        };
+        let peer = AuthPeerSource::SharedOrUnknown;
+        let epoch0 = media.current_audio_epoch();
+
+        let actions = process_inbound_control_off_lock(
+            &engine,
+            &capture_handle,
+            &lifecycle,
+            peer,
+            audio_config(false),
+        )
+        .await
+        .expect("erroring set_enabled must not fail the control command");
+        assert!(actions.is_empty());
+        let entered = tokio::time::timeout(Duration::from_secs(1), entered_rx.recv())
+            .await
+            .expect("erroring transition must still run")
+            .expect("entered event");
+        assert_eq!(entered, AudioLifecycleCall::SetEnabled(false));
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !media.audio_is_ready() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("applied epoch must advance even when set_enabled returns an error");
+        assert_eq!(media.audio_applied_epoch(), epoch0 + 1);
+        assert_eq!(
+            state.lock().calls,
+            vec![AudioLifecycleCall::SetEnabled(false)]
+        );
+
+        // Scope reconfiguration errors are handled the same way without killing the executor.
+        let _ = process_inbound_control_off_lock(
+            &engine,
+            &capture_handle,
+            &lifecycle,
+            peer,
+            ControlMessage::SwitchViewMode(SessionViewMode::FullDesktop {
+                active_display_ids: vec![0],
+            }),
+        )
+        .await
+        .expect("switch view with erroring scope reconfiguration");
+        lifecycle.flush_future().await;
+        let entered = tokio::time::timeout(Duration::from_secs(1), entered_rx.recv())
+            .await
+            .expect("scope reconfiguration must run")
+            .expect("scope entered");
+        assert_eq!(
+            entered,
+            AudioLifecycleCall::ReconfigureScope(AudioCaptureScope::SystemGlobal)
+        );
+        assert_eq!(
+            state.lock().calls,
+            vec![
+                AudioLifecycleCall::SetEnabled(false),
+                AudioLifecycleCall::ReconfigureScope(AudioCaptureScope::SystemGlobal)
+            ]
+        );
+
+        let epoch_before_later = media.current_audio_epoch();
+        process_inbound_control_off_lock(
+            &engine,
+            &capture_handle,
+            &lifecycle,
+            peer,
+            audio_config(true),
+        )
+        .await
+        .expect("later transition after backend errors");
+        lifecycle.flush_future().await;
+        assert_eq!(media.audio_applied_epoch(), epoch_before_later + 1);
+        assert!(engine.lock().audio_enabled);
+        assert_eq!(
+            state.lock().calls,
+            vec![
+                AudioLifecycleCall::SetEnabled(false),
+                AudioLifecycleCall::ReconfigureScope(AudioCaptureScope::SystemGlobal),
+                AudioLifecycleCall::SetEnabled(true)
+            ]
+        );
+        lifecycle.abort();
+    }
+
+    fn test_video_shard(
+        track_id: u16,
+        frame_id: u32,
+        keyframe: bool,
+        payload_len: usize,
+    ) -> EncodedVideoShard {
+        EncodedVideoShard {
+            header: prismadesk_proto::VideoShardHeader {
+                track_id,
+                substream_id: 0,
+                frame_flags: if keyframe {
+                    prismadesk_proto::VideoShardHeader::FLAG_KEYFRAME
+                } else {
+                    0
+                },
+                frame_id,
+                shard_index: 0,
+                data_shards: 1,
+                parity_shards: 0,
+                fec_block_index: 0,
+                fec_block_count: 1,
+                frame_data_shards: 1,
+                payload_len: u16::try_from(payload_len).unwrap_or(u16::MAX),
+                host_encode_us: 1,
+                format_tag: 0,
+                capture_pts_us: u64::from(frame_id),
+            },
+            payload: vec![0_u8; payload_len].into(),
+        }
+    }
+
+    fn expect_shard_batch(item: EgressItem) -> (u64, Vec<EncodedVideoShard>) {
+        match item {
+            EgressItem::Shards(epoch, batch, _) => (epoch, batch),
+            EgressItem::Control(_) => panic!("expected video shards, got control"),
+            EgressItem::MediaBarrier => panic!("expected video shards, got media barrier"),
+            EgressItem::Flush(_) => panic!("expected video shards, got flush"),
+        }
+    }
+
+    fn pop_video_frame(queue: &LatestMediaQueue) -> (u16, u32, bool) {
+        let (_, batch) = expect_shard_batch(queue.try_pop().expect("queued video frame"));
+        let first = batch.first().expect("non-empty video batch");
+        assert!(batch.iter().all(|shard| {
+            shard.header.track_id == first.header.track_id
+                && shard.header.frame_id == first.header.frame_id
+        }));
+        (
+            first.header.track_id,
+            first.header.frame_id,
+            first.header.is_keyframe(),
+        )
+    }
+
+    #[test]
+    fn latest_media_queue_isolates_tracks_preserves_keyframes_and_bounds_bytes() {
+        let media = Arc::new(MediaGate::default());
+        let queue = LatestMediaQueue::new(Arc::clone(&media));
+        assert!(queue.try_pop().is_none());
+        let push_frame = |track_id: u16, frame_id: u32, keyframe: bool, payload_len: usize| {
+            queue.push(EgressItem::Shards(
+                7,
+                vec![test_video_shard(track_id, frame_id, keyframe, payload_len)],
+                Instant::now(),
+            ));
+        };
+
+        push_frame(1, 10, false, 64);
+        push_frame(2, 20, false, 64);
+        assert!(!media.take_recovery_request(1));
+        assert!(!media.take_recovery_request(2));
+        assert_eq!(pop_video_frame(&queue), (1, 10, false));
+        // next_track_id is now 2, so track 2 is selected before track 1 rotates back.
+        push_frame(1, 11, false, 64);
+        push_frame(2, 21, false, 64);
+        assert_eq!(pop_video_frame(&queue), (2, 21, false));
+        assert_eq!(pop_video_frame(&queue), (1, 11, false));
+        assert!(queue.try_pop().is_none());
+
+        // Predicted replacement keeps only the newest frame and requests recovery.
+        push_frame(1, 12, false, 64);
+        push_frame(1, 13, false, 64);
+        assert!(
+            media.take_recovery_request(1),
+            "predicted replacement needs a fresh keyframe"
+        );
+        assert_eq!(pop_video_frame(&queue), (1, 13, false));
+
+        // A newer predicted frame must not evict an unsent keyframe.
+        push_frame(2, 22, true, 64);
+        push_frame(2, 23, false, 64);
+        assert!(
+            media.take_recovery_request(2),
+            "dropping the successor requests recovery"
+        );
+        assert_eq!(pop_video_frame(&queue), (2, 22, true));
+        assert!(queue.try_pop().is_none());
+        push_frame(2, 24, false, 64);
+        assert!(!media.take_recovery_request(2));
+        assert_eq!(pop_video_frame(&queue), (2, 24, false));
+
+        // A newer keyframe may replace an older keyframe without requesting recovery.
+        push_frame(1, 14, true, 64);
+        push_frame(1, 15, true, 64);
+        assert!(!media.take_recovery_request(1));
+        assert_eq!(pop_video_frame(&queue), (1, 15, true));
+
+        // Global byte cap: an oversized incoming frame is rejected while the existing slot stays.
+        let half = 33 * 1024 * 1024;
+        push_frame(1, 30, true, half);
+        push_frame(2, 40, true, half);
+        assert!(
+            media.take_recovery_request(2),
+            "byte-bound rejection requests recovery"
+        );
+        push_frame(2, 41, true, 1024);
+        assert!(!media.take_recovery_request(2));
+        let mut drained = BTreeSet::new();
+        drained.insert(pop_video_frame(&queue));
+        drained.insert(pop_video_frame(&queue));
+        assert_eq!(drained, BTreeSet::from([(1, 30, true), (2, 41, true)]));
+        assert!(queue.try_pop().is_none());
+
+        // A single frame larger than the whole budget is rejected without touching any slot.
+        push_frame(3, 50, true, MAX_QUEUED_VIDEO_BYTES + 1);
+        assert!(media.take_recovery_request(3));
+        assert!(queue.try_pop().is_none());
+        assert!(!media.take_recovery_request(1));
+    }
+
+    #[test]
+    fn latest_media_queue_counts_inflight_pending_bytes_against_global_budget() {
+        let media = Arc::new(MediaGate::default());
+        let queue = LatestMediaQueue::new(Arc::clone(&media));
+        let half = MAX_QUEUED_VIDEO_BYTES / 2;
+        let shard_bytes = |item: &EgressItem| match item {
+            EgressItem::Shards(_, batch, _) => {
+                batch.iter().map(|shard| shard.payload.len()).sum::<usize>()
+            }
+            _ => unreachable!("video queue only yields shard batches"),
+        };
+
+        queue.push(EgressItem::Shards(
+            7,
+            vec![test_video_shard(1, 10, true, half)],
+            Instant::now(),
+        ));
+        assert_eq!(queue.total_bytes(), half);
+        let popped = queue.try_pop().expect("track 1 popped into egress pending");
+        assert_eq!(shard_bytes(&popped), half);
+        assert_eq!(
+            queue.total_bytes(),
+            half,
+            "a popped frame keeps its in-flight reservation"
+        );
+
+        // Another track may fill the remaining half of the unified queue + in-flight budget.
+        queue.push(EgressItem::Shards(
+            7,
+            vec![test_video_shard(2, 20, true, half)],
+            Instant::now(),
+        ));
+        assert_eq!(queue.total_bytes(), MAX_QUEUED_VIDEO_BYTES);
+
+        queue.push(EgressItem::Shards(
+            7,
+            vec![test_video_shard(3, 30, true, 1)],
+            Instant::now(),
+        ));
+        assert!(
+            media.take_recovery_request(3),
+            "a frame exceeding queue + in-flight bytes must request recovery"
+        );
+        assert_eq!(queue.total_bytes(), MAX_QUEUED_VIDEO_BYTES);
+
+        let second = queue.try_pop().expect("track 2 still queued");
+        assert_eq!(shard_bytes(&second), half);
+        // Both half-size frames are now in flight; the queue budget is fully reserved.
+        assert_eq!(queue.total_bytes(), MAX_QUEUED_VIDEO_BYTES);
+        queue.push(EgressItem::Shards(
+            7,
+            vec![test_video_shard(3, 31, true, 1)],
+            Instant::now(),
+        ));
+        assert!(media.take_recovery_request(3));
+        assert_eq!(queue.total_bytes(), MAX_QUEUED_VIDEO_BYTES);
+
+        // Requeueing a popped frame with its existing reservation does not double count.
+        queue.requeue_reserved(second, half);
+        assert_eq!(
+            queue.total_bytes(),
+            MAX_QUEUED_VIDEO_BYTES,
+            "requeue must move the existing reservation back into the slot"
+        );
+        let second_again = queue.try_pop().expect("requeued track 2");
+        assert_eq!(shard_bytes(&second_again), half);
+        assert_eq!(queue.total_bytes(), MAX_QUEUED_VIDEO_BYTES);
+
+        // Finishing one in-flight frame frees exactly its bytes for new queued frames.
+        queue.release_inflight(half);
+        assert_eq!(queue.total_bytes(), half);
+        queue.push(EgressItem::Shards(
+            7,
+            vec![test_video_shard(3, 32, true, 1)],
+            Instant::now(),
+        ));
+        assert!(!media.take_recovery_request(3));
+        assert_eq!(queue.total_bytes(), half + 1);
+        queue.release_inflight(half);
+        assert_eq!(queue.total_bytes(), 1);
+
+        let third = queue.try_pop().expect("track 3 queued");
+        assert_eq!(shard_bytes(&third), 1);
+        assert_eq!(queue.total_bytes(), 1);
+        queue.release_inflight(1);
+        assert_eq!(queue.total_bytes(), 0);
+        assert!(queue.try_pop().is_none());
+    }
+
+    fn test_track_frame(track_id: u16, frame_id: u32, bitstream_len: usize) -> TrackFrame {
+        TrackFrame {
+            track_id,
+            frame: EncodedFrameOutput {
+                substream_id: 0,
+                frame_id,
+                is_keyframe: true,
+                is_intra_refresh: false,
+                host_encode_us: 1,
+                format_tag: 0,
+                capture_pts_us: u64::from(frame_id) * 1_000,
+                bitstream: vec![track_id as u8; bitstream_len].into(),
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn egress_rotates_dual_track_keyframes_without_dropping_or_delaying_track_b() {
+        let TestTransportPair {
+            host,
+            client,
+            client_addr,
+        } = test_transport_pair(0xE115, "dual-queue-host", "dual-queue-client");
+        host.set_direct_peer(client_addr, TransportTier::LanDirect);
+        let (control_tx, _retransmit_tx, media_queue, egress_task) = spawn_test_egress_task(&host);
+        let config = |track_id: u16, target_id: u64| {
+            ControlMessage::ConfigureVideoTrack(VideoTrackConfig {
+                track_id,
+                target_id,
+                codec: prismadesk_proto::VideoCodec::H264,
+                chroma: prismadesk_proto::ChromaFormat::Yuv420,
+                bit_depth: prismadesk_proto::ColorBitDepth::Bit8Sdr,
+                quality_mode: prismadesk_proto::EncodeQualityMode::AdaptiveWan,
+                width: 640,
+                height: 360,
+                target_fps: 60,
+                max_bitrate_kbps: 4_000,
+                intra_refresh: false,
+            })
+        };
+        control_tx
+            .send(EgressItem::Control(config(1, 0)))
+            .expect("queue track 1 config");
+        control_tx
+            .send(EgressItem::Control(config(2, 1)))
+            .expect("queue track 2 config");
+        let track_a = packetize_media_tick(&RawMediaTick {
+            frames: vec![test_track_frame(1, 100, 40_000)],
+            ..RawMediaTick::default()
+        })
+        .expect("packetize track A keyframe");
+        let track_b = packetize_media_tick(&RawMediaTick {
+            frames: vec![test_track_frame(2, 200, 3_000)],
+            ..RawMediaTick::default()
+        })
+        .expect("packetize track B keyframe");
+        let track_a_total = track_a.len();
+        let track_b_total = track_b.len();
+        assert!(
+            track_a_total > 16,
+            "track A must span multiple egress bursts: {track_a_total}"
+        );
+        assert!(
+            track_b_total <= 8,
+            "track B must fit within one rotation slice: {track_b_total}"
+        );
+        media_queue.push(EgressItem::Shards(0, track_a, Instant::now()));
+        media_queue.push(EgressItem::Shards(0, track_b, Instant::now()));
+
+        let mut track_a_indices = BTreeSet::new();
+        let mut track_b_indices = BTreeSet::new();
+        let mut a_events = 0_usize;
+        let mut b_events = 0_usize;
+        let mut a_before_first_b = None;
+        let mut a_before_b_complete = None;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while track_a_indices.len() < track_a_total || track_b_indices.len() < track_b_total {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let event = tokio::time::timeout(remaining, client.recv_event()).await;
+            let Ok(Ok(event)) = event else {
+                break;
+            };
+            if let InboundMediaEvent::VideoShard { shard_header, .. } = event {
+                match shard_header.track_id {
+                    1 => {
+                        a_events += 1;
+                        track_a_indices.insert(shard_header.shard_index);
+                    }
+                    2 => {
+                        if b_events == 0 {
+                            a_before_first_b = Some(a_events);
+                        }
+                        b_events += 1;
+                        track_b_indices.insert(shard_header.shard_index);
+                        if b_events == track_b_total && a_before_b_complete.is_none() {
+                            a_before_b_complete = Some(a_events);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(
+            track_a_indices,
+            (0..track_a_total as u16).collect::<BTreeSet<_>>(),
+            "track A keyframe must not lose or duplicate shards"
+        );
+        assert_eq!(
+            track_b_indices,
+            (0..track_b_total as u16).collect::<BTreeSet<_>>(),
+            "track B keyframe must not be dropped"
+        );
+        let a_before_first_b = a_before_first_b.expect("track B shards must arrive");
+        assert!(
+            a_before_first_b <= 8,
+            "track B waited for {a_before_first_b} track A shards"
+        );
+        assert!(
+            a_before_first_b > 0,
+            "track A should begin before track B rotates in"
+        );
+        let a_before_b_complete = a_before_b_complete.expect("track B must complete");
+        assert!(
+            a_before_b_complete < track_a_total,
+            "track B must complete before the long track A burst finishes"
+        );
+        egress_task.abort();
+        let _ = egress_task.await;
+    }
+
+    #[test]
+    fn e10_encode_failure_alternating_with_empty_polls_exhausts_failure_budget() {
+        let (mut engine, track_id, calls) =
+            scripted_single_track_engine(ScriptedCaptureResult::AlternatingFrameAndNoFrame);
+        let config = engine
+            .track_encoder(track_id)
+            .expect("track")
+            .config()
+            .clone();
+        let encode_attempts = Arc::new(AtomicU64::new(0));
+        engine.tracks.get_mut(&track_id).expect("track").encoder = Box::new(TimedOutEncoder {
+            config,
+            attempts: Arc::clone(&encode_attempts),
+        });
+
+        for failure in 1..MAX_MEDIA_FAILURES {
+            // Odd poll: a real captured frame fails to encode.
+            let raw = engine
+                .capture_and_encode_video_only()
+                .unwrap_or_else(|err| {
+                    panic!("failure {failure} must stay below budget: {err}")
+                });
+            assert!(raw.frames.is_empty());
+            let health = &engine.tracks[&track_id].health;
+            assert_eq!(health.consecutive_failures, failure);
+            assert_eq!(health.failures, u64::from(failure));
+            assert_eq!(health.attempts, u64::from(failure * 2 - 1));
+            assert_eq!(
+                encode_attempts.load(Ordering::Relaxed),
+                u64::from(failure)
+            );
+            let last_error = health.last_error.clone().expect("failure records its reason");
+            assert!(
+                last_error.contains("simulated encoder timeout"),
+                "{last_error}"
+            );
+            assert!(!health.quarantined && !health.terminal);
+
+            // Even poll: an empty poll counts as a timed attempt but preserves the failure streak.
+            let empty = engine
+                .capture_and_encode_video_only()
+                .expect("empty poll stays non-fatal");
+            assert!(empty.frames.is_empty());
+            let health = &engine.tracks[&track_id].health;
+            assert_eq!(
+                health.consecutive_failures, failure,
+                "empty poll must not clear the failure budget"
+            );
+            assert_eq!(health.failures, u64::from(failure));
+            assert_eq!(health.attempts, u64::from(failure * 2));
+            assert_eq!(
+                encode_attempts.load(Ordering::Relaxed),
+                u64::from(failure)
+            );
+            assert_eq!(health.last_error.as_deref(), Some(last_error.as_str()));
+            assert!(!health.quarantined && !health.terminal);
+        }
+        assert_eq!(
+            calls.load(Ordering::Relaxed),
+            u64::from((MAX_MEDIA_FAILURES - 1) * 2)
+        );
+        assert_eq!(
+            encode_attempts.load(Ordering::Relaxed),
+            u64::from(MAX_MEDIA_FAILURES - 1)
+        );
+        assert!(engine.take_pending_track_configs().is_empty());
+
+        match engine.capture_and_encode_video_only() {
+            Err(HostError::AllVideoTracksFailed(detail)) => {
+                assert!(
+                    detail.contains("simulated encoder timeout"),
+                    "{detail}"
+                );
+            }
+            other => panic!("expected AllVideoTracksFailed at budget exhaustion, got {other:?}"),
+        }
+        let health = &engine.tracks[&track_id].health;
+        assert_eq!(health.consecutive_failures, MAX_MEDIA_FAILURES);
+        assert_eq!(health.failures, u64::from(MAX_MEDIA_FAILURES));
+        assert_eq!(health.attempts, u64::from(MAX_MEDIA_FAILURES * 2 - 1));
+        assert_eq!(
+            encode_attempts.load(Ordering::Relaxed),
+            u64::from(MAX_MEDIA_FAILURES)
+        );
+        assert!(health.quarantined && !health.terminal);
+        assert!(matches!(
+            engine.take_pending_track_configs().as_slice(),
+            [ControlMessage::RemoveVideoTrack { track_id: removed }] if *removed == track_id
+        ));
+        let exhausted_calls = u64::from(MAX_MEDIA_FAILURES * 2 - 1);
+        assert_eq!(calls.load(Ordering::Relaxed), exhausted_calls);
+        assert!(matches!(
+            engine.capture_and_encode_video_only(),
+            Err(HostError::AllVideoTracksFailed(_))
+        ));
+        assert_eq!(
+            calls.load(Ordering::Relaxed),
+            exhausted_calls,
+            "a quarantined track must not be polled again"
+        );
+    }
+
+    #[test]
+    fn recovery_incomplete_attempts_reset_on_explicit_reconfigure_and_invalidation() {
+        let (mut engine, track_id, _) =
+            scripted_single_track_engine(ScriptedCaptureResult::AlwaysFrame);
+        let config = engine
+            .track_encoder(track_id)
+            .expect("track")
+            .config()
+            .clone();
+        let force_requests = Arc::new(AtomicU64::new(0));
+        let encode_attempts = Arc::new(AtomicU64::new(0));
+        engine.tracks.get_mut(&track_id).expect("track").encoder = Box::new(
+            ScriptedRecoveryEncoder::new(
+                config.clone(),
+                Arc::clone(&force_requests),
+                Arc::clone(&encode_attempts),
+            )
+            .with_last_frame_id(1)
+            .with_stuck_recovery(StuckRecoveryMode::Predicted),
+        );
+        engine
+            .handle_control_message(ControlMessage::VideoFeedback(
+                VideoFeedback::RequestKeyframe { track_id },
+            ))
+            .expect("request keyframe");
+        for tick in 1..MAX_INCOMPLETE_RECOVERY_ATTEMPTS {
+            engine
+                .capture_and_encode_video_only()
+                .unwrap_or_else(|err| {
+                    panic!(
+                        "tick {tick}: incomplete recovery below the bound must stay non-fatal: {err}"
+                    )
+                });
+            assert_eq!(engine.tracks[&track_id].incomplete_recovery_attempts, tick);
+        }
+        let track_cfg = VideoTrackConfig {
+            track_id,
+            target_id: engine.tracks[&track_id].display_id as u64,
+            codec: config.codec,
+            chroma: config.chroma,
+            bit_depth: config.bit_depth,
+            quality_mode: config.quality_mode,
+            width: config.width,
+            height: config.height,
+            target_fps: config.target_fps,
+            max_bitrate_kbps: config.max_bitrate_kbps,
+            intra_refresh: config.intra_refresh,
+        };
+        engine
+            .handle_control_message(ControlMessage::ConfigureVideoTrack(track_cfg))
+            .expect("explicit reconfigure must succeed");
+        {
+            let track = &engine.tracks[&track_id];
+            assert_eq!(
+                track.incomplete_recovery_attempts, 0,
+                "reconfigure must reset the incomplete-recovery budget"
+            );
+            assert!(
+                track.recovery_pending,
+                "reconfigure must fence the track until a fresh keyframe arrives"
+            );
+            assert!(!track.health.quarantined && !track.health.terminal);
+        }
+
+        for tick in 1..MAX_INCOMPLETE_RECOVERY_ATTEMPTS {
+            let raw = engine
+                .capture_and_encode_video_only()
+                .unwrap_or_else(|err| {
+                    panic!(
+                        "fresh tick {tick}: reconfigured track must allow a full recovery budget: {err}"
+                    )
+                });
+            assert!(raw.frames.is_empty());
+            let track = &engine.tracks[&track_id];
+            assert_eq!(track.incomplete_recovery_attempts, tick);
+            assert!(!track.health.terminal && !track.health.quarantined);
+        }
+        let terminal = match engine.capture_and_encode_video_only() {
+            Ok(_) => panic!("the eighth fresh incomplete output must terminate the track"),
+            Err(err) => err,
+        };
+        assert!(matches!(terminal, HostError::AllVideoTracksFailed(_)));
+        assert!(engine.tracks[&track_id].health.terminal);
+        assert_eq!(
+            engine.tracks[&track_id].incomplete_recovery_attempts, 0,
+            "terminal recovery invalidates media state, resetting the counter for the terminal track too"
+        );
+
+        engine.invalidate_media_state();
+        let track = &engine.tracks[&track_id];
+        assert!(
+            track.health.terminal,
+            "invalidation must not resurrect a terminal track"
+        );
+        assert_eq!(
+            track.incomplete_recovery_attempts, 0,
+            "invalidation keeps the terminal track counter reset"
+        );
+    }
+
+    #[test]
+    fn recovery_quarantine_lift_resets_stale_incomplete_attempts() {
+        let (mut engine, track_id, _) =
+            scripted_single_track_engine(ScriptedCaptureResult::AlwaysFrame);
+        let config = engine
+            .track_encoder(track_id)
+            .expect("track")
+            .config()
+            .clone();
+        let force_requests = Arc::new(AtomicU64::new(0));
+        let encode_attempts = Arc::new(AtomicU64::new(0));
+        engine.tracks.get_mut(&track_id).expect("track").encoder = Box::new(
+            ScriptedRecoveryEncoder::new(
+                config.clone(),
+                force_requests,
+                encode_attempts,
+            )
+            .with_last_frame_id(1)
+            .with_stuck_recovery(StuckRecoveryMode::Predicted),
+        );
+        {
+            let track = engine.tracks.get_mut(&track_id).expect("track");
+            track.health.quarantined = true;
+            track.incomplete_recovery_attempts = MAX_INCOMPLETE_RECOVERY_ATTEMPTS;
+            track.recovery_pending = true;
+            track.keyframe_requested = true;
+        }
+        let track_cfg = VideoTrackConfig {
+            track_id,
+            target_id: engine.tracks[&track_id].display_id as u64,
+            codec: config.codec,
+            chroma: config.chroma,
+            bit_depth: config.bit_depth,
+            quality_mode: config.quality_mode,
+            width: config.width,
+            height: config.height,
+            target_fps: config.target_fps,
+            max_bitrate_kbps: config.max_bitrate_kbps,
+            intra_refresh: config.intra_refresh,
+        };
+        engine
+            .handle_control_message(ControlMessage::ConfigureVideoTrack(track_cfg))
+            .expect("reconfigure that lifts quarantine must succeed");
+        {
+            let track = &engine.tracks[&track_id];
+            assert!(!track.health.quarantined && !track.health.terminal);
+            assert_eq!(
+                track.incomplete_recovery_attempts, 0,
+                "lifting quarantine must clear stale incomplete-recovery attempts"
+            );
+            assert!(track.recovery_pending);
+        }
+        let raw = engine
+            .capture_and_encode_video_only()
+            .expect("first incomplete output after lifting quarantine must not terminate the track");
+        assert!(raw.frames.is_empty());
+        let track = &engine.tracks[&track_id];
+        assert_eq!(track.incomplete_recovery_attempts, 1);
+        assert!(!track.health.terminal && !track.health.quarantined);
+        assert!(track.recovery_pending);
+    }
+
+    #[tokio::test]
+    async fn e06_reclaimed_idd_create_tombstones_output_and_filters_replayed_ghost() {
+        let initial = DisplayTopology {
+            displays: vec![hotplug_descriptor(0, 0, 0, 640, 480)],
+            privacy_blank_screen: false,
+        };
+        let (mut engine, refresh_state, _entered_rx, _release_tx) =
+            controlled_refresh_engine(initial);
+        authenticate_passwordless_engine(&mut engine, 0xE072, vec![0]);
+        engine.d3d11_device = Some(std::ptr::null_mut());
+        let capture_handle = engine.capture_handle();
+        let media = Arc::clone(&engine.media);
+        let lifecycle = AudioLifecycle::spawn(Arc::clone(&media));
+        engine.set_audio_lifecycle(lifecycle.clone());
+        let engine = Arc::new(Mutex::new(engine));
+        let peer = AuthPeerSource::SharedOrUnknown;
+
+        let create_result = process_inbound_control_off_lock(
+            &engine,
+            &capture_handle,
+            &lifecycle,
+            peer,
+            ControlMessage::VirtualDisplay(VirtualDisplayCommand::CreateMonitor {
+                width: 1280,
+                height: 720,
+                refresh_hz: 60,
+                dpi_scale_percent: 100,
+                hdr: false,
+                for_seamless_sandbox: false,
+            }),
+        )
+        .await;
+        assert!(
+            create_result.is_err(),
+            "a created output reclaimed by validation must fail the standalone create: {create_result:?}"
+        );
+        {
+            let guard = engine.lock();
+            assert!(guard.owned_virtual_display_ids.contains(&100));
+            assert!(
+                guard.excluded_display_ids.contains(&100),
+                "a controller-confirmed create reclaimed by revalidation must be tombstoned"
+            );
+            assert!(guard.virtual_display.find_display(100).is_none());
+            assert!(!guard.tracks.values().any(|track| track.display_id == 100));
+        }
+
+        // Simulate the OS later enumerating the reclaimed output as a ghost.
+        {
+            let mut state = refresh_state.lock();
+            state.topology = DisplayTopology {
+                displays: vec![
+                    hotplug_descriptor(0, 0, 0, 640, 480),
+                    hotplug_virtual_descriptor(100, 640, 0, 1280, 720),
+                ],
+                privacy_blank_screen: false,
+            };
+        }
+        {
+            let mut guard = engine.lock();
+            let mut ghost_topology = guard.virtual_display.topology().clone();
+            ghost_topology
+                .displays
+                .push(hotplug_virtual_descriptor(100, 640, 0, 1280, 720));
+            guard.virtual_display.commit_display_topology(ghost_topology);
+        }
+        let reconcile_actions = process_inbound_control_off_lock(
+            &engine,
+            &capture_handle,
+            &lifecycle,
+            peer,
+            ControlMessage::VirtualDisplay(VirtualDisplayCommand::ReconcileClientDisplays {
+                request_id: 92,
+                displays: vec![
+                    prismadesk_proto::ClientMonitorSpec {
+                        display_index: 0,
+                        desktop_x: 0,
+                        desktop_y: 0,
+                        width: 640,
+                        height: 480,
+                        refresh_hz: 120,
+                        dpi_scale_percent: 150,
+                        is_primary: true,
+                    },
+                    prismadesk_proto::ClientMonitorSpec {
+                        display_index: 1,
+                        desktop_x: 640,
+                        desktop_y: 0,
+                        width: 1280,
+                        height: 720,
+                        refresh_hz: 120,
+                        dpi_scale_percent: 150,
+                        is_primary: false,
+                    },
+                ],
+                restore_on_disconnect: true,
+            }),
+        )
+        .await
+        .expect("reconcile with replayed reclaimed ghost");
+        let report = reconcile_actions
+            .iter()
+            .find_map(|action| match action {
+                SessionOutboundAction::Control(ControlMessage::DisplayMappingReport(report)) => {
+                    Some(report.clone())
+                }
+                _ => None,
+            })
+            .expect("mapping report");
+        assert_eq!(report.entries.len(), 2);
+        assert_eq!(report.entries[0].status, DisplayMappingStatus::Exact);
+        assert_eq!(
+            report.entries[0]
+                .applied
+                .as_ref()
+                .map(|display| display.display_id),
+            Some(0)
+        );
+        assert_eq!(report.entries[1].status, DisplayMappingStatus::Failed);
+        assert!(report.entries[1].applied.is_none());
+        assert!(
+            report.entries[1]
+                .detail
+                .contains("excluded removed host output"),
+            "{}",
+            report.entries[1].detail
+        );
+        assert!(!report.entries.iter().any(|entry| entry
+            .applied
+            .as_ref()
+            .is_some_and(|display| display.display_id == 100)));
+        let topology = reconcile_actions
+            .iter()
+            .find_map(|action| match action {
+                SessionOutboundAction::Control(ControlMessage::DisplayTopologyChanged(
+                    topology,
+                )) => Some(topology),
+                _ => None,
+            })
+            .expect("filtered topology broadcast");
+        assert!(
+            topology
+                .displays
+                .iter()
+                .all(|display| display.display_id != 100)
+        );
+        {
+            let guard = engine.lock();
+            assert_eq!(guard.mapped_display_ids, Some(vec![0]));
+            assert!(guard.excluded_display_ids.contains(&100));
+            assert!(guard.owned_virtual_display_ids.contains(&100));
+        }
+        lifecycle.abort();
+    }
+
+    #[test]
+    fn e06_reclaimed_seamless_sandbox_sync_launch_clears_display_id_and_tombstones() {
+        let initial = DisplayTopology {
+            displays: vec![hotplug_descriptor(0, 0, 0, 640, 480)],
+            privacy_blank_screen: false,
+        };
+        let (mut engine, _refresh_state, _entered_rx, _release_tx) =
+            controlled_refresh_engine(initial);
+        authenticate_passwordless_engine(&mut engine, 0xE073, vec![0]);
+        engine.d3d11_device = Some(std::ptr::null_mut());
+        engine.seamless = SeamlessAppController::new().with_dry_run(true);
+        let actions = engine
+            .handle_control_message(ControlMessage::SeamlessCommand(
+                SeamlessClientCommand::LaunchApp {
+                    app_id: "reclaimed-sandbox-sync".into(),
+                    override_path: Some("C:/prismadesk-nonexistent/missing-app.exe".into()),
+                    args: Vec::new(),
+                    initial_viewport: None,
+                    use_virtual_display_sandbox: true,
+                    isolate_process_audio: false,
+                },
+            ))
+            .expect("seamless sandbox launch handled");
+        let launch_event = actions
+            .iter()
+            .find_map(|action| match action {
+                SessionOutboundAction::Control(ControlMessage::SeamlessEvent(event)) => {
+                    Some(event)
+                }
+                _ => None,
+            })
+            .expect("seamless launch event");
+        assert!(
+            matches!(
+                launch_event,
+                SeamlessWindowEvent::AppLaunchSucceeded {
+                    app_id,
+                    sandbox_display_id: None,
+                    ..
+                } if app_id == "reclaimed-sandbox-sync"
+            ),
+            "client must not receive the reclaimed sandbox display ID: {launch_event:?}"
+        );
+        assert!(
+            !actions.iter().any(|action| matches!(
+                action,
+                SessionOutboundAction::Control(ControlMessage::SeamlessEvent(
+                    SeamlessWindowEvent::AppLaunchSucceeded {
+                        sandbox_display_id: Some(_),
+                        ..
+                    }
+                ))
+            )),
+            "no launch event may advertise a reclaimed sandbox ID: {actions:?}"
+        );
+        assert!(
+            !actions.iter().any(|action| matches!(
+                action,
+                SessionOutboundAction::Control(ControlMessage::DisplayTopologyChanged(_))
+            )),
+            "seamless sandbox launch keeps its existing wire behavior"
+        );
+        assert!(engine.owned_virtual_display_ids.contains(&100));
+        assert!(
+            engine.excluded_display_ids.contains(&100),
+            "a reclaimed seamless sandbox display must be tombstoned"
+        );
+        assert!(engine.virtual_display.find_display(100).is_none());
+    }
+
+    #[tokio::test]
+    async fn e06_reclaimed_seamless_sandbox_async_launch_clears_display_id_and_tombstones() {
+        let initial = DisplayTopology {
+            displays: vec![hotplug_descriptor(0, 0, 0, 640, 480)],
+            privacy_blank_screen: false,
+        };
+        let (mut engine, _refresh_state, _entered_rx, _release_tx) =
+            controlled_refresh_engine(initial);
+        authenticate_passwordless_engine(&mut engine, 0xE074, vec![0]);
+        engine.d3d11_device = Some(std::ptr::null_mut());
+        engine.seamless = SeamlessAppController::new().with_dry_run(true);
+        let capture_handle = engine.capture_handle();
+        let media = Arc::clone(&engine.media);
+        let lifecycle = AudioLifecycle::spawn(Arc::clone(&media));
+        engine.set_audio_lifecycle(lifecycle.clone());
+        let engine = Arc::new(Mutex::new(engine));
+        let peer = AuthPeerSource::SharedOrUnknown;
+        let actions = process_inbound_control_off_lock(
+            &engine,
+            &capture_handle,
+            &lifecycle,
+            peer,
+            ControlMessage::SeamlessCommand(SeamlessClientCommand::LaunchApp {
+                app_id: "reclaimed-sandbox-async".into(),
+                override_path: Some("C:/prismadesk-nonexistent/missing-app.exe".into()),
+                args: Vec::new(),
+                initial_viewport: None,
+                use_virtual_display_sandbox: true,
+                isolate_process_audio: false,
+            }),
+        )
+        .await
+        .expect("seamless sandbox launch handled");
+        let launch_event = actions
+            .iter()
+            .find_map(|action| match action {
+                SessionOutboundAction::Control(ControlMessage::SeamlessEvent(event)) => {
+                    Some(event)
+                }
+                _ => None,
+            })
+            .expect("seamless launch event");
+        assert!(
+            matches!(
+                launch_event,
+                SeamlessWindowEvent::AppLaunchSucceeded {
+                    app_id,
+                    sandbox_display_id: None,
+                    ..
+                } if app_id == "reclaimed-sandbox-async"
+            ),
+            "client must not receive the reclaimed sandbox display ID: {launch_event:?}"
+        );
+        {
+            let guard = engine.lock();
+            assert!(guard.owned_virtual_display_ids.contains(&100));
+            assert!(
+                guard.excluded_display_ids.contains(&100),
+                "a reclaimed seamless sandbox display must be tombstoned"
+            );
+            assert!(guard.virtual_display.find_display(100).is_none());
+        }
+        lifecycle.abort();
+    }
+
+    #[tokio::test]
+    async fn e06_idd_refresh_attempt_timeout_fails_command_and_control_loop_keeps_running() {
+        let initial = DisplayTopology {
+            displays: vec![hotplug_descriptor(0, 0, 0, 640, 480)],
+            privacy_blank_screen: false,
+        };
+        let (mut engine, refresh_state, entered_rx, release_tx) =
+            controlled_refresh_engine(initial);
+        authenticate_passwordless_engine(&mut engine, 0xE075, vec![0]);
+        engine.d3d11_device = Some(std::ptr::null_mut());
+        {
+            let mut state = refresh_state.lock();
+            state.fail = true;
+            state.block_first = true;
+        }
+        let capture_handle = engine.capture_handle();
+        let media = Arc::clone(&engine.media);
+        let lifecycle = AudioLifecycle::spawn(Arc::clone(&media));
+        engine.set_audio_lifecycle(lifecycle.clone());
+        let engine = Arc::new(Mutex::new(engine));
+        let peer = AuthPeerSource::SharedOrUnknown;
+        let started = Instant::now();
+        let create_task = {
+            let engine = Arc::clone(&engine);
+            let capture_handle = Arc::clone(&capture_handle);
+            let lifecycle = lifecycle.clone();
+            tokio::spawn(async move {
+                process_inbound_control_off_lock(
+                    &engine,
+                    &capture_handle,
+                    &lifecycle,
+                    peer,
+                    ControlMessage::VirtualDisplay(VirtualDisplayCommand::CreateMonitor {
+                        width: 1280,
+                        height: 720,
+                        refresh_hz: 60,
+                        dpi_scale_percent: 100,
+                        hdr: false,
+                        for_seamless_sandbox: false,
+                    }),
+                )
+                .await
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(1), entered_rx)
+            .await
+            .expect("blocked IDD refresh must start")
+            .expect("refresh entered");
+        assert!(
+            IDD_REFRESH_WORST_CASE <= Duration::from_millis(2500),
+            "the documented worst-case IDD budget must stay within 2.5 seconds"
+        );
+        let result = tokio::time::timeout(
+            IDD_REFRESH_WORST_CASE + Duration::from_secs(2),
+            create_task,
+        )
+        .await
+        .expect("a hung refresh attempt must time out instead of stalling the control task")
+        .expect("create task join");
+        assert!(
+            result.is_err(),
+            "timed-out refresh must finish through the IDD failure path: {result:?}"
+        );
+        assert!(
+            started.elapsed() >= IDD_REFRESH_ATTEMPT_TIMEOUT,
+            "the command must spend at least one attempt timeout before failing"
+        );
+        assert!(
+            started.elapsed() < IDD_REFRESH_WORST_CASE + Duration::from_secs(1),
+            "the total refresh/validation budget must stay bounded: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            capture_handle.try_lock().is_none(),
+            "the timed-out blocking refresh still owns capture until it returns"
+        );
+        {
+            let guard = engine.lock();
+            assert!(guard.owned_virtual_display_ids.contains(&100));
+            assert!(
+                guard.excluded_display_ids.contains(&100),
+                "a create reclaimed after refresh timeout must still be tombstoned"
+            );
+            assert!(guard.virtual_display.find_display(100).is_none());
+        }
+
+        let ping_actions = process_inbound_control_off_lock(
+            &engine,
+            &capture_handle,
+            &lifecycle,
+            peer,
+            ControlMessage::Ping {
+                client_send_us: 0xE075,
+            },
+        )
+        .await
+        .expect("control loop must keep handling messages after a refresh timeout");
+        assert!(ping_actions.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::Control(ControlMessage::Pong {
+                client_send_us: 0xE075,
+                ..
+            })
+        )));
+
+        release_tx.send(()).expect("release blocked refresh");
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if capture_handle.try_lock().is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("blocked refresh must release capture after release");
+        lifecycle.abort();
+    }
+
+    #[tokio::test]
+    async fn e06_deferred_authenticate_waits_behind_idd_command_and_reports_updated_topology() {
+        let initial = DisplayTopology {
+            displays: vec![hotplug_descriptor(0, 0, 0, 640, 480)],
+            privacy_blank_screen: false,
+        };
+        let state = Arc::new(Mutex::new(SequencedRefreshState {
+            topology: initial.clone(),
+            queued: VecDeque::new(),
+            refresh_calls: 0,
+        }));
+        let gpu = GpuCapabilityProfile::rtx_5070_ti();
+        let mut engine = HostSessionEngine::new(
+            HostConfig {
+                access_password: None,
+                dry_run_power: true,
+                ..HostConfig::default()
+            },
+            Box::new(SequencedRefreshCapture {
+                state: Arc::clone(&state),
+            }),
+            Box::new(VirtualSilentAudioCapturer::new(
+                AudioCaptureConfig::default(),
+            )),
+            gpu,
+            None,
+        )
+        .expect("sequenced refresh synthetic engine");
+        authenticate_passwordless_engine(&mut engine, 0xE076, vec![0]);
+        engine.d3d11_device = Some(std::ptr::null_mut());
+        let capture_handle = engine.capture_handle();
+        let media = Arc::clone(&engine.media);
+        let lifecycle = AudioLifecycle::spawn(Arc::clone(&media));
+        engine.set_audio_lifecycle(lifecycle.clone());
+        let engine = Arc::new(Mutex::new(engine));
+        let peer = AuthPeerSource::SharedOrUnknown;
+        let held = capture_handle.lock();
+
+        let deferred_create = process_inbound_control_off_lock(
+            &engine,
+            &capture_handle,
+            &lifecycle,
+            peer,
+            ControlMessage::VirtualDisplay(VirtualDisplayCommand::CreateMonitor {
+                width: 1280,
+                height: 720,
+                refresh_hz: 60,
+                dpi_scale_percent: 100,
+                hdr: false,
+                for_seamless_sandbox: false,
+            }),
+        )
+        .await
+        .expect("defer create while capture is held");
+        assert!(deferred_create.is_empty());
+
+        let queued_reauth = process_inbound_control_off_lock(
+            &engine,
+            &capture_handle,
+            &lifecycle,
+            peer,
+            ControlMessage::Authenticate {
+                device_id: "e06-reauth-client".into(),
+                password_proof_sha256: [0; 32],
+                requested_mode: SessionViewMode::FullDesktop {
+                    active_display_ids: vec![0],
+                },
+            },
+        )
+        .await
+        .expect("queue re-authentication behind deferred IDD command");
+        assert!(
+            queued_reauth.is_empty(),
+            "re-authentication must not be processed ahead of a deferred IDD command: {queued_reauth:?}"
+        );
+        {
+            let guard = engine.lock();
+            let deferred: Vec<_> = guard
+                .deferred_control
+                .iter()
+                .map(|deferred| deferred.message.clone())
+                .collect();
+            assert_eq!(deferred.len(), 2);
+            assert!(matches!(
+                deferred[0],
+                ControlMessage::VirtualDisplay(VirtualDisplayCommand::CreateMonitor { .. })
+            ));
+            assert!(matches!(deferred[1], ControlMessage::Authenticate { .. }));
+            assert_eq!(
+                guard
+                    .deferred_control
+                    .back()
+                    .expect("queued Authenticate")
+                    .auth_peer_source,
+                peer
+            );
+            assert!(
+                guard.virtual_display.find_display(100).is_none(),
+                "the deferred create must not have executed yet"
+            );
+        }
+
+        let mut virtual_100 = hotplug_virtual_descriptor(100, 640, 0, 1280, 720);
+        virtual_100.refresh_hz = 60;
+        virtual_100.dpi_scale_percent = 100;
+        let created_generation = DisplayTopology {
+            displays: vec![hotplug_descriptor(0, 0, 0, 640, 480), virtual_100],
+            privacy_blank_screen: false,
+        };
+        state
+            .lock()
+            .queued
+            .extend([created_generation.clone(), created_generation]);
+        drop(held);
+        let drain_actions = process_inbound_control_off_lock(
+            &engine,
+            &capture_handle,
+            &lifecycle,
+            peer,
+            ControlMessage::Ping {
+                client_send_us: 0xE076,
+            },
+        )
+        .await
+        .expect("drain deferred IDD command and re-authentication");
+        let topology_index = drain_actions
+            .iter()
+            .position(|action| {
+                matches!(
+                    action,
+                    SessionOutboundAction::Control(ControlMessage::DisplayTopologyChanged(topology))
+                        if topology
+                            .displays
+                            .iter()
+                            .any(|display| display.display_id == 100)
+                )
+            })
+            .expect("deferred create topology update");
+        let auth_result_index = drain_actions
+            .iter()
+            .position(|action| {
+                matches!(
+                    action,
+                    SessionOutboundAction::Control(ControlMessage::AuthResult {
+                        accepted: true,
+                        topology: Some(topology),
+                        ..
+                    }) if topology
+                        .displays
+                        .iter()
+                        .any(|display| display.display_id == 100)
+                )
+            })
+            .expect("re-authentication must report the post-command topology");
+        assert!(
+            topology_index < auth_result_index,
+            "the deferred IDD command must complete before re-authentication: {drain_actions:?}"
+        );
+        assert!(drain_actions.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::Control(ControlMessage::Pong {
+                client_send_us: 0xE076,
+                ..
+            })
+        )));
+        {
+            let guard = engine.lock();
+            assert!(guard.deferred_control.is_empty());
+            assert!(guard.virtual_display.find_display(100).is_some());
+        }
+        assert_eq!(
+            state.lock().refresh_calls,
+            2,
+            "the deferred create must refresh once plus one final read-back and re-authentication must not refresh"
+        );
+        lifecycle.abort();
+    }
+
+    #[tokio::test]
+    async fn e06_owned_idd_capture_bind_failure_on_reconcile_is_not_tombstoned_and_rebinds() {
+        let initial = DisplayTopology {
+            displays: vec![hotplug_descriptor(0, 0, 0, 640, 480)],
+            privacy_blank_screen: false,
+        };
+        let (mut engine, refresh_state, _entered_rx, _release_tx) =
+            controlled_refresh_engine(initial);
+        authenticate_passwordless_engine(&mut engine, 0xE081, vec![0]);
+        let created = engine
+            .handle_control_message(ControlMessage::VirtualDisplay(
+                VirtualDisplayCommand::CreateMonitor {
+                    width: 1280,
+                    height: 720,
+                    refresh_hz: 60,
+                    dpi_scale_percent: 100,
+                    hdr: false,
+                    for_seamless_sandbox: false,
+                },
+            ))
+            .expect("synthetic owned monitor");
+        assert!(engine.owned_virtual_display_ids.contains(&100));
+        assert!(created.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::Control(ControlMessage::DisplayTopologyChanged(topology))
+                if topology.displays.iter().any(|display| display.display_id == 100)
+        )));
+
+        let mut virtual_100 = hotplug_virtual_descriptor(100, 640, 0, 1280, 720);
+        virtual_100.refresh_hz = 60;
+        virtual_100.dpi_scale_percent = 100;
+        {
+            let mut state = refresh_state.lock();
+            state.topology = DisplayTopology {
+                displays: vec![
+                    hotplug_descriptor(0, 0, 0, 640, 480),
+                    virtual_100,
+                ],
+                privacy_blank_screen: false,
+            };
+            state.complete = true;
+            state.reconfigure_fail_ids = BTreeSet::from([100]);
+        }
+        engine.d3d11_device = Some(std::ptr::null_mut());
+        let capture_handle = engine.capture_handle();
+        let media = Arc::clone(&engine.media);
+        let lifecycle = AudioLifecycle::spawn(Arc::clone(&media));
+        engine.set_audio_lifecycle(lifecycle.clone());
+        let engine = Arc::new(Mutex::new(engine));
+        let peer = AuthPeerSource::SharedOrUnknown;
+
+        let reconcile_specs = || {
+            vec![
+                prismadesk_proto::ClientMonitorSpec {
+                    display_index: 0,
+                    desktop_x: 0,
+                    desktop_y: 0,
+                    width: 640,
+                    height: 480,
+                    refresh_hz: 120,
+                    dpi_scale_percent: 150,
+                    is_primary: true,
+                },
+                prismadesk_proto::ClientMonitorSpec {
+                    display_index: 1,
+                    desktop_x: 640,
+                    desktop_y: 0,
+                    width: 1280,
+                    height: 720,
+                    refresh_hz: 60,
+                    dpi_scale_percent: 100,
+                    is_primary: false,
+                },
+            ]
+        };
+
+        let actions = process_inbound_control_off_lock(
+            &engine,
+            &capture_handle,
+            &lifecycle,
+            peer,
+            ControlMessage::VirtualDisplay(VirtualDisplayCommand::ReconcileClientDisplays {
+                request_id: 810,
+                displays: reconcile_specs(),
+                restore_on_disconnect: true,
+            }),
+        )
+        .await
+        .expect("reconcile with capture binding failure");
+        let report = actions
+            .iter()
+            .find_map(|action| match action {
+                SessionOutboundAction::Control(ControlMessage::DisplayMappingReport(report)) => {
+                    Some(report.clone())
+                }
+                _ => None,
+            })
+            .expect("mapping report");
+        assert_eq!(report.entries.len(), 2);
+        assert_eq!(report.entries[0].status, DisplayMappingStatus::Exact);
+        assert_eq!(report.entries[1].status, DisplayMappingStatus::Failed);
+        assert!(
+            report.entries[1].detail.contains("capture binding failed"),
+            "{}",
+            report.entries[1].detail
+        );
+        let topology = actions
+            .iter()
+            .find_map(|action| match action {
+                SessionOutboundAction::Control(ControlMessage::DisplayTopologyChanged(topology)) => {
+                    Some(topology)
+                }
+                _ => None,
+            })
+            .expect("topology broadcast");
+        assert!(
+            topology
+                .displays
+                .iter()
+                .all(|display| display.display_id != 100)
+        );
+        {
+            let guard = engine.lock();
+            assert!(guard.owned_virtual_display_ids.contains(&100));
+            assert!(
+                !guard.excluded_display_ids.contains(&100),
+                "a capture binding failure is not removal evidence"
+            );
+        }
+
+        // Clear the binding failure and shrink the legacy match to the physical display: the
+        // refreshed topology still contains owned 100 and must re-advertise it without tombstone.
+        refresh_state.lock().reconfigure_fail_ids.clear();
+        let match_actions = process_inbound_control_off_lock(
+            &engine,
+            &capture_handle,
+            &lifecycle,
+            peer,
+            ControlMessage::VirtualDisplay(VirtualDisplayCommand::MatchClientDisplays {
+                specs: vec![prismadesk_proto::ClientDisplaySpec {
+                    display_index: 0,
+                    width: 640,
+                    height: 480,
+                    refresh_hz: 120,
+                    dpi_scale_percent: 150,
+                }],
+                restore_on_disconnect: true,
+            }),
+        )
+        .await
+        .expect("legacy match rebinds owned output");
+        let rebound = match_actions
+            .iter()
+            .find_map(|action| match action {
+                SessionOutboundAction::Control(ControlMessage::DisplayTopologyChanged(topology)) => {
+                    Some(topology)
+                }
+                _ => None,
+            })
+            .expect("rebound topology");
+        assert!(
+            rebound
+                .displays
+                .iter()
+                .any(|display| display.display_id == 100),
+            "owned output must be re-advertised after binding recovers: {rebound:?}"
+        );
+        {
+            let guard = engine.lock();
+            assert!(guard.owned_virtual_display_ids.contains(&100));
+            assert!(!guard.excluded_display_ids.contains(&100));
+            assert!(guard.virtual_display.find_display(100).is_some());
+        }
+
+        // A later reconcile now succeeds for entry 1 and applies owned 100.
+        let final_actions = process_inbound_control_off_lock(
+            &engine,
+            &capture_handle,
+            &lifecycle,
+            peer,
+            ControlMessage::VirtualDisplay(VirtualDisplayCommand::ReconcileClientDisplays {
+                request_id: 811,
+                displays: reconcile_specs(),
+                restore_on_disconnect: true,
+            }),
+        )
+        .await
+        .expect("reconcile after rebinding");
+        let final_report = final_actions
+            .iter()
+            .find_map(|action| match action {
+                SessionOutboundAction::Control(ControlMessage::DisplayMappingReport(report)) => {
+                    Some(report.clone())
+                }
+                _ => None,
+            })
+            .expect("final mapping report");
+        assert_eq!(final_report.entries.len(), 2);
+        assert_ne!(final_report.entries[1].status, DisplayMappingStatus::Failed);
+        assert_eq!(
+            final_report.entries[1]
+                .applied
+                .as_ref()
+                .map(|display| display.display_id),
+            Some(100)
+        );
+        {
+            let guard = engine.lock();
+            assert!(guard.owned_virtual_display_ids.contains(&100));
+            assert!(!guard.excluded_display_ids.contains(&100));
+            assert!(guard.virtual_display.find_display(100).is_some());
+        }
+        lifecycle.abort();
+    }
+
+    struct HiddenOwnedIddFixture {
+        engine: Arc<Mutex<HostSessionEngine>>,
+        refresh_state: Arc<Mutex<ControlledRefreshState>>,
+        lifecycle: AudioLifecycle,
+        capture_handle: Arc<Mutex<Box<dyn FrameCaptureBackend>>>,
+        command_log: Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+    }
+
+    async fn hidden_owned_idd_fixture(session_id: u64) -> HiddenOwnedIddFixture {
+        let initial = DisplayTopology {
+            displays: vec![hotplug_descriptor(0, 0, 0, 640, 480)],
+            privacy_blank_screen: false,
+        };
+        let (mut engine, refresh_state, _entered_rx, _release_tx) =
+            controlled_refresh_engine(initial);
+        authenticate_passwordless_engine(&mut engine, session_id, vec![0]);
+        engine
+            .handle_control_message(deferred_create_message(1280, 720))
+            .expect("synthetic owned monitor");
+        assert!(engine.owned_virtual_display_ids.contains(&100));
+        let command_log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        engine
+            .virtual_display
+            .install_command_log(Arc::clone(&command_log));
+        let mut virtual_100 = hotplug_virtual_descriptor(100, 640, 0, 1280, 720);
+        virtual_100.refresh_hz = 60;
+        virtual_100.dpi_scale_percent = 100;
+        {
+            let mut state = refresh_state.lock();
+            state.topology = DisplayTopology {
+                displays: vec![
+                    hotplug_descriptor(0, 0, 0, 640, 480),
+                    virtual_100,
+                ],
+                privacy_blank_screen: false,
+            };
+            state.complete = true;
+            state.reconfigure_fail_ids = BTreeSet::from([100]);
+        }
+        engine.d3d11_device = Some(std::ptr::null_mut());
+        let capture_handle = engine.capture_handle();
+        let media = Arc::clone(&engine.media);
+        let lifecycle = AudioLifecycle::spawn(Arc::clone(&media));
+        engine.set_audio_lifecycle(lifecycle.clone());
+        let engine = Arc::new(Mutex::new(engine));
+        let actions = process_inbound_control_off_lock(
+            &engine,
+            &capture_handle,
+            &lifecycle,
+            AuthPeerSource::SharedOrUnknown,
+            ControlMessage::VirtualDisplay(VirtualDisplayCommand::ReconcileClientDisplays {
+                request_id: 820,
+                displays: vec![
+                    prismadesk_proto::ClientMonitorSpec {
+                        display_index: 0,
+                        desktop_x: 0,
+                        desktop_y: 0,
+                        width: 640,
+                        height: 480,
+                        refresh_hz: 120,
+                        dpi_scale_percent: 150,
+                        is_primary: true,
+                    },
+                    prismadesk_proto::ClientMonitorSpec {
+                        display_index: 1,
+                        desktop_x: 640,
+                        desktop_y: 0,
+                        width: 1280,
+                        height: 720,
+                        refresh_hz: 60,
+                        dpi_scale_percent: 100,
+                        is_primary: false,
+                    },
+                ],
+                restore_on_disconnect: true,
+            }),
+        )
+        .await
+        .expect("reconcile hiding owned output");
+        assert!(actions.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::Control(ControlMessage::DisplayTopologyChanged(topology))
+                if topology
+                    .displays
+                    .iter()
+                    .all(|display| display.display_id != 100)
+        )));
+        {
+            let guard = engine.lock();
+            assert!(guard.owned_virtual_display_ids.contains(&100));
+            assert!(!guard.excluded_display_ids.contains(&100));
+            assert!(guard.virtual_display.owns_display(100));
+            assert!(
+                guard.virtual_display.find_display(100).is_none(),
+                "owned 100 must be hidden from the advertised topology"
+            );
+        }
+        HiddenOwnedIddFixture {
+            engine,
+            refresh_state,
+            lifecycle,
+            capture_handle,
+            command_log,
+        }
+    }
+
+    fn command_op_ids(entries: &[serde_json::Value], op: &str) -> Vec<u64> {
+        entries
+            .iter()
+            .filter(|entry| entry.get("op").and_then(|value| value.as_str()) == Some(op))
+            .filter_map(|entry| entry.get("display_id").and_then(|value| value.as_u64()))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn e06_hidden_owned_idd_resize_uses_resize_owned_without_terminating_session() {
+        let fixture = hidden_owned_idd_fixture(0xE08B).await;
+        let actions = process_inbound_control_off_lock(
+            &fixture.engine,
+            &fixture.capture_handle,
+            &fixture.lifecycle,
+            AuthPeerSource::SharedOrUnknown,
+            ControlMessage::VirtualDisplay(VirtualDisplayCommand::ResizeMonitor {
+                display_id: 100,
+                width: 800,
+                height: 600,
+                refresh_hz: 60,
+                dpi_scale_percent: 100,
+            }),
+        )
+        .await
+        .expect("hidden owned resize must not terminate the session");
+        assert!(!actions.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::CloseSession
+                | SessionOutboundAction::Control(ControlMessage::AuthResult {
+                    accepted: false,
+                    ..
+                })
+        )));
+        {
+            let guard = fixture.engine.lock();
+            assert!(guard.virtual_display.owns_display(100));
+            assert!(
+                !guard.excluded_display_ids.contains(&100),
+                "resize must not fabricate removal evidence"
+            );
+            assert!(guard.virtual_display.find_display(100).is_none());
+        }
+        let entries = fixture.command_log.lock().expect("command log lock").clone();
+        assert_eq!(command_op_ids(&entries, "resize_owned"), vec![100]);
+        assert!(
+            command_op_ids(&entries, "resize").is_empty(),
+            "hidden owned resize must not use the non-owned resize op"
+        );
+        let resize = entries
+            .iter()
+            .find(|entry| {
+                entry.get("op").and_then(|value| value.as_str()) == Some("resize_owned")
+            })
+            .expect("resize_owned payload");
+        assert_eq!(resize.get("width").and_then(|value| value.as_u64()), Some(800));
+        assert_eq!(resize.get("height").and_then(|value| value.as_u64()), Some(600));
+        assert!(resize.get("owner_token").and_then(|value| value.as_str()).is_some());
+        fixture.lifecycle.abort();
+    }
+
+    #[tokio::test]
+    async fn e06_hidden_owned_idd_remove_uses_remove_owned_tombstones_and_stays_hidden() {
+        let fixture = hidden_owned_idd_fixture(0xE08C).await;
+        let actions = process_inbound_control_off_lock(
+            &fixture.engine,
+            &fixture.capture_handle,
+            &fixture.lifecycle,
+            AuthPeerSource::SharedOrUnknown,
+            ControlMessage::VirtualDisplay(VirtualDisplayCommand::RemoveMonitor {
+                display_id: 100,
+            }),
+        )
+        .await
+        .expect("hidden owned remove");
+        assert!(actions.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::Control(ControlMessage::DisplayTopologyChanged(topology))
+                if topology
+                    .displays
+                    .iter()
+                    .all(|display| display.display_id != 100)
+        )));
+        let entries = fixture.command_log.lock().expect("command log lock").clone();
+        assert_eq!(command_op_ids(&entries, "remove_owned"), vec![100]);
+        {
+            let guard = fixture.engine.lock();
+            assert!(
+                !guard.virtual_display.owns_display(100),
+                "confirmed remove must release controller ownership"
+            );
+            assert!(guard.virtual_display.session_owned_display_ids().is_empty());
+            assert!(
+                guard.excluded_display_ids.contains(&100),
+                "confirmed remove of a hidden owned output must establish a tombstone"
+            );
+            assert!(guard.virtual_display.find_display(100).is_none());
+        }
+
+        // A later successful refresh after the OS output disappears must not re-advertise the
+        // tombstoned ID even when capture binding would succeed again.
+        {
+            let mut state = fixture.refresh_state.lock();
+            state.topology = DisplayTopology {
+                displays: vec![hotplug_descriptor(0, 0, 0, 640, 480)],
+                privacy_blank_screen: false,
+            };
+            state.complete = true;
+            state.reconfigure_fail_ids.clear();
+        }
+        let follow_up = process_inbound_control_off_lock(
+            &fixture.engine,
+            &fixture.capture_handle,
+            &fixture.lifecycle,
+            AuthPeerSource::SharedOrUnknown,
+            ControlMessage::VirtualDisplay(VirtualDisplayCommand::MatchClientDisplays {
+                specs: vec![prismadesk_proto::ClientDisplaySpec {
+                    display_index: 0,
+                    width: 640,
+                    height: 480,
+                    refresh_hz: 120,
+                    dpi_scale_percent: 150,
+                }],
+                restore_on_disconnect: true,
+            }),
+        )
+        .await
+        .expect("follow-up refresh after hidden remove");
+        assert!(follow_up.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::Control(ControlMessage::DisplayTopologyChanged(topology))
+                if topology
+                    .displays
+                    .iter()
+                    .all(|display| display.display_id != 100)
+        )));
+        assert!(!follow_up.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::CloseSession
+        )));
+        assert!(fixture
+            .engine
+            .lock()
+            .excluded_display_ids
+            .contains(&100));
+        fixture.lifecycle.abort();
+    }
+
+    #[tokio::test]
+    async fn e06_hidden_owned_idd_tombstones_only_on_complete_os_absence() {
+        let fixture = hidden_owned_idd_fixture(0xE08D).await;
+        // OS no longer enumerates 100, but the snapshot is incomplete: no tombstone yet.
+        {
+            let mut state = fixture.refresh_state.lock();
+            state.topology = DisplayTopology {
+                displays: vec![hotplug_descriptor(0, 0, 0, 640, 480)],
+                privacy_blank_screen: false,
+            };
+            state.complete = false;
+            state.reconfigure_fail_ids.clear();
+        }
+        let incomplete = process_inbound_control_off_lock(
+            &fixture.engine,
+            &fixture.capture_handle,
+            &fixture.lifecycle,
+            AuthPeerSource::SharedOrUnknown,
+            ControlMessage::VirtualDisplay(VirtualDisplayCommand::MatchClientDisplays {
+                specs: vec![prismadesk_proto::ClientDisplaySpec {
+                    display_index: 0,
+                    width: 640,
+                    height: 480,
+                    refresh_hz: 120,
+                    dpi_scale_percent: 150,
+                }],
+                restore_on_disconnect: true,
+            }),
+        )
+        .await
+        .expect("incomplete OS absence refresh");
+        assert!(incomplete.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::Control(ControlMessage::DisplayTopologyChanged(topology))
+                if topology
+                    .displays
+                    .iter()
+                    .all(|display| display.display_id != 100)
+        )));
+        {
+            let guard = fixture.engine.lock();
+            assert!(
+                !guard.excluded_display_ids.contains(&100),
+                "incomplete OS absence must not tombstone a hidden owned output"
+            );
+            assert!(guard.owned_virtual_display_ids.contains(&100));
+        }
+
+        // The same absence in a complete OS snapshot is positive evidence for the tombstone.
+        fixture.refresh_state.lock().complete = true;
+        let complete = process_inbound_control_off_lock(
+            &fixture.engine,
+            &fixture.capture_handle,
+            &fixture.lifecycle,
+            AuthPeerSource::SharedOrUnknown,
+            ControlMessage::VirtualDisplay(VirtualDisplayCommand::MatchClientDisplays {
+                specs: vec![prismadesk_proto::ClientDisplaySpec {
+                    display_index: 0,
+                    width: 640,
+                    height: 480,
+                    refresh_hz: 120,
+                    dpi_scale_percent: 150,
+                }],
+                restore_on_disconnect: true,
+            }),
+        )
+        .await
+        .expect("complete OS absence refresh");
+        assert!(complete.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::Control(ControlMessage::DisplayTopologyChanged(topology))
+                if topology
+                    .displays
+                    .iter()
+                    .all(|display| display.display_id != 100)
+        )));
+        {
+            let guard = fixture.engine.lock();
+            assert!(
+                guard.excluded_display_ids.contains(&100),
+                "complete OS snapshot without hidden owned output must tombstone it"
+            );
+            assert!(guard.owned_virtual_display_ids.contains(&100));
+        }
+        fixture.lifecycle.abort();
+    }
+
+    #[tokio::test]
+    async fn e06_hidden_owned_idd_unconfirmed_remove_does_not_tombstone_immediately() {
+        let fixture = hidden_owned_idd_fixture(0xE08E).await;
+        fixture
+            .engine
+            .lock()
+            .virtual_display
+            .push_forced_idd_outcome(crate::idd_client::IddCommandOutcome::WrittenUnverified(
+                "remove timeout".into(),
+            ));
+        let actions = process_inbound_control_off_lock(
+            &fixture.engine,
+            &fixture.capture_handle,
+            &fixture.lifecycle,
+            AuthPeerSource::SharedOrUnknown,
+            ControlMessage::VirtualDisplay(VirtualDisplayCommand::RemoveMonitor {
+                display_id: 100,
+            }),
+        )
+        .await
+        .expect("unconfirmed hidden owned remove stays harmless");
+        assert!(!actions.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::CloseSession
+        )));
+        let entries = fixture.command_log.lock().expect("command log lock").clone();
+        assert_eq!(command_op_ids(&entries, "remove_owned"), vec![100]);
+        {
+            let guard = fixture.engine.lock();
+            assert!(
+                !guard.excluded_display_ids.contains(&100),
+                "an unconfirmed remove must keep RemovalPending instead of tombstoning"
+            );
+            assert!(
+                guard.virtual_display.owns_display(100),
+                "controller ownership remains pending until confirmation or disappearance"
+            );
+            assert!(guard.virtual_display.find_display(100).is_none());
+        }
+
+        // Once a complete OS snapshot proves the output disappeared, ownership is released and
+        // the hidden owned ID is tombstoned.
+        {
+            let mut state = fixture.refresh_state.lock();
+            state.topology = DisplayTopology {
+                displays: vec![hotplug_descriptor(0, 0, 0, 640, 480)],
+                privacy_blank_screen: false,
+            };
+            state.complete = true;
+            state.reconfigure_fail_ids.clear();
+        }
+        let absent = process_inbound_control_off_lock(
+            &fixture.engine,
+            &fixture.capture_handle,
+            &fixture.lifecycle,
+            AuthPeerSource::SharedOrUnknown,
+            ControlMessage::VirtualDisplay(VirtualDisplayCommand::MatchClientDisplays {
+                specs: vec![prismadesk_proto::ClientDisplaySpec {
+                    display_index: 0,
+                    width: 640,
+                    height: 480,
+                    refresh_hz: 120,
+                    dpi_scale_percent: 150,
+                }],
+                restore_on_disconnect: true,
+            }),
+        )
+        .await
+        .expect("complete disappearance after unconfirmed remove");
+        assert!(!absent.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::CloseSession
+        )));
+        {
+            let guard = fixture.engine.lock();
+            assert!(!guard.virtual_display.owns_display(100));
+            assert!(guard.excluded_display_ids.contains(&100));
+        }
+        fixture.lifecycle.abort();
+    }
+
+    #[tokio::test]
+    async fn e06_removal_pending_owned_idd_stays_hidden_after_later_idd_refresh() {
+        let fixture = hidden_owned_idd_fixture(0xE090).await;
+        // The OS keeps enumerating owned 100 for the whole scenario.
+        assert!(fixture
+            .refresh_state
+            .lock()
+            .topology
+            .displays
+            .iter()
+            .any(|display| display.display_id == 100));
+
+        fixture
+            .engine
+            .lock()
+            .virtual_display
+            .push_forced_idd_outcome(crate::idd_client::IddCommandOutcome::WrittenUnverified(
+                "remove timeout".into(),
+            ));
+        let remove_actions = process_inbound_control_off_lock(
+            &fixture.engine,
+            &fixture.capture_handle,
+            &fixture.lifecycle,
+            AuthPeerSource::SharedOrUnknown,
+            ControlMessage::VirtualDisplay(VirtualDisplayCommand::RemoveMonitor {
+                display_id: 100,
+            }),
+        )
+        .await
+        .expect("unconfirmed hidden owned remove stays harmless");
+        assert!(!remove_actions.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::CloseSession
+        )));
+        assert!(remove_actions.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::Control(ControlMessage::DisplayTopologyChanged(topology))
+                if topology
+                    .displays
+                    .iter()
+                    .all(|display| display.display_id != 100)
+        )));
+        {
+            let guard = fixture.engine.lock();
+            assert!(
+                !guard.excluded_display_ids.contains(&100),
+                "an unconfirmed remove keeps RemovalPending instead of tombstoning"
+            );
+            assert!(guard.owned_virtual_display_ids.contains(&100));
+            assert!(guard.virtual_display.owns_display(100));
+            assert!(guard.virtual_display.find_display(100).is_none());
+        }
+
+        // A later IDD command refreshes against the same OS generation, which still enumerates
+        // 100; the removal-pending output must stay out of the broadcast and input topology.
+        assert!(fixture
+            .refresh_state
+            .lock()
+            .topology
+            .displays
+            .iter()
+            .any(|display| display.display_id == 100));
+        let refresh_actions = process_inbound_control_off_lock(
+            &fixture.engine,
+            &fixture.capture_handle,
+            &fixture.lifecycle,
+            AuthPeerSource::SharedOrUnknown,
+            ControlMessage::VirtualDisplay(VirtualDisplayCommand::MatchClientDisplays {
+                specs: vec![prismadesk_proto::ClientDisplaySpec {
+                    display_index: 0,
+                    width: 640,
+                    height: 480,
+                    refresh_hz: 120,
+                    dpi_scale_percent: 150,
+                }],
+                restore_on_disconnect: true,
+            }),
+        )
+        .await
+        .expect("later IDD command refreshing against an OS that still enumerates 100");
+        assert!(!refresh_actions.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::CloseSession
+        )));
+        let topology = refresh_actions
+            .iter()
+            .find_map(|action| match action {
+                SessionOutboundAction::Control(ControlMessage::DisplayTopologyChanged(topology)) => {
+                    Some(topology)
+                }
+                _ => None,
+            })
+            .expect("later IDD command topology broadcast");
+        assert!(
+            topology
+                .displays
+                .iter()
+                .any(|display| display.display_id == 0),
+            "the physical display stays advertised: {topology:?}"
+        );
+        assert!(
+            topology
+                .displays
+                .iter()
+                .all(|display| display.display_id != 100),
+            "a RemovalPending owned output must not revive after a later IDD refresh: {topology:?}"
+        );
+        {
+            let guard = fixture.engine.lock();
+            assert!(guard.virtual_display.owns_display(100));
+            assert!(
+                !guard.excluded_display_ids.contains(&100),
+                "the OS still enumerates 100, so no removal evidence exists"
+            );
+            assert!(guard.owned_virtual_display_ids.contains(&100));
+            assert!(
+                guard.virtual_display.find_display(100).is_none(),
+                "the committed controller topology must stay hidden"
+            );
+            assert!(
+                !guard.tracks.values().any(|track| track.display_id == 100),
+                "no video track may be created for a removal-pending output"
+            );
+        }
+        fixture.lifecycle.abort();
+    }
+
+    #[tokio::test]
+    async fn e06_incomplete_snapshot_absent_removal_pending_keeps_ownership_and_stays_hidden() {
+        let fixture = hidden_owned_idd_fixture(0xE094).await;
+        // An unconfirmed remove leaves owned 100 as RemovalPending while the OS still enumerates it.
+        fixture
+            .engine
+            .lock()
+            .virtual_display
+            .push_forced_idd_outcome(crate::idd_client::IddCommandOutcome::WrittenUnverified(
+                "remove timeout".into(),
+            ));
+        let remove_actions = process_inbound_control_off_lock(
+            &fixture.engine,
+            &fixture.capture_handle,
+            &fixture.lifecycle,
+            AuthPeerSource::SharedOrUnknown,
+            ControlMessage::VirtualDisplay(VirtualDisplayCommand::RemoveMonitor {
+                display_id: 100,
+            }),
+        )
+        .await
+        .expect("unconfirmed hidden owned remove stays harmless");
+        assert!(!remove_actions.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::CloseSession
+        )));
+        {
+            let guard = fixture.engine.lock();
+            assert!(guard.virtual_display.owns_display(100));
+            assert!(guard.virtual_display.find_display(100).is_none());
+        }
+
+        // The OS snapshot becomes incomplete and skips owned 100 (for example because its identity
+        // could not be resolved). Two identical incomplete read-backs must not release ownership,
+        // identity or pending cleanup state, and must not tombstone the owned output.
+        {
+            let mut state = fixture.refresh_state.lock();
+            state.topology = DisplayTopology {
+                displays: vec![hotplug_descriptor(0, 0, 0, 640, 480)],
+                privacy_blank_screen: false,
+            };
+            state.complete = false;
+            state.reconfigure_fail_ids.clear();
+        }
+        for round in 0..2 {
+            let actions = process_inbound_control_off_lock(
+                &fixture.engine,
+                &fixture.capture_handle,
+                &fixture.lifecycle,
+                AuthPeerSource::SharedOrUnknown,
+                ControlMessage::VirtualDisplay(VirtualDisplayCommand::MatchClientDisplays {
+                    specs: vec![prismadesk_proto::ClientDisplaySpec {
+                        display_index: 0,
+                        width: 640,
+                        height: 480,
+                        refresh_hz: 120,
+                        dpi_scale_percent: 150,
+                    }],
+                    restore_on_disconnect: true,
+                }),
+            )
+            .await
+            .unwrap_or_else(|err| {
+                panic!("incomplete absence refresh round {round} failed: {err:?}")
+            });
+            assert!(!actions.iter().any(|action| matches!(
+                action,
+                SessionOutboundAction::CloseSession
+            )));
+            let topology = actions
+                .iter()
+                .find_map(|action| match action {
+                    SessionOutboundAction::Control(ControlMessage::DisplayTopologyChanged(
+                        topology,
+                    )) => Some(topology),
+                    _ => None,
+                })
+                .expect("incomplete absence topology broadcast");
+            assert!(topology
+                .displays
+                .iter()
+                .any(|display| display.display_id == 0));
+            assert!(topology
+                .displays
+                .iter()
+                .all(|display| display.display_id != 100));
+            let guard = fixture.engine.lock();
+            assert!(
+                guard.virtual_display.owns_display(100),
+                "incomplete absence must keep RemovalPending ownership (round {round})"
+            );
+            assert!(
+                !guard.excluded_display_ids.contains(&100),
+                "incomplete absence must not tombstone the removal-pending output (round {round})"
+            );
+            assert!(guard.owned_virtual_display_ids.contains(&100));
+            assert!(guard.virtual_display.find_display(100).is_none());
+            assert!(
+                !guard.tracks.values().any(|track| track.display_id == 100),
+                "no video track may be created for a removal-pending output (round {round})"
+            );
+        }
+
+        // A later complete snapshot that enumerates 100 again must neither re-advertise it nor
+        // create a track for it: RemovalPending ownership survived the incomplete snapshots.
+        {
+            let mut state = fixture.refresh_state.lock();
+            let mut virtual_100 = hotplug_virtual_descriptor(100, 640, 0, 1280, 720);
+            virtual_100.refresh_hz = 60;
+            virtual_100.dpi_scale_percent = 100;
+            state.topology = DisplayTopology {
+                displays: vec![
+                    hotplug_descriptor(0, 0, 0, 640, 480),
+                    virtual_100,
+                ],
+                privacy_blank_screen: false,
+            };
+            state.complete = true;
+            state.reconfigure_fail_ids.clear();
+        }
+        let actions = process_inbound_control_off_lock(
+            &fixture.engine,
+            &fixture.capture_handle,
+            &fixture.lifecycle,
+            AuthPeerSource::SharedOrUnknown,
+            ControlMessage::VirtualDisplay(VirtualDisplayCommand::MatchClientDisplays {
+                specs: vec![prismadesk_proto::ClientDisplaySpec {
+                    display_index: 0,
+                    width: 640,
+                    height: 480,
+                    refresh_hz: 120,
+                    dpi_scale_percent: 150,
+                }],
+                restore_on_disconnect: true,
+            }),
+        )
+        .await
+        .expect("complete re-enumeration of removal-pending output");
+        assert!(!actions.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::CloseSession
+        )));
+        let topology = actions
+            .iter()
+            .find_map(|action| match action {
+                SessionOutboundAction::Control(ControlMessage::DisplayTopologyChanged(topology)) => {
+                    Some(topology)
+                }
+                _ => None,
+            })
+            .expect("complete re-enumeration topology broadcast");
+        assert!(topology
+            .displays
+            .iter()
+            .any(|display| display.display_id == 0));
+        assert!(
+            topology
+                .displays
+                .iter()
+                .all(|display| display.display_id != 100),
+            "a RemovalPending output must stay hidden when a complete snapshot enumerates it again: {topology:?}"
+        );
+        {
+            let guard = fixture.engine.lock();
+            assert!(guard.virtual_display.owns_display(100));
+            assert!(!guard.excluded_display_ids.contains(&100));
+            assert!(guard.virtual_display.find_display(100).is_none());
+            assert!(
+                !guard.tracks.values().any(|track| track.display_id == 100),
+                "a complete re-enumeration must not create a video track for a removal-pending output"
+            );
+        }
+        fixture.lifecycle.abort();
+    }
+
+    #[tokio::test]
+    async fn e06_idd_refresh_retry_late_enumeration_failure_does_not_commit_stale_snapshot() {
+        let initial = DisplayTopology {
+            displays: vec![hotplug_descriptor(0, 0, 0, 640, 480)],
+            privacy_blank_screen: false,
+        };
+        let (mut engine, refresh_state) = scripted_refresh_engine(initial.clone());
+        authenticate_passwordless_engine(&mut engine, 0xE091, vec![0]);
+        engine.d3d11_device = Some(std::ptr::null_mut());
+        let capture_handle = engine.capture_handle();
+        let media = Arc::clone(&engine.media);
+        let lifecycle = AudioLifecycle::spawn(Arc::clone(&media));
+        engine.set_audio_lifecycle(lifecycle.clone());
+        let engine = Arc::new(Mutex::new(engine));
+
+        // The first attempt enumerates the created output at a stale mode (so the requested
+        // outputs are not yet present and the retry loop continues); every later attempt fails.
+        let mut stale_virtual_100 = hotplug_virtual_descriptor(100, 640, 0, 640, 480);
+        stale_virtual_100.refresh_hz = 60;
+        stale_virtual_100.dpi_scale_percent = 100;
+        {
+            let mut state = refresh_state.lock();
+            state.default_topology = initial;
+            state.refreshes.push_back(ScriptedRefreshResult::Ok {
+                topology: DisplayTopology {
+                    displays: vec![
+                        hotplug_descriptor(0, 0, 0, 640, 480),
+                        stale_virtual_100,
+                    ],
+                    privacy_blank_screen: false,
+                },
+                complete: true,
+            });
+            for _ in 1..IDD_REFRESH_MAX_ATTEMPTS {
+                state.refreshes.push_back(ScriptedRefreshResult::Err(
+                    "injected late IDD topology enumeration failure".into(),
+                ));
+            }
+        }
+
+        let result = process_inbound_control_off_lock(
+            &engine,
+            &capture_handle,
+            &lifecycle,
+            AuthPeerSource::SharedOrUnknown,
+            deferred_create_message(1280, 720),
+        )
+        .await;
+        let error = result.expect_err(
+            "a failed final enumeration must take the refresh-failure path instead of committing the stale mid-retry snapshot",
+        );
+        let message = error.to_string();
+        assert!(
+            message.contains("host output 100 was absent after OS topology re-enumeration"),
+            "the failure revalidation must run without the stale snapshot: {message}"
+        );
+        {
+            let state = refresh_state.lock();
+            assert_eq!(
+                state.refresh_calls,
+                IDD_REFRESH_MAX_ATTEMPTS as usize,
+                "every refresh attempt must run"
+            );
+            assert!(
+                state.reconfigure_calls.is_empty(),
+                "the stale mid-retry snapshot must never reach capture rebinding: {:?}",
+                state.reconfigure_calls
+            );
+        }
+        {
+            let guard = engine.lock();
+            assert!(
+                guard.excluded_display_ids.contains(&100),
+                "the unreported create is reclaimed by the failure revalidation"
+            );
+            assert!(guard.owned_virtual_display_ids.contains(&100));
+            assert!(
+                guard.virtual_display.find_display(100).is_none(),
+                "the stale snapshot must not be committed into the controller topology"
+            );
+        }
+        lifecycle.abort();
+    }
+
+    #[tokio::test]
+    async fn e06_idd_final_binding_verification_fails_when_rebound_target_binding_disappears() {
+        let initial = DisplayTopology {
+            displays: vec![hotplug_descriptor(0, 0, 0, 640, 480)],
+            privacy_blank_screen: false,
+        };
+        let (mut engine, refresh_state) = scripted_refresh_engine(initial);
+        authenticate_passwordless_engine(&mut engine, 0xE092, vec![0]);
+        engine.d3d11_device = Some(std::ptr::null_mut());
+        let capture_handle = engine.capture_handle();
+        let media = Arc::clone(&engine.media);
+        let lifecycle = AudioLifecycle::spawn(Arc::clone(&media));
+        engine.set_audio_lifecycle(lifecycle.clone());
+        let engine = Arc::new(Mutex::new(engine));
+
+        let mut virtual_100 = hotplug_virtual_descriptor(100, 640, 0, 1280, 720);
+        virtual_100.refresh_hz = 60;
+        virtual_100.dpi_scale_percent = 100;
+        let generation = DisplayTopology {
+            displays: vec![hotplug_descriptor(0, 0, 0, 640, 480), virtual_100],
+            privacy_blank_screen: false,
+        };
+        {
+            let mut state = refresh_state.lock();
+            state.default_topology = generation.clone();
+            state.refreshes.push_back(ScriptedRefreshResult::Ok {
+                topology: generation.clone(),
+                complete: true,
+            });
+            state.refreshes.push_back(ScriptedRefreshResult::Ok {
+                topology: generation,
+                complete: true,
+            });
+            state.reconfigure_outcomes.insert(
+                100,
+                VecDeque::from([
+                    Ok(()),
+                    Err("injected binding loss after rebind".into()),
+                ]),
+            );
+        }
+
+        let result = process_inbound_control_off_lock(
+            &engine,
+            &capture_handle,
+            &lifecycle,
+            AuthPeerSource::SharedOrUnknown,
+            deferred_create_message(1280, 720),
+        )
+        .await;
+        let error = result.expect_err(
+            "a target whose binding disappeared after the batch rebind must fail final verification",
+        );
+        let message = error.to_string();
+        assert!(
+            message.contains("capture binding for display 100 disappeared after IDD rebinding"),
+            "{message}"
+        );
+        assert!(
+            message.contains("injected binding loss after rebind"),
+            "{message}"
+        );
+        {
+            let state = refresh_state.lock();
+            assert_eq!(
+                state.refresh_calls, 2,
+                "one refresh attempt plus one final read-back verification"
+            );
+            assert_eq!(
+                state.reconfigure_calls,
+                vec![100, 100],
+                "one batch rebind plus one final binding confirmation"
+            );
+        }
+        {
+            let guard = engine.lock();
+            assert!(guard.owned_virtual_display_ids.contains(&100));
+            assert!(
+                !guard.excluded_display_ids.contains(&100),
+                "a failed final verification must not fabricate removal evidence"
+            );
+        }
+        lifecycle.abort();
+    }
+
+    #[tokio::test]
+    async fn e06_idd_final_readback_generation_mismatch_does_not_commit() {
+        let initial = DisplayTopology {
+            displays: vec![hotplug_descriptor(0, 0, 0, 640, 480)],
+            privacy_blank_screen: false,
+        };
+        let (mut engine, refresh_state) = scripted_refresh_engine(initial);
+        authenticate_passwordless_engine(&mut engine, 0xE093, vec![0]);
+        engine.d3d11_device = Some(std::ptr::null_mut());
+        let capture_handle = engine.capture_handle();
+        let media = Arc::clone(&engine.media);
+        let lifecycle = AudioLifecycle::spawn(Arc::clone(&media));
+        engine.set_audio_lifecycle(lifecycle.clone());
+        let engine = Arc::new(Mutex::new(engine));
+
+        let mut virtual_100 = hotplug_virtual_descriptor(100, 640, 0, 1280, 720);
+        virtual_100.refresh_hz = 60;
+        virtual_100.dpi_scale_percent = 100;
+        let validated_generation = DisplayTopology {
+            displays: vec![hotplug_descriptor(0, 0, 0, 640, 480), virtual_100.clone()],
+            privacy_blank_screen: false,
+        };
+        let mut moved_virtual_100 = virtual_100;
+        moved_virtual_100.desktop_x = 960;
+        let readback_generation = DisplayTopology {
+            displays: vec![hotplug_descriptor(0, 0, 0, 640, 480), moved_virtual_100],
+            privacy_blank_screen: false,
+        };
+        {
+            let mut state = refresh_state.lock();
+            state.default_topology = validated_generation.clone();
+            state.refreshes.push_back(ScriptedRefreshResult::Ok {
+                topology: validated_generation,
+                complete: true,
+            });
+            state.refreshes.push_back(ScriptedRefreshResult::Ok {
+                topology: readback_generation,
+                complete: true,
+            });
+        }
+
+        let result = process_inbound_control_off_lock(
+            &engine,
+            &capture_handle,
+            &lifecycle,
+            AuthPeerSource::SharedOrUnknown,
+            deferred_create_message(1280, 720),
+        )
+        .await;
+        let error = result.expect_err(
+            "a final read-back that differs from the refreshed generation must not commit",
+        );
+        let message = error.to_string();
+        assert!(
+            message
+                .contains("OS display topology changed while validating the refreshed IDD generation"),
+            "{message}"
+        );
+        {
+            let state = refresh_state.lock();
+            assert_eq!(
+                state.refresh_calls, 2,
+                "one refresh attempt plus one final read-back verification"
+            );
+            assert_eq!(
+                state.reconfigure_calls,
+                vec![100],
+                "the generation mismatch must fail before any final binding confirmation"
+            );
+        }
+        {
+            let guard = engine.lock();
+            assert!(guard.owned_virtual_display_ids.contains(&100));
+            assert!(!guard.excluded_display_ids.contains(&100));
+        }
+        lifecycle.abort();
+    }
+
+    #[test]
+    fn e06_sync_idd_refresh_retry_late_enumeration_failure_does_not_commit_stale_snapshot() {
+        let initial = DisplayTopology {
+            displays: vec![hotplug_descriptor(0, 0, 0, 640, 480)],
+            privacy_blank_screen: false,
+        };
+        let mut controller = VirtualDisplayController::new(initial.clone()).with_dry_run(true);
+        let provisional = controller
+            .apply_command(VirtualDisplayCommand::CreateMonitor {
+                width: 1280,
+                height: 720,
+                refresh_hz: 60,
+                dpi_scale_percent: 100,
+                hdr: false,
+                for_seamless_sandbox: false,
+            })
+            .expect("synthetic owned monitor");
+        let mut stale_virtual_100 = hotplug_virtual_descriptor(100, 640, 0, 640, 480);
+        stale_virtual_100.refresh_hz = 60;
+        stale_virtual_100.dpi_scale_percent = 100;
+        let mut refreshes = VecDeque::new();
+        refreshes.push_back(ScriptedRefreshResult::Ok {
+            topology: DisplayTopology {
+                displays: vec![hotplug_descriptor(0, 0, 0, 640, 480), stale_virtual_100],
+                privacy_blank_screen: false,
+            },
+            complete: true,
+        });
+        for _ in 1..IDD_REFRESH_MAX_ATTEMPTS {
+            refreshes.push_back(ScriptedRefreshResult::Err(
+                "injected late IDD topology enumeration failure".into(),
+            ));
+        }
+        let state = Arc::new(Mutex::new(ScriptedRefreshState {
+            default_topology: initial,
+            refreshes,
+            refresh_calls: 0,
+            reconfigure_calls: Vec::new(),
+            reconfigure_outcomes: BTreeMap::new(),
+        }));
+        let mut capture = ScriptedRefreshCapture {
+            state: Arc::clone(&state),
+        };
+        let identities = controller.idd_os_identity_snapshot();
+        let error = refresh_provisional_idd_topology(
+            &mut controller,
+            &mut capture,
+            provisional,
+            &identities,
+        )
+        .err()
+        .expect("a failed final enumeration must not commit the stale snapshot");
+        match error {
+            IddRefreshError::ValidationFailed { error, evidence } => {
+                assert!(
+                    error
+                        .to_string()
+                        .contains("host output 100 was absent after OS topology re-enumeration"),
+                    "{error}"
+                );
+                assert!(evidence.complete_observed_display_ids.is_none());
+            }
+            IddRefreshError::RefreshFailed { detail, .. } => {
+                panic!("unexpected refresh failure: {detail}")
+            }
+        }
+        assert!(controller.find_display(100).is_none());
+        assert!(!controller.owns_display(100));
+        let state = state.lock();
+        assert_eq!(state.refresh_calls, IDD_REFRESH_MAX_ATTEMPTS as usize);
+        assert!(
+            state.reconfigure_calls.is_empty(),
+            "the stale snapshot must never reach capture rebinding: {:?}",
+            state.reconfigure_calls
+        );
+    }
+
+    #[test]
+    fn e06_resize_monitor_unknown_unowned_and_physical_targets_are_harmless() {
+        let initial = DisplayTopology {
+            displays: vec![
+                hotplug_descriptor(0, 0, 0, 640, 480),
+                hotplug_virtual_descriptor(5, 640, 0, 640, 480),
+            ],
+            privacy_blank_screen: false,
+        };
+        let (mut engine, refresh_state, _entered_rx, _release_tx) =
+            controlled_refresh_engine(initial.clone());
+        authenticate_passwordless_engine(&mut engine, 0xE08F, vec![0]);
+        {
+            let mut state = refresh_state.lock();
+            state.topology = initial;
+            state.complete = true;
+        }
+        engine.d3d11_device = Some(std::ptr::null_mut());
+
+        for target in [999_u32, 5] {
+            let actions = engine
+                .handle_control_message(ControlMessage::VirtualDisplay(
+                    VirtualDisplayCommand::ResizeMonitor {
+                        display_id: target,
+                        width: 800,
+                        height: 600,
+                        refresh_hz: 60,
+                        dpi_scale_percent: 100,
+                    },
+                ))
+                .unwrap_or_else(|err| {
+                    panic!("ResizeMonitor({target}) must be a harmless command-level failure: {err:?}")
+                });
+            assert!(actions.is_empty(), "ResizeMonitor({target}) has no side effects: {actions:?}");
+        }
+        let physical = engine
+            .handle_control_message(ControlMessage::VirtualDisplay(
+                VirtualDisplayCommand::ResizeMonitor {
+                    display_id: 0,
+                    width: 1280,
+                    height: 720,
+                    refresh_hz: 60,
+                    dpi_scale_percent: 100,
+                },
+            ))
+            .expect("physical ResizeMonitor keeps existing behavior");
+        assert!(!physical.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::CloseSession
+        )));
+        assert!(engine.excluded_display_ids.is_empty());
+        assert!(engine.owned_virtual_display_ids.is_empty());
+        assert!(engine.virtual_display.find_display(0).is_some());
+        assert!(engine.virtual_display.find_display(5).is_some());
+    }
+
+    #[tokio::test]
+    async fn e06_complete_os_snapshot_disappearance_tombstones_owned_idd() {
+        let initial = DisplayTopology {
+            displays: vec![hotplug_descriptor(0, 0, 0, 640, 480)],
+            privacy_blank_screen: false,
+        };
+        let (mut engine, refresh_state, _entered_rx, _release_tx) =
+            controlled_refresh_engine(initial);
+        authenticate_passwordless_engine(&mut engine, 0xE082, vec![0]);
+        engine
+            .handle_control_message(ControlMessage::VirtualDisplay(
+                VirtualDisplayCommand::CreateMonitor {
+                    width: 1280,
+                    height: 720,
+                    refresh_hz: 60,
+                    dpi_scale_percent: 100,
+                    hdr: false,
+                    for_seamless_sandbox: false,
+                },
+            ))
+            .expect("synthetic owned monitor");
+        assert!(engine.owned_virtual_display_ids.contains(&100));
+        {
+            let mut state = refresh_state.lock();
+            state.topology = DisplayTopology {
+                displays: vec![hotplug_descriptor(0, 0, 0, 640, 480)],
+                privacy_blank_screen: false,
+            };
+            state.complete = true;
+        }
+        engine.d3d11_device = Some(std::ptr::null_mut());
+        let capture_handle = engine.capture_handle();
+        let media = Arc::clone(&engine.media);
+        let lifecycle = AudioLifecycle::spawn(Arc::clone(&media));
+        engine.set_audio_lifecycle(lifecycle.clone());
+        let engine = Arc::new(Mutex::new(engine));
+
+        let actions = process_inbound_control_off_lock(
+            &engine,
+            &capture_handle,
+            &lifecycle,
+            AuthPeerSource::SharedOrUnknown,
+            ControlMessage::VirtualDisplay(VirtualDisplayCommand::MatchClientDisplays {
+                specs: vec![prismadesk_proto::ClientDisplaySpec {
+                    display_index: 0,
+                    width: 640,
+                    height: 480,
+                    refresh_hz: 120,
+                    dpi_scale_percent: 150,
+                }],
+                restore_on_disconnect: true,
+            }),
+        )
+        .await
+        .expect("match shrinks owned output with complete OS absence");
+        let topology = actions
+            .iter()
+            .find_map(|action| match action {
+                SessionOutboundAction::Control(ControlMessage::DisplayTopologyChanged(topology)) => {
+                    Some(topology)
+                }
+                _ => None,
+            })
+            .expect("topology broadcast");
+        assert!(
+            topology
+                .displays
+                .iter()
+                .all(|display| display.display_id != 100)
+        );
+        {
+            let guard = engine.lock();
+            assert!(
+                guard.excluded_display_ids.contains(&100),
+                "a complete OS snapshot without the owned output is removal evidence"
+            );
+            assert!(guard.owned_virtual_display_ids.contains(&100));
+            assert!(guard.virtual_display.find_display(100).is_none());
+        }
+        lifecycle.abort();
+    }
+
+    #[tokio::test]
+    async fn e06_incomplete_os_snapshot_absence_does_not_tombstone_owned_idd() {
+        let initial = DisplayTopology {
+            displays: vec![hotplug_descriptor(0, 0, 0, 640, 480)],
+            privacy_blank_screen: false,
+        };
+        let (mut engine, refresh_state, _entered_rx, _release_tx) =
+            controlled_refresh_engine(initial);
+        authenticate_passwordless_engine(&mut engine, 0xE083, vec![0]);
+        engine
+            .handle_control_message(ControlMessage::VirtualDisplay(
+                VirtualDisplayCommand::CreateMonitor {
+                    width: 1280,
+                    height: 720,
+                    refresh_hz: 60,
+                    dpi_scale_percent: 100,
+                    hdr: false,
+                    for_seamless_sandbox: false,
+                },
+            ))
+            .expect("synthetic owned monitor");
+        assert!(engine.owned_virtual_display_ids.contains(&100));
+        {
+            let mut state = refresh_state.lock();
+            state.topology = DisplayTopology {
+                displays: vec![hotplug_descriptor(0, 0, 0, 640, 480)],
+                privacy_blank_screen: false,
+            };
+            state.complete = false;
+        }
+        engine.d3d11_device = Some(std::ptr::null_mut());
+        let capture_handle = engine.capture_handle();
+        let media = Arc::clone(&engine.media);
+        let lifecycle = AudioLifecycle::spawn(Arc::clone(&media));
+        engine.set_audio_lifecycle(lifecycle.clone());
+        let engine = Arc::new(Mutex::new(engine));
+
+        let actions = process_inbound_control_off_lock(
+            &engine,
+            &capture_handle,
+            &lifecycle,
+            AuthPeerSource::SharedOrUnknown,
+            ControlMessage::VirtualDisplay(VirtualDisplayCommand::MatchClientDisplays {
+                specs: vec![prismadesk_proto::ClientDisplaySpec {
+                    display_index: 0,
+                    width: 640,
+                    height: 480,
+                    refresh_hz: 120,
+                    dpi_scale_percent: 150,
+                }],
+                restore_on_disconnect: true,
+            }),
+        )
+        .await
+        .expect("match shrinks owned output with incomplete OS absence");
+        assert!(actions.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::Control(ControlMessage::DisplayTopologyChanged(topology))
+                if topology
+                    .displays
+                    .iter()
+                    .all(|display| display.display_id != 100)
+        )));
+        {
+            let guard = engine.lock();
+            assert!(
+                !guard.excluded_display_ids.contains(&100),
+                "an incomplete OS snapshot must not tombstone an owned output"
+            );
+            assert!(guard.owned_virtual_display_ids.contains(&100));
+        }
+        lifecycle.abort();
+    }
+
+    #[test]
+    fn e06_remove_monitor_unknown_non_owned_physical_and_reclaimed_ids_are_idempotent() {
+        let initial = DisplayTopology {
+            displays: vec![
+                hotplug_descriptor(0, 0, 0, 640, 480),
+                hotplug_virtual_descriptor(5, 640, 0, 640, 480),
+            ],
+            privacy_blank_screen: false,
+        };
+        let (mut engine, refresh_state, _entered_rx, _release_tx) =
+            controlled_refresh_engine(initial);
+        authenticate_passwordless_engine(&mut engine, 0xE084, vec![0]);
+        engine.d3d11_device = Some(std::ptr::null_mut());
+
+        for target in [999_u32, 0, 5] {
+            let actions = engine
+                .handle_control_message(ControlMessage::VirtualDisplay(
+                    VirtualDisplayCommand::RemoveMonitor {
+                        display_id: target,
+                    },
+                ))
+                .unwrap_or_else(|err| {
+                    panic!("RemoveMonitor({target}) must be idempotent: {err:?}")
+                });
+            assert!(
+                actions.is_empty(),
+                "RemoveMonitor({target}) must have no side effects: {actions:?}"
+            );
+        }
+        let ping = engine
+            .handle_control_message(ControlMessage::Ping {
+                client_send_us: 0xE084,
+            })
+            .expect("ping after idempotent removes");
+        assert!(ping.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::Control(ControlMessage::Pong {
+                client_send_us: 0xE084,
+                ..
+            })
+        )));
+        assert!(
+            !ping
+                .iter()
+                .any(|action| matches!(action, SessionOutboundAction::CloseSession))
+        );
+        assert!(engine.excluded_display_ids.is_empty());
+        assert!(engine.owned_virtual_display_ids.is_empty());
+        assert!(engine.virtual_display.find_display(0).is_some());
+        assert!(engine.virtual_display.find_display(5).is_some());
+
+        // A create reclaimed by validation is tombstoned; removing that absent ID is still a
+        // no-op that preserves the tombstone.
+        refresh_state.lock().complete = true;
+        let reclaim = engine.handle_control_message(ControlMessage::VirtualDisplay(
+            VirtualDisplayCommand::CreateMonitor {
+                width: 1280,
+                height: 720,
+                refresh_hz: 60,
+                dpi_scale_percent: 100,
+                hdr: false,
+                for_seamless_sandbox: false,
+            },
+        ));
+        assert!(
+            reclaim.is_err(),
+            "created output absent from the OS must be reclaimed: {reclaim:?}"
+        );
+        assert!(engine.owned_virtual_display_ids.contains(&100));
+        assert!(engine.excluded_display_ids.contains(&100));
+        assert!(engine.virtual_display.find_display(100).is_none());
+        let remove_reclaimed = engine
+            .handle_control_message(ControlMessage::VirtualDisplay(
+                VirtualDisplayCommand::RemoveMonitor { display_id: 100 },
+            ))
+            .expect("RemoveMonitor of a reclaimed output must be idempotent");
+        assert!(remove_reclaimed.is_empty());
+        assert!(engine.excluded_display_ids.contains(&100));
+
+        // Invalid reconciliation geometry still fails its report instead of being swallowed.
+        let reconcile = engine
+            .handle_control_message(ControlMessage::VirtualDisplay(
+                VirtualDisplayCommand::ReconcileClientDisplays {
+                    request_id: 830,
+                    displays: vec![prismadesk_proto::ClientMonitorSpec {
+                        display_index: 0,
+                        desktop_x: 0,
+                        desktop_y: 0,
+                        width: 0,
+                        height: 0,
+                        refresh_hz: 60,
+                        dpi_scale_percent: 100,
+                        is_primary: true,
+                    }],
+                    restore_on_disconnect: true,
+                },
+            ))
+            .expect("invalid reconcile returns a failed report instead of aborting");
+        let report = reconcile
+            .iter()
+            .find_map(|action| match action {
+                SessionOutboundAction::Control(ControlMessage::DisplayMappingReport(report)) => {
+                    Some(report)
+                }
+                _ => None,
+            })
+            .expect("failed mapping report");
+        assert_eq!(report.request_id, 830);
+        assert_eq!(report.entries.len(), 1);
+        assert_eq!(report.entries[0].status, DisplayMappingStatus::Failed);
+        assert!(
+            !reconcile
+                .iter()
+                .any(|action| matches!(action, SessionOutboundAction::CloseSession))
+        );
+    }
+
+    #[tokio::test]
+    async fn e06_deferred_remove_monitor_unknown_id_does_not_close_session() {
+        let initial = DisplayTopology {
+            displays: vec![hotplug_descriptor(0, 0, 0, 640, 480)],
+            privacy_blank_screen: false,
+        };
+        let (mut engine, _refresh_state, _entered_rx, _release_tx) =
+            controlled_refresh_engine(initial);
+        authenticate_passwordless_engine(&mut engine, 0xE085, vec![0]);
+        engine.d3d11_device = Some(std::ptr::null_mut());
+        let capture_handle = engine.capture_handle();
+        let media = Arc::clone(&engine.media);
+        let lifecycle = AudioLifecycle::spawn(Arc::clone(&media));
+        engine.set_audio_lifecycle(lifecycle.clone());
+        let engine = Arc::new(Mutex::new(engine));
+        let peer = AuthPeerSource::SharedOrUnknown;
+        let held = capture_handle.lock();
+        let deferred = process_inbound_control_off_lock(
+            &engine,
+            &capture_handle,
+            &lifecycle,
+            peer,
+            ControlMessage::VirtualDisplay(VirtualDisplayCommand::RemoveMonitor {
+                display_id: 999,
+            }),
+        )
+        .await
+        .expect("defer remove while capture is held");
+        assert!(deferred.is_empty(), "{deferred:?}");
+        {
+            let guard = engine.lock();
+            assert_eq!(guard.deferred_control.len(), 1);
+        }
+        drop(held);
+        let actions = process_inbound_control_off_lock(
+            &engine,
+            &capture_handle,
+            &lifecycle,
+            peer,
+            ControlMessage::Ping {
+                client_send_us: 0xE085,
+            },
+        )
+        .await
+        .expect("drain idempotent remove and answer ping");
+        assert!(actions.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::Control(ControlMessage::Pong {
+                client_send_us: 0xE085,
+                ..
+            })
+        )));
+        assert!(
+            !actions
+                .iter()
+                .any(|action| matches!(action, SessionOutboundAction::CloseSession))
+        );
+        assert!(!actions.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::Control(ControlMessage::AuthResult {
+                accepted: false,
+                ..
+            })
+        )));
+        {
+            let guard = engine.lock();
+            assert!(guard.deferred_control.is_empty());
+            assert!(guard.is_authenticated());
+        }
+        lifecycle.abort();
+    }
+
+    #[tokio::test]
+    async fn e06_deferred_ordered_control_burst_does_not_fail_close() {
+        let initial = DisplayTopology {
+            displays: vec![hotplug_descriptor(0, 0, 0, 640, 480)],
+            privacy_blank_screen: false,
+        };
+        let (mut engine, _refresh_state, _entered_rx, _release_tx) =
+            controlled_refresh_engine(initial);
+        authenticate_passwordless_engine(&mut engine, 0xE086, vec![0]);
+        let track_cfg = {
+            let track_id = *engine.tracks.keys().next().expect("initial track");
+            let track = &engine.tracks[&track_id];
+            let config = track.encoder.config().clone();
+            VideoTrackConfig {
+                track_id,
+                target_id: track.display_id as u64,
+                codec: config.codec,
+                chroma: config.chroma,
+                bit_depth: config.bit_depth,
+                quality_mode: config.quality_mode,
+                width: config.width,
+                height: config.height,
+                target_fps: config.target_fps,
+                max_bitrate_kbps: config.max_bitrate_kbps,
+                intra_refresh: config.intra_refresh,
+            }
+        };
+        engine.d3d11_device = Some(std::ptr::null_mut());
+        let capture_handle = engine.capture_handle();
+        let media = Arc::clone(&engine.media);
+        let lifecycle = AudioLifecycle::spawn(Arc::clone(&media));
+        engine.set_audio_lifecycle(lifecycle.clone());
+        let engine = Arc::new(Mutex::new(engine));
+        let peer = AuthPeerSource::SharedOrUnknown;
+        let held = capture_handle.lock();
+        let deferred_idd = process_inbound_control_off_lock(
+            &engine,
+            &capture_handle,
+            &lifecycle,
+            peer,
+            ControlMessage::VirtualDisplay(VirtualDisplayCommand::CreateMonitor {
+                width: 1280,
+                height: 720,
+                refresh_hz: 60,
+                dpi_scale_percent: 100,
+                hdr: false,
+                for_seamless_sandbox: false,
+            }),
+        )
+        .await
+        .expect("defer IDD create");
+        assert!(deferred_idd.is_empty());
+        for index in 0..200_u32 {
+            let message = match index % 5 {
+                0 => ControlMessage::ConfigureVideoTrack({
+                    let mut config = track_cfg.clone();
+                    config.width = track_cfg.width + (index % 7) * 2;
+                    config.max_bitrate_kbps = track_cfg.max_bitrate_kbps + index;
+                    config
+                }),
+                1 => ControlMessage::AudioConfig {
+                    enabled: index % 2 == 0,
+                    codec: AudioCodec::PcmI16Lossless,
+                    sample_rate_hz: 48_000,
+                    channels: 2,
+                },
+                2 => ControlMessage::SwitchViewMode(SessionViewMode::FullDesktop {
+                    active_display_ids: vec![0],
+                }),
+                3 => ControlMessage::VideoFeedback(VideoFeedback::ClientCodecCapabilities {
+                    supports_hevc_444_hw: true,
+                    supports_av1_444_hw: false,
+                    supports_dual_nv12_shader: true,
+                    supports_hdr10: false,
+                    max_refresh_hz: 120,
+                }),
+                _ => ControlMessage::VideoFeedback(VideoFeedback::ClientCodecCapabilitiesV2 {
+                    supports_hevc_444_hw: true,
+                    supports_av1_444_hw: false,
+                    supports_dual_nv12_shader: true,
+                    supports_hdr10: false,
+                    max_refresh_hz: 120,
+                    supports_420: prismadesk_proto::Chroma420Caps {
+                        h264: true,
+                        hevc: false,
+                        av1: false,
+                    },
+                }),
+            };
+            let actions = process_inbound_control_off_lock(
+                &engine,
+                &capture_handle,
+                &lifecycle,
+                peer,
+                message,
+            )
+            .await
+            .expect("ordinary control message must queue without failing closed");
+            assert!(
+                actions.is_empty(),
+                "message {index} must be queued, got {actions:?}"
+            );
+            assert!(
+                !actions
+                    .iter()
+                    .any(|action| matches!(action, SessionOutboundAction::CloseSession))
+            );
+        }
+        {
+            let guard = engine.lock();
+            assert_eq!(
+                guard.deferred_control.len(),
+                6,
+                "200 coalescible messages plus one deferred IDD create must collapse to the key count"
+            );
+            assert_eq!(
+                guard
+                    .deferred_control
+                    .iter()
+                    .filter(|deferred| deferred.needs_capture)
+                    .count(),
+                1,
+                "only the deferred IDD create needs capture"
+            );
+            assert!(matches!(
+                guard
+                    .deferred_control
+                    .front()
+                    .map(|deferred| &deferred.message),
+                Some(ControlMessage::VirtualDisplay(
+                    VirtualDisplayCommand::CreateMonitor { .. }
+                ))
+            ));
+            let track_configs: Vec<_> = guard
+                .deferred_control
+                .iter()
+                .filter_map(|deferred| match &deferred.message {
+                    ControlMessage::ConfigureVideoTrack(config) => Some(config.clone()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                track_configs.len(),
+                1,
+                "same-track ConfigureVideoTrack must coalesce to one entry"
+            );
+            let last_track_index = 195_u32;
+            assert_eq!(
+                track_configs[0].width,
+                track_cfg.width + (last_track_index % 7) * 2,
+                "coalescing must keep the newest track configuration"
+            );
+            assert_eq!(
+                track_configs[0].max_bitrate_kbps,
+                track_cfg.max_bitrate_kbps + last_track_index
+            );
+            assert_eq!(
+                guard
+                    .deferred_control
+                    .iter()
+                    .filter(|deferred| matches!(
+                        deferred.message,
+                        ControlMessage::AudioConfig { .. }
+                    ))
+                    .count(),
+                1
+            );
+            assert_eq!(
+                guard
+                    .deferred_control
+                    .iter()
+                    .filter(|deferred| matches!(
+                        deferred.message,
+                        ControlMessage::SwitchViewMode(_)
+                    ))
+                    .count(),
+                1
+            );
+            assert_eq!(
+                guard
+                    .deferred_control
+                    .iter()
+                    .filter(|deferred| matches!(
+                        deferred.message,
+                        ControlMessage::VideoFeedback(
+                            VideoFeedback::ClientCodecCapabilities { .. }
+                        )
+                    ))
+                    .count(),
+                1
+            );
+            assert_eq!(
+                guard
+                    .deferred_control
+                    .iter()
+                    .filter(|deferred| matches!(
+                        deferred.message,
+                        ControlMessage::VideoFeedback(
+                            VideoFeedback::ClientCodecCapabilitiesV2 { .. }
+                        )
+                    ))
+                    .count(),
+                1
+            );
+            assert!(
+                guard
+                    .deferred_control
+                    .iter()
+                    .all(|deferred| deferred.auth_peer_source == peer),
+                "ordinary deferred entries keep the peer source observed at arrival"
+            );
+        }
+        drop(held);
+        lifecycle.abort();
+    }
+
+    fn deferred_create_message(width: u32, height: u32) -> ControlMessage {
+        ControlMessage::VirtualDisplay(VirtualDisplayCommand::CreateMonitor {
+            width,
+            height,
+            refresh_hz: 60,
+            dpi_scale_percent: 100,
+            hdr: false,
+            for_seamless_sandbox: false,
+        })
+    }
+
+    fn deferred_auth_message(device_id: &str, proof: [u8; 32]) -> ControlMessage {
+        ControlMessage::Authenticate {
+            device_id: device_id.into(),
+            password_proof_sha256: proof,
+            requested_mode: SessionViewMode::FullDesktop {
+                active_display_ids: vec![0],
+            },
+        }
+    }
+
+    #[test]
+    fn e06_single_deferred_queue_keeps_idd_ordinary_idd_order() {
+        let initial = DisplayTopology {
+            displays: vec![hotplug_descriptor(0, 0, 0, 640, 480)],
+            privacy_blank_screen: false,
+        };
+        let (mut engine, _) = mutable_topology_engine(initial);
+        authenticate_passwordless_engine(&mut engine, 0xE06F, vec![0]);
+        engine.d3d11_device = Some(std::ptr::null_mut());
+        let capture_handle = engine.capture_handle();
+        let held = capture_handle.lock();
+
+        // A = IDD create, B = ordinary Authenticate, C = IDD create. With capture busy the
+        // single queue must keep A, B, C in arrival order and block all behind A.
+        assert!(
+            engine
+                .handle_control_message(deferred_create_message(1280, 720))
+                .expect("defer A")
+                .is_empty()
+        );
+        assert!(
+            engine
+                .handle_control_message(deferred_auth_message("order-b", [1; 32]))
+                .expect("defer B")
+                .is_empty()
+        );
+        assert!(
+            engine
+                .handle_control_message(deferred_create_message(1024, 768))
+                .expect("defer C")
+                .is_empty()
+        );
+        {
+            let messages: Vec<_> = engine
+                .deferred_control
+                .iter()
+                .map(|deferred| deferred.message.clone())
+                .collect();
+            assert_eq!(messages.len(), 3);
+            assert!(matches!(
+                messages[0],
+                ControlMessage::VirtualDisplay(VirtualDisplayCommand::CreateMonitor { .. })
+            ));
+            assert!(matches!(messages[1], ControlMessage::Authenticate { .. }));
+            assert!(matches!(
+                messages[2],
+                ControlMessage::VirtualDisplay(VirtualDisplayCommand::CreateMonitor { .. })
+            ));
+            assert_eq!(
+                engine
+                    .deferred_control
+                    .iter()
+                    .map(|deferred| deferred.needs_capture)
+                    .collect::<Vec<_>>(),
+                vec![true, false, true]
+            );
+        }
+
+        // While capture stays busy the head stays in place: neither B nor C may run.
+        let ping_while_busy = engine
+            .handle_control_message(ControlMessage::Ping {
+                client_send_us: 0xE06F_01,
+            })
+            .expect("ping while capture busy");
+        assert!(ping_while_busy.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::Control(ControlMessage::Pong {
+                client_send_us: 0xE06F_01,
+                ..
+            })
+        )));
+        assert!(!ping_while_busy.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::Control(
+                ControlMessage::DisplayTopologyChanged(_) | ControlMessage::AuthResult { .. }
+            )
+        )));
+        assert_eq!(engine.deferred_control.len(), 3);
+
+        drop(held);
+        engine.d3d11_device = None;
+        let actions = engine
+            .handle_control_message(ControlMessage::Ping {
+                client_send_us: 0xE06F_02,
+            })
+            .expect("drain A B C in arrival order");
+        let messages: Vec<ControlMessage> = actions
+            .iter()
+            .filter_map(|action| match action {
+                SessionOutboundAction::Control(message) => Some(message.clone()),
+                _ => None,
+            })
+            .collect();
+        let topo_a = messages
+            .iter()
+            .position(|message| {
+                matches!(
+                    message,
+                    ControlMessage::DisplayTopologyChanged(topology)
+                        if topology.displays.iter().any(|d| d.display_id == 100)
+                            && topology.displays.iter().all(|d| d.display_id != 101)
+                )
+            })
+            .expect("A topology before C");
+        let auth_b = messages
+            .iter()
+            .position(|message| {
+                matches!(
+                    message,
+                    ControlMessage::AuthResult {
+                        accepted: true,
+                        topology: Some(topology),
+                        ..
+                    } if topology.displays.iter().any(|d| d.display_id == 100)
+                        && topology.displays.iter().all(|d| d.display_id != 101)
+                )
+            })
+            .expect("B executes after A and before C");
+        let topo_c = messages
+            .iter()
+            .position(|message| {
+                matches!(
+                    message,
+                    ControlMessage::DisplayTopologyChanged(topology)
+                        if topology.displays.iter().any(|d| d.display_id == 101)
+                )
+            })
+            .expect("C topology after A and B");
+        assert!(
+            topo_a < auth_b && auth_b < topo_c,
+            "expected A(100) then B then C(101): {actions:?}"
+        );
+        assert!(engine.deferred_control.is_empty());
+    }
+
+    #[test]
+    fn e06_single_deferred_queue_keeps_mixed_id_ordinary_order() {
+        let initial = DisplayTopology {
+            displays: vec![hotplug_descriptor(0, 0, 0, 640, 480)],
+            privacy_blank_screen: false,
+        };
+        let (mut engine, _) = mutable_topology_engine(initial);
+        authenticate_passwordless_engine(&mut engine, 0xE070, vec![0]);
+        engine.d3d11_device = Some(std::ptr::null_mut());
+        let capture_handle = engine.capture_handle();
+        let held = capture_handle.lock();
+        for message in [
+            deferred_create_message(1280, 720),
+            deferred_auth_message("mixed-b", [2; 32]),
+            deferred_create_message(1024, 768),
+            deferred_auth_message("mixed-d", [3; 32]),
+        ] {
+            let actions = engine
+                .handle_control_message(message)
+                .expect("defer mixed queue entry");
+            assert!(actions.is_empty(), "mixed entry must queue: {actions:?}");
+        }
+        assert_eq!(
+            engine
+                .deferred_control
+                .iter()
+                .map(|deferred| deferred.needs_capture)
+                .collect::<Vec<_>>(),
+            vec![true, false, true, false]
+        );
+        drop(held);
+        engine.d3d11_device = None;
+        let actions = engine
+            .handle_control_message(ControlMessage::Ping {
+                client_send_us: 0xE070,
+            })
+            .expect("drain mixed queue in arrival order");
+        let messages: Vec<ControlMessage> = actions
+            .iter()
+            .filter_map(|action| match action {
+                SessionOutboundAction::Control(message) => Some(message.clone()),
+                _ => None,
+            })
+            .collect();
+        let topo_a = messages
+            .iter()
+            .position(|message| {
+                matches!(
+                    message,
+                    ControlMessage::DisplayTopologyChanged(topology)
+                        if topology.displays.iter().any(|d| d.display_id == 100)
+                            && topology.displays.iter().all(|d| d.display_id != 101)
+                )
+            })
+            .expect("first IDD topology");
+        let auth_b = messages
+            .iter()
+            .position(|message| {
+                matches!(
+                    message,
+                    ControlMessage::AuthResult {
+                        accepted: true,
+                        topology: Some(topology),
+                        ..
+                    } if topology.displays.iter().any(|d| d.display_id == 100)
+                        && topology.displays.iter().all(|d| d.display_id != 101)
+                )
+            })
+            .expect("first ordinary AuthResult");
+        let topo_c = messages
+            .iter()
+            .position(|message| {
+                matches!(
+                    message,
+                    ControlMessage::DisplayTopologyChanged(topology)
+                        if topology.displays.iter().any(|d| d.display_id == 101)
+                )
+            })
+            .expect("second IDD topology");
+        let auth_d = messages
+            .iter()
+            .position(|message| {
+                matches!(
+                    message,
+                    ControlMessage::AuthResult {
+                        accepted: true,
+                        topology: Some(topology),
+                        ..
+                    } if topology.displays.iter().any(|d| d.display_id == 101)
+                )
+            })
+            .expect("second ordinary AuthResult");
+        assert!(
+            topo_a < auth_b && auth_b < topo_c && topo_c < auth_d,
+            "expected IDD, ordinary, IDD, ordinary order: {actions:?}"
+        );
+        assert!(engine.deferred_control.is_empty());
+    }
+
+    #[test]
+    fn e06_deferred_authenticate_limit_fails_closed_at_fifth() {
+        let initial = DisplayTopology {
+            displays: vec![hotplug_descriptor(0, 0, 0, 640, 480)],
+            privacy_blank_screen: false,
+        };
+        let (mut engine, _) = mutable_topology_engine(initial);
+        authenticate_passwordless_engine(&mut engine, 0xE071, vec![0]);
+        engine.d3d11_device = Some(std::ptr::null_mut());
+        let capture_handle = engine.capture_handle();
+        let held = capture_handle.lock();
+        assert!(
+            engine
+                .handle_control_message(deferred_create_message(1280, 720))
+                .expect("defer IDD head")
+                .is_empty()
+        );
+        for index in 0..MAX_DEFERRED_AUTHENTICATE_COMMANDS {
+            let actions = engine
+                .handle_control_message(deferred_auth_message(
+                    &format!("auth-limit-{index}"),
+                    [index as u8; 32],
+                ))
+                .expect("Authenticate within bounded queue");
+            assert!(actions.is_empty(), "Authenticate {index} must queue");
+        }
+        {
+            let guard = &engine;
+            assert_eq!(guard.deferred_control.len(), 1 + MAX_DEFERRED_AUTHENTICATE_COMMANDS);
+            assert_eq!(
+                guard
+                    .deferred_control
+                    .iter()
+                    .filter(|deferred| matches!(deferred.message, ControlMessage::Authenticate { .. }))
+                    .count(),
+                MAX_DEFERRED_AUTHENTICATE_COMMANDS
+            );
+        }
+        let overflow = engine
+            .handle_control_message(deferred_auth_message("auth-limit-overflow", [9; 32]))
+            .expect("overflow still returns outbound actions");
+        assert!(
+            overflow.iter().any(|action| matches!(
+                action,
+                SessionOutboundAction::Control(ControlMessage::AuthResult {
+                    accepted: false,
+                    reason,
+                    ..
+                }) if reason.contains("too many Authenticate commands deferred")
+            )),
+            "fifth deferred Authenticate must fail closed explicitly: {overflow:?}"
+        );
+        assert!(overflow
+            .iter()
+            .any(|action| matches!(action, SessionOutboundAction::CloseSession)));
+        assert_eq!(
+            engine.deferred_control.len(),
+            1 + MAX_DEFERRED_AUTHENTICATE_COMMANDS,
+            "overflowing Authenticate must not be enqueued"
+        );
+        drop(held);
+    }
+
+    #[tokio::test]
+    async fn e06_deferred_idd_queue_cap_still_fails_closed_at_eight() {
+        let initial = DisplayTopology {
+            displays: vec![hotplug_descriptor(0, 0, 0, 640, 480)],
+            privacy_blank_screen: false,
+        };
+        let (mut engine, _refresh_state, _entered_rx, _release_tx) =
+            controlled_refresh_engine(initial);
+        authenticate_passwordless_engine(&mut engine, 0xE087, vec![0]);
+        engine.d3d11_device = Some(std::ptr::null_mut());
+        let capture_handle = engine.capture_handle();
+        let media = Arc::clone(&engine.media);
+        let lifecycle = AudioLifecycle::spawn(Arc::clone(&media));
+        engine.set_audio_lifecycle(lifecycle.clone());
+        let engine = Arc::new(Mutex::new(engine));
+        let peer = AuthPeerSource::SharedOrUnknown;
+        let held = capture_handle.lock();
+        let create = || {
+            ControlMessage::VirtualDisplay(VirtualDisplayCommand::CreateMonitor {
+                width: 1280,
+                height: 720,
+                refresh_hz: 60,
+                dpi_scale_percent: 100,
+                hdr: false,
+                for_seamless_sandbox: false,
+            })
+        };
+        let first = process_inbound_control_off_lock(
+            &engine,
+            &capture_handle,
+            &lifecycle,
+            peer,
+            create(),
+        )
+        .await
+        .expect("first IDD command deferred");
+        assert!(first.is_empty());
+        // Ordinary order-sensitive traffic occupies the unbounded queue and must not consume
+        // the bounded IDD queue budget.
+        for _ in 0..3 {
+            let actions = process_inbound_control_off_lock(
+                &engine,
+                &capture_handle,
+                &lifecycle,
+                peer,
+                ControlMessage::AudioConfig {
+                    enabled: false,
+                    codec: AudioCodec::PcmI16Lossless,
+                    sample_rate_hz: 48_000,
+                    channels: 2,
+                },
+            )
+            .await
+            .expect("ordinary deferred");
+            assert!(actions.is_empty());
+        }
+        for index in 1..8 {
+            let actions = process_inbound_control_off_lock(
+                &engine,
+                &capture_handle,
+                &lifecycle,
+                peer,
+                create(),
+            )
+            .await
+            .expect("IDD command within bounded queue");
+            assert!(
+                actions.is_empty(),
+                "IDD command {index} must queue without closing: {actions:?}"
+            );
+        }
+        {
+            let guard = engine.lock();
+            assert_eq!(
+                guard
+                    .deferred_control
+                    .iter()
+                    .filter(|deferred| deferred.needs_capture)
+                    .count(),
+                MAX_DEFERRED_IDD_COMMANDS
+            );
+            assert_eq!(
+                guard.deferred_control.len(),
+                MAX_DEFERRED_IDD_COMMANDS + 1,
+                "three AudioConfig messages coalesce into one ordinary entry"
+            );
+        }
+        let overflow = process_inbound_control_off_lock(
+            &engine,
+            &capture_handle,
+            &lifecycle,
+            peer,
+            create(),
+        )
+        .await
+        .expect("overflow still returns actions");
+        assert!(
+            overflow.iter().any(|action| matches!(
+                action,
+                SessionOutboundAction::Control(ControlMessage::AuthResult {
+                    accepted: false,
+                    reason,
+                    ..
+                }) if reason.contains("too many IDD commands deferred")
+            )),
+            "9th IDD command must fail closed: {overflow:?}"
+        );
+        assert!(overflow.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::CloseSession
+        )));
+        {
+            let guard = engine.lock();
+            assert_eq!(
+                guard
+                    .deferred_control
+                    .iter()
+                    .filter(|deferred| deferred.needs_capture)
+                    .count(),
+                MAX_DEFERRED_IDD_COMMANDS
+            );
+            assert_eq!(
+                guard.deferred_control.len(),
+                MAX_DEFERRED_IDD_COMMANDS + 1,
+                "ordinary entry stays intact when the IDD budget overflows"
+            );
+            assert!(matches!(
+                guard
+                    .deferred_control
+                    .get(1)
+                    .map(|deferred| &deferred.message),
+                Some(ControlMessage::AudioConfig { .. })
+            ));
+        }
+        drop(held);
+        lifecycle.abort();
+    }
+
+    #[tokio::test]
+    async fn e06_idd_validation_busy_keeps_owned_output_and_capture_failure_quarantines_track() {
+        let initial = DisplayTopology {
+            displays: vec![hotplug_descriptor(0, 0, 0, 640, 480)],
+            privacy_blank_screen: false,
+        };
+        let (mut engine, refresh_state, _entered_rx, _release_tx) =
+            controlled_refresh_engine(initial);
+        authenticate_passwordless_engine(&mut engine, 0xE088, vec![0]);
+        engine.d3d11_device = Some(std::ptr::null_mut());
+        engine.seamless = SeamlessAppController::new().with_dry_run(true);
+        let capture_handle = engine.capture_handle();
+        let media = Arc::clone(&engine.media);
+        let lifecycle = AudioLifecycle::spawn(Arc::clone(&media));
+        engine.set_audio_lifecycle(lifecycle.clone());
+        let engine = Arc::new(Mutex::new(engine));
+
+        let pending = {
+            let mut guard = engine.lock();
+            match guard
+                .apply_control_message_step(
+                    ControlMessage::SeamlessCommand(SeamlessClientCommand::LaunchApp {
+                        app_id: "validation-busy-sandbox".into(),
+                        override_path: Some("C:/prismadesk-nonexistent/missing-app.exe".into()),
+                        args: Vec::new(),
+                        initial_viewport: None,
+                        use_virtual_display_sandbox: true,
+                        isolate_process_audio: false,
+                    }),
+                    Instant::now(),
+                )
+                .expect("prepare pending sandbox launch")
+            {
+                ControlStep::PendingIdd(pending) => pending,
+                ControlStep::Done(actions) => {
+                    panic!("expected pending IDD sandbox launch, got {actions:?}")
+                }
+            }
+        };
+        let sandbox_display = pending
+            .provisional
+            .displays
+            .iter()
+            .find(|display| display.display_id == 100)
+            .cloned()
+            .expect("provisional sandbox display");
+        assert!(sandbox_display.is_virtual_idd && sandbox_display.is_seamless_sandbox);
+        let actual = DisplayTopology {
+            displays: vec![
+                hotplug_descriptor(0, 0, 0, 640, 480),
+                sandbox_display,
+            ],
+            privacy_blank_screen: false,
+        };
+        {
+            let mut state = refresh_state.lock();
+            state.topology = actual.clone();
+            state.complete = true;
+        }
+
+        let held = capture_handle.lock();
+        let started = Instant::now();
+        let actions = finish_pending_idd_refreshed_off_lock(
+            &engine,
+            &pending.context,
+            &pending.controller,
+            &pending.provisional,
+            actual,
+            true,
+            &pending.identities,
+            pending.prelude_actions,
+        )
+        .await
+        .expect("validation busy finishes without error");
+        assert!(
+            started.elapsed()
+                >= IDD_VALIDATION_RETRY_SLEEP * (IDD_VALIDATION_MAX_ATTEMPTS - 1),
+            "validation must exhaust the bounded busy-capture retries: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            started.elapsed() < IDD_REFRESH_WORST_CASE + Duration::from_secs(1),
+            "validation failure path must stay bounded: {:?}",
+            started.elapsed()
+        );
+        drop(held);
+        assert!(
+            actions.iter().any(|action| matches!(
+                action,
+                SessionOutboundAction::Control(ControlMessage::SeamlessEvent(
+                    SeamlessWindowEvent::AppLaunchSucceeded {
+                        app_id,
+                        sandbox_display_id: None,
+                        ..
+                    }
+                )) if app_id == "validation-busy-sandbox"
+            )),
+            "client must not receive the unconfirmed sandbox ID: {actions:?}"
+        );
+        {
+            let guard = engine.lock();
+            assert!(guard.owned_virtual_display_ids.contains(&100));
+            assert!(
+                !guard.excluded_display_ids.contains(&100),
+                "busy validation must not fabricate removal evidence"
+            );
+            assert!(guard.virtual_display.find_display(100).is_some());
+        }
+
+        // Track creation is allowed in synthetic mode so the retained output is visible to
+        // media; its capture failures are isolated by the per-track failure budget.
+        engine.lock().d3d11_device = None;
+        refresh_state.lock().capture_error_display = Some(100);
+        let switch_actions = engine
+            .lock()
+            .handle_control_message(ControlMessage::SwitchViewMode(
+                SessionViewMode::FullDesktop {
+                    active_display_ids: vec![0, 100],
+                },
+            ))
+            .expect("switch to retained sandbox display");
+        assert!(
+            switch_actions.iter().any(|action| matches!(
+                action,
+                SessionOutboundAction::Control(ControlMessage::ConfigureVideoTrack(config))
+                    if config.target_id == 100
+            )),
+            "retained output must be announced as a track: {switch_actions:?}"
+        );
+        let track_100 = {
+            let guard = engine.lock();
+            guard
+                .tracks
+                .iter()
+                .find_map(|(id, track)| (track.display_id == 100).then_some(*id))
+                .expect("track for retained display 100")
+        };
+        for _ in 0..MAX_MEDIA_FAILURES {
+            engine
+                .lock()
+                .capture_and_encode_video_only()
+                .expect("healthy display 0 keeps the media tick alive");
+        }
+        {
+            let mut guard = engine.lock();
+            let track = &guard.tracks[&track_100];
+            assert!(track.health.quarantined);
+            assert!(!track.health.terminal);
+            assert!(!guard.excluded_display_ids.contains(&100));
+            assert!(guard.owned_virtual_display_ids.contains(&100));
+            assert!(guard.virtual_display.find_display(100).is_some());
+            let pending_configs = guard.take_pending_track_configs();
+            assert!(
+                pending_configs.iter().any(|message| matches!(
+                    message,
+                    ControlMessage::RemoveVideoTrack { track_id } if *track_id == track_100
+                )),
+                "quarantined track must be removed from the client layout: {pending_configs:?}"
+            );
+        }
+        lifecycle.abort();
+    }
+
+    #[tokio::test]
+    async fn e06_idd_refresh_failure_keeps_owned_reconcile_output_and_capture_failure_quarantines_track() {
+        let initial = DisplayTopology {
+            displays: vec![hotplug_descriptor(0, 0, 0, 640, 480)],
+            privacy_blank_screen: false,
+        };
+        let (mut engine, refresh_state, _entered_rx, _release_tx) =
+            controlled_refresh_engine(initial);
+        authenticate_passwordless_engine(&mut engine, 0xE089, vec![0]);
+        engine.d3d11_device = Some(std::ptr::null_mut());
+        refresh_state.lock().fail = true;
+        let capture_handle = engine.capture_handle();
+        let media = Arc::clone(&engine.media);
+        let lifecycle = AudioLifecycle::spawn(Arc::clone(&media));
+        engine.set_audio_lifecycle(lifecycle.clone());
+        let engine = Arc::new(Mutex::new(engine));
+        let started = Instant::now();
+        let actions = process_inbound_control_off_lock(
+            &engine,
+            &capture_handle,
+            &lifecycle,
+            AuthPeerSource::SharedOrUnknown,
+            ControlMessage::VirtualDisplay(VirtualDisplayCommand::ReconcileClientDisplays {
+                request_id: 880,
+                displays: vec![
+                    prismadesk_proto::ClientMonitorSpec {
+                        display_index: 0,
+                        desktop_x: 0,
+                        desktop_y: 0,
+                        width: 640,
+                        height: 480,
+                        refresh_hz: 120,
+                        dpi_scale_percent: 150,
+                        is_primary: true,
+                    },
+                    prismadesk_proto::ClientMonitorSpec {
+                        display_index: 1,
+                        desktop_x: 640,
+                        desktop_y: 0,
+                        width: 1280,
+                        height: 720,
+                        refresh_hz: 120,
+                        dpi_scale_percent: 150,
+                        is_primary: false,
+                    },
+                ],
+                restore_on_disconnect: true,
+            }),
+        )
+        .await
+        .expect("reconcile failure returns a report instead of aborting");
+        assert!(
+            started.elapsed() >= IDD_REFRESH_RETRY_SLEEP * (IDD_REFRESH_MAX_ATTEMPTS - 1),
+            "all bounded refresh retries must run: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            started.elapsed() < IDD_REFRESH_WORST_CASE + Duration::from_secs(2),
+            "refresh failure path must stay bounded: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            refresh_state.lock().refresh_calls,
+            IDD_REFRESH_MAX_ATTEMPTS as usize,
+            "reconcile must retry the failed refresh exactly the bounded count"
+        );
+        let report = actions
+            .iter()
+            .find_map(|action| match action {
+                SessionOutboundAction::Control(ControlMessage::DisplayMappingReport(report)) => {
+                    Some(report.clone())
+                }
+                _ => None,
+            })
+            .expect("failed mapping report");
+        assert_eq!(report.request_id, 880);
+        assert_eq!(report.entries.len(), 2);
+        assert!(report
+            .entries
+            .iter()
+            .all(|entry| entry.status == DisplayMappingStatus::Failed));
+        {
+            let guard = engine.lock();
+            assert!(guard.owned_virtual_display_ids.contains(&100));
+            assert!(
+                !guard.excluded_display_ids.contains(&100),
+                "a failed refresh must not tombstone an owned reconciliation output"
+            );
+            assert!(guard.virtual_display.find_display(100).is_some());
+        }
+
+        // Let the retained output back a synthetic track; its capture failures are isolated by
+        // the per-track budget instead of tombstoning the display.
+        {
+            let mut guard = engine.lock();
+            guard.d3d11_device = None;
+            guard.mapped_display_ids = None;
+        }
+        refresh_state.lock().capture_error_display = Some(100);
+        let switch_actions = engine
+            .lock()
+            .handle_control_message(ControlMessage::SwitchViewMode(
+                SessionViewMode::FullDesktop {
+                    active_display_ids: vec![0, 100],
+                },
+            ))
+            .expect("switch to retained reconcile output");
+        assert!(
+            switch_actions.iter().any(|action| matches!(
+                action,
+                SessionOutboundAction::Control(ControlMessage::ConfigureVideoTrack(config))
+                    if config.target_id == 100
+            )),
+            "retained reconciliation output must be announced as a track: {switch_actions:?}"
+        );
+        let track_100 = {
+            let guard = engine.lock();
+            guard
+                .tracks
+                .iter()
+                .find_map(|(id, track)| (track.display_id == 100).then_some(*id))
+                .expect("track for retained reconcile display 100")
+        };
+        for _ in 0..MAX_MEDIA_FAILURES {
+            engine
+                .lock()
+                .capture_and_encode_video_only()
+                .expect("healthy display 0 keeps the media tick alive");
+        }
+        {
+            let mut guard = engine.lock();
+            let track = &guard.tracks[&track_100];
+            assert!(track.health.quarantined);
+            assert!(!track.health.terminal);
+            assert!(!guard.excluded_display_ids.contains(&100));
+            assert!(guard.owned_virtual_display_ids.contains(&100));
+            assert!(guard.virtual_display.find_display(100).is_some());
+            let pending_configs = guard.take_pending_track_configs();
+            assert!(
+                pending_configs.iter().any(|message| matches!(
+                    message,
+                    ControlMessage::RemoveVideoTrack { track_id } if *track_id == track_100
+                )),
+                "quarantined track must be removed from the client layout: {pending_configs:?}"
+            );
+        }
+        lifecycle.abort();
+    }
+
+    #[tokio::test]
+    async fn e06_deferred_authenticate_preserves_peer_source_across_intervening_traffic() {
+        let initial = DisplayTopology {
+            displays: vec![hotplug_descriptor(0, 0, 0, 640, 480)],
+            privacy_blank_screen: false,
+        };
+        let (mut engine, refresh_state, _entered_rx, _release_tx) =
+            controlled_refresh_engine(initial);
+        let session_id = 0xE08A;
+        let throttle = Arc::new(Mutex::new(AuthThrottle::new()));
+        engine.config.access_password = Some("vault-pw".into());
+        engine.password_verified = false;
+        engine.initial_mode_accepted = false;
+        engine.session_auth_failures = 0;
+        engine.auth_throttle = Arc::clone(&throttle);
+        engine.set_session_id(session_id);
+        engine.set_auth_peer_source(direct_ip(5));
+        let proof = compute_salted_password_proof_sha256("vault-pw", session_id);
+        let auth = engine
+            .handle_control_message_at(auth_message("source-client", proof), Instant::now())
+            .expect("initial authentication");
+        assert!(auth.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::Control(ControlMessage::AuthResult { accepted: true, .. })
+        )));
+        // Lock the second peer source in the shared throttle so a replayed Authenticate from it
+        // must be rejected with AUTH_LOCKED_REASON.
+        {
+            let mut throttle = throttle.lock();
+            let now = Instant::now();
+            for _ in 0..AUTH_FAILURE_THRESHOLD {
+                throttle.record_failure(direct_ip(9), now);
+            }
+            assert!(throttle.gate_remaining(direct_ip(9), now).is_some());
+            assert!(
+                throttle.gate_remaining(direct_ip(42), now).is_none(),
+                "other direct sources must stay outside the source backoff"
+            );
+        }
+        engine.d3d11_device = Some(std::ptr::null_mut());
+        let capture_handle = engine.capture_handle();
+        let media = Arc::clone(&engine.media);
+        let lifecycle = AudioLifecycle::spawn(Arc::clone(&media));
+        engine.set_audio_lifecycle(lifecycle.clone());
+        let engine = Arc::new(Mutex::new(engine));
+        let held = capture_handle.lock();
+
+        let deferred_create = process_inbound_control_off_lock(
+            &engine,
+            &capture_handle,
+            &lifecycle,
+            AuthPeerSource::SharedOrUnknown,
+            ControlMessage::VirtualDisplay(VirtualDisplayCommand::CreateMonitor {
+                width: 1280,
+                height: 720,
+                refresh_hz: 60,
+                dpi_scale_percent: 100,
+                hdr: false,
+                for_seamless_sandbox: false,
+            }),
+        )
+        .await
+        .expect("defer create");
+        assert!(deferred_create.is_empty());
+
+        let queued_auth = process_inbound_control_off_lock(
+            &engine,
+            &capture_handle,
+            &lifecycle,
+            direct_ip(9),
+            ControlMessage::Authenticate {
+                device_id: "source-reauth".into(),
+                password_proof_sha256: proof,
+                requested_mode: SessionViewMode::FullDesktop {
+                    active_display_ids: vec![0],
+                },
+            },
+        )
+        .await
+        .expect("defer authenticate with its peer source");
+        assert!(queued_auth.is_empty());
+        {
+            let guard = engine.lock();
+            assert_eq!(guard.deferred_control.len(), 2);
+            assert!(matches!(
+                guard
+                    .deferred_control
+                    .front()
+                    .map(|deferred| &deferred.message),
+                Some(ControlMessage::VirtualDisplay(
+                    VirtualDisplayCommand::CreateMonitor { .. }
+                ))
+            ));
+            assert_eq!(
+                guard
+                    .deferred_control
+                    .back()
+                    .expect("queued auth")
+                    .auth_peer_source,
+                direct_ip(9)
+            );
+        }
+
+        // Intervening non-auth traffic from other sources must not overwrite the engine's
+        // current source or the queued Authenticate's captured source.
+        for (peer, send_us) in [
+            (direct_ip(42), 0xE08A_01_u64),
+            (AuthPeerSource::SharedOrUnknown, 0xE08A_02_u64),
+        ] {
+            let ping = process_inbound_control_off_lock(
+                &engine,
+                &capture_handle,
+                &lifecycle,
+                peer,
+                ControlMessage::Ping {
+                    client_send_us: send_us,
+                },
+            )
+            .await
+            .expect("ping while capture is busy");
+            assert!(ping.iter().any(|action| matches!(
+                action,
+                SessionOutboundAction::Control(ControlMessage::Pong { client_send_us, .. })
+                    if *client_send_us == send_us
+            )));
+            assert!(
+                !ping
+                    .iter()
+                    .any(|action| matches!(action, SessionOutboundAction::CloseSession))
+            );
+            assert_eq!(engine.lock().auth_peer_source, direct_ip(5));
+        }
+
+        let mut virtual_100 = hotplug_virtual_descriptor(100, 640, 0, 1280, 720);
+        virtual_100.refresh_hz = 60;
+        virtual_100.dpi_scale_percent = 100;
+        {
+            let mut state = refresh_state.lock();
+            state.topology = DisplayTopology {
+                displays: vec![
+                    hotplug_descriptor(0, 0, 0, 640, 480),
+                    virtual_100,
+                ],
+                privacy_blank_screen: false,
+            };
+            state.complete = true;
+        }
+        drop(held);
+        let drain_actions = process_inbound_control_off_lock(
+            &engine,
+            &capture_handle,
+            &lifecycle,
+            direct_ip(88),
+            ControlMessage::Ping {
+                client_send_us: 0xE08A_03,
+            },
+        )
+        .await
+        .expect("drain queued create and deferred authenticate");
+        let topology_index = drain_actions
+            .iter()
+            .position(|action| {
+                matches!(
+                    action,
+                    SessionOutboundAction::Control(ControlMessage::DisplayTopologyChanged(topology))
+                        if topology
+                            .displays
+                            .iter()
+                            .any(|display| display.display_id == 100)
+                )
+            })
+            .expect("deferred create must advertise topology first");
+        let auth_reject_index = drain_actions
+            .iter()
+            .position(|action| {
+                matches!(
+                    action,
+                    SessionOutboundAction::Control(ControlMessage::AuthResult {
+                        accepted: false,
+                        reason,
+                        ..
+                    }) if *reason == AUTH_LOCKED_REASON
+                )
+            })
+            .expect("deferred authenticate must use its captured throttled source");
+        assert!(
+            topology_index < auth_reject_index,
+            "IDD command must complete before the deferred authenticate: {drain_actions:?}"
+        );
+        assert!(drain_actions
+            .iter()
+            .any(|action| matches!(action, SessionOutboundAction::CloseSession)));
+        {
+            let guard = engine.lock();
+            assert_eq!(
+                guard.auth_peer_source,
+                direct_ip(9),
+                "drained authenticate must execute with the source captured at arrival"
+            );
+            assert!(guard.deferred_control.is_empty());
+        }
+        lifecycle.abort();
     }
 }
