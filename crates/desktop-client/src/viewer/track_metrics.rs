@@ -220,7 +220,8 @@ impl TrackMetrics {
             uploaded,
             submitted,
             activity,
-            has_present_receipt: self.presentation_path == PresentationPath::SatellitePresent,
+            has_present_receipt: self.presentation_path == PresentationPath::SatellitePresent
+                && self.presented.total > 0,
         }
     }
 }
@@ -453,7 +454,7 @@ mod tests {
         assert_eq!(after.activity, TrackActivity::Stalled);
         assert_eq!(before.activity, TrackActivity::Stalled);
         assert!(after.has_present_receipt);
-        assert!(before.has_present_receipt);
+        assert!(!before.has_present_receipt);
         assert_eq!(after.submitted.total, 1);
         assert_eq!(after.submitted.fps, 0.0);
         assert_eq!(after.submitted.age_ms, Some(3_000));
@@ -480,5 +481,27 @@ mod tests {
         let report = redacted_report(&[(42, snapshot)]);
         assert!(report.contains("final_stage=present-receipt"));
         assert!(!report.contains("42"));
+    }
+
+    #[test]
+    fn zero_successful_presents_do_not_claim_a_present_receipt() {
+        let base = Instant::now();
+        let mut metrics = TrackMetrics::default();
+        metrics.note_received(base);
+        metrics.observe_decoded(1, base);
+        metrics.note_uploaded(base);
+        metrics.observe_presented(0, base);
+        let waiting = metrics.snapshot(base);
+        assert!(!waiting.has_present_receipt);
+        assert_eq!(waiting.submitted.total, 0);
+        let report = redacted_report(&[(42, waiting)]);
+        assert!(report.contains("final_stage=paint-submit"));
+        assert!(!report.contains("final_stage=present-receipt"));
+
+        let first_present_at = base + Duration::from_millis(16);
+        metrics.observe_presented(1, first_present_at);
+        let presented = metrics.snapshot(first_present_at);
+        assert!(presented.has_present_receipt);
+        assert_eq!(presented.submitted.total, 1);
     }
 }

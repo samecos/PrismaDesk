@@ -35,8 +35,9 @@ use prismadesk_client_core::{SessionConnectionState, UiEvent};
 use prismadesk_net::DeviceIdentity;
 use prismadesk_proto::{
     AudioCodec, ClipboardFormatKind, ClipboardPayload, ClipboardPolicy, ControlMessage,
-    DEFAULT_LAN_DISCOVERY_PORT, DisplayMappingReport, DisplayMappingStatus, HostPowerCommand,
-    InputEvent, ServerClusterConfig, SessionViewMode, TransportTier, VirtualDisplayCommand,
+    DEFAULT_LAN_DISCOVERY_PORT, DisplayDescriptor, DisplayMappingReport, DisplayMappingStatus,
+    HostPowerCommand, InputEvent, ServerClusterConfig, SessionViewMode, TransportTier,
+    VirtualDisplayCommand,
 };
 use tokio::sync::mpsc;
 use tracing::warn;
@@ -50,7 +51,7 @@ use crate::config::{
     self, AppConfig, MAX_SUPPORTED_BITRATE_KBPS, MAX_SUPPORTED_FPS, MIN_SUPPORTED_BITRATE_KBPS,
     MIN_SUPPORTED_FPS, ManualPeer, RoleMode, ServerSettings, generate_random_password,
 };
-use crate::decode::find_ffmpeg;
+use crate::decode::{RgbaFrameSink, find_ffmpeg};
 use crate::discovery::{Beacon, DiscoveredPeer, Discovery};
 use crate::host::{HostAgent, HostStatus, backend_factory, settings_from_config};
 use crate::hotkey_grab::{GrabbedEvent, OperatorHotkeyAction, SystemChordGrabber};
@@ -1366,20 +1367,23 @@ impl DesktopApp {
     }
 
     fn dispatch_input_batch(&mut self, active_idx: usize, broadcast: bool, batch: &[InputEvent]) {
+        let paused: Vec<bool> = self
+            .sessions
+            .iter()
+            .map(|viewer| viewer.display_switch.is_input_paused())
+            .collect();
         dispatch_input_to_sinks(
             self.sessions.len(),
             active_idx,
             broadcast,
             batch,
+            |idx| paused.get(idx).copied().unwrap_or(false),
             |idx, batch| {
                 let viewer = &mut self.sessions[idx];
-                let batch =
-                    input_batch_for_display_switch(batch, viewer.display_switch.is_input_paused());
-                if batch.is_empty() {
-                    return;
+                viewer.held_inputs.observe_batch(batch);
+                if let Err(err) = viewer.remote.session.send_input_batch(batch.to_vec()) {
+                    warn!(session_idx = idx, "input not sent: {err}");
                 }
-                viewer.held_inputs.observe_batch(&batch);
-                let _ = viewer.remote.session.send_input_batch(batch.into_owned());
             },
         );
     }
@@ -1468,11 +1472,14 @@ impl DesktopApp {
         }
     }
 
-    /// Dispatches a system chord as an `InputBatch` control message across the active session
-    /// (or all sessions in Broadcast Mode).
-    fn trigger_system_chord(&self, chord: SystemChord) {
+    /// Dispatches a system chord through the pause-filtered input dispatch layer across the
+    /// active session (or every session in Broadcast Mode), keeping release events deliverable
+    /// while a target's display switch is pending.
+    fn trigger_system_chord(&mut self, chord: SystemChord) {
         let batch = build_system_chord_events(chord);
-        self.send_target_control(ControlMessage::InputBatch(batch));
+        if let Some((active_idx, broadcast)) = self.input_dispatch_target() {
+            self.dispatch_input_batch(active_idx, broadcast, &batch);
+        }
     }
 
     /// Builds per-target clipboard adapters for every connected session in tab order.
@@ -4357,15 +4364,6 @@ impl eframe::App for DesktopApp {
             return;
         }
 
-        if self.sessions[self.active_session_idx]
-            .display_switch
-            .is_input_paused()
-        {
-            // Pause input while the target track's first frame is pending so pointer and
-            // keyboard events cannot land on the wrong screen after a layout switch.
-            return;
-        }
-
         let track_rects = self.sessions[self.active_session_idx].track_rects.clone();
         if track_rects.is_empty() {
             return;
@@ -4489,17 +4487,19 @@ impl eframe::App for DesktopApp {
             active.pointer = pointer;
         }
 
-        // Send exact per-screen pointer events to the active session.
+        // Send exact per-screen pointer events to the active session, suppressing new input
+        // while that session's display switch is pending but keeping release events deliverable.
         if !pointer_events.is_empty() {
-            self.sessions[self.active_session_idx]
-                .held_inputs
-                .observe_batch(&pointer_events);
-            if let Err(err) = self.sessions[self.active_session_idx]
-                .remote
-                .session
-                .send_input_batch(pointer_events)
-            {
-                warn!("pointer input not sent: {err}");
+            let active = &mut self.sessions[self.active_session_idx];
+            let batch = input_batch_for_display_switch(
+                &pointer_events,
+                active.display_switch.is_input_paused(),
+            );
+            if !batch.is_empty() {
+                active.held_inputs.observe_batch(&batch);
+                if let Err(err) = active.remote.session.send_input_batch(batch.into_owned()) {
+                    warn!("pointer input not sent: {err}");
+                }
             }
         }
 
@@ -4535,43 +4535,28 @@ impl eframe::App for DesktopApp {
                 },
             ];
             for &idx in paste_key_targets(&result) {
-                if let Some(viewer) = self.sessions.get_mut(idx) {
-                    viewer.held_inputs.observe_batch(&v_events);
-                    let _ = viewer.remote.session.send_input_batch(v_events.clone());
+                if idx < self.sessions.len() {
+                    self.dispatch_input_batch(idx, false, &v_events);
                 }
             }
         }
 
-        // Dispatch keyboard, chord, and IME events to the focused target, or across ALL sessions
-        // when broadcast is explicitly enabled; paused focus sends nothing.
+        // Dispatch keyboard and IME events through the per-session pause filter to the focused
+        // target, or across ALL sessions in Broadcast Mode; paused focus sends nothing.
         if !key_and_text_events.is_empty()
             && let Some((active_idx, broadcast)) = self.input_dispatch_target()
         {
-            dispatch_input_to_sinks(
-                self.sessions.len(),
-                active_idx,
-                broadcast,
-                &key_and_text_events,
-                |idx, batch| {
-                    self.sessions[idx].held_inputs.observe_batch(batch);
-                    if let Err(err) = self.sessions[idx]
-                        .remote
-                        .session
-                        .send_input_batch(batch.to_vec())
-                    {
-                        warn!(session_idx = idx, "keyboard input not sent: {err}");
-                    }
-                },
-            );
+            self.dispatch_input_batch(active_idx, broadcast, &key_and_text_events);
         }
     }
 }
 
 /// Applies the per-session display-switch pause without suppressing release events.
 ///
-/// Satellite windows and the global low-level keyboard hook both reach this filter through
-/// `dispatch_input_batch`. Releases remain deliverable so a key, button, touch or stylus contact
-/// held before the switch cannot stick on the old surface.
+/// `dispatch_input_to_sinks` calls this for every selected target, so satellite windows, the
+/// global low-level keyboard hook, main-window keyboard/IME, paste synthesized keys and system
+/// chords all share the same filter. Releases remain deliverable so a key, button, touch or
+/// stylus contact held before the switch cannot stick on the old surface.
 fn input_batch_for_display_switch(
     batch: &[InputEvent],
     paused: bool,
@@ -4605,27 +4590,36 @@ fn input_batch_for_display_switch(
     )
 }
 
-/// Dispatches an input batch to all sessions or strictly to the active session.
+/// Dispatches an input batch to all sessions or strictly to the active session after applying
+/// each target's per-session display-switch pause filter.
 ///
-/// Pure helper shared by the pointer, keyboard and system-chord paths: when `broadcast` is
-/// true `send_fn` is called for every session in ascending index order, otherwise only for
-/// `active_idx` when it is in range. Does nothing for an empty batch or zero sessions.
+/// Pure helper shared by the pointer, keyboard/IME, paste and system-chord paths: when
+/// `broadcast` is true `send_fn` is called for every session in ascending index order, otherwise
+/// only for `active_idx` when it is in range. A paused target receives only release events and
+/// empty filtered batches are dropped. Does nothing for an empty batch or zero sessions.
 pub fn dispatch_input_to_sinks(
     session_count: usize,
     active_idx: usize,
     broadcast: bool,
     batch: &[InputEvent],
+    mut is_paused: impl FnMut(usize) -> bool,
     mut send_fn: impl FnMut(usize, &[InputEvent]),
 ) {
     if batch.is_empty() || session_count == 0 {
         return;
     }
+    let mut deliver = |idx: usize, batch: &[InputEvent]| {
+        let filtered = input_batch_for_display_switch(batch, is_paused(idx));
+        if !filtered.is_empty() {
+            send_fn(idx, filtered.as_ref());
+        }
+    };
     if broadcast {
         for idx in 0..session_count {
-            send_fn(idx, batch);
+            deliver(idx, batch);
         }
     } else if active_idx < session_count {
-        send_fn(active_idx, batch);
+        deliver(active_idx, batch);
     }
 }
 
@@ -4734,12 +4728,92 @@ fn should_resync_satellites(
     satellites_open && (mapping_receipt_changed || usable_display_ids_changed)
 }
 
+/// Minimal satellite-window operations needed to reconcile track sinks with native windows.
+trait SatelliteSyncBackend {
+    /// Returns display IDs whose existing windows will be removed or replaced by the sync.
+    fn displays_to_replace_or_remove(
+        &self,
+        displays: &[DisplayDescriptor],
+        mapping_report: Option<&DisplayMappingReport>,
+    ) -> Vec<u32>;
+    /// Synchronizes satellite windows with the topology and mapping report.
+    fn sync_topology(
+        &mut self,
+        displays: &[DisplayDescriptor],
+        mapping_report: Option<&DisplayMappingReport>,
+        track_displays: &[(u16, u32)],
+    ) -> Result<(), String>;
+    /// Returns a frame sink for `display_id`'s current window, or `None` when absent.
+    fn make_frame_sink(&self, display_id: u32) -> Option<RgbaFrameSink>;
+}
+
+impl SatelliteSyncBackend for SatelliteWindowManager {
+    fn displays_to_replace_or_remove(
+        &self,
+        displays: &[DisplayDescriptor],
+        mapping_report: Option<&DisplayMappingReport>,
+    ) -> Vec<u32> {
+        SatelliteWindowManager::displays_to_replace_or_remove(self, displays, mapping_report)
+    }
+
+    fn sync_topology(
+        &mut self,
+        displays: &[DisplayDescriptor],
+        mapping_report: Option<&DisplayMappingReport>,
+        track_displays: &[(u16, u32)],
+    ) -> Result<(), String> {
+        SatelliteWindowManager::sync_topology(
+            self,
+            displays,
+            mapping_report,
+            |display_id| {
+                track_displays
+                    .iter()
+                    .find(|(_, target_id)| *target_id == display_id)
+                    .map_or(display_id as u16, |(track_id, _)| *track_id)
+            },
+            true,
+        )
+    }
+
+    fn make_frame_sink(&self, display_id: u32) -> Option<RgbaFrameSink> {
+        SatelliteWindowManager::make_frame_sink(self, display_id)
+    }
+}
+
+/// Reconciles track RGBA sinks with a satellite-window topology sync.
+///
+/// Only sinks whose displays will be removed or replaced are cleared before `sync_topology`, so
+/// reused windows keep presenting and replaced workers can shut down. After the sync returns —
+/// including on error — every track is rebound to the window that exists for its display
+/// (`None` clears stale sinks for removed or missing windows).
+fn sync_satellite_windows_with(
+    backend: &mut impl SatelliteSyncBackend,
+    displays: &[DisplayDescriptor],
+    mapping_report: Option<&DisplayMappingReport>,
+    track_displays: &[(u16, u32)],
+    mut set_sink: impl FnMut(u16, Option<RgbaFrameSink>),
+) -> Result<(), String> {
+    let replaced = backend.displays_to_replace_or_remove(displays, mapping_report);
+    for &(track_id, display_id) in track_displays {
+        if replaced.contains(&display_id) {
+            set_sink(track_id, None);
+        }
+    }
+    let result = backend.sync_topology(displays, mapping_report, track_displays);
+    for &(track_id, display_id) in track_displays {
+        set_sink(track_id, backend.make_frame_sink(display_id));
+    }
+    result
+}
+
 /// Synchronizes open native satellite windows with the current topology and mapping report,
 /// then rebinds every live track's RGBA sink to the window for its remote display.
 ///
-/// Existing sinks are cleared before `sync_topology` so windows removed or recreated on a new
-/// local monitor shut down before replacement sinks are installed. Returns the number of remote
-/// displays synchronized.
+/// Only sinks for displays whose windows will be removed or replaced are cleared before the
+/// sync. Even when window creation fails partway through, existing windows are rebound to their
+/// sinks and missing windows have stale sinks cleared. Returns the number of remote displays
+/// synchronized.
 fn sync_satellite_windows(viewer: &mut Viewer) -> Result<usize, String> {
     let Some(topo) = viewer.remote.session.topology() else {
         return Ok(0);
@@ -4748,31 +4822,28 @@ fn sync_satellite_windows(viewer: &mut Viewer) -> Result<usize, String> {
     let displays = display_switch::ordered_preferred_displays(&topo, &preferred_ids);
     let mapping_report = viewer.remote.session.display_mapping_report();
     let snapshots = viewer.remote.tracks.track_snapshots();
-    for (_tid, _meta, slot) in &snapshots {
-        slot.set_rgba_sink(None);
-    }
     let sess = Arc::clone(&viewer.remote.session);
-    viewer.satellites.sync_topology(
+    let track_displays: Vec<(u16, u32)> = snapshots
+        .iter()
+        .map(|(tid, _, _)| {
+            let display_id = sess
+                .track_config(*tid)
+                .map_or(u32::from(*tid), |c| c.target_id as u32);
+            (*tid, display_id)
+        })
+        .collect();
+    let result = sync_satellite_windows_with(
+        &mut viewer.satellites,
         &displays,
         mapping_report.as_ref(),
-        |did| {
-            snapshots
-                .iter()
-                .find(|(tid, _, _)| {
-                    sess.track_config(*tid)
-                        .is_some_and(|c| c.target_id == u64::from(did))
-                })
-                .map_or(did as u16, |(tid, _, _)| *tid)
+        &track_displays,
+        |track_id, sink| {
+            if let Some((_, _, slot)) = snapshots.iter().find(|(tid, _, _)| *tid == track_id) {
+                slot.set_rgba_sink(sink);
+            }
         },
-        true,
-    )?;
-    for (tid, _meta, slot) in &snapshots {
-        let did = sess
-            .track_config(*tid)
-            .map_or(u32::from(*tid), |c| c.target_id as u32);
-        slot.set_rgba_sink(viewer.satellites.make_frame_sink(did));
-    }
-    Ok(displays.len())
+    );
+    result.map(|()| displays.len())
 }
 
 /// Returns the track whose `target_id` is the active primary surface, if one is configured.
@@ -5505,18 +5576,32 @@ mod tests {
 
         // Single-target mode (`broadcast == false`): only active session (index 1) receives the batch.
         let mut per_session_single: Vec<Vec<InputEvent>> = vec![Vec::new(); 3];
-        dispatch_input_to_sinks(3, 1, false, &chord, |idx, batch| {
-            per_session_single[idx].extend_from_slice(batch);
-        });
+        dispatch_input_to_sinks(
+            3,
+            1,
+            false,
+            &chord,
+            |_| false,
+            |idx, batch| {
+                per_session_single[idx].extend_from_slice(batch);
+            },
+        );
         assert!(per_session_single[0].is_empty());
         assert_eq!(per_session_single[1], chord);
         assert!(per_session_single[2].is_empty());
 
         // Simultaneous Broadcast Mode (`broadcast == true`): ALL 3 connected hosts receive the chord!
         let mut per_session_bcast: Vec<Vec<InputEvent>> = vec![Vec::new(); 3];
-        dispatch_input_to_sinks(3, 1, true, &chord, |idx, batch| {
-            per_session_bcast[idx].extend_from_slice(batch);
-        });
+        dispatch_input_to_sinks(
+            3,
+            1,
+            true,
+            &chord,
+            |_| false,
+            |idx, batch| {
+                per_session_bcast[idx].extend_from_slice(batch);
+            },
+        );
         for idx in 0..3 {
             assert_eq!(
                 per_session_bcast[idx], chord,
@@ -5593,23 +5678,234 @@ mod tests {
         // The focused satellite or global hook targets only session 1: new input is paused, but
         // release events still reach the old surface so nothing remains held.
         let mut received: Vec<Vec<InputEvent>> = vec![Vec::new(); 3];
-        dispatch_input_to_sinks(3, 1, false, &batch, |idx, batch| {
-            let filtered = input_batch_for_display_switch(batch, paused[idx]);
-            received[idx].extend_from_slice(&filtered);
-        });
+        dispatch_input_to_sinks(
+            3,
+            1,
+            false,
+            &batch,
+            |idx| paused[idx],
+            |idx, batch| {
+                received[idx].extend_from_slice(batch);
+            },
+        );
         assert!(received[0].is_empty());
         assert_eq!(received[1], releases);
         assert!(received[2].is_empty());
 
         // Broadcast keeps sessions 0 and 2 unchanged while only the switching session is paused.
         let mut received: Vec<Vec<InputEvent>> = vec![Vec::new(); 3];
-        dispatch_input_to_sinks(3, 1, true, &batch, |idx, batch| {
-            let filtered = input_batch_for_display_switch(batch, paused[idx]);
-            received[idx].extend_from_slice(&filtered);
-        });
+        dispatch_input_to_sinks(
+            3,
+            1,
+            true,
+            &batch,
+            |idx| paused[idx],
+            |idx, batch| {
+                received[idx].extend_from_slice(batch);
+            },
+        );
         assert_eq!(received[0], batch);
         assert_eq!(received[1], releases);
         assert_eq!(received[2], batch);
+    }
+
+    #[test]
+    fn broadcast_keyboard_ime_paste_keys_and_system_chords_obey_per_session_pause() {
+        let key_down = InputEvent::KeyboardKey {
+            scancode: 0x1E,
+            vk_code: 0x41,
+            pressed: true,
+            is_extended: false,
+        };
+        let key_up = InputEvent::KeyboardKey {
+            scancode: 0x1E,
+            vk_code: 0x41,
+            pressed: false,
+            is_extended: false,
+        };
+        let ime_text = InputEvent::UnicodeText {
+            text: "中文".into(),
+        };
+        let paused = [false, true, false];
+
+        // Broadcast main-window keyboard + IME: the paused session gets the release events but
+        // neither the new key-down nor the IME text reaches its old surface.
+        let keyboard_batch = vec![
+            key_down.clone(),
+            key_up.clone(),
+            ime_text.clone(),
+            InputEvent::ReleaseAllKeys,
+        ];
+        let mut received: Vec<Vec<InputEvent>> = vec![Vec::new(); 3];
+        dispatch_input_to_sinks(
+            3,
+            1,
+            true,
+            &keyboard_batch,
+            |idx| paused[idx],
+            |idx, batch| received[idx].extend_from_slice(batch),
+        );
+        assert_eq!(received[0], keyboard_batch);
+        assert_eq!(
+            received[1],
+            vec![key_up.clone(), InputEvent::ReleaseAllKeys]
+        );
+        assert_eq!(received[2], keyboard_batch);
+
+        // Broadcast paste synthesized V key: only queued clipboard targets are dispatched, and
+        // the paused target receives just the key-up release.
+        let v_key = input::win32_key(egui::Key::V).expect("V key mapping");
+        let v_events = vec![
+            InputEvent::KeyboardKey {
+                scancode: v_key.scancode,
+                vk_code: v_key.vk,
+                pressed: true,
+                is_extended: v_key.extended,
+            },
+            InputEvent::KeyboardKey {
+                scancode: v_key.scancode,
+                vk_code: v_key.vk,
+                pressed: false,
+                is_extended: v_key.extended,
+            },
+        ];
+        let mut paste_received: Vec<Vec<InputEvent>> = vec![Vec::new(); 3];
+        for idx in [1usize, 2] {
+            dispatch_input_to_sinks(
+                3,
+                idx,
+                false,
+                &v_events,
+                |session| paused[session],
+                |session, batch| paste_received[session].extend_from_slice(batch),
+            );
+        }
+        assert!(paste_received[0].is_empty());
+        assert_eq!(paste_received[1], vec![v_events[1].clone()]);
+        assert_eq!(paste_received[2], v_events);
+
+        // System chord in broadcast mode: paused targets receive only the chord key-ups, never a
+        // fresh chord key-down.
+        let chord = build_system_chord_events(SystemChord::CtrlShiftEsc);
+        let chord_releases: Vec<InputEvent> = chord
+            .iter()
+            .filter(|event| matches!(event, InputEvent::KeyboardKey { pressed: false, .. }))
+            .cloned()
+            .collect();
+        assert_eq!(chord_releases.len(), 3);
+        let mut chord_received: Vec<Vec<InputEvent>> = vec![Vec::new(); 3];
+        dispatch_input_to_sinks(
+            3,
+            1,
+            true,
+            &chord,
+            |idx| paused[idx],
+            |idx, batch| chord_received[idx].extend_from_slice(batch),
+        );
+        assert_eq!(chord_received[0], chord);
+        assert_eq!(chord_received[1], chord_releases);
+        assert_eq!(chord_received[2], chord);
+    }
+
+    #[test]
+    fn satellite_sync_rebinds_existing_windows_after_error_and_clears_only_replaced_sinks() {
+        struct FakeBackend {
+            replaced: Vec<u32>,
+            open_windows: Vec<u32>,
+            sync_result: Result<(), String>,
+        }
+
+        impl SatelliteSyncBackend for FakeBackend {
+            fn displays_to_replace_or_remove(
+                &self,
+                _displays: &[DisplayDescriptor],
+                _mapping_report: Option<&DisplayMappingReport>,
+            ) -> Vec<u32> {
+                self.replaced.clone()
+            }
+
+            fn sync_topology(
+                &mut self,
+                _displays: &[DisplayDescriptor],
+                _mapping_report: Option<&DisplayMappingReport>,
+                _track_displays: &[(u16, u32)],
+            ) -> Result<(), String> {
+                self.sync_result.clone()
+            }
+
+            fn make_frame_sink(&self, display_id: u32) -> Option<crate::decode::RgbaFrameSink> {
+                self.open_windows.contains(&display_id).then(|| {
+                    Arc::new(|_view: crate::decode::RgbaFrameView<'_>| {})
+                        as crate::decode::RgbaFrameSink
+                })
+            }
+        }
+
+        let display = |display_id: u32| DisplayDescriptor {
+            display_id,
+            name: format!("DISPLAY{display_id}"),
+            gpu_adapter_name: "test".into(),
+            is_primary: display_id == 10,
+            is_virtual_idd: false,
+            is_seamless_sandbox: false,
+            desktop_x: 0,
+            desktop_y: 0,
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60,
+            dpi_scale_percent: 100,
+            hdr_enabled: false,
+        };
+        let displays = vec![display(10), display(20), display(30), display(40)];
+        let track_displays = [(1u16, 10u32), (2, 20), (3, 30), (4, 40)];
+        let mut backend = FakeBackend {
+            replaced: vec![20, 30],
+            open_windows: vec![10, 20, 40],
+            sync_result: Err("display 30 failed to open".into()),
+        };
+        let mut calls: Vec<(u16, bool)> = Vec::new();
+        let result = sync_satellite_windows_with(
+            &mut backend,
+            &displays,
+            None,
+            &track_displays,
+            |track_id, sink| calls.push((track_id, sink.is_some())),
+        );
+        assert_eq!(result, Err("display 30 failed to open".into()));
+        assert_eq!(
+            calls,
+            vec![
+                (2, false),
+                (3, false),
+                (1, true),
+                (2, true),
+                (3, false),
+                (4, true),
+            ],
+            "only replaced or removed sinks are cleared first; after an error existing windows are rebound and missing ones cleared"
+        );
+
+        backend.sync_result = Ok(());
+        let mut success_calls: Vec<(u16, bool)> = Vec::new();
+        let result = sync_satellite_windows_with(
+            &mut backend,
+            &displays,
+            None,
+            &track_displays,
+            |track_id, sink| success_calls.push((track_id, sink.is_some())),
+        );
+        assert_eq!(result, Ok(()));
+        assert_eq!(
+            success_calls,
+            vec![
+                (2, false),
+                (3, false),
+                (1, true),
+                (2, true),
+                (3, false),
+                (4, true),
+            ]
+        );
     }
 
     #[test]

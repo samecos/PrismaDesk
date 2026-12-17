@@ -2274,6 +2274,28 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
             Ok(())
         }
 
+        /// Returns display IDs whose existing windows the next `sync_topology` will remove or
+        /// recreate, using the same placement plan as [`super::SatelliteWindowManager::sync_topology`].
+        pub fn displays_to_replace_or_remove(
+            &self,
+            displays: &[DisplayDescriptor],
+            mapping_report: Option<&DisplayMappingReport>,
+        ) -> Vec<u32> {
+            let existing: Vec<(u32, usize, bool)> = self
+                .windows
+                .iter()
+                .map(|(&display_id, worker)| {
+                    (
+                        display_id,
+                        worker.monitor_slot,
+                        worker.mailbox.telem.closed.load(Ordering::Acquire),
+                    )
+                })
+                .collect();
+            let slots = super::planned_satellite_monitor_slots(displays, mapping_report);
+            super::windows_invalidated_by_sync(&existing, displays, &slots)
+        }
+
         /// Forwards a frame to the worker for `display_id` without removing it from the map.
         ///
         /// Returns an error if no window is open for `display_id` or if the worker rejects the
@@ -2392,6 +2414,56 @@ fn should_reuse_window(
     !existing_closed && existing_monitor_slot == requested_monitor_slot
 }
 
+/// Computes the local-monitor slots a satellite topology sync would assign to `displays`.
+fn planned_satellite_monitor_slots(
+    displays: &[DisplayDescriptor],
+    mapping_report: Option<&DisplayMappingReport>,
+) -> Vec<usize> {
+    #[cfg(windows)]
+    let local_monitors: Vec<(i32, i32, u32, u32)> = imp::enumerate_local_monitors_win32()
+        .into_iter()
+        .map(|monitor| (monitor.left, monitor.top, monitor.width(), monitor.height()))
+        .collect();
+    #[cfg(not(windows))]
+    let local_monitors: Vec<(i32, i32, u32, u32)> = Vec::new();
+    crate::ui::display_switch::satellite_monitor_slots(displays, &local_monitors, mapping_report)
+}
+
+/// Returns display IDs whose existing satellite windows a sync will remove or recreate.
+///
+/// A window is invalidated when its display left the topology, its worker already closed, or
+/// the requested local-monitor slot differs from the slot it currently occupies. Displays with
+/// no existing window never appear here because they have no sink that needs clearing.
+fn windows_invalidated_by_sync(
+    existing_windows: &[(u32, usize, bool)],
+    displays: &[DisplayDescriptor],
+    requested_slots: &[usize],
+) -> Vec<u32> {
+    let keep: std::collections::HashSet<u32> =
+        displays.iter().map(|display| display.display_id).collect();
+    let mut invalidated: Vec<u32> = existing_windows
+        .iter()
+        .filter_map(|&(display_id, monitor_slot, closed)| {
+            if !keep.contains(&display_id) {
+                return Some(display_id);
+            }
+            let Some(display_index) = displays
+                .iter()
+                .position(|display| display.display_id == display_id)
+            else {
+                return Some(display_id);
+            };
+            let requested = requested_slots
+                .get(display_index)
+                .copied()
+                .unwrap_or(usize::MAX);
+            (!should_reuse_window(closed, monitor_slot, requested)).then_some(display_id)
+        })
+        .collect();
+    invalidated.sort_unstable();
+    invalidated
+}
+
 /// Manages one native Win32 D3D11 Flip-Model SwapChain satellite window per remote display.
 ///
 /// This is the platform-neutral facade used by the desktop client UI. It forwards to the Windows
@@ -2490,24 +2562,35 @@ impl SatelliteWindowManager {
                 self.close_window(existing);
             }
         }
-        #[cfg(windows)]
-        let local_monitors: Vec<(i32, i32, u32, u32)> = imp::enumerate_local_monitors_win32()
-            .into_iter()
-            .map(|monitor| (monitor.left, monitor.top, monitor.width(), monitor.height()))
-            .collect();
-        #[cfg(not(windows))]
-        let local_monitors: Vec<(i32, i32, u32, u32)> = Vec::new();
-        let slots = crate::ui::display_switch::satellite_monitor_slots(
-            displays,
-            &local_monitors,
-            mapping_report,
-        );
+        let slots = planned_satellite_monitor_slots(displays, mapping_report);
         for (desc, slot) in displays.iter().zip(slots) {
             let spec =
                 SatelliteDisplaySpec::from_descriptor(desc, track_for_display(desc.display_id));
             self.open_or_update_window(spec, slot, borderless_fullscreen)?;
         }
         Ok(())
+    }
+
+    /// Returns the display IDs whose existing satellite windows will be closed or recreated by
+    /// the next [`SatelliteWindowManager::sync_topology`] call with the same displays and report.
+    ///
+    /// Callers clear only these displays' RGBA sinks before syncing so replaced window workers
+    /// can shut down, while sinks for reused windows stay bound. Always empty on non-Windows.
+    pub fn displays_to_replace_or_remove(
+        &self,
+        displays: &[DisplayDescriptor],
+        mapping_report: Option<&DisplayMappingReport>,
+    ) -> Vec<u32> {
+        #[cfg(windows)]
+        {
+            self.inner
+                .displays_to_replace_or_remove(displays, mapping_report)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (displays, mapping_report);
+            Vec::new()
+        }
     }
 
     /// Asynchronously queues a decoded `RGBA8` frame for unlocked Flip-Model SwapChain presentation.
@@ -2725,6 +2808,48 @@ mod tests {
         assert!(should_reuse_window(false, 1, 1));
         assert!(!should_reuse_window(false, 0, 1));
         assert!(!should_reuse_window(true, 0, 0));
+    }
+
+    #[test]
+    fn sync_invalidates_only_windows_that_are_removed_closed_or_moved() {
+        let descriptor = |display_id: u32| DisplayDescriptor {
+            display_id,
+            name: format!("DISPLAY{display_id}"),
+            gpu_adapter_name: "test".into(),
+            is_primary: display_id == 10,
+            is_virtual_idd: false,
+            is_seamless_sandbox: false,
+            desktop_x: 0,
+            desktop_y: 0,
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60,
+            dpi_scale_percent: 100,
+            hdr_enabled: false,
+        };
+        let displays = vec![
+            descriptor(10),
+            descriptor(20),
+            descriptor(30),
+            descriptor(40),
+        ];
+        // 10 stays alive on its slot; 20 moves slots; 30's worker closed; 50 was removed from
+        // the topology; 40 has no existing window yet so there is no sink to clear.
+        let existing = vec![
+            (10, 0, false),
+            (20, 1, false),
+            (30, 2, true),
+            (50, 1, false),
+        ];
+        let requested_slots = vec![0, 0, 2, 0];
+        assert_eq!(
+            windows_invalidated_by_sync(&existing, &displays, &requested_slots),
+            vec![20, 30, 50]
+        );
+        assert_eq!(
+            windows_invalidated_by_sync(&[(10, 0, false)], &displays[..1], &[]),
+            vec![10]
+        );
     }
 
     #[test]
