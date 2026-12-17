@@ -1167,18 +1167,18 @@ pub async fn connect(
     // host rejected authentication or ended the session.
     let deadline = Instant::now() + AUTH_WAIT;
     loop {
-        match session.stats().state {
+        // One snapshot per poll so `state` and `last_failure_detail` come from the same stats
+        // write; the callback copy above is only a fallback.
+        let snapshot = session.stats();
+        match snapshot.state {
             SessionConnectionState::Connected => break,
             SessionConnectionState::Failed | SessionConnectionState::Disconnected => {
                 session.disconnect();
-                let detail = last_failure_detail.lock().take().unwrap_or_default();
-                if detail.to_lowercase().contains("host capture/encode failed") {
-                    return Err(format!("连接失败：宿主采集或编码失败（{detail}）").into());
-                }
-                return Err(
-                    "连接失败：对方拒绝了访问密码（请核对对方设备页显示的访问密码）或会话已结束"
-                        .into(),
-                );
+                let detail = snapshot
+                    .last_failure_detail
+                    .or_else(|| last_failure_detail.lock().take())
+                    .unwrap_or_default();
+                return Err(describe_handshake_failure(&detail).into());
             }
             _ if Instant::now() >= deadline => {
                 session.disconnect();
@@ -1317,6 +1317,21 @@ pub fn build_callbacks(
     }
 }
 
+/// Maps the detail carried by a session that failed before reaching `Connected` to a
+/// user-facing message.
+///
+/// Host capture/encoder failures and other host terminations share the host-failure text;
+/// actual password rejections keep the password hint.
+fn describe_handshake_failure(detail: &str) -> String {
+    if connection_recovery::classify_failure(detail)
+        == connection_recovery::FailureClass::HostFailure
+    {
+        format!("连接失败：宿主采集或编码失败（{detail}）")
+    } else {
+        "连接失败：对方拒绝了访问密码（请核对对方设备页显示的访问密码）或会话已结束".to_string()
+    }
+}
+
 /// Maps raw `client-core` connect error strings to user-facing Chinese messages.
 ///
 /// Unrecognised errors keep their original text behind a Chinese failure prefix.
@@ -1338,7 +1353,9 @@ fn describe_error(raw: &str) -> String {
     {
         "连接失败：对方没有响应。请确认对方已开启「受控主机模式」、与你在同一局域网，".to_string()
             + "且防火墙允许 prismadesk-desktop 的 UDP 21120/21121 端口。"
-    } else if raw.contains("host capture/encode failed") {
+    } else if connection_recovery::classify_failure(raw)
+        == connection_recovery::FailureClass::HostFailure
+    {
         format!("连接失败：宿主采集或编码失败（{raw}）")
     } else if raw.contains("invalid access password") || raw.contains("Authentication rejected") {
         "连接失败：对方拒绝了访问密码，请核对对方设备页显示的访问密码。".to_string()
@@ -1728,5 +1745,35 @@ mod tests {
         assert!(rendered.contains("宿主采集或编码失败"));
         assert!(rendered.contains(raw));
         assert!(!rendered.contains("访问密码"));
+    }
+
+    #[test]
+    fn host_terminated_session_is_not_explained_as_a_rejected_password() {
+        let raw = "Host terminated the session: video track 1 (display 0) configuration failed: encoder unavailable";
+        let rendered = describe_error(raw);
+        assert!(rendered.contains("宿主采集或编码失败"));
+        assert!(rendered.contains(raw));
+        assert!(!rendered.contains("访问密码"));
+    }
+
+    #[test]
+    fn handshake_failure_message_distinguishes_host_failures_from_password_rejections() {
+        let capture =
+            "Authentication rejected: host capture/encode failed: encoder initialization failed";
+        let rendered = describe_handshake_failure(capture);
+        assert!(rendered.contains("宿主采集或编码失败"));
+        assert!(rendered.contains(capture));
+        assert!(!rendered.contains("访问密码"));
+
+        let terminated = "Host terminated the session: video track 1 (display 0) configuration failed: encoder unavailable";
+        let rendered = describe_handshake_failure(terminated);
+        assert!(rendered.contains("宿主采集或编码失败"));
+        assert!(rendered.contains(terminated));
+        assert!(!rendered.contains("访问密码"));
+
+        let rejected = "Authentication rejected: invalid access password";
+        let rendered = describe_handshake_failure(rejected);
+        assert!(rendered.contains("对方拒绝了访问密码"));
+        assert!(!rendered.contains("宿主采集或编码失败"));
     }
 }
