@@ -1328,8 +1328,10 @@ struct CtlState {
     topology: DisplayTopology,
     /// First observation of an unconfirmed physical change for two-poll debounce.
     physical_topology_candidate: Option<DisplayTopology>,
-    /// Set when all tracks fail before any removal candidate exists; the control loop polls now.
-    physical_topology_poll_requested: bool,
+    /// Set when all tracks fail before any removal candidate exists and kept set while the
+    /// immediate confirmation poll is pending or in flight; `apply_physical_topology_update`
+    /// clears it only after consuming one observation.
+    physical_topology_confirmation_pending: bool,
     /// Start of the total all-failure deferral, never extended by changing candidates.
     all_tracks_failure_defer_started: Option<Instant>,
     /// All-tracks-failed summary deferred while a physical topology candidate is pending.
@@ -1690,7 +1692,7 @@ async fn run_inner(
         },
         topology: info.topology.clone(),
         physical_topology_candidate: None,
-        physical_topology_poll_requested: false,
+        physical_topology_confirmation_pending: false,
         all_tracks_failure_defer_started: None,
         deferred_all_tracks_failed: None,
         privacy_updates: None,
@@ -1738,23 +1740,20 @@ async fn run_inner(
                 if let Err(failure) = state.absorb_terminal_track_failures(&ctl_tx) {
                     break Err(failure);
                 }
-                if state.physical_topology_poll_requested && !physical_poll_in_flight {
-                    state.physical_topology_poll_requested = false;
-                    if let Some(reply_rx) = maybe_request_physical_topology_poll(
-                        &state,
-                        &media_tx,
-                        &mut physical_poll_in_flight,
-                    ) {
-                        let poll_tx = physical_poll_tx.clone();
-                        tokio::spawn(async move {
-                            let observation = await_physical_topology_reply(
-                                reply_rx,
-                                PHYSICAL_TOPOLOGY_ENUM_TIMEOUT,
-                            )
-                            .await;
-                            let _ = poll_tx.send(observation);
-                        });
-                    }
+                if let Some(reply_rx) = start_requested_physical_topology_poll(
+                    &state,
+                    &media_tx,
+                    &mut physical_poll_in_flight,
+                ) {
+                    let poll_tx = physical_poll_tx.clone();
+                    tokio::spawn(async move {
+                        let observation = await_physical_topology_reply(
+                            reply_rx,
+                            PHYSICAL_TOPOLOGY_ENUM_TIMEOUT,
+                        )
+                        .await;
+                        let _ = poll_tx.send(observation);
+                    });
                 }
                 state.forward_privacy_updates(&ctl_tx);
                 if let Err(failure) = sync_tracks_after_capability_timeout(
@@ -1965,12 +1964,20 @@ async fn run_egress_task(
                         }
                     }
                     Some(EgressControlItem::TrackControl { message, fence }) => {
-                        match transport.send_control(&message).await {
-                            Ok(()) => {
+                        match transport.admit_control_for_recovery(&message).await {
+                            Ok(admission) => {
+                                if let Err(error) = admission.first_send_result {
+                                    debug!(
+                                        %error,
+                                        track_id = fence.track_id,
+                                        "reliable track configuration initial send failed; reliable queue owns retransmission"
+                                    );
+                                    last_control_send_error = Some(error.to_string());
+                                }
                                 media.track_control_sent(fence);
                             }
                             Err(error) => {
-                                warn!(%error, track_id = fence.track_id, "reliable track configuration send failed; isolating track");
+                                warn!(%error, track_id = fence.track_id, "reliable track configuration was not admitted; isolating track");
                                 last_control_send_error = Some(error.to_string());
                                 media.track_control_failed(fence, error.to_string());
                             }
@@ -2886,7 +2893,7 @@ impl CtlState {
                 });
             let initial_bounded_confirmation = self.physical_topology_candidate.is_none()
                 && (self.all_tracks_failure_defer_started.is_none()
-                    || self.physical_topology_poll_requested)
+                    || self.physical_topology_confirmation_pending)
                 && !failure_record_ids.is_empty()
                 && failure_record_ids.iter().all(|display_id| {
                     self.topology
@@ -2902,7 +2909,7 @@ impl CtlState {
                 self.all_tracks_failure_defer_started
                     .get_or_insert_with(Instant::now);
                 if initial_bounded_confirmation {
-                    self.physical_topology_poll_requested = true;
+                    self.physical_topology_confirmation_pending = true;
                 }
                 debug!(
                     displays = ?failure_record_ids,
@@ -3187,6 +3194,21 @@ fn maybe_request_physical_topology_poll(
     Some(reply_rx)
 }
 
+/// Starts the immediate poll requested by a deferred all-tracks failure.
+///
+/// The confirmation stays pending from the request until `apply_physical_topology_update`
+/// consumes one observation; launching the poll never clears it. At most one poll is in flight.
+fn start_requested_physical_topology_poll(
+    state: &CtlState,
+    media_tx: &std_mpsc::Sender<MediaCmd>,
+    in_flight: &mut bool,
+) -> Option<oneshot::Receiver<Result<DisplayTopology, String>>> {
+    if !state.physical_topology_confirmation_pending {
+        return None;
+    }
+    maybe_request_physical_topology_poll(state, media_tx, in_flight)
+}
+
 /// Waits for one media-thread physical topology reply with a bounded timeout.
 ///
 /// A dropped reply or timeout is converted into a read error so the caller keeps the previous
@@ -3219,6 +3241,10 @@ async fn apply_physical_topology_update<S: ControlSend + Sync>(
     ctl_tx: &S,
     observation: Result<DisplayTopology, String>,
 ) -> Result<bool, SessionFailure> {
+    // Consuming an observation ends the pending immediate confirmation even when the result is
+    // a read failure or the session is no longer authenticated; the deferred summary is
+    // revalidated on the next absorb pass.
+    state.physical_topology_confirmation_pending = false;
     if !state.authenticated {
         state.physical_topology_candidate = None;
         return Ok(false);
@@ -4585,7 +4611,7 @@ mod tests {
             },
             topology: info.topology.clone(),
             physical_topology_candidate: None,
-            physical_topology_poll_requested: false,
+            physical_topology_confirmation_pending: false,
             all_tracks_failure_defer_started: None,
             deferred_all_tracks_failed: None,
             privacy_updates: None,
@@ -6487,16 +6513,36 @@ mod tests {
         }
     }
 
-    /// Completes the requested immediate poll with an unchanged physical topology.
-    fn reject_after_unchanged_physical_confirmation(
+    /// Completes the requested immediate confirmation with an unchanged physical topology through
+    /// the real update path, then requires the deferred all-track failure to reject.
+    async fn reject_after_unchanged_physical_confirmation(
         state: &mut CtlState,
         ctl_tx: &mpsc::UnboundedSender<ControlMessage>,
     ) -> SessionFailure {
         state
             .absorb_terminal_track_failures(ctl_tx)
             .expect("first all-failure pass requests a bounded physical confirmation");
-        assert!(state.physical_topology_poll_requested);
-        state.physical_topology_poll_requested = false;
+        assert!(state.physical_topology_confirmation_pending);
+        state
+            .absorb_terminal_track_failures(ctl_tx)
+            .expect("a pending physical confirmation must defer before its response is consumed");
+        let settings = HostSettings {
+            device_id: "desktop-host-test".into(),
+            device_name: "PrismaDesk Host Test".into(),
+            password: Some("Secret99".into()),
+            quality: EncodeQualityMode::VisualLossless444,
+            target_fps: 60,
+            max_bitrate_kbps: 20_000,
+            fec_overhead_percent: 20,
+        };
+        let (media_tx, _media_rx) = std_mpsc::channel();
+        let observation = Ok(state.topology.clone());
+        assert!(
+            !apply_physical_topology_update(state, &settings, &media_tx, ctl_tx, observation)
+                .await
+                .expect("unchanged physical topology observation must apply cleanly")
+        );
+        assert!(!state.physical_topology_confirmation_pending);
         state
             .absorb_terminal_track_failures(ctl_tx)
             .expect_err("unchanged topology rejects after the bounded confirmation")
@@ -6565,6 +6611,60 @@ mod tests {
         client_tx.set_direct_peer(host_addr, TransportTier::LanDirect);
         host_tx.set_direct_peer(client_addr, TransportTier::LanDirect);
         (client_tx, host_tx)
+    }
+
+    /// Builds a host transport with no direct or relay path installed, so reliable admission can
+    /// succeed while the initial network send fails.
+    fn host_transport_without_active_path(session_id: u64) -> Arc<HybridSessionTransport> {
+        let client_key = DeviceIdentity::generate();
+        let host_key = DeviceIdentity::generate();
+        let host_sock =
+            Arc::new(HybridSessionTransport::bind_dual_stack_any().expect("host socket"));
+        let host_cipher = Arc::new(
+            SessionCipher::from_ecdh(&host_key, &client_key.public_bytes(), session_id, false)
+                .expect("host cipher"),
+        );
+        Arc::new(HybridSessionTransport::new(
+            host_sock,
+            session_id,
+            "e10-host",
+            host_cipher,
+            1,
+        ))
+    }
+
+    /// Spawns the production egress task over a test transport and returns its control sender.
+    fn spawn_test_egress_task(
+        transport: Arc<HybridSessionTransport>,
+        media: Arc<MediaGate>,
+    ) -> (EgressControlSender, tokio::task::JoinHandle<()>) {
+        let (control_tx, ctl_rx) = mpsc::unbounded_channel::<EgressControlItem>();
+        let sender = EgressControlSender { tx: control_tx };
+        let (_cursor_tx, cursor_rx) = mpsc::channel(CURSOR_QUEUE_CAPACITY);
+        let (_audio_tx, audio_rx) = mpsc::channel(AUDIO_QUEUE_CAPACITY);
+        let (_retx_tx, retx_rx) = mpsc::channel(RETRANSMIT_QUEUE_CAPACITY);
+        let (_shard_tx, shard_rx) = media_flow::async_video_queue(HOST_VIDEO_QUEUE_LIMITS);
+        let egress = tokio::spawn(run_egress_task(
+            transport, ctl_rx, cursor_rx, audio_rx, retx_rx, shard_rx, media,
+        ));
+        (sender, egress)
+    }
+
+    fn configure_video_track_message(track_id: u16, display_id: u32) -> ControlMessage {
+        let profile = e10_profile(VideoCodec::H264, ChromaFormat::Yuv420);
+        ControlMessage::ConfigureVideoTrack(VideoTrackConfig {
+            track_id,
+            target_id: u64::from(display_id),
+            codec: profile.codec,
+            chroma: profile.chroma,
+            bit_depth: profile.bit_depth,
+            quality_mode: profile.quality_mode,
+            width: profile.width,
+            height: profile.height,
+            target_fps: profile.target_fps,
+            max_bitrate_kbps: profile.max_bitrate_kbps,
+            intra_refresh: profile.intra_refresh,
+        })
     }
 
     async fn assert_backend_init_failure_delivered(fed: bool, session_id: u64) {
@@ -6847,7 +6947,7 @@ mod tests {
         control.next_track_id = 2;
         control.media = Arc::clone(&media.media);
         let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel();
-        let failure = reject_after_unchanged_physical_confirmation(&mut control, &ctl_tx);
+        let failure = reject_after_unchanged_physical_confirmation(&mut control, &ctl_tx).await;
         let expected_error =
             format!("{E10_TERMINAL_PREFIX}: display 0 rejected the compatibility encode");
         assert!(failure.rejection_queued);
@@ -7147,16 +7247,18 @@ mod tests {
             VideoCodec::H264,
             ChromaFormat::Yuv420,
         ))));
-        backend_state
-            .lock()
-            .configure_errors
-            .insert(0, terminal_error.clone());
+        {
+            let mut fake = backend_state.lock();
+            fake.topology = info.topology.clone();
+            fake.configure_errors.insert(0, terminal_error.clone());
+        }
         let media = FakeMediaLoop::start(Arc::clone(&backend_state)).await;
         let mut state = test_state(
             &info,
             direct_ip(70),
             Arc::new(Mutex::new(AuthThrottle::new())),
         );
+        state.authenticated = true;
         state.view_mode = SessionViewMode::FullDesktop {
             active_display_ids: vec![0, 1],
         };
@@ -7173,8 +7275,31 @@ mod tests {
         sync_tracks(&mut state, &params.settings, &media.media_tx, &ctl_tx)
             .await
             .expect("selecting only the terminal display first requests physical confirmation");
-        assert!(state.physical_topology_poll_requested);
-        state.physical_topology_poll_requested = false;
+        assert!(state.physical_topology_confirmation_pending);
+        let mut in_flight = false;
+        let reply_rx =
+            start_requested_physical_topology_poll(&state, &media.media_tx, &mut in_flight)
+                .expect("the terminal-only selection requests an immediate physical poll");
+        assert!(state.physical_topology_confirmation_pending);
+        assert!(in_flight);
+        state
+            .absorb_terminal_track_failures(&ctl_tx)
+            .expect("an in-flight confirmation must not reject the terminal-only selection");
+        let observation = await_physical_topology_reply(reply_rx, Duration::from_secs(2))
+            .await
+            .expect("fake media loop answers the physical topology poll");
+        assert!(
+            !apply_physical_topology_update(
+                &mut state,
+                &params.settings,
+                &media.media_tx,
+                &ctl_tx,
+                Ok(observation),
+            )
+            .await
+            .expect("unchanged physical topology observation must apply cleanly")
+        );
+        assert!(!state.physical_topology_confirmation_pending);
         let failure = state
             .absorb_terminal_track_failures(&ctl_tx)
             .expect_err("unchanged topology must reject the terminal-only selection");
@@ -7317,7 +7442,7 @@ mod tests {
         control.next_track_id = 3;
         control.media = Arc::clone(&media.media);
         let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel();
-        let failure = reject_after_unchanged_physical_confirmation(&mut control, &ctl_tx);
+        let failure = reject_after_unchanged_physical_confirmation(&mut control, &ctl_tx).await;
         assert!(failure.rejection_queued);
         let reason = failure.reason.clone();
         let first = reason
@@ -7410,7 +7535,7 @@ mod tests {
         control.next_track_id = 3;
         control.media = Arc::clone(&media.media);
         let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel();
-        let failure = reject_after_unchanged_physical_confirmation(&mut control, &ctl_tx);
+        let failure = reject_after_unchanged_physical_confirmation(&mut control, &ctl_tx).await;
         assert!(failure.rejection_queued);
         assert!(
             failure.reason.contains(
@@ -8528,6 +8653,175 @@ mod tests {
             ctl_rx.try_recv(),
             Ok(ControlMessage::RemoveVideoTrack { track_id: 1 })
         ));
+    }
+
+    #[tokio::test]
+    async fn reliable_queue_taking_track_config_keeps_track_ready_after_initial_send_failure() {
+        let session_id = 0xE10F_1058;
+        let info = single_physical_display_info();
+        let host_tx = host_transport_without_active_path(session_id);
+        assert!(
+            host_tx.active_path().is_none(),
+            "the first network send must fail without an active path"
+        );
+        let media = Arc::new(MediaGate::new());
+        let generation = media.begin_track_profile(1);
+        let token = media.track_token(1).expect("track token");
+        let fence = TrackFence {
+            epoch: media.current(),
+            track_id: 1,
+            display_id: 0,
+            profile_generation: generation,
+            track_token: token,
+        };
+        let mut state = test_state(
+            &info,
+            direct_ip(103),
+            Arc::new(Mutex::new(AuthThrottle::new())),
+        );
+        state.authenticated = true;
+        state.tracks = BTreeMap::from([(1, 0)]);
+        state.media = Arc::clone(&media);
+        let (ctl_tx, egress) = spawn_test_egress_task(Arc::clone(&host_tx), Arc::clone(&media));
+        assert!(media.send_track_configuration(
+            fence,
+            configure_video_track_message(1, 0),
+            &ctl_tx,
+        ));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !media.track_is_ready(fence) {
+            assert!(
+                Instant::now() < deadline,
+                "egress must mark the track ready when the reliable queue takes ownership"
+            );
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert_eq!(
+            host_tx.pending_reliable_control_count(),
+            1,
+            "the admitted Configure stays queued for retransmission"
+        );
+        assert_eq!(media.track_token(1), Some(token));
+        assert!(media.take_quarantined_tracks().is_empty());
+        assert!(media.take_terminal_tracks().is_empty());
+
+        state
+            .absorb_terminal_track_failures(&ctl_tx)
+            .expect("queue-owned admission must keep the session healthy");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            host_tx.pending_reliable_control_count(),
+            1,
+            "no RemoveVideoTrack may be queued for an admitted track configuration"
+        );
+        assert!(
+            media.track_is_ready(fence),
+            "the track remains ready while reliable retransmission owns the Configure"
+        );
+        assert_eq!(media.track_token(1), Some(token));
+        assert_eq!(state.tracks, BTreeMap::from([(1, 0)]));
+        assert!(media.take_quarantined_tracks().is_empty());
+        egress.abort();
+        let _ = egress.await;
+    }
+
+    #[tokio::test]
+    async fn reliable_queue_admission_failure_isolates_track_and_removes_it() {
+        let session_id = 0xE10F_1059;
+        let info = single_physical_display_info();
+        let host_tx = host_transport_without_active_path(session_id);
+        for _ in 0..prismadesk_net::MAX_PENDING_RELIABLE_CONTROL_MESSAGES {
+            assert!(
+                host_tx
+                    .send_control(&ControlMessage::VideoFeedback(
+                        VideoFeedback::RequestKeyframe { track_id: 1 }
+                    ))
+                    .await
+                    .is_err(),
+                "filling the reliable queue without an active path still fails the first send"
+            );
+        }
+        assert_eq!(
+            host_tx.pending_reliable_control_count(),
+            prismadesk_net::MAX_PENDING_RELIABLE_CONTROL_MESSAGES
+        );
+        let media = Arc::new(MediaGate::new());
+        let generation = media.begin_track_profile(1);
+        let token = media.track_token(1).expect("track token");
+        let fence = TrackFence {
+            epoch: media.current(),
+            track_id: 1,
+            display_id: 0,
+            profile_generation: generation,
+            track_token: token,
+        };
+        let mut state = test_state(
+            &info,
+            direct_ip(104),
+            Arc::new(Mutex::new(AuthThrottle::new())),
+        );
+        state.authenticated = true;
+        state.tracks = BTreeMap::from([(1, 0)]);
+        state.media = Arc::clone(&media);
+        let (egress_tx, egress) = spawn_test_egress_task(Arc::clone(&host_tx), Arc::clone(&media));
+        assert!(media.send_track_configuration(
+            fence,
+            configure_video_track_message(1, 0),
+            &egress_tx,
+        ));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while media.track_token(1).is_some() {
+            assert!(
+                Instant::now() < deadline,
+                "a full reliable queue must reject admission and isolate the track"
+            );
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert!(!media.track_is_ready(fence));
+
+        let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel();
+        state
+            .absorb_terminal_track_failures(&ctl_tx)
+            .expect("one isolated track must not reject the session");
+        assert!(state.tracks.is_empty());
+        let record = state
+            .track_failures
+            .get(&0)
+            .expect("isolated track failure must be recorded for its display");
+        assert_eq!(record.track_id, 1);
+        assert!(
+            record.error.starts_with(TRACK_CONTROL_SEND_FAILURE_PREFIX),
+            "unexpected isolation error: {}",
+            record.error
+        );
+        assert!(
+            record.error.contains("reliable control queue full"),
+            "unexpected isolation error: {}",
+            record.error
+        );
+        assert!(media.take_quarantined_tracks().is_empty());
+        assert!(media.take_terminal_tracks().is_empty());
+        let messages: Vec<ControlMessage> = std::iter::from_fn(|| ctl_rx.try_recv().ok()).collect();
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|message| matches!(
+                    message,
+                    ControlMessage::RemoveVideoTrack { track_id } if *track_id == 1
+                ))
+                .count(),
+            1,
+            "the isolated track must be removed explicitly: {messages:?}"
+        );
+        assert!(!messages.iter().any(|message| matches!(
+            message,
+            ControlMessage::AuthResult {
+                accepted: false,
+                ..
+            }
+        )));
+        egress.abort();
+        let _ = egress.await;
     }
 
     #[tokio::test]
@@ -10260,7 +10554,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn hot_unplug_after_poll_requests_immediate_confirmation_before_first_candidate() {
+    async fn hot_unplug_immediate_confirmation_in_flight_defers_until_unchanged_response() {
         let info = single_physical_display_info();
         let (params, _) = test_params(0xE060_0100, "Secret99");
         let mut state = test_state(
@@ -10285,18 +10579,38 @@ mod tests {
                 .media
                 .record_all_tracks_failed(state.media.current(), vec![failure])
         );
-        let (media_tx, _media_rx) = std_mpsc::channel();
+        let (media_tx, media_rx) = std_mpsc::channel();
         let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel();
 
         state
             .absorb_terminal_track_failures(&ctl_tx)
             .expect("failure before the first removal candidate must not reject");
         assert!(state.physical_topology_candidate.is_none());
-        assert!(state.physical_topology_poll_requested);
+        assert!(state.physical_topology_confirmation_pending);
         assert!(state.deferred_all_tracks_failed.is_some());
+        let mut in_flight = false;
+        let mut reply_rx =
+            start_requested_physical_topology_poll(&state, &media_tx, &mut in_flight)
+                .expect("the deferred failure requests an immediate physical poll");
+        assert!(in_flight);
+        assert!(
+            state.physical_topology_confirmation_pending,
+            "starting the immediate poll must keep the confirmation pending"
+        );
+        let poll_reply = match media_rx.try_recv().expect("poll command queued") {
+            MediaCmd::PollPhysicalTopology { reply } => reply,
+            _ => panic!("expected PollPhysicalTopology"),
+        };
+        assert!(
+            reply_rx.try_recv().is_err(),
+            "the poll oneshot must still be unanswered"
+        );
         state
             .absorb_terminal_track_failures(&ctl_tx)
-            .expect("a queued immediate confirmation must run before rejection");
+            .expect("an unanswered in-flight confirmation must keep deferring");
+        state
+            .absorb_terminal_track_failures(&ctl_tx)
+            .expect("a second in-flight absorb pass must also defer");
         let early_controls: Vec<ControlMessage> =
             std::iter::from_fn(|| ctl_rx.try_recv().ok()).collect();
         assert!(!early_controls.iter().any(|message| matches!(
@@ -10306,22 +10620,166 @@ mod tests {
                 ..
             }
         )));
+        assert!(state.physical_topology_confirmation_pending);
 
-        let empty = DisplayTopology {
-            displays: Vec::new(),
-            privacy_blank_screen: false,
-        };
+        poll_reply
+            .send(Ok(info.topology.clone()))
+            .expect("deliver the unchanged physical observation");
+        let observation = await_physical_topology_reply(reply_rx, Duration::from_secs(2))
+            .await
+            .expect("unchanged physical topology observation");
         assert!(
             !apply_physical_topology_update(
                 &mut state,
                 &params.settings,
                 &media_tx,
                 &ctl_tx,
-                Ok(empty.clone()),
+                Ok(observation),
             )
             .await
-            .expect("first immediate observation")
+            .expect("unchanged physical topology observation must apply cleanly")
         );
+        assert!(!state.physical_topology_confirmation_pending);
+        let failure = state
+            .absorb_terminal_track_failures(&ctl_tx)
+            .expect_err("unchanged topology rejects after the consumed confirmation");
+        assert!(failure.rejection_queued);
+        assert_eq!(
+            failure.reason,
+            "host capture/encode failed: track 1 (display 0): display disappeared after the preceding poll"
+        );
+    }
+
+    #[tokio::test]
+    async fn in_flight_unanswered_confirmation_still_rejects_at_total_deferral_deadline() {
+        let info = single_physical_display_info();
+        let (_params, _) = test_params(0xE060_0102, "Secret99");
+        let (media_tx, media_rx) = std_mpsc::channel();
+        let mut state = test_state(
+            &info,
+            direct_ip(105),
+            Arc::new(Mutex::new(AuthThrottle::new())),
+        );
+        state.authenticated = true;
+        state.tracks = BTreeMap::from([(1, 0)]);
+        let generation = state.media.begin_track_profile(1);
+        let failure = TrackFailure {
+            epoch: state.media.current(),
+            track_id: 1,
+            display_id: 0,
+            profile_generation: generation,
+            track_token: state.media.track_token(1).expect("failure token"),
+            error: "no response before deadline".into(),
+        };
+        assert!(state.media.record_quarantined_track(failure.clone()));
+        assert!(
+            state
+                .media
+                .record_all_tracks_failed(state.media.current(), vec![failure])
+        );
+        let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel();
+        state
+            .absorb_terminal_track_failures(&ctl_tx)
+            .expect("the initial failure requests a bounded confirmation");
+        let mut in_flight = false;
+        let mut reply_rx =
+            start_requested_physical_topology_poll(&state, &media_tx, &mut in_flight)
+                .expect("the deferred failure starts an immediate physical poll");
+        let _poll_reply = match media_rx.try_recv().expect("poll command queued") {
+            MediaCmd::PollPhysicalTopology { reply } => reply,
+            _ => panic!("expected PollPhysicalTopology"),
+        };
+        assert!(reply_rx.try_recv().is_err());
+        state
+            .absorb_terminal_track_failures(&ctl_tx)
+            .expect("the in-flight confirmation defers before the total deadline");
+        let started = state.all_tracks_failure_defer_started.expect("deadline");
+        state.all_tracks_failure_defer_started =
+            Some(started - ALL_TRACK_FAILURE_TOPOLOGY_DEFER_LIMIT);
+        let rejection = state
+            .absorb_terminal_track_failures(&ctl_tx)
+            .expect_err("an unanswered confirmation cannot outlive the total deferral deadline");
+        assert!(rejection.reason.contains("no response before deadline"));
+        assert!(state.physical_topology_confirmation_pending);
+        let messages: Vec<ControlMessage> = std::iter::from_fn(|| ctl_rx.try_recv().ok()).collect();
+        assert!(messages.iter().any(|message| matches!(
+            message,
+            ControlMessage::AuthResult {
+                accepted: false,
+                ..
+            }
+        )));
+    }
+
+    #[tokio::test]
+    async fn in_flight_immediate_confirmation_connects_after_consecutive_empty_observations() {
+        let info = single_physical_display_info();
+        let (params, _) = test_params(0xE060_0101, "Secret99");
+        let (media_tx, media_rx) = std_mpsc::channel();
+        let mut state = test_state(
+            &info,
+            direct_ip(102),
+            Arc::new(Mutex::new(AuthThrottle::new())),
+        );
+        state.authenticated = true;
+        state.tracks = BTreeMap::from([(1, 0)]);
+        let generation = state.media.begin_track_profile(1);
+        let failure = TrackFailure {
+            epoch: state.media.current(),
+            track_id: 1,
+            display_id: 0,
+            profile_generation: generation,
+            track_token: state.media.track_token(1).expect("failure token"),
+            error: "display removed while streaming".into(),
+        };
+        assert!(state.media.record_quarantined_track(failure.clone()));
+        assert!(
+            state
+                .media
+                .record_all_tracks_failed(state.media.current(), vec![failure])
+        );
+        let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel();
+        state
+            .absorb_terminal_track_failures(&ctl_tx)
+            .expect("the initial failure requests a bounded confirmation");
+        assert!(state.physical_topology_confirmation_pending);
+        let mut in_flight = false;
+        let reply_rx = start_requested_physical_topology_poll(&state, &media_tx, &mut in_flight)
+            .expect("the deferred failure starts an immediate physical poll");
+        assert!(state.physical_topology_confirmation_pending);
+        assert!(in_flight);
+        let poll_reply = match media_rx.try_recv().expect("poll command queued") {
+            MediaCmd::PollPhysicalTopology { reply } => reply,
+            _ => panic!("expected PollPhysicalTopology"),
+        };
+        state
+            .absorb_terminal_track_failures(&ctl_tx)
+            .expect("the in-flight confirmation must keep deferring");
+        let empty = DisplayTopology {
+            displays: Vec::new(),
+            privacy_blank_screen: false,
+        };
+        poll_reply
+            .send(Ok(empty.clone()))
+            .expect("deliver the first empty observation");
+        let observation = await_physical_topology_reply(reply_rx, Duration::from_secs(2))
+            .await
+            .expect("first empty physical topology observation");
+        assert!(
+            !apply_physical_topology_update(
+                &mut state,
+                &params.settings,
+                &media_tx,
+                &ctl_tx,
+                Ok(observation),
+            )
+            .await
+            .expect("first empty observation records a candidate")
+        );
+        assert!(!state.physical_topology_confirmation_pending);
+        state
+            .absorb_terminal_track_failures(&ctl_tx)
+            .expect("the pending empty candidate keeps deferring");
         assert!(
             apply_physical_topology_update(
                 &mut state,
@@ -10331,16 +10789,38 @@ mod tests {
                 Ok(empty),
             )
             .await
-            .expect("second observation confirms removal")
+            .expect("second empty observation confirms the removal")
         );
+        assert!(state.topology.displays.is_empty());
         state
             .absorb_terminal_track_failures(&ctl_tx)
-            .expect("confirmed empty selection stays connected");
+            .expect("the confirmed empty selection keeps the session connected");
+        assert!(state.deferred_all_tracks_failed.is_none());
+        let messages: Vec<ControlMessage> = std::iter::from_fn(|| ctl_rx.try_recv().ok()).collect();
+        assert!(
+            messages.iter().any(|message| matches!(
+                message,
+                ControlMessage::DisplayTopologyChanged(topology) if topology.displays.is_empty()
+            )),
+            "confirmed removal must announce the empty topology: {messages:?}"
+        );
+        assert!(
+            !messages.iter().any(|message| matches!(
+                message,
+                ControlMessage::AuthResult {
+                    accepted: false,
+                    ..
+                }
+            )),
+            "consecutive empty observations must keep the session alive: {messages:?}"
+        );
     }
 
-    #[test]
-    fn changing_physical_candidates_cannot_extend_all_failure_deferral_forever() {
+    #[tokio::test]
+    async fn changing_physical_candidates_cannot_extend_all_failure_deferral_forever() {
         let info = single_physical_display_info();
+        let (params, _) = test_params(0xE060_0110, "Secret99");
+        let (media_tx, _media_rx) = std_mpsc::channel();
         let mut state = test_state(
             &info,
             direct_ip(101),
@@ -10363,15 +10843,71 @@ mod tests {
                 .media
                 .record_all_tracks_failed(state.media.current(), vec![failure])
         );
-        state.physical_topology_candidate = Some(DisplayTopology {
-            displays: Vec::new(),
-            privacy_blank_screen: false,
-        });
         let (ctl_tx, _ctl_rx) = mpsc::unbounded_channel();
         state
             .absorb_terminal_track_failures(&ctl_tx)
-            .expect("candidate initially defers");
+            .expect("the initial failure requests a bounded confirmation");
+        assert!(state.physical_topology_confirmation_pending);
         let started = state.all_tracks_failure_defer_started.expect("deadline");
+        let removed = DisplayTopology {
+            displays: Vec::new(),
+            privacy_blank_screen: false,
+        };
+        let resized = DisplayTopology {
+            displays: vec![physical_descriptor(0, true, 0, 1280, 720)],
+            privacy_blank_screen: false,
+        };
+
+        // Alternating observations replace the pending candidate instead of confirming it. Each
+        // change still covers the failed display, so deferral stays governed by the fixed total
+        // deadline rather than restarting or outliving it.
+        assert!(
+            !apply_physical_topology_update(
+                &mut state,
+                &params.settings,
+                &media_tx,
+                &ctl_tx,
+                Ok(removed.clone()),
+            )
+            .await
+            .expect("first changed observation")
+        );
+        assert_eq!(state.physical_topology_candidate, Some(removed.clone()));
+        state
+            .absorb_terminal_track_failures(&ctl_tx)
+            .expect("first pending candidate defers");
+        assert!(
+            !apply_physical_topology_update(
+                &mut state,
+                &params.settings,
+                &media_tx,
+                &ctl_tx,
+                Ok(resized.clone()),
+            )
+            .await
+            .expect("second distinct observation replaces the candidate")
+        );
+        assert_eq!(state.physical_topology_candidate, Some(resized.clone()));
+        state
+            .absorb_terminal_track_failures(&ctl_tx)
+            .expect("changed pending candidate defers within the deadline");
+        assert!(
+            !apply_physical_topology_update(
+                &mut state,
+                &params.settings,
+                &media_tx,
+                &ctl_tx,
+                Ok(removed.clone()),
+            )
+            .await
+            .expect("third distinct observation replaces the candidate again")
+        );
+        assert_eq!(state.physical_topology_candidate, Some(removed));
+        assert_eq!(
+            state.all_tracks_failure_defer_started,
+            Some(started),
+            "changing candidates must not reset the total deferral deadline"
+        );
         state.all_tracks_failure_defer_started =
             Some(started - ALL_TRACK_FAILURE_TOPOLOGY_DEFER_LIMIT);
         let rejection = state
@@ -10781,7 +11317,7 @@ mod tests {
                 .media
                 .record_all_tracks_failed(epoch, vec![media_failure])
         );
-        let failure = reject_after_unchanged_physical_confirmation(&mut state, &ctl_tx);
+        let failure = reject_after_unchanged_physical_confirmation(&mut state, &ctl_tx).await;
         assert!(failure.rejection_queued);
         assert!(
             failure
@@ -10838,7 +11374,7 @@ mod tests {
                 .media
                 .record_all_tracks_failed(epoch, vec![media_failure])
         );
-        let failure = reject_after_unchanged_physical_confirmation(&mut state, &ctl_tx);
+        let failure = reject_after_unchanged_physical_confirmation(&mut state, &ctl_tx).await;
         assert!(failure.rejection_queued);
         assert!(
             failure
@@ -10926,7 +11462,7 @@ mod tests {
                 .media
                 .record_all_tracks_failed(second_epoch, vec![second_failure])
         );
-        let failure = reject_after_unchanged_physical_confirmation(&mut state, &ctl_tx);
+        let failure = reject_after_unchanged_physical_confirmation(&mut state, &ctl_tx).await;
         assert!(failure.rejection_queued);
         assert!(
             failure
@@ -11057,7 +11593,7 @@ mod tests {
         assert!(state.media.record_all_tracks_failed(epoch, vec![failure]));
         assert!(state.track_failures.is_empty());
         let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel();
-        let failure = reject_after_unchanged_physical_confirmation(&mut state, &ctl_tx);
+        let failure = reject_after_unchanged_physical_confirmation(&mut state, &ctl_tx).await;
         assert!(failure.rejection_queued);
         assert!(
             failure
