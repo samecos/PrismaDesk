@@ -1,0 +1,318 @@
+//! E10 regression tests for capability-bounded driver profile selection.
+
+use super::*;
+use bytes::Bytes;
+use std::sync::{Arc, Mutex};
+
+use crate::capture_dxgi_wgc::{CapturedFrame, CapturedPixelSource};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum EncoderEvent {
+    Create(VideoCodec, ChromaFormat),
+    ForceKeyframe(VideoCodec),
+    Encode {
+        codec: VideoCodec,
+        force_idr: bool,
+    },
+}
+
+struct MockEncoder {
+    config: NvencSessionConfig,
+    fail_next_encode: bool,
+    forced: bool,
+    frame_counter: u32,
+    events: Arc<Mutex<Vec<EncoderEvent>>>,
+}
+
+impl MockEncoder {
+    fn new(
+        config: NvencSessionConfig,
+        fail_next_encode: bool,
+        events: Arc<Mutex<Vec<EncoderEvent>>>,
+    ) -> Self {
+        Self {
+            config,
+            fail_next_encode,
+            forced: false,
+            frame_counter: 0,
+            events,
+        }
+    }
+}
+
+impl VideoEncoderBackend for MockEncoder {
+    fn config(&self) -> &NvencSessionConfig {
+        &self.config
+    }
+
+    fn is_hardware(&self) -> bool {
+        true
+    }
+
+    fn backend_name(&self) -> &'static str {
+        "mock-nvenc"
+    }
+
+    fn force_keyframe(&mut self) {
+        self.forced = true;
+        self.events
+            .lock()
+            .unwrap()
+            .push(EncoderEvent::ForceKeyframe(self.config.codec));
+    }
+
+    fn last_frame_id(&self) -> u32 {
+        self.frame_counter
+    }
+
+    fn reconfigure(&mut self, config: NvencSessionConfig) -> Result<(), EncoderError> {
+        self.config = config;
+        Ok(())
+    }
+
+    fn encode_frame(
+        &mut self,
+        frame: &CapturedFrame,
+        force_idr: bool,
+    ) -> Result<Vec<EncodedFrameOutput>, EncoderError> {
+        self.events.lock().unwrap().push(EncoderEvent::Encode {
+            codec: self.config.codec,
+            force_idr,
+        });
+        if self.fail_next_encode {
+            self.fail_next_encode = false;
+            return Err(EncoderError::NvencCall {
+                call: "mockLazyInit",
+                status: 1,
+                detail: "injected lazy initialization failure".into(),
+            });
+        }
+        self.frame_counter += 1;
+        let is_keyframe = force_idr || self.forced;
+        self.forced = false;
+        Ok(vec![EncodedFrameOutput {
+            substream_id: 0,
+            frame_id: self.frame_counter,
+            is_keyframe,
+            is_intra_refresh: false,
+            host_encode_us: 1,
+            format_tag: self.config.format_tag(),
+            capture_pts_us: frame.capture_timestamp_us,
+            bitstream: Bytes::from_static(b"mock"),
+        }])
+    }
+
+    fn invalidate_reference_frames(
+        &mut self,
+        _damaged_frame_id: u32,
+        _last_good_frame_id: u32,
+    ) -> Result<bool, EncoderError> {
+        Ok(false)
+    }
+
+    fn last_invalidation(&self) -> Option<ReferenceInvalidationRecord> {
+        None
+    }
+}
+
+fn one_shot_encoder(
+    initial_config: NvencSessionConfig,
+    fallback_fails: bool,
+    events: Arc<Mutex<Vec<EncoderEvent>>>,
+) -> first_frame_fallback::OneShotEncoder<
+    impl FnMut(NvencSessionConfig) -> Result<Box<dyn VideoEncoderBackend>, EncoderError> + Send,
+> {
+    // The initial mock represents a successful try_create followed by a lazy first-frame failure.
+    let initial = Box::new(MockEncoder::new(initial_config, true, events.clone()));
+    let factory_events = events;
+    let create = move |config: NvencSessionConfig| {
+        factory_events
+            .lock()
+            .unwrap()
+            .push(EncoderEvent::Create(config.codec, config.chroma));
+        Ok(Box::new(MockEncoder::new(
+            config,
+            fallback_fails,
+            factory_events.clone(),
+        )) as Box<dyn VideoEncoderBackend>)
+    };
+    first_frame_fallback::OneShotEncoder::new(initial, create, false)
+}
+
+fn test_frame() -> CapturedFrame {
+    CapturedFrame {
+        surface_id: 0,
+        width: 2,
+        height: 2,
+        frame_seq: 1,
+        capture_timestamp_us: 1,
+        dirty_rects: Vec::new(),
+        cursor_update: None,
+        pixels: CapturedPixelSource::CpuBgra(vec![0; 2 * 2 * 4]),
+    }
+}
+
+fn h264_420_config() -> NvencSessionConfig {
+    NvencSessionConfig::negotiate(
+        &GpuCapabilityProfile::rtx_5070_ti(),
+        &ClientCodecCaps::default(),
+        EncodeQualityMode::AdaptiveWan,
+        1920,
+        1080,
+        60,
+        40_000,
+    )
+}
+
+fn av1_444_config() -> NvencSessionConfig {
+    NvencSessionConfig::negotiate(
+        &GpuCapabilityProfile::rtx_5070_ti(),
+        &ClientCodecCaps {
+            supports_av1_444_hw: true,
+            ..ClientCodecCaps::default()
+        },
+        EncodeQualityMode::VisualLossless444,
+        1920,
+        1080,
+        60,
+        40_000,
+    )
+}
+
+#[test]
+fn e10_create_h264_rejection_has_no_cross_codec_candidate() {
+    let config = h264_420_config();
+    let candidates = NvencHardwareEncoder::driver_creation_candidates(config.clone(), None)
+        .expect("valid H.264");
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].codec, VideoCodec::H264);
+    assert_eq!(candidates[0].chroma, ChromaFormat::Yuv420);
+    assert!(
+        config.fallback_after_first_frame_failure().is_none(),
+        "terminal H.264 must not gain an AV1/HEVC retry when the driver rejects it"
+    );
+}
+
+#[test]
+fn e10_create_av1_444_rejection_does_not_substitute_hevc() {
+    let config = av1_444_config();
+    let err = NvencHardwareEncoder::driver_creation_candidates(config.clone(), Some(false))
+        .expect_err("unsupported AV1 4:4:4 must be rejected");
+    assert!(matches!(err, EncoderError::InvalidConfig(_)));
+    assert_eq!(config.codec, VideoCodec::Av1);
+    assert_eq!(config.chroma, ChromaFormat::Yuv444Native);
+}
+
+#[test]
+fn e10_reconfigure_av1_444_rejection_does_not_substitute_hevc() {
+    let config = av1_444_config();
+    let err = NvencHardwareEncoder::validate_driver_codec(&config, Some(false))
+        .expect_err("reconfigure must not silently change AV1 to HEVC");
+    assert!(matches!(err, EncoderError::InvalidConfig(_)));
+    NvencHardwareEncoder::validate_driver_codec(&config, Some(true))
+        .expect("the requested AV1 profile remains valid when supported");
+    assert_eq!(config.codec, VideoCodec::Av1);
+    assert_eq!(config.chroma, ChromaFormat::Yuv444Native);
+}
+
+#[test]
+fn e10_lazy_first_frame_failure_retries_h264_once_with_forced_idr() {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let mut encoder = one_shot_encoder(av1_444_config(), false, events.clone());
+
+    let outputs = encoder
+        .encode_frame(&test_frame(), false)
+        .expect("the single H.264 retry produces the current frame");
+    assert_eq!(outputs.len(), 1);
+    assert!(outputs[0].is_keyframe);
+    assert_eq!(encoder.config().codec, VideoCodec::H264);
+    assert_eq!(encoder.config().chroma, ChromaFormat::Yuv420);
+    let actual = encoder
+        .take_fallback_config()
+        .expect("the session must be able to re-announce the actual profile");
+    assert_eq!(actual.codec, VideoCodec::H264);
+    assert_eq!(actual.chroma, ChromaFormat::Yuv420);
+    assert_eq!(
+        actual.requested_quality_mode,
+        EncodeQualityMode::VisualLossless444
+    );
+    assert!(actual.degradation_reason.is_some());
+    assert!(encoder.take_fallback_config().is_none());
+
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec![
+            EncoderEvent::Encode {
+                codec: VideoCodec::Av1,
+                force_idr: false,
+            },
+            EncoderEvent::Create(VideoCodec::H264, ChromaFormat::Yuv420),
+            EncoderEvent::ForceKeyframe(VideoCodec::H264),
+            EncoderEvent::Encode {
+                codec: VideoCodec::H264,
+                force_idr: true,
+            },
+        ]
+    );
+}
+
+#[test]
+fn e10_terminal_h264_retry_failure_is_sticky() {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let mut encoder = one_shot_encoder(av1_444_config(), true, events.clone());
+
+    let first = encoder
+        .encode_frame(&test_frame(), false)
+        .expect_err("the H.264 retry is also injected to fail");
+    assert!(matches!(first, EncoderError::TerminalEncoder { .. }));
+    assert!(first.is_terminal());
+    assert_eq!(encoder.config().codec, VideoCodec::H264);
+    assert_eq!(encoder.config().chroma, ChromaFormat::Yuv420);
+    assert!(encoder.take_fallback_config().is_some());
+    let event_count = events.lock().unwrap().len();
+
+    let second = encoder
+        .encode_frame(&test_frame(), false)
+        .expect_err("a terminal track remains terminal");
+    assert!(second.is_terminal());
+    let reconfigure = encoder
+        .reconfigure(h264_420_config())
+        .expect_err("terminal tracks reject rebuild-oriented reconfiguration");
+    assert!(reconfigure.is_terminal());
+    let events = events.lock().unwrap();
+    assert_eq!(events.len(), event_count, "no call may rebuild or re-encode");
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, EncoderEvent::Create(..)))
+            .count(),
+        1,
+        "exactly one compatibility encoder is created"
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, EncoderEvent::Encode { .. }))
+            .count(),
+        2,
+        "only the initial encode and its single retry reach a backend"
+    );
+}
+
+#[test]
+fn e10_direct_h264_first_frame_failure_never_recreates() {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let mut encoder = one_shot_encoder(h264_420_config(), false, events.clone());
+
+    let err = encoder
+        .encode_frame(&test_frame(), false)
+        .expect_err("terminal H.264 has no further codec candidate");
+    assert!(err.is_terminal());
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec![EncoderEvent::Encode {
+            codec: VideoCodec::H264,
+            force_idr: false,
+        }]
+    );
+}

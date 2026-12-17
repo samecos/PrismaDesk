@@ -63,6 +63,18 @@ pub enum EncoderError {
     NotInitialized,
     #[error("invalid encoder configuration: {0}")]
     InvalidConfig(String),
+    #[error("terminal encoder failure; no further automatic rebuild is allowed: {reason}")]
+    TerminalEncoder {
+        /// Why the bounded compatibility path became terminal.
+        reason: String,
+    },
+}
+
+impl EncoderError {
+    /// Returns true when retrying the same track cannot produce a decodable frame.
+    pub fn is_terminal(&self) -> bool {
+        matches!(self, Self::TerminalEncoder { .. })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -801,6 +813,13 @@ pub struct ReferenceInvalidationRecord {
 pub trait VideoEncoderBackend: Send {
     /// Returns the active encoder configuration.
     fn config(&self) -> &NvencSessionConfig;
+    /// Takes the actual configuration produced by a one-shot compatibility fallback.
+    ///
+    /// The session layer must re-announce this configuration with `ConfigureVideoTrack` before
+    /// relying on the returned frame. Backends that never change configuration return `None`.
+    fn take_fallback_config(&mut self) -> Option<NvencSessionConfig> {
+        None
+    }
     /// True when frames are encoded by the GPU hardware encoder rather than the synthetic test encoder.
     fn is_hardware(&self) -> bool {
         false
@@ -975,12 +994,35 @@ impl NvencSession {
 unsafe impl Send for NvencHardwareEncoder {}
 
 impl NvencHardwareEncoder {
-    /// Opens a real NVENC session on `d3d11_device_ptr` (`ID3D11Device*`).
+    /// Rejects a driver-unsupported codec without changing the negotiated codec or chroma.
+    fn validate_driver_codec(
+        config: &NvencSessionConfig,
+        av1_444_supported: Option<bool>,
+    ) -> Result<(), EncoderError> {
+        if config.codec == VideoCodec::Av1
+            && config.chroma == ChromaFormat::Yuv444Native
+            && av1_444_supported == Some(false)
+        {
+            return Err(EncoderError::InvalidConfig(
+                "driver does not support requested AV1 4:4:4; another codec requires client negotiation".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Returns only the requested profile. API-version retries never change codec or chroma.
+    fn driver_creation_candidates(
+        config: NvencSessionConfig,
+        av1_444_supported: Option<bool>,
+    ) -> Result<Vec<NvencSessionConfig>, EncoderError> {
+        Self::validate_driver_codec(&config, av1_444_supported)?;
+        Ok(vec![config])
+    }
     /// Opens a real NVENC session on `d3d11_device_ptr` (`ID3D11Device*`).
     ///
-    /// Probes driver AV1 4:4:4 support and downgrades AV1 4:4:4 to HEVC 4:4:4 when unsupported;
-    /// for 4:2:0 streams it retries the alternate codec (AV1 or HEVC) and both API versions (13.1
-    /// then 13.0) before failing. The validation handle is destroyed immediately; actual encoding
+    /// Rejects a requested AV1 4:4:4 profile when the driver does not support it. The driver layer
+    /// never substitutes another codec because only the negotiation layer knows the client's
+    /// decoding capabilities. The validation handle is destroyed immediately; actual encoding
     /// sessions are created lazily per substream on the first encoded frame.
     ///
     /// # Errors
@@ -1000,32 +1042,17 @@ impl NvencHardwareEncoder {
             ));
         }
 
-        // The adapter-name heuristic can be ahead of the driver: fall back to HEVC 4:4:4 when
-        // AV1 4:4:4 is not actually available.
-        let mut config = config;
+        // The adapter-name heuristic can be ahead of the driver. Probe AV1 4:4:4 once, but never
+        // turn a rejected codec into a different codec at this layer.
         let mut av1_444_supported = None;
         if config.codec == VideoCodec::Av1 && config.chroma == ChromaFormat::Yuv444Native {
-            let supported =
-                probe_nvenc_driver_caps(d3d11_device_ptr).map(|c| c.av1_444).unwrap_or(false);
-            av1_444_supported = Some(supported);
-            if !supported {
-                warn!("driver does not support AV1 4:4:4 encoding; using HEVC 4:4:4 instead");
-                config.codec = VideoCodec::Hevc;
-            }
+            av1_444_supported = Some(
+                probe_nvenc_driver_caps(d3d11_device_ptr)
+                    .map(|c| c.av1_444)
+                    .unwrap_or(false),
+            );
         }
-
-        // 4:2:0 streams may use either codec; if the driver refuses the negotiated one (for
-        // example AV1 on an older driver), retry with the other before giving up on hardware.
-        let mut candidates = vec![config];
-        if candidates[0].chroma == ChromaFormat::Yuv420 {
-            let mut alt = candidates[0].clone();
-            alt.codec = if alt.codec == VideoCodec::Av1 {
-                VideoCodec::Hevc
-            } else {
-                VideoCodec::Av1
-            };
-            candidates.push(alt);
-        }
+        let candidates = Self::driver_creation_candidates(config, av1_444_supported)?;
 
         let mut last_err = EncoderError::NotInitialized;
         for candidate in candidates {
@@ -2005,11 +2032,10 @@ impl VideoEncoderBackend for NvencHardwareEncoder {
         self.frame_counter
     }
 
-    /// Probes and caches driver AV1 4:4:4 support when needed, downgrades to HEVC 4:4:4 if
-    /// unsupported, and destroys existing sessions when the configuration changed so they are
-    /// recreated on the next frame.
+    /// Probes and caches driver AV1 4:4:4 support when needed, rejects an unsupported requested
+    /// codec, and destroys existing sessions when the configuration changed so they are recreated
+    /// on the next frame.
     fn reconfigure(&mut self, config: NvencSessionConfig) -> Result<(), EncoderError> {
-        let mut config = config;
         if config.codec == VideoCodec::Av1 && config.chroma == ChromaFormat::Yuv444Native {
             // Probe AV1 4:4:4 driver support at most once and reuse the result on later
             // reconfigures.
@@ -2020,11 +2046,8 @@ impl VideoEncoderBackend for NvencHardwareEncoder {
                         .unwrap_or(false),
                 );
             }
-            if self.av1_444_supported == Some(false) {
-                warn!("driver does not support AV1 4:4:4 encoding; using HEVC 4:4:4 instead");
-                config.codec = VideoCodec::Hevc;
-            }
         }
+        Self::validate_driver_codec(&config, self.av1_444_supported)?;
         if config != self.config {
             // Destroy sessions so they are recreated with the new config on the next frame.
             for mut old in std::mem::take(&mut self.sessions) {
@@ -2328,8 +2351,18 @@ pub fn create_best_encoder_checked(
             "hardware NVENC encoder unavailable: no D3D11 device".into(),
         ));
     }
-    match NvencHardwareEncoder::try_create(config.clone(), d3d11_device_ptr) {
-        Ok(hw) => Ok(Box::new(hw)),
+
+    // Capture the pointer as an integer so the factory remains Send; it is used only on the track's
+    // encoder thread, matching NvencHardwareEncoder's existing thread-affinity contract.
+    let device = d3d11_device_ptr as usize;
+    let create = move |config| {
+        NvencHardwareEncoder::try_create(config, device as *mut c_void)
+            .map(|encoder| Box::new(encoder) as Box<dyn VideoEncoderBackend>)
+    };
+    match create(config.clone()) {
+        Ok(encoder) => Ok(Box::new(first_frame_fallback::OneShotEncoder::new(
+            encoder, create, false,
+        ))),
         Err(first_err) => {
             // One bounded compatibility retry: a first-frame setup failure may be specific to
             // the negotiated profile, so H.264 4:2:0 is tried once before the terminal outcome.
@@ -2340,8 +2373,12 @@ pub fn create_best_encoder_checked(
                         reason = fallback.degradation_reason,
                         "first encoder setup failed; applying the single H.264 compatibility retry"
                     );
-                    match NvencHardwareEncoder::try_create(fallback.clone(), d3d11_device_ptr) {
-                        Ok(hw) => return Ok(Box::new(hw)),
+                    match create(fallback.clone()) {
+                        Ok(encoder) => {
+                            return Ok(Box::new(first_frame_fallback::OneShotEncoder::new(
+                                encoder, create, true,
+                            )));
+                        }
                         Err(err) => (fallback, err),
                     }
                 }
@@ -2423,5 +2460,7 @@ impl VideoEncoderBackend for UnavailableEncoder {
     }
 }
 
+#[cfg(test)]
+mod e10_tests;
 #[cfg(test)]
 mod f06_tests;
