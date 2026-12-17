@@ -2299,23 +2299,11 @@ fn critical_control_label(message: &ControlMessage) -> &'static str {
 
 /// Returns whether `message` uses the transport's unreliable early-exit path.
 ///
-/// Mirrors the transport classification that makes `admit_control_for_recovery` reject these
-/// messages before any send: `Ping`/`Pong` liveness messages, or a non-empty `InputBatch`
-/// containing only pointer movement events.
+/// Delegates to the transport's own classification (`Ping`/`Pong` liveness messages, or a
+/// non-empty `InputBatch` containing only pointer movement events) so the host and transport
+/// cannot disagree about which messages take the unreliable early-exit path.
 fn uses_unreliable_control_path(message: &ControlMessage) -> bool {
-    match message {
-        ControlMessage::Ping { .. } | ControlMessage::Pong { .. } => true,
-        ControlMessage::InputBatch(events) => {
-            !events.is_empty()
-                && events.iter().all(|event| {
-                    matches!(
-                        event,
-                        InputEvent::MouseMoveAbsolute { .. } | InputEvent::MouseMoveRelative { .. }
-                    )
-                })
-        }
-        _ => false,
-    }
+    prismadesk_net::uses_unreliable_control_path(message)
 }
 
 /// Admits one critical reliable control message into the reliable queue, retrying in order.
@@ -2327,11 +2315,13 @@ fn uses_unreliable_control_path(message: &ControlMessage) -> bool {
 /// instead of silently dropping the message.
 ///
 /// Client visibility boundary: when a critical `AuthResult { accepted: false }` or
-/// `RemoveVideoTrack` cannot be queued, nothing about it reaches the peer. Direct UDP sessions
-/// send no close packet, so the peer only notices through transport connection loss (immediate
-/// on TCP/relay paths) or its idle timeout (10 s by default on direct UDP) and keeps rendering
-/// its last received frame during that window. Ending the host session must not be read as the
-/// peer having already removed the track.
+/// `RemoveVideoTrack` cannot be queued, nothing about it reaches the peer. The host sends no
+/// close packet, so the peer can only learn of host loss through its inbound idle timeout
+/// (10 s by default); the client enters `Failed` only from that timeout or an
+/// `AuthResult { accepted: false }`, treats `recv_event` errors as transient, and a relay TCP
+/// disconnect is treated as transient and fails back to the UDP relay instead of ending the
+/// session. During that window the peer keeps rendering its last received frame. Ending the host
+/// session must not be read as the peer having already removed the track.
 async fn admit_critical_control(
     transport: &HybridSessionTransport,
     message: &ControlMessage,
@@ -13795,33 +13785,89 @@ mod tests {
 
     #[test]
     fn unreliable_control_path_matches_transport_early_exit_classification() {
-        assert!(uses_unreliable_control_path(&ControlMessage::Ping {
-            client_send_us: 1
-        }));
-        assert!(uses_unreliable_control_path(&ControlMessage::Pong {
-            client_send_us: 1,
-            host_recv_us: 2,
-        }));
-        assert!(uses_unreliable_control_path(&ControlMessage::InputBatch(
-            vec![InputEvent::MouseMoveAbsolute {
-                surface_id: 0,
-                norm_x: 0.5,
-                norm_y: 0.5,
-            },]
-        )));
-        assert!(uses_unreliable_control_path(&ControlMessage::InputBatch(
-            vec![InputEvent::MouseMoveRelative { dx: 1, dy: -1 },]
-        )));
-        assert!(!uses_unreliable_control_path(&ControlMessage::InputBatch(
-            Vec::new()
-        )));
+        let pointer = InputEvent::MouseMoveAbsolute {
+            surface_id: 0,
+            norm_x: 0.5,
+            norm_y: 0.5,
+        };
         let reliable = privacy_status_message((
             false,
             prismadesk_proto::encode_privacy_curtain_coverage(0, 2),
             false,
             false,
         ));
-        assert!(!uses_unreliable_control_path(&reliable));
+        let cases: Vec<(ControlMessage, bool)> = vec![
+            (ControlMessage::Ping { client_send_us: 1 }, true),
+            (
+                ControlMessage::Pong {
+                    client_send_us: 1,
+                    host_recv_us: 2,
+                },
+                true,
+            ),
+            (ControlMessage::InputBatch(vec![pointer.clone()]), true),
+            (
+                ControlMessage::InputBatch(vec![InputEvent::MouseMoveRelative { dx: 1, dy: -1 }]),
+                true,
+            ),
+            (ControlMessage::InputBatch(Vec::new()), false),
+            (
+                ControlMessage::InputBatch(vec![
+                    pointer.clone(),
+                    InputEvent::MouseButton {
+                        surface_id: 0,
+                        button: prismadesk_proto::MouseButton::Left,
+                        pressed: true,
+                    },
+                ]),
+                false,
+            ),
+            (
+                ControlMessage::InputBatch(vec![
+                    pointer.clone(),
+                    InputEvent::MouseWheel {
+                        surface_id: 0,
+                        delta_x: 0.0,
+                        delta_y: -1.0,
+                        is_pixel_precise: false,
+                    },
+                ]),
+                false,
+            ),
+            (
+                ControlMessage::InputBatch(vec![
+                    pointer.clone(),
+                    InputEvent::KeyboardKey {
+                        scancode: 30,
+                        vk_code: 65,
+                        pressed: true,
+                        is_extended: false,
+                    },
+                ]),
+                false,
+            ),
+            (reliable.clone(), false),
+            (
+                ControlMessage::VideoFeedback(VideoFeedback::RequestKeyframe { track_id: 1 }),
+                false,
+            ),
+        ];
+        for (message, expected) in &cases {
+            let host = uses_unreliable_control_path(message);
+            let transport = prismadesk_net::uses_unreliable_control_path(message);
+            assert_eq!(
+                host, *expected,
+                "host classification diverged for {message:?}"
+            );
+            assert_eq!(
+                transport, *expected,
+                "transport classification diverged for {message:?}"
+            );
+            assert_eq!(
+                host, transport,
+                "host classification must match transport classification for {message:?}"
+            );
+        }
         assert!(!is_critical_control_message(&reliable));
     }
 }

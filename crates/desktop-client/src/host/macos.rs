@@ -128,8 +128,12 @@ struct Track {
     fps: u16,
     /// Next presentation timestamp value in frame units (1/`fps` seconds).
     next_pts: i64,
-    /// Set by `force_keyframe` / `invalidate_reference`; consumed by the next encode call.
+    /// Set by `force_keyframe` / `invalidate_reference`; consumed by the next encode call,
+    /// unless no frame has been captured yet (the request then stays armed for the first frame).
     force_keyframe: bool,
+    /// Most recent image submitted to the encoder, replayed when a keyframe request is pending
+    /// and the capture callback has not delivered a new frame yet.
+    last_image: Option<CFRetained<CVImageBuffer>>,
 }
 
 /// Tracked macOS modifier-key state reconstructed from Windows virtual-key events.
@@ -1228,6 +1232,7 @@ impl HostBackend for MacBackend {
                 fps,
                 next_pts: 0,
                 force_keyframe: true,
+                last_image: None,
             },
         );
         Ok(profile)
@@ -1261,13 +1266,27 @@ impl HostBackend for MacBackend {
         {
             return Err(err);
         }
-        let Some(image) = track
+        let fresh = track
             .latest
             .lock()
             .ok()
-            .and_then(|mut latest| latest.take())
-        else {
-            return Ok(Vec::new());
+            .and_then(|mut latest| latest.take());
+        let image = match fresh {
+            Some(image) => {
+                // Retain the newest image so a pending keyframe request can be answered on a
+                // static desktop without waiting for another ScreenCaptureKit callback.
+                track.last_image = Some(image.clone());
+                image
+            }
+            None if track.force_keyframe => match track.last_image.as_ref() {
+                Some(image) => image.clone(),
+                None => {
+                    // No frame has been captured yet: keep `force_keyframe` armed for the first
+                    // real frame instead of returning a synthetic or empty frame.
+                    return Ok(Vec::new());
+                }
+            },
+            None => return Ok(Vec::new()),
         };
         // SAFETY: constructs `CMTime` values from the frame counter and a non-zero timescale
         // (`fps` is clamped to `15..=120` in `configure_track`).

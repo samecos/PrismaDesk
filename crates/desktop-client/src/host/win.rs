@@ -82,8 +82,10 @@ static PRIVACY_BLANK_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// Active screen capture path of a [`WinBackend`].
 enum Capture {
-    /// DXGI/WGC capture from `prismadesk-host`; used with the NVENC hardware encoder.
-    Dxgi(Box<DxgiWgcCaptureBackend>),
+    /// DXGI/WGC capture from `prismadesk-host`; used with the NVENC hardware encoder. The
+    /// boxed trait object keeps the concrete DXGI backend in production and lets tests inject a
+    /// deterministic capture backend.
+    Dxgi(Box<dyn FrameCaptureBackend>),
     /// Per-monitor GDI `BitBlt` capture; used with the Media Foundation or FFmpeg encoder.
     Gdi(GdiCapture),
 }
@@ -1174,15 +1176,22 @@ impl HostBackend for WinBackend {
 
     /// Captures the newest frame of `display_id` and encodes it.
     ///
-    /// A pending keyframe request is never consumed before a frame is captured: empty polls and
+    /// A pending keyframe request is never consumed before a frame is encoded: empty polls and
     /// recoverable capture errors leave it armed, and it is only cleared after the encoder
     /// confirms a keyframe output (on every substream). On the DXGI path capture waits up to
     /// `timeout_ms`; a timeout with no new frame still moves any pending cursor update into
-    /// `latest_cursor` and returns an empty vector. Cursor updates attached to a captured frame
-    /// are buffered the same way. `host_encode_us` is the larger of the measured encode time
-    /// and the value reported by the encoder. On the GDI path a keyframe request is submitted
+    /// `latest_cursor`. Without a pending keyframe request it returns an empty vector. When a
+    /// keyframe request is pending and no new frame arrived, the most recently captured image of
+    /// the display is re-encoded with a forced IDR through the same encode path (profile update,
+    /// submission confirmation, output confirmation, quality report, error handling and the
+    /// single H.264 4:2:0 first-frame fallback); a display that has never produced an image
+    /// keeps the request armed and returns an empty vector without error. Cursor updates attached
+    /// to a captured frame are buffered the same way. `host_encode_us` is the larger of the
+    /// measured encode time and the value reported by the encoder. On the GDI path every call
+    /// BitBlts the current surface and feeds it to the encoder, so a keyframe request is submitted
     /// once to Media Foundation (restarting only if the transform refuses to force one) or FFmpeg;
-    /// later polls feed frames and drain asynchronous output until an IDR confirms the request.
+    /// later polls keep feeding frames and draining asynchronous output until an IDR confirms the
+    /// request.
     /// On the DXGI path a first-frame NVENC failure triggers the single H.264 4:2:0 compatibility
     /// retry (forced IDR, actual profile exposed through `take_profile_update`). If H.264 4:2:0 also
     /// fails, the returned error starts with [`TERMINAL_VIDEO_ENCODE_PREFIX`] and the track is not
@@ -1199,22 +1208,39 @@ impl HostBackend for WinBackend {
         timeout_ms: u32,
     ) -> Result<Vec<EncodedFrame>, VideoCaptureError> {
         let pending_force = self.keyframe_recovery.pending(display_id);
-        let submit_force = self.keyframe_recovery.needs_submission(display_id);
+        let mut submit_force = self.keyframe_recovery.needs_submission(display_id);
         match self.capture {
             Capture::Dxgi(ref mut dxgi) => {
                 if !matches!(self.tracks.get(&display_id), Some(Track::Nvenc(_))) {
                     return Err(format!("display {display_id} has no encoder").into());
                 }
                 let device = self.d3d11_device;
+                let target = CaptureTarget::DesktopDisplay { display_id };
                 let frame = dxgi
-                    .capture_next_frame(CaptureTarget::DesktopDisplay { display_id }, timeout_ms)
+                    .capture_next_frame(target, timeout_ms)
                     .map_err(video_capture_error_from_dxgi)?;
-                let Some(frame) = frame else {
-                    if let Some(cur) = dxgi.take_cursor_update(display_id as u64) {
-                        self.latest_cursor.insert(display_id, cur);
+                let frame = match frame {
+                    Some(frame) => frame,
+                    None => {
+                        if let Some(cur) = dxgi.take_cursor_update(display_id as u64) {
+                            self.latest_cursor.insert(display_id, cur);
+                        }
+                        // A static desktop produces no new frame. Answer a pending keyframe
+                        // request by re-encoding the last captured image with a forced IDR; the
+                        // image is used within this call only, as the capture backend requires.
+                        // Without a pending request, or before any image was ever captured, keep
+                        // the request (if any) armed and return an empty poll without error.
+                        let replay = if pending_force {
+                            dxgi.last_captured_frame(target)
+                        } else {
+                            None
+                        };
+                        let Some(frame) = replay else {
+                            return Ok(Vec::new());
+                        };
+                        submit_force = true;
+                        frame
                     }
-                    // Keep the pending keyframe request armed until a frame is actually encoded.
-                    return Ok(Vec::new());
                 };
                 if let Some(cur) = frame.cursor_update.clone() {
                     self.latest_cursor.insert(display_id, cur);
@@ -3095,6 +3121,14 @@ impl Drop for FfmpegEncoder {
 mod tests {
     use super::*;
 
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::{Arc, Mutex};
+
+    use prismadesk_host::capture_dxgi_wgc::{CapturedFrame, CapturedPixelSource};
+    use prismadesk_host::encode_nvenc::{
+        EncodedFrameOutput, EncoderError, ReferenceInvalidationRecord, VideoEncoderBackend,
+    };
+
     struct AsyncFakeEncoder {
         restarts: usize,
         empty_outputs: usize,
@@ -3210,6 +3244,392 @@ mod tests {
         assert!(frames[0].is_keyframe);
         assert_eq!(encoder.restarts, 0);
         assert!(!recovery.pending(0));
+    }
+
+    /// Fake DXGI/WGC capture backend used by the DXGI keyframe-recovery tests.
+    ///
+    /// `capture_next_frame` models a static desktop by returning no new frame, while
+    /// `last_captured_frame` returns the fixed last image (if any) and counts capture calls.
+    struct FakeDxgiCapture {
+        next_frame: Option<CapturedFrame>,
+        last_frame: Option<CapturedFrame>,
+        capture_calls: Arc<AtomicUsize>,
+    }
+
+    impl FakeDxgiCapture {
+        fn static_desktop(last_frame: Option<CapturedFrame>) -> (Self, Arc<AtomicUsize>) {
+            let capture_calls = Arc::new(AtomicUsize::new(0));
+            (
+                Self {
+                    next_frame: None,
+                    last_frame,
+                    capture_calls: Arc::clone(&capture_calls),
+                },
+                capture_calls,
+            )
+        }
+    }
+
+    impl FrameCaptureBackend for FakeDxgiCapture {
+        fn enumerate_displays(&self) -> Result<DisplayTopology, DxgiCaptureError> {
+            Ok(DisplayTopology {
+                displays: Vec::new(),
+                privacy_blank_screen: false,
+            })
+        }
+
+        fn capture_next_frame(
+            &mut self,
+            _target: CaptureTarget,
+            _timeout_ms: u32,
+        ) -> Result<Option<CapturedFrame>, DxgiCaptureError> {
+            self.capture_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(self.next_frame.take())
+        }
+
+        fn last_captured_frame(&self, _target: CaptureTarget) -> Option<CapturedFrame> {
+            self.last_frame.clone()
+        }
+
+        fn reconfigure_target(&mut self, _target: CaptureTarget) -> Result<(), DxgiCaptureError> {
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct FakeNvencCalls {
+        encode_calls: usize,
+        forced_ids: Vec<bool>,
+        frame_seqs: Vec<u64>,
+        lazy_fallback: bool,
+        pending_fallback: Option<NvencSessionConfig>,
+        last_emitted_frame_id: u32,
+    }
+
+    /// Minimal hardware encoder fake: emits a keyframe exactly when forced and can apply the
+    /// lazy one-shot first-frame fallback configuration reported through `take_fallback_config`.
+    struct FakeNvencEncoder {
+        cfg: NvencSessionConfig,
+        calls: Arc<Mutex<FakeNvencCalls>>,
+    }
+
+    impl FakeNvencEncoder {
+        fn new(cfg: NvencSessionConfig, calls: Arc<Mutex<FakeNvencCalls>>) -> Self {
+            Self { cfg, calls }
+        }
+    }
+
+    impl VideoEncoderBackend for FakeNvencEncoder {
+        fn config(&self) -> &NvencSessionConfig {
+            &self.cfg
+        }
+
+        fn take_fallback_config(&mut self) -> Option<NvencSessionConfig> {
+            self.calls.lock().unwrap().pending_fallback.take()
+        }
+
+        fn is_hardware(&self) -> bool {
+            true
+        }
+
+        fn force_keyframe(&mut self) {}
+
+        fn last_frame_id(&self) -> u32 {
+            self.calls.lock().unwrap().last_emitted_frame_id
+        }
+
+        fn set_next_frame_id(&mut self, next_frame_id: u32) {
+            self.calls.lock().unwrap().last_emitted_frame_id = next_frame_id.wrapping_sub(1);
+        }
+
+        fn reconfigure(&mut self, config: NvencSessionConfig) -> Result<(), EncoderError> {
+            self.cfg = config;
+            Ok(())
+        }
+
+        fn encode_frame(
+            &mut self,
+            frame: &CapturedFrame,
+            force_idr: bool,
+        ) -> Result<Vec<EncodedFrameOutput>, EncoderError> {
+            let mut calls = self.calls.lock().unwrap();
+            calls.encode_calls += 1;
+            calls.forced_ids.push(force_idr);
+            calls.frame_seqs.push(frame.frame_seq);
+            if calls.lazy_fallback {
+                calls.lazy_fallback = false;
+                let fallback = self
+                    .cfg
+                    .fallback_after_first_frame_failure()
+                    .expect("test profile supports the H.264 4:2:0 fallback");
+                self.cfg = fallback.clone();
+                calls.pending_fallback = Some(fallback);
+            }
+            let frame_id = calls.last_emitted_frame_id.wrapping_add(1);
+            calls.last_emitted_frame_id = frame_id;
+            Ok(vec![EncodedFrameOutput {
+                substream_id: 0,
+                frame_id,
+                is_keyframe: force_idr,
+                is_intra_refresh: false,
+                host_encode_us: 10,
+                format_tag: format_tag(self.cfg.codec, self.cfg.chroma),
+                capture_pts_us: 1,
+                bitstream: Bytes::from_static(&[0, 0, 0, 1]),
+            }])
+        }
+
+        fn invalidate_reference_frames(
+            &mut self,
+            _damaged_frame_id: u32,
+            _last_good_frame_id: u32,
+        ) -> Result<bool, EncoderError> {
+            Ok(true)
+        }
+
+        fn last_invalidation(&self) -> Option<ReferenceInvalidationRecord> {
+            None
+        }
+    }
+
+    fn dxgi_test_config() -> NvencSessionConfig {
+        let host = GpuCapabilityProfile::rtx_5070_ti();
+        let codec_caps = ClientCodecCaps {
+            supports_hevc_444_hw: true,
+            supports_av1_444_hw: false,
+            supports_dual_nv12_shader: false,
+            supports_hdr10: false,
+            max_refresh_hz: 60,
+            supports_420: None,
+        };
+        let negotiated = NvencSessionConfig::negotiate(
+            &host,
+            &codec_caps,
+            EncodeQualityMode::VisualLossless444,
+            1280,
+            720,
+            60,
+            20_000,
+        );
+        let caps = ClientCaps {
+            supports_hevc_444_hw: true,
+            supports_av1_444_hw: false,
+            supports_dual_nv12_shader: false,
+            supports_hdr10: false,
+            max_refresh_hz: 60,
+            supports_420: None,
+        };
+        baseline_codec(negotiated, &caps)
+    }
+
+    fn captured_test_frame(frame_seq: u64) -> CapturedFrame {
+        CapturedFrame {
+            surface_id: 0,
+            width: 1280,
+            height: 720,
+            frame_seq,
+            capture_timestamp_us: 1,
+            dirty_rects: Vec::new(),
+            cursor_update: None,
+            pixels: CapturedPixelSource::CpuBgra(vec![0; 4]),
+        }
+    }
+
+    /// Builds a DXGI-path `WinBackend` with a fake capture backend and a fake NVENC track, so
+    /// capture/encode behavior can be exercised without real DXGI or NVENC hardware.
+    fn dxgi_test_backend(
+        capture: FakeDxgiCapture,
+        calls: Arc<Mutex<FakeNvencCalls>>,
+        lazy_fallback: bool,
+    ) -> WinBackend {
+        let cfg = dxgi_test_config();
+        let display = win_test_physical_descriptor(0, true, 0, 1280, 720);
+        let topology = DisplayTopology {
+            displays: vec![display],
+            privacy_blank_screen: false,
+        };
+        calls.lock().unwrap().lazy_fallback = lazy_fallback;
+        let mut input = Win32InputInjector::new().with_dry_run(true);
+        input.mapper_mut().update_from_topology(&topology);
+        let mut tracks = BTreeMap::new();
+        tracks.insert(
+            0,
+            Track::Nvenc(NvencTrack::new(Box::new(FakeNvencEncoder::new(cfg, calls)))),
+        );
+        WinBackend {
+            capture: Capture::Dxgi(Box::new(capture)),
+            gpu: GpuCapabilityProfile::rtx_5070_ti(),
+            d3d11_device: ptr::null_mut(),
+            topology: topology.clone(),
+            virtual_display: RefCell::new(
+                VirtualDisplayController::new(topology).with_dry_run(true),
+            ),
+            software: SoftwareEncoder::Mf,
+            tracks,
+            latest_cursor: BTreeMap::new(),
+            keyframe_recovery: KeyframeRecovery::new(),
+            quality_reports: BTreeMap::new(),
+            profiles: BTreeMap::new(),
+            gdi_last_frame_ids: BTreeMap::new(),
+            input,
+            power: PowerManager::new(true),
+            clipboard: WinClipboardManager::new().with_dry_run(true),
+            audio: None,
+            audio_enabled: false,
+            _dry_run: true,
+            ffmpeg: None,
+        }
+    }
+
+    #[test]
+    fn gdi_pending_keyframe_forces_idr_from_the_current_surface() {
+        let mut recovery = KeyframeRecovery::new();
+        let mut encoder = AsyncFakeEncoder::delayed(0);
+        recovery.request_keyframe(0);
+
+        // Every GDI poll BitBlts the current surface and feeds those pixels to the encoder;
+        // a pending request submits a forced keyframe before encoding that surface.
+        let frames = encode_software(&mut recovery, 0, &mut encoder, &[1, 2, 3, 4]).unwrap();
+        assert_eq!(frames.len(), 1);
+        assert!(frames[0].is_keyframe);
+        assert_eq!(encoder.restarts, 1);
+        assert!(!recovery.pending(0));
+
+        // A static follow-up poll with no pending request encodes a regular frame.
+        let frames = encode_software(&mut recovery, 0, &mut encoder, &[1, 2, 3, 4]).unwrap();
+        assert!(!frames[0].is_keyframe);
+        assert_eq!(encoder.restarts, 1);
+    }
+
+    #[test]
+    fn dxgi_pending_keyframe_reencodes_last_captured_frame_as_idr() {
+        let (capture, capture_calls) =
+            FakeDxgiCapture::static_desktop(Some(captured_test_frame(7)));
+        let calls = Arc::new(Mutex::new(FakeNvencCalls::default()));
+        let mut backend = dxgi_test_backend(capture, Arc::clone(&calls), false);
+        backend.keyframe_recovery.request_keyframe(0);
+
+        let frames = backend
+            .capture_and_encode(0, 5)
+            .expect("forced replay must encode the last captured frame");
+        assert_eq!(frames.len(), 1);
+        assert!(
+            frames[0].is_keyframe,
+            "the replayed frame must carry a real keyframe flag"
+        );
+        assert_eq!(frames[0].frame_id, 1);
+        assert_eq!(capture_calls.load(Ordering::SeqCst), 1);
+        {
+            let calls = calls.lock().unwrap();
+            assert_eq!(calls.encode_calls, 1);
+            assert_eq!(calls.forced_ids, vec![true]);
+            assert_eq!(
+                calls.frame_seqs,
+                vec![7],
+                "the last captured image must be re-encoded"
+            );
+        }
+        assert!(
+            !backend.keyframe_recovery.pending(0),
+            "a confirmed keyframe output must clear the pending request"
+        );
+        assert!(!backend.keyframe_recovery.needs_submission(0));
+    }
+
+    #[test]
+    fn dxgi_empty_poll_without_pending_keyframe_does_not_encode() {
+        let (capture, capture_calls) =
+            FakeDxgiCapture::static_desktop(Some(captured_test_frame(3)));
+        let calls = Arc::new(Mutex::new(FakeNvencCalls::default()));
+        let mut backend = dxgi_test_backend(capture, Arc::clone(&calls), false);
+
+        let frames = backend
+            .capture_and_encode(0, 5)
+            .expect("an empty poll without a keyframe request is not an error");
+        assert!(frames.is_empty());
+        assert_eq!(capture_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            calls.lock().unwrap().encode_calls,
+            0,
+            "no encoder call may happen without a pending keyframe request"
+        );
+        assert!(!backend.keyframe_recovery.pending(0));
+    }
+
+    #[test]
+    fn dxgi_pending_keyframe_without_last_captured_frame_stays_armed() {
+        let (capture, capture_calls) = FakeDxgiCapture::static_desktop(None);
+        let calls = Arc::new(Mutex::new(FakeNvencCalls::default()));
+        let mut backend = dxgi_test_backend(capture, Arc::clone(&calls), false);
+        backend.keyframe_recovery.request_keyframe(0);
+
+        for poll in 0..2 {
+            let frames = backend
+                .capture_and_encode(0, 5)
+                .unwrap_or_else(|err| panic!("poll {poll} must not fail: {err:?}"));
+            assert!(
+                frames.is_empty(),
+                "poll {poll} must not emit an empty frame"
+            );
+            assert!(
+                backend.keyframe_recovery.pending(0),
+                "poll {poll} consumed the pending keyframe request without an image"
+            );
+            assert!(backend.keyframe_recovery.needs_submission(0));
+        }
+        assert_eq!(capture_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(calls.lock().unwrap().encode_calls, 0);
+    }
+
+    #[test]
+    fn dxgi_forced_keyframe_uses_same_first_frame_fallback_and_profile_announcement_path() {
+        let (capture, _capture_calls) =
+            FakeDxgiCapture::static_desktop(Some(captured_test_frame(11)));
+        let calls = Arc::new(Mutex::new(FakeNvencCalls::default()));
+        let mut backend = dxgi_test_backend(capture, Arc::clone(&calls), true);
+        assert!(backend.track_profile(0).is_none());
+        backend.keyframe_recovery.request_keyframe(0);
+
+        let frames = backend
+            .capture_and_encode(0, 5)
+            .expect("forced frame with lazy first-frame fallback must succeed");
+        assert_eq!(frames.len(), 1);
+        assert!(frames[0].is_keyframe);
+        assert_eq!(
+            frames[0].format_tag,
+            format_tag(VideoCodec::H264, ChromaFormat::Yuv420)
+        );
+        {
+            let calls = calls.lock().unwrap();
+            assert_eq!(calls.forced_ids, vec![true]);
+            assert_eq!(calls.frame_seqs, vec![11]);
+        }
+        assert!(
+            !backend.keyframe_recovery.pending(0),
+            "the forced encode's keyframe output must confirm the request"
+        );
+        let profile = backend
+            .track_profile(0)
+            .expect("fallback profile must be recorded");
+        assert_eq!(profile.codec, VideoCodec::H264);
+        assert_eq!(profile.chroma, ChromaFormat::Yuv420);
+        assert_eq!(profile.quality_mode, EncodeQualityMode::AdaptiveWan);
+        let report = backend
+            .quality_report(0)
+            .expect("fallback quality report must be recorded");
+        assert_eq!(report.requested, EncodeQualityMode::VisualLossless444);
+        assert_eq!(report.actual, EncodeQualityMode::AdaptiveWan);
+        assert!(report.degradation_reason.is_some());
+        let announced = backend
+            .take_profile_update(0)
+            .expect("forced encode must expose the fallback profile for ConfigureVideoTrack");
+        assert_eq!(announced.codec, VideoCodec::H264);
+        assert_eq!(announced.chroma, ChromaFormat::Yuv420);
+        assert_eq!(announced.quality_mode, EncodeQualityMode::AdaptiveWan);
+        assert!(
+            backend.take_profile_update(0).is_none(),
+            "the fallback profile is announced exactly once"
+        );
     }
 
     #[test]
