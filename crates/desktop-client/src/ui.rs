@@ -64,6 +64,15 @@ use crate::viewer::{
     self, ConnectRequest, MultiTrackSink, RemoteCursorSlot, Route, ViewerSession, ViewerSinks,
 };
 
+#[path = "cursor_cache.rs"]
+pub(crate) mod cursor_cache;
+#[path = "cursor_overlay.rs"]
+pub(crate) mod cursor_overlay;
+#[path = "display_switch.rs"]
+pub(crate) mod display_switch;
+
+use self::display_switch::DisplaySelection;
+
 /// Top-level page selected in the cockpit navigation bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Page {
@@ -587,6 +596,8 @@ struct Viewer {
     track_rects: BTreeMap<u16, (u32, egui::Rect)>,
     /// Current Multi-Screen Wall vs single-display selection for this session.
     layout_mode: MonitorLayoutMode,
+    /// Pending selection switch: switching banner, input pause and timeout restore state.
+    display_switch: display_switch::DisplaySwitchState,
     /// Scale mode applied when only a single tile is shown.
     scale_mode: ScaleMode,
     /// Keyboard and pointer inside remote screen tiles are forwarded to the remote host(s).
@@ -1578,16 +1589,13 @@ impl DesktopApp {
                 return;
             };
             let preferred_ids = viewer.remote.preferred_display_ids(&topo);
-            let mut displays: Vec<_> = topo
-                .displays
-                .into_iter()
-                .filter(|d| !d.is_seamless_sandbox && preferred_ids.contains(&d.display_id))
-                .collect();
-            displays.sort_by_key(|d| (d.desktop_y, d.desktop_x, d.display_id));
+            let displays = display_switch::ordered_preferred_displays(&topo, &preferred_ids);
+            let mapping_report = viewer.remote.session.display_mapping_report();
             let snapshots = viewer.remote.tracks.track_snapshots();
             let sess = Arc::clone(&viewer.remote.session);
             if let Err(err) = viewer.satellites.sync_topology(
                 &displays,
+                mapping_report.as_ref(),
                 |did| {
                     snapshots
                         .iter()
@@ -1688,37 +1696,20 @@ impl DesktopApp {
                     // TOFU: persist the first negotiated host key for this manual peer before
                     // the session is moved into the viewer list (failure only shows a notice).
                     self.pin_manual_peer_if_first_connect(&remote);
+                    let topology = remote.session.topology();
+                    let initial_single_id = topology
+                        .as_ref()
+                        .and_then(display_switch::initial_single_display)
+                        .unwrap_or(0);
                     let initial_layout = if self.cfg.multi_screen_all_at_once {
                         MonitorLayoutMode::AllScreensWall
                     } else {
-                        let primary_id = remote
-                            .session
-                            .topology()
-                            .and_then(|t| {
-                                t.displays
-                                    .iter()
-                                    .find(|d| d.is_primary)
-                                    .or_else(|| t.displays.first())
-                                    .map(|d| d.display_id)
-                            })
-                            .unwrap_or(0);
-                        MonitorLayoutMode::SingleDisplay(primary_id)
+                        MonitorLayoutMode::SingleDisplay(initial_single_id)
                     };
-                    let initial_disp_count = remote
-                        .session
-                        .topology()
-                        .map_or(0, |t| remote.preferred_display_ids(&t).len());
-                    let primary_surface = remote
-                        .session
-                        .topology()
-                        .and_then(|t| {
-                            t.displays
-                                .iter()
-                                .find(|d| d.is_primary)
-                                .or_else(|| t.displays.first())
-                                .map(|d| d.display_id as u64)
-                        })
-                        .unwrap_or(0);
+                    let initial_disp_count = topology
+                        .as_ref()
+                        .map_or(0, |t| remote.preferred_display_ids(t).len());
+                    let primary_surface = u64::from(initial_single_id);
 
                     self.release_captured_modifiers();
                     let session_id = SessionId(self.next_session_id);
@@ -1738,6 +1729,9 @@ impl DesktopApp {
                         track_sizes: BTreeMap::new(),
                         track_rects: BTreeMap::new(),
                         layout_mode: initial_layout,
+                        display_switch: display_switch::DisplaySwitchState::new(
+                            selection_from_layout(initial_layout),
+                        ),
                         scale_mode: ScaleMode::FitWindow,
                         captured: false,
                         pointer: PointerTracker::default(),
@@ -1945,17 +1939,27 @@ impl DesktopApp {
                         ));
                     }
                     OperatorHotkeyAction::SelectDisplay(slot_num) => {
-                        if let Some(v) = self.sessions.get_mut(self.active_session_idx) {
-                            if slot_num == 0 {
-                                v.layout_mode = MonitorLayoutMode::AllScreensWall;
-                                let _ = v.remote.request_all_displays();
-                            } else if let Some(topo) = v.remote.session.topology() {
-                                let ids = v.remote.preferred_display_ids(&topo);
-                                if let Some(&did) = ids.get((slot_num as usize).saturating_sub(1)) {
-                                    v.layout_mode = MonitorLayoutMode::SingleDisplay(did);
-                                    v.surface_id = u64::from(did);
-                                }
-                            }
+                        let all_at_once = self.cfg.multi_screen_all_at_once;
+                        let notice =
+                            self.sessions
+                                .get_mut(self.active_session_idx)
+                                .and_then(|viewer| {
+                                    let topo = viewer.remote.session.topology()?;
+                                    let preferred = viewer.remote.preferred_display_ids(&topo);
+                                    let ordered =
+                                        display_switch::ordered_preferred_ids(&topo, &preferred);
+                                    let target =
+                                        display_switch::selection_for_slot(&ordered, slot_num)?;
+                                    apply_display_selection(
+                                        viewer,
+                                        target,
+                                        all_at_once,
+                                        false,
+                                        Instant::now(),
+                                    )
+                                });
+                        if let Some(message) = notice {
+                            self.notify(message, true);
                         }
                     }
                 }
@@ -1980,6 +1984,8 @@ impl DesktopApp {
         }
 
         let mut mapping_notices = Vec::new();
+        let all_at_once = self.cfg.multi_screen_all_at_once;
+        let switch_now = Instant::now();
 
         for (idx, viewer) in self.sessions.iter_mut().enumerate() {
             viewer
@@ -2079,51 +2085,84 @@ impl DesktopApp {
                 && viewer.last_display_mapping_request_id != report.request_id
             {
                 viewer.last_display_mapping_request_id = report.request_id;
-                viewer.last_topology_display_count = report
-                    .entries
-                    .iter()
-                    .filter(|entry| entry.status != DisplayMappingStatus::Failed)
-                    .count();
                 let mapped_ids = viewer.remote.mapped_display_ids().unwrap_or_default();
+                viewer.last_topology_display_count = mapped_ids.len();
                 if let MonitorLayoutMode::SingleDisplay(current) = viewer.layout_mode
                     && !mapped_ids.contains(&current)
                 {
-                    if let Some(&replacement) = mapped_ids.first() {
-                        viewer.layout_mode = MonitorLayoutMode::SingleDisplay(replacement);
-                        viewer.surface_id = u64::from(replacement);
-                        let _ =
-                            viewer
-                                .remote
-                                .session
-                                .switch_view_mode(SessionViewMode::FullDesktop {
-                                    active_display_ids: vec![replacement],
-                                });
-                    } else {
-                        viewer.layout_mode = MonitorLayoutMode::AllScreensWall;
+                    let ordered = viewer
+                        .remote
+                        .session
+                        .topology()
+                        .map(|topo| {
+                            let preferred = viewer.remote.preferred_display_ids(&topo);
+                            display_switch::ordered_preferred_ids(&topo, &preferred)
+                        })
+                        .unwrap_or_else(|| mapped_ids.clone());
+                    let target = ordered
+                        .first()
+                        .copied()
+                        .map(DisplaySelection::Single)
+                        .unwrap_or(DisplaySelection::Wall);
+                    if let Some(notice) =
+                        apply_display_selection(viewer, target, all_at_once, true, switch_now)
+                    {
+                        mapping_notices.push((notice, true));
                     }
+                } else if viewer.layout_mode == MonitorLayoutMode::AllScreensWall
+                    && !mapped_ids.is_empty()
+                    && let Some(notice) = apply_display_selection(
+                        viewer,
+                        DisplaySelection::Wall,
+                        all_at_once,
+                        true,
+                        switch_now,
+                    )
+                {
+                    mapping_notices.push((notice, true));
                 }
                 mapping_notices.push(display_mapping_notice(&viewer.label, &report));
             }
 
-            // Legacy mode follows OS hotplug changes. Reconciled sessions are owned by the host's
-            // mapping report and must not be expanded back to every physical output here.
+            // Follow OS hotplug changes through the same selection entry: a disconnected selected
+            // display falls back to the first remaining display, and the wall resubscribes when
+            // the usable display set changes.
             if let Some(topo) = viewer.remote.session.topology() {
                 viewer.privacy.update_topology(topo.privacy_blank_screen);
                 viewer.privacy_mode_active = viewer.privacy.is_fully_active();
                 let non_sandbox = viewer.remote.preferred_display_ids(&topo);
-                let count_changed = non_sandbox.len() != viewer.last_topology_display_count;
-                viewer.last_topology_display_count = non_sandbox.len();
-                if viewer.layout_mode == MonitorLayoutMode::AllScreensWall
+                let ordered_usable = display_switch::ordered_preferred_ids(&topo, &non_sandbox);
+                let count_changed = ordered_usable.len() != viewer.last_topology_display_count;
+                viewer.last_topology_display_count = ordered_usable.len();
+                if let Some(target) = display_switch::reconcile_selection_on_topology(
+                    selection_from_layout(viewer.layout_mode),
+                    &ordered_usable,
+                ) {
+                    if let Some(notice) =
+                        apply_display_selection(viewer, target, all_at_once, true, switch_now)
+                    {
+                        mapping_notices.push((notice, true));
+                    }
+                    mapping_notices.push((
+                        format!(
+                            "{} 原选显示器已断开，已切换到{}",
+                            viewer.label,
+                            selection_label(target)
+                        ),
+                        false,
+                    ));
+                } else if viewer.layout_mode == MonitorLayoutMode::AllScreensWall
                     && count_changed
-                    && !non_sandbox.is_empty()
-                    && viewer.remote.session.display_mapping_report().is_none()
+                    && !ordered_usable.is_empty()
+                    && let Some(notice) = apply_display_selection(
+                        viewer,
+                        DisplaySelection::Wall,
+                        all_at_once,
+                        true,
+                        switch_now,
+                    )
                 {
-                    let _ = viewer
-                        .remote
-                        .session
-                        .switch_view_mode(SessionViewMode::FullDesktop {
-                            active_display_ids: non_sandbox,
-                        });
+                    mapping_notices.push((notice, true));
                 }
             }
 
@@ -2200,6 +2239,66 @@ impl DesktopApp {
                         format!(
                             "{} 的一个显示器解码异常，已局部重置该屏解码器（其余屏幕继续）：{error}",
                             viewer.label
+                        ),
+                        true,
+                    ));
+                }
+            }
+
+            let arrived: Vec<u32> = viewer
+                .track_textures
+                .keys()
+                .filter_map(|track_id| viewer.remote.session.track_config(*track_id))
+                .map(|config| config.target_id as u32)
+                .collect();
+            match viewer.display_switch.observe(&arrived, switch_now) {
+                display_switch::SwitchOutcome::Idle
+                | display_switch::SwitchOutcome::Completed { .. } => {}
+                display_switch::SwitchOutcome::StillSwitching => {
+                    self.ctx.request_repaint();
+                }
+                display_switch::SwitchOutcome::TimedOut {
+                    target,
+                    restore,
+                    resubscribe,
+                } => {
+                    let restore_layout = layout_from_selection(restore);
+                    viewer.layout_mode = restore_layout;
+                    let ordered_ids = viewer
+                        .remote
+                        .session
+                        .topology()
+                        .map(|topo| {
+                            let preferred = viewer.remote.preferred_display_ids(&topo);
+                            display_switch::ordered_preferred_ids(&topo, &preferred)
+                        })
+                        .unwrap_or_default();
+                    match restore {
+                        DisplaySelection::Single(display_id) => {
+                            viewer.surface_id = u64::from(display_id);
+                            if resubscribe {
+                                let _ = viewer.remote.session.switch_view_mode(
+                                    SessionViewMode::FullDesktop {
+                                        active_display_ids: vec![display_id],
+                                    },
+                                );
+                            }
+                        }
+                        DisplaySelection::Wall => {
+                            if !ordered_ids.contains(&(viewer.surface_id as u32)) {
+                                viewer.surface_id =
+                                    ordered_ids.first().copied().map(u64::from).unwrap_or(0);
+                            }
+                            if resubscribe {
+                                let _ = viewer.remote.request_all_displays();
+                            }
+                        }
+                    }
+                    mapping_notices.push((
+                        format!(
+                            "{} 切换到{}超时，已恢复原显示与输入",
+                            viewer.label,
+                            selection_label(target)
                         ),
                         true,
                     ));
@@ -3228,16 +3327,7 @@ impl DesktopApp {
                         .as_ref()
                         .map(|t| {
                             let preferred_ids = viewer.remote.preferred_display_ids(t);
-                            let mut ds: Vec<_> = t
-                                .displays
-                                .iter()
-                                .filter(|d| {
-                                    !d.is_seamless_sandbox && preferred_ids.contains(&d.display_id)
-                                })
-                                .cloned()
-                                .collect();
-                            ds.sort_by_key(|d| (d.desktop_y, d.desktop_x, d.display_id));
-                            ds
+                            display_switch::ordered_preferred_displays(t, &preferred_ids)
                         })
                         .unwrap_or_default();
 
@@ -3277,8 +3367,13 @@ impl DesktopApp {
                                     )
                                     .clicked()
                                 {
-                                    viewer.layout_mode = MonitorLayoutMode::AllScreensWall;
-                                    let _ = viewer.remote.request_all_displays();
+                                    let _ = apply_display_selection(
+                                        viewer,
+                                        DisplaySelection::Wall,
+                                        self.cfg.multi_screen_all_at_once,
+                                        false,
+                                        Instant::now(),
+                                    );
                                 }
                                 for (idx, d) in non_sandbox_displays.iter().enumerate() {
                                     let item_label = format!(
@@ -3298,16 +3393,13 @@ impl DesktopApp {
                                         )
                                         .clicked()
                                     {
-                                        viewer.layout_mode =
-                                            MonitorLayoutMode::SingleDisplay(d.display_id);
-                                        viewer.surface_id = d.display_id as u64;
-                                        if !self.cfg.multi_screen_all_at_once {
-                                            let _ = viewer.remote.session.switch_view_mode(
-                                                SessionViewMode::FullDesktop {
-                                                    active_display_ids: vec![d.display_id],
-                                                },
-                                            );
-                                        }
+                                        let _ = apply_display_selection(
+                                            viewer,
+                                            DisplaySelection::Single(d.display_id),
+                                            self.cfg.multi_screen_all_at_once,
+                                            false,
+                                            Instant::now(),
+                                        );
                                     }
                                 }
                             });
@@ -3509,14 +3601,24 @@ impl DesktopApp {
         viewer.track_rects.clear();
         let cursor = viewer.remote.cursor.snapshot();
         let mut cursor_drawn = false;
+        let switch_banner = viewer.display_switch.pending_target().map(|target| {
+            format!(
+                "正在切换到{}（等待目标轨首帧，输入已暂停）",
+                selection_label(target)
+            )
+        });
 
         if placements.is_empty() {
+            let (message, color) = match &switch_banner {
+                Some(banner) => (banner.as_str(), egui::Color32::from_rgb(255, 200, 90)),
+                None => ("等待远端多屏画面流…", egui::Color32::GRAY),
+            };
             painter.text(
                 response.rect.center(),
                 egui::Align2::CENTER_CENTER,
-                "等待远端多屏画面流…",
+                message,
                 egui::FontId::proportional(18.0),
-                egui::Color32::GRAY,
+                color,
             );
         } else {
             let multi_wall = placements.len() > 1;
@@ -3550,61 +3652,59 @@ impl DesktopApp {
                         egui::Color32::WHITE,
                     );
 
-                    // Overlay decoupled 0ms remote hardware cursor onto whichever display owns `cursor.surface_id`!
-                    let cursor_matches_tile = cursor.surface_id == tile.display_id as u64
-                        || (!multi_wall && tile.index == 0);
-                    if cursor.has_updates
-                        && cursor.visible
-                        && cursor_matches_tile
-                        && tile.width > 0
-                        && tile.height > 0
+                    // Overlay decoupled 0ms remote hardware cursor onto whichever display owns
+                    // `cursor.surface_id`; never paint a stale display's cursor on this tile.
+                    let cursor_matches_tile = cursor.surface_id == tile.display_id as u64;
+                    if cursor_overlay::remote_cursor_should_paint(
+                        cursor.has_updates,
+                        cursor.visible,
+                        cursor.shape.is_some(),
+                        cursor_matches_tile,
+                        tile.width > 0 && tile.height > 0,
+                    ) && let Some(shape) = &cursor.shape
                     {
-                        if let Some(shape) = &cursor.shape {
-                            let need_upload = viewer
-                                .cursor_texture
-                                .as_ref()
-                                .is_none_or(|(hash, _)| *hash != cursor.shape_hash);
-                            if need_upload {
-                                let img = egui::ColorImage::from_rgba_unmultiplied(
-                                    [shape.width as usize, shape.height as usize],
-                                    &shape.rgba,
+                        let need_upload = viewer
+                            .cursor_texture
+                            .as_ref()
+                            .is_none_or(|(hash, _)| *hash != cursor.shape_hash);
+                        if need_upload {
+                            let img = egui::ColorImage::from_rgba_unmultiplied(
+                                [shape.width as usize, shape.height as usize],
+                                &shape.rgba,
+                            );
+                            let handle = ui.ctx().load_texture(
+                                "remote-cursor",
+                                img,
+                                egui::TextureOptions::LINEAR,
+                            );
+                            viewer.cursor_texture = Some((cursor.shape_hash, handle));
+                        }
+                        if let Some((_, cur_tex)) = &viewer.cursor_texture {
+                            let cur_rect = cursor_overlay::cursor_image_rect(
+                                tile.image_rect,
+                                tile.width,
+                                tile.height,
+                                cursor.x,
+                                cursor.y,
+                                shape.width,
+                                shape.height,
+                                shape.hotspot_x,
+                                shape.hotspot_y,
+                                ppp,
+                            );
+                            if tile.image_rect.intersects(cur_rect) {
+                                painter.with_clip_rect(tile.image_rect).image(
+                                    cur_tex.id(),
+                                    cur_rect,
+                                    egui::Rect::from_min_max(
+                                        egui::pos2(0.0, 0.0),
+                                        egui::pos2(1.0, 1.0),
+                                    ),
+                                    egui::Color32::WHITE,
                                 );
-                                let handle = ui.ctx().load_texture(
-                                    "remote-cursor",
-                                    img,
-                                    egui::TextureOptions::LINEAR,
-                                );
-                                viewer.cursor_texture = Some((cursor.shape_hash, handle));
-                            }
-                            if let Some((_, cur_tex)) = &viewer.cursor_texture {
-                                let scale_x = tile.image_rect.width() / tile.width as f32;
-                                let scale_y = tile.image_rect.height() / tile.height as f32;
-                                let pos_x = tile.image_rect.min.x
-                                    + (cursor.x as f32 - shape.hotspot_x as f32) * scale_x;
-                                let pos_y = tile.image_rect.min.y
-                                    + (cursor.y as f32 - shape.hotspot_y as f32) * scale_y;
-                                let cur_w =
-                                    (shape.width as f32 * scale_x).max(shape.width as f32 / ppp);
-                                let cur_h =
-                                    (shape.height as f32 * scale_y).max(shape.height as f32 / ppp);
-                                let cur_rect = egui::Rect::from_min_size(
-                                    egui::pos2(pos_x, pos_y),
-                                    egui::vec2(cur_w, cur_h),
-                                );
-                                if tile.image_rect.intersects(cur_rect) {
-                                    painter.with_clip_rect(tile.image_rect).image(
-                                        cur_tex.id(),
-                                        cur_rect,
-                                        egui::Rect::from_min_max(
-                                            egui::pos2(0.0, 0.0),
-                                            egui::pos2(1.0, 1.0),
-                                        ),
-                                        egui::Color32::WHITE,
-                                    );
-                                }
+                                cursor_drawn = true;
                             }
                         }
-                        cursor_drawn = true;
                     }
                 } else {
                     painter.rect_filled(tile.image_rect, 2.0, egui::Color32::from_rgb(18, 22, 28));
@@ -3679,7 +3779,34 @@ impl DesktopApp {
                 }
             }
 
-            if cursor_drawn && viewer.captured && response.hovered() && !pin_bar_covers_pointer {
+            if let Some(banner) = &switch_banner {
+                let galley = painter.layout_no_wrap(
+                    banner.clone(),
+                    egui::FontId::proportional(14.0),
+                    egui::Color32::WHITE,
+                );
+                let bg_rect = egui::Rect::from_center_size(
+                    egui::pos2(response.rect.center().x, response.rect.min.y + 26.0),
+                    galley.size() + egui::vec2(16.0, 8.0),
+                );
+                painter.rect_filled(
+                    bg_rect,
+                    4.0,
+                    egui::Color32::from_rgba_unmultiplied(18, 22, 28, 225),
+                );
+                painter.galley(
+                    bg_rect.min + egui::vec2(8.0, 4.0),
+                    galley,
+                    egui::Color32::WHITE,
+                );
+            }
+
+            if cursor_overlay::hide_local_cursor(
+                cursor_drawn,
+                viewer.captured,
+                response.hovered(),
+                pin_bar_covers_pointer,
+            ) {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::None);
             }
         }
@@ -3883,6 +4010,15 @@ impl eframe::App for DesktopApp {
                         | egui::Event::Paste(_)
                 )
             });
+            return;
+        }
+
+        if self.sessions[self.active_session_idx]
+            .display_switch
+            .is_input_paused()
+        {
+            // Pause input while the target track's first frame is pending so pointer and
+            // keyboard events cannot land on the wrong screen after a layout switch.
             return;
         }
 
@@ -4182,6 +4318,101 @@ fn release_viewer_holds(viewer: &mut Viewer, force: bool) {
     });
 }
 
+/// Converts the UI layout mode into the pure display-selection target.
+fn selection_from_layout(layout: MonitorLayoutMode) -> DisplaySelection {
+    match layout {
+        MonitorLayoutMode::AllScreensWall => DisplaySelection::Wall,
+        MonitorLayoutMode::SingleDisplay(display_id) => DisplaySelection::Single(display_id),
+    }
+}
+
+/// Converts a pure display-selection target back into the UI layout mode.
+fn layout_from_selection(selection: DisplaySelection) -> MonitorLayoutMode {
+    match selection {
+        DisplaySelection::Wall => MonitorLayoutMode::AllScreensWall,
+        DisplaySelection::Single(display_id) => MonitorLayoutMode::SingleDisplay(display_id),
+    }
+}
+
+/// Formats a selection target for banners and notices.
+fn selection_label(selection: DisplaySelection) -> String {
+    match selection {
+        DisplaySelection::Wall => "屏幕墙".to_string(),
+        DisplaySelection::Single(display_id) => format!("显示器 {display_id}"),
+    }
+}
+
+/// Unified display-selection entry shared by the layout menu, number hotkeys, mapping reports
+/// and hotplug reconciliation.
+///
+/// Releases held inputs on the old display, sends the required `SwitchViewMode` subscription,
+/// updates layout/surface state and enters the pending first-frame wait (which shows a switching
+/// indicator, pauses wrong-screen input and restores the previous selection on timeout). Returns
+/// a user-facing error when the subscription could not be sent.
+fn apply_display_selection(
+    viewer: &mut Viewer,
+    target: DisplaySelection,
+    all_at_once: bool,
+    force: bool,
+    now: Instant,
+) -> Option<String> {
+    let topology = viewer.remote.session.topology()?;
+    let preferred = viewer.remote.preferred_display_ids(&topology);
+    let ordered_ids = display_switch::ordered_preferred_ids(&topology, &preferred);
+    let target = match target {
+        DisplaySelection::Single(display_id) => {
+            if !ordered_ids.contains(&display_id) {
+                return None;
+            }
+            DisplaySelection::Single(display_id)
+        }
+        DisplaySelection::Wall => DisplaySelection::Wall,
+    };
+    if !force
+        && !viewer.display_switch.is_switching()
+        && viewer.display_switch.confirmed() == target
+    {
+        return None;
+    }
+    let wait_displays = display_switch::wait_displays_for(target, &ordered_ids);
+    let subscription = display_switch::switch_subscription(target, all_at_once, &ordered_ids);
+    let arrived: Vec<u32> = viewer
+        .track_textures
+        .keys()
+        .filter_map(|track_id| viewer.remote.session.track_config(*track_id))
+        .map(|config| config.target_id as u32)
+        .collect();
+    // Release held keys/buttons on the old display before the host can remove its track.
+    release_viewer_holds(viewer, false);
+    if let Some(display_ids) = &subscription
+        && let Err(err) = viewer
+            .remote
+            .session
+            .switch_view_mode(SessionViewMode::FullDesktop {
+                active_display_ids: display_ids.clone(),
+            })
+    {
+        return Some(format!("切换显示器失败：{err}"));
+    }
+    let target_surface = match target {
+        DisplaySelection::Single(display_id) => u64::from(display_id),
+        DisplaySelection::Wall => {
+            if ordered_ids.contains(&(viewer.surface_id as u32)) {
+                viewer.surface_id
+            } else {
+                ordered_ids.first().copied().map(u64::from).unwrap_or(0)
+            }
+        }
+    };
+    viewer.layout_mode = layout_from_selection(target);
+    viewer.surface_id = target_surface;
+    let _ =
+        viewer
+            .display_switch
+            .start(target, wait_displays, &arrived, subscription.is_some(), now);
+    None
+}
+
 /// Builds a complete key-down + key-up `InputEvent` sequence for a system chord.
 ///
 /// Keys are pressed in chord order and released in reverse order; any key without a Win32
@@ -4302,7 +4533,7 @@ fn collect_viewer_tile_specs(viewer: &Viewer) -> Vec<WallTileSpec> {
 
         if let MonitorLayoutMode::SingleDisplay(wanted_did) = viewer.layout_mode
             && target_display_id != wanted_did
-            && snapshots.len() > 1
+            && (snapshots.len() > 1 || viewer.display_switch.is_switching())
         {
             continue;
         }

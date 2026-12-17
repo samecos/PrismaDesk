@@ -16,7 +16,7 @@
 //! `client-core` drops disallowed reverse control messages and filters clipboard traffic by the
 //! configured `ClipboardPolicy` before these callbacks see it.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -472,8 +472,8 @@ pub struct RemoteCursorSlot {
 struct CursorInner {
     /// Latest cursor state reported by the host.
     snapshot: RemoteCursorSnapshot,
-    /// Decoded cursor bitmaps keyed by `shape_hash`.
-    cache: HashMap<u64, Arc<DecodedCursorShape>>,
+    /// Decoded cursor bitmaps kept in sender-matching FIFO order.
+    cache: crate::ui::cursor_cache::CursorShapeFifo<Arc<DecodedCursorShape>>,
 }
 
 impl RemoteCursorSlot {
@@ -487,22 +487,29 @@ impl RemoteCursorSlot {
 
     /// Applies a fast-path cursor update, decoding and caching the shape bitmap when present.
     ///
-    /// Decoded shapes are stored in `cache` by `shape_hash`; the cache is cleared once it holds
-    /// 64 entries. When an update carries no decodable payload, the cached shape for
-    /// `shape_hash` is reused if available. The repaint callback runs after the lock is released.
+    /// Decoded shapes are stored in a 64-entry FIFO cache matching the host sender's eviction
+    /// policy: a new hash evicts only the oldest entry instead of clearing the table. When an
+    /// update carries no decodable payload, the shape for `shape_hash` is always resolved
+    /// through the cache (falling back to the previous snapshot only when the hash is unchanged)
+    /// so a lost first shape packet leaves `snapshot.shape` empty until a refresh arrives rather
+    /// than depending on stale snapshot state. The repaint callback runs after the lock is
+    /// released.
     pub fn update(&self, pkt: &CursorFastUpdate) {
         let mut inner = self.state.lock();
         if let Some(payload) = &pkt.shape
             && let Some(decoded) = decode_cursor_shape(payload)
         {
-            if inner.cache.len() >= 64 {
-                inner.cache.clear();
-            }
             let arc = Arc::new(decoded);
             inner.cache.insert(pkt.shape_hash, Arc::clone(&arc));
             inner.snapshot.shape = Some(arc);
-        } else if inner.snapshot.shape_hash != pkt.shape_hash {
-            inner.snapshot.shape = inner.cache.get(&pkt.shape_hash).cloned();
+        } else {
+            let cached = inner.cache.get(pkt.shape_hash).cloned();
+            let retained = if inner.snapshot.shape_hash == pkt.shape_hash {
+                inner.snapshot.shape.clone()
+            } else {
+                None
+            };
+            inner.snapshot.shape = cached.or(retained);
         }
         inner.snapshot.has_updates = true;
         inner.snapshot.surface_id = pkt.surface_id;
@@ -1034,19 +1041,10 @@ pub async fn connect(
     };
 
     if !cfg.multi_screen_all_at_once {
-        let primary = viewer_session.session.topology().and_then(|topology| {
-            topology
-                .displays
-                .iter()
-                .find(|display| display.is_primary && !display.is_seamless_sandbox)
-                .or_else(|| {
-                    topology
-                        .displays
-                        .iter()
-                        .find(|display| !display.is_seamless_sandbox)
-                })
-                .map(|display| display.display_id)
-        });
+        let primary = viewer_session
+            .session
+            .topology()
+            .and_then(|topology| crate::ui::display_switch::initial_single_display(&topology));
         if let Some(display_id) = primary {
             let _ = viewer_session
                 .session
