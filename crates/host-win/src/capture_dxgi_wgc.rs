@@ -10,7 +10,7 @@
 //!
 //! [`capture_next_frame`]: FrameCaptureBackend::capture_next_frame
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crc32fast::Hasher as Crc32Hasher;
 use prismadesk_proto::{
@@ -248,19 +248,49 @@ pub struct CapturedFrame {
 }
 
 /// Remembers sent cursor shape hashes so cursor bitmaps are transmitted only when the OS cursor
-/// icon actually changes.
-#[derive(Debug, Default, Clone)]
+/// icon actually changes, while re-sending the current bitmap at a low rate so a client that
+/// missed the fast-path shape packet recovers without waiting for an icon change.
+#[derive(Debug, Clone)]
 pub struct CursorShapeCache {
     /// Hash of the most recently sent shape, echoed when an update carries no shape data.
     last_sent_hash: Option<u64>,
     /// Recent shape hashes already transmitted; capped at 64 entries with FIFO eviction.
     cached_shape_hashes: Vec<u64>,
+    /// Payload of the most recent shape so a due refresh can re-send it.
+    last_shape_payload: Option<CursorShapePayload>,
+    /// When the last full shape payload was transmitted (initial, changed or refresh).
+    last_full_send_at: Option<Instant>,
+    /// Minimum interval between full-shape refreshes.
+    shape_refresh_interval: Duration,
+}
+
+impl Default for CursorShapeCache {
+    fn default() -> Self {
+        Self {
+            last_sent_hash: None,
+            cached_shape_hashes: Vec::new(),
+            last_shape_payload: None,
+            last_full_send_at: None,
+            shape_refresh_interval: Self::DEFAULT_SHAPE_REFRESH_INTERVAL,
+        }
+    }
 }
 
 impl CursorShapeCache {
+    /// Default low-rate full shape refresh interval (2 s) for lossy fast-path recovery.
+    pub const DEFAULT_SHAPE_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
+
     /// Creates an empty cache with no recorded shapes.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates an empty cache with a custom full-shape refresh interval.
+    pub fn with_shape_refresh_interval(interval: Duration) -> Self {
+        Self {
+            shape_refresh_interval: interval,
+            ..Self::default()
+        }
     }
 
     /// Computes a deterministic 64-bit hash of a cursor shape from its format, dimensions,
@@ -291,9 +321,11 @@ impl CursorShapeCache {
     /// Builds a `CursorFastUpdate`.
     ///
     /// If `new_shape` is `Some` and its hash is already in the cache, `CursorFastUpdate.shape` is
-    /// omitted (`None`) to keep updates ~32 bytes; unseen hashes are cached with FIFO eviction
-    /// beyond 64 entries and sent in full. If `new_shape` is `None`, the update reuses the last
-    /// sent hash (or `0` before any shape was sent) with no shape payload.
+    /// omitted (`None`) to keep updates ~32 bytes unless the low-rate refresh interval has
+    /// elapsed; unseen hashes are cached with FIFO eviction beyond 64 entries and sent in full.
+    /// If `new_shape` is `None`, the update reuses the last sent hash (or `0` before any shape
+    /// was sent), and re-sends the cached bitmap when the refresh interval has elapsed so a client
+    /// that lost the initial fast-path shape packet can recover.
     pub fn build_update(
         &mut self,
         surface_id: u64,
@@ -307,11 +339,23 @@ impl CursorShapeCache {
                 let hash = Self::hash_shape(&payload);
                 let already_known = self.cached_shape_hashes.contains(&hash);
                 self.last_sent_hash = Some(hash);
+                self.last_shape_payload = Some(payload.clone());
                 if !already_known {
                     if self.cached_shape_hashes.len() >= 64 {
                         self.cached_shape_hashes.remove(0);
                     }
                     self.cached_shape_hashes.push(hash);
+                    self.last_full_send_at = Some(Instant::now());
+                    CursorFastUpdate {
+                        surface_id,
+                        x,
+                        y,
+                        visible,
+                        shape_hash: hash,
+                        shape: Some(payload),
+                    }
+                } else if self.shape_refresh_due() {
+                    self.last_full_send_at = Some(Instant::now());
                     CursorFastUpdate {
                         surface_id,
                         x,
@@ -331,21 +375,41 @@ impl CursorShapeCache {
                     }
                 }
             }
-            None => CursorFastUpdate {
-                surface_id,
-                x,
-                y,
-                visible,
-                shape_hash: self.last_sent_hash.unwrap_or(0),
-                shape: None,
-            },
+            None => {
+                let hash = self.last_sent_hash.unwrap_or(0);
+                let refresh_due = hash != 0 && self.shape_refresh_due();
+                let shape = if refresh_due {
+                    self.last_full_send_at = Some(Instant::now());
+                    self.last_shape_payload.clone()
+                } else {
+                    None
+                };
+                CursorFastUpdate {
+                    surface_id,
+                    x,
+                    y,
+                    visible,
+                    shape_hash: hash,
+                    shape,
+                }
+            }
         }
+    }
+
+    /// Returns `true` when a cached shape exists and its refresh interval has elapsed.
+    fn shape_refresh_due(&self) -> bool {
+        self.last_shape_payload.is_some()
+            && self
+                .last_full_send_at
+                .is_none_or(|at| at.elapsed() >= self.shape_refresh_interval)
     }
 
     /// Forgets all cached shapes so the next non-omitted update resends the bitmap.
     pub fn clear(&mut self) {
         self.last_sent_hash = None;
         self.cached_shape_hashes.clear();
+        self.last_shape_payload = None;
+        self.last_full_send_at = None;
     }
 }
 

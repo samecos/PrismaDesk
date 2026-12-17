@@ -1470,15 +1470,25 @@ impl HybridSessionTransport {
     /// Sends a cursor update on `ChannelKind::CursorFastPath` as an urgent, unreliable message.
     ///
     /// Updates larger than `MAX_FRAGMENT_PAYLOAD` (large cursor shapes) are fragmented and
-    /// reassembled by the peer.
+    /// reassembled by the peer. Shape-carrying updates establish the receiver's bitmap cache, so
+    /// a second independent copy is sent immediately (with its own fragment message id) to keep a
+    /// single lost datagram from leaving the client without a bitmap until the next low-rate
+    /// shape refresh.
     ///
     /// # Errors
     ///
-    /// Propagates encoding, size-limit and send errors.
+    /// Propagates encoding, size-limit and send errors from the first copy.
     pub async fn send_cursor(&self, cursor: &CursorFastUpdate) -> Result<(), NetError> {
         let body = encode_bincode(cursor)?;
         self.send_fragmentable(ChannelKind::CursorFastPath, true, &body)
-            .await
+            .await?;
+        if cursor.shape.is_some() {
+            // Best-effort redundant copy for the bitmap-establishing update.
+            let _ = self
+                .send_fragmentable(ChannelKind::CursorFastPath, true, &body)
+                .await;
+        }
+        Ok(())
     }
 
     /// Sets `FLAG_URGENT` when `urgent` is true and delegates to

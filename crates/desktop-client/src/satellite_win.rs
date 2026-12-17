@@ -40,7 +40,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender};
 
-use prismadesk_proto::{DisplayDescriptor, InputEvent};
+use prismadesk_proto::{DisplayDescriptor, DisplayMappingReport, InputEvent};
 
 use crate::decode::{RgbaFrameSink, RgbaFrameView};
 
@@ -2449,12 +2449,16 @@ impl SatelliteWindowManager {
     /// spreading windows across all available local physical monitors.
     ///
     /// Closes any active window whose `display_id` is absent from `displays`, then creates or
-    /// updates one window per descriptor in slice order, using the slice index as `monitor_slot`
-    /// and `track_for_display(display_id)` as the track ID. Returns the first window-creation
-    /// error encountered; windows already opened in this call are left open.
+    /// updates one window per descriptor. When `mapping_report` is present, each remote display
+    /// whose applied descriptor matches a report entry is bound to the local monitor whose
+    /// geometry matches the entry's requested client monitor (preferring mapping over slice
+    /// order); unmapped displays take the first unused monitor and wrap modulo the local count.
+    /// Returns the first window-creation error encountered; windows already opened in this call
+    /// are left open.
     pub fn sync_topology(
         &mut self,
         displays: &[DisplayDescriptor],
+        mapping_report: Option<&DisplayMappingReport>,
         track_for_display: impl Fn(u32) -> u16,
         borderless_fullscreen: bool,
     ) -> Result<(), String> {
@@ -2465,8 +2469,21 @@ impl SatelliteWindowManager {
                 self.close_window(existing);
             }
         }
-        for (slot, desc) in displays.iter().enumerate() {
-            let spec = SatelliteDisplaySpec::from_descriptor(desc, track_for_display(desc.display_id));
+        #[cfg(windows)]
+        let local_monitors: Vec<(i32, i32, u32, u32)> = imp::enumerate_local_monitors_win32()
+            .into_iter()
+            .map(|monitor| (monitor.left, monitor.top, monitor.width(), monitor.height()))
+            .collect();
+        #[cfg(not(windows))]
+        let local_monitors: Vec<(i32, i32, u32, u32)> = Vec::new();
+        let slots = crate::ui::display_switch::satellite_monitor_slots(
+            displays,
+            &local_monitors,
+            mapping_report,
+        );
+        for (desc, slot) in displays.iter().zip(slots) {
+            let spec =
+                SatelliteDisplaySpec::from_descriptor(desc, track_for_display(desc.display_id));
             self.open_or_update_window(spec, slot, borderless_fullscreen)?;
         }
         Ok(())
