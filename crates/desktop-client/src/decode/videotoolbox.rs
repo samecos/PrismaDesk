@@ -67,8 +67,8 @@ use tracing::{info, warn};
 
 use super::metal_csc::{ColorHint, MetalConverter};
 use super::{
-    DecodeGate, DecodedFrame, DualSubmissionMatch, FrameSlot, KeyframeCallback, RecvOutcome, ffmpeg,
-    match_dual_submissions, recv_allowed,
+    DecodeGate, DecodedFrame, DualSubmissionMatch, FrameSlot, KeyframeCallback, RecvOutcome,
+    RunSubmissionTokens, ffmpeg, match_dual_submissions, recv_allowed,
 };
 use crate::annexb::{annex_b_to_avcc, is_parameter_set, nal_type, parameter_sets};
 use crate::av1::{self, Av1SequenceInfo};
@@ -286,8 +286,6 @@ struct VtStreamDecoder {
     frames: Receiver<(u64, Result<CFRetained<CVImageBuffer>, i32>)>,
     /// Monotonic presentation timestamp in [`TIMESCALE`] units for the next submitted sample.
     next_pts: i64,
-    /// Tag passed as `sourceFrameRefCon` for the next decode submission, starting at 1.
-    next_submission: u64,
     /// Reusable scratch buffer for AVCC/HVCC/OBU sample conversion.
     sample_scratch: Vec<u8>,
 }
@@ -481,7 +479,6 @@ impl VtStreamDecoder {
             ctx,
             frames,
             next_pts: 0,
-            next_submission: 1,
             sample_scratch: Vec::with_capacity(64 * 1024),
         })
     }
@@ -549,9 +546,8 @@ impl VtStreamDecoder {
         codec: VideoCodec,
         bitstream: &[u8],
         is_keyframe: bool,
+        submission: u64,
     ) -> Result<Option<DecodedImage>, String> {
-        let submission = self.next_submission;
-        self.next_submission = self.next_submission.wrapping_add(1);
         self.decode_image_with_submission(codec, bitstream, is_keyframe, submission)
     }
 
@@ -989,7 +985,7 @@ pub fn run(
     let mut primary: Option<VtStreamDecoder> = None;
     let mut aux: Option<VtStreamDecoder> = None;
     let mut newest_keyframe: Option<EncodedChunk> = None;
-    let mut next_dual_submission = 1u64;
+    let mut submission_tokens = RunSubmissionTokens::new();
     let mut consecutive_errors: u32 = 0;
     let mut keyframe_create_failures: u32 = 0;
     let mut last_kf_request: Option<Instant> = None;
@@ -1128,8 +1124,7 @@ pub fn run(
             let Some(aux_bytes) = chunk.aux_chroma_bitstream.as_ref() else {
                 continue;
             };
-            let dual_submission = next_dual_submission;
-            next_dual_submission = next_dual_submission.wrapping_add(1);
+            let dual_submission = submission_tokens.allocate();
             match (
                 pri_dec.decode_image_with_submission(
                     chunk.codec,
@@ -1214,7 +1209,13 @@ pub fn run(
             continue;
         }
 
-        match pri_dec.decode_image(chunk.codec, &chunk.bitstream, chunk.is_keyframe) {
+        let single_submission = submission_tokens.allocate();
+        match pri_dec.decode_image(
+            chunk.codec,
+            &chunk.bitstream,
+            chunk.is_keyframe,
+            single_submission,
+        ) {
             Ok(Some(decoded)) => {
                 consecutive_errors = 0;
                 keyframe_create_failures = 0;

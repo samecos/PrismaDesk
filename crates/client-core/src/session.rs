@@ -59,7 +59,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use parking_lot::{Mutex, RwLock};
 use prismadesk_net::{
-    ActivePathState, DeviceIdentity, HybridSessionTransport, InboundMediaEvent, NetError,
+    ActivePathState, ControlAdmission, DeviceIdentity, HybridSessionTransport, InboundMediaEvent,
+    NetError,
     SessionCipher, constant_time_eq, decode_stun_datagram, discover_local_interface_candidates,
     encode_stun_datagram, perform_client_ephemeral_handshake, probe_nat_and_reflexive_candidates,
     read_maybe_encrypted_signaling_frame, send_udp_dual_stack, write_signaling_frame_auto,
@@ -889,6 +890,8 @@ struct PendingKeyframeRecovery {
     request_id: u64,
     damaged_frame_id: u32,
     last_good_frame_id: u32,
+    invalidate_admitted: bool,
+    keyframe_admitted: bool,
 }
 
 #[derive(Default)]
@@ -912,6 +915,8 @@ fn queue_keyframe_recovery(
             request_id,
             damaged_frame_id,
             last_good_frame_id,
+            invalidate_admitted: false,
+            keyframe_admitted: false,
         },
     );
 }
@@ -937,6 +942,11 @@ trait OutboundTransport {
         msg: ControlMessage,
     ) -> impl std::future::Future<Output = Result<(), NetError>> + Send;
 
+    fn admit_control_for_recovery(
+        &self,
+        msg: ControlMessage,
+    ) -> impl std::future::Future<Output = Result<ControlAdmission, NetError>> + Send;
+
     fn send_audio_owned(
         &self,
         packet: AudioPacket,
@@ -949,6 +959,13 @@ impl OutboundTransport for Arc<HybridSessionTransport> {
         msg: ControlMessage,
     ) -> impl std::future::Future<Output = Result<(), NetError>> + Send {
         async move { self.as_ref().send_control(&msg).await }
+    }
+
+    fn admit_control_for_recovery(
+        &self,
+        msg: ControlMessage,
+    ) -> impl std::future::Future<Output = Result<ControlAdmission, NetError>> + Send {
+        async move { self.as_ref().admit_control_for_recovery(&msg).await }
     }
 
     fn send_audio_owned(
@@ -969,27 +986,65 @@ async fn flush_keyframe_recoveries<T: OutboundTransport>(
         .iter()
         .map(|(track_id, request)| (*track_id, *request))
         .collect();
-    for (track_id, request) in requests {
+    for (track_id, mut request) in requests {
         let [invalidate, keyframe] = keyframe_recovery_messages(track_id, request);
-        if let Err(err) = transport.send_control_owned(invalidate).await {
-            warn!(track_id, "keyframe recovery invalidation admission failed: {err}");
-            continue;
+        if !request.invalidate_admitted {
+            match transport.admit_control_for_recovery(invalidate).await {
+                Ok(_) => {
+                    // Any Ok proves admission, including an initial send error owned by retransmit.
+                    request.invalidate_admitted = true;
+                    let mut state = state.lock();
+                    if let Some(current) = state.by_track.get_mut(&track_id)
+                        && current.request_id == request.request_id
+                    {
+                        current.invalidate_admitted = true;
+                    }
+                }
+                Err(err) => {
+                    warn!(track_id, "keyframe recovery invalidation admission failed: {err}");
+                    continue;
+                }
+            }
         }
-        if let Err(err) = transport.send_control_owned(keyframe).await {
-            // Retry the whole pair so partial admission is never treated as completed recovery.
-            warn!(track_id, "keyframe recovery request admission failed: {err}");
-            continue;
-        }
-        let mut state = state.lock();
         if state
+            .lock()
             .by_track
             .get(&track_id)
-            .is_some_and(|current| current.request_id == request.request_id)
+            .is_none_or(|current| current.request_id != request.request_id)
         {
-            state.by_track.remove(&track_id);
+            continue;
+        }
+        if !request.keyframe_admitted {
+            match transport.admit_control_for_recovery(keyframe).await {
+                Ok(_) => {
+                    request.keyframe_admitted = true;
+                    let mut state = state.lock();
+                    if let Some(current) = state.by_track.get_mut(&track_id)
+                        && current.request_id == request.request_id
+                    {
+                        current.keyframe_admitted = true;
+                    }
+                }
+                Err(err) => {
+                    // Only RequestKeyframe remains pending; the admitted invalidation is not repeated.
+                    warn!(track_id, "keyframe recovery request admission failed: {err}");
+                    continue;
+                }
+            }
+        }
+        if request.invalidate_admitted && request.keyframe_admitted {
+            let mut state = state.lock();
+            if state
+                .by_track
+                .get(&track_id)
+                .is_some_and(|current| current.request_id == request.request_id)
+            {
+                state.by_track.remove(&track_id);
+            }
         }
     }
 }
+
 
 async fn run_outbound_writer<T: OutboundTransport>(
     transport: T,
@@ -1031,10 +1086,11 @@ async fn run_outbound_writer<T: OutboundTransport>(
                     None => break,
                 }
             }
-            _ = recovery_retry.tick() => {}
+            _ = recovery_retry.tick() => {
+                // Recovery is attempted at most once per track per fixed tick, never after ordinary traffic.
+                flush_keyframe_recoveries(&transport, &recovery_state).await;
+            }
         }
-        // Retry after commands for low latency and on every tick while the command channel is idle.
-        flush_keyframe_recoveries(&transport, &recovery_state).await;
     }
 }
 
@@ -2383,6 +2439,7 @@ impl ClientSession {
                 }
             }
             ControlMessage::RemoveVideoTrack { track_id } => {
+                keyframe_recovery.lock().by_track.remove(&track_id);
                 demuxer.lock().remove_track(track_id);
                 callbacks.emit_ui(UiEvent::VideoTrackRemoved { track_id });
             }
@@ -2889,6 +2946,8 @@ mod tests {
 struct MockOutboundState {
     accepting: bool,
     fail_admissions: std::collections::VecDeque<bool>,
+    first_send_failures: std::collections::VecDeque<bool>,
+    attempts: Vec<ControlMessage>,
     accepted: Vec<ControlMessage>,
 }
 
@@ -2897,20 +2956,37 @@ struct MockOutboundTransport {
     state: Arc<Mutex<MockOutboundState>>,
 }
 
+impl MockOutboundTransport {
+    fn admit_message(&self, msg: ControlMessage) -> Result<ControlAdmission, NetError> {
+        let mut state = self.state.lock();
+        state.attempts.push(msg.clone());
+        let rejected = !state.accepting || state.fail_admissions.pop_front().unwrap_or(false);
+        if rejected {
+            return Err(NetError::Protocol("reliable control queue full".into()));
+        }
+        state.accepted.push(msg);
+        let first_send_result = if state.first_send_failures.pop_front().unwrap_or(false) {
+            Err(NetError::Protocol("initial send failed after admission".into()))
+        } else {
+            Ok(())
+        };
+        Ok(ControlAdmission { first_send_result })
+    }
+}
+
 impl OutboundTransport for MockOutboundTransport {
     fn send_control_owned(
         &self,
         msg: ControlMessage,
     ) -> impl std::future::Future<Output = Result<(), NetError>> + Send {
-        async move {
-            let mut state = self.state.lock();
-            let rejected = !state.accepting || state.fail_admissions.pop_front().unwrap_or(false);
-            if rejected {
-                return Err(NetError::Protocol("reliable control queue full".into()));
-            }
-            state.accepted.push(msg);
-            Ok(())
-        }
+        async move { self.admit_message(msg)?.first_send_result }
+    }
+
+    fn admit_control_for_recovery(
+        &self,
+        msg: ControlMessage,
+    ) -> impl std::future::Future<Output = Result<ControlAdmission, NetError>> + Send {
+        async move { self.admit_message(msg) }
     }
 
     fn send_audio_owned(
@@ -2920,6 +2996,7 @@ impl OutboundTransport for MockOutboundTransport {
         async { Ok(()) }
     }
 }
+
 
 async fn wait_for_recovery_completion(
     recovery: &Arc<Mutex<KeyframeRecoveryState>>,
@@ -3267,8 +3344,8 @@ async fn wait_for_recovery_completion(
         {
             let mut state = transport.state.lock();
             state.accepting = true;
-            // Invalidate succeeds, RequestKeyframe fails, then the next complete pair succeeds.
-            state.fail_admissions = [false, true, false, false].into();
+            // Invalidate is admitted, RequestKeyframe is rejected before admission, then retried.
+            state.fail_admissions = [false, true, false].into();
         }
         let recovery = Arc::new(Mutex::new(KeyframeRecoveryState::default()));
         queue_keyframe_recovery(&recovery, 7, 44, 0);
@@ -3282,13 +3359,15 @@ async fn wait_for_recovery_completion(
         ));
 
         // Keep the ordinary command channel open but idle: only the fixed retry tick can recover.
-        wait_for_recovery_completion(&recovery, &transport, 3).await;
+        wait_for_recovery_completion(&recovery, &transport, 2).await;
         running.store(false, Ordering::Relaxed);
         drop(tx_cmd);
         writer.await.expect("outbound writer");
 
-        let accepted = &transport.state.lock().accepted;
-        assert_eq!(accepted.len(), 3, "the failed half-pair is retried as a whole");
+        let state = transport.state.lock();
+        let accepted = &state.accepted;
+        assert_eq!(accepted.len(), 2, "only the rejected second message is retried");
+        assert_eq!(state.attempts.len(), 3, "one retry occurs on a later tick");
         assert!(matches!(
             accepted[0],
             ControlMessage::VideoFeedback(VideoFeedback::InvalidateReferenceFrame {
@@ -3299,15 +3378,55 @@ async fn wait_for_recovery_completion(
         ));
         assert!(matches!(
             accepted[1],
+            ControlMessage::VideoFeedback(VideoFeedback::RequestKeyframe { track_id: 7 })
+        ));
+        assert!(matches!(
+            state.attempts[2],
+            ControlMessage::VideoFeedback(VideoFeedback::RequestKeyframe { track_id: 7 })
+        ));
+    }
+
+    #[tokio::test]
+    async fn outbound_does_not_requeue_an_admitted_initial_send_failure() {
+        let transport = MockOutboundTransport::default();
+        {
+            let mut state = transport.state.lock();
+            state.accepting = true;
+            // Both messages are saved; the first initial send then fails after admission.
+            state.first_send_failures = [true, false].into();
+        }
+        let recovery = Arc::new(Mutex::new(KeyframeRecoveryState::default()));
+        queue_keyframe_recovery(&recovery, 8, 55, 0);
+        let running = Arc::new(AtomicBool::new(true));
+        let (tx_cmd, rx_cmd) = mpsc::unbounded_channel();
+        let writer = tokio::spawn(run_outbound_writer(
+            transport.clone(),
+            rx_cmd,
+            Arc::clone(&recovery),
+            Arc::clone(&running),
+        ));
+
+        wait_for_recovery_completion(&recovery, &transport, 2).await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        running.store(false, Ordering::Relaxed);
+        drop(tx_cmd);
+        writer.await.expect("outbound writer");
+
+        let state = transport.state.lock();
+        assert!(recovery.lock().by_track.is_empty());
+        assert_eq!(state.accepted.len(), 2, "the whole pair is enqueued exactly once");
+        assert_eq!(state.attempts.len(), 2, "no admitted message is enqueued twice");
+        assert!(matches!(
+            state.accepted[0],
             ControlMessage::VideoFeedback(VideoFeedback::InvalidateReferenceFrame {
-                track_id: 7,
-                damaged_frame_id: 44,
+                track_id: 8,
+                damaged_frame_id: 55,
                 ..
             })
         ));
         assert!(matches!(
-            accepted[2],
-            ControlMessage::VideoFeedback(VideoFeedback::RequestKeyframe { track_id: 7 })
+            state.accepted[1],
+            ControlMessage::VideoFeedback(VideoFeedback::RequestKeyframe { track_id: 8 })
         ));
     }
 
@@ -3354,7 +3473,7 @@ async fn wait_for_recovery_completion(
     }
 
     #[test]
-    fn repeated_track_configuration_does_not_reset_or_request_another_keyframe() {
+    fn track_recovery_is_idempotent_and_remove_cancels_pending_before_id_reuse() {
         use prismadesk_proto::{ColorBitDepth, EncodeQualityMode, VideoTrackConfig};
 
         let demuxer = Arc::new(Mutex::new(MultiTrackVideoDemuxer::new()));
@@ -3366,9 +3485,9 @@ async fn wait_for_recovery_completion(
         };
         let (tx_cmd, mut rx_cmd) = mpsc::unbounded_channel();
         let keyframe_recovery = Arc::new(Mutex::new(KeyframeRecoveryState::default()));
-        let send = |config: VideoTrackConfig| {
+        let send = |message: ControlMessage| {
             ClientSession::handle_inbound_control(
-                ControlMessage::ConfigureVideoTrack(config),
+                message,
                 &demuxer,
                 &Arc::default(),
                 &Arc::default(),
@@ -3400,13 +3519,13 @@ async fn wait_for_recovery_completion(
             intra_refresh: false,
         };
 
-        send(initial.clone());
+        send(ControlMessage::ConfigureVideoTrack(initial.clone()));
         assert_eq!(events.lock().len(), 1);
         assert!(
             rx_cmd.try_recv().is_err(),
             "initial configuration needs no recovery"
         );
-        send(initial);
+        send(ControlMessage::ConfigureVideoTrack(initial));
         assert_eq!(
             events.lock().len(),
             1,
@@ -3418,7 +3537,7 @@ async fn wait_for_recovery_completion(
             target_id: 71,
             ..demuxer.lock().track_config(7).expect("current config")
         };
-        send(changed);
+        send(ControlMessage::ConfigureVideoTrack(changed.clone()));
         assert_eq!(
             events.lock().len(),
             2,
@@ -3432,6 +3551,28 @@ async fn wait_for_recovery_completion(
         assert_eq!(pending.by_track.len(), 1);
         assert_eq!(pending.by_track[&7].damaged_frame_id, 0);
         assert_eq!(pending.by_track[&7].last_good_frame_id, 0);
+        let old_request_id = pending.by_track[&7].request_id;
+        drop(pending);
+
+        send(ControlMessage::RemoveVideoTrack { track_id: 7 });
+        assert!(keyframe_recovery.lock().by_track.is_empty());
+        let reused = VideoTrackConfig {
+            target_id: 72,
+            ..changed.clone()
+        };
+        send(ControlMessage::ConfigureVideoTrack(reused.clone()));
+        assert!(
+            keyframe_recovery.lock().by_track.is_empty(),
+            "reusing the id starts cleanly without the removed request"
+        );
+        let reused_changed = VideoTrackConfig {
+            target_id: 73,
+            ..reused
+        };
+        send(ControlMessage::ConfigureVideoTrack(reused_changed));
+        let pending = keyframe_recovery.lock();
+        assert_eq!(pending.by_track.len(), 1);
+        assert!(pending.by_track[&7].request_id > old_request_id);
     }
 
     #[test]

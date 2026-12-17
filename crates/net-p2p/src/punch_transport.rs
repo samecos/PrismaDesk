@@ -252,6 +252,15 @@ struct PendingReliableControl {
     retries: u32,
 }
 
+/// Proof that a control message passed admission and was accepted for reliable delivery.
+/// The nested result preserves the initial send outcome without changing its original error.
+#[derive(Debug)]
+pub struct ControlAdmission {
+    /// Result of the first send attempt after admission. An error here does not mean rejection:
+    /// the reliable queue already owns the message and will retransmit it.
+    pub first_send_result: Result<(), NetError>,
+}
+
 /// Receive-side state of the in-order reliable control channel.
 #[derive(Default)]
 struct RxReliableState {
@@ -1374,11 +1383,29 @@ impl HybridSessionTransport {
     /// `MAX_FRAGMENTED_MESSAGE_BYTES` or the reliable send queue is full, and send errors from
     /// the active path.
     pub async fn send_control(&self, msg: &ControlMessage) -> Result<(), NetError> {
+        self.admit_control_for_recovery(msg).await?.first_send_result
+    }
+
+    /// Admits a recovery control message, distinguishing pre-admission rejection from a later
+    /// initial-send failure. `Err` is returned only before any reliable queue mutation. `Ok`
+    /// proves ownership by the delivery path; its nested result reports the initial send attempt.
+    pub async fn admit_control_for_recovery(
+        &self,
+        msg: &ControlMessage,
+    ) -> Result<ControlAdmission, NetError> {
+        self.send_control_with_admission(msg).await
+    }
+
+    async fn send_control_with_admission(
+        &self,
+        msg: &ControlMessage,
+    ) -> Result<ControlAdmission, NetError> {
         if Self::is_pure_pointer_move(msg) || Self::is_unreliable_liveness(msg) {
             let body = encode_bincode(msg)?;
-            return self
+            let first_send_result = self
                 .send_fragmentable(ChannelKind::Control, true, &body)
                 .await;
+            return Ok(ControlAdmission { first_send_result });
         }
         if self.has_pending_reliable.load(Ordering::Relaxed) {
             let _ = self.poll_reliable_retransmits().await;
@@ -1445,12 +1472,14 @@ impl HybridSessionTransport {
         };
         self.maintenance_notify.notify_one();
 
-        self.send_fragmentable_with_flags(
-            ChannelKind::Control,
-            WireHeader::FLAG_URGENT | WireHeader::FLAG_RELIABLE_CONTROL,
-            &framed,
-        )
-        .await
+        let first_send_result = self
+            .send_fragmentable_with_flags(
+                ChannelKind::Control,
+                WireHeader::FLAG_URGENT | WireHeader::FLAG_RELIABLE_CONTROL,
+                &framed,
+            )
+            .await;
+        Ok(ControlAdmission { first_send_result })
     }
 
     /// Sends a control message without reliable framing, sequencing or retransmission.
@@ -2573,6 +2602,34 @@ mod tests {
                 .seal_datagram(header, &body)
                 .expect("seal reliable control"),
         )
+    }
+
+    #[tokio::test]
+    async fn recovery_admission_distinguishes_initial_send_failure_from_rejection() {
+        let client_key = DeviceIdentity::generate();
+        let host_key = DeviceIdentity::generate();
+        let session_id = 0x0A0B_0C0D;
+        let sock = Arc::new(HybridSessionTransport::bind_any_ipv4(0).unwrap());
+        let cipher = Arc::new(
+            SessionCipher::from_ecdh(&client_key, &host_key.public_bytes(), session_id, true)
+                .unwrap(),
+        );
+        let transport = HybridSessionTransport::new(sock, session_id, "client", cipher, 1);
+        let first = ControlMessage::VideoFeedback(VideoFeedback::RequestKeyframe { track_id: 1 });
+        let second = ControlMessage::VideoFeedback(VideoFeedback::RequestKeyframe { track_id: 2 });
+
+        // No active path makes the initial send fail after the reliable queue has accepted the message.
+        let admission = transport
+            .admit_control_for_recovery(&first)
+            .await
+            .expect("message was admitted before its initial send failed");
+        assert!(admission.first_send_result.is_err());
+        assert_eq!(transport.pending_reliable_control_count(), 1);
+
+        // Legacy send_control keeps returning that initial error while retaining queue ownership.
+        assert!(transport.send_control(&second).await.is_err());
+        assert_eq!(transport.pending_reliable_control_count(), 2);
+        assert_eq!(transport.next_reliable_control_seq_for_test(), 3);
     }
 
     #[tokio::test]

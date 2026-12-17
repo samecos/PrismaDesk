@@ -282,6 +282,27 @@ impl DecodedFrame {
     }
 }
 
+#[derive(Debug)]
+#[allow(dead_code)]
+pub struct RunSubmissionTokens {
+    next: u64,
+}
+
+#[allow(dead_code)]
+impl RunSubmissionTokens {
+    /// Starts one run-wide token space shared by Single and Dual submissions.
+    pub fn new() -> Self {
+        Self { next: 1 }
+    }
+
+    /// Allocates a token never reused by later modes or decoder-session rebuilds in this run.
+    pub fn allocate(&mut self) -> u64 {
+        let token = self.next;
+        self.next = self.next.wrapping_add(1);
+        token
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(dead_code)]
 pub enum DualSubmissionMatch {
@@ -1371,6 +1392,39 @@ mod tests {
         assert!(gate.accepts(&chunk(VideoCodec::H264, ChromaFormat::Yuv420)));
         assert!(gate.accepts(&chunk(VideoCodec::Av1, ChromaFormat::Yuv444Native)));
         assert_eq!(gate.dropped(), 0);
+    }
+
+    #[test]
+    fn run_tokens_keep_single_dual_and_rebuild_callbacks_distinct() {
+        let mut tokens = RunSubmissionTokens::new();
+        let single = tokens.allocate();
+        let dual = tokens.allocate();
+        assert_ne!(single, dual);
+        assert_eq!(
+            match_dual_submissions(single, dual, dual),
+            DualSubmissionMatch::Mismatch,
+            "a delayed Single callback cannot collide with the first Dual submission"
+        );
+
+        let single_after_dual = tokens.allocate();
+        assert_ne!(dual, single_after_dual);
+        assert_eq!(
+            match_dual_submissions(dual, dual, single_after_dual),
+            DualSubmissionMatch::Delayed,
+            "a delayed Dual callback stays unknown after returning to Single"
+        );
+
+        let rebuilt = tokens.allocate();
+        assert!(rebuilt > single_after_dual);
+        assert_eq!(
+            match_dual_submissions(single_after_dual, rebuilt, rebuilt),
+            DualSubmissionMatch::Mismatch,
+            "single-side rebuild does not restart the run token space"
+        );
+        assert_eq!(
+            match_dual_submissions(rebuilt, rebuilt, rebuilt),
+            DualSubmissionMatch::Current
+        );
     }
 
     #[test]

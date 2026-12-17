@@ -1393,6 +1393,55 @@ mod tests {
         assert_eq!(input_demuxer(VideoCodec::Hevc), "hevc");
     }
 
+
+fn child_with_piped_stdin(sleep_ms: u32) -> (Child, ChildStdin) {
+    #[cfg(windows)]
+    let mut command = {
+        let mut command = Command::new("pwsh");
+        command.args([
+            "-NoProfile",
+            "-Command",
+            &format!("Start-Sleep -Milliseconds {sleep_ms}"),
+        ]);
+        command
+    };
+    #[cfg(not(windows))]
+    let mut command = {
+        let mut command = Command::new("sh");
+        command.args(["-c", &format!("sleep {}", sleep_ms.div_ceil(1_000))]);
+        command
+    };
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn test child");
+    let stdin = child.stdin.take().expect("test child stdin");
+    (child, stdin)
+}
+
+fn running_with_reader(
+    session: &Session,
+    generation: u64,
+    reader: thread::JoinHandle<()>,
+    sleep_ms: u32,
+) -> Running {
+    let (child, stdin) = child_with_piped_stdin(sleep_ms);
+    Running {
+        child,
+        stdin,
+        pts_map: Arc::new(Mutex::new(InputPtsMap::new())),
+        sei_scratch: Vec::new(),
+        width: 1,
+        height: 1,
+        codec: VideoCodec::H264,
+        reader: Some(reader),
+        publish_generation: Arc::clone(&session.publish_generation),
+        generation,
+    }
+}
+
     #[test]
     fn restart_discards_unread_old_generation_frame_and_blocks_detached_reader() {
         let slot = FrameSlot::new(None);
@@ -1416,6 +1465,29 @@ mod tests {
             vec![egui::Color32::RED],
         ));
 
+        let (release_tx, release_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let reader_slot = Arc::clone(&slot);
+        let reader_generation = Arc::clone(&publish_generation);
+        let reader = thread::spawn(move || {
+            release_rx.recv().expect("release detached reader");
+            let published = publish_color32_if_current(
+                &reader_slot,
+                &reader_generation,
+                1,
+                7,
+                71,
+                1_100,
+                1,
+                1,
+                vec![egui::Color32::BLUE],
+            );
+            done_tx.send(published).expect("detached reader result");
+        });
+        session.running = Some(running_with_reader(&session, 1, reader, 5_000));
+
+        // This is the production restart path: real Running::shutdown waits for the child, times
+        // out joining this blocked reader, detaches it, revokes generation, and clears the slot.
         Session::shutdown_running_for_restart(
             &mut session.running,
             &session.slot,
@@ -1425,40 +1497,34 @@ mod tests {
         assert_eq!(slot.decoded(), 1, "decoded counter remains monotonic");
         assert!(!generation_allows_publish(&publish_generation, 1));
 
-        // Model a reader whose bounded join expired and whose handle had to be detached.
-        let detached_slot = Arc::clone(&slot);
-        let detached_generation = Arc::clone(&publish_generation);
-        let detached = std::thread::spawn(move || {
-            publish_color32_if_current(
-                &detached_slot,
-                &detached_generation,
-                1,
-                7,
-                71,
-                1_100,
-                1,
-                1,
-                vec![egui::Color32::BLUE],
-            )
-        });
-        assert!(!detached.join().expect("detached old reader"));
-        assert!(slot.take().is_none(), "revoked old reader cannot repopulate the slot");
+        release_tx.send(()).expect("release detached old reader");
+        assert!(!done_rx.recv_timeout(Duration::from_secs(1)).expect("detached result"));
+        assert!(slot.take().is_none(), "revoked detached reader cannot publish");
 
-        assert!(publish_color32_if_current(
-            &slot,
-            &publish_generation,
-            2,
-            7,
-            72,
-            2_000,
-            2,
-            1,
-            vec![egui::Color32::GREEN, egui::Color32::GREEN],
-        ));
-        let current = slot.take().expect("new generation frame");
+        // A final reader publishes during ordinary Drop. It joins normally and its flushed frame
+        // remains available because only the restart helper discards pending output.
+        let flush_slot = Arc::clone(&slot);
+        let flush_generation = Arc::clone(&publish_generation);
+        let reader = thread::spawn(move || {
+            assert!(publish_color32_if_current(
+                &flush_slot,
+                &flush_generation,
+                2,
+                7,
+                72,
+                2_000,
+                2,
+                1,
+                vec![egui::Color32::GREEN, egui::Color32::GREEN],
+            ));
+        });
+        session.running = Some(running_with_reader(&session, 2, reader, 0));
+        drop(session);
+        let current = slot.take().expect("final Drop flush frame");
         assert_eq!((current.frame_id, current.capture_pts_us, current.width), (72, 2_000, 2));
         assert_eq!(slot.decoded(), 2);
     }
+
 
     #[test]
     fn process_restart_clears_and_restarts_the_input_ordinal_space() {
