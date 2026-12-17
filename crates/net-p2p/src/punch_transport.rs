@@ -1672,8 +1672,15 @@ impl HybridSessionTransport {
             }
         }
 
-        if self.tcp_tx.read().is_some() {
-            schedule(now + TCP_RELAY_LIVENESS_INTERVAL);
+        // A dead TCP relay connection is cleared before more input is read, so continuous
+        // inbound traffic cannot push the check out by 80 ms on every iteration; a live
+        // connection only needs the periodic liveness poll.
+        if let Some(conn) = self.tcp_tx.read().as_ref() {
+            if conn.alive.load(Ordering::Acquire) {
+                schedule(now + TCP_RELAY_LIVENESS_INTERVAL);
+            } else {
+                schedule(now);
+            }
         }
 
         next

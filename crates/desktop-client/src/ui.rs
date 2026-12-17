@@ -1184,6 +1184,25 @@ impl DesktopApp {
         }
     }
 
+    /// Returns whether at least one session inside `scope` may receive a manual local-clipboard
+    /// push (its policy is not `Off`).
+    ///
+    /// The toolbar button uses this so a broadcast push is not hidden behind an `Off` active tab
+    /// while other sessions are still allowed; per-target policy is enforced again on dispatch.
+    fn clipboard_push_has_allowed_target(&self, scope: ClipboardDispatchScope) -> bool {
+        match scope {
+            ClipboardDispatchScope::All => self
+                .sessions
+                .iter()
+                .any(|v| v.clipboard_policy != ClipboardPolicy::Disabled),
+            ClipboardDispatchScope::Active(idx) => self
+                .sessions
+                .get(idx)
+                .is_some_and(|v| v.clipboard_policy != ClipboardPolicy::Disabled),
+            ClipboardDispatchScope::None => false,
+        }
+    }
+
     /// Pushes the local OS clipboard to the active session (or all sessions in Broadcast Mode).
     ///
     /// Every selected session applies its own clipboard policy and checked size validation through
@@ -1196,18 +1215,7 @@ impl DesktopApp {
             return;
         }
         let scope = self.clipboard_scope();
-        let any_allowed = match scope {
-            ClipboardDispatchScope::All => self
-                .sessions
-                .iter()
-                .any(|v| v.clipboard_policy != ClipboardPolicy::Disabled),
-            ClipboardDispatchScope::Active(idx) => self
-                .sessions
-                .get(idx)
-                .is_some_and(|v| v.clipboard_policy != ClipboardPolicy::Disabled),
-            ClipboardDispatchScope::None => false,
-        };
-        if !any_allowed {
+        if !self.clipboard_push_has_allowed_target(scope) {
             self.notify("当前剪贴板策略为 Off，已阻止发送剪贴板", true);
             return;
         }
@@ -1529,7 +1537,16 @@ impl DesktopApp {
 
         // Drain satellite window events before handling grabbed system keys so a focus change
         // that arrived since the last frame routes this frame's chords to the newly focused
-        // window instead of the previous tab. Non-focus events are replayed in the session loop.
+        // window instead of the previous tab.
+        //
+        // Each session's own input is forwarded first, in its original order, and focus
+        // transitions are applied afterwards: a key pressed just before focus moved away must
+        // reach the old target before the release batch that the focus change triggers, otherwise
+        // the release would be followed by a stale key-down and the remote host could keep a
+        // modifier held. Window teardown stays in the per-session pass below.
+        let session_count = self.sessions.len();
+        let broadcast_now = self.broadcast_input;
+        let mut satellite_key_broadcasts: Vec<InputEvent> = Vec::new();
         let mut deferred_satellite_events: Vec<Vec<SatelliteInputEvent>> =
             Vec::with_capacity(self.sessions.len());
         for viewer in &mut self.sessions {
@@ -1542,20 +1559,39 @@ impl DesktopApp {
             deferred_satellite_events.push(events);
         }
         for (idx, events) in deferred_satellite_events.iter().enumerate() {
+            let viewer = &mut self.sessions[idx];
+            let mut sat_direct_events: Vec<InputEvent> = Vec::new();
+            for ev in events {
+                if let SatelliteInputEvent::Input { event, .. } = ev {
+                    let is_key = matches!(
+                        event,
+                        InputEvent::KeyboardKey { .. } | InputEvent::UnicodeText { .. }
+                    );
+                    if is_key && broadcast_now && session_count > 1 {
+                        satellite_key_broadcasts.push(event.clone());
+                    } else {
+                        sat_direct_events.push(event.clone());
+                    }
+                }
+            }
+            if !sat_direct_events.is_empty() {
+                viewer.held_inputs.observe_batch(&sat_direct_events);
+                let _ = viewer.remote.session.send_input_batch(sat_direct_events);
+            }
+        }
+        for (idx, events) in deferred_satellite_events.iter().enumerate() {
             let session_id = self.sessions[idx].session_id;
-            let focus_changes: Vec<(u32, bool)> = events
-                .iter()
-                .filter_map(|ev| match ev {
+            for ev in events {
+                match ev {
                     SatelliteInputEvent::FocusChanged {
                         display_id,
                         focused,
-                    } => Some((*display_id, *focused)),
-                    SatelliteInputEvent::WindowClosed { display_id } => Some((*display_id, false)),
-                    _ => None,
-                })
-                .collect();
-            for (display_id, focused) in focus_changes {
-                self.apply_satellite_focus_change(session_id, display_id, focused);
+                    } => self.apply_satellite_focus_change(session_id, *display_id, *focused),
+                    SatelliteInputEvent::WindowClosed { display_id } => {
+                        self.apply_satellite_focus_change(session_id, *display_id, false)
+                    }
+                    _ => {}
+                }
             }
         }
 
@@ -1697,9 +1733,6 @@ impl DesktopApp {
             );
         }
 
-        let session_count = self.sessions.len();
-        let broadcast_now = self.broadcast_input;
-        let mut satellite_key_broadcasts: Vec<InputEvent> = Vec::new();
         let mut mapping_notices = Vec::new();
 
         for (idx, viewer) in self.sessions.iter_mut().enumerate() {
@@ -1735,35 +1768,15 @@ impl DesktopApp {
                         }),
                     });
                 }
-                let mut sat_direct_events: Vec<InputEvent> = Vec::new();
-                let sat_events = std::mem::take(&mut deferred_satellite_events[idx]);
-                for sat_ev in sat_events {
-                    match sat_ev {
-                        SatelliteInputEvent::Input { event, .. } => {
-                            let is_key = matches!(
-                                event,
-                                InputEvent::KeyboardKey { .. } | InputEvent::UnicodeText { .. }
-                            );
-                            if is_key && broadcast_now && session_count > 1 {
-                                satellite_key_broadcasts.push(event);
-                            } else {
-                                sat_direct_events.push(event);
-                            }
+                // Satellite input and focus transitions were already applied before grabbed-key
+                // routing; only window teardown is left for the per-session pass.
+                for sat_ev in std::mem::take(&mut deferred_satellite_events[idx]) {
+                    if let SatelliteInputEvent::WindowClosed { display_id } = sat_ev {
+                        viewer.satellites.close_window(display_id);
+                        if viewer.satellites.active_display_ids().is_empty() {
+                            viewer.satellites_open = false;
                         }
-                        SatelliteInputEvent::WindowClosed { display_id } => {
-                            viewer.satellites.close_window(display_id);
-                            if viewer.satellites.active_display_ids().is_empty() {
-                                viewer.satellites_open = false;
-                            }
-                        }
-                        // Focus transitions were already applied before grabbed-key routing.
-                        SatelliteInputEvent::FocusChanged { .. } => {}
-                        SatelliteInputEvent::FullscreenToggled { .. } => {}
                     }
-                }
-                if !sat_direct_events.is_empty() {
-                    viewer.held_inputs.observe_batch(&sat_direct_events);
-                    let _ = viewer.remote.session.send_input_batch(sat_direct_events);
                 }
             }
 
@@ -2780,6 +2793,9 @@ impl DesktopApp {
             return;
         }
         self.sync_active_session_idx();
+        // Gate the manual push button by the whole current scope, not only the active tab, so a
+        // broadcast push stays available while other sessions are not `Off`.
+        let push_clip_enabled = self.clipboard_push_has_allowed_target(self.clipboard_scope());
 
         // Fullscreen immersive mode: skip all three fixed control rows (and the global top bar,
         // hidden by `ui`) so the Multi-Screen Wall canvas owns 100% of the window pixels.
@@ -3161,7 +3177,7 @@ impl DesktopApp {
                 }
                 if ui
                     .add_enabled(
-                        viewer.clipboard_policy != ClipboardPolicy::Disabled,
+                        push_clip_enabled,
                         egui::Button::new("📤 Push Local"),
                     )
                     .on_hover_text("将主控机本地剪贴板推送至受控主机（广播模式下同步推送至全部主机）")
