@@ -974,6 +974,7 @@ pub mod windows_dxgi {
     }
 
     /// Resolved QDC path for an IDD display matched from its arrival identity hint.
+    #[derive(Clone)]
     struct DirectIddPath {
         /// Logical display id claimed by the hint.
         display_id: u32,
@@ -983,6 +984,34 @@ pub mod windows_dxgi {
         os_target_id: u32,
         /// Monitor device interface path taken from the matched QDC path.
         monitor_device_path: String,
+    }
+
+    /// Result of validating IDD arrival hints against the active QDC paths.
+    ///
+    /// A per-hint identity error is recorded against that logical display and skipped; it never
+    /// removes healthy outputs from the enumeration. The only batch-level error is a global QDC
+    /// failure while IDD hints still need to be resolved.
+    struct DirectIddPathResolution {
+        /// Validated target bindings keyed by the DXGI output that owns them.
+        paths: BTreeMap<DxgiOutputKey, DirectIddPath>,
+        /// Logical IDD display ids whose hint was invalid, stale or conflicting.
+        rejected_displays: BTreeMap<u32, String>,
+    }
+
+    impl DirectIddPathResolution {
+        /// Creates an empty resolution.
+        fn new() -> Self {
+            Self {
+                paths: BTreeMap::new(),
+                rejected_displays: BTreeMap::new(),
+            }
+        }
+
+        /// Records why one logical IDD display's hint cannot be trusted and degrades only it.
+        fn reject_display(&mut self, display_id: u32, reason: String) {
+            warn!(display_id, "ignoring IDD arrival identity: {reason}");
+            self.rejected_displays.entry(display_id).or_insert(reason);
+        }
     }
 
     /// Map key for a DXGI output: adapter LUID parts plus lower-cased GDI device name.
@@ -997,6 +1026,84 @@ pub mod windows_dxgi {
         identities: BTreeMap<u32, DxgiOutputIdentity>,
         /// Desktop rectangle per logical display id, used for cursor-to-display lookup.
         rects: Vec<(u32, RECT)>,
+    }
+
+    /// Accumulates per-output DXGI enumeration results into a snapshot.
+    ///
+    /// An output whose identity cannot be resolved, or whose display id conflicts with an earlier
+    /// output, is recorded as an error and skipped so every healthy output still reaches the
+    /// snapshot. Finishing fails the whole enumeration only when DXGI enumerated outputs but none
+    /// of them yielded a reliable identity.
+    struct DisplayTopologySnapshotBuilder {
+        /// Public descriptors for outputs whose identities resolved uniquely.
+        displays: Vec<DisplayDescriptor>,
+        /// Stable identity per logical display id.
+        identities: BTreeMap<u32, DxgiOutputIdentity>,
+        /// Desktop rectangle per logical display id.
+        rects: Vec<(u32, RECT)>,
+        /// Errors recorded for skipped outputs, used to fail an all-unresolved enumeration.
+        errors: Vec<String>,
+    }
+
+    impl DisplayTopologySnapshotBuilder {
+        /// Creates an empty builder.
+        fn new() -> Self {
+            Self {
+                displays: Vec::new(),
+                identities: BTreeMap::new(),
+                rects: Vec::new(),
+                errors: Vec::new(),
+            }
+        }
+
+        /// Records one output whose identity could not be resolved and skips only that output.
+        fn record_failure(&mut self, output: &str, error: String) {
+            warn!(
+                output,
+                "skipping DXGI output with unresolved identity: {error}"
+            );
+            self.errors.push(format!("{output}: {error}"));
+        }
+
+        /// Records one resolved output, skipping it when its display id is already claimed.
+        fn record_resolved(
+            &mut self,
+            identity: DxgiOutputIdentity,
+            descriptor: DisplayDescriptor,
+            rect: RECT,
+        ) {
+            let display_id = identity.display_id;
+            if let Some(previous) = self.identities.get(&display_id) {
+                let message = format!(
+                    "display id {display_id} is claimed by both {} and {}; refusing ambiguous capture routing",
+                    previous.device_name, descriptor.name
+                );
+                warn!(output = %descriptor.name, "{message}");
+                self.errors.push(message);
+                return;
+            }
+            self.identities.insert(display_id, identity);
+            self.displays.push(descriptor);
+            self.rects.push((display_id, rect));
+        }
+
+        /// Returns the healthy snapshot, or fails when no output identity could be resolved.
+        fn finish(self) -> Result<DisplayTopologySnapshot, CaptureError> {
+            if self.displays.is_empty() && !self.errors.is_empty() {
+                return Err(CaptureError::Platform(format!(
+                    "no DXGI output identity could be resolved: {}",
+                    self.errors.join("; ")
+                )));
+            }
+            Ok(DisplayTopologySnapshot {
+                topology: DisplayTopology {
+                    displays: self.displays,
+                    privacy_blank_screen: false,
+                },
+                identities: self.identities,
+                rects: self.rects,
+            })
+        }
     }
 
     /// Converts a NUL-terminated UTF-16 Win32 buffer into a `String`, ignoring any tail after the
@@ -1132,28 +1239,34 @@ pub mod windows_dxgi {
     /// Matches each IDD arrival hint to exactly one active QDC path by target adapter LUID and
     /// target id, keyed by the path's DXGI source output.
     ///
-    /// Every hint must carry a ContainerId whose embedded display id matches its `display_id`;
-    /// duplicate display ids, zero or multiple path matches, or two hints claiming the same
-    /// path are all rejected, because a wrong binding would capture another monitor.
+    /// Every hint must carry a ContainerId whose embedded display id matches its display_id.
+    /// Invalid containers, duplicate display ids, zero or multiple path matches, and hints that
+    /// claim an already-bound output are recorded against that display and skipped, because a
+    /// wrong binding would capture another monitor while a stale hint must not hide healthy
+    /// outputs. Only a global QDC failure while hints need resolution fails the whole batch.
     fn build_direct_idd_paths(
         qdc_paths: &Result<Vec<QdcMonitorPath>, String>,
         hints: &[IddOsIdentity],
-    ) -> Result<BTreeMap<DxgiOutputKey, DirectIddPath>, String> {
-        let mut direct = BTreeMap::new();
+    ) -> Result<DirectIddPathResolution, String> {
+        let mut resolution = DirectIddPathResolution::new();
         if hints.is_empty() {
-            return Ok(direct);
+            return Ok(resolution);
         }
         let paths = qdc_paths
             .as_ref()
             .map_err(|err| format!("cannot resolve IDD OS target identities: {err}"))?;
         let mut validated_hints = BTreeMap::new();
         for hint in hints {
-            let container_id = hint.validated_container_id().ok_or_else(|| {
-                format!(
-                    "IDD display {} has an invalid or mismatched container_id {:?}",
-                    hint.display_id, hint.container_id
-                )
-            })?;
+            let Some(container_id) = hint.validated_container_id() else {
+                resolution.reject_display(
+                    hint.display_id,
+                    format!(
+                        "IDD display {} has an invalid or mismatched container_id {:?}",
+                        hint.display_id, hint.container_id
+                    ),
+                );
+                continue;
+            };
             let target_luid = LUID {
                 HighPart: hint.os_adapter_luid_high,
                 LowPart: hint.os_adapter_luid_low,
@@ -1164,12 +1277,17 @@ pub mod windows_dxgi {
                 hint.os_target_id,
                 container_id,
             );
-            if validated_hints.insert(hint.display_id, identity).is_some() {
-                return Err(format!(
-                    "duplicate IDD OS identity for logical display {}",
-                    hint.display_id
-                ));
+            if validated_hints.contains_key(&hint.display_id) {
+                resolution.reject_display(
+                    hint.display_id,
+                    format!(
+                        "duplicate IDD OS identity for logical display {}",
+                        hint.display_id
+                    ),
+                );
+                continue;
             }
+            validated_hints.insert(hint.display_id, identity);
 
             let mut matches = BTreeMap::new();
             for path in paths.iter().filter(|path| {
@@ -1182,30 +1300,44 @@ pub mod windows_dxgi {
                 );
             }
             if matches.len() != 1 {
-                return Err(format!(
-                    "IDD display {} target LUID {:08x}:{:08x}, id {} matched {} active QDC sources; expected exactly one",
+                resolution.reject_display(
                     hint.display_id,
-                    hint.os_adapter_luid_high,
-                    hint.os_adapter_luid_low,
-                    hint.os_target_id,
-                    matches.len()
-                ));
+                    format!(
+                        "IDD display {} target LUID {:08x}:{:08x}, id {} matched {} active QDC sources; expected exactly one",
+                        hint.display_id,
+                        hint.os_adapter_luid_high,
+                        hint.os_adapter_luid_low,
+                        hint.os_target_id,
+                        matches.len()
+                    ),
+                );
+                continue;
             }
             let (key, path) = matches.into_iter().next().expect("one checked match");
-            let direct_path = DirectIddPath {
-                display_id: hint.display_id,
-                container_id,
-                os_target_id: hint.os_target_id,
-                monitor_device_path: path.monitor_device_path.clone(),
-            };
-            if direct.insert(key, direct_path).is_some() {
-                return Err(format!(
-                    "multiple logical IDD displays claim target LUID {:08x}:{:08x}, id {}",
-                    hint.os_adapter_luid_high, hint.os_adapter_luid_low, hint.os_target_id
-                ));
+            if let Some(existing) = resolution.paths.get(&key) {
+                resolution.reject_display(
+                    hint.display_id,
+                    format!(
+                        "multiple logical IDD displays claim target LUID {:08x}:{:08x}, id {} (already claimed by display {})",
+                        hint.os_adapter_luid_high,
+                        hint.os_adapter_luid_low,
+                        hint.os_target_id,
+                        existing.display_id
+                    ),
+                );
+                continue;
             }
+            resolution.paths.insert(
+                key,
+                DirectIddPath {
+                    display_id: hint.display_id,
+                    container_id,
+                    os_target_id: hint.os_target_id,
+                    monitor_device_path: path.monitor_device_path.clone(),
+                },
+            );
         }
-        Ok(direct)
+        Ok(resolution)
     }
 
     /// Finds the monitor device path whose QDC source is the given DXGI adapter LUID and GDI name.
@@ -1393,43 +1525,63 @@ pub mod windows_dxgi {
     /// Resolves the stable identity of a DXGI output.
     ///
     /// An output claimed by an IDD arrival hint is verified against the monitor's current
-    /// ContainerId and refused on mismatch. Physical outputs fall back to their DXGI ordinal when
-    /// QDC/ContainerId lookup is unavailable; outputs on a PrismaDesk adapter never take that
-    /// fallback and must yield a valid IDD ContainerId.
+    /// ContainerId. A stale or unverifiable hint is recorded against its logical display and the
+    /// output falls back to its own QDC/ContainerId lookup so an unrelated output is not dropped
+    /// with it. Physical outputs fall back to their DXGI ordinal when QDC/ContainerId lookup is
+    /// unavailable; outputs on a PrismaDesk adapter never take that fallback and must yield a
+    /// valid IDD ContainerId.
     ///
-    /// Returns the resolved identity or an error string describing the refusal.
+    /// Returns the resolved identity or an error string describing why this output is skipped.
     fn resolve_output_identity(
         dxgi_ordinal: u32,
         adapter_luid: LUID,
         device_name: &str,
         gpu_name: &str,
         qdc_paths: &Result<Vec<QdcMonitorPath>, String>,
-        direct_paths: &BTreeMap<DxgiOutputKey, DirectIddPath>,
+        direct_paths: &mut DirectIddPathResolution,
     ) -> Result<DxgiOutputIdentity, String> {
         let key = output_key(&adapter_luid, device_name);
-        if let Some(direct) = direct_paths.get(&key) {
-            let actual_container = query_monitor_container_id(&direct.monitor_device_path)?
-                .ok_or_else(|| {
-                    format!(
-                        "IDD display {} monitor interface {:?} was not found",
-                        direct.display_id, direct.monitor_device_path
-                    )
-                })?;
-            if actual_container != direct.container_id {
-                return Err(format!(
-                    "IDD display {} target id {} now has container {:032x}, expected {:032x}; refusing stale target binding",
-                    direct.display_id, direct.os_target_id, actual_container, direct.container_id
-                ));
+        if let Some(direct) = direct_paths.paths.get(&key).cloned() {
+            match query_monitor_container_id(&direct.monitor_device_path) {
+                Ok(Some(actual_container)) if actual_container == direct.container_id => {
+                    return Ok(DxgiOutputIdentity {
+                        display_id: direct.display_id,
+                        adapter_luid,
+                        device_name: device_name.to_string(),
+                        monitor_device_path: Some(direct.monitor_device_path.clone()),
+                        container_id: Some(actual_container),
+                        os_target_id: Some(direct.os_target_id),
+                        is_prismadesk_idd: true,
+                    });
+                }
+                Ok(Some(actual_container)) => {
+                    direct_paths.reject_display(
+                        direct.display_id,
+                        format!(
+                            "IDD display {} target id {} now has container {:032x}, expected {:032x}; refusing stale target binding",
+                            direct.display_id, direct.os_target_id, actual_container, direct.container_id
+                        ),
+                    );
+                }
+                Ok(None) => {
+                    direct_paths.reject_display(
+                        direct.display_id,
+                        format!(
+                            "IDD display {} monitor interface {:?} was not found",
+                            direct.display_id, direct.monitor_device_path
+                        ),
+                    );
+                }
+                Err(err) => {
+                    direct_paths.reject_display(
+                        direct.display_id,
+                        format!(
+                            "IDD display {} monitor interface {:?} ContainerId query failed: {err}",
+                            direct.display_id, direct.monitor_device_path
+                        ),
+                    );
+                }
             }
-            return Ok(DxgiOutputIdentity {
-                display_id: direct.display_id,
-                adapter_luid,
-                device_name: device_name.to_string(),
-                monitor_device_path: Some(direct.monitor_device_path.clone()),
-                container_id: Some(actual_container),
-                os_target_id: Some(direct.os_target_id),
-                is_prismadesk_idd: true,
-            });
         }
 
         let prismadesk_adapter = is_prismadesk_adapter(gpu_name);
@@ -1469,6 +1621,13 @@ pub mod windows_dxgi {
             None => None,
         };
         let driver_display_id = container_id.and_then(prismadesk_display_id_from_container_id);
+        if let Some(display_id) = driver_display_id
+            && let Some(reason) = direct_paths.rejected_displays.get(&display_id)
+        {
+            return Err(format!(
+                "IDD display {display_id} has a stale or conflicting arrival identity: {reason}"
+            ));
+        }
         if prismadesk_adapter && driver_display_id.is_none() {
             return Err(format!(
                 "PrismaDesk adapter output {device_name} did not yield a valid IDD ContainerId; refusing to expose DXGI ordinal {dxgi_ordinal} as its display id"
@@ -2252,11 +2411,14 @@ pub mod windows_dxgi {
 
         /// Enumerates adapters, outputs and identities into a snapshot without mutating `self`.
         ///
-        /// Every output identity is resolved through [`resolve_output_identity`]; duplicate
-        /// logical display ids are rejected so two outputs can never route to the same track.
-        /// Physical displays get `is_virtual_idd` when the identity is an IDD or the adapter name
+        /// Factory creation and a global QDC failure while IDD hints need resolving fail the
+        /// whole enumeration. Every per-output identity error, including duplicate logical
+        /// display ids, is recorded against that output and skipped so the remaining healthy
+        /// outputs still return a real snapshot; if DXGI enumerated outputs but none yielded a
+        /// reliable identity, the enumeration fails instead of returning an empty topology.
+        /// Physical displays get is_virtual_idd when the identity is an IDD or the adapter name
         /// contains "Indirect"/"IddSample". Missing QDC/ContainerId data only degrades physical
-        /// outputs; PrismaDesk adapter outputs fail the enumeration instead.
+        /// outputs; a PrismaDesk adapter output without a valid IDD ContainerId fails that output.
         fn collect_display_topology_snapshot(
             &self,
         ) -> Result<DisplayTopologySnapshot, CaptureError> {
@@ -2268,18 +2430,16 @@ pub mod windows_dxgi {
             // Physical outputs retain the legacy ordinal-ID fallback. A PrismaDesk output is
             // rejected later by resolve_output_identity instead of silently using that path.
             let qdc_paths = query_display_config_paths();
-            let direct_paths = build_direct_idd_paths(&qdc_paths, &self.idd_os_identities)
+            let mut direct_paths = build_direct_idd_paths(&qdc_paths, &self.idd_os_identities)
                 .map_err(CaptureError::Platform)?;
 
-            let mut displays = Vec::new();
-            let mut identities = BTreeMap::new();
-            let mut rects = Vec::new();
+            let mut builder = DisplayTopologySnapshotBuilder::new();
             let mut dxgi_ordinal = 0_u32;
             let mut adapter_idx = 0_u32;
-            // SAFETY: stops cleanly with `Err` after the last adapter; returned adapters are
+            // SAFETY: stops cleanly with Err after the last adapter; returned adapters are
             // owned COM references dropped at the end of each iteration.
             while let Ok(adapter) = unsafe { factory.EnumAdapters1(adapter_idx) } {
-                // SAFETY: `GetDesc1` fills an owned descriptor value.
+                // SAFETY: GetDesc1 fills an owned descriptor value.
                 let adapter_desc = unsafe { adapter.GetDesc1() }.ok();
                 let adapter_luid = adapter_desc
                     .as_ref()
@@ -2291,31 +2451,38 @@ pub mod windows_dxgi {
                     .unwrap_or_else(|| "Unknown GPU".into());
 
                 let mut output_idx = 0_u32;
-                // SAFETY: stops with `Err` at the adapter's output count; each output is owned.
+                // SAFETY: stops with Err at the adapter's output count; each output is owned.
                 while let Ok(output) = unsafe { adapter.EnumOutputs(output_idx) } {
+                    let ordinal = dxgi_ordinal;
+                    dxgi_ordinal += 1;
                     output_idx += 1;
-                    // SAFETY: `GetDesc` fills an owned `DXGI_OUTPUT_DESC` value.
-                    let Ok(desc) = (unsafe { output.GetDesc() }) else {
-                        continue;
+                    // SAFETY: GetDesc fills an owned DXGI_OUTPUT_DESC value.
+                    let desc = match unsafe { output.GetDesc() } {
+                        Ok(desc) => desc,
+                        Err(err) => {
+                            builder.record_failure(
+                                &format!("adapter {adapter_idx} output {output_idx}"),
+                                format!("IDXGIOutput::GetDesc failed: {err}"),
+                            );
+                            continue;
+                        }
                     };
                     let device_name = wide_z(&desc.DeviceName);
-                    let identity = resolve_output_identity(
-                        dxgi_ordinal,
+                    let identity = match resolve_output_identity(
+                        ordinal,
                         adapter_luid,
                         &device_name,
                         &gpu_name,
                         &qdc_paths,
-                        &direct_paths,
-                    )
-                    .map_err(CaptureError::Platform)?;
+                        &mut direct_paths,
+                    ) {
+                        Ok(identity) => identity,
+                        Err(err) => {
+                            builder.record_failure(&device_name, err);
+                            continue;
+                        }
+                    };
                     let display_id = identity.display_id;
-                    if let Some(previous) = identities.insert(display_id, identity.clone()) {
-                        return Err(CaptureError::Platform(format!(
-                            "display id {display_id} is claimed by both {} and {}; refusing ambiguous capture routing",
-                            previous.device_name, identity.device_name
-                        )));
-                    }
-
                     let rect = desc.DesktopCoordinates;
                     let fallback_w = (rect.right - rect.left).max(1) as u32;
                     let fallback_h = (rect.bottom - rect.top).max(1) as u32;
@@ -2329,34 +2496,29 @@ pub mod windows_dxgi {
                     let is_virtual_idd = identity.is_prismadesk_idd
                         || gpu_name.contains("Indirect")
                         || gpu_name.contains("IddSample");
-                    displays.push(DisplayDescriptor {
-                        display_id,
-                        name: device_name,
-                        gpu_adapter_name: gpu_name.clone(),
-                        is_primary: rect.left == 0 && rect.top == 0,
-                        is_virtual_idd,
-                        is_seamless_sandbox: false,
-                        desktop_x: rect.left,
-                        desktop_y: rect.top,
-                        width,
-                        height,
-                        refresh_hz,
-                        dpi_scale_percent,
-                        hdr_enabled: false,
-                    });
-                    rects.push((display_id, rect));
-                    dxgi_ordinal += 1;
+                    builder.record_resolved(
+                        identity,
+                        DisplayDescriptor {
+                            display_id,
+                            name: device_name,
+                            gpu_adapter_name: gpu_name.clone(),
+                            is_primary: rect.left == 0 && rect.top == 0,
+                            is_virtual_idd,
+                            is_seamless_sandbox: false,
+                            desktop_x: rect.left,
+                            desktop_y: rect.top,
+                            width,
+                            height,
+                            refresh_hz,
+                            dpi_scale_percent,
+                            hdr_enabled: false,
+                        },
+                        rect,
+                    );
                 }
                 adapter_idx += 1;
             }
-            Ok(DisplayTopologySnapshot {
-                topology: DisplayTopology {
-                    displays,
-                    privacy_blank_screen: false,
-                },
-                identities,
-                rects,
-            })
+            builder.finish()
         }
 
         /// Stores the snapshot's identity and rectangle tables and returns its public topology.
@@ -2602,6 +2764,298 @@ pub mod windows_dxgi {
             assert!(
                 matches!(err, CaptureError::Platform(ref msg) if msg.contains("not implemented")),
                 "unexpected error: {err}"
+            );
+        }
+    }
+
+    #[cfg(test)]
+    mod identity_degradation_tests {
+        use super::{
+            DisplayTopologySnapshotBuilder, DxgiOutputIdentity, QdcMonitorPath,
+            build_direct_idd_paths, output_key,
+        };
+        use crate::capture_dxgi_wgc::{CaptureError, IddOsIdentity};
+        use crate::virtual_display::VirtualDisplayController;
+        use prismadesk_proto::{
+            ClientMonitorSpec, DisplayDescriptor, DisplayMappingStatus, DisplayTopology,
+            VirtualDisplayCommand,
+        };
+        use windows::Win32::Foundation::{LUID, RECT};
+
+        fn luid(high: i32, low: u32) -> LUID {
+            LUID {
+                HighPart: high,
+                LowPart: low,
+            }
+        }
+
+        fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
+            RECT {
+                left,
+                top,
+                right,
+                bottom,
+            }
+        }
+
+        fn descriptor(display_id: u32, name: &str, is_virtual_idd: bool) -> DisplayDescriptor {
+            DisplayDescriptor {
+                display_id,
+                name: name.to_string(),
+                gpu_adapter_name: if is_virtual_idd {
+                    "PrismaDesk Indirect Display Driver (IDD)".into()
+                } else {
+                    "Test GPU".into()
+                },
+                is_primary: display_id == 0,
+                is_virtual_idd,
+                is_seamless_sandbox: false,
+                desktop_x: if display_id == 0 { 0 } else { 1920 },
+                desktop_y: 0,
+                width: 1920,
+                height: 1080,
+                refresh_hz: 60,
+                dpi_scale_percent: 100,
+                hdr_enabled: false,
+            }
+        }
+
+        fn identity(
+            display_id: u32,
+            device_name: &str,
+            is_prismadesk_idd: bool,
+        ) -> DxgiOutputIdentity {
+            DxgiOutputIdentity {
+                display_id,
+                adapter_luid: luid(0, 0),
+                device_name: device_name.to_string(),
+                monitor_device_path: None,
+                container_id: None,
+                os_target_id: None,
+                is_prismadesk_idd,
+            }
+        }
+
+        fn idd_hint(
+            display_id: u32,
+            os_target_id: u32,
+            container_hex_display_id: &str,
+        ) -> IddOsIdentity {
+            IddOsIdentity {
+                display_id,
+                os_adapter_luid_high: 1,
+                os_adapter_luid_low: 2,
+                os_target_id,
+                container_id: format!(
+                    "50524953-4D41-4445-534B-000000{container_hex_display_id}0000"
+                ),
+            }
+        }
+
+        #[test]
+        fn unresolved_output_identity_is_skipped_without_dropping_healthy_output() {
+            let mut builder = DisplayTopologySnapshotBuilder::new();
+            builder.record_resolved(
+                identity(0, r"\\.\DISPLAY1", false),
+                descriptor(0, r"\\.\DISPLAY1", false),
+                rect(0, 0, 1920, 1080),
+            );
+            builder.record_failure(
+                r"\\.\PRISMA_EXTERNAL_100",
+                "IDD display 100 target id 7 now has container 0000, expected 1111; refusing stale target binding".into(),
+            );
+            let snapshot = builder
+                .finish()
+                .expect("healthy output must keep the snapshot valid");
+            assert_eq!(snapshot.topology.displays.len(), 1);
+            assert_eq!(snapshot.topology.displays[0].display_id, 0);
+            assert_eq!(snapshot.identities.len(), 1);
+            assert!(snapshot.identities.contains_key(&0));
+            assert!(!snapshot.identities.contains_key(&100));
+            assert_eq!(snapshot.rects.len(), 1);
+            assert_eq!(snapshot.rects[0].0, 0);
+        }
+
+        #[test]
+        fn all_unresolved_outputs_fail_the_whole_snapshot() {
+            let mut builder = DisplayTopologySnapshotBuilder::new();
+            builder.record_failure(r"\\.\DISPLAY1", "stale target id 9".into());
+            let err = builder
+                .finish()
+                .err()
+                .expect("no reliable output identity must fail the batch");
+            assert!(
+                matches!(
+                    err,
+                    CaptureError::Platform(ref message)
+                        if message.contains("no DXGI output identity could be resolved")
+                            && message.contains("stale target id 9")
+                ),
+                "unexpected error: {err}"
+            );
+            let empty = DisplayTopologySnapshotBuilder::new()
+                .finish()
+                .expect("zero enumerated outputs is a reliable empty snapshot");
+            assert!(empty.topology.displays.is_empty());
+        }
+
+        #[test]
+        fn conflicting_display_id_skips_only_the_conflicting_output() {
+            let mut builder = DisplayTopologySnapshotBuilder::new();
+            builder.record_resolved(
+                identity(100, r"\\.\DISPLAY1", true),
+                descriptor(100, r"\\.\DISPLAY1", true),
+                rect(0, 0, 1920, 1080),
+            );
+            builder.record_resolved(
+                identity(100, r"\\.\DISPLAY2", true),
+                descriptor(100, r"\\.\DISPLAY2", true),
+                rect(1920, 0, 3840, 1080),
+            );
+            assert_eq!(builder.errors.len(), 1);
+            assert!(builder.errors[0].contains("claimed by both"));
+            let snapshot = builder.finish().expect("first output stays healthy");
+            assert_eq!(snapshot.topology.displays.len(), 1);
+            assert_eq!(snapshot.topology.displays[0].name, r"\\.\DISPLAY1");
+            assert_eq!(
+                snapshot
+                    .identities
+                    .get(&100)
+                    .map(|id| id.device_name.as_str()),
+                Some(r"\\.\DISPLAY1")
+            );
+        }
+
+        #[test]
+        fn stale_and_conflicting_idd_hints_only_reject_their_own_display() {
+            let source_luid = luid(3, 4);
+            let paths = vec![QdcMonitorPath {
+                source_adapter_luid: luid(3, 4),
+                source_device_name: r"\\.\DISPLAY9".into(),
+                target_adapter_luid: luid(1, 2),
+                target_id: 7,
+                monitor_device_path: "monitor-100".into(),
+            }];
+            let healthy = idd_hint(100, 7, "64");
+            let stale = idd_hint(101, 99, "65");
+            let conflicting = idd_hint(102, 7, "66");
+            let resolution = build_direct_idd_paths(&Ok(paths), &[healthy, stale, conflicting])
+                .expect("global QDC is available");
+            assert_eq!(resolution.paths.len(), 1);
+            let binding = resolution
+                .paths
+                .get(&output_key(&source_luid, r"\\.\DISPLAY9"))
+                .expect("healthy hint keeps its direct binding");
+            assert_eq!(binding.display_id, 100);
+            assert!(resolution.rejected_displays.contains_key(&101));
+            assert!(resolution.rejected_displays.contains_key(&102));
+            assert!(!resolution.rejected_displays.contains_key(&100));
+        }
+
+        #[test]
+        fn global_qdc_failure_with_idd_hints_still_fails_the_batch() {
+            let err = build_direct_idd_paths(
+                &Err("QueryDisplayConfig failed".into()),
+                &[idd_hint(100, 7, "64")],
+            )
+            .err()
+            .expect("global QDC failure must fail IDD resolution");
+            assert!(err.contains("cannot resolve IDD OS target identities"));
+            assert!(err.contains("QueryDisplayConfig failed"));
+
+            let empty = build_direct_idd_paths(&Err("unavailable".into()), &[])
+                .expect("no IDD hints need QDC identity");
+            assert!(empty.paths.is_empty());
+        }
+
+        #[test]
+        fn partial_identity_snapshot_passes_healthy_entry_and_fails_unresolved_output() {
+            let initial = DisplayTopology {
+                displays: vec![
+                    descriptor(0, r"\\.\DISPLAY1", false),
+                    descriptor(100, r"\\.\PRISMA_EXTERNAL_100", true),
+                ],
+                privacy_blank_screen: false,
+            };
+            let mut controller = VirtualDisplayController::new(initial).with_dry_run(true);
+            let requested = vec![
+                ClientMonitorSpec {
+                    display_index: 0,
+                    desktop_x: 0,
+                    desktop_y: 0,
+                    width: 1920,
+                    height: 1080,
+                    refresh_hz: 60,
+                    dpi_scale_percent: 100,
+                    is_primary: true,
+                },
+                ClientMonitorSpec {
+                    display_index: 1,
+                    desktop_x: 1920,
+                    desktop_y: 0,
+                    width: 1920,
+                    height: 1080,
+                    refresh_hz: 60,
+                    dpi_scale_percent: 100,
+                    is_primary: false,
+                },
+            ];
+            controller
+                .apply_command(VirtualDisplayCommand::ReconcileClientDisplays {
+                    request_id: 81,
+                    displays: requested,
+                    restore_on_disconnect: true,
+                })
+                .expect("dry-run reconciliation");
+
+            // Simulate enumeration where the IDD output identity fails and is skipped, while the
+            // physical output still resolves into the snapshot.
+            let healthy = controller
+                .topology()
+                .displays
+                .iter()
+                .find(|display| display.display_id == 0)
+                .cloned()
+                .expect("physical display 0");
+            let mut builder = DisplayTopologySnapshotBuilder::new();
+            builder.record_resolved(
+                identity(0, r"\\.\DISPLAY1", false),
+                healthy,
+                rect(0, 0, 1920, 1080),
+            );
+            builder.record_failure(
+                r"\\.\PRISMA_EXTERNAL_100",
+                "IDD display 100 target id 7 now has container 0000, expected 1111; refusing stale target binding".into(),
+            );
+            let actual = builder
+                .finish()
+                .expect("healthy output keeps snapshot")
+                .topology;
+
+            let mut checked = Vec::new();
+            controller.revalidate_pending_display_mapping_with_capture(&actual, |display_id| {
+                checked.push(display_id);
+                if display_id == 0 {
+                    Ok(())
+                } else {
+                    Err("unexpected bind for unresolved output".into())
+                }
+            });
+            let report = controller
+                .take_display_mapping_report()
+                .expect("mapping report");
+            assert_eq!(checked, vec![0]);
+            assert_eq!(report.entries[0].status, DisplayMappingStatus::Exact);
+            assert_eq!(
+                report.entries[0].applied.as_ref().map(|d| d.display_id),
+                Some(0)
+            );
+            assert_eq!(report.entries[1].status, DisplayMappingStatus::Failed);
+            assert!(report.entries[1].applied.is_none());
+            assert!(
+                report.entries[1]
+                    .detail
+                    .contains("absent after OS topology re-enumeration")
             );
         }
     }
