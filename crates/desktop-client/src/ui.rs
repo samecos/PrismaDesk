@@ -67,7 +67,7 @@ use crate::viewer::connection_recovery::{
     ConnectionPhase, FailureClass, RecoveryAction, RecoveryState,
     classify_failure, failure_advice, first_frame_advice, first_frame_stage,
 };
-use crate::viewer::track_metrics::{TrackActivity, redacted_report};
+use crate::viewer::track_metrics::{TrackActivity, TrackMetricsSnapshot, redacted_report};
 use crate::viewer::{
     self, ConnectRequest, MultiTrackSink, RemoteCursorSlot, Route, ViewerSession, ViewerSinks,
 };
@@ -4200,32 +4200,11 @@ impl DesktopApp {
                 });
             });
 
-            ui.collapsing("逐轨指标（提交 ≠ 实际呈现）", |ui| {
+            ui.collapsing("逐轨指标（主窗提交 / 卫星呈现分开统计）", |ui| {
                 for (index, (_, metrics)) in per_track_metrics.iter().enumerate() {
-                    let age = metrics.submitted.age_ms.map_or_else(
-                        || "—".to_string(),
-                        |age| format!("{age}ms"),
-                    );
-                    let activity = match metrics.activity {
-                        TrackActivity::WaitingForFirstFrame => "等待首帧",
-                        TrackActivity::Starting => "启动中",
-                        TrackActivity::Live => "正常",
-                        TrackActivity::StaticSource => "静止/空闲源",
-                        TrackActivity::Hidden => "隐藏/后台（暂停停滞判定）",
-                        TrackActivity::Stalled => "持续收帧但显示停滞",
-                    };
-                    ui.label(format!(
-                        "屏 {} · 收 {:.0} / 解 {:.0} / 上传 {:.0} / 提交 {:.0} fps · 提交帧龄 {} · {}",
-                        index + 1,
-                        metrics.received.fps,
-                        metrics.decoded.fps,
-                        metrics.uploaded.fps,
-                        metrics.submitted.fps,
-                        age,
-                        activity,
-                    ));
+                    ui.label(format_track_metrics_line(index, metrics));
                 }
-                ui.small("提交仅表示送入 egui 绘制队列；无 GPU 呈现回执时不宣称已实际上屏。");
+                ui.small("提交仅统计主窗口送入 egui 绘制队列的帧；卫星窗口的 Present 计数只在收到成功回执后展示，等待回执期间不宣称已上屏。");
                 if ui.button("复制脱敏指标").clicked() {
                     ui.ctx().copy_text(redacted_report(&per_track_metrics));
                 }
@@ -4590,7 +4569,7 @@ impl DesktopApp {
                     let badge_text = if immersive {
                         let age = metrics_opt
                             .as_ref()
-                            .and_then(|metrics| metrics.submitted.age_ms)
+                            .and_then(|metrics| metrics.output_age_ms())
                             .unwrap_or(0);
                         format!("Screen #{} · 显示停滞 · Δ{}ms", tile.index + 1, age)
                     } else if let Some(metrics) = &metrics_opt {
@@ -4599,7 +4578,7 @@ impl DesktopApp {
                             |age| format!("{age}ms"),
                         );
                         format!(
-                            "Screen #{} · ID {} · {}×{} @{}Hz · 收{:.0}/解{:.0}/传{:.0}/提交{:.0}fps · Δ{} · {:?}",
+                            "Screen #{} · ID {} · {}×{} @{}Hz · 收{:.0}/解{:.0}/传{:.0}/主窗提交{:.0}fps · {} · 提交Δ{} · {:?}",
                             tile.index + 1,
                             tile.display_id,
                             tile.width,
@@ -4609,6 +4588,7 @@ impl DesktopApp {
                             metrics.decoded.fps,
                             metrics.uploaded.fps,
                             metrics.submitted.fps,
+                            format_satellite_present_status(metrics),
                             age,
                             metrics.activity,
                         )
@@ -5872,6 +5852,61 @@ pub fn format_route_tier_badge(tier: Option<TransportTier>) -> &'static str {
         Some(TransportTier::RelayTls443) => "RelayTls443 E2EE",
         None => "Negotiating E2EE",
     }
+}
+
+/// Formats the satellite present portion of the per-track metrics display.
+///
+/// Present counts are only claimed after a swap-chain receipt; before the first receipt the
+/// satellite path is labelled as awaiting one.
+fn format_satellite_present_status(metrics: &TrackMetricsSnapshot) -> String {
+    if metrics.has_present_receipt {
+        format!("卫星呈现 {:.0} fps", metrics.presented.fps)
+    } else if metrics.awaiting_present_receipt() {
+        "卫星呈现 等待回执".to_string()
+    } else {
+        "卫星呈现 —".to_string()
+    }
+}
+
+/// Formats one row of the per-track metrics panel with separate main-window paint-submit and
+/// satellite present counters so an unconfirmed satellite present never appears as a submit.
+fn format_track_metrics_line(index: usize, metrics: &TrackMetricsSnapshot) -> String {
+    let submit_age = metrics
+        .submitted
+        .age_ms
+        .map_or_else(|| "—".to_string(), |age| format!("{age}ms"));
+    let present = if metrics.has_present_receipt {
+        let present_age = metrics
+            .presented
+            .age_ms
+            .map_or_else(|| "—".to_string(), |age| format!("{age}ms"));
+        format!(
+            "{}（回执帧龄 {}）",
+            format_satellite_present_status(metrics),
+            present_age
+        )
+    } else {
+        format_satellite_present_status(metrics)
+    };
+    let activity = match metrics.activity {
+        TrackActivity::WaitingForFirstFrame => "等待首帧",
+        TrackActivity::Starting => "启动中",
+        TrackActivity::Live => "正常",
+        TrackActivity::StaticSource => "静止/空闲源",
+        TrackActivity::Hidden => "隐藏/后台（暂停停滞判定）",
+        TrackActivity::Stalled => "持续收帧但显示停滞",
+    };
+    format!(
+        "屏 {} · 收 {:.0} / 解 {:.0} / 上传 {:.0} / 主窗提交 {:.0} fps（提交帧龄 {}） · {} · {}",
+        index + 1,
+        metrics.received.fps,
+        metrics.decoded.fps,
+        metrics.uploaded.fps,
+        metrics.submitted.fps,
+        submit_age,
+        present,
+        activity,
+    )
 }
 
 /// Draws a combo box for choosing the clipboard policy of the settings draft or a live session.
@@ -7314,6 +7349,48 @@ mod tests {
             format_route_tier_badge(Some(TransportTier::RelayTls443)),
             "RelayTls443 E2EE"
         );
+    }
+
+    #[test]
+    fn per_track_metrics_separate_paint_submits_from_satellite_presents_and_awaiting_receipts() {
+        use crate::viewer::track_metrics::{PresentationPath, TrackMetrics};
+
+        let base = Instant::now();
+        let mut paint = TrackMetrics::default();
+        paint.note_received(base);
+        paint.observe_decoded(1, base);
+        paint.note_uploaded(base);
+        assert!(paint.note_submitted(base));
+        let paint_snapshot = paint.snapshot(base);
+        let paint_line = format_track_metrics_line(0, &paint_snapshot);
+        assert!(paint_line.contains("主窗提交 1 fps"));
+        assert!(paint_line.contains("卫星呈现 —"));
+        assert!(!paint_line.contains("等待回执"));
+
+        let mut satellite = TrackMetrics::default();
+        satellite.note_received(base);
+        satellite.observe_decoded(1, base);
+        satellite.note_uploaded(base);
+        satellite.observe_presented(0, base);
+        let awaiting = satellite.snapshot(base);
+        assert_eq!(
+            awaiting.presentation_path,
+            PresentationPath::SatellitePresent
+        );
+        let awaiting_line = format_track_metrics_line(0, &awaiting);
+        assert!(awaiting_line.contains("主窗提交 0 fps"));
+        assert!(awaiting_line.contains("等待回执"));
+        assert!(!awaiting_line.contains("卫星呈现 0 fps"));
+        assert_eq!(awaiting.output_age_ms(), None);
+
+        let first_present_at = base + Duration::from_millis(16);
+        satellite.observe_presented(1, first_present_at);
+        let confirmed = satellite.snapshot(first_present_at);
+        let confirmed_line = format_track_metrics_line(0, &confirmed);
+        assert!(confirmed_line.contains("主窗提交 0 fps"));
+        assert!(confirmed_line.contains("卫星呈现 1 fps"));
+        assert!(!confirmed_line.contains("等待回执"));
+        assert_eq!(confirmed.output_age_ms(), Some(0));
     }
 
     fn privacy_report(
