@@ -2276,10 +2276,23 @@ impl DesktopApp {
             }
 
             let live_track_ids = viewer.remote.tracks.track_ids();
+            let preferred_track_id = track_for_surface(
+                live_track_ids.iter().filter_map(|track_id| {
+                    viewer
+                        .remote
+                        .session
+                        .track_config(*track_id)
+                        .map(|cfg| (*track_id, cfg.target_id))
+                }),
+                viewer.surface_id,
+            );
+            if let Some(track_id) = preferred_track_id {
+                viewer.audio_player.clock().set_primary_track(track_id);
+            }
             viewer
                 .audio_player
                 .clock()
-                .retain_video_tracks(&live_track_ids);
+                .retain_video_tracks_with_preference(&live_track_ids, preferred_track_id);
             viewer
                 .track_textures
                 .retain(|track_id, _| live_track_ids.contains(track_id));
@@ -4762,6 +4775,17 @@ fn sync_satellite_windows(viewer: &mut Viewer) -> Result<usize, String> {
     Ok(displays.len())
 }
 
+/// Returns the track whose `target_id` is the active primary surface, if one is configured.
+///
+/// The audio A/V reference follows the track the operator is currently watching, so a primary
+/// view switch must promote that track instead of leaving the first or lowest-id track in place.
+fn track_for_surface(tracks: impl Iterator<Item = (u16, u64)>, surface_id: u64) -> Option<u16> {
+    tracks
+        .into_iter()
+        .find(|(_, target_id)| *target_id == surface_id)
+        .map(|(track_id, _)| track_id)
+}
+
 /// Updates the ordered topology cache and reports any ID or ordering change, including
 /// same-count replacements that a display-count-only check would miss.
 fn update_topology_display_ids(cached: &mut Vec<u32>, current: &[u32]) -> bool {
@@ -5735,6 +5759,15 @@ mod tests {
             vec![10, 30],
             "disappeared display 20 is dropped while new display 30 creates a window"
         );
+    }
+
+    #[test]
+    fn audio_sync_reference_follows_the_primary_surface_track() {
+        let tracks = [(1u16, 10u64), (2, 20), (3, 30)];
+        assert_eq!(track_for_surface(tracks.into_iter(), 30), Some(3));
+        assert_eq!(track_for_surface(tracks.into_iter(), 10), Some(1));
+        assert_eq!(track_for_surface(tracks.into_iter(), 40), None);
+        assert_eq!(track_for_surface(std::iter::empty(), 10), None);
     }
 
     #[test]
