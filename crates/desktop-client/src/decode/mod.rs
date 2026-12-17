@@ -29,12 +29,12 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use parking_lot::{Mutex, RwLock};
+use parking_lot::Mutex;
 use prismadesk_client_core::ClientCodecCapabilitiesSpec;
 use prismadesk_proto::{Chroma420Caps, ChromaFormat, VideoCodec};
 use tracing::warn;
@@ -272,6 +272,9 @@ impl DecodedFrame {
         };
         self.pixels.clear();
         ReadyFrame {
+            track_id: 0,
+            frame_id: 0,
+            capture_pts_us: 0,
             width: self.width,
             height: self.height,
             image: egui::ColorImage::new([self.width as usize, self.height as usize], pixels),
@@ -281,6 +284,12 @@ impl DecodedFrame {
 
 /// Ready-to-upload frame prepared off the UI thread.
 pub struct ReadyFrame {
+    /// Logical video track that produced these pixels.
+    pub track_id: u16,
+    /// Host frame sequence number associated with these pixels, or `0` when unknown.
+    pub frame_id: u32,
+    /// Host capture timestamp associated with these pixels, or `0` when unknown.
+    pub capture_pts_us: u64,
     /// Frame width in pixels.
     pub width: u32,
     /// Frame height in pixels.
@@ -325,7 +334,8 @@ pub struct FrameSlot {
     decoded: AtomicU64,
     /// Duration of the most recent decode step in microseconds.
     last_decode_us: AtomicU32,
-    /// Most recent nonzero capture timestamp passed to a publish call.
+    /// Legacy telemetry mirror of the most recently published capture timestamp, including zero.
+    /// Uploaded frames must use [`ReadyFrame::capture_pts_us`] instead.
     last_capture_pts_us: AtomicU64,
     /// Optional UI wake-up callback invoked after a publish or error.
     repaint: Option<Box<dyn Fn() + Send + Sync>>,
@@ -387,7 +397,10 @@ impl FrameSlot {
         0
     }
 
-    /// Returns the most recent nonzero capture timestamp seen by a publish call, or `0` if none.
+    /// Returns the most recently published capture timestamp, including `0` for unknown.
+    ///
+    /// Legacy smoke telemetry only; frame consumers must use the timestamp carried by
+    /// [`ReadyFrame`] so pixels and time cannot come from different publications.
     #[allow(dead_code)]
     pub fn last_capture_pts_us(&self) -> u64 {
         self.last_capture_pts_us.load(Ordering::Relaxed)
@@ -404,8 +417,8 @@ impl FrameSlot {
 
     /// Converts `frame` and publishes it with stream metadata.
     ///
-    /// A nonzero `capture_pts_us` updates the latest capture timestamp; zero leaves it unchanged.
-    /// The optional sink observes the supplied metadata before the newest frame replaces the old.
+    /// The frame retains its own `capture_pts_us`, including `0` for unknown. The optional sink
+    /// observes the same metadata before the newest frame replaces the old.
     #[allow(dead_code)]
     pub fn publish_with_meta(
         &self,
@@ -432,9 +445,9 @@ impl FrameSlot {
     /// Publishes an `RGBA8` (`Vec<egui::Color32>`) buffer with stream metadata, notifying any
     /// attached [`RgbaFrameSink`] before storing the [`ReadyFrame`] in O(1) zero-copy.
     ///
-    /// A nonzero `capture_pts_us` updates the slot's latest capture timestamp. The sink is called
-    /// first, then the previously stored frame is replaced (unread frames are dropped), the
-    /// decoded counter is incremented and the repaint callback is invoked.
+    /// The sink is called first, then the previously stored frame is replaced (unread frames are
+    /// dropped), the decoded counter is incremented and the repaint callback is invoked. The stored
+    /// frame and sink observe the same metadata, including an unknown (`0`) timestamp.
     pub fn publish_color32_with_meta(
         &self,
         track_id: u16,
@@ -445,6 +458,9 @@ impl FrameSlot {
         pixels: Vec<egui::Color32>,
     ) {
         let ready = ReadyFrame {
+            track_id,
+            frame_id,
+            capture_pts_us,
             width,
             height,
             image: egui::ColorImage::new([width as usize, height as usize], pixels),
@@ -458,12 +474,13 @@ impl FrameSlot {
         track_id: u16,
         frame_id: u32,
         capture_pts_us: u64,
-        ready: ReadyFrame,
+        mut ready: ReadyFrame,
     ) {
-        if capture_pts_us > 0 {
-            self.last_capture_pts_us
-                .store(capture_pts_us, Ordering::Relaxed);
-        }
+        ready.track_id = track_id;
+        ready.frame_id = frame_id;
+        ready.capture_pts_us = capture_pts_us;
+        self.last_capture_pts_us
+            .store(capture_pts_us, Ordering::Relaxed);
         if let Some(sink) = self.sink.lock().clone() {
             sink(RgbaFrameView {
                 track_id,
@@ -566,7 +583,19 @@ impl Decoder {
         repaint: Option<Box<dyn Fn() + Send + Sync>>,
         on_need_keyframe: Option<KeyframeCallback>,
     ) -> Self {
-        Self::spawn_internal(rx, None, ffmpeg, repaint, on_need_keyframe)
+        Self::spawn_internal(rx, None, ffmpeg, repaint, on_need_keyframe, None)
+    }
+
+    /// Starts a decoder with one connection's immutable advertised capability snapshot.
+    /// Every backend and fallback handoff receives this same snapshot.
+    pub fn spawn_with_recovery_and_capabilities(
+        rx: Receiver<EncodedChunk>,
+        ffmpeg: Option<PathBuf>,
+        repaint: Option<Box<dyn Fn() + Send + Sync>>,
+        on_need_keyframe: Option<KeyframeCallback>,
+        declared: Option<ClientCodecCapabilitiesSpec>,
+    ) -> Self {
+        Self::spawn_internal(rx, None, ffmpeg, repaint, on_need_keyframe, declared)
     }
 
     /// Spawns a push-driven decoder instance (for example per-display satellite track decoders)
@@ -581,7 +610,7 @@ impl Decoder {
         on_need_keyframe: Option<KeyframeCallback>,
     ) -> Self {
         let (tx, rx) = mpsc::channel();
-        Self::spawn_internal(rx, Some(tx), ffmpeg, repaint, on_need_keyframe)
+        Self::spawn_internal(rx, Some(tx), ffmpeg, repaint, on_need_keyframe, None)
     }
 
     /// Spawns the `prisma-decoder` thread and selects the platform backend.
@@ -597,6 +626,7 @@ impl Decoder {
         ffmpeg: Option<PathBuf>,
         repaint: Option<Box<dyn Fn() + Send + Sync>>,
         on_need_keyframe: Option<KeyframeCallback>,
+        declared: Option<ClientCodecCapabilitiesSpec>,
     ) -> Self {
         let slot = FrameSlot::new(repaint);
         let stop = Arc::new(AtomicBool::new(false));
@@ -607,7 +637,7 @@ impl Decoder {
                 .name("prisma-decoder".into())
                 .spawn(move || {
                     #[cfg(target_os = "macos")]
-                    videotoolbox::run(rx, slot, stop, ffmpeg, on_need_keyframe);
+                    videotoolbox::run(rx, slot, stop, ffmpeg, on_need_keyframe, declared);
                     #[cfg(windows)]
                     {
                         match mf::run_with_recovery(
@@ -615,6 +645,7 @@ impl Decoder {
                             Arc::clone(&slot),
                             Arc::clone(&stop),
                             on_need_keyframe,
+                            declared,
                         ) {
                             Ok(()) => {}
                             Err(handback) => {
@@ -625,7 +656,14 @@ impl Decoder {
                                         reason = %handback.reason,
                                         "Media Foundation decoder cannot take this stream; using ffmpeg"
                                     );
-                                    ffmpeg::run(handback.rx, slot, stop, ffmpeg, handback.primed);
+                                    ffmpeg::run(
+                                        handback.rx,
+                                        slot,
+                                        stop,
+                                        ffmpeg,
+                                        handback.primed,
+                                        declared,
+                                    );
                                 } else {
                                     slot.set_error(format!(
                                         "{}，且没有找到 ffmpeg",
@@ -638,7 +676,7 @@ impl Decoder {
                     #[cfg(not(any(windows, target_os = "macos")))]
                     {
                         let _ = &on_need_keyframe;
-                        ffmpeg::run(rx, slot, stop, ffmpeg, None);
+                        ffmpeg::run(rx, slot, stop, ffmpeg, None, declared);
                     }
                 })
                 .ok()
@@ -854,24 +892,6 @@ impl DeclaredDecodeCaps {
     }
 }
 
-/// Capabilities last published by [`publish_declared_caps`]; `None` until the viewer advertises
-/// them, in which case the decode gate is permissive and preserves the pre-gate behaviour.
-static DECLARED_DECODE_CAPS: OnceLock<RwLock<Option<DeclaredDecodeCaps>>> = OnceLock::new();
-
-/// Publishes the capability advertisement this client is about to send to the host so the
-/// decoder entry points can enforce it locally.
-pub fn publish_declared_caps(spec: ClientCodecCapabilitiesSpec) {
-    let caps = DeclaredDecodeCaps::from_spec(spec);
-    *DECLARED_DECODE_CAPS
-        .get_or_init(|| RwLock::new(None))
-        .write() = Some(caps);
-}
-
-/// Returns the last published decode capability snapshot, if any.
-fn declared_decode_caps() -> Option<DeclaredDecodeCaps> {
-    DECLARED_DECODE_CAPS.get().and_then(|lock| *lock.read())
-}
-
 /// Minimum interval between warnings about frames dropped by a [`DecodeGate`].
 pub const DROPPED_FORMAT_WARN_INTERVAL: Duration = Duration::from_secs(2);
 
@@ -895,9 +915,13 @@ pub struct DecodeGate {
 }
 
 impl DecodeGate {
-    /// Creates a gate from the capabilities last published by the viewer.
-    pub fn from_declared() -> Self {
-        Self::new(declared_decode_caps(), DROPPED_FORMAT_WARN_INTERVAL)
+    /// Creates a gate from one connection's immutable capability snapshot.
+    /// `None` retains the legacy permissive behavior for direct decoder users without a declaration.
+    pub fn from_capabilities(declared: Option<ClientCodecCapabilitiesSpec>) -> Self {
+        Self::new(
+            declared.map(DeclaredDecodeCaps::from_spec),
+            DROPPED_FORMAT_WARN_INTERVAL,
+        )
     }
 
     /// Creates a gate with explicit capabilities and warning interval.
@@ -1122,6 +1146,10 @@ mod tests {
         assert_eq!(slot.last_capture_pts_us(), 777_888);
 
         let ready = slot.take().unwrap();
+        assert_eq!(
+            (ready.track_id, ready.frame_id, ready.capture_pts_us),
+            (3, 42, 777_888)
+        );
         assert_eq!(ready.image.as_raw()[0..4], [9, 8, 7, 255]);
         assert!(slot.take().is_none());
         assert_eq!(slot.decoded(), 3);
@@ -1313,7 +1341,33 @@ mod tests {
     }
 
     #[test]
-    fn publish_with_meta_forwards_ids_and_zero_pts_never_updates_the_clock() {
+    fn decode_gates_keep_connection_capability_snapshots_isolated() {
+        let hevc = ClientCodecCapabilitiesSpec {
+            supports_hevc_444_hw: true,
+            supports_av1_444_hw: false,
+            supports_dual_nv12_shader: false,
+            supports_hdr10: false,
+            max_refresh_hz: 60,
+            supports_420: None,
+        };
+        let av1 = ClientCodecCapabilitiesSpec {
+            supports_hevc_444_hw: false,
+            supports_av1_444_hw: true,
+            ..hevc
+        };
+        let mut first = DecodeGate::from_capabilities(Some(hevc));
+        let mut second = DecodeGate::from_capabilities(Some(av1));
+        assert!(first.accepts(&chunk(VideoCodec::Hevc, ChromaFormat::Yuv444Native)));
+        assert!(!first.accepts(&chunk(VideoCodec::Av1, ChromaFormat::Yuv444Native)));
+        assert!(!second.accepts(&chunk(VideoCodec::Hevc, ChromaFormat::Yuv444Native)));
+        assert!(second.accepts(&chunk(VideoCodec::Av1, ChromaFormat::Yuv444Native)));
+        assert!(first.accepts(&chunk(VideoCodec::Hevc, ChromaFormat::Yuv444Native)));
+        assert!(DecodeGate::from_capabilities(None)
+            .accepts(&chunk(VideoCodec::Av1, ChromaFormat::Yuv444Native)));
+    }
+
+    #[test]
+    fn publish_with_meta_binds_each_frame_to_its_own_ids_and_pts() {
         let slot = FrameSlot::new(None);
         let views = Arc::new(Mutex::new(Vec::new()));
         let sink_views = Arc::clone(&views);
@@ -1351,7 +1405,12 @@ mod tests {
             0,
             DecodedFrame::rgba(1, 1, vec![7, 8, 9, 255]),
         );
-        assert_eq!(slot.last_capture_pts_us(), 777);
+        assert_eq!(slot.last_capture_pts_us(), 0);
+        let ready = slot.take().expect("latest ready frame");
+        assert_eq!(
+            (ready.track_id, ready.frame_id, ready.capture_pts_us),
+            (9, 92, 0)
+        );
 
         let views = views.lock();
         assert_eq!(views.len(), 3);

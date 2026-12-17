@@ -295,6 +295,8 @@ struct DecodedImage {
     image: CFRetained<CVImageBuffer>,
     /// True only when the callback carrying this image belongs to this call's own submission.
     from_current_submission: bool,
+    /// Actual callback submission tag, used to pair Dual-NV12 images from the same input.
+    submission: u64,
 }
 
 impl VtStreamDecoder {
@@ -604,6 +606,7 @@ impl VtStreamDecoder {
         Ok(Some(DecodedImage {
             image,
             from_current_submission: tag == submission,
+            submission: tag,
         }))
     }
 
@@ -958,6 +961,7 @@ pub fn run(
     stop: Arc<AtomicBool>,
     ffmpeg_path: Option<PathBuf>,
     on_need_keyframe: Option<KeyframeCallback>,
+    declared: Option<prismadesk_client_core::ClientCodecCapabilitiesSpec>,
 ) {
     let mut metal = match MetalConverter::new() {
         Ok(converter) => Some(converter),
@@ -985,7 +989,7 @@ pub fn run(
         }
     };
 
-    let mut gate = DecodeGate::from_declared();
+    let mut gate = DecodeGate::from_capabilities(declared);
     loop {
         let chunk = match recv_allowed(&rx, &stop, &mut gate) {
             RecvOutcome::Chunk(chunk) => chunk,
@@ -1052,7 +1056,7 @@ pub fn run(
                     );
                     if ffmpeg_path.is_some() {
                         let primed = newest_keyframe.or(Some(chunk));
-                        ffmpeg::run(rx, slot, stop, ffmpeg_path, primed);
+                        ffmpeg::run(rx, slot, stop, ffmpeg_path, primed, declared);
                         return;
                     } else {
                         slot.set_error(format!("{err}，且未安装 ffmpeg"));
@@ -1114,6 +1118,11 @@ pub fn run(
                 aux_dec.decode_image(chunk.codec, aux_bytes, chunk.is_keyframe),
             ) {
                 (Ok(Some(pri_img)), Ok(Some(aux_img))) => {
+                    if pri_img.submission != aux_img.submission {
+                        // Never reconstruct 4:4:4 from different capture submissions. Dropping this
+                        // pair is safer than combining delayed primary and auxiliary chroma images.
+                        continue;
+                    }
                     consecutive_errors = 0;
                     // Only attribute this pair to the current chunk when both callbacks were
                     // produced by this call's submission; delayed images publish unknown metadata.
@@ -1248,7 +1257,7 @@ pub fn run(
                 if keyframe_create_failures >= 2 && ffmpeg_path.is_some() {
                     warn!("VideoToolbox failed on keyframes repeatedly; switching to FFmpeg");
                     let primed = newest_keyframe.or(Some(chunk));
-                    ffmpeg::run(rx, slot, stop, ffmpeg_path, primed);
+                    ffmpeg::run(rx, slot, stop, ffmpeg_path, primed, declared);
                     return;
                 }
                 request_kf(chunk.track_id, chunk.frame_id, &mut last_kf_request);

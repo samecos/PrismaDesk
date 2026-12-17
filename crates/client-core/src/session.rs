@@ -82,7 +82,9 @@ use tokio::time::{interval, timeout};
 use tracing::{debug, info, warn};
 
 use crate::seamless_state::{SeamlessStateStore, SeamlessUiNotification};
-use crate::video_pipeline::{AssembledVideoFrame, MultiTrackVideoDemuxer};
+use crate::video_pipeline::{
+    AssembledVideoFrame, MultiTrackVideoDemuxer, TrackConfigurationUpdate,
+};
 use crate::wake_client::WakeProgressEvent;
 
 /// Headroom reserved inside the transport's `MAX_FRAGMENTED_MESSAGE_BYTES` limit for protocol
@@ -2233,8 +2235,28 @@ impl ClientSession {
                     st.active_chroma = cfg.chroma;
                 }
                 let track_id = cfg.track_id;
-                demuxer.lock().configure_track(cfg);
-                callbacks.emit_ui(UiEvent::VideoTrackConfigured { track_id });
+                match demuxer.lock().configure_track(cfg) {
+                    TrackConfigurationUpdate::Unchanged => {}
+                    TrackConfigurationUpdate::Started => {
+                        callbacks.emit_ui(UiEvent::VideoTrackConfigured { track_id });
+                    }
+                    TrackConfigurationUpdate::Restarted => {
+                        // Make generation replacement and reference recovery one control-plane action.
+                        let _ = tx_cmd.send(OutboundSessionCmd::ControlBatch(vec![
+                            ControlMessage::VideoFeedback(
+                                VideoFeedback::InvalidateReferenceFrame {
+                                    track_id,
+                                    damaged_frame_id: 0,
+                                    last_good_frame_id: 0,
+                                },
+                            ),
+                            ControlMessage::VideoFeedback(VideoFeedback::RequestKeyframe {
+                                track_id,
+                            }),
+                        ]));
+                        callbacks.emit_ui(UiEvent::VideoTrackConfigured { track_id });
+                    }
+                }
             }
             ControlMessage::RemoveVideoTrack { track_id } => {
                 demuxer.lock().remove_track(track_id);
@@ -3044,6 +3066,94 @@ mod tests {
                 },
             })
         );
+    }
+
+    #[test]
+    fn repeated_track_configuration_does_not_reset_or_request_another_keyframe() {
+        use prismadesk_proto::{ColorBitDepth, EncodeQualityMode, VideoTrackConfig};
+
+        let demuxer = Arc::new(Mutex::new(MultiTrackVideoDemuxer::new()));
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let event_sink = Arc::clone(&events);
+        let callbacks = SessionCallbacks {
+            on_ui_event: Some(Arc::new(move |event| event_sink.lock().push(event))),
+            ..SessionCallbacks::default()
+        };
+        let (tx_cmd, mut rx_cmd) = mpsc::unbounded_channel();
+        let send = |config: VideoTrackConfig| {
+            ClientSession::handle_inbound_control(
+                ControlMessage::ConfigureVideoTrack(config),
+                &demuxer,
+                &Arc::default(),
+                &Arc::default(),
+                &Arc::default(),
+                &Arc::default(),
+                &Arc::default(),
+                &Arc::default(),
+                &Arc::default(),
+                &Arc::default(),
+                &Arc::default(),
+                &callbacks,
+                &Arc::new(Mutex::new(IdleWatch::new(Instant::now()))),
+                ClientCodecCapabilitiesSpec::default(),
+                &tx_cmd,
+            );
+        };
+        let initial = VideoTrackConfig {
+            track_id: 7,
+            target_id: 70,
+            codec: VideoCodec::Hevc,
+            chroma: ChromaFormat::Yuv420,
+            bit_depth: ColorBitDepth::Bit8Sdr,
+            quality_mode: EncodeQualityMode::AdaptiveWan,
+            width: 1920,
+            height: 1080,
+            target_fps: 60,
+            max_bitrate_kbps: 4_000,
+            intra_refresh: false,
+        };
+
+        send(initial.clone());
+        assert_eq!(events.lock().len(), 1);
+        assert!(
+            rx_cmd.try_recv().is_err(),
+            "initial configuration needs no recovery"
+        );
+        send(initial);
+        assert_eq!(
+            events.lock().len(),
+            1,
+            "duplicate announcement is idempotent"
+        );
+        assert!(rx_cmd.try_recv().is_err(), "duplicate requests no keyframe");
+
+        let changed = VideoTrackConfig {
+            target_id: 71,
+            ..demuxer.lock().track_config(7).expect("current config")
+        };
+        send(changed);
+        assert_eq!(
+            events.lock().len(),
+            2,
+            "a real change starts a new generation"
+        );
+        match rx_cmd.try_recv().expect("recovery control batch") {
+            OutboundSessionCmd::ControlBatch(messages) => {
+                assert_eq!(messages.len(), 2);
+                assert!(matches!(
+                    messages[0],
+                    ControlMessage::VideoFeedback(VideoFeedback::InvalidateReferenceFrame {
+                        track_id: 7,
+                        ..
+                    })
+                ));
+                assert!(matches!(
+                    messages[1],
+                    ControlMessage::VideoFeedback(VideoFeedback::RequestKeyframe { track_id: 7 })
+                ));
+            }
+            _ => panic!("unexpected non-batch outbound command"),
+        }
     }
 
     #[test]

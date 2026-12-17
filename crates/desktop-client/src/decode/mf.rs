@@ -378,7 +378,7 @@ pub fn run(
     slot: Arc<FrameSlot>,
     stop: Arc<AtomicBool>,
 ) -> Result<(), Handback> {
-    run_with_recovery(rx, slot, stop, None)
+    run_with_recovery(rx, slot, stop, None, None)
 }
 
 /// Like [`run`], with an optional keyframe recovery callback when non-keyframe packets arrive
@@ -395,11 +395,12 @@ pub fn run_with_recovery(
     slot: Arc<FrameSlot>,
     stop: Arc<AtomicBool>,
     on_need_keyframe: Option<KeyframeCallback>,
+    declared: Option<prismadesk_client_core::ClientCodecCapabilitiesSpec>,
 ) -> Result<(), Handback> {
     let mut session: Option<Session> = None;
     let mut primed: Option<EncodedChunk> = None;
     let mut last_kf_req: Option<Instant> = None;
-    let mut gate = DecodeGate::from_declared();
+    let mut gate = DecodeGate::from_capabilities(declared);
     loop {
         let chunk = match recv_allowed(&rx, &stop, &mut gate) {
             RecvOutcome::Chunk(chunk) => chunk,
@@ -590,6 +591,28 @@ enum DecodedNv12 {
     },
 }
 
+/// Original stream identity attached to one synthetic Media Foundation input timestamp.
+#[derive(Debug, Clone, Copy, Default)]
+struct SubmissionMetadata {
+    track_id: u16,
+    frame_id: u32,
+    capture_pts_us: u64,
+}
+
+fn lookup_submission_metadata(
+    pending: &VecDeque<(i64, SubmissionMetadata)>,
+    sample_time: Option<i64>,
+) -> SubmissionMetadata {
+    sample_time
+        .and_then(|sample_time| {
+            pending
+                .iter()
+                .find(|(input_time, _)| *input_time == sample_time)
+                .map(|(_, metadata)| *metadata)
+        })
+        .unwrap_or_default()
+}
+
 /// One Media Foundation MFT transform instance (either primary substream 0 or auxiliary substream 1).
 struct MfPipe {
     /// Friendly name of the transform, or the fixed in-box decoder label.
@@ -612,6 +635,8 @@ struct MfPipe {
     range: ColorRange,
     /// Monotonic input sample counter used to synthesize 100 ns sample timestamps.
     next_pts: i64,
+    /// Original stream metadata keyed by the synthetic timestamp submitted to the MFT.
+    pending_metadata: VecDeque<(i64, SubmissionMetadata)>,
     /// Whether the transform advertised `MF_SA_D3D11_AWARE`.
     d3d11_aware: bool,
     /// Driver registration URL of the transform; empty when it is not a hardware MFT.
@@ -726,6 +751,7 @@ impl MfPipe {
             matrix,
             range,
             next_pts: 0,
+            pending_metadata: VecDeque::with_capacity(128),
             d3d11_aware,
             hardware_url: hw_url,
             av1_scratch: Vec::new(),
@@ -744,7 +770,11 @@ impl MfPipe {
     ///
     /// Returns a message if the access unit is too large, sample or buffer creation fails, or
     /// `ProcessInput` or output draining reports an unexpected error.
-    fn decode_surfaces(&mut self, raw_bitstream: &[u8]) -> Result<Vec<DecodedNv12>, String> {
+    fn decode_surfaces(
+        &mut self,
+        raw_bitstream: &[u8],
+        metadata: SubmissionMetadata,
+    ) -> Result<Vec<(DecodedNv12, SubmissionMetadata)>, String> {
         let bitstream: &[u8] = if self.codec == VideoCodec::Av1 {
             if av1::sanitize_stream_for_ffmpeg(raw_bitstream, &mut self.av1_scratch) {
                 &self.av1_scratch
@@ -766,6 +796,7 @@ impl MfPipe {
         let mut produced = Vec::new();
         // Media Foundation sample times use 100 ns units; tick inputs at a nominal 60 fps.
         let duration = 10_000_000i64 / 60;
+        let sample_time = self.next_pts * duration;
         unsafe {
             let sample = MFCreateSample().map_err(fail("创建解码输入样本"))?;
             let buffer = MFCreateMemoryBuffer(len as u32).map_err(fail("创建解码输入缓冲"))?;
@@ -780,7 +811,7 @@ impl MfPipe {
                 .map_err(fail("设置解码输入长度"))?;
             sample.AddBuffer(&buffer).map_err(fail("绑定解码输入缓冲"))?;
             sample
-                .SetSampleTime(self.next_pts * duration)
+                .SetSampleTime(sample_time)
                 .and_then(|()| sample.SetSampleDuration(duration))
                 .map_err(fail("设置解码输入时间戳"))?;
             self.next_pts += 1;
@@ -797,6 +828,10 @@ impl MfPipe {
                 Err(err) => return Err(format!("解码器 ProcessInput 失败：{err}")),
             }
         }
+        if self.pending_metadata.len() >= 128 {
+            self.pending_metadata.pop_front();
+        }
+        self.pending_metadata.push_back((sample_time, metadata));
         self.drain_into(&mut produced)?;
         Ok(produced)
     }
@@ -812,7 +847,10 @@ impl MfPipe {
     ///
     /// Returns a message for unexpected output errors, surface extraction failures, or a failed
     /// stream-change renegotiation.
-    fn drain_into(&mut self, out: &mut Vec<DecodedNv12>) -> Result<(), String> {
+    fn drain_into(
+        &mut self,
+        out: &mut Vec<(DecodedNv12, SubmissionMetadata)>,
+    ) -> Result<(), String> {
         loop {
             let mut buffers = [MFT_OUTPUT_DATA_BUFFER {
                 dwStreamID: 0,
@@ -833,8 +871,12 @@ impl MfPipe {
                     let Some(sample) = sample else {
                         break;
                     };
+                    let metadata = lookup_submission_metadata(
+                        &self.pending_metadata,
+                        unsafe { sample.GetSampleTime() }.ok(),
+                    );
                     let surf = self.extract_surface(sample)?;
-                    out.push(surf);
+                    out.push((surf, metadata));
                 }
                 Err(err) if err.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => break,
                 Err(err) if err.code() == MF_E_TRANSFORM_STREAM_CHANGE => self.renegotiate()?,
@@ -996,9 +1038,9 @@ pub struct MfDecoder {
     /// Optional second decoder pipe for Dual-NV12 substream 1, created lazily if needed.
     aux: Option<MfPipe>,
     /// FIFO of decoded primary surfaces waiting to pair with an auxiliary surface (max 8).
-    prim_queue: VecDeque<DecodedNv12>,
+    prim_queue: VecDeque<(DecodedNv12, SubmissionMetadata)>,
     /// FIFO of decoded auxiliary surfaces waiting to pair with a primary surface (max 8).
-    aux_queue: VecDeque<DecodedNv12>,
+    aux_queue: VecDeque<(DecodedNv12, SubmissionMetadata)>,
     /// GPU compute-shader colour converter; `None` when only the CPU fixed-point path is available.
     csc: Option<D3d11ColorConverter>,
     /// D3D11 device manager shared by every MFT pipe and the colour converter.
@@ -1196,8 +1238,15 @@ impl MfDecoder {
         slot: &Arc<FrameSlot>,
     ) -> Result<(), String> {
         let t0 = Instant::now();
-        let surfaces = self.primary.decode_surfaces(bitstream)?;
-        for surf in surfaces {
+        let surfaces = self.primary.decode_surfaces(
+            bitstream,
+            SubmissionMetadata {
+                track_id,
+                frame_id,
+                capture_pts_us,
+            },
+        )?;
+        for (surf, metadata) in surfaces {
             let (out_w, out_h, pixels) = match (&mut self.csc, &surf) {
                 (
                     Some(csc),
@@ -1293,9 +1342,9 @@ impl MfDecoder {
             drop(surf);
             slot.record_decode_us(t0.elapsed().as_micros() as u32);
             slot.publish_color32_with_meta(
-                track_id,
-                frame_id,
-                capture_pts_us,
+                metadata.track_id,
+                metadata.frame_id,
+                metadata.capture_pts_us,
                 out_w,
                 out_h,
                 pixels,
@@ -1342,12 +1391,17 @@ impl MfDecoder {
             )?);
         }
         let t0 = Instant::now();
-        let prim_out = self.primary.decode_surfaces(primary_bitstream)?;
+        let metadata = SubmissionMetadata {
+            track_id,
+            frame_id,
+            capture_pts_us,
+        };
+        let prim_out = self.primary.decode_surfaces(primary_bitstream, metadata)?;
         let aux_out = self
             .aux
             .as_mut()
             .expect("aux MfPipe")
-            .decode_surfaces(aux_bitstream)?;
+            .decode_surfaces(aux_bitstream, metadata)?;
 
         for s in prim_out {
             // Bound each queue so a pipe that temporarily produces extra surfaces cannot grow
@@ -1366,8 +1420,8 @@ impl MfDecoder {
 
         // Pair surfaces oldest-first; publish only when both substreams have a picture.
         while !self.prim_queue.is_empty() && !self.aux_queue.is_empty() {
-            let p_surf = self.prim_queue.pop_front().unwrap();
-            let a_surf = self.aux_queue.pop_front().unwrap();
+            let (p_surf, metadata) = self.prim_queue.pop_front().unwrap();
+            let (a_surf, _) = self.aux_queue.pop_front().unwrap();
 
             let (out_w, out_h, pixels) = if let Some(csc) = &mut self.csc {
                 let (p_tex, p_sub) = match &p_surf {
@@ -1475,9 +1529,9 @@ impl MfDecoder {
             drop(a_surf);
             slot.record_decode_us(t0.elapsed().as_micros() as u32);
             slot.publish_color32_with_meta(
-                track_id,
-                frame_id,
-                capture_pts_us,
+                metadata.track_id,
+                metadata.frame_id,
+                metadata.capture_pts_us,
                 out_w,
                 out_h,
                 pixels,
@@ -1637,6 +1691,37 @@ mod tests {
     use super::*;
     use std::sync::atomic::Ordering;
     use bytes::Bytes;
+    #[test]
+    fn delayed_output_uses_its_own_submission_metadata_or_unknown() {
+        let first = SubmissionMetadata {
+            track_id: 3,
+            frame_id: 10,
+            capture_pts_us: 100_000,
+        };
+        let second = SubmissionMetadata {
+            track_id: 3,
+            frame_id: 11,
+            capture_pts_us: 116_666,
+        };
+        let pending = VecDeque::from([(100, first), (200, second)]);
+        assert_eq!(
+            lookup_submission_metadata(&pending, Some(100)).frame_id,
+            10
+        );
+        assert_eq!(
+            lookup_submission_metadata(&pending, Some(200)).frame_id,
+            11
+        );
+        assert_eq!(
+            lookup_submission_metadata(&pending, Some(150)).capture_pts_us,
+            0
+        );
+        assert_eq!(
+            lookup_submission_metadata(&pending, None).capture_pts_us,
+            0
+        );
+    }
+
     use windows::Win32::Media::MediaFoundation::{
         CLSID_MSH264EncoderMFT, MF_MT_AVG_BITRATE, MF_MT_MPEG2_PROFILE, MF_MT_MPEG_SEQUENCE_HEADER,
         MF_MT_PIXEL_ASPECT_RATIO, eAVEncH264VProfile_High,
