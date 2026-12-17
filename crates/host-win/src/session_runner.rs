@@ -1596,8 +1596,22 @@ impl HostSessionEngine {
                             .refresh_display_topology_with_idd_identities(&identities)
                         {
                             Ok(actual) => {
+                                let outputs_present = self
+                                    .virtual_display
+                                    .pending_display_mapping_outputs_present(&actual);
                                 refreshed = Some(actual);
-                                break;
+                                if outputs_present {
+                                    break;
+                                }
+                                // IDD arrival is asynchronous: keep the latest real snapshot
+                                // and retry until every applied output has appeared, so only
+                                // the missing screens degrade when the window runs out.
+                                last_error =
+                                    "one or more requested outputs have not appeared in the OS topology"
+                                        .to_string();
+                                if attempt < 9 {
+                                    std::thread::sleep(std::time::Duration::from_millis(50));
+                                }
                             }
                             Err(err) => {
                                 last_error = err.to_string();
