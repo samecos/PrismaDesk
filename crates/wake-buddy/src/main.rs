@@ -18,6 +18,7 @@
 //! with a non-zero status.
 
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -65,6 +66,15 @@ enum Command {
         /// Human-readable name shown in the client UI.
         #[arg(long, env = "PRISMA_BUDDY_NAME", default_value = "PrismaDesk Wake-Buddy")]
         device_name: String,
+
+        /// Directory holding the protected persistent wake-buddy identity file (defaults to
+        /// PRISMADESK_IDENTITY_DIR or the per-user PrismaDesk identity directory).
+        #[arg(long, env = "PRISMADESK_IDENTITY_DIR")]
+        identity_dir: Option<PathBuf>,
+
+        /// Rotate the persisted wake-buddy identity after explicit user confirmation.
+        #[arg(long, default_value_t = false)]
+        rotate_identity: bool,
 
         /// Cluster access key enforced by serverd.
         #[arg(long, env = "PRISMA_CLUSTER_KEY")]
@@ -181,6 +191,8 @@ async fn main() -> Result<()> {
             server,
             device_id,
             device_name,
+            identity_dir,
+            rotate_identity,
             cluster_key,
             heartbeat_secs,
             probe_target,
@@ -203,7 +215,14 @@ async fn main() -> Result<()> {
                 ..BuddyConfig::default()
             };
 
-            let buddy = WakeBuddy::new(config);
+            if rotate_identity {
+                WakeBuddy::rotate_persisted_identity(&config, identity_dir.as_deref())?;
+                info!(
+                    device_id = %config.device_id,
+                    "rotated persisted wake-buddy identity; release any existing server pin before reconnecting"
+                );
+            }
+            let buddy = WakeBuddy::try_new_with_identity_dir(config, identity_dir.as_deref())?;
             let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
             // Forward Ctrl+C to the daemon loop through the watch channel.
             tokio::spawn(async move {

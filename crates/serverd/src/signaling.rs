@@ -475,6 +475,10 @@ impl PeerRegistry {
     ///
     /// Returns a static reason string when a different identity key owns or pinned the device ID,
     /// or when the registry is at capacity for a new unknown device ID.
+    ///
+    /// Validation is intentionally unchanged for explicit rotation/recovery: releasing a pin for
+    /// a lost, corrupted or rotated identity requires an operator call to
+    /// [`PeerRegistry::release_device_pin`] first.
     pub fn try_register(&self, peer: RegisteredPeer) -> Result<(), &'static str> {
         let device_id = peer.device_id.clone();
         let new_conn_id = peer.conn_id;
@@ -699,6 +703,40 @@ impl PeerRegistry {
             self.close_connection(conn_id);
             info!(device_id = %removed.device_id, "device disconnected");
         }
+    }
+
+    /// Explicitly releases the identity pin for `device_id` after operator confirmation.
+    ///
+    /// Removes the device's online registration and/or offline pin record, closing any live
+    /// connection for that device. Ordinary [`PeerRegistry::try_register`] validation is
+    /// unchanged: a device whose persisted identity was lost, corrupted or explicitly rotated
+    /// still gets rejected by the existing pin until an operator calls this method out of band.
+    /// Returns `true` when a record existed and was removed.
+    pub fn release_device_pin(&self, device_id: &str) -> bool {
+        let mut online_conn_id = None;
+        let removed = {
+            let _guard = self.state_lock.lock();
+            match self.devices.entry(device_id.to_string()) {
+                dashmap::mapref::entry::Entry::Occupied(occupied) => {
+                    if let Some(peer) = occupied.get().online.as_ref() {
+                        online_conn_id = Some(peer.conn_id);
+                    }
+                    occupied.remove();
+                    true
+                }
+                dashmap::mapref::entry::Entry::Vacant(_) => false,
+            }
+        };
+        if let Some(conn_id) = online_conn_id {
+            self.close_connection(conn_id);
+        }
+        if removed {
+            info!(
+                device_id = %device_id,
+                "released device identity pin after explicit operator confirmation"
+            );
+        }
+        removed
     }
 
     /// Snapshot of an online peer, or `None` when the device is offline or unknown.
@@ -2298,5 +2336,48 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn explicit_release_device_pin_allows_rotation_and_keeps_registration_validation() {
+        let registry = PeerRegistry::new(None);
+        let (old, _rx) = test_peer("rotate-device", [1u8; 32], 1);
+        registry.try_register(old).expect("old identity registers");
+        registry.unregister("rotate-device", 1);
+        assert!(registry.offline_record("rotate-device").is_some());
+
+        // A rotated key is still rejected while the old pin exists (validation unchanged).
+        let (rotated, _rx2) = test_peer("rotate-device", [2u8; 32], 2);
+        assert_eq!(
+            registry.try_register(rotated).unwrap_err(),
+            "device_id already registered by another identity key"
+        );
+
+        // Explicit operator recovery releases the pin so the rotated key can register.
+        assert!(registry.release_device_pin("rotate-device"));
+        assert!(!registry.release_device_pin("rotate-device"));
+        assert!(registry.offline_record("rotate-device").is_none());
+        let (rotated, _rx3) = test_peer("rotate-device", [2u8; 32], 3);
+        registry
+            .try_register(rotated)
+            .expect("rotated key registers after explicit release");
+        assert!(registry.is_online("rotate-device"));
+
+        // Releasing an online device disconnects it and the retired key is rejected afterwards.
+        let (close_tx, mut close_rx) = tokio::sync::oneshot::channel();
+        registry.attach_connection(3, close_tx);
+        assert!(registry.release_device_pin("rotate-device"));
+        assert!(close_rx.try_recv().is_ok());
+        assert!(!registry.is_online("rotate-device"));
+        let (old_again, _rx4) = test_peer("rotate-device", [1u8; 32], 4);
+        registry
+            .try_register(old_again)
+            .expect("released id accepts a fresh key");
+        registry.unregister("rotate-device", 4);
+        let (imposter, _rx5) = test_peer("rotate-device", [3u8; 32], 5);
+        assert_eq!(
+            registry.try_register(imposter).unwrap_err(),
+            "device_id already registered by another identity key"
+        );
     }
 }
