@@ -230,9 +230,22 @@ impl InputTargetState {
         event: &InputEvent,
         broadcast: bool,
     ) -> InputRoute {
-        if !self
-            .focused_satellite()
-            .is_some_and(|(id, display)| id == session && u64::from(display) == surface_id)
+        self.resolve_satellite_input_ready(session, surface_id, event, broadcast, true)
+    }
+
+    /// Resolves satellite input only when focus matches and its current stream was presented.
+    pub fn resolve_satellite_input_ready(
+        &self,
+        session: SessionId,
+        surface_id: u64,
+        event: &InputEvent,
+        broadcast: bool,
+        stream_ready: bool,
+    ) -> InputRoute {
+        if !stream_ready
+            || !self
+                .focused_satellite()
+                .is_some_and(|(id, display)| id == session && u64::from(display) == surface_id)
         {
             return InputRoute::Paused;
         }
@@ -695,6 +708,27 @@ mod tests {
         for event in [pointer(10), click, ctrl, ime] {
             assert_eq!(state.resolve_satellite_input(a, 10, &event, true), paused);
         }
+    }
+
+    #[test]
+    fn satellite_input_waits_for_current_subscription_generation_present() {
+        let (mut state, _a, _b, c) = make_three();
+        state.on_satellite_focus(c, 20, true);
+        let ctrl = key(0x1D, 0xA2, true);
+        assert_eq!(
+            state.resolve_satellite_input_ready(c, 20, &ctrl, false, false),
+            InputRoute::Paused,
+            "focus alone must not unblock an unsubscribed or unpresented display"
+        );
+        assert_eq!(
+            state.resolve_satellite_input_ready(c, 10, &ctrl, false, true),
+            InputRoute::Paused,
+            "a focused satellite still rejects a mismatched surface"
+        );
+        assert_eq!(
+            state.resolve_satellite_input_ready(c, 20, &ctrl, false, true),
+            InputRoute::Single(c)
+        );
     }
 
     #[test]
