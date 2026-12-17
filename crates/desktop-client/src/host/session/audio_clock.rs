@@ -1,0 +1,114 @@
+//! Session-clock rebasing for audio capturers recreated by mute transitions.
+
+/// Maps each capturer generation onto the monotonic session timeline.
+///
+/// The first non-zero capturer timestamp is anchored at the current session PTS; later packets
+/// keep their original relative spacing. The last emitted PTS survives restarts so a new
+/// capturer cannot make the outgoing audio timeline move backwards.
+#[derive(Default)]
+pub(super) struct AudioPtsRebaser {
+    capture_origin_pts_us: Option<u64>,
+    session_origin_pts_us: u64,
+    last_pts_us: Option<u64>,
+}
+
+impl AudioPtsRebaser {
+    /// Starts a new capturer generation without clearing the session monotonicity guard.
+    pub(super) fn restart(&mut self) {
+        self.capture_origin_pts_us = None;
+    }
+
+    /// Returns a session-relative PTS for one captured packet.
+    pub(super) fn stamp(&mut self, capture_pts_us: u64, session_pts_us: u64) -> u64 {
+        let rebased = if capture_pts_us == 0 {
+            session_pts_us
+        } else {
+            let capture_origin = match self.capture_origin_pts_us {
+                Some(origin) if capture_pts_us >= origin => origin,
+                _ => {
+                    // A rebuilt capturer may start again from a small non-zero value. Also
+                    // recover from an unexpected rewind within one generation.
+                    self.capture_origin_pts_us = Some(capture_pts_us);
+                    self.session_origin_pts_us = session_pts_us;
+                    capture_pts_us
+                }
+            };
+            self.session_origin_pts_us
+                .saturating_add(capture_pts_us - capture_origin)
+        };
+        let monotonic = rebased.max(self.last_pts_us.map_or(0, |last| last.saturating_add(1)));
+        self.last_pts_us = Some(monotonic);
+        monotonic
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use prismadesk_proto::{AudioCaptureScope, AudioCodec, AudioPacket};
+
+    struct FakeAudioCapturer {
+        next_pts_us: u64,
+    }
+
+    impl FakeAudioCapturer {
+        fn next_packet(&mut self) -> AudioPacket {
+            let capture_pts_us = self.next_pts_us;
+            self.next_pts_us = self.next_pts_us.saturating_add(5_000);
+            AudioPacket {
+                sequence: 0,
+                codec: AudioCodec::PcmI16Lossless,
+                scope: AudioCaptureScope::SystemGlobal,
+                sample_rate_hz: 48_000,
+                channels: 2,
+                frame_duration_us: 5_000,
+                capture_pts_us,
+                payload: vec![0; 960],
+            }
+        }
+    }
+
+    #[test]
+    fn audio_pts_rebases_delayed_start_and_five_capture_restarts() {
+        let mut rebaser = AudioPtsRebaser::default();
+        let mut session_pts_us = 60_000_000u64;
+        let mut last_pts_us = 0u64;
+        let mut stable_skews_us = Vec::new();
+
+        // One initially delayed start followed by five mute/reopen cycles. Each generation
+        // models 30 seconds of stable 5 ms packets without sleeping or opening an audio device.
+        for _generation in 0..=5 {
+            rebaser.restart();
+            let mut capturer = FakeAudioCapturer { next_pts_us: 1 };
+            for packet_index in 0..6_000u64 {
+                if packet_index > 0 {
+                    session_pts_us += 5_000;
+                }
+                let mut packet = capturer.next_packet();
+                packet.capture_pts_us = rebaser.stamp(packet.capture_pts_us, session_pts_us);
+                assert!(packet.capture_pts_us > last_pts_us);
+                assert_eq!(packet.capture_pts_us, session_pts_us);
+                last_pts_us = packet.capture_pts_us;
+                stable_skews_us.push(packet.capture_pts_us.abs_diff(session_pts_us));
+            }
+            session_pts_us += 20_000;
+        }
+
+        stable_skews_us.sort_unstable();
+        let p95 = stable_skews_us[stable_skews_us.len() * 95 / 100];
+        println!(
+            "E04 virtual clock: generations=6, final_pts_us={last_pts_us}, abs_av_p95_us={p95}"
+        );
+        assert!(p95 <= 30_000, "absolute A/V skew p95 was {p95} us");
+    }
+
+    #[test]
+    fn audio_pts_rebaser_handles_unstamped_packets_and_capture_rewind() {
+        let mut rebaser = AudioPtsRebaser::default();
+        assert_eq!(rebaser.stamp(0, 60_000_000), 60_000_000);
+        assert_eq!(rebaser.stamp(0, 60_005_000), 60_005_000);
+        assert_eq!(rebaser.stamp(100_000, 60_010_000), 60_010_000);
+        assert_eq!(rebaser.stamp(105_000, 60_015_000), 60_015_000);
+        assert_eq!(rebaser.stamp(5_000, 60_020_000), 60_020_000);
+    }
+}

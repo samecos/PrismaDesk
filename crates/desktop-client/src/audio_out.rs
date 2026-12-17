@@ -126,6 +126,32 @@ impl AvSyncClock {
         }
     }
 
+    /// Drops timestamps for tracks no longer present and promotes a remaining track when needed.
+    ///
+    /// The lowest remaining track id becomes the reference. If no track remains, video validity
+    /// is cleared until a new frame arrives instead of leaving audio locked to a stale primary.
+    pub fn retain_video_tracks(&self, active_track_ids: &[u16]) {
+        let mut tracks = self.per_track_video_pts.lock();
+        tracks.retain(|track_id, _| active_track_ids.contains(track_id));
+        let primary = self.primary_track.load(Ordering::Relaxed);
+        if active_track_ids.contains(&primary) {
+            return;
+        }
+
+        let replacement = tracks
+            .iter()
+            .min_by_key(|(track_id, _)| **track_id)
+            .map(|(&track_id, &pts)| (track_id, pts));
+        self.has_video.store(false, Ordering::Release);
+        if let Some((track_id, pts)) = replacement {
+            self.primary_track.store(track_id, Ordering::Relaxed);
+            self.record_video_pts(pts);
+        } else {
+            self.primary_track.store(u16::MAX, Ordering::Relaxed);
+            self.video_pts_us.store(0, Ordering::Release);
+        }
+    }
+
     /// Records the latest audio `capture_pts_us` written into the audio endpoint, adjusted by
     /// `unplayed_endpoint_us` (derived from `IAudioClient::GetCurrentPadding()`).
     ///
@@ -185,6 +211,12 @@ impl AvSyncClock {
         } else {
             (1.0 + delta).clamp(0.98, 1.02)
         }
+    }
+
+    /// Clears the last audio playout sample while preserving video and cumulative diagnostics.
+    fn clear_audio_playout(&self) {
+        self.has_audio.store(false, Ordering::Release);
+        self.audio_pts_us.store(0, Ordering::Release);
     }
 
     /// Clears both validity flags, both timestamps, and the per-track timestamp table.
@@ -288,6 +320,8 @@ impl SharedAudioQueue {
 struct AudioSharedState {
     /// Pending decoded audio chunks.
     queue: Mutex<SharedAudioQueue>,
+    /// Incremented when a mute transition invalidates pending and currently rendered chunks.
+    flush_generation: AtomicU64,
     /// Human-readable backend label exposed through telemetry.
     backend_name: Mutex<String>,
     /// Whether the render thread is using the virtual headless sink.
@@ -298,7 +332,7 @@ struct AudioSharedState {
     endpoint_channels: AtomicU16,
     /// Linear playback volume percentage clamped to `0..=150` (`100` = unity gain).
     volume_percent: AtomicU8,
-    /// When `true`, output is silenced while the queue keeps being consumed.
+    /// When `true`, output is silenced and incoming or pending audio is discarded.
     muted: AtomicBool,
     /// `f32::to_bits()` of the most recently rendered block's RMS level.
     rms_bits: AtomicU32,
@@ -325,6 +359,8 @@ struct DriftResampler {
     last_pts_us: Option<u64>,
     /// Short crossfade applied after a hard drop: `(source sample, remaining frames)`.
     crossfade_from: Option<([f32; 2], u32)>,
+    /// Last queue flush observed by this render-thread-owned resampler.
+    observed_flush_generation: u64,
 }
 
 impl DriftResampler {
@@ -337,6 +373,7 @@ impl DriftResampler {
             last_out: [0.0, 0.0],
             last_pts_us: None,
             crossfade_from: None,
+            observed_flush_generation: 0,
         }
     }
 
@@ -369,6 +406,16 @@ impl DriftResampler {
         endpoint_padding_frames: Option<u32>,
         out: &mut [[f32; 2]],
     ) {
+        let flush_generation = shared.flush_generation.load(Ordering::Acquire);
+        if self.observed_flush_generation != flush_generation {
+            self.observed_flush_generation = flush_generation;
+            self.current = None;
+            self.frac_idx = 0.0;
+            self.prev_sample = [0.0; 2];
+            self.last_out = [0.0; 2];
+            self.last_pts_us = None;
+            self.crossfade_from = None;
+        }
         if out.is_empty() || dst_rate_hz == 0 {
             return;
         }
@@ -537,7 +584,10 @@ impl DriftResampler {
             sum_sq += f64::from(l * l + r * r) * 0.5;
         }
 
-        if had_underrun && shared.packets_received.load(Ordering::Relaxed) > 0 {
+        if had_underrun
+            && !shared.muted.load(Ordering::Relaxed)
+            && shared.packets_received.load(Ordering::Relaxed) > 0
+        {
             clock.inc_underrun();
         }
 
@@ -548,6 +598,7 @@ impl DriftResampler {
             .store(self.current_queued_us(shared), Ordering::Relaxed);
 
         if real_frames_rendered > 0
+            && self.observed_flush_generation == shared.flush_generation.load(Ordering::Acquire)
             && let Some(end_pts_us) = self.last_pts_us
         {
             let total_unplayed_frames = match endpoint_padding_frames {
@@ -598,6 +649,7 @@ impl AudioPlayer {
     fn spawn_with_mode(clock: Arc<AvSyncClock>, force_headless: bool) -> Self {
         let shared = Arc::new(AudioSharedState {
             queue: Mutex::new(SharedAudioQueue::new()),
+            flush_generation: AtomicU64::new(0),
             backend_name: Mutex::new("initializing".into()),
             is_headless: AtomicBool::new(force_headless || !cfg!(windows)),
             endpoint_rate: AtomicU32::new(48_000),
@@ -670,6 +722,11 @@ impl AudioPlayer {
         };
         let dur_us = chunk.duration_us();
         let mut q = self.shared.queue.lock();
+        // Check while holding the queue lock so a concurrent mute either clears this packet or
+        // makes the muted check fail before it can become stale pending audio.
+        if self.shared.muted.load(Ordering::Relaxed) {
+            return;
+        }
         // Cap unbounded memory growth if audio thread is stalled (>250ms)
         while q.total_queued_us > 250_000 && !q.chunks.is_empty() {
             if let Some(dropped) = q.chunks.pop_front() {
@@ -699,14 +756,31 @@ impl AudioPlayer {
         self.shared.volume_percent.load(Ordering::Relaxed)
     }
 
-    /// Mutes or unmutes output without stopping consumption of the audio queue.
+    /// Invalidates pending audio and asks the render thread to discard its current chunk.
+    fn clear_pending(&self) {
+        let mut queue = self.shared.queue.lock();
+        self.shared.flush_generation.fetch_add(1, Ordering::AcqRel);
+        queue.chunks.clear();
+        queue.total_queued_us = 0;
+        drop(queue);
+        self.shared.queued_us_atomic.store(0, Ordering::Relaxed);
+        self.clock.clear_audio_playout();
+    }
+
+    /// Mutes or unmutes output. Entering mute discards both pending and partially rendered audio.
     pub fn set_muted(&self, muted: bool) {
-        self.shared.muted.store(muted, Ordering::Relaxed);
+        let previous = self.shared.muted.swap(muted, Ordering::AcqRel);
+        if muted && !previous {
+            self.clear_pending();
+        }
     }
 
     /// Toggles mute and returns the new muted state.
     pub fn toggle_mute(&self) -> bool {
-        let prev = self.shared.muted.fetch_xor(true, Ordering::Relaxed);
+        let prev = self.shared.muted.fetch_xor(true, Ordering::AcqRel);
+        if !prev {
+            self.clear_pending();
+        }
         !prev
     }
 
@@ -1191,6 +1265,58 @@ mod tests {
         clock.record_audio_playout(1_015_500, 15_000);
         assert!(clock.av_skew_ms().abs() <= 1.0);
         assert_eq!(clock.adaptive_resample_ratio(), 1.0);
+    }
+
+    #[test]
+    fn av_sync_clock_promotes_another_track_when_primary_is_removed() {
+        let clock = AvSyncClock::new();
+        clock.record_track_video_pts(1, 1_000_000);
+        clock.record_track_video_pts(2, 1_100_000);
+        clock.retain_video_tracks(&[2]);
+        assert_eq!(clock.video_pts_us(), Some(1_100_000));
+
+        clock.record_track_video_pts(2, 1_200_000);
+        assert_eq!(clock.video_pts_us(), Some(1_200_000));
+        clock.retain_video_tracks(&[]);
+        assert_eq!(clock.video_pts_us(), None);
+        clock.record_track_video_pts(3, 2_000_000);
+        assert_eq!(clock.video_pts_us(), Some(2_000_000));
+    }
+
+    #[test]
+    fn audio_mute_flushes_pending_and_current_chunks_without_real_endpoint() {
+        let clock = AvSyncClock::new();
+        let mut player = AudioPlayer::spawn_headless(clock);
+        player.stop();
+
+        let old = make_48khz_sine_packet(1, 60_000_000, 440.0, 0.5);
+        let old_frames = decode_pcm_i16_to_stereo(&old.payload, old.channels);
+        player.push_packet(old);
+        assert_eq!(player.shared.queue.lock().chunks.len(), 1);
+        player.set_muted(true);
+        assert!(player.shared.queue.lock().chunks.is_empty());
+        assert_eq!(player.shared.queued_us_atomic.load(Ordering::Relaxed), 0);
+
+        let mut resampler = DriftResampler::new();
+        resampler.current = Some(QueuedChunk {
+            sample_rate_hz: 48_000,
+            start_pts_us: 60_000_000,
+            frames: old_frames,
+        });
+        resampler.last_pts_us = Some(60_000_000);
+        let mut out = [[0.0; 2]; 16];
+        resampler.render_stereo(&player.shared, &player.clock, 48_000, None, &mut out);
+        assert!(resampler.current.is_none());
+        assert_eq!(resampler.last_pts_us, None);
+        assert_eq!(player.clock.underruns(), 0);
+
+        player.push_packet(make_48khz_sine_packet(2, 5_000, 440.0, 0.5));
+        assert!(player.shared.queue.lock().chunks.is_empty());
+        player.set_muted(false);
+        player.push_packet(make_48khz_sine_packet(3, 60_100_000, 440.0, 0.5));
+        let queue = player.shared.queue.lock();
+        assert_eq!(queue.chunks.len(), 1);
+        assert_eq!(queue.chunks[0].start_pts_us, 60_100_000);
     }
 
     fn verify_plus_35ms_skew_convergence(mut player: AudioPlayer, label: &str) {

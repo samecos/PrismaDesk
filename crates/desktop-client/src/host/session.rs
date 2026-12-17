@@ -12,6 +12,8 @@
 //! authenticated session may capture physical displays (see `claim_display_ownership`); this loop
 //! is wire-compatible with `crates/host-win/src/session_runner.rs`.
 
+mod audio_clock;
+
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -35,6 +37,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, info, warn};
 
+use self::audio_clock::AudioPtsRebaser;
 use super::backend::{ClientCaps, HostBackend, TrackProfile};
 use super::{HostEvent, HostSettings};
 
@@ -1542,8 +1545,9 @@ async fn sync_tracks(
 /// `init_tx` before serving commands. While streaming it wakes once per capture period (set by
 /// `SetStreaming`, clamped to `15..=360` fps), captures each track, packetizes frames into
 /// FEC-protected shards stamped with the shared monotonic `capture_pts_us` clock, records the
-/// shards in the retransmit cache, drains up to 16 audio packets (stamping zero PTS from the same
-/// clock), and polls host clipboard changes to emit `ClipboardOffer` plus `Clipboard`. While not
+/// shards in the retransmit cache, drains up to 16 audio packets (rebasing every capturer
+/// generation onto the same clock), and polls host clipboard changes to emit `ClipboardOffer` plus
+/// `Clipboard`. While not
 /// streaming it wakes every 200 ms to process commands. Multiple tracks are polled with a
 /// zero timeout so an idle monitor cannot stall the others.
 ///
@@ -1582,6 +1586,7 @@ fn media_loop(
 
     let packetizer = FecVideoPacketizer::new(settings.fec_overhead_percent);
     let session_epoch = Instant::now();
+    let mut audio_pts = AudioPtsRebaser::default();
     let mut streaming = false;
     let mut epoch = 0;
     let mut tracks: Vec<(u16, u32)> = Vec::new();
@@ -1686,6 +1691,7 @@ fn media_loop(
                 sample_rate_hz,
                 channels,
             }) => {
+                audio_pts.restart();
                 if let Err(err) = backend.configure_audio(enabled, codec, sample_rate_hz, channels)
                 {
                     warn!("configure_audio failed: {err}");
@@ -1774,9 +1780,8 @@ fn media_loop(
                 let Some(mut pkt) = backend.poll_audio() else {
                     break;
                 };
-                if pkt.capture_pts_us == 0 {
-                    pkt.capture_pts_us = session_epoch.elapsed().as_micros() as u64;
-                }
+                let session_pts_us = session_epoch.elapsed().as_micros() as u64;
+                pkt.capture_pts_us = audio_pts.stamp(pkt.capture_pts_us, session_pts_us);
                 let _ = audio_tx.send((epoch, pkt));
             }
 

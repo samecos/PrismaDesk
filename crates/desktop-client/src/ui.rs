@@ -2129,6 +2129,10 @@ impl DesktopApp {
 
             let live_track_ids = viewer.remote.tracks.track_ids();
             viewer
+                .audio_player
+                .clock()
+                .retain_video_tracks(&live_track_ids);
+            viewer
                 .track_textures
                 .retain(|track_id, _| live_track_ids.contains(track_id));
             viewer
@@ -3367,6 +3371,8 @@ impl DesktopApp {
                     .audio_packets_dropped
                     .load(Ordering::Relaxed);
                 let aud_telem = viewer.audio_player.telemetry();
+                let audio_pts_us = viewer.audio_player.clock().audio_pts_us();
+                let video_pts_us = viewer.audio_player.clock().video_pts_us();
                 let audio_label = if viewer.audio_enabled {
                     if audio_pkts > 0 {
                         format!(
@@ -3382,13 +3388,17 @@ impl DesktopApp {
                 if ui
                     .selectable_label(viewer.audio_enabled, audio_label)
                     .on_hover_text(format!(
-                        "音频输出后端：{} | 已收 {} 包，队列 {:.1}ms，A/V 同步偏差 {:+.1}ms，自适应重采样 {:.4}x，溢出丢弃 {} 包",
+                        "音频输出后端：{} | 已收 {} 包，队列 {:.1}ms，A/V 同步偏差 {:+.1}ms，自适应重采样 {:.4}x，网络丢弃 {} 包，渲染抛包 {}，欠载 {}，音频 PTS {:?}us，主轨视频 PTS {:?}us",
                         aud_telem.backend,
                         audio_pkts,
                         aud_telem.queued_ms,
                         aud_telem.av_skew_ms,
                         aud_telem.resample_ratio,
-                        audio_dropped
+                        audio_dropped,
+                        aud_telem.hard_drops,
+                        aud_telem.underruns,
+                        audio_pts_us,
+                        video_pts_us
                     ))
                     .clicked()
                 {
