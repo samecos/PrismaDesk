@@ -13,9 +13,8 @@
 use bytes::Bytes;
 use prismadesk_proto::{
     AudioCodec, AudioPacket, Chroma420Caps, ChromaFormat, ClipboardFormatKind, ClipboardPayload,
-    ColorBitDepth,
-    CursorFastUpdate, DisplayMappingReport, DisplayTopology, EncodeQualityMode, HostPowerCommand,
-    InputEvent, VideoCodec, VirtualDisplayCommand,
+    ColorBitDepth, CursorFastUpdate, DisplayMappingReport, DisplayTopology, EncodeQualityMode,
+    HostPowerCommand, InputEvent, VideoCodec, VirtualDisplayCommand,
 };
 
 /// Decoder capabilities the connecting side advertises.
@@ -80,6 +79,56 @@ pub struct TrackProfile {
     /// Whether the encoder emits periodic intra-refresh updates instead of relying only on full
     /// keyframes.
     pub intra_refresh: bool,
+}
+
+/// Capture/encode failure with an explicit non-attempt backoff variant.
+///
+/// RetryDeferred means no capture target was touched; it never consumes the failure budget.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VideoCaptureError {
+    RetryDeferred(String),
+    Failed(String),
+}
+
+impl VideoCaptureError {
+    pub fn message(&self) -> &str {
+        match self {
+            Self::RetryDeferred(message) | Self::Failed(message) => message,
+        }
+    }
+
+    pub fn into_message(self) -> String {
+        match self {
+            Self::RetryDeferred(message) | Self::Failed(message) => message,
+        }
+    }
+
+    pub fn is_retry_deferred(&self) -> bool {
+        matches!(self, Self::RetryDeferred(_))
+    }
+}
+
+impl From<String> for VideoCaptureError {
+    fn from(message: String) -> Self {
+        Self::Failed(message)
+    }
+}
+
+impl From<&str> for VideoCaptureError {
+    fn from(message: &str) -> Self {
+        Self::Failed(message.to_string())
+    }
+}
+
+impl std::fmt::Display for VideoCaptureError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.message())
+    }
+}
+
+/// Returns the first frame id a replacement encoder must use on the same wire track.
+pub(crate) fn replacement_next_frame_id(previous_last_frame_id: Option<u32>) -> u32 {
+    previous_last_frame_id.map_or(1, |last| last.wrapping_add(1))
 }
 
 /// One encoded frame of one display. Dual-NV12 produces two of these (substream 0 and 1).
@@ -284,17 +333,20 @@ pub trait HostBackend: Send {
     ///
     /// Waits up to `timeout_ms` for a new frame; an empty result means the screen did not change
     /// within that timeout. Implementations may ignore the timeout and poll without blocking
-    /// (macOS does, because capture is callback-driven).
+    /// (macOS does, because capture is callback-driven). A pending keyframe request on a static
+    /// screen is answered by re-encoding the last captured frame with a forced keyframe; if no
+    /// frame has ever been captured the request stays pending and the call returns an empty
+    /// result without an error.
     ///
     /// # Errors
     ///
-    /// Returns a backend-specific error message when capture or encode fails; repeated failures
-    /// eventually end the session in `host::session`.
+    /// Returns a typed error when capture or encode fails. RetryDeferred is not an attempt and
+    /// never consumes the failure budget; repeated real failures eventually isolate the track.
     fn capture_and_encode(
         &mut self,
         display_id: u32,
         timeout_ms: u32,
-    ) -> Result<Vec<EncodedFrame>, String>;
+    ) -> Result<Vec<EncodedFrame>, VideoCaptureError>;
 
     /// Takes the profile that must be re-announced via `ConfigureVideoTrack` after the encoder
     /// fell back to a different codec/chroma on its first frame.
@@ -578,5 +630,30 @@ mod tests {
             lifecycle.poll_terminal_error().as_deref(),
             Some(expected.as_str())
         );
+    }
+    #[test]
+    fn replacement_fake_encoder_continues_after_last_successful_output() {
+        struct FakeEncoder {
+            next: u32,
+        }
+        impl FakeEncoder {
+            fn emit(&mut self) -> u32 {
+                let emitted = self.next;
+                self.next = self.next.wrapping_add(1);
+                emitted
+            }
+        }
+
+        let mut original = FakeEncoder {
+            next: replacement_next_frame_id(None),
+        };
+        assert_eq!(original.emit(), 1);
+        let last = original.emit();
+        assert_eq!(last, 2);
+        let mut replacement = FakeEncoder {
+            next: replacement_next_frame_id(Some(last)),
+        };
+        assert_eq!(replacement.emit(), 3);
+        assert_eq!(replacement_next_frame_id(Some(u32::MAX)), 0);
     }
 }

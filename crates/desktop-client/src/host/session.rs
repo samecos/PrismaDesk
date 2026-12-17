@@ -38,6 +38,8 @@ use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, info, warn};
 
 use self::audio_clock::AudioPtsRebaser;
+#[cfg(test)]
+use super::backend::VideoCaptureError;
 use super::backend::{ClientCaps, HostBackend, TrackProfile};
 #[cfg(windows)]
 use super::win::TERMINAL_VIDEO_ENCODE_PREFIX;
@@ -82,12 +84,16 @@ const RELIABLE_DELIVERY_POLL_INTERVAL: Duration = Duration::from_millis(20);
 const RETRANSMIT_CACHE_ENTRIES: usize = 2048;
 /// Consecutive capture / encode failures before one track is quarantined.
 const MAX_MEDIA_FAILURES: u32 = 60;
+/// Maximum total time an all-track rejection may wait for physical hotplug confirmation.
+const ALL_TRACK_FAILURE_TOPOLOGY_DEFER_LIMIT: Duration = Duration::from_secs(3);
+const TRACK_CONTROL_SEND_FAILURE_PREFIX: &str = "reliable track configuration send failed: ";
+/// Attempts to admit one critical control message into the full reliable queue before the
+/// session ends; the delay lets inbound acknowledgements free capacity between attempts.
+const CRITICAL_CONTROL_ADMISSION_ATTEMPTS: u32 = 10;
+const CRITICAL_CONTROL_RETRY_INTERVAL: Duration = Duration::from_millis(100);
 /// Bound each host video queue by frame count, payload bytes and local queueing age.
-const HOST_VIDEO_QUEUE_LIMITS: media_flow::QueueLimits = media_flow::QueueLimits {
-    max_frames: 4,
-    max_bytes: 64 * 1024 * 1024,
-    max_age: Duration::from_millis(100),
-};
+/// The definition lives in `media_flow` so the ten-minute simulation uses the same limits.
+const HOST_VIDEO_QUEUE_LIMITS: media_flow::QueueLimits = media_flow::HOST_VIDEO_QUEUE_LIMITS;
 /// Audio is loss-tolerant; reliable control remains on its own unbounded FIFO.
 const AUDIO_QUEUE_CAPACITY: usize = 32;
 const CURSOR_QUEUE_CAPACITY: usize = 2;
@@ -496,7 +502,31 @@ struct TrackFailure {
     display_id: u32,
     /// Per-track profile generation active when the capture started.
     profile_generation: u64,
+    /// Unique lifetime of this exact configuration.
+    track_token: u64,
     error: String,
+}
+
+/// Complete identity of one track configuration, carried by reliable control and media.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TrackFence {
+    epoch: u64,
+    track_id: u16,
+    display_id: u32,
+    profile_generation: u64,
+    track_token: u64,
+}
+
+impl TrackFailure {
+    fn fence(&self) -> TrackFence {
+        TrackFence {
+            epoch: self.epoch,
+            track_id: self.track_id,
+            display_id: self.display_id,
+            profile_generation: self.profile_generation,
+            track_token: self.track_token,
+        }
+    }
 }
 
 /// Aggregated failures recorded when the media thread has no active track left.
@@ -533,12 +563,37 @@ struct MediaGateState {
     profile_generations: BTreeMap<u16, u64>,
     /// Active track lifetime token per track; removed when a track is closed or invalidated.
     active_tracks: BTreeMap<u16, u64>,
+    /// Tracks whose exact ConfigureVideoTrack entered the reliable transport successfully.
+    ready_tracks: BTreeMap<u16, TrackFence>,
+    /// Terminal failures registered before their backend close completes.
+    pending_terminal_tracks: Vec<TrackFailure>,
+    /// Budget failures registered before their backend close completes.
+    pending_quarantined_tracks: Vec<TrackFailure>,
     /// Per-track retransmit caches so closing one track drops only that track's cached shards.
     caches: BTreeMap<u16, OutboundShardRetransmitCache>,
     terminal_tracks: Vec<TrackFailure>,
     quarantined_tracks: Vec<TrackFailure>,
     all_tracks_failed: Option<AllTracksFailed>,
+    /// Track ids whose single session-scoped `RemoveVideoTrack` announcement was already queued.
+    /// Track ids are never reused, so the set only grows and covers every sender.
+    announced_removals: BTreeSet<u16>,
 }
+
+/// Test-only observation of one completed media-loop poll for acceptance measurements.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy)]
+struct TrackPollObservation {
+    track_id: u16,
+    planned_at: Instant,
+    started_at: Instant,
+    result: media_flow::CaptureResult,
+    health: media_flow::TrackHealthSnapshot,
+    quarantined_now: Option<media_flow::TrackQuarantineReason>,
+}
+
+/// Test-only shared buffer receiving media-loop poll observations.
+#[cfg(test)]
+type TrackProbe = Arc<Mutex<Vec<TrackPollObservation>>>;
 
 /// Central fence between the control loop, media thread and egress task.
 ///
@@ -548,6 +603,15 @@ struct MediaGateState {
 struct MediaGate {
     state: Mutex<MediaGateState>,
     video_queue: Mutex<Option<media_flow::AsyncVideoQueueInvalidator<QueuedVideoBatch>>>,
+    /// Number of failed critical control admission attempts; test-only observable signal.
+    #[cfg(test)]
+    critical_admission_failures: std::sync::atomic::AtomicUsize,
+    /// Wakes tests waiting for the first failed critical control admission attempt.
+    #[cfg(test)]
+    critical_admission_failure_notify: tokio::sync::Notify,
+    /// Per-poll observations for acceptance tests; `None` outside tests.
+    #[cfg(test)]
+    track_probe: Mutex<Option<TrackProbe>>,
 }
 
 impl MediaGate {
@@ -558,12 +622,22 @@ impl MediaGate {
                 next_track_token: 0,
                 profile_generations: BTreeMap::new(),
                 active_tracks: BTreeMap::new(),
+                ready_tracks: BTreeMap::new(),
+                pending_terminal_tracks: Vec::new(),
+                pending_quarantined_tracks: Vec::new(),
                 caches: BTreeMap::new(),
                 terminal_tracks: Vec::new(),
                 quarantined_tracks: Vec::new(),
                 all_tracks_failed: None,
+                announced_removals: BTreeSet::new(),
             }),
             video_queue: Mutex::new(None),
+            #[cfg(test)]
+            critical_admission_failures: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            critical_admission_failure_notify: tokio::sync::Notify::new(),
+            #[cfg(test)]
+            track_probe: Mutex::new(None),
         }
     }
 
@@ -575,6 +649,55 @@ impl MediaGate {
         gate
     }
 
+    /// Claims the single session-scoped `RemoveVideoTrack` announcement for `track_id`.
+    ///
+    /// The check-and-insert shares the mutex guarding track lifetimes, so the media thread and
+    /// the control loop can never both announce removal of the same track.
+    fn mark_track_removal_announced(&self, track_id: u16) -> bool {
+        self.state.lock().announced_removals.insert(track_id)
+    }
+
+    /// Installs the test-only poll observation probe.
+    #[cfg(test)]
+    fn set_track_probe(&self, probe: TrackProbe) {
+        *self.track_probe.lock() = Some(probe);
+    }
+
+    /// Records one completed media-loop poll for tests; omitted from production builds.
+    #[cfg(test)]
+    fn record_track_poll(&self, observation: TrackPollObservation) {
+        if let Some(probe) = self.track_probe.lock().as_ref() {
+            probe.lock().push(observation);
+        }
+    }
+
+    /// Records a failed critical control admission attempt; only tests observe this signal.
+    fn note_critical_admission_failure(&self) {
+        #[cfg(not(test))]
+        let _ = self;
+        #[cfg(test)]
+        {
+            self.critical_admission_failures
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.critical_admission_failure_notify.notify_one();
+        }
+    }
+
+    /// Waits until at least one critical control admission attempt has failed.
+    #[cfg(test)]
+    async fn wait_for_critical_admission_failure(&self) {
+        loop {
+            if self
+                .critical_admission_failures
+                .load(std::sync::atomic::Ordering::SeqCst)
+                > 0
+            {
+                return;
+            }
+            self.critical_admission_failure_notify.notified().await;
+        }
+    }
+
     fn current(&self) -> u64 {
         self.state.lock().epoch
     }
@@ -583,9 +706,20 @@ impl MediaGate {
         let mut state = self.state.lock();
         state.epoch = state.epoch.saturating_add(1);
         state.caches.clear();
+        state.ready_tracks.clear();
+    }
+
+    /// Advances the epoch and drains already committed terminal states in one critical section.
+    fn invalidate_and_take_terminal(&self) -> Vec<TrackFailure> {
+        let mut state = self.state.lock();
+        state.epoch = state.epoch.saturating_add(1);
+        state.caches.clear();
+        state.ready_tracks.clear();
+        std::mem::take(&mut state.terminal_tracks)
     }
 
     /// Registers a lifetime token for `track_id`, returning its existing active token if present.
+    #[cfg(test)]
     fn ensure_track(&self, track_id: u16) -> u64 {
         let mut state = self.state.lock();
         if let Some(token) = state.active_tracks.get(&track_id).copied() {
@@ -602,9 +736,26 @@ impl MediaGate {
         self.state.lock().active_tracks.get(&track_id).copied()
     }
 
-    fn track_is_current(&self, epoch: u64, track_id: u16, track_token: u64) -> bool {
+    fn fence_matches_state(state: &MediaGateState, fence: &TrackFence) -> bool {
+        state.epoch == fence.epoch
+            && state.profile_generations.get(&fence.track_id).copied()
+                == Some(fence.profile_generation)
+            && state.active_tracks.get(&fence.track_id) == Some(&fence.track_token)
+    }
+
+    fn track_is_ready(&self, fence: TrackFence) -> bool {
         let state = self.state.lock();
-        state.epoch == epoch && state.active_tracks.get(&track_id) == Some(&track_token)
+        Self::fence_matches_state(&state, &fence)
+            && state.ready_tracks.get(&fence.track_id) == Some(&fence)
+    }
+
+    fn track_control_sent(&self, fence: TrackFence) -> bool {
+        let mut state = self.state.lock();
+        if !Self::fence_matches_state(&state, &fence) {
+            return false;
+        }
+        state.ready_tracks.insert(fence.track_id, fence);
+        true
     }
 
     /// Invalidates one closed track: its lifetime token, retransmit cache and queued frames.
@@ -614,6 +765,7 @@ impl MediaGate {
         {
             let mut state = self.state.lock();
             state.active_tracks.remove(&track_id);
+            state.ready_tracks.remove(&track_id);
             state.caches.remove(&track_id);
         }
         if let Some(queue) = self.video_queue.lock().as_ref() {
@@ -622,16 +774,29 @@ impl MediaGate {
     }
 
     fn failure_matches_state(state: &MediaGateState, failure: &TrackFailure) -> bool {
-        failure.epoch == state.epoch
-            && state
-                .profile_generations
-                .get(&failure.track_id)
-                .copied()
-                == Some(failure.profile_generation)
-            && state.active_tracks.contains_key(&failure.track_id)
+        Self::fence_matches_state(state, &failure.fence())
     }
 
-    /// Records a terminal failure only while it matches the current epoch, generation and track.
+    /// Revokes only the exact failed lifetime; a newer token under the same id is untouched.
+    fn revoke_failure_locked(state: &mut MediaGateState, failure: &TrackFailure) -> bool {
+        if !Self::failure_matches_state(state, failure) {
+            return false;
+        }
+        state.active_tracks.remove(&failure.track_id);
+        state.ready_tracks.remove(&failure.track_id);
+        state.caches.remove(&failure.track_id);
+        true
+    }
+
+    fn invalidate_failed_track(&self, failure: &TrackFailure) -> bool {
+        let revoked = Self::revoke_failure_locked(&mut self.state.lock(), failure);
+        if revoked && let Some(queue) = self.video_queue.lock().as_ref() {
+            queue.invalidate_track(failure.track_id);
+        }
+        revoked
+    }
+
+    /// Records a control-side terminal failure whose backend call has already completed.
     fn record_terminal_track(&self, failure: TrackFailure) -> bool {
         let mut state = self.state.lock();
         if !Self::failure_matches_state(&state, &failure) {
@@ -641,13 +806,46 @@ impl MediaGate {
         true
     }
 
-    fn take_terminal_tracks(&self) -> Vec<TrackFailure> {
-        let mut state = self.state.lock();
-        std::mem::take(&mut state.terminal_tracks)
+    /// Records an explicit missing-token violation even though no active lifetime can match it.
+    fn record_detached_terminal_track(&self, failure: TrackFailure) {
+        self.state.lock().terminal_tracks.push(failure);
     }
 
-    /// Records a track isolated by the consecutive-failure budget so the control layer stops
-    /// tracking it; unlike a terminal failure the display stays retryable on reconfiguration.
+    /// Registers a media failure before close; control cannot consume it until commit.
+    fn register_terminal_track(&self, failure: TrackFailure) -> bool {
+        let mut state = self.state.lock();
+        if !Self::failure_matches_state(&state, &failure) {
+            return false;
+        }
+        state.pending_terminal_tracks.push(failure);
+        true
+    }
+
+    /// Commits the terminal state after close and conditionally revokes the same full fence.
+    fn commit_terminal_track(&self, failure: TrackFailure) -> bool {
+        let mut state = self.state.lock();
+        let Some(index) = state
+            .pending_terminal_tracks
+            .iter()
+            .position(|pending| *pending == failure)
+        else {
+            return false;
+        };
+        state.pending_terminal_tracks.remove(index);
+        let revoked = Self::revoke_failure_locked(&mut state, &failure);
+        state.terminal_tracks.push(failure.clone());
+        drop(state);
+        if revoked && let Some(queue) = self.video_queue.lock().as_ref() {
+            queue.invalidate_track(failure.track_id);
+        }
+        true
+    }
+
+    fn take_terminal_tracks(&self) -> Vec<TrackFailure> {
+        std::mem::take(&mut self.state.lock().terminal_tracks)
+    }
+
+    #[cfg(test)]
     fn record_quarantined_track(&self, failure: TrackFailure) -> bool {
         let mut state = self.state.lock();
         if !Self::failure_matches_state(&state, &failure) {
@@ -657,9 +855,59 @@ impl MediaGate {
         true
     }
 
-    fn take_quarantined_tracks(&self) -> Vec<TrackFailure> {
+    fn register_quarantined_track(&self, failure: TrackFailure) -> bool {
         let mut state = self.state.lock();
-        std::mem::take(&mut state.quarantined_tracks)
+        if !Self::failure_matches_state(&state, &failure) {
+            return false;
+        }
+        state.pending_quarantined_tracks.push(failure);
+        true
+    }
+
+    fn commit_quarantined_track(&self, failure: TrackFailure) -> bool {
+        let mut state = self.state.lock();
+        let Some(index) = state
+            .pending_quarantined_tracks
+            .iter()
+            .position(|pending| *pending == failure)
+        else {
+            return false;
+        };
+        state.pending_quarantined_tracks.remove(index);
+        let revoked = Self::revoke_failure_locked(&mut state, &failure);
+        state.quarantined_tracks.push(failure.clone());
+        drop(state);
+        if revoked && let Some(queue) = self.video_queue.lock().as_ref() {
+            queue.invalidate_track(failure.track_id);
+        }
+        true
+    }
+
+    /// A failed reliable Configure terminates this exact track lifetime instead of releasing media.
+    fn track_control_failed(&self, fence: TrackFence, error: String) -> bool {
+        let failure = TrackFailure {
+            epoch: fence.epoch,
+            track_id: fence.track_id,
+            display_id: fence.display_id,
+            profile_generation: fence.profile_generation,
+            track_token: fence.track_token,
+            error: format!("{TRACK_CONTROL_SEND_FAILURE_PREFIX}{error}"),
+        };
+        let mut state = self.state.lock();
+        if !Self::failure_matches_state(&state, &failure) {
+            return false;
+        }
+        Self::revoke_failure_locked(&mut state, &failure);
+        state.quarantined_tracks.push(failure.clone());
+        drop(state);
+        if let Some(queue) = self.video_queue.lock().as_ref() {
+            queue.invalidate_track(failure.track_id);
+        }
+        true
+    }
+
+    fn take_quarantined_tracks(&self) -> Vec<TrackFailure> {
+        std::mem::take(&mut self.state.lock().quarantined_tracks)
     }
 
     /// Records the all-tracks-failed summary with the epoch and generations that produced it.
@@ -670,10 +918,7 @@ impl MediaGate {
         }
         let current = failures.iter().all(|failure| {
             failure.epoch == epoch
-                && state
-                    .profile_generations
-                    .get(&failure.track_id)
-                    .copied()
+                && state.profile_generations.get(&failure.track_id).copied()
                     == Some(failure.profile_generation)
         });
         if !current {
@@ -692,7 +937,7 @@ impl MediaGate {
         self.state.lock().all_tracks_failed.is_some()
     }
 
-    /// Starts one control-driven configuration attempt and returns its generation.
+    /// Starts a configuration with both a new generation and a new independent lifetime token.
     fn begin_track_profile(&self, track_id: u16) -> u64 {
         let mut state = self.state.lock();
         let generation = state
@@ -702,26 +947,125 @@ impl MediaGate {
             .unwrap_or(0)
             .saturating_add(1);
         state.profile_generations.insert(track_id, generation);
+        state.next_track_token = state.next_track_token.saturating_add(1);
+        let token = state.next_track_token;
+        let replaced = state.active_tracks.insert(track_id, token).is_some();
+        state.ready_tracks.remove(&track_id);
+        state.caches.remove(&track_id);
+        drop(state);
+        if replaced && let Some(queue) = self.video_queue.lock().as_ref() {
+            queue.invalidate_track(track_id);
+        }
         generation
     }
 
-    /// Compare-and-advance: publishes a media-thread fallback only while the shared generation
-    /// and media epoch still match the capture that produced it.
+    /// Publishes fallback generation and Configure notification under one ordering lock.
+    fn advance_track_profile_and_send<S: ControlSend>(
+        &self,
+        capture: TrackFence,
+        message: ControlMessage,
+        ctl_tx: &S,
+    ) -> Option<TrackFence> {
+        let mut state = self.state.lock();
+        if !Self::fence_matches_state(&state, &capture) {
+            return None;
+        }
+        let next = capture.profile_generation.saturating_add(1);
+        state.profile_generations.insert(capture.track_id, next);
+        state.next_track_token = state.next_track_token.saturating_add(1);
+        let fence = TrackFence {
+            profile_generation: next,
+            track_token: state.next_track_token,
+            ..capture
+        };
+        state
+            .active_tracks
+            .insert(capture.track_id, fence.track_token);
+        state.ready_tracks.remove(&capture.track_id);
+        state.caches.remove(&capture.track_id);
+        if ctl_tx.send_track_control(message, fence).is_err() {
+            return None;
+        }
+        drop(state);
+        if ctl_tx.track_control_is_synchronous() {
+            self.track_control_sent(fence);
+        }
+        if let Some(queue) = self.video_queue.lock().as_ref() {
+            queue.invalidate_track(capture.track_id);
+        }
+        Some(fence)
+    }
+
+    /// Queues a normal Configure only if its exact lifetime is still current.
+    fn send_track_configuration<S: ControlSend>(
+        &self,
+        fence: TrackFence,
+        message: ControlMessage,
+        ctl_tx: &S,
+    ) -> bool {
+        let state = self.state.lock();
+        if !Self::fence_matches_state(&state, &fence) {
+            return false;
+        }
+        if ctl_tx.send_track_control(message, fence).is_err() {
+            return false;
+        }
+        drop(state);
+        if ctl_tx.track_control_is_synchronous() {
+            self.track_control_sent(fence);
+        }
+        true
+    }
+
+    /// Serializes an explicit Remove with fallback publication and closes only this track id.
+    fn invalidate_track_and_send<S: ControlSend>(&self, track_id: u16, ctl_tx: &S) {
+        {
+            let mut state = self.state.lock();
+            state.active_tracks.remove(&track_id);
+            state.ready_tracks.remove(&track_id);
+            state.caches.remove(&track_id);
+            if state.announced_removals.insert(track_id) {
+                let _ = ctl_tx.send(ControlMessage::RemoveVideoTrack { track_id });
+            }
+        }
+        if let Some(queue) = self.video_queue.lock().as_ref() {
+            queue.invalidate_track(track_id);
+        }
+    }
+
+    #[cfg(test)]
     fn advance_track_profile_if_current(
         &self,
         track_id: u16,
         capture_generation: u64,
         capture_epoch: u64,
-    ) -> Option<u64> {
-        let mut state = self.state.lock();
-        if state.epoch != capture_epoch
-            || state.profile_generations.get(&track_id).copied() != Some(capture_generation)
-        {
-            return None;
-        }
-        let next = capture_generation.saturating_add(1);
-        state.profile_generations.insert(track_id, next);
-        Some(next)
+    ) -> Option<TrackFence> {
+        let token = self.track_token(track_id)?;
+        let display_id = 0;
+        let (tx, _rx) = mpsc::unbounded_channel();
+        self.advance_track_profile_and_send(
+            TrackFence {
+                epoch: capture_epoch,
+                track_id,
+                display_id,
+                profile_generation: capture_generation,
+                track_token: token,
+            },
+            ControlMessage::ConfigureVideoTrack(VideoTrackConfig {
+                track_id,
+                target_id: 0,
+                codec: prismadesk_proto::VideoCodec::H264,
+                chroma: prismadesk_proto::ChromaFormat::Yuv420,
+                bit_depth: prismadesk_proto::ColorBitDepth::Bit8Sdr,
+                quality_mode: EncodeQualityMode::AdaptiveWan,
+                width: 16,
+                height: 16,
+                target_fps: 15,
+                max_bitrate_kbps: 1_000,
+                intra_refresh: false,
+            }),
+            &tx,
+        )
     }
 
     fn track_profile_is_current(&self, track_id: u16, generation: u64) -> bool {
@@ -742,7 +1086,13 @@ impl MediaGate {
     ) -> bool {
         // Check under the state lock so late FEC cannot repopulate a closed track's cache.
         let mut state = self.state.lock();
-        if state.epoch != epoch || state.active_tracks.get(&track_id) != Some(&track_token) {
+        if state.epoch != epoch
+            || state.active_tracks.get(&track_id) != Some(&track_token)
+            || !state
+                .ready_tracks
+                .get(&track_id)
+                .is_some_and(|fence| fence.epoch == epoch && fence.track_token == track_token)
+        {
             return false;
         }
         let cache = state
@@ -804,7 +1154,16 @@ impl MediaGate {
         track_token: u64,
         send: impl Future<Output = T>,
     ) -> Option<T> {
-        if !self.track_is_current(epoch, track_id, track_token) {
+        let ready = {
+            let state = self.state.lock();
+            state.epoch == epoch
+                && state.active_tracks.get(&track_id) == Some(&track_token)
+                && state
+                    .ready_tracks
+                    .get(&track_id)
+                    .is_some_and(|fence| fence.epoch == epoch && fence.track_token == track_token)
+        };
+        if !ready {
             return None;
         }
         Some(send.await)
@@ -815,6 +1174,15 @@ impl MediaGate {
 /// ordered control/flush FIFO.
 trait ControlSend {
     fn send(&self, message: ControlMessage) -> Result<(), ()>;
+
+    fn send_track_control(&self, message: ControlMessage, _fence: TrackFence) -> Result<(), ()> {
+        self.send(message)
+    }
+
+    /// Raw test channels complete synchronously; production completes in the egress task.
+    fn track_control_is_synchronous(&self) -> bool {
+        true
+    }
 }
 
 impl ControlSend for mpsc::UnboundedSender<ControlMessage> {
@@ -834,11 +1202,25 @@ impl ControlSend for EgressControlSender {
             .send(EgressControlItem::Control(message))
             .map_err(|_| ())
     }
+
+    fn send_track_control(&self, message: ControlMessage, fence: TrackFence) -> Result<(), ()> {
+        self.tx
+            .send(EgressControlItem::TrackControl { message, fence })
+            .map_err(|_| ())
+    }
+
+    fn track_control_is_synchronous(&self) -> bool {
+        false
+    }
 }
 
 /// A flush cannot overtake a rejection because both arrive on this sole reliable-control FIFO.
 enum EgressControlItem {
     Control(ControlMessage),
+    TrackControl {
+        message: ControlMessage,
+        fence: TrackFence,
+    },
     Flush(EgressFlushRequest),
 }
 
@@ -958,7 +1340,11 @@ enum MediaCmd {
         reply: oneshot::Sender<Result<TrackProfile, String>>,
     },
     /// Closes the encoder and capture resources of `display_id`.
-    Close { display_id: u32 },
+    Close {
+        display_id: u32,
+        /// Only explicit deselection permits a terminal display to be configured again.
+        allow_reentry: bool,
+    },
     /// Starts or stops capture; `on` toggles streaming, `tracks` lists `(track_id, display_id)`
     /// pairs, and `fps` sets the capture period (clamped to `15..=360`).
     SetStreaming {
@@ -1029,12 +1415,34 @@ struct CtlState {
     topology: DisplayTopology,
     /// First observation of an unconfirmed physical change for two-poll debounce.
     physical_topology_candidate: Option<DisplayTopology>,
+    /// Set while a bounded physical topology confirmation request is active; kept set across
+    /// failed retries until `apply_physical_topology_update` consumes a successful observation
+    /// owned by the active request generation. Discarding a stale summary, clearing the
+    /// selection or a successful track sync ends the request and clears this flag, so no
+    /// confirmation request survives without an all-tracks-failure summary.
+    physical_topology_confirmation_pending: bool,
+    /// Monotonic generation identifying each bounded confirmation request. It advances whenever
+    /// a new request starts, even if an older pending flag was still set, while retries of the
+    /// same request keep the same generation.
+    physical_topology_confirmation_generation: u64,
+    /// Confirmation generation that owns the single in-flight physical topology poll.
+    ///
+    /// `None` while no poll is in flight or when the in-flight poll was started before the
+    /// current confirmation request; such an older poll must not satisfy the new request.
+    physical_topology_poll_owner: Option<u64>,
+    /// Start of the total all-failure deferral, never extended by changing candidates.
+    all_tracks_failure_defer_started: Option<Instant>,
     /// All-tracks-failed summary deferred while a physical topology candidate is pending.
     ///
     /// The summary is revalidated on every absorb pass: it is rejected once the candidate is
     /// abandoned without changing the topology, and discarded once a confirmed topology change
     /// removes the failed displays from the selection or the epoch/track generation turns stale.
     deferred_all_tracks_failed: Option<AllTracksFailed>,
+    /// Fresh all-tracks-failed summary built by the control layer's own track sync.
+    ///
+    /// Consumed by the immediately following absorb pass as a fresh summary that always starts
+    /// a new confirmation request generation, even if an older request was still pending.
+    pending_control_all_tracks_failed: Option<AllTracksFailed>,
     /// Replaced with each privacy request so queued observations cannot overtake its result.
     privacy_updates: Option<std_mpsc::Receiver<(bool, PrivacyComponents)>>,
     /// `Some` distinguishes a reconciled empty selection from the legacy "all displays" default.
@@ -1248,6 +1656,10 @@ fn log_flush_outcome(outcome: &Option<EgressFlushOutcome>, context: &str) {
 /// `HostEvent::SessionEnded` with reason `"closed"` when the inner loop returns `Ok(())` or the
 /// error string otherwise. Errors are logged and reported through the event; this function never
 /// returns them.
+///
+/// `SessionEnded` is host-local: ending the session here does not guarantee the peer has seen a
+/// close or removed its tracks. On direct UDP the peer learns only from connection loss or its
+/// idle timeout (10 s by default) and keeps its last received frame during that window.
 pub async fn run(
     params: SessionParams,
     transport: Arc<HybridSessionTransport>,
@@ -1322,16 +1734,8 @@ async fn run_inner(
             .name(format!("prisma-media-{session_id}"))
             .spawn(move || {
                 media_loop(
-                    session_id,
-                    factory,
-                    settings,
-                    media_rx,
-                    shard_tx,
-                    cursor_tx,
-                    audio_tx,
-                    ctl_tx,
-                    media,
-                    init_tx,
+                    session_id, factory, settings, media_rx, shard_tx, cursor_tx, audio_tx, ctl_tx,
+                    media, init_tx,
                 )
             }) {
             Ok(thread) => thread,
@@ -1374,7 +1778,7 @@ async fn run_inner(
 
     // Single sender: control, flush barriers, 0ms cursor fast-path, audio, and retransmits take
     // priority over bulk video shards.
-    let egress = tokio::spawn(run_egress_task(
+    let mut egress = tokio::spawn(run_egress_task(
         Arc::clone(transport),
         ctl_rx,
         cursor_rx,
@@ -1395,7 +1799,12 @@ async fn run_inner(
         },
         topology: info.topology.clone(),
         physical_topology_candidate: None,
+        physical_topology_confirmation_pending: false,
+        physical_topology_confirmation_generation: 0,
+        physical_topology_poll_owner: None,
+        all_tracks_failure_defer_started: None,
         deferred_all_tracks_failed: None,
+        pending_control_all_tracks_failed: None,
         privacy_updates: None,
         mapped_display_ids: None,
         caps: ClientCaps::default(),
@@ -1418,6 +1827,7 @@ async fn run_inner(
     check.tick().await;
     let mut physical_topology_poll = physical_topology_poll_timer();
     let mut physical_poll_in_flight = false;
+    let mut egress_completed = false;
     // Anti-silent-control banner for this session, created only once authentication is accepted.
     let mut banner: Option<SessionBanner> = None;
 
@@ -1431,6 +1841,16 @@ async fn run_inner(
         let recv = recv_from_source(transport, source);
 
         tokio::select! {
+            // Egress failing ends the host session locally; the peer learns through connection
+            // loss or its idle timeout and keeps its last frame until then.
+            egress_result = &mut egress => {
+                egress_completed = true;
+                break Err(SessionFailure::failed(match egress_result {
+                    Ok(Err(reason)) => reason,
+                    Ok(Ok(())) => "egress task stopped unexpectedly".to_string(),
+                    Err(error) => format!("egress task failed: {error}"),
+                }));
+            }
             _ = check.tick() => {
                 if !state.authenticated && started.elapsed() > AUTH_TIMEOUT {
                     break Err(SessionFailure::failed("peer never authenticated"));
@@ -1440,6 +1860,21 @@ async fn run_inner(
                 }
                 if let Err(failure) = state.absorb_terminal_track_failures(&ctl_tx) {
                     break Err(failure);
+                }
+                if let Some(reply_rx) = start_requested_physical_topology_poll(
+                    &mut state,
+                    &media_tx,
+                    &mut physical_poll_in_flight,
+                ) {
+                    let poll_tx = physical_poll_tx.clone();
+                    tokio::spawn(async move {
+                        let observation = await_physical_topology_reply(
+                            reply_rx,
+                            PHYSICAL_TOPOLOGY_ENUM_TIMEOUT,
+                        )
+                        .await;
+                        let _ = poll_tx.send(observation);
+                    });
                 }
                 state.forward_privacy_updates(&ctl_tx);
                 if let Err(failure) = sync_tracks_after_capability_timeout(
@@ -1468,7 +1903,7 @@ async fn run_inner(
             }
             _ = physical_topology_poll.tick() => {
                 if let Some(reply_rx) = maybe_request_physical_topology_poll(
-                    &state,
+                    &mut state,
                     &media_tx,
                     &mut physical_poll_in_flight,
                 ) {
@@ -1616,9 +2051,29 @@ async fn run_inner(
         log_flush_outcome(&outcome, "session teardown flush");
     }
     drop(ctl_tx);
-    egress.abort();
+    let mut egress_failure_reason = None;
+    if egress_completed {
+        egress.abort();
+    } else if egress.is_finished() {
+        match egress.await {
+            Ok(Err(reason)) => egress_failure_reason = Some(reason),
+            Ok(Ok(())) => {}
+            Err(error) => egress_failure_reason = Some(format!("egress task failed: {error}")),
+        }
+    } else {
+        egress.abort();
+    }
+    // `SessionEnded` is reported locally; on direct UDP no wire close is sent, so the peer
+    // observes connection loss or its idle timeout and retains the last frame meanwhile.
     drop(session_guard);
-    result.map_err(|failure| failure.reason)
+    match (result, egress_failure_reason) {
+        (Err(failure), Some(reason)) if reason != failure.reason => {
+            Err(format!("{}; {reason}", failure.reason))
+        }
+        (Err(failure), _) => Err(failure.reason),
+        (Ok(()), Some(reason)) => Err(reason),
+        (Ok(()), None) => Ok(()),
+    }
 }
 
 /// Serializes every outbound datagram onto the session transport. Control and flush barriers
@@ -1632,10 +2087,15 @@ async fn run_egress_task(
     mut retx_rx: mpsc::Receiver<(u64, u16, u64, EncodedVideoShard)>,
     shard_rx: media_flow::AsyncVideoReceiver<QueuedVideoBatch>,
     media: Arc<MediaGate>,
-) {
+) -> Result<(), String> {
     let (mut ctl_open, mut cur_open, mut aud_open, mut retx_open, mut shard_open) =
         (true, true, true, true, true);
     let mut pending_shards: Option<(QueuedVideoBatch, usize)> = None;
+    // Flush surfaces only failures to admit a reliable control message (or a reliable track
+    // configuration) into the reliable queue. A message the queue accepted whose initial send
+    // failed is retransmission's responsibility and is logged at debug level only. Unreliable
+    // control (Ping/Pong, pure pointer-move batches) and cursor/audio/video traffic never feed
+    // this field: their failures are not reliable-control admission failures.
     let mut last_control_send_error: Option<String> = None;
     loop {
         let mut priority_handled = false;
@@ -1644,9 +2104,69 @@ async fn run_egress_task(
                 priority_handled = true;
                 match item {
                     Some(EgressControlItem::Control(message)) => {
-                        if let Err(error) = transport.send_control(&message).await {
-                            warn!(%error, "reliable control send failed");
-                            last_control_send_error = Some(error.to_string());
+                        if is_critical_control_message(&message) {
+                            if let Err(reason) =
+                                admit_critical_control(&transport, &message, &media).await
+                            {
+                                // The host ends its own session here; it does not send a close
+                                // or a synthetic removal. The peer learns only from its inbound
+                                // idle timeout (10 s by default) or a rejected `AuthResult`;
+                                // transport errors are transient for the client and a relay TCP
+                                // disconnect fails back to the UDP relay. It keeps rendering its
+                                // last received frame in the meantime.
+                                warn!(
+                                    %reason,
+                                    "critical control message could not be queued; ending host session"
+                                );
+                                return Err(reason);
+                            }
+                        } else {
+                            match transport.admit_control_for_recovery(&message).await {
+                                Ok(admission) => {
+                                    if let Err(error) = admission.first_send_result {
+                                        debug!(
+                                            %error,
+                                            "reliable control initial send failed; reliable queue owns retransmission"
+                                        );
+                                    }
+                                }
+                                Err(error)
+                                    if uses_unreliable_control_path(&message)
+                                        && matches!(&error, NetError::Protocol(_)) =>
+                                {
+                                    // Ping/Pong and pure pointer-move batches are rejected by
+                                    // recovery admission before any send, so they keep taking
+                                    // the transport's unreliable early-exit path. Their send
+                                    // failures are not reliable-control admission failures and
+                                    // never feed Flush `send_error`.
+                                    if let Err(error) = transport.send_control(&message).await {
+                                        debug!(%error, "unreliable control send failed");
+                                    }
+                                }
+                                Err(error) => {
+                                    warn!(%error, "reliable control was not admitted");
+                                    last_control_send_error = Some(error.to_string());
+                                }
+                            }
+                        }
+                    }
+                    Some(EgressControlItem::TrackControl { message, fence }) => {
+                        match transport.admit_control_for_recovery(&message).await {
+                            Ok(admission) => {
+                                if let Err(error) = admission.first_send_result {
+                                    debug!(
+                                        %error,
+                                        track_id = fence.track_id,
+                                        "reliable track configuration initial send failed; reliable queue owns retransmission"
+                                    );
+                                }
+                                media.track_control_sent(fence);
+                            }
+                            Err(error) => {
+                                warn!(%error, track_id = fence.track_id, "reliable track configuration was not admitted; isolating track");
+                                last_control_send_error = Some(error.to_string());
+                                media.track_control_failed(fence, error.to_string());
+                            }
                         }
                     }
                     Some(EgressControlItem::Flush(request)) => {
@@ -1751,6 +2271,98 @@ async fn run_egress_task(
             break;
         }
     }
+    Ok(())
+}
+
+/// Returns whether losing `message` would leave the peer with stale session or track state.
+fn is_critical_control_message(message: &ControlMessage) -> bool {
+    matches!(
+        message,
+        ControlMessage::RemoveVideoTrack { .. }
+            | ControlMessage::AuthResult { .. }
+            | ControlMessage::DisplayTopologyChanged(_)
+            | ControlMessage::DisplayMappingReport(_)
+    )
+}
+
+/// Short message kind used in logs and the host-side session-ending reason.
+fn critical_control_label(message: &ControlMessage) -> &'static str {
+    match message {
+        ControlMessage::RemoveVideoTrack { .. } => "RemoveVideoTrack",
+        ControlMessage::AuthResult {
+            accepted: false, ..
+        } => "rejected AuthResult",
+        ControlMessage::AuthResult { .. } => "AuthResult",
+        ControlMessage::DisplayTopologyChanged(_) => "DisplayTopologyChanged",
+        ControlMessage::DisplayMappingReport(_) => "DisplayMappingReport",
+        _ => "control message",
+    }
+}
+
+/// Returns whether `message` uses the transport's unreliable early-exit path.
+///
+/// Delegates to the transport's own classification (`Ping`/`Pong` liveness messages, or a
+/// non-empty `InputBatch` containing only pointer movement events) so the host and transport
+/// cannot disagree about which messages take the unreliable early-exit path.
+fn uses_unreliable_control_path(message: &ControlMessage) -> bool {
+    prismadesk_net::uses_unreliable_control_path(message)
+}
+
+/// Admits one critical reliable control message into the reliable queue, retrying in order.
+///
+/// The egress task waits in place, preserving FIFO order with every later control message. A
+/// message taken by the reliable queue is accepted even when its initial network send fails,
+/// because retransmission then owns delivery. Exhausting the bounded attempts returns a reason
+/// that explicitly ends the session on the host side (teardown and local `SessionEnded`)
+/// instead of silently dropping the message.
+///
+/// Client visibility boundary: when a critical `AuthResult { accepted: false }` or
+/// `RemoveVideoTrack` cannot be queued, nothing about it reaches the peer. The host sends no
+/// close packet, so the peer can only learn of host loss through its inbound idle timeout
+/// (10 s by default); the client enters `Failed` only from that timeout or an
+/// `AuthResult { accepted: false }`, treats `recv_event` errors as transient, and a relay TCP
+/// disconnect is treated as transient and fails back to the UDP relay when an active
+/// `RelayTls443` path with a valid relay ticket exists, instead of ending the session. During
+/// that window the peer keeps rendering its last received frame. Ending the host
+/// session must not be read as the peer having already removed the track.
+async fn admit_critical_control(
+    transport: &HybridSessionTransport,
+    message: &ControlMessage,
+    media: &MediaGate,
+) -> Result<(), String> {
+    let label = critical_control_label(message);
+    let mut last_error = None;
+    for attempt in 1..=CRITICAL_CONTROL_ADMISSION_ATTEMPTS {
+        match transport.admit_control_for_recovery(message).await {
+            Ok(admission) => {
+                if let Err(error) = admission.first_send_result {
+                    debug!(
+                        %error,
+                        control = label,
+                        "critical control initial send failed; reliable queue owns retransmission"
+                    );
+                }
+                return Ok(());
+            }
+            Err(error) => {
+                last_error = Some(error.to_string());
+                media.note_critical_admission_failure();
+                if attempt < CRITICAL_CONTROL_ADMISSION_ATTEMPTS {
+                    debug!(
+                        %error,
+                        control = label,
+                        attempt,
+                        "critical control was not admitted yet; retrying in order"
+                    );
+                    tokio::time::sleep(CRITICAL_CONTROL_RETRY_INTERVAL).await;
+                }
+            }
+        }
+    }
+    Err(format!(
+        "failed to queue critical control message {label} after {CRITICAL_CONTROL_ADMISSION_ATTEMPTS} attempts: {}",
+        last_error.unwrap_or_else(|| "reliable control admission failed".into())
+    ))
 }
 
 /// RAII guard that unregisters the session (and frees display ownership) on every exit path.
@@ -2041,7 +2653,11 @@ async fn handle_event<S: ControlSend + Sync>(
                 let found = state
                     .tracks
                     .contains_key(&track_id)
-                    .then(|| state.media.lookup_shards(track_id, frame_id, &missing_shards))
+                    .then(|| {
+                        state
+                            .media
+                            .lookup_shards(track_id, frame_id, &missing_shards)
+                    })
                     .flatten();
                 let retransmitted = found.as_ref().map_or(0, |(_, _, shards)| shards.len());
                 debug!(
@@ -2309,6 +2925,29 @@ async fn handle_event<S: ControlSend + Sync>(
 }
 
 impl CtlState {
+    /// Ends any active bounded physical topology confirmation request.
+    fn end_physical_topology_confirmation(&mut self) {
+        self.physical_topology_confirmation_pending = false;
+        self.physical_topology_poll_owner = None;
+    }
+
+    /// Starts a new bounded confirmation request with a fresh generation.
+    fn begin_physical_topology_confirmation(&mut self) {
+        self.physical_topology_confirmation_generation = self
+            .physical_topology_confirmation_generation
+            .wrapping_add(1);
+        self.physical_topology_confirmation_pending = true;
+        // Any poll already in flight predates this request and must not own it.
+        self.physical_topology_poll_owner = None;
+    }
+
+    /// Queues `RemoveVideoTrack` unless this session already announced removal of `track_id`.
+    fn announce_track_removal<S: ControlSend>(&self, track_id: u16, ctl_tx: &S) {
+        if self.media.mark_track_removal_announced(track_id) {
+            let _ = ctl_tx.send(ControlMessage::RemoveVideoTrack { track_id });
+        }
+    }
+
     fn forward_privacy_updates<S: ControlSend>(&mut self, ctl_tx: &S) {
         if self.authenticated
             && let Some(updates) = &self.privacy_updates
@@ -2350,6 +2989,19 @@ impl CtlState {
             && selected.contains(&failure.display_id)
     }
 
+    /// Committed terminal failures survive epoch changes until an explicit deselection/re-entry.
+    fn terminal_failure_applies(&self, failure: &TrackFailure, selected: &[u32]) -> bool {
+        if !selected.contains(&failure.display_id) {
+            return false;
+        }
+        match self.tracks.get(&failure.track_id) {
+            Some(display_id) => *display_id == failure.display_id,
+            None => !self.tracks.iter().any(|(track_id, display_id)| {
+                *display_id == failure.display_id && *track_id != failure.track_id
+            }),
+        }
+    }
+
     /// Consumes track failures reported by the media thread: terminal failures stop announcing
     /// and reconfiguring the failed display for the rest of the session, while budget-quarantined
     /// tracks are forgotten without marking the display permanently terminal so an explicit
@@ -2363,10 +3015,23 @@ impl CtlState {
         &mut self,
         ctl_tx: &S,
     ) -> Result<(), SessionFailure> {
-        let terminal = self.media.take_terminal_tracks();
+        self.absorb_terminal_track_failures_with_committed(Vec::new(), ctl_tx)
+    }
+
+    fn absorb_terminal_track_failures_with_committed<S: ControlSend>(
+        &mut self,
+        committed_before_invalidate: Vec<TrackFailure>,
+        ctl_tx: &S,
+    ) -> Result<(), SessionFailure> {
+        let mut terminal = committed_before_invalidate;
+        terminal.extend(self.media.take_terminal_tracks());
         let quarantined = self.media.take_quarantined_tracks();
-        let all_failed = self.media.take_all_tracks_failed();
-        let pending_summary = match all_failed {
+        let fresh_all_failed = self
+            .media
+            .take_all_tracks_failed()
+            .or_else(|| self.pending_control_all_tracks_failed.take());
+        let fresh_summary = fresh_all_failed.is_some();
+        let pending_summary = match fresh_all_failed {
             Some(summary) => {
                 // A fresh summary supersedes any summary deferred for an earlier candidate.
                 self.deferred_all_tracks_failed = None;
@@ -2375,10 +3040,19 @@ impl CtlState {
             None => self.deferred_all_tracks_failed.take(),
         };
         let selected = self.selected_displays();
+        if selected.is_empty() {
+            self.deferred_all_tracks_failed = None;
+            self.all_tracks_failure_defer_started = None;
+            self.end_physical_topology_confirmation();
+        }
+        if pending_summary.is_none() {
+            // No active all-tracks-failure summary may leave a confirmation request pending.
+            self.end_physical_topology_confirmation();
+        }
         let terminal: Vec<TrackFailure> = terminal
             .into_iter()
             .filter(|failure| {
-                let current = self.failure_is_current(failure, &selected);
+                let current = self.terminal_failure_applies(failure, &selected);
                 if !current {
                     debug!(
                         track_id = failure.track_id,
@@ -2407,18 +3081,28 @@ impl CtlState {
                 current
             })
             .collect();
-        let mut removed_tracks = Vec::new();
+        let mut removed_tracks = BTreeSet::new();
         for failure in terminal {
+            let control_send_failed = failure.error.starts_with(TRACK_CONTROL_SEND_FAILURE_PREFIX);
             if self.tracks.get(&failure.track_id) == Some(&failure.display_id) {
-                removed_tracks.push(failure.track_id);
+                removed_tracks.insert(failure.track_id);
             }
+            let track_id = failure.track_id;
             self.absorb_track_failure(failure, true);
+            if control_send_failed {
+                self.announce_track_removal(track_id, ctl_tx);
+            }
         }
         for failure in quarantined {
+            let control_send_failed = failure.error.starts_with(TRACK_CONTROL_SEND_FAILURE_PREFIX);
             if self.tracks.get(&failure.track_id) == Some(&failure.display_id) {
-                removed_tracks.push(failure.track_id);
+                removed_tracks.insert(failure.track_id);
             }
+            let track_id = failure.track_id;
             self.absorb_track_failure(failure, false);
+            if control_send_failed {
+                self.announce_track_removal(track_id, ctl_tx);
+            }
         }
         // The media thread records per-track failures before the all-tracks summary, and a
         // control-side terminal Configure failure never enters the media thread's local
@@ -2486,6 +3170,8 @@ impl CtlState {
                 epoch = current_epoch,
                 "discarding stale all-tracks-failed summary"
             );
+            self.all_tracks_failure_defer_started = None;
+            self.end_physical_topology_confirmation();
         }
         if all_failed_current {
             // A hot-unplug removes a display before the two-poll debounce commits its topology.
@@ -2516,17 +3202,43 @@ impl CtlState {
                             .iter()
                             .all(|display_id| changed.contains(display_id))
                 });
-            if covered_by_pending_candidate {
+            let initial_bounded_confirmation = self.physical_topology_candidate.is_none()
+                && (self.all_tracks_failure_defer_started.is_none()
+                    || self.physical_topology_confirmation_pending)
+                && !failure_record_ids.is_empty()
+                && failure_record_ids.iter().all(|display_id| {
+                    self.topology
+                        .displays
+                        .iter()
+                        .any(|display| display.display_id == *display_id && !display.is_virtual_idd)
+                });
+            let within_defer_limit = self
+                .all_tracks_failure_defer_started
+                .is_none_or(|started| started.elapsed() < ALL_TRACK_FAILURE_TOPOLOGY_DEFER_LIMIT);
+            if within_defer_limit && (covered_by_pending_candidate || initial_bounded_confirmation)
+            {
+                self.all_tracks_failure_defer_started
+                    .get_or_insert_with(Instant::now);
+                if initial_bounded_confirmation {
+                    // A fresh summary always starts a new request generation, even if an older
+                    // pending flag was left behind; retries of the same request keep their
+                    // current generation.
+                    if fresh_summary || !self.physical_topology_confirmation_pending {
+                        self.begin_physical_topology_confirmation();
+                    } else {
+                        self.physical_topology_confirmation_pending = true;
+                    }
+                }
                 debug!(
                     displays = ?failure_record_ids,
-                    "deferring all-tracks-failed rejection until the pending physical topology candidate resolves"
+                    immediate_poll = initial_bounded_confirmation,
+                    "deferring all-tracks-failed rejection for bounded physical topology confirmation"
                 );
-                // The media thread recorded the summary only after every active track failed, so
-                // no per-track removal reached the peer for these tracks. Announce the removed
-                // tracks that the control layer just absorbed so the peer stops waiting on them
-                // while the topology candidate is pending.
+                // Announce each removed track that no other sender has already announced in
+                // this session so a delivered removal releases it while the topology
+                // confirmation is pending, without ever sending a second removal for a track.
                 for track_id in removed_tracks {
-                    let _ = ctl_tx.send(ControlMessage::RemoveVideoTrack { track_id });
+                    self.announce_track_removal(track_id, ctl_tx);
                 }
                 self.deferred_all_tracks_failed = pending_summary;
                 return Ok(());
@@ -2582,6 +3294,7 @@ impl CtlState {
             track_id,
             display_id,
             profile_generation,
+            track_token,
             error,
         } = failure;
         self.track_failures.insert(
@@ -2599,7 +3312,14 @@ impl CtlState {
         if self.tracks.get(&track_id) == Some(&display_id) {
             self.tracks.remove(&track_id);
         }
-        self.media.invalidate_track(track_id);
+        self.media.invalidate_failed_track(&TrackFailure {
+            epoch,
+            track_id,
+            display_id,
+            profile_generation,
+            track_token,
+            error: error.clone(),
+        });
         if terminal {
             warn!(
                 track_id,
@@ -2773,7 +3493,7 @@ fn physical_topology_poll_timer() -> tokio::time::Interval {
 /// invokes this on every tick of the fixed-interval timer, and a failed or slow read is retried
 /// on the next tick instead of amplifying retries.
 fn maybe_request_physical_topology_poll(
-    state: &CtlState,
+    state: &mut CtlState,
     media_tx: &std_mpsc::Sender<MediaCmd>,
     in_flight: &mut bool,
 ) -> Option<oneshot::Receiver<Result<DisplayTopology, String>>> {
@@ -2788,7 +3508,28 @@ fn maybe_request_physical_topology_poll(
         return None;
     }
     *in_flight = true;
+    // Tag the poll with the confirmation request active at launch time. A poll started
+    // before a pending request stays unowned and cannot satisfy it when its reply arrives.
+    state.physical_topology_poll_owner = state
+        .physical_topology_confirmation_pending
+        .then_some(state.physical_topology_confirmation_generation);
     Some(reply_rx)
+}
+
+/// Starts the immediate poll requested by a deferred all-tracks failure.
+///
+/// The confirmation stays pending from the request until `apply_physical_topology_update`
+/// consumes a successful observation owned by the same generation; launching the poll never
+/// clears it. At most one poll is in flight.
+fn start_requested_physical_topology_poll(
+    state: &mut CtlState,
+    media_tx: &std_mpsc::Sender<MediaCmd>,
+    in_flight: &mut bool,
+) -> Option<oneshot::Receiver<Result<DisplayTopology, String>>> {
+    if !state.physical_topology_confirmation_pending {
+        return None;
+    }
+    maybe_request_physical_topology_poll(state, media_tx, in_flight)
 }
 
 /// Waits for one media-thread physical topology reply with a bounded timeout.
@@ -2823,6 +3564,17 @@ async fn apply_physical_topology_update<S: ControlSend + Sync>(
     ctl_tx: &S,
     observation: Result<DisplayTopology, String>,
 ) -> Result<bool, SessionFailure> {
+    // Only a successful observation from the poll owned by the current confirmation request
+    // completes that request. Failed reads, unauthenticated early returns and older polls keep
+    // it pending so the next fixed tick retries within the same total deferral deadline.
+    let owned_by_current_confirmation =
+        state
+            .physical_topology_poll_owner
+            .take()
+            .is_some_and(|generation| {
+                state.physical_topology_confirmation_pending
+                    && generation == state.physical_topology_confirmation_generation
+            });
     if !state.authenticated {
         state.physical_topology_candidate = None;
         return Ok(false);
@@ -2838,6 +3590,9 @@ async fn apply_physical_topology_update<S: ControlSend + Sync>(
             return Ok(false);
         }
     };
+    if owned_by_current_confirmation {
+        state.physical_topology_confirmation_pending = false;
+    }
     let merged = merge_physical_topology(&state.topology, &observed);
     if !physical_display_topology_changed(&state.topology, &merged) {
         // Current topology is still authoritative; a transient partial or recovered snapshot
@@ -2889,7 +3644,7 @@ async fn reject_application_capture<S: ControlSend + Sync>(
 fn remove_all_tracks_without_backend<S: ControlSend>(state: &mut CtlState, ctl_tx: &S) {
     for track_id in state.tracks.keys().copied().collect::<Vec<_>>() {
         state.media.invalidate_track(track_id);
-        let _ = ctl_tx.send(ControlMessage::RemoveVideoTrack { track_id });
+        state.announce_track_removal(track_id, ctl_tx);
     }
     state.tracks.clear();
 }
@@ -2994,7 +3749,8 @@ async fn sync_tracks<S: ControlSend + Sync>(
     media_tx: &std_mpsc::Sender<MediaCmd>,
     ctl_tx: &S,
 ) -> Result<(), SessionFailure> {
-    state.media.invalidate();
+    let committed = state.media.invalidate_and_take_terminal();
+    state.absorb_terminal_track_failures_with_committed(committed, ctl_tx)?;
     sync_tracks_preserving_epoch(state, settings, media_tx, ctl_tx).await
 }
 
@@ -3026,10 +3782,7 @@ async fn sync_tracks_preserving_epoch<S: ControlSend + Sync>(
         .collect();
     for (track_id, _) in &stale_tracks {
         state.tracks.remove(track_id);
-        state.media.invalidate_track(*track_id);
-        let _ = ctl_tx.send(ControlMessage::RemoveVideoTrack {
-            track_id: *track_id,
-        });
+        state.media.invalidate_track_and_send(*track_id, ctl_tx);
     }
     let mut known_displays = BTreeSet::new();
     known_displays.extend(stale_tracks.iter().map(|(_, display)| *display));
@@ -3040,7 +3793,10 @@ async fn sync_tracks_preserving_epoch<S: ControlSend + Sync>(
         if let Some(record) = state.track_failures.get(&display_id) {
             state.media.invalidate_track(record.track_id);
         }
-        let _ = media_tx.send(MediaCmd::Close { display_id });
+        let _ = media_tx.send(MediaCmd::Close {
+            display_id,
+            allow_reentry: true,
+        });
         state.track_failures.remove(&display_id);
         state.terminal_displays.remove(&display_id);
     }
@@ -3061,8 +3817,11 @@ async fn sync_tracks_preserving_epoch<S: ControlSend + Sync>(
                 track
             }
         };
-        state.media.ensure_track(track_id);
         let profile_generation = state.media.begin_track_profile(track_id);
+        let track_token = state
+            .media
+            .track_token(track_id)
+            .expect("new track profile installs a token");
         let (reply_tx, reply_rx) = oneshot::channel();
         if media_tx
             .send(MediaCmd::Configure {
@@ -3087,13 +3846,15 @@ async fn sync_tracks_preserving_epoch<S: ControlSend + Sync>(
         let profile = match reply_rx.await {
             Ok(Ok(profile)) => profile,
             Ok(Err(err)) if is_terminal_track_config_error(&err) => {
-                let _ = state.media.record_terminal_track(TrackFailure {
+                let failure = TrackFailure {
                     epoch: state.media.current(),
                     track_id,
                     display_id,
                     profile_generation,
+                    track_token,
                     error: err.clone(),
-                });
+                };
+                let _ = state.media.record_terminal_track(failure.clone());
                 state.track_failures.insert(
                     display_id,
                     TrackFailureRecord {
@@ -3105,9 +3866,12 @@ async fn sync_tracks_preserving_epoch<S: ControlSend + Sync>(
                 );
                 state.terminal_displays.insert(display_id);
                 state.tracks.remove(&track_id);
-                state.media.invalidate_track(track_id);
-                let _ = media_tx.send(MediaCmd::Close { display_id });
-                let _ = ctl_tx.send(ControlMessage::RemoveVideoTrack { track_id });
+                state.media.invalidate_failed_track(&failure);
+                let _ = media_tx.send(MediaCmd::Close {
+                    display_id,
+                    allow_reentry: false,
+                });
+                state.announce_track_removal(track_id, ctl_tx);
                 warn!(
                     track_id,
                     display_id,
@@ -3161,11 +3925,16 @@ async fn sync_tracks_preserving_epoch<S: ControlSend + Sync>(
         }
         // The media thread may have announced a fallback after releasing the configure reply.
         // Never let this older profile overwrite that newer announcement at the client.
-        if state
-            .media
-            .track_profile_is_current(track_id, profile_generation)
-        {
-            let _ = ctl_tx.send(ControlMessage::ConfigureVideoTrack(VideoTrackConfig {
+        let fence = TrackFence {
+            epoch: state.media.current(),
+            track_id,
+            display_id,
+            profile_generation,
+            track_token,
+        };
+        state.media.send_track_configuration(
+            fence,
+            ControlMessage::ConfigureVideoTrack(VideoTrackConfig {
                 track_id,
                 target_id: display_id as u64,
                 codec: profile.codec,
@@ -3177,8 +3946,9 @@ async fn sync_tracks_preserving_epoch<S: ControlSend + Sync>(
                 target_fps: profile.target_fps,
                 max_bitrate_kbps: profile.max_bitrate_kbps,
                 intra_refresh: profile.intra_refresh,
-            }));
-        }
+            }),
+            ctl_tx,
+        );
     }
 
     if state.tracks.is_empty() && !selected.is_empty() {
@@ -3192,20 +3962,38 @@ async fn sync_tracks_preserving_epoch<S: ControlSend + Sync>(
             })
             .collect();
         failures.sort_by_key(|(track_id, _, _)| *track_id);
-        let detail = if failures.is_empty() {
-            "selected displays have no active video track".to_string()
-        } else {
-            failures
+        if failures.is_empty() {
+            return Err(reject_with_reason(
+                ctl_tx,
+                "selected displays have no active video track".to_string(),
+            ));
+        }
+        let epoch = state.media.current();
+        let summary = AllTracksFailed {
+            epoch,
+            failures: failures
                 .into_iter()
-                .map(|(track_id, display_id, error)| {
-                    format!("track {track_id} (display {display_id}): {error}")
+                .map(|(track_id, display_id, error)| TrackFailure {
+                    epoch,
+                    track_id,
+                    display_id,
+                    profile_generation: state
+                        .track_failures
+                        .get(&display_id)
+                        .map_or(0, |record| record.profile_generation),
+                    track_token: 0,
+                    error,
                 })
-                .collect::<Vec<_>>()
-                .join("; ")
+                .collect(),
         };
-        return Err(reject_with_reason(ctl_tx, detail));
+        state.pending_control_all_tracks_failed = Some(summary);
+        state.absorb_terminal_track_failures(ctl_tx)?;
+        return Ok(());
     }
 
+    state.deferred_all_tracks_failed = None;
+    state.all_tracks_failure_defer_started = None;
+    state.end_physical_topology_confirmation();
     if state.streaming {
         state.update_streaming(media_tx, settings.target_fps);
     }
@@ -3235,7 +4023,13 @@ struct ActiveTrack {
 /// generation onto the same clock), and polls host clipboard changes to emit `ClipboardOffer`
 /// plus `Clipboard`. While not streaming it wakes every 200 ms to process commands. Multiple
 /// tracks share the per-tick capture wait budget so every stream gets a bounded non-zero wait
-/// without an idle monitor stalling the loop for the whole period.
+/// without an idle monitor stalling the loop for the whole period. Each track's wait timeout,
+/// latency budget, cooldown and slow-track isolation are decided by
+/// [`media_flow::TrackScheduler`] from injected time. A poll past its budget cools for at least
+/// 32 ticks and 500 ms (scaled by its observed duration), resumes behind a forced keyframe and is
+/// reported `Slow`; a slow producer that still yields frames is never quarantined. Isolation
+/// requires consecutive overruns without admitted output or a single call past the hard cap, and
+/// never changes the independent failure-budget accounting.
 ///
 /// Each track has an independent failure budget and capture-time / failure-rate report. A failing
 /// track is quarantined without stopping healthy tracks and reported to the control layer and the
@@ -3282,10 +4076,10 @@ fn media_loop<S: ControlSend + Send + 'static>(
     let mut tracks: Vec<ActiveTrack> = Vec::new();
     let mut track_generations: BTreeMap<u16, u64> = BTreeMap::new();
     // Display -> media epoch of the terminal failure that closed it.
-    let mut terminal_displays: BTreeMap<u32, u64> = BTreeMap::new();
+    let mut terminal_displays: BTreeSet<u32> = BTreeSet::new();
     let mut period = Duration::from_micros(1_000_000 / 160);
     let mut next_tick = Instant::now();
-    let mut track_health = media_flow::TrackHealthBook::new(MAX_MEDIA_FAILURES);
+    let mut track_scheduler = media_flow::TrackScheduler::new(MAX_MEDIA_FAILURES);
     let mut failed_tracks: BTreeMap<u16, TrackFailure> = BTreeMap::new();
     let mut privacy_watch = None;
     let mut next_privacy_poll = Instant::now();
@@ -3307,14 +4101,7 @@ fn media_loop<S: ControlSend + Send + 'static>(
                 max_bitrate_kbps,
                 reply,
             }) => {
-                let current_epoch = media.current();
-                if terminal_displays
-                    .get(&display_id)
-                    .is_some_and(|failed_epoch| *failed_epoch != current_epoch)
-                {
-                    terminal_displays.remove(&display_id);
-                }
-                let result = if terminal_displays.contains_key(&display_id) {
+                let result = if terminal_displays.contains(&display_id) {
                     Err(format!(
                         "{TERMINAL_VIDEO_ENCODE_PREFIX}: display {display_id} is not configurable"
                     ))
@@ -3333,22 +4120,32 @@ fn media_loop<S: ControlSend + Send + 'static>(
                 };
                 if result.is_ok() {
                     track_generations.insert(track_id, profile_generation);
-                    if let Some(active) = tracks.iter_mut().find(|active| active.track_id == track_id)
+                    if let Some(active) =
+                        tracks.iter_mut().find(|active| active.track_id == track_id)
                     {
                         active.profile_generation = profile_generation;
+                        if let Some(token) = media.track_token(track_id) {
+                            active.track_token = token;
+                        }
                     }
+                    // A reconfigured track starts with a fresh cooldown and overrun history.
+                    track_scheduler.clear_schedule(track_id);
                 }
                 if let Err(error) = &result {
                     debug!(track_id, display_id, %error, "video track configuration failed");
                 }
                 let _ = reply.send(result);
             }
-            Ok(MediaCmd::Close { display_id }) => {
+            Ok(MediaCmd::Close {
+                display_id,
+                allow_reentry,
+            }) => {
                 backend.close_track(display_id);
-                // The display is no longer active in this session: discard its old failure
-                // entries so an all-track rejection only lists currently tracked failures.
-                failed_tracks.retain(|_, failure| failure.display_id != display_id);
-                terminal_displays.remove(&display_id);
+                if allow_reentry {
+                    // Only an explicit deselection releases the terminal-selection latch.
+                    failed_tracks.retain(|_, failure| failure.display_id != display_id);
+                    terminal_displays.remove(&display_id);
+                }
             }
             Ok(MediaCmd::ForceKeyframe { display_id }) => backend.force_keyframe(display_id),
             Ok(MediaCmd::SetStreaming {
@@ -3360,25 +4157,43 @@ fn media_loop<S: ControlSend + Send + 'static>(
                 epoch = next_epoch;
                 let current_epoch = media.current();
                 streaming = on && epoch == current_epoch;
-                tracks = next
-                    .into_iter()
-                    .filter(|(_, display_id)| {
-                        !terminal_displays
-                            .get(display_id)
-                            .is_some_and(|failed_epoch| *failed_epoch == current_epoch)
-                    })
-                    .filter_map(|(track_id, display_id)| {
-                        let track_token = media.track_token(track_id)?;
-                        let profile_generation =
-                            track_generations.get(&track_id).copied().unwrap_or(0);
-                        Some(ActiveTrack {
+                tracks = Vec::new();
+                let mut missing_tokens = Vec::new();
+                for (track_id, display_id) in next {
+                    if terminal_displays.contains(&display_id) {
+                        continue;
+                    }
+                    let profile_generation = track_generations.get(&track_id).copied().unwrap_or(0);
+                    let Some(track_token) = media.track_token(track_id) else {
+                        let failure = TrackFailure {
+                            epoch: next_epoch,
                             track_id,
                             display_id,
                             profile_generation,
-                            track_token,
-                        })
-                    })
-                    .collect();
+                            track_token: 0,
+                            error: format!(
+                                "SetStreaming found no lifetime token for track {track_id} (display {display_id})"
+                            ),
+                        };
+                        media.record_detached_terminal_track(failure.clone());
+                        backend.close_track(display_id);
+                        terminal_displays.insert(display_id);
+                        failed_tracks.insert(track_id, failure);
+                        missing_tokens.push(track_id);
+                        continue;
+                    };
+                    tracks.push(ActiveTrack {
+                        track_id,
+                        display_id,
+                        profile_generation,
+                        track_token,
+                    });
+                }
+                for track_id in missing_tokens {
+                    if media.mark_track_removal_announced(track_id) {
+                        let _ = ctl_tx.send(ControlMessage::RemoveVideoTrack { track_id });
+                    }
+                }
                 // A successful retry supersedes this display's old failure. Failed displays that
                 // remain selected but inactive stay in the summary; Close handles deselection.
                 // Failures from an older media epoch are stale and must not poison a new summary.
@@ -3388,7 +4203,12 @@ fn media_loop<S: ControlSend + Send + 'static>(
                             .iter()
                             .any(|active| active.display_id == failure.display_id)
                 });
-                track_health.reset();
+                if streaming && tracks.is_empty() && !failed_tracks.is_empty() {
+                    streaming = false;
+                    let failures = failed_tracks.values().cloned().collect();
+                    let _ = media.record_all_tracks_failed(next_epoch, failures);
+                }
+                track_scheduler.reset();
                 period = Duration::from_micros((1_000_000 / u64::from(fps.clamp(15, 360))).max(1));
                 next_tick = Instant::now();
                 if streaming {
@@ -3478,17 +4298,27 @@ fn media_loop<S: ControlSend + Send + 'static>(
             streaming = false;
         }
         if streaming && Instant::now() >= next_tick {
+            #[cfg(test)]
+            let tick_planned_at = next_tick;
             next_tick = Instant::now() + period;
             let capture_pts_us = session_epoch.elapsed().as_micros() as u64;
-            let timeout_ms = poll_budget::track_capture_timeout_ms(tracks.len(), period);
 
             let tick_epoch = epoch;
             let mut quarantined: Vec<TrackFailure> = Vec::new();
             let mut terminal_stopped: Vec<TrackFailure> = Vec::new();
-            for track in tracks.clone() {
+            let active_track_ids: Vec<u16> = tracks.iter().map(|track| track.track_id).collect();
+            let poll_plans = track_scheduler.poll_plan(&active_track_ids, Instant::now(), period);
+            for plan in poll_plans {
                 if tick_epoch != media.current() {
                     break;
                 }
+                let Some(track) = tracks
+                    .iter()
+                    .find(|track| track.track_id == plan.track_id)
+                    .copied()
+                else {
+                    continue;
+                };
                 let ActiveTrack {
                     track_id,
                     display_id,
@@ -3496,25 +4326,53 @@ fn media_loop<S: ControlSend + Send + 'static>(
                     track_token,
                 } = track;
                 let mut current_generation = profile_generation;
-                // Every track gets a non-zero share of the per-tick wait budget so empty polls
-                // never consume a pending keyframe request before a frame is captured, and two
-                // streams can deliver their recovery frames in the same tick without an idle
-                // monitor stalling the loop for the whole period.
+                let mut current_token = track_token;
+                let current_fence = TrackFence {
+                    epoch: tick_epoch,
+                    track_id,
+                    display_id,
+                    profile_generation,
+                    track_token,
+                };
+                if !media.track_is_ready(current_fence) {
+                    continue;
+                }
+                if plan.resume_keyframe {
+                    // Cooldown broke the reference chain; request a fresh keyframe before resuming.
+                    backend.force_keyframe(display_id);
+                }
                 let capture_started = Instant::now();
-                let captured = backend.capture_and_encode(display_id, timeout_ms);
+                let captured = backend.capture_and_encode(display_id, plan.timeout_ms);
+                let capture_finished = Instant::now();
+                let capture_elapsed = capture_finished.saturating_duration_since(capture_started);
                 if let Some(profile) = backend.take_profile_update(display_id) {
                     // Compare-and-advance: only the capture that still owns the shared generation
                     // and media epoch may publish a fallback profile.
-                    if let Some(new_generation) = media.advance_track_profile_if_current(
-                        track_id,
-                        current_generation,
-                        tick_epoch,
+                    if let Some(new_fence) = media.advance_track_profile_and_send(
+                        current_fence,
+                        ControlMessage::ConfigureVideoTrack(VideoTrackConfig {
+                            track_id,
+                            target_id: u64::from(display_id),
+                            codec: profile.codec,
+                            chroma: profile.chroma,
+                            bit_depth: profile.bit_depth,
+                            quality_mode: profile.quality_mode,
+                            width: profile.width,
+                            height: profile.height,
+                            target_fps: profile.target_fps,
+                            max_bitrate_kbps: profile.max_bitrate_kbps,
+                            intra_refresh: profile.intra_refresh,
+                        }),
+                        &ctl_tx,
                     ) {
-                        current_generation = new_generation;
-                        track_generations.insert(track_id, new_generation);
-                        if let Some(active) = tracks.iter_mut().find(|active| active.track_id == track_id)
+                        current_generation = new_fence.profile_generation;
+                        current_token = new_fence.track_token;
+                        track_generations.insert(track_id, current_generation);
+                        if let Some(active) =
+                            tracks.iter_mut().find(|active| active.track_id == track_id)
                         {
-                            active.profile_generation = new_generation;
+                            active.profile_generation = current_generation;
+                            active.track_token = current_token;
                         }
                         info!(
                             track_id,
@@ -3524,21 +4382,6 @@ fn media_loop<S: ControlSend + Send + 'static>(
                             actual_quality = ?profile.quality_mode,
                             "video track profile updated after fallback"
                         );
-                        let _ = ctl_tx.send(ControlMessage::ConfigureVideoTrack(
-                            VideoTrackConfig {
-                                track_id,
-                                target_id: u64::from(display_id),
-                                codec: profile.codec,
-                                chroma: profile.chroma,
-                                bit_depth: profile.bit_depth,
-                                quality_mode: profile.quality_mode,
-                                width: profile.width,
-                                height: profile.height,
-                                target_fps: profile.target_fps,
-                                max_bitrate_kbps: profile.max_bitrate_kbps,
-                                intra_refresh: profile.intra_refresh,
-                            },
-                        ));
                     } else {
                         debug!(
                             track_id,
@@ -3565,7 +4408,6 @@ fn media_loop<S: ControlSend + Send + 'static>(
                 }
                 match captured {
                     Ok(frames) => {
-                        track_health.record_success(track_id, capture_started.elapsed());
                         if let Some(cursor) = backend.take_cursor(display_id) {
                             let _ = cursor_tx.try_send((epoch, cursor));
                         }
@@ -3602,17 +4444,19 @@ fn media_loop<S: ControlSend + Send + 'static>(
                                 }
                             }
                         }
+                        let mut produced_output = false;
                         for (_, is_keyframe, valid, shards) in logical_frames {
                             if !valid || shards.is_empty() {
                                 backend.force_keyframe(display_id);
                                 continue;
                             }
-                            if media.record(epoch, track_id, track_token, &shards) {
+                            if media.record(epoch, track_id, current_token, &shards) {
+                                produced_output = true;
                                 let bytes = shards.iter().map(|shard| shard.payload.len()).sum();
                                 let batch = QueuedVideoBatch {
                                     epoch,
                                     track_id,
-                                    track_token,
+                                    track_token: current_token,
                                     shards,
                                 };
                                 if !shard_tx.push(
@@ -3635,19 +4479,132 @@ fn media_loop<S: ControlSend + Send + 'static>(
                                 }
                             }
                         }
+                        let outcome = if produced_output {
+                            media_flow::CaptureResult::Output
+                        } else {
+                            media_flow::CaptureResult::NoOutput
+                        };
+                        let report = track_scheduler.record_result(
+                            track_id,
+                            capture_finished,
+                            period,
+                            &plan,
+                            outcome,
+                            capture_elapsed,
+                        );
+                        log_slow_track_poll(&report, track_id, display_id, &plan, capture_elapsed);
+                        if report.quarantined_now.is_some() {
+                            quarantined.push(TrackFailure {
+                                epoch: tick_epoch,
+                                track_id,
+                                display_id,
+                                profile_generation: current_generation,
+                                track_token: current_token,
+                                error: media_flow::overrun_quarantine_message(
+                                    &report,
+                                    &plan,
+                                    capture_elapsed,
+                                ),
+                            });
+                        }
+                        #[cfg(test)]
+                        media.record_track_poll(TrackPollObservation {
+                            track_id,
+                            planned_at: tick_planned_at,
+                            started_at: capture_started,
+                            result: outcome,
+                            health: report.health,
+                            quarantined_now: report.quarantined_now,
+                        });
                     }
                     Err(err) => {
+                        if err.is_retry_deferred() {
+                            let report = track_scheduler.record_result(
+                                track_id,
+                                capture_finished,
+                                period,
+                                &plan,
+                                media_flow::CaptureResult::RetryDeferred,
+                                capture_elapsed,
+                            );
+                            log_slow_track_poll(
+                                &report,
+                                track_id,
+                                display_id,
+                                &plan,
+                                capture_elapsed,
+                            );
+                            if report.quarantined_now.is_some() {
+                                quarantined.push(TrackFailure {
+                                    epoch: tick_epoch,
+                                    track_id,
+                                    display_id,
+                                    profile_generation: current_generation,
+                                    track_token: current_token,
+                                    error: media_flow::overrun_quarantine_message(
+                                        &report,
+                                        &plan,
+                                        capture_elapsed,
+                                    ),
+                                });
+                            }
+                            #[cfg(test)]
+                            media.record_track_poll(TrackPollObservation {
+                                track_id,
+                                planned_at: tick_planned_at,
+                                started_at: capture_started,
+                                result: media_flow::CaptureResult::RetryDeferred,
+                                health: report.health,
+                                quarantined_now: report.quarantined_now,
+                            });
+                            debug!(track_id, display_id, error = %err, "capture bind retry deferred; not consuming failure budget");
+                            continue;
+                        }
+                        let err = err.into_message();
                         if backend.is_terminal_video_error(&err) {
+                            let report = track_scheduler.record_result(
+                                track_id,
+                                capture_finished,
+                                period,
+                                &plan,
+                                media_flow::CaptureResult::Terminal,
+                                capture_elapsed,
+                            );
+                            let _ = report;
+                            #[cfg(test)]
+                            media.record_track_poll(TrackPollObservation {
+                                track_id,
+                                planned_at: tick_planned_at,
+                                started_at: capture_started,
+                                result: media_flow::CaptureResult::Terminal,
+                                health: report.health,
+                                quarantined_now: report.quarantined_now,
+                            });
                             terminal_stopped.push(TrackFailure {
                                 epoch: tick_epoch,
                                 track_id,
                                 display_id,
                                 profile_generation: current_generation,
+                                track_token: current_token,
                                 error: err,
                             });
                         } else {
-                            let health =
-                                track_health.record_failure(track_id, capture_started.elapsed());
+                            let report = track_scheduler.record_result(
+                                track_id,
+                                capture_finished,
+                                period,
+                                &plan,
+                                media_flow::CaptureResult::Failure,
+                                capture_elapsed,
+                            );
+                            log_slow_track_poll(
+                                &report,
+                                track_id,
+                                display_id,
+                                &plan,
+                                capture_elapsed,
+                            );
+                            let health = report.health;
                             let failures = health.consecutive_failures;
                             if failures == 1 || failures % 10 == 0 {
                                 warn!(
@@ -3661,32 +4618,57 @@ fn media_loop<S: ControlSend + Send + 'static>(
                                     "capture/encode failed: {err}"
                                 );
                             }
-                            if health.quarantined {
+                            if let Some(trigger) = report.quarantined_now {
+                                let error = match trigger {
+                                    media_flow::TrackQuarantineReason::Failures => err,
+                                    media_flow::TrackQuarantineReason::Overruns
+                                    | media_flow::TrackQuarantineReason::Blocking => format!(
+                                        "{}; last capture error: {err}",
+                                        media_flow::overrun_quarantine_message(
+                                            &report,
+                                            &plan,
+                                            capture_elapsed,
+                                        )
+                                    ),
+                                };
                                 quarantined.push(TrackFailure {
                                     epoch: tick_epoch,
                                     track_id,
                                     display_id,
                                     profile_generation: current_generation,
-                                    error: err,
+                                    track_token: current_token,
+                                    error,
                                 });
                             }
+                            #[cfg(test)]
+                            media.record_track_poll(TrackPollObservation {
+                                track_id,
+                                planned_at: tick_planned_at,
+                                started_at: capture_started,
+                                result: media_flow::CaptureResult::Failure,
+                                health: report.health,
+                                quarantined_now: report.quarantined_now,
+                            });
                         }
                     }
                 }
             }
             let mut failed_this_tick: Vec<u16> = Vec::new();
             for failure in quarantined {
-                if media.record_quarantined_track(failure.clone()) {
+                if media.register_quarantined_track(failure.clone()) {
                     let track_id = failure.track_id;
                     let display_id = failure.display_id;
                     warn!(
                         track_id,
-                        display_id, "video track quarantined after independent failure budget"
+                        display_id, "video track quarantined after exhausting its per-track budget"
                     );
                     backend.close_track(display_id);
-                    media.invalidate_track(track_id);
+                    if !media.commit_quarantined_track(failure.clone()) {
+                        continue;
+                    }
                     failed_tracks.insert(track_id, failure);
                     tracks.retain(|candidate| candidate.track_id != track_id);
+                    track_scheduler.forget_track(track_id);
                     failed_this_tick.push(track_id);
                 } else {
                     debug!(
@@ -3699,20 +4681,22 @@ fn media_loop<S: ControlSend + Send + 'static>(
                 }
             }
             for failure in terminal_stopped {
-                if media.record_terminal_track(failure.clone()) {
+                if media.register_terminal_track(failure.clone()) {
                     let track_id = failure.track_id;
                     let display_id = failure.display_id;
-                    let failure_epoch = failure.epoch;
                     let error = failure.error.clone();
                     warn!(
                         track_id,
                         display_id, "video track stopped after terminal encode failure: {error}"
                     );
                     backend.close_track(display_id);
-                    media.invalidate_track(track_id);
-                    terminal_displays.insert(display_id, failure_epoch);
+                    if !media.commit_terminal_track(failure.clone()) {
+                        continue;
+                    }
+                    terminal_displays.insert(display_id);
                     failed_tracks.insert(track_id, failure);
                     tracks.retain(|candidate| candidate.track_id != track_id);
+                    track_scheduler.forget_track(track_id);
                     failed_this_tick.push(track_id);
                 } else {
                     debug!(
@@ -3735,7 +4719,9 @@ fn media_loop<S: ControlSend + Send + 'static>(
                     }
                 } else {
                     for track_id in failed_this_tick {
-                        let _ = ctl_tx.send(ControlMessage::RemoveVideoTrack { track_id });
+                        if media.mark_track_removal_announced(track_id) {
+                            let _ = ctl_tx.send(ControlMessage::RemoveVideoTrack { track_id });
+                        }
                     }
                 }
             }
@@ -3766,6 +4752,32 @@ fn media_loop<S: ControlSend + Send + 'static>(
         injected = backend.injected_input_count(),
         "media thread stopped"
     );
+}
+
+/// Logs slow-track overruns with rate limiting: the first and every fifth overrun.
+fn log_slow_track_poll(
+    report: &media_flow::TrackPollReport,
+    track_id: u16,
+    display_id: u32,
+    plan: &media_flow::TrackPollPlan,
+    elapsed: Duration,
+) {
+    if !report.overrun {
+        return;
+    }
+    let overruns = report.health.overruns;
+    if overruns == 1 || overruns % 5 == 0 {
+        warn!(
+            track_id,
+            display_id,
+            elapsed_ms = elapsed.as_millis(),
+            budget_ms = plan.budget.as_millis(),
+            overruns,
+            consecutive_no_output_overruns = report.health.consecutive_no_output_overruns,
+            cooldown_ms = report.health.cooldown_remaining.as_millis(),
+            "capture/encode exceeded per-track latency budget; cooling down"
+        );
+    }
 }
 
 /// Constant-time 32-byte digest comparison (no data-dependent branches or early return).
@@ -3817,6 +4829,7 @@ fn now_us() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use super::media_flow::{TrackHealthState, TrackQuarantineReason};
     use super::*;
     use std::net::Ipv4Addr;
 
@@ -4107,7 +5120,12 @@ mod tests {
             },
             topology: info.topology.clone(),
             physical_topology_candidate: None,
+            physical_topology_confirmation_pending: false,
+            physical_topology_confirmation_generation: 0,
+            physical_topology_poll_owner: None,
+            all_tracks_failure_defer_started: None,
             deferred_all_tracks_failed: None,
+            pending_control_all_tracks_failed: None,
             privacy_updates: None,
             mapped_display_ids: None,
             caps: ClientCaps::default(),
@@ -4601,7 +5619,7 @@ mod tests {
                             .push(RecordedMediaCmd::Configure(display_id));
                         let _ = reply.send(Ok(f05_profile()));
                     }
-                    MediaCmd::Close { display_id } => {
+                    MediaCmd::Close { display_id, .. } => {
                         thread_log.lock().push(RecordedMediaCmd::Close(display_id));
                     }
                     MediaCmd::SetStreaming { on, tracks, .. } => {
@@ -5184,7 +6202,7 @@ mod tests {
             ));
             for display_id in 0..2 {
                 assert!(
-                    matches!(media_rx.try_recv(), Ok(MediaCmd::Close { display_id: id }) if id == display_id)
+                    matches!(media_rx.try_recv(), Ok(MediaCmd::Close { display_id: id, .. }) if id == display_id)
                 );
                 assert!(matches!(
                     ctl_rx.try_recv(),
@@ -5591,8 +6609,20 @@ mod tests {
         configure_errors: BTreeMap<u32, String>,
         close_calls: Vec<u32>,
         capture_calls: Vec<u32>,
+        /// Per-display synthetic delay inside the fake capture/encode call.
+        capture_delay: BTreeMap<u32, Duration>,
+        /// Display ids passed to force_keyframe, in call order.
+        force_keyframe_calls: Vec<u32>,
+        /// Fixed keyframe cadence for synthetic frames (1 = every frame is a keyframe).
+        keyframe_period: u32,
+        /// Displays whose next emitted frame must be a keyframe after `force_keyframe`.
+        force_keyframe_pending: BTreeSet<u32>,
         terminal_displays: BTreeSet<u32>,
+        /// Display -> capture call count at which it starts returning a terminal encode error.
+        terminal_after_captures: BTreeMap<u32, usize>,
         failing_displays: BTreeSet<u32>,
+        retry_deferred_displays: BTreeSet<u32>,
+        alternate_empty_displays: BTreeSet<u32>,
         fallback_display: Option<u32>,
         fallback_profile: Option<TrackProfile>,
         fallback_emitted: bool,
@@ -5622,8 +6652,15 @@ mod tests {
                 configure_errors: BTreeMap::new(),
                 close_calls: Vec::new(),
                 capture_calls: Vec::new(),
+                capture_delay: BTreeMap::new(),
+                force_keyframe_calls: Vec::new(),
+                keyframe_period: 1,
+                force_keyframe_pending: BTreeSet::new(),
                 terminal_displays: BTreeSet::new(),
+                terminal_after_captures: BTreeMap::new(),
                 failing_displays: BTreeSet::new(),
+                retry_deferred_displays: BTreeSet::new(),
+                alternate_empty_displays: BTreeSet::new(),
                 fallback_display: None,
                 fallback_profile: None,
                 fallback_emitted: false,
@@ -5754,7 +6791,7 @@ mod tests {
             &mut self,
             display_id: u32,
             _timeout_ms: u32,
-        ) -> Result<Vec<EncodedFrame>, String> {
+        ) -> Result<Vec<EncodedFrame>, VideoCaptureError> {
             let block = {
                 let mut state = self.state.lock();
                 if state
@@ -5776,18 +6813,44 @@ mod tests {
                 }
                 drop(released);
                 if let Some(error) = block.stale_error {
-                    return Err(error);
+                    return Err(error.into());
                 }
+            }
+            let delay = self.state.lock().capture_delay.get(&display_id).copied();
+            if let Some(delay) = delay {
+                std::thread::sleep(delay);
             }
             let mut state = self.state.lock();
             state.capture_calls.push(display_id);
+            let display_calls = state
+                .capture_calls
+                .iter()
+                .filter(|id| **id == display_id)
+                .count();
+            if let Some(threshold) = state.terminal_after_captures.get(&display_id)
+                && display_calls >= *threshold
+            {
+                return Err(format!(
+                    "{E10_TERMINAL_PREFIX}: display {display_id} rejected the compatibility encode"
+                )
+                .into());
+            }
+            if state.retry_deferred_displays.contains(&display_id) {
+                return Err(VideoCaptureError::RetryDeferred(
+                    "synthetic DXGI bind backoff".into(),
+                ));
+            }
+            if state.alternate_empty_displays.contains(&display_id) && display_calls % 2 == 0 {
+                return Ok(Vec::new());
+            }
             if state.terminal_displays.contains(&display_id) {
                 return Err(format!(
                     "{E10_TERMINAL_PREFIX}: display {display_id} rejected the compatibility encode"
-                ));
+                )
+                .into());
             }
             if state.failing_displays.contains(&display_id) {
-                return Err(format!("simulated capture failure on display {display_id}"));
+                return Err(format!("simulated capture failure on display {display_id}").into());
             }
             if state.fallback_display == Some(display_id) && !state.fallback_emitted {
                 state.fallback_emitted = true;
@@ -5796,12 +6859,16 @@ mod tests {
                     .expect("fallback test must configure a fallback profile");
                 state.pending_profile_updates.insert(display_id, profile);
             }
+            let forced_keyframe = state.force_keyframe_pending.remove(&display_id);
+            let keyframe_period = usize::try_from(state.keyframe_period.max(1)).unwrap_or(1);
+            let is_keyframe =
+                forced_keyframe || (display_calls.saturating_sub(1)) % keyframe_period == 0;
             state.next_frame_id = state.next_frame_id.saturating_add(1);
             let frame_id = state.next_frame_id;
             let mut frames = vec![EncodedFrame {
                 substream_id: 0,
                 frame_id,
-                is_keyframe: true,
+                is_keyframe,
                 is_intra_refresh: false,
                 host_encode_us: 100,
                 format_tag: format_tag(VideoCodec::H264, ChromaFormat::Yuv420),
@@ -5826,7 +6893,11 @@ mod tests {
             message.starts_with(E10_TERMINAL_PREFIX)
         }
 
-        fn force_keyframe(&mut self, _display_id: u32) {}
+        fn force_keyframe(&mut self, display_id: u32) {
+            let mut state = self.state.lock();
+            state.force_keyframe_calls.push(display_id);
+            state.force_keyframe_pending.insert(display_id);
+        }
 
         fn invalidate_reference(
             &mut self,
@@ -5854,6 +6925,7 @@ mod tests {
         ctl_rx: mpsc::UnboundedReceiver<ControlMessage>,
         shard_rx: media_flow::AsyncVideoReceiver<QueuedVideoBatch>,
         media: Arc<MediaGate>,
+        track_probe: TrackProbe,
         thread: Option<std::thread::JoinHandle<()>>,
     }
 
@@ -5875,6 +6947,8 @@ mod tests {
             let (audio_tx, _audio_rx) = mpsc::channel(AUDIO_QUEUE_CAPACITY);
             let (ctl_tx, ctl_rx) = mpsc::unbounded_channel();
             let media = Arc::new(MediaGate::with_video_queue(video_queue_invalidator));
+            let track_probe: TrackProbe = Arc::new(Mutex::new(Vec::new()));
+            media.set_track_probe(Arc::clone(&track_probe));
             let (init_tx, init_rx) = oneshot::channel();
             let factory: BackendFactory = {
                 let state = Arc::clone(&state);
@@ -5888,16 +6962,8 @@ mod tests {
                 let media = Arc::clone(&media);
                 move || {
                     media_loop(
-                        0xE10,
-                        factory,
-                        settings,
-                        media_rx,
-                        shard_tx,
-                        cursor_tx,
-                        audio_tx,
-                        ctl_tx,
-                        media,
-                        init_tx,
+                        0xE10, factory, settings, media_rx, shard_tx, cursor_tx, audio_tx, ctl_tx,
+                        media, init_tx,
                     );
                 }
             });
@@ -5910,6 +6976,7 @@ mod tests {
                 ctl_rx,
                 shard_rx,
                 media,
+                track_probe,
                 thread: Some(thread),
             }
         }
@@ -5934,7 +7001,18 @@ mod tests {
                     reply,
                 })
                 .expect("media command channel open");
-            reply_rx.await.expect("configure reply")
+            let result = reply_rx.await.expect("configure reply");
+            if result.is_ok() {
+                let fence = TrackFence {
+                    epoch: self.media.current(),
+                    track_id,
+                    display_id,
+                    profile_generation,
+                    track_token: self.media.track_token(track_id).expect("configured token"),
+                };
+                self.media.track_control_sent(fence);
+            }
+            result
         }
 
         async fn configure_track(&self, track_id: u16, display_id: u32) -> TrackProfile {
@@ -5957,14 +7035,18 @@ mod tests {
                 })
                 .expect("media command channel open");
         }
-    }
 
-    impl Drop for FakeMediaLoop {
-        fn drop(&mut self) {
+        fn shutdown(&mut self) {
             let _ = self.media_tx.send(MediaCmd::Shutdown);
             if let Some(thread) = self.thread.take() {
                 let _ = thread.join();
             }
+        }
+    }
+
+    impl Drop for FakeMediaLoop {
+        fn drop(&mut self) {
+            self.shutdown();
         }
     }
 
@@ -5984,6 +7066,49 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
+    }
+
+    /// Completes the requested immediate confirmation with an unchanged physical topology through
+    /// the real update path, then requires the deferred all-track failure to reject.
+    async fn reject_after_unchanged_physical_confirmation(
+        state: &mut CtlState,
+        ctl_tx: &mpsc::UnboundedSender<ControlMessage>,
+    ) -> SessionFailure {
+        assert!(
+            state.authenticated,
+            "physical confirmation helper requires an authenticated session"
+        );
+        state
+            .absorb_terminal_track_failures(ctl_tx)
+            .expect("first all-failure pass requests a bounded physical confirmation");
+        assert!(state.physical_topology_confirmation_pending);
+        state
+            .absorb_terminal_track_failures(ctl_tx)
+            .expect("a pending physical confirmation must defer before its response is consumed");
+        let settings = HostSettings {
+            device_id: "desktop-host-test".into(),
+            device_name: "PrismaDesk Host Test".into(),
+            password: Some("Secret99".into()),
+            quality: EncodeQualityMode::VisualLossless444,
+            target_fps: 60,
+            max_bitrate_kbps: 20_000,
+            fec_overhead_percent: 20,
+        };
+        let (media_tx, _media_rx) = std_mpsc::channel();
+        let mut in_flight = false;
+        let _reply_rx = start_requested_physical_topology_poll(state, &media_tx, &mut in_flight)
+            .expect("a pending confirmation requests an immediate physical poll");
+        assert!(in_flight);
+        let observation = Ok(state.topology.clone());
+        assert!(
+            !apply_physical_topology_update(state, &settings, &media_tx, ctl_tx, observation)
+                .await
+                .expect("unchanged physical topology observation must apply cleanly")
+        );
+        assert!(!state.physical_topology_confirmation_pending);
+        state
+            .absorb_terminal_track_failures(ctl_tx)
+            .expect_err("unchanged topology rejects after the bounded confirmation")
     }
 
     async fn absorb_until_rejection(
@@ -6049,6 +7174,122 @@ mod tests {
         client_tx.set_direct_peer(host_addr, TransportTier::LanDirect);
         host_tx.set_direct_peer(client_addr, TransportTier::LanDirect);
         (client_tx, host_tx)
+    }
+
+    /// Builds loopback transports sharing one E2EE session without any active path installed.
+    /// Reliable admission can therefore fill the queue without sending packets until the test
+    /// installs both direct peers and starts receive/ACK pumping.
+    fn loopback_transports_without_active_path(
+        session_id: u64,
+    ) -> (
+        Arc<HybridSessionTransport>,
+        Arc<HybridSessionTransport>,
+        SocketAddr,
+        SocketAddr,
+    ) {
+        let client_key = DeviceIdentity::generate();
+        let host_key = DeviceIdentity::generate();
+        let client_sock =
+            Arc::new(HybridSessionTransport::bind_dual_stack_any().expect("client socket"));
+        let host_sock =
+            Arc::new(HybridSessionTransport::bind_dual_stack_any().expect("host socket"));
+        let client_addr: SocketAddr = format!(
+            "127.0.0.1:{}",
+            client_sock.local_addr().expect("client addr").port()
+        )
+        .parse()
+        .expect("client loopback addr");
+        let host_addr: SocketAddr = format!(
+            "127.0.0.1:{}",
+            host_sock.local_addr().expect("host addr").port()
+        )
+        .parse()
+        .expect("host loopback addr");
+        let client_cipher = Arc::new(
+            SessionCipher::from_ecdh(&client_key, &host_key.public_bytes(), session_id, true)
+                .expect("client cipher"),
+        );
+        let host_cipher = Arc::new(
+            SessionCipher::from_ecdh(&host_key, &client_key.public_bytes(), session_id, false)
+                .expect("host cipher"),
+        );
+        let client_tx = Arc::new(HybridSessionTransport::new(
+            client_sock,
+            session_id,
+            "e10-client",
+            client_cipher,
+            1,
+        ));
+        let host_tx = Arc::new(HybridSessionTransport::new(
+            host_sock,
+            session_id,
+            "e10-host",
+            host_cipher,
+            1,
+        ));
+        (client_tx, host_tx, client_addr, host_addr)
+    }
+
+    /// Builds a host transport with no direct or relay path installed, so reliable admission can
+    /// succeed while the initial network send fails.
+    fn host_transport_without_active_path(session_id: u64) -> Arc<HybridSessionTransport> {
+        let client_key = DeviceIdentity::generate();
+        let host_key = DeviceIdentity::generate();
+        let host_sock =
+            Arc::new(HybridSessionTransport::bind_dual_stack_any().expect("host socket"));
+        let host_cipher = Arc::new(
+            SessionCipher::from_ecdh(&host_key, &client_key.public_bytes(), session_id, false)
+                .expect("host cipher"),
+        );
+        Arc::new(HybridSessionTransport::new(
+            host_sock,
+            session_id,
+            "e10-host",
+            host_cipher,
+            1,
+        ))
+    }
+
+    /// Spawns the production egress task over a test transport and returns its control sender,
+    /// ordered flush handle and join handle.
+    fn spawn_test_egress_task(
+        transport: Arc<HybridSessionTransport>,
+        media: Arc<MediaGate>,
+    ) -> (
+        EgressControlSender,
+        EgressFlush,
+        tokio::task::JoinHandle<Result<(), String>>,
+    ) {
+        let (control_tx, ctl_rx) = mpsc::unbounded_channel::<EgressControlItem>();
+        let sender = EgressControlSender {
+            tx: control_tx.clone(),
+        };
+        let flush = EgressFlush::ordered(control_tx);
+        let (_cursor_tx, cursor_rx) = mpsc::channel(CURSOR_QUEUE_CAPACITY);
+        let (_audio_tx, audio_rx) = mpsc::channel(AUDIO_QUEUE_CAPACITY);
+        let (_retx_tx, retx_rx) = mpsc::channel(RETRANSMIT_QUEUE_CAPACITY);
+        let (_shard_tx, shard_rx) = media_flow::async_video_queue(HOST_VIDEO_QUEUE_LIMITS);
+        let egress = tokio::spawn(run_egress_task(
+            transport, ctl_rx, cursor_rx, audio_rx, retx_rx, shard_rx, media,
+        ));
+        (sender, flush, egress)
+    }
+
+    fn configure_video_track_message(track_id: u16, display_id: u32) -> ControlMessage {
+        let profile = e10_profile(VideoCodec::H264, ChromaFormat::Yuv420);
+        ControlMessage::ConfigureVideoTrack(VideoTrackConfig {
+            track_id,
+            target_id: u64::from(display_id),
+            codec: profile.codec,
+            chroma: profile.chroma,
+            bit_depth: profile.bit_depth,
+            quality_mode: profile.quality_mode,
+            width: profile.width,
+            height: profile.height,
+            target_fps: profile.target_fps,
+            max_bitrate_kbps: profile.max_bitrate_kbps,
+            intra_refresh: profile.intra_refresh,
+        })
     }
 
     async fn assert_backend_init_failure_delivered(fed: bool, session_id: u64) {
@@ -6326,14 +7567,13 @@ mod tests {
             direct_ip(80),
             Arc::new(Mutex::new(AuthThrottle::new())),
         );
+        control.authenticated = true;
         control.view_mode = f05_desktop_mode();
         control.tracks = BTreeMap::from([(1, 0)]);
         control.next_track_id = 2;
         control.media = Arc::clone(&media.media);
         let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel();
-        let failure = control
-            .absorb_terminal_track_failures(&ctl_tx)
-            .expect_err("current all-track failure must reject");
+        let failure = reject_after_unchanged_physical_confirmation(&mut control, &ctl_tx).await;
         let expected_error =
             format!("{E10_TERMINAL_PREFIX}: display 0 rejected the compatibility encode");
         assert!(failure.rejection_queued);
@@ -6341,7 +7581,18 @@ mod tests {
             failure.reason,
             format!("host capture/encode failed: track 1 (display 0): {expected_error}")
         );
-        match ctl_rx.try_recv().expect("queued rejection") {
+        match std::iter::from_fn(|| ctl_rx.try_recv().ok())
+            .find(|message| {
+                matches!(
+                    message,
+                    ControlMessage::AuthResult {
+                        accepted: false,
+                        ..
+                    }
+                )
+            })
+            .expect("queued rejection")
+        {
             ControlMessage::AuthResult {
                 accepted,
                 reason,
@@ -6387,6 +7638,54 @@ mod tests {
                 .any(|message| matches!(message, ControlMessage::ConfigureVideoTrack(_))),
             "terminal Configure must not produce a new client announcement: {controls:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn s04_retry_backoff_does_not_count_and_sixtieth_real_failure_quarantines() {
+        let state = Arc::new(Mutex::new({
+            let mut state =
+                FakeMediaBackendState::new(e10_profile(VideoCodec::H264, ChromaFormat::Yuv420));
+            state.retry_deferred_displays.insert(0);
+            state
+        }));
+        let media = FakeMediaLoop::start(Arc::clone(&state)).await;
+        media.configure_track(1, 0).await;
+        media.set_streaming_at_fps(vec![(1, 0)], 360);
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(media.media.state.lock().quarantined_tracks.is_empty());
+        assert!(!media.media.has_all_tracks_failed());
+        let deferred = {
+            let mut state = state.lock();
+            let deferred = state.capture_calls.len();
+            assert!(deferred > 0);
+            state.retry_deferred_displays.remove(&0);
+            state.failing_displays.insert(0);
+            deferred
+        };
+        wait_for_all_tracks_failed(&media).await;
+        assert_eq!(state.lock().capture_calls.len(), deferred + 60);
+        assert_eq!(media.media.take_quarantined_tracks().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn s04_empty_polls_between_real_failures_do_not_reset_the_budget() {
+        let state = Arc::new(Mutex::new({
+            let mut state =
+                FakeMediaBackendState::new(e10_profile(VideoCodec::H264, ChromaFormat::Yuv420));
+            state.failing_displays.insert(0);
+            state.alternate_empty_displays.insert(0);
+            state
+        }));
+        let media = FakeMediaLoop::start(Arc::clone(&state)).await;
+        media.configure_track(1, 0).await;
+        media.set_streaming_at_fps(vec![(1, 0)], 360);
+        wait_for_all_tracks_failed(&media).await;
+        assert_eq!(
+            state.lock().capture_calls.len(),
+            119,
+            "60 real failures plus 59 interleaved empty polls must reach the threshold"
+        );
+        assert_eq!(media.media.take_quarantined_tracks().len(), 1);
     }
 
     #[tokio::test]
@@ -6446,7 +7745,8 @@ mod tests {
         // Quarantine is not permanent: explicit reconfiguration retries display 0.
         state.lock().failing_displays.remove(&0);
         media.configure_track(3, 0).await;
-        // Both fake tracks emit keyframes, so the queue keeps the last track pushed each tick.
+        // Both fake tracks emit keyframes; keyframes only clear their own track, so the shared
+        // queue keeps entries for both and the drain loop skips healthy track 2 until track 3 arrives.
         media.set_streaming(vec![(2, 1), (3, 0)]);
         let retried = tokio::time::timeout(Duration::from_secs(2), async {
             loop {
@@ -6458,7 +7758,12 @@ mod tests {
         })
         .await
         .expect("retried track frames within timeout");
-        assert!(retried.shards.iter().any(|shard| shard.header.track_id == 3));
+        assert!(
+            retried
+                .shards
+                .iter()
+                .any(|shard| shard.header.track_id == 3)
+        );
         let snapshot = state.lock();
         assert_eq!(
             snapshot
@@ -6475,6 +7780,511 @@ mod tests {
         );
         drop(snapshot);
         assert!(!media.media.has_all_tracks_failed());
+    }
+
+    const REALTIME_RUN: Duration = Duration::from_millis(2200);
+    const REALTIME_SLOW_DELAY: Duration = Duration::from_millis(30);
+    // Both thresholds sit above the measured baseline jitter (Windows timer granularity is
+    // about 17 ms) and below one injected slow block (about 30 ms). They must not sit exactly
+    // on the injected delay: the OS timer may wake a few microseconds early and a tick that
+    // starts exactly on schedule adds no lateness on top of the slow block.
+    /// A healthy poll start delayed more than this is a scheduling stall caused by another track.
+    const REALTIME_START_DELAY_THRESHOLD_US: u64 = 25_000;
+    /// A healthy poll interval longer than this is a stretched interval caused by a blocking poll.
+    const REALTIME_POLL_INTERVAL_THRESHOLD_US: u64 = 25_000;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum RealtimeMode {
+        Baseline,
+        SlowProducer,
+        SlowFailure,
+    }
+
+    impl RealtimeMode {
+        fn label(self) -> &'static str {
+            match self {
+                Self::Baseline => "baseline",
+                Self::SlowProducer => "slow_producer",
+                Self::SlowFailure => "slow_failure",
+            }
+        }
+    }
+
+    #[derive(Debug)]
+    struct RealtimeLoadReport {
+        mode: &'static str,
+        duration_ms: u128,
+        healthy_polls: usize,
+        healthy_output_polls: usize,
+        healthy_capture_calls: usize,
+        healthy_batches: usize,
+        healthy_last_batch_ms: u128,
+        healthy_start_delay_p99_us: u64,
+        healthy_start_delay_max_us: u64,
+        healthy_start_delay_over_threshold: usize,
+        healthy_poll_interval_p99_us: u64,
+        healthy_poll_interval_max_us: u64,
+        healthy_poll_interval_over_threshold: usize,
+        healthy_state: Option<TrackHealthState>,
+        healthy_quarantined: usize,
+        slow_capture_calls: usize,
+        slow_force_keyframe_calls: usize,
+        healthy_force_keyframe_calls: usize,
+        slow_state: Option<TrackHealthState>,
+        slow_quarantine_reason: Option<TrackQuarantineReason>,
+        slow_quarantined_observed: bool,
+        slow_overruns: u64,
+        slow_attempts: u64,
+        slow_failures: u64,
+        slow_consecutive_failures: u32,
+        slow_consecutive_no_output_overruns: u32,
+        slow_quarantined: bool,
+        quarantine_error: Option<String>,
+        removed_slow_track: bool,
+    }
+
+    fn percentile_us(values: &mut [u64], percent: usize) -> u64 {
+        // Empty slices happen when the run records fewer than two healthy polls; never underflow.
+        if values.is_empty() {
+            return 0;
+        }
+        values.sort_unstable();
+        values[(values.len() - 1) * percent / 100]
+    }
+
+    async fn run_realtime_media_load(mode: RealtimeMode, duration: Duration) -> RealtimeLoadReport {
+        let state = Arc::new(Mutex::new({
+            let mut state =
+                FakeMediaBackendState::new(e10_profile(VideoCodec::H264, ChromaFormat::Yuv420));
+            // Exercise non-keyframe sequences with a fixed keyframe period in acceptance runs.
+            state.keyframe_period = 24;
+            match mode {
+                RealtimeMode::Baseline => {}
+                RealtimeMode::SlowProducer => {
+                    state.capture_delay.insert(0, REALTIME_SLOW_DELAY);
+                }
+                RealtimeMode::SlowFailure => {
+                    state.capture_delay.insert(0, REALTIME_SLOW_DELAY);
+                    state.failing_displays.insert(0);
+                }
+            }
+            state
+        }));
+        let mut media = FakeMediaLoop::start(Arc::clone(&state)).await;
+        media.configure_track(1, 0).await;
+        media.configure_track(2, 1).await;
+        media.set_streaming_at_fps(vec![(1, 0), (2, 1)], 144);
+
+        let started = Instant::now();
+        let deadline = started + duration;
+        let mut healthy_batches = 0usize;
+        let mut healthy_last_batch_us = 0u64;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(remaining, media.shard_rx.recv()).await {
+                Ok(Some(batch)) => {
+                    if batch.shards.iter().any(|shard| shard.header.track_id == 2) {
+                        healthy_batches += 1;
+                        healthy_last_batch_us = started.elapsed().as_micros() as u64;
+                    }
+                }
+                Ok(None) | Err(_) => break,
+            }
+        }
+        // Stop the media loop before sampling probes and backend counters so both snapshots
+        // describe the same completed ticks; otherwise a tick finishing between the two reads
+        // makes the backend call counts drift ahead of the recorded observations.
+        media.shutdown();
+        let observations = media.track_probe.lock().clone();
+        let healthy_observations: Vec<&TrackPollObservation> = observations
+            .iter()
+            .filter(|observation| observation.track_id == 2)
+            .collect();
+        let slow_observations: Vec<&TrackPollObservation> = observations
+            .iter()
+            .filter(|observation| observation.track_id == 1)
+            .collect();
+        let healthy_output_polls = healthy_observations
+            .iter()
+            .filter(|observation| observation.result == media_flow::CaptureResult::Output)
+            .count();
+        let mut healthy_start_delays_us: Vec<u64> = healthy_observations
+            .iter()
+            .map(|observation| {
+                observation
+                    .started_at
+                    .saturating_duration_since(observation.planned_at)
+                    .as_micros() as u64
+            })
+            .collect();
+        let mut healthy_poll_intervals_us: Vec<u64> = healthy_observations
+            .windows(2)
+            .map(|pair| {
+                pair[1]
+                    .started_at
+                    .saturating_duration_since(pair[0].started_at)
+                    .as_micros() as u64
+            })
+            .collect();
+        let healthy_start_delay_over_threshold = healthy_start_delays_us
+            .iter()
+            .filter(|delay| **delay > REALTIME_START_DELAY_THRESHOLD_US)
+            .count();
+        let healthy_poll_interval_over_threshold = healthy_poll_intervals_us
+            .iter()
+            .filter(|interval| **interval > REALTIME_POLL_INTERVAL_THRESHOLD_US)
+            .count();
+        let healthy_start_delay_p99_us = percentile_us(&mut healthy_start_delays_us, 99);
+        let healthy_start_delay_max_us = healthy_start_delays_us.last().copied().unwrap_or(0);
+        let healthy_poll_interval_p99_us = percentile_us(&mut healthy_poll_intervals_us, 99);
+        let healthy_poll_interval_max_us = healthy_poll_intervals_us.last().copied().unwrap_or(0);
+        let healthy_state = healthy_observations
+            .last()
+            .map(|observation| observation.health.state);
+        let slow_latest = slow_observations
+            .last()
+            .map(|observation| observation.health);
+        let slow_state = slow_latest.map(|health| health.state);
+        let slow_quarantine_reason = slow_latest
+            .and_then(|health| health.quarantine_reason)
+            .or_else(|| {
+                slow_observations
+                    .iter()
+                    .rev()
+                    .find_map(|observation| observation.quarantined_now)
+            });
+        let slow_quarantined_observed = slow_observations
+            .iter()
+            .any(|observation| observation.health.quarantined);
+        let slow_overruns = slow_latest.map_or(0, |health| health.overruns);
+        let slow_attempts = slow_latest.map_or(0, |health| health.attempts);
+        let slow_failures = slow_latest.map_or(0, |health| health.failures);
+        let slow_consecutive_failures = slow_latest.map_or(0, |health| health.consecutive_failures);
+        let slow_consecutive_no_output_overruns =
+            slow_latest.map_or(0, |health| health.consecutive_no_output_overruns);
+        let snapshot = state.lock();
+        let slow_capture_calls = snapshot
+            .capture_calls
+            .iter()
+            .filter(|display| **display == 0)
+            .count();
+        let healthy_capture_calls = snapshot
+            .capture_calls
+            .iter()
+            .filter(|display| **display == 1)
+            .count();
+        let slow_force_keyframe_calls = snapshot
+            .force_keyframe_calls
+            .iter()
+            .filter(|display| **display == 0)
+            .count();
+        let healthy_force_keyframe_calls = snapshot
+            .force_keyframe_calls
+            .iter()
+            .filter(|display| **display == 1)
+            .count();
+        drop(snapshot);
+        let quarantined = media.media.take_quarantined_tracks();
+        let slow_quarantined = quarantined
+            .iter()
+            .any(|failure| failure.track_id == 1 && failure.display_id == 0);
+        let healthy_quarantined = quarantined
+            .iter()
+            .filter(|failure| failure.track_id != 1)
+            .count();
+        let quarantine_error = quarantined
+            .iter()
+            .find(|failure| failure.track_id == 1 && failure.display_id == 0)
+            .map(|failure| failure.error.clone());
+        let removed_slow_track =
+            std::iter::from_fn(|| media.ctl_rx.try_recv().ok()).any(|message| {
+                matches!(
+                    message,
+                    ControlMessage::RemoveVideoTrack { track_id } if track_id == 1
+                )
+            });
+        drop(media);
+        RealtimeLoadReport {
+            mode: mode.label(),
+            duration_ms: duration.as_millis(),
+            healthy_polls: healthy_observations.len(),
+            healthy_output_polls,
+            healthy_capture_calls,
+            healthy_batches,
+            healthy_last_batch_ms: u128::from(healthy_last_batch_us) / 1_000,
+            healthy_start_delay_p99_us,
+            healthy_start_delay_max_us,
+            healthy_start_delay_over_threshold,
+            healthy_poll_interval_p99_us,
+            healthy_poll_interval_max_us,
+            healthy_poll_interval_over_threshold,
+            healthy_state,
+            healthy_quarantined,
+            slow_capture_calls,
+            slow_force_keyframe_calls,
+            healthy_force_keyframe_calls,
+            slow_state,
+            slow_quarantine_reason,
+            slow_quarantined_observed,
+            slow_overruns,
+            slow_attempts,
+            slow_failures,
+            slow_consecutive_failures,
+            slow_consecutive_no_output_overruns,
+            slow_quarantined,
+            quarantine_error,
+            removed_slow_track,
+        }
+    }
+
+    #[tokio::test]
+    async fn s04_realtime_load_cools_slow_producers_and_isolates_timeout_while_healthy_track_streams()
+     {
+        let baseline = run_realtime_media_load(RealtimeMode::Baseline, REALTIME_RUN).await;
+        let slow_producer = run_realtime_media_load(RealtimeMode::SlowProducer, REALTIME_RUN).await;
+        let slow_failure = run_realtime_media_load(RealtimeMode::SlowFailure, REALTIME_RUN).await;
+        let duration_ms = REALTIME_RUN.as_millis();
+        // Tick-rate-relative floor instead of a fixed count: require at least 30 polls per second
+        // of the measured window for every healthy/continuous track.
+        let min_ticks = (duration_ms / 1_000 * 30) as usize;
+
+        assert!(
+            baseline.healthy_polls >= min_ticks,
+            "baseline healthy track must poll continuously: {baseline:?}"
+        );
+        assert!(
+            baseline.healthy_capture_calls >= min_ticks,
+            "baseline healthy track must capture continuously: {baseline:?}"
+        );
+        assert!(
+            baseline.slow_capture_calls >= min_ticks,
+            "baseline slow-display track must poll continuously: {baseline:?}"
+        );
+        assert_eq!(baseline.mode, "baseline");
+        assert_eq!(baseline.healthy_quarantined, 0);
+        assert!(!baseline.slow_quarantined);
+        assert_eq!(baseline.slow_state, Some(TrackHealthState::Healthy));
+        assert_eq!(baseline.healthy_state, Some(TrackHealthState::Healthy));
+        assert_eq!(baseline.slow_overruns, 0);
+        // Windows timer granularity is about 15.6 ms and CI contention adds occasional stray
+        // ticks, so baseline max and over-threshold counts keep a jitter allowance while the
+        // p99 bounds still require normal scheduling.
+        assert!(baseline.healthy_start_delay_p99_us <= REALTIME_START_DELAY_THRESHOLD_US);
+        assert!(baseline.healthy_start_delay_max_us <= 90_000);
+        assert!(baseline.healthy_poll_interval_p99_us <= REALTIME_POLL_INTERVAL_THRESHOLD_US);
+        assert!(baseline.healthy_poll_interval_max_us <= 90_000);
+        assert!(baseline.healthy_start_delay_over_threshold <= 3);
+        assert!(baseline.healthy_poll_interval_over_threshold <= 3);
+
+        // Slow but producing track: every 30 ms poll returns frames, overruns the 17 ms budget
+        // and is cooled for max(32 ticks, 500 ms) without ever being quarantined.
+        let max_slow_polls = (duration_ms / 500) as usize + 3;
+        assert!(
+            (2..=max_slow_polls).contains(&slow_producer.slow_capture_calls),
+            "slow producer polls must be bounded by cooldown windows: {slow_producer:?}"
+        );
+        assert!(
+            slow_producer.slow_capture_calls * 10 <= baseline.slow_capture_calls,
+            "slow producer must be throttled far below the healthy poll rate: {slow_producer:?} vs {baseline:?}"
+        );
+        assert!(!slow_producer.slow_quarantined, "{slow_producer:?}");
+        assert!(
+            !slow_producer.slow_quarantined_observed,
+            "{slow_producer:?}"
+        );
+        assert_eq!(slow_producer.healthy_quarantined, 0);
+        assert!(!slow_producer.removed_slow_track);
+        assert_eq!(slow_producer.slow_state, Some(TrackHealthState::Slow));
+        assert_eq!(slow_producer.slow_quarantine_reason, None);
+        assert_eq!(slow_producer.slow_failures, 0);
+        assert_eq!(slow_producer.slow_consecutive_failures, 0);
+        assert_eq!(slow_producer.slow_consecutive_no_output_overruns, 0);
+        assert_eq!(
+            slow_producer.slow_overruns,
+            slow_producer.slow_capture_calls as u64
+        );
+        assert_eq!(
+            slow_producer.slow_attempts,
+            slow_producer.slow_capture_calls as u64
+        );
+        assert!(
+            slow_producer.slow_force_keyframe_calls
+                >= baseline.slow_force_keyframe_calls + slow_producer.slow_capture_calls - 1,
+            "every cooldown resume must force a keyframe before polling: {slow_producer:?} vs {baseline:?}"
+        );
+        assert_eq!(slow_producer.healthy_state, Some(TrackHealthState::Healthy));
+        assert!(
+            slow_producer.healthy_polls * 100 >= baseline.healthy_polls * 85,
+            "healthy track must keep being polled: {slow_producer:?} vs {baseline:?}"
+        );
+        assert!(
+            slow_producer.healthy_batches * 100 >= baseline.healthy_batches * 80,
+            "healthy track must keep emitting frames: {slow_producer:?} vs {baseline:?}"
+        );
+        assert!(slow_producer.healthy_batches >= min_ticks);
+        assert!(
+            slow_producer.healthy_last_batch_ms + 300 >= duration_ms,
+            "healthy track must still present near the end of the run: {slow_producer:?}"
+        );
+        assert!(
+            slow_producer.healthy_start_delay_p99_us <= 90_000,
+            "healthy scheduling delay p99 must stay bounded by one slow block plus jitter: {slow_producer:?}"
+        );
+        assert!(
+            slow_producer.healthy_start_delay_max_us <= 150_000,
+            "healthy scheduling delay max must stay bounded by one slow block plus jitter: {slow_producer:?}"
+        );
+        assert!(
+            slow_producer.healthy_start_delay_over_threshold >= slow_producer.slow_capture_calls,
+            "each slow poll must delay a healthy poll start: {slow_producer:?}"
+        );
+        assert!(
+            slow_producer.healthy_start_delay_over_threshold
+                <= slow_producer.slow_capture_calls + 3,
+            "healthy scheduling stalls must be bounded by the throttled slow polls plus jitter: {slow_producer:?}"
+        );
+        assert!(slow_producer.healthy_poll_interval_p99_us <= 90_000);
+        assert!(slow_producer.healthy_poll_interval_max_us <= 150_000);
+        assert!(
+            slow_producer.healthy_poll_interval_over_threshold
+                >= slow_producer.slow_capture_calls.saturating_sub(1),
+            "each slow poll must stretch a healthy poll interval: {slow_producer:?}"
+        );
+        assert!(
+            slow_producer.healthy_poll_interval_over_threshold
+                <= slow_producer.slow_capture_calls + 3,
+            "stretched healthy intervals must be bounded by the throttled slow polls plus jitter: {slow_producer:?}"
+        );
+
+        // Pure timeout without output: three consecutive overruns quarantine the slow track with
+        // an explicit latency-budget reason while the healthy track keeps streaming.
+        assert!(
+            slow_failure.slow_quarantined,
+            "persistently timed-out track must be isolated: {slow_failure:?}"
+        );
+        assert_eq!(slow_failure.slow_capture_calls, 3, "{slow_failure:?}");
+        assert_eq!(slow_failure.slow_state, Some(TrackHealthState::Quarantined));
+        assert_eq!(
+            slow_failure.slow_quarantine_reason,
+            Some(TrackQuarantineReason::Overruns)
+        );
+        assert_eq!(slow_failure.slow_overruns, 3);
+        assert_eq!(slow_failure.slow_attempts, 3);
+        assert_eq!(slow_failure.slow_failures, 3);
+        assert_eq!(slow_failure.slow_consecutive_failures, 3);
+        assert_eq!(slow_failure.slow_consecutive_no_output_overruns, 3);
+        assert!(slow_failure.slow_quarantined_observed);
+        assert!(
+            slow_failure
+                .quarantine_error
+                .as_deref()
+                .is_some_and(
+                    |error| error.contains("latency budget") && error.contains("without output")
+                ),
+            "slow quarantine must carry an explicit latency-budget reason: {slow_failure:?}"
+        );
+        assert!(slow_failure.removed_slow_track);
+        assert!(slow_failure.slow_force_keyframe_calls >= baseline.slow_force_keyframe_calls + 2);
+        assert_eq!(slow_failure.healthy_quarantined, 0);
+        assert_eq!(slow_failure.healthy_state, Some(TrackHealthState::Healthy));
+        assert!(
+            slow_failure.healthy_polls * 100 >= baseline.healthy_polls * 80,
+            "healthy track must keep being polled after slow isolation: {slow_failure:?} vs {baseline:?}"
+        );
+        assert!(slow_failure.healthy_batches >= min_ticks);
+        assert!(
+            slow_failure.healthy_last_batch_ms + 300 >= duration_ms,
+            "healthy track must still present near the end of the run: {slow_failure:?}"
+        );
+        assert!(slow_failure.healthy_start_delay_p99_us <= 90_000);
+        assert!(slow_failure.healthy_start_delay_max_us <= 150_000);
+        assert!(
+            slow_failure.healthy_start_delay_over_threshold >= slow_failure.slow_capture_calls,
+            "each timed-out poll must delay a healthy poll start: {slow_failure:?}"
+        );
+        // The fault path keeps its isolation and bounded-delay assertions; the upper tail allows
+        // up to three stray ticks for Windows timer granularity under CI load.
+        assert!(
+            slow_failure.healthy_start_delay_over_threshold <= slow_failure.slow_capture_calls + 3
+        );
+        assert!(slow_failure.healthy_poll_interval_p99_us <= 90_000);
+        assert!(slow_failure.healthy_poll_interval_max_us <= 150_000);
+        assert!(
+            slow_failure.healthy_poll_interval_over_threshold
+                <= slow_failure.slow_capture_calls + 3
+        );
+
+        println!(
+            "S04 realtime baseline: duration_ms={} healthy_polls={} healthy_output_polls={} healthy_batches={} last_batch_ms={} start_delay_p99_us={} start_delay_max_us={} start_delay_over={} interval_p99_us={} interval_max_us={} interval_over={} slow_polls={} slow_state={:?} healthy_force_keyframes={} slow_force_keyframes={}",
+            baseline.duration_ms,
+            baseline.healthy_polls,
+            baseline.healthy_output_polls,
+            baseline.healthy_batches,
+            baseline.healthy_last_batch_ms,
+            baseline.healthy_start_delay_p99_us,
+            baseline.healthy_start_delay_max_us,
+            baseline.healthy_start_delay_over_threshold,
+            baseline.healthy_poll_interval_p99_us,
+            baseline.healthy_poll_interval_max_us,
+            baseline.healthy_poll_interval_over_threshold,
+            baseline.slow_capture_calls,
+            baseline.slow_state,
+            baseline.healthy_force_keyframe_calls,
+            baseline.slow_force_keyframe_calls,
+        );
+        println!(
+            "S04 realtime slow_producer: duration_ms={} healthy_polls={} healthy_output_polls={} healthy_batches={} last_batch_ms={} start_delay_p99_us={} start_delay_max_us={} start_delay_over={} interval_p99_us={} interval_max_us={} interval_over={} slow_polls={} slow_state={:?} slow_reason={:?} slow_overruns={} slow_attempts={} slow_failures={} slow_streak={} slow_quarantined={} slow_removed={} slow_force_keyframes={} healthy_force_keyframes={}",
+            slow_producer.duration_ms,
+            slow_producer.healthy_polls,
+            slow_producer.healthy_output_polls,
+            slow_producer.healthy_batches,
+            slow_producer.healthy_last_batch_ms,
+            slow_producer.healthy_start_delay_p99_us,
+            slow_producer.healthy_start_delay_max_us,
+            slow_producer.healthy_start_delay_over_threshold,
+            slow_producer.healthy_poll_interval_p99_us,
+            slow_producer.healthy_poll_interval_max_us,
+            slow_producer.healthy_poll_interval_over_threshold,
+            slow_producer.slow_capture_calls,
+            slow_producer.slow_state,
+            slow_producer.slow_quarantine_reason,
+            slow_producer.slow_overruns,
+            slow_producer.slow_attempts,
+            slow_producer.slow_failures,
+            slow_producer.slow_consecutive_no_output_overruns,
+            slow_producer.slow_quarantined,
+            slow_producer.removed_slow_track,
+            slow_producer.slow_force_keyframe_calls,
+            slow_producer.healthy_force_keyframe_calls,
+        );
+        println!(
+            "S04 realtime slow_failure: duration_ms={} healthy_polls={} healthy_output_polls={} healthy_batches={} last_batch_ms={} start_delay_p99_us={} start_delay_max_us={} start_delay_over={} interval_p99_us={} interval_max_us={} interval_over={} slow_polls={} slow_state={:?} slow_reason={:?} slow_overruns={} slow_attempts={} slow_failures={} slow_streak={} slow_quarantined={} slow_removed={} slow_force_keyframes={} healthy_force_keyframes={}",
+            slow_failure.duration_ms,
+            slow_failure.healthy_polls,
+            slow_failure.healthy_output_polls,
+            slow_failure.healthy_batches,
+            slow_failure.healthy_last_batch_ms,
+            slow_failure.healthy_start_delay_p99_us,
+            slow_failure.healthy_start_delay_max_us,
+            slow_failure.healthy_start_delay_over_threshold,
+            slow_failure.healthy_poll_interval_p99_us,
+            slow_failure.healthy_poll_interval_max_us,
+            slow_failure.healthy_poll_interval_over_threshold,
+            slow_failure.slow_capture_calls,
+            slow_failure.slow_state,
+            slow_failure.slow_quarantine_reason,
+            slow_failure.slow_overruns,
+            slow_failure.slow_attempts,
+            slow_failure.slow_failures,
+            slow_failure.slow_consecutive_no_output_overruns,
+            slow_failure.slow_quarantined,
+            slow_failure.removed_slow_track,
+            slow_failure.slow_force_keyframe_calls,
+            slow_failure.healthy_force_keyframe_calls,
+        );
     }
 
     #[tokio::test]
@@ -6495,6 +8305,7 @@ mod tests {
             track_id: 1,
             display_id: 0,
             profile_generation: quarantine_generation,
+            track_token: state.media.track_token(1).expect("quarantined token"),
             error: "simulated capture failure on display 0".into(),
         }));
         let (media_tx, media_log, media_thread) = spawn_fake_media_thread();
@@ -6547,6 +8358,7 @@ mod tests {
             track_id: 1,
             display_id: 0,
             profile_generation: terminal_generation,
+            track_token: state.media.track_token(1).expect("terminal token"),
             error: "terminal failure".into(),
         }));
         state
@@ -6567,16 +8379,18 @@ mod tests {
             VideoCodec::H264,
             ChromaFormat::Yuv420,
         ))));
-        backend_state
-            .lock()
-            .configure_errors
-            .insert(0, terminal_error.clone());
+        {
+            let mut fake = backend_state.lock();
+            fake.topology = info.topology.clone();
+            fake.configure_errors.insert(0, terminal_error.clone());
+        }
         let media = FakeMediaLoop::start(Arc::clone(&backend_state)).await;
         let mut state = test_state(
             &info,
             direct_ip(70),
             Arc::new(Mutex::new(AuthThrottle::new())),
         );
+        state.authenticated = true;
         state.view_mode = SessionViewMode::FullDesktop {
             active_display_ids: vec![0, 1],
         };
@@ -6590,9 +8404,37 @@ mod tests {
         state.view_mode = SessionViewMode::FullDesktop {
             active_display_ids: vec![0],
         };
-        let failure = sync_tracks(&mut state, &params.settings, &media.media_tx, &ctl_tx)
+        sync_tracks(&mut state, &params.settings, &media.media_tx, &ctl_tx)
             .await
-            .expect_err("selecting only the terminal display must reject explicitly");
+            .expect("selecting only the terminal display first requests physical confirmation");
+        assert!(state.physical_topology_confirmation_pending);
+        let mut in_flight = false;
+        let reply_rx =
+            start_requested_physical_topology_poll(&mut state, &media.media_tx, &mut in_flight)
+                .expect("the terminal-only selection requests an immediate physical poll");
+        assert!(state.physical_topology_confirmation_pending);
+        assert!(in_flight);
+        state
+            .absorb_terminal_track_failures(&ctl_tx)
+            .expect("an in-flight confirmation must not reject the terminal-only selection");
+        let observation = await_physical_topology_reply(reply_rx, Duration::from_secs(2))
+            .await
+            .expect("fake media loop answers the physical topology poll");
+        assert!(
+            !apply_physical_topology_update(
+                &mut state,
+                &params.settings,
+                &media.media_tx,
+                &ctl_tx,
+                Ok(observation),
+            )
+            .await
+            .expect("unchanged physical topology observation must apply cleanly")
+        );
+        assert!(!state.physical_topology_confirmation_pending);
+        let failure = state
+            .absorb_terminal_track_failures(&ctl_tx)
+            .expect_err("unchanged topology must reject the terminal-only selection");
         assert!(failure.rejection_queued);
         assert!(failure.reason.contains("display 0"));
         assert!(failure.reason.contains(&terminal_error));
@@ -6725,6 +8567,7 @@ mod tests {
             direct_ip(75),
             Arc::new(Mutex::new(AuthThrottle::new())),
         );
+        control.authenticated = true;
         control.view_mode = SessionViewMode::FullDesktop {
             active_display_ids: vec![0, 1],
         };
@@ -6732,9 +8575,7 @@ mod tests {
         control.next_track_id = 3;
         control.media = Arc::clone(&media.media);
         let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel();
-        let failure = control
-            .absorb_terminal_track_failures(&ctl_tx)
-            .expect_err("current all-track failure must reject");
+        let failure = reject_after_unchanged_physical_confirmation(&mut control, &ctl_tx).await;
         assert!(failure.rejection_queued);
         let reason = failure.reason.clone();
         let first = reason
@@ -6753,7 +8594,18 @@ mod tests {
             reason.starts_with("host capture/encode failed: "),
             "rejection must carry the host failure prefix: {reason}"
         );
-        match ctl_rx.try_recv().expect("queued rejection") {
+        match std::iter::from_fn(|| ctl_rx.try_recv().ok())
+            .find(|message| {
+                matches!(
+                    message,
+                    ControlMessage::AuthResult {
+                        accepted: false,
+                        ..
+                    }
+                )
+            })
+            .expect("queued rejection")
+        {
             ControlMessage::AuthResult {
                 accepted,
                 reason,
@@ -6809,6 +8661,7 @@ mod tests {
             direct_ip(76),
             Arc::new(Mutex::new(AuthThrottle::new())),
         );
+        control.authenticated = true;
         control.view_mode = SessionViewMode::FullDesktop {
             active_display_ids: vec![0, 1],
         };
@@ -6816,9 +8669,7 @@ mod tests {
         control.next_track_id = 3;
         control.media = Arc::clone(&media.media);
         let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel();
-        let failure = control
-            .absorb_terminal_track_failures(&ctl_tx)
-            .expect_err("same-tick terminal failures must reject");
+        let failure = reject_after_unchanged_physical_confirmation(&mut control, &ctl_tx).await;
         assert!(failure.rejection_queued);
         assert!(
             failure.reason.contains(
@@ -6839,7 +8690,18 @@ mod tests {
             "rejection must carry the host failure prefix: {}",
             failure.reason
         );
-        match ctl_rx.try_recv().expect("queued rejection") {
+        match std::iter::from_fn(|| ctl_rx.try_recv().ok())
+            .find(|message| {
+                matches!(
+                    message,
+                    ControlMessage::AuthResult {
+                        accepted: false,
+                        ..
+                    }
+                )
+            })
+            .expect("queued rejection")
+        {
             ControlMessage::AuthResult {
                 accepted: false,
                 reason,
@@ -7024,10 +8886,7 @@ mod tests {
         assert_eq!(state.tracks, BTreeMap::from([(2, 1)]));
         let recorded = state.media.take_terminal_tracks();
         assert_eq!(recorded.len(), 1);
-        assert_eq!(
-            (recorded[0].track_id, recorded[0].display_id),
-            (1, 0)
-        );
+        assert_eq!((recorded[0].track_id, recorded[0].display_id), (1, 0));
         assert_eq!(recorded[0].epoch, state.media.current());
         assert_eq!(recorded[0].profile_generation, 1);
         assert_eq!(recorded[0].error, terminal_error);
@@ -7314,11 +9173,13 @@ mod tests {
                 panic!("expected Configure command");
             };
             assert_eq!(
-                media_gate.advance_track_profile_if_current(
-                    track_id,
-                    profile_generation,
-                    media_gate.current(),
-                ),
+                media_gate
+                    .advance_track_profile_if_current(
+                        track_id,
+                        profile_generation,
+                        media_gate.current(),
+                    )
+                    .map(|fence| fence.profile_generation),
                 Some(profile_generation + 1),
                 "fallback must advance the generation captured by the configure"
             );
@@ -7468,7 +9329,11 @@ mod tests {
         let old_epoch = control.media.current();
         let old_track_id = 1;
         let old_generation = 1;
-        assert!(control.media.track_profile_is_current(old_track_id, old_generation));
+        assert!(
+            control
+                .media
+                .track_profile_is_current(old_track_id, old_generation)
+        );
 
         // Leave display 0 for display 1 and then re-enter display 0 under a fresh track id.
         control.view_mode = SessionViewMode::FullDesktop {
@@ -7498,6 +9363,7 @@ mod tests {
             track_id: old_track_id,
             display_id: 0,
             profile_generation: old_generation,
+            track_token: 0,
             error: "stale capture failure on display 0".into(),
         };
         let retired_track_failure = TrackFailure {
@@ -7505,6 +9371,7 @@ mod tests {
             track_id: old_track_id,
             display_id: 0,
             profile_generation: old_generation,
+            track_token: 0,
             error: "retired track failure".into(),
         };
         let stale_generation_failure = TrackFailure {
@@ -7512,6 +9379,7 @@ mod tests {
             track_id: 3,
             display_id: 0,
             profile_generation: 999,
+            track_token: 0,
             error: "stale generation failure".into(),
         };
         {
@@ -7552,6 +9420,7 @@ mod tests {
             track_id: 3,
             display_id: 0,
             profile_generation: 1,
+            track_token: media.media.track_token(3).expect("current token"),
             error: "current capture failure on display 0".into(),
         };
         assert!(media.media.record_terminal_track(current_failure.clone()));
@@ -7712,6 +9581,13 @@ mod tests {
             .expect("new configure must succeed");
         assert_eq!(configured.codec, original.codec);
         assert_eq!(configured.chroma, original.chroma);
+        assert!(media.media.track_control_sent(TrackFence {
+            epoch: media.media.current(),
+            track_id: 1,
+            display_id: 0,
+            profile_generation: reconfigured_generation,
+            track_token: media.media.track_token(1).expect("reconfigured token"),
+        }));
 
         // The old capture's fallback profile must be dropped by the compare-and-advance fence:
         // no announcement and the shared generation remains the reconfigured one.
@@ -7728,7 +9604,11 @@ mod tests {
                 .media
                 .track_profile_is_current(1, reconfigured_generation)
         );
-        assert!(!media.media.track_profile_is_current(1, reconfigured_generation + 1));
+        assert!(
+            !media
+                .media
+                .track_profile_is_current(1, reconfigured_generation + 1)
+        );
         assert!(!media.media.has_all_tracks_failed());
         assert!(media.media.take_terminal_tracks().is_empty());
         assert!(media.media.take_quarantined_tracks().is_empty());
@@ -7767,13 +9647,15 @@ mod tests {
         let generation = gate.begin_track_profile(1);
         let epoch = gate.current();
         assert_eq!(
-            gate.advance_track_profile_if_current(1, generation, epoch),
+            gate.advance_track_profile_if_current(1, generation, epoch)
+                .map(|fence| fence.profile_generation),
             Some(generation + 1),
             "current capture may advance"
         );
         // The same capture generation can never advance twice.
         assert_eq!(
-            gate.advance_track_profile_if_current(1, generation, epoch),
+            gate.advance_track_profile_if_current(1, generation, epoch)
+                .map(|fence| fence.profile_generation),
             None
         );
         let advanced = generation + 1;
@@ -7786,7 +9668,8 @@ mod tests {
         );
         let new_epoch = gate.current();
         assert_eq!(
-            gate.advance_track_profile_if_current(1, advanced, new_epoch),
+            gate.advance_track_profile_if_current(1, advanced, new_epoch)
+                .map(|fence| fence.profile_generation),
             Some(advanced + 1)
         );
         // A fresh configuration generation is rejected even when the epoch matches.
@@ -7797,6 +9680,462 @@ mod tests {
             None,
             "generation change alone must fence a late fallback"
         );
+    }
+
+    #[test]
+    fn committed_old_failure_is_absorbed_without_revoking_the_new_same_track_token() {
+        let info = single_physical_display_info();
+        let mut state = test_state(
+            &info,
+            direct_ip(88),
+            Arc::new(Mutex::new(AuthThrottle::new())),
+        );
+        state.view_mode = SessionViewMode::FullDesktop {
+            active_display_ids: vec![0],
+        };
+        state.tracks = BTreeMap::from([(1, 0)]);
+        let old_generation = state.media.begin_track_profile(1);
+        let old_token = state.media.track_token(1).expect("old token");
+        let old_epoch = state.media.current();
+        let failure = TrackFailure {
+            epoch: old_epoch,
+            track_id: 1,
+            display_id: 0,
+            profile_generation: old_generation,
+            track_token: old_token,
+            error: "old committed terminal failure".into(),
+        };
+        assert!(state.media.register_terminal_track(failure.clone()));
+
+        let before = state.media.invalidate_and_take_terminal();
+        assert!(before.is_empty(), "an in-flight close is not committed yet");
+        let new_generation = state.media.begin_track_profile(1);
+        let new_token = state.media.track_token(1).expect("new token");
+        assert_ne!(new_generation, old_generation);
+        assert_ne!(new_token, old_token);
+        assert!(state.media.commit_terminal_track(failure));
+        assert_eq!(state.media.track_token(1), Some(new_token));
+
+        let (ctl_tx, _ctl_rx) = mpsc::unbounded_channel();
+        state
+            .absorb_terminal_track_failures_with_committed(before, &ctl_tx)
+            .expect("committed terminal state survives the epoch boundary");
+        assert!(state.terminal_displays.contains(&0));
+        assert!(state.tracks.is_empty());
+        assert_eq!(
+            state.media.track_token(1),
+            Some(new_token),
+            "old failure cleanup must not delete the new generation token"
+        );
+    }
+
+    #[test]
+    fn reliable_track_configuration_gates_media_and_send_failure_isolates_the_track() {
+        let gate = MediaGate::new();
+        let generation = gate.begin_track_profile(7);
+        let fence = TrackFence {
+            epoch: gate.current(),
+            track_id: 7,
+            display_id: 3,
+            profile_generation: generation,
+            track_token: gate.track_token(7).expect("token"),
+        };
+        assert!(!gate.record(fence.epoch, 7, fence.track_token, &[]));
+        assert!(gate.track_control_sent(fence));
+        assert!(gate.record(fence.epoch, 7, fence.track_token, &[]));
+
+        let next_generation = gate.begin_track_profile(7);
+        let next = TrackFence {
+            profile_generation: next_generation,
+            track_token: gate.track_token(7).expect("next token"),
+            ..fence
+        };
+        assert!(!gate.record(next.epoch, 7, fence.track_token, &[]));
+        assert!(!gate.record(next.epoch, 7, next.track_token, &[]));
+        assert!(gate.track_control_failed(next, "reliable queue full".into()));
+        assert_eq!(gate.track_token(7), None);
+        let failed = gate.take_quarantined_tracks();
+        assert_eq!(failed.len(), 1);
+        assert!(failed[0].error.contains("reliable queue full"));
+        assert!(!gate.track_control_sent(next));
+    }
+
+    #[test]
+    fn reliable_control_failure_is_explicitly_removed_by_the_control_layer() {
+        let info = single_physical_display_info();
+        let mut state = test_state(
+            &info,
+            direct_ip(89),
+            Arc::new(Mutex::new(AuthThrottle::new())),
+        );
+        state.tracks = BTreeMap::from([(1, 0)]);
+        let generation = state.media.begin_track_profile(1);
+        let fence = TrackFence {
+            epoch: state.media.current(),
+            track_id: 1,
+            display_id: 0,
+            profile_generation: generation,
+            track_token: state.media.track_token(1).expect("token"),
+        };
+        assert!(state.media.track_control_failed(fence, "queue full".into()));
+        let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel();
+        state
+            .absorb_terminal_track_failures(&ctl_tx)
+            .expect("one reliable-control failure terminates its track");
+        assert!(state.tracks.is_empty());
+        assert!(matches!(
+            ctl_rx.try_recv(),
+            Ok(ControlMessage::RemoveVideoTrack { track_id: 1 })
+        ));
+    }
+
+    #[tokio::test]
+    async fn reliable_queue_taking_track_config_keeps_track_ready_after_initial_send_failure() {
+        let session_id = 0xE10F_1058;
+        let info = single_physical_display_info();
+        let host_tx = host_transport_without_active_path(session_id);
+        assert!(
+            host_tx.active_path().is_none(),
+            "the first network send must fail without an active path"
+        );
+        let media = Arc::new(MediaGate::new());
+        let generation = media.begin_track_profile(1);
+        let token = media.track_token(1).expect("track token");
+        let fence = TrackFence {
+            epoch: media.current(),
+            track_id: 1,
+            display_id: 0,
+            profile_generation: generation,
+            track_token: token,
+        };
+        let mut state = test_state(
+            &info,
+            direct_ip(103),
+            Arc::new(Mutex::new(AuthThrottle::new())),
+        );
+        state.authenticated = true;
+        state.tracks = BTreeMap::from([(1, 0)]);
+        state.media = Arc::clone(&media);
+        let (ctl_tx, flush, egress) =
+            spawn_test_egress_task(Arc::clone(&host_tx), Arc::clone(&media));
+        assert!(media.send_track_configuration(
+            fence,
+            configure_video_track_message(1, 0),
+            &ctl_tx,
+        ));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !media.track_is_ready(fence) {
+            assert!(
+                Instant::now() < deadline,
+                "egress must mark the track ready when the reliable queue takes ownership"
+            );
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert_eq!(
+            host_tx.pending_reliable_control_count(),
+            1,
+            "the admitted Configure stays queued for retransmission"
+        );
+        assert_eq!(media.track_token(1), Some(token));
+        assert!(media.take_quarantined_tracks().is_empty());
+        assert!(media.take_terminal_tracks().is_empty());
+
+        state
+            .absorb_terminal_track_failures(&ctl_tx)
+            .expect("queue-owned admission must keep the session healthy");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            host_tx.pending_reliable_control_count(),
+            1,
+            "no RemoveVideoTrack may be queued for an admitted track configuration"
+        );
+        assert!(
+            media.track_is_ready(fence),
+            "the track remains ready while reliable retransmission owns the Configure"
+        );
+        assert_eq!(media.track_token(1), Some(token));
+        assert_eq!(state.tracks, BTreeMap::from([(1, 0)]));
+        assert!(media.take_quarantined_tracks().is_empty());
+        let outcome = flush
+            .flush_async(Duration::from_secs(3))
+            .await
+            .expect("flush outcome");
+        assert!(!outcome.acknowledged);
+        assert_eq!(
+            outcome.pending_control, 1,
+            "without an active path the admitted Configure stays pending"
+        );
+        assert!(
+            outcome.send_error.is_none(),
+            "a queue-owned initial send failure must not be reported to Flush: {:?}",
+            outcome.send_error
+        );
+        egress.abort();
+        let _ = egress.await;
+    }
+
+    #[tokio::test]
+    async fn reliable_queue_admission_failure_isolates_track_and_removes_it() {
+        let session_id = 0xE10F_1059;
+        let info = single_physical_display_info();
+        let host_tx = host_transport_without_active_path(session_id);
+        for _ in 0..prismadesk_net::MAX_PENDING_RELIABLE_CONTROL_MESSAGES {
+            assert!(
+                host_tx
+                    .send_control(&ControlMessage::VideoFeedback(
+                        VideoFeedback::RequestKeyframe { track_id: 1 }
+                    ))
+                    .await
+                    .is_err(),
+                "filling the reliable queue without an active path still fails the first send"
+            );
+        }
+        assert_eq!(
+            host_tx.pending_reliable_control_count(),
+            prismadesk_net::MAX_PENDING_RELIABLE_CONTROL_MESSAGES
+        );
+        let media = Arc::new(MediaGate::new());
+        let generation = media.begin_track_profile(1);
+        let token = media.track_token(1).expect("track token");
+        let fence = TrackFence {
+            epoch: media.current(),
+            track_id: 1,
+            display_id: 0,
+            profile_generation: generation,
+            track_token: token,
+        };
+        let mut state = test_state(
+            &info,
+            direct_ip(104),
+            Arc::new(Mutex::new(AuthThrottle::new())),
+        );
+        state.authenticated = true;
+        state.tracks = BTreeMap::from([(1, 0)]);
+        state.media = Arc::clone(&media);
+        let (egress_tx, _flush, egress) =
+            spawn_test_egress_task(Arc::clone(&host_tx), Arc::clone(&media));
+        assert!(media.send_track_configuration(
+            fence,
+            configure_video_track_message(1, 0),
+            &egress_tx,
+        ));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while media.track_token(1).is_some() {
+            assert!(
+                Instant::now() < deadline,
+                "a full reliable queue must reject admission and isolate the track"
+            );
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert!(!media.track_is_ready(fence));
+
+        state
+            .absorb_terminal_track_failures(&egress_tx)
+            .expect("one isolated track must not reject the session");
+        assert!(state.tracks.is_empty());
+        let record = state
+            .track_failures
+            .get(&0)
+            .expect("isolated track failure must be recorded for its display");
+        assert_eq!(record.track_id, 1);
+        assert!(
+            record.error.starts_with(TRACK_CONTROL_SEND_FAILURE_PREFIX),
+            "unexpected isolation error: {}",
+            record.error
+        );
+        assert!(
+            record.error.contains("reliable control queue full"),
+            "unexpected isolation error: {}",
+            record.error
+        );
+        assert!(media.take_quarantined_tracks().is_empty());
+        assert!(media.take_terminal_tracks().is_empty());
+        let failure = tokio::time::timeout(Duration::from_secs(3), egress)
+            .await
+            .expect("egress must finish the bounded critical retry before the test timeout")
+            .expect("egress task join");
+        let reason = failure.expect_err(
+            "a full reliable queue must end egress with an explicit reason instead of dropping RemoveVideoTrack",
+        );
+        assert!(
+            reason.contains("RemoveVideoTrack"),
+            "the explicit reason must name the critical control: {reason}"
+        );
+        assert!(
+            reason.contains("reliable control queue full"),
+            "the explicit reason must include the admission failure: {reason}"
+        );
+        assert_eq!(
+            host_tx.pending_reliable_control_count(),
+            prismadesk_net::MAX_PENDING_RELIABLE_CONTROL_MESSAGES,
+            "the failed critical admission must leave the full queue unchanged"
+        );
+    }
+
+    #[tokio::test]
+    async fn reliable_queue_full_remove_is_admitted_once_after_capacity_frees() {
+        let session_id = 0xE10F_105A;
+        let (client_tx, host_tx, client_addr, host_addr) =
+            loopback_transports_without_active_path(session_id);
+        for _ in 0..prismadesk_net::MAX_PENDING_RELIABLE_CONTROL_MESSAGES {
+            assert!(
+                host_tx
+                    .send_control(&ControlMessage::VideoFeedback(
+                        VideoFeedback::RequestKeyframe { track_id: 1 }
+                    ))
+                    .await
+                    .is_err(),
+                "filling the reliable queue without an active path still fails the first send"
+            );
+        }
+        assert_eq!(
+            host_tx.pending_reliable_control_count(),
+            prismadesk_net::MAX_PENDING_RELIABLE_CONTROL_MESSAGES
+        );
+        let media = Arc::new(MediaGate::new());
+        let (egress_tx, _flush, egress) =
+            spawn_test_egress_task(Arc::clone(&host_tx), Arc::clone(&media));
+        egress_tx
+            .send(ControlMessage::RemoveVideoTrack { track_id: 7 })
+            .expect("queue the critical removal on the egress FIFO");
+        // Wait for the observable hook proving the first admission attempt already failed while
+        // the queue was full instead of assuming egress ran within a fixed sleep.
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            media.wait_for_critical_admission_failure(),
+        )
+        .await
+        .expect("egress must attempt and fail the first admission while the queue is full");
+        assert!(!egress.is_finished());
+
+        host_tx.set_direct_peer(client_addr, TransportTier::LanDirect);
+        client_tx.set_direct_peer(host_addr, TransportTier::LanDirect);
+        let (removed_tx, mut removed_rx) = mpsc::unbounded_channel::<u16>();
+        let client_peer = Arc::clone(&client_tx);
+        let client_task = tokio::spawn(async move {
+            loop {
+                match client_peer.recv_event().await {
+                    Ok(InboundMediaEvent::Control(ControlMessage::RemoveVideoTrack {
+                        track_id,
+                    })) => {
+                        if removed_tx.send(track_id).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+            }
+        });
+        let host_peer = Arc::clone(&host_tx);
+        let host_task = tokio::spawn(async move { while host_peer.recv_event().await.is_ok() {} });
+
+        let track_id = tokio::time::timeout(Duration::from_secs(3), removed_rx.recv())
+            .await
+            .expect("released capacity must admit the critical removal before retry exhaustion")
+            .expect("remove notification channel");
+        assert_eq!(track_id, 7);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(
+            removed_rx.try_recv().is_err(),
+            "the critical removal must be admitted exactly once"
+        );
+        assert!(
+            !egress.is_finished(),
+            "egress must remain healthy after admitting the deferred critical control"
+        );
+        client_task.abort();
+        host_task.abort();
+        let _ = client_task.await;
+        let _ = host_task.await;
+        egress.abort();
+        let _ = egress.await;
+    }
+
+    #[tokio::test]
+    async fn set_streaming_without_a_lifetime_token_reports_an_explicit_terminal_failure() {
+        let state = Arc::new(Mutex::new(FakeMediaBackendState::new(e10_profile(
+            VideoCodec::H264,
+            ChromaFormat::Yuv420,
+        ))));
+        let media = FakeMediaLoop::start(Arc::clone(&state)).await;
+        media.set_streaming(vec![(9, 0)]);
+        let failure = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let failures = media.media.take_terminal_tracks();
+                if let Some(failure) = failures.into_iter().next() {
+                    break failure;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("missing token must be reported, not silently skipped");
+        assert_eq!((failure.track_id, failure.display_id), (9, 0));
+        assert!(failure.error.contains("no lifetime token"));
+        assert_eq!(state.lock().close_calls, vec![0]);
+    }
+
+    #[test]
+    fn fallback_configure_and_remove_have_one_shared_ordering_fence() {
+        for remove_first in [false, true] {
+            let gate = MediaGate::new();
+            let generation = gate.begin_track_profile(1);
+            let capture = TrackFence {
+                epoch: gate.current(),
+                track_id: 1,
+                display_id: 0,
+                profile_generation: generation,
+                track_token: gate.track_token(1).expect("capture token"),
+            };
+            gate.track_control_sent(capture);
+            let profile = e10_profile(VideoCodec::H264, ChromaFormat::Yuv420);
+            let message = || {
+                ControlMessage::ConfigureVideoTrack(VideoTrackConfig {
+                    track_id: 1,
+                    target_id: 0,
+                    codec: profile.codec,
+                    chroma: profile.chroma,
+                    bit_depth: profile.bit_depth,
+                    quality_mode: profile.quality_mode,
+                    width: profile.width,
+                    height: profile.height,
+                    target_fps: profile.target_fps,
+                    max_bitrate_kbps: profile.max_bitrate_kbps,
+                    intra_refresh: profile.intra_refresh,
+                })
+            };
+            let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel();
+            let fallback = if remove_first {
+                gate.invalidate_track_and_send(1, &ctl_tx);
+                gate.advance_track_profile_and_send(capture, message(), &ctl_tx)
+            } else {
+                let advanced = gate.advance_track_profile_and_send(capture, message(), &ctl_tx);
+                gate.invalidate_track_and_send(1, &ctl_tx);
+                advanced
+            };
+            let messages: Vec<ControlMessage> =
+                std::iter::from_fn(|| ctl_rx.try_recv().ok()).collect();
+            if remove_first {
+                assert!(fallback.is_none());
+                assert_eq!(messages.len(), 1);
+                assert!(matches!(
+                    messages[0],
+                    ControlMessage::RemoveVideoTrack { track_id: 1 }
+                ));
+            } else {
+                assert!(fallback.is_some());
+                assert_eq!(messages.len(), 2);
+                assert!(matches!(
+                    messages[0],
+                    ControlMessage::ConfigureVideoTrack(_)
+                ));
+                assert!(matches!(
+                    messages[1],
+                    ControlMessage::RemoveVideoTrack { track_id: 1 }
+                ));
+            }
+        }
     }
 
     #[tokio::test]
@@ -7813,10 +10152,24 @@ mod tests {
         let (shard_tx, shard_rx) = media_flow::async_video_queue(HOST_VIDEO_QUEUE_LIMITS);
         let media = Arc::new(MediaGate::with_video_queue(shard_tx.invalidator()));
         let epoch = media.current();
-        media.ensure_track(1);
-        media.ensure_track(2);
+        let closed_generation = media.begin_track_profile(1);
+        let healthy_generation = media.begin_track_profile(2);
         let closed_token = media.track_token(1).expect("track 1 token");
         let healthy_token = media.track_token(2).expect("track 2 token");
+        assert!(media.track_control_sent(TrackFence {
+            epoch,
+            track_id: 1,
+            display_id: 0,
+            profile_generation: closed_generation,
+            track_token: closed_token,
+        }));
+        assert!(media.track_control_sent(TrackFence {
+            epoch,
+            track_id: 2,
+            display_id: 1,
+            profile_generation: healthy_generation,
+            track_token: healthy_token,
+        }));
         let closed_shards = FecVideoPacketizer::new(0)
             .packetize_frame(1, 0, 41, true, false, 0, 0, &[7; 512])
             .expect("closed track shards");
@@ -7870,7 +10223,9 @@ mod tests {
         )
         .await
         .expect("active NACK");
-        let (_, track_id, token, shard) = retx_rx.try_recv().expect("closed track is initially active");
+        let (_, track_id, token, shard) = retx_rx
+            .try_recv()
+            .expect("closed track is initially active");
         assert_eq!((track_id, token), (1, closed_token));
         assert_eq!(shard.header.track_id, 1);
         handle_event(
@@ -8516,14 +10871,14 @@ mod tests {
             "the dedicated poll timer must tick every 500 ms"
         );
         assert!(
-            maybe_request_physical_topology_poll(&state, &media_tx, &mut in_flight).is_none(),
+            maybe_request_physical_topology_poll(&mut state, &media_tx, &mut in_flight).is_none(),
             "unauthenticated sessions must not poll"
         );
         assert!(media_rx.try_recv().is_err());
         assert!(!in_flight);
 
         state.authenticated = true;
-        let reply_rx = maybe_request_physical_topology_poll(&state, &media_tx, &mut in_flight)
+        let reply_rx = maybe_request_physical_topology_poll(&mut state, &media_tx, &mut in_flight)
             .expect("authenticated session polls on the timer tick");
         assert!(in_flight);
         match media_rx.try_recv().expect("poll command queued") {
@@ -8540,13 +10895,13 @@ mod tests {
             info.topology
         );
         assert!(
-            maybe_request_physical_topology_poll(&state, &media_tx, &mut in_flight).is_none(),
+            maybe_request_physical_topology_poll(&mut state, &media_tx, &mut in_flight).is_none(),
             "only one poll may be in flight"
         );
         assert!(media_rx.try_recv().is_err());
         assert!(in_flight);
         in_flight = false;
-        let _second = maybe_request_physical_topology_poll(&state, &media_tx, &mut in_flight)
+        let _second = maybe_request_physical_topology_poll(&mut state, &media_tx, &mut in_flight)
             .expect("next fixed poll after the reply");
         assert!(in_flight);
     }
@@ -9427,7 +11782,426 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn physical_hotplug_single_display_failure_budget_defers_until_two_polls_confirm_empty_topology() {
+    async fn hot_unplug_immediate_confirmation_in_flight_defers_until_unchanged_response() {
+        let info = single_physical_display_info();
+        let (params, _) = test_params(0xE060_0100, "Secret99");
+        let mut state = test_state(
+            &info,
+            direct_ip(100),
+            Arc::new(Mutex::new(AuthThrottle::new())),
+        );
+        state.authenticated = true;
+        state.tracks = BTreeMap::from([(1, 0)]);
+        let generation = state.media.begin_track_profile(1);
+        let failure = TrackFailure {
+            epoch: state.media.current(),
+            track_id: 1,
+            display_id: 0,
+            profile_generation: generation,
+            track_token: state.media.track_token(1).expect("failure token"),
+            error: "display disappeared after the preceding poll".into(),
+        };
+        assert!(state.media.record_quarantined_track(failure.clone()));
+        assert!(
+            state
+                .media
+                .record_all_tracks_failed(state.media.current(), vec![failure])
+        );
+        let (media_tx, media_rx) = std_mpsc::channel();
+        let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel();
+
+        state
+            .absorb_terminal_track_failures(&ctl_tx)
+            .expect("failure before the first removal candidate must not reject");
+        assert!(state.physical_topology_candidate.is_none());
+        assert!(state.physical_topology_confirmation_pending);
+        assert!(state.deferred_all_tracks_failed.is_some());
+        let mut in_flight = false;
+        let mut reply_rx =
+            start_requested_physical_topology_poll(&mut state, &media_tx, &mut in_flight)
+                .expect("the deferred failure requests an immediate physical poll");
+        assert!(in_flight);
+        assert!(
+            state.physical_topology_confirmation_pending,
+            "starting the immediate poll must keep the confirmation pending"
+        );
+        let poll_reply = match media_rx.try_recv().expect("poll command queued") {
+            MediaCmd::PollPhysicalTopology { reply } => reply,
+            _ => panic!("expected PollPhysicalTopology"),
+        };
+        assert!(
+            reply_rx.try_recv().is_err(),
+            "the poll oneshot must still be unanswered"
+        );
+        state
+            .absorb_terminal_track_failures(&ctl_tx)
+            .expect("an unanswered in-flight confirmation must keep deferring");
+        state
+            .absorb_terminal_track_failures(&ctl_tx)
+            .expect("a second in-flight absorb pass must also defer");
+        let early_controls: Vec<ControlMessage> =
+            std::iter::from_fn(|| ctl_rx.try_recv().ok()).collect();
+        assert!(!early_controls.iter().any(|message| matches!(
+            message,
+            ControlMessage::AuthResult {
+                accepted: false,
+                ..
+            }
+        )));
+        assert!(state.physical_topology_confirmation_pending);
+
+        poll_reply
+            .send(Ok(info.topology.clone()))
+            .expect("deliver the unchanged physical observation");
+        let observation = await_physical_topology_reply(reply_rx, Duration::from_secs(2))
+            .await
+            .expect("unchanged physical topology observation");
+        assert!(
+            !apply_physical_topology_update(
+                &mut state,
+                &params.settings,
+                &media_tx,
+                &ctl_tx,
+                Ok(observation),
+            )
+            .await
+            .expect("unchanged physical topology observation must apply cleanly")
+        );
+        assert!(!state.physical_topology_confirmation_pending);
+        let failure = state
+            .absorb_terminal_track_failures(&ctl_tx)
+            .expect_err("unchanged topology rejects after the consumed confirmation");
+        assert!(failure.rejection_queued);
+        assert_eq!(
+            failure.reason,
+            "host capture/encode failed: track 1 (display 0): display disappeared after the preceding poll"
+        );
+    }
+
+    #[tokio::test]
+    async fn in_flight_unanswered_confirmation_still_rejects_at_total_deferral_deadline() {
+        let info = single_physical_display_info();
+        let (params, _) = test_params(0xE060_0102, "Secret99");
+        let (media_tx, media_rx) = std_mpsc::channel();
+        let mut state = test_state(
+            &info,
+            direct_ip(105),
+            Arc::new(Mutex::new(AuthThrottle::new())),
+        );
+        state.authenticated = true;
+        state.tracks = BTreeMap::from([(1, 0)]);
+        let generation = state.media.begin_track_profile(1);
+        let failure = TrackFailure {
+            epoch: state.media.current(),
+            track_id: 1,
+            display_id: 0,
+            profile_generation: generation,
+            track_token: state.media.track_token(1).expect("failure token"),
+            error: "no response before deadline".into(),
+        };
+        assert!(state.media.record_quarantined_track(failure.clone()));
+        assert!(
+            state
+                .media
+                .record_all_tracks_failed(state.media.current(), vec![failure])
+        );
+        let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel();
+        state
+            .absorb_terminal_track_failures(&ctl_tx)
+            .expect("the initial failure requests a bounded confirmation");
+        let started = state.all_tracks_failure_defer_started.expect("deadline");
+        let mut in_flight = false;
+        let reply_rx =
+            start_requested_physical_topology_poll(&mut state, &media_tx, &mut in_flight)
+                .expect("the deferred failure starts an immediate physical poll");
+        assert!(in_flight);
+        let poll_reply = match media_rx.try_recv().expect("poll command queued") {
+            MediaCmd::PollPhysicalTopology { reply } => reply,
+            _ => panic!("expected PollPhysicalTopology"),
+        };
+        // Spawn the production bounded timeout task around the unanswered poll; the media thread
+        // never replies, so the 2 s enumeration timeout converts it into an Err observation.
+        let (poll_tx, mut poll_rx) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let observation =
+                await_physical_topology_reply(reply_rx, PHYSICAL_TOPOLOGY_ENUM_TIMEOUT).await;
+            let _ = poll_tx.send(observation);
+        });
+        state
+            .absorb_terminal_track_failures(&ctl_tx)
+            .expect("the in-flight confirmation defers before the total deadline");
+        let observation = tokio::time::timeout(Duration::from_secs(3), poll_rx.recv())
+            .await
+            .expect("the spawned poll task must finish after the enumeration timeout")
+            .expect("poll result");
+        let error = observation.expect_err("an unanswered poll must time out into Err");
+        assert!(
+            error.contains("timed out"),
+            "unexpected poll error: {error}"
+        );
+        assert!(
+            started.elapsed() >= PHYSICAL_TOPOLOGY_ENUM_TIMEOUT - Duration::from_millis(100),
+            "the poll task must wait for the production enumeration timeout"
+        );
+        assert!(
+            started.elapsed() < ALL_TRACK_FAILURE_TOPOLOGY_DEFER_LIMIT,
+            "the 2 s timeout must finish before the 3 s deferral deadline"
+        );
+        in_flight = false;
+        assert!(
+            !apply_physical_topology_update(
+                &mut state,
+                &params.settings,
+                &media_tx,
+                &ctl_tx,
+                Err(error),
+            )
+            .await
+            .expect("the timeout observation must apply cleanly")
+        );
+        assert!(state.physical_topology_confirmation_pending);
+        assert!(state.physical_topology_candidate.is_none());
+        assert_eq!(state.all_tracks_failure_defer_started, Some(started));
+        state
+            .absorb_terminal_track_failures(&ctl_tx)
+            .expect("the failure still defers after the 2 s timeout within the 3 s deadline");
+        let _retry_reply_rx =
+            start_requested_physical_topology_poll(&mut state, &media_tx, &mut in_flight)
+                .expect("the next tick starts a single-flight retry poll");
+        assert!(in_flight);
+        let _retry_poll_reply = match media_rx.try_recv().expect("retry poll command queued") {
+            MediaCmd::PollPhysicalTopology { reply } => reply,
+            _ => panic!("expected PollPhysicalTopology"),
+        };
+        let remaining = ALL_TRACK_FAILURE_TOPOLOGY_DEFER_LIMIT.saturating_sub(started.elapsed());
+        if !remaining.is_zero() {
+            tokio::time::sleep(remaining + Duration::from_millis(20)).await;
+        }
+        let rejection = state
+            .absorb_terminal_track_failures(&ctl_tx)
+            .expect_err("an unanswered confirmation cannot outlive the total deferral deadline");
+        assert!(rejection.reason.contains("no response before deadline"));
+        assert!(state.physical_topology_confirmation_pending);
+        let messages: Vec<ControlMessage> = std::iter::from_fn(|| ctl_rx.try_recv().ok()).collect();
+        assert!(messages.iter().any(|message| matches!(
+            message,
+            ControlMessage::AuthResult {
+                accepted: false,
+                ..
+            }
+        )));
+        drop(poll_reply);
+    }
+
+    #[tokio::test]
+    async fn in_flight_immediate_confirmation_connects_after_consecutive_empty_observations() {
+        let info = single_physical_display_info();
+        let (params, _) = test_params(0xE060_0101, "Secret99");
+        let (media_tx, media_rx) = std_mpsc::channel();
+        let mut state = test_state(
+            &info,
+            direct_ip(102),
+            Arc::new(Mutex::new(AuthThrottle::new())),
+        );
+        state.authenticated = true;
+        state.tracks = BTreeMap::from([(1, 0)]);
+        let generation = state.media.begin_track_profile(1);
+        let failure = TrackFailure {
+            epoch: state.media.current(),
+            track_id: 1,
+            display_id: 0,
+            profile_generation: generation,
+            track_token: state.media.track_token(1).expect("failure token"),
+            error: "display removed while streaming".into(),
+        };
+        assert!(state.media.record_quarantined_track(failure.clone()));
+        assert!(
+            state
+                .media
+                .record_all_tracks_failed(state.media.current(), vec![failure])
+        );
+        let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel();
+        state
+            .absorb_terminal_track_failures(&ctl_tx)
+            .expect("the initial failure requests a bounded confirmation");
+        assert!(state.physical_topology_confirmation_pending);
+        let mut in_flight = false;
+        let reply_rx =
+            start_requested_physical_topology_poll(&mut state, &media_tx, &mut in_flight)
+                .expect("the deferred failure starts an immediate physical poll");
+        assert!(state.physical_topology_confirmation_pending);
+        assert!(in_flight);
+        let poll_reply = match media_rx.try_recv().expect("poll command queued") {
+            MediaCmd::PollPhysicalTopology { reply } => reply,
+            _ => panic!("expected PollPhysicalTopology"),
+        };
+        state
+            .absorb_terminal_track_failures(&ctl_tx)
+            .expect("the in-flight confirmation must keep deferring");
+        let empty = DisplayTopology {
+            displays: Vec::new(),
+            privacy_blank_screen: false,
+        };
+        poll_reply
+            .send(Ok(empty.clone()))
+            .expect("deliver the first empty observation");
+        let observation = await_physical_topology_reply(reply_rx, Duration::from_secs(2))
+            .await
+            .expect("first empty physical topology observation");
+        assert!(
+            !apply_physical_topology_update(
+                &mut state,
+                &params.settings,
+                &media_tx,
+                &ctl_tx,
+                Ok(observation),
+            )
+            .await
+            .expect("first empty observation records a candidate")
+        );
+        assert!(!state.physical_topology_confirmation_pending);
+        state
+            .absorb_terminal_track_failures(&ctl_tx)
+            .expect("the pending empty candidate keeps deferring");
+        assert!(
+            apply_physical_topology_update(
+                &mut state,
+                &params.settings,
+                &media_tx,
+                &ctl_tx,
+                Ok(empty),
+            )
+            .await
+            .expect("second empty observation confirms the removal")
+        );
+        assert!(state.topology.displays.is_empty());
+        state
+            .absorb_terminal_track_failures(&ctl_tx)
+            .expect("the confirmed empty selection keeps the session connected");
+        assert!(state.deferred_all_tracks_failed.is_none());
+        let messages: Vec<ControlMessage> = std::iter::from_fn(|| ctl_rx.try_recv().ok()).collect();
+        assert!(
+            messages.iter().any(|message| matches!(
+                message,
+                ControlMessage::DisplayTopologyChanged(topology) if topology.displays.is_empty()
+            )),
+            "confirmed removal must announce the empty topology: {messages:?}"
+        );
+        assert!(
+            !messages.iter().any(|message| matches!(
+                message,
+                ControlMessage::AuthResult {
+                    accepted: false,
+                    ..
+                }
+            )),
+            "consecutive empty observations must keep the session alive: {messages:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn changing_physical_candidates_cannot_extend_all_failure_deferral_forever() {
+        let info = single_physical_display_info();
+        let (params, _) = test_params(0xE060_0110, "Secret99");
+        let (media_tx, _media_rx) = std_mpsc::channel();
+        let mut state = test_state(
+            &info,
+            direct_ip(101),
+            Arc::new(Mutex::new(AuthThrottle::new())),
+        );
+        state.authenticated = true;
+        state.tracks = BTreeMap::from([(1, 0)]);
+        let generation = state.media.begin_track_profile(1);
+        let failure = TrackFailure {
+            epoch: state.media.current(),
+            track_id: 1,
+            display_id: 0,
+            profile_generation: generation,
+            track_token: state.media.track_token(1).expect("failure token"),
+            error: "persistent failure".into(),
+        };
+        assert!(state.media.record_quarantined_track(failure.clone()));
+        assert!(
+            state
+                .media
+                .record_all_tracks_failed(state.media.current(), vec![failure])
+        );
+        let (ctl_tx, _ctl_rx) = mpsc::unbounded_channel();
+        state
+            .absorb_terminal_track_failures(&ctl_tx)
+            .expect("the initial failure requests a bounded confirmation");
+        assert!(state.physical_topology_confirmation_pending);
+        let started = state.all_tracks_failure_defer_started.expect("deadline");
+        let removed = DisplayTopology {
+            displays: Vec::new(),
+            privacy_blank_screen: false,
+        };
+        let resized = DisplayTopology {
+            displays: vec![physical_descriptor(0, true, 0, 1280, 720)],
+            privacy_blank_screen: false,
+        };
+
+        // Alternating observations replace the pending candidate instead of confirming it. Each
+        // change still covers the failed display, so deferral stays governed by the fixed total
+        // deadline rather than restarting or outliving it.
+        assert!(
+            !apply_physical_topology_update(
+                &mut state,
+                &params.settings,
+                &media_tx,
+                &ctl_tx,
+                Ok(removed.clone()),
+            )
+            .await
+            .expect("first changed observation")
+        );
+        assert_eq!(state.physical_topology_candidate, Some(removed.clone()));
+        state
+            .absorb_terminal_track_failures(&ctl_tx)
+            .expect("first pending candidate defers");
+        assert!(
+            !apply_physical_topology_update(
+                &mut state,
+                &params.settings,
+                &media_tx,
+                &ctl_tx,
+                Ok(resized.clone()),
+            )
+            .await
+            .expect("second distinct observation replaces the candidate")
+        );
+        assert_eq!(state.physical_topology_candidate, Some(resized.clone()));
+        state
+            .absorb_terminal_track_failures(&ctl_tx)
+            .expect("changed pending candidate defers within the deadline");
+        assert!(
+            !apply_physical_topology_update(
+                &mut state,
+                &params.settings,
+                &media_tx,
+                &ctl_tx,
+                Ok(removed.clone()),
+            )
+            .await
+            .expect("third distinct observation replaces the candidate again")
+        );
+        assert_eq!(state.physical_topology_candidate, Some(removed));
+        assert_eq!(
+            state.all_tracks_failure_defer_started,
+            Some(started),
+            "changing candidates must not reset the total deferral deadline"
+        );
+        state.all_tracks_failure_defer_started =
+            Some(started - ALL_TRACK_FAILURE_TOPOLOGY_DEFER_LIMIT);
+        let rejection = state
+            .absorb_terminal_track_failures(&ctl_tx)
+            .expect_err("changing candidates cannot extend the total deadline");
+        assert!(rejection.reason.contains("persistent failure"));
+    }
+
+    #[tokio::test]
+    async fn physical_hotplug_single_display_failure_budget_defers_until_two_polls_confirm_empty_topology()
+     {
         let info = single_physical_display_info();
         let (params, _) = test_params(0xE060_0019, "Secret99");
         let fake_state = Arc::new(Mutex::new({
@@ -9581,10 +12355,15 @@ mod tests {
             track_id: 1,
             display_id: 0,
             profile_generation: generation,
+            track_token: state.media.track_token(1).expect("failure token"),
             error: "simulated capture failure on display 0".into(),
         };
         assert!(state.media.record_quarantined_track(failure.clone()));
-        assert!(state.media.record_all_tracks_failed(state.media.current(), vec![failure]));
+        assert!(
+            state
+                .media
+                .record_all_tracks_failed(state.media.current(), vec![failure])
+        );
         let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel();
         let empty = DisplayTopology {
             displays: Vec::new(),
@@ -9633,8 +12412,7 @@ mod tests {
             failure.reason
         );
         assert!(state.deferred_all_tracks_failed.is_none());
-        let messages: Vec<ControlMessage> =
-            std::iter::from_fn(|| ctl_rx.try_recv().ok()).collect();
+        let messages: Vec<ControlMessage> = std::iter::from_fn(|| ctl_rx.try_recv().ok()).collect();
         assert_eq!(
             messages
                 .iter()
@@ -9686,12 +12464,17 @@ mod tests {
                 track_id,
                 display_id,
                 profile_generation: generation,
+                track_token: state.media.track_token(track_id).expect("failure token"),
                 error: format!("simulated capture failure on display {display_id}"),
             };
             assert!(state.media.record_quarantined_track(failure.clone()));
             failures.push(failure);
         }
-        assert!(state.media.record_all_tracks_failed(state.media.current(), failures));
+        assert!(
+            state
+                .media
+                .record_all_tracks_failed(state.media.current(), failures)
+        );
         let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel();
         // Candidate removes only display 0; display 1 is unchanged and keeps failing.
         let observed = DisplayTopology {
@@ -9729,8 +12512,7 @@ mod tests {
             failure.reason
         );
         assert!(state.deferred_all_tracks_failed.is_none());
-        let messages: Vec<ControlMessage> =
-            std::iter::from_fn(|| ctl_rx.try_recv().ok()).collect();
+        let messages: Vec<ControlMessage> = std::iter::from_fn(|| ctl_rx.try_recv().ok()).collect();
         assert!(messages.iter().any(|message| matches!(
             message,
             ControlMessage::AuthResult {
@@ -9758,7 +12540,12 @@ mod tests {
     async fn terminal_configure_error_state(
         session_id: u64,
         terminal_error: &str,
-    ) -> (CtlState, FakeMediaLoop, mpsc::UnboundedSender<ControlMessage>, mpsc::UnboundedReceiver<ControlMessage>) {
+    ) -> (
+        CtlState,
+        FakeMediaLoop,
+        mpsc::UnboundedSender<ControlMessage>,
+        mpsc::UnboundedReceiver<ControlMessage>,
+    ) {
         let info = two_physical_display_info();
         let (params, _) = test_params(session_id, "Secret99");
         let fake_state = Arc::new(Mutex::new({
@@ -9802,17 +12589,18 @@ mod tests {
             track_id: 2,
             display_id: 1,
             profile_generation: 1,
-            error: format!(
-                "{E10_TERMINAL_PREFIX}: display 1 rejected the compatibility encode"
-            ),
+            track_token: state.media.track_token(2).expect("display 1 token"),
+            error: format!("{E10_TERMINAL_PREFIX}: display 1 rejected the compatibility encode"),
         };
         // The media summary contains only display 1; display 0 failed during Configure and
         // never entered the media thread's local failed_tracks.
         assert!(state.media.record_terminal_track(media_failure.clone()));
-        assert!(state.media.record_all_tracks_failed(epoch, vec![media_failure]));
-        let failure = state
-            .absorb_terminal_track_failures(&ctl_tx)
-            .expect_err("all selected displays failed; control-recorded failure must count");
+        assert!(
+            state
+                .media
+                .record_all_tracks_failed(epoch, vec![media_failure])
+        );
+        let failure = reject_after_unchanged_physical_confirmation(&mut state, &ctl_tx).await;
         assert!(failure.rejection_queued);
         assert!(
             failure
@@ -9828,8 +12616,7 @@ mod tests {
             "missing display 1 detail: {}",
             failure.reason
         );
-        let messages: Vec<ControlMessage> =
-            std::iter::from_fn(|| ctl_rx.try_recv().ok()).collect();
+        let messages: Vec<ControlMessage> = std::iter::from_fn(|| ctl_rx.try_recv().ok()).collect();
         assert!(messages.iter().any(|message| matches!(
             message,
             ControlMessage::AuthResult {
@@ -9841,7 +12628,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn all_tracks_failure_rejects_configure_terminal_failure_with_last_failure_split_absorb() {
+    async fn all_tracks_failure_rejects_configure_terminal_failure_with_last_failure_split_absorb()
+    {
         let terminal_error =
             format!("{E10_TERMINAL_PREFIX}: display 0 rejected the compatibility encode");
         let (mut state, _media, ctl_tx, _ctl_rx) =
@@ -9852,9 +12640,8 @@ mod tests {
             track_id: 2,
             display_id: 1,
             profile_generation: 1,
-            error: format!(
-                "{E10_TERMINAL_PREFIX}: display 1 rejected the compatibility encode"
-            ),
+            track_token: state.media.track_token(2).expect("display 1 token"),
+            error: format!("{E10_TERMINAL_PREFIX}: display 1 rejected the compatibility encode"),
         };
         // First absorb consumes only the media failure while the summary is not yet recorded.
         assert!(state.media.record_terminal_track(media_failure.clone()));
@@ -9865,10 +12652,12 @@ mod tests {
         assert!(state.track_failures.contains_key(&0));
         assert!(state.track_failures.contains_key(&1));
         // The all-tracks summary arrives in a later absorb pass and must still reject.
-        assert!(state.media.record_all_tracks_failed(epoch, vec![media_failure]));
-        let failure = state
-            .absorb_terminal_track_failures(&ctl_tx)
-            .expect_err("deferred summary must reject once it covers the all-failed selection");
+        assert!(
+            state
+                .media
+                .record_all_tracks_failed(epoch, vec![media_failure])
+        );
+        let failure = reject_after_unchanged_physical_confirmation(&mut state, &ctl_tx).await;
         assert!(failure.rejection_queued);
         assert!(
             failure
@@ -9919,6 +12708,7 @@ mod tests {
             track_id: 1,
             display_id: 0,
             profile_generation: 1,
+            track_token: state.media.track_token(1).expect("first token"),
             error: "old epoch terminal failure on display 0".into(),
         };
         assert!(state.media.record_terminal_track(first_failure));
@@ -9946,13 +12736,16 @@ mod tests {
             track_id: 2,
             display_id: 1,
             profile_generation: 2,
+            track_token: state.media.track_token(2).expect("second token"),
             error: "new epoch terminal failure on display 1".into(),
         };
         assert!(state.media.record_terminal_track(second_failure.clone()));
-        assert!(state.media.record_all_tracks_failed(second_epoch, vec![second_failure]));
-        let failure = state
-            .absorb_terminal_track_failures(&ctl_tx)
-            .expect_err("terminal display kept selected plus newly failed track must reject");
+        assert!(
+            state
+                .media
+                .record_all_tracks_failed(second_epoch, vec![second_failure])
+        );
+        let failure = reject_after_unchanged_physical_confirmation(&mut state, &ctl_tx).await;
         assert!(failure.rejection_queued);
         assert!(
             failure
@@ -9994,6 +12787,7 @@ mod tests {
             track_id: 1,
             display_id: 0,
             profile_generation: generation,
+            track_token: state.media.track_token(1).expect("terminal token"),
             error: "terminal failure on display 0".into(),
         };
         assert!(state.media.record_terminal_track(failure.clone()));
@@ -10020,10 +12814,15 @@ mod tests {
             track_id: 3,
             display_id: 0,
             profile_generation: retired_generation,
+            track_token: state.media.track_token(3).expect("retired token"),
             error: "deselected display failure".into(),
         };
         assert!(state.media.record_terminal_track(retired_failure.clone()));
-        assert!(state.media.record_all_tracks_failed(epoch, vec![retired_failure]));
+        assert!(
+            state
+                .media
+                .record_all_tracks_failed(epoch, vec![retired_failure])
+        );
         state
             .absorb_terminal_track_failures(&ctl_tx)
             .expect("failure of a deselected display must not reject");
@@ -10068,6 +12867,7 @@ mod tests {
             track_id: 1,
             display_id: 0,
             profile_generation: generation,
+            track_token: state.media.track_token(1).expect("failure token"),
             error: "simulated capture failure on display 0".into(),
         };
         // Model the media thread publishing the all-tracks summary after the control layer
@@ -10076,9 +12876,7 @@ mod tests {
         assert!(state.media.record_all_tracks_failed(epoch, vec![failure]));
         assert!(state.track_failures.is_empty());
         let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel();
-        let failure = state
-            .absorb_terminal_track_failures(&ctl_tx)
-            .expect_err("all active tracks failed even before the per-track record is absorbed");
+        let failure = reject_after_unchanged_physical_confirmation(&mut state, &ctl_tx).await;
         assert!(failure.rejection_queued);
         assert!(
             failure
@@ -10094,8 +12892,7 @@ mod tests {
             "the rejection detail must not degrade to an empty track list: {}",
             failure.reason
         );
-        let messages: Vec<ControlMessage> =
-            std::iter::from_fn(|| ctl_rx.try_recv().ok()).collect();
+        let messages: Vec<ControlMessage> = std::iter::from_fn(|| ctl_rx.try_recv().ok()).collect();
         assert!(messages.iter().any(|message| matches!(
             message,
             ControlMessage::AuthResult {
@@ -10105,5 +12902,975 @@ mod tests {
             } if reason == &failure.reason
         )));
         let _ = (params, media_tx);
+    }
+
+    #[tokio::test]
+    async fn failed_confirmation_keeps_deferral_until_total_deadline() {
+        let info = single_physical_display_info();
+        let (params, _) = test_params(0xE060_0130, "Secret99");
+        let (media_tx, media_rx) = std_mpsc::channel();
+        let mut state = test_state(
+            &info,
+            direct_ip(106),
+            Arc::new(Mutex::new(AuthThrottle::new())),
+        );
+        state.authenticated = true;
+        state.tracks = BTreeMap::from([(1, 0)]);
+        let generation = state.media.begin_track_profile(1);
+        let failure = TrackFailure {
+            epoch: state.media.current(),
+            track_id: 1,
+            display_id: 0,
+            profile_generation: generation,
+            track_token: state.media.track_token(1).expect("failure token"),
+            error: "display read failed mid-confirm".into(),
+        };
+        assert!(state.media.record_quarantined_track(failure.clone()));
+        assert!(
+            state
+                .media
+                .record_all_tracks_failed(state.media.current(), vec![failure])
+        );
+        let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel();
+        state
+            .absorb_terminal_track_failures(&ctl_tx)
+            .expect("the initial failure requests a bounded confirmation");
+        assert!(state.physical_topology_confirmation_pending);
+        let started = state.all_tracks_failure_defer_started.expect("deadline");
+        let request_generation = state.physical_topology_confirmation_generation;
+        for attempt in 0..2 {
+            let mut in_flight = false;
+            let reply_rx =
+                start_requested_physical_topology_poll(&mut state, &media_tx, &mut in_flight)
+                    .expect("a failed confirmation retries a single poll");
+            assert!(in_flight);
+            assert_eq!(
+                state.physical_topology_poll_owner,
+                Some(request_generation),
+                "each retry stays owned by the same confirmation request"
+            );
+            let poll_reply = match media_rx.try_recv().expect("poll command queued") {
+                MediaCmd::PollPhysicalTopology { reply } => reply,
+                _ => panic!("expected PollPhysicalTopology"),
+            };
+            poll_reply
+                .send(Err(format!("enumeration failed {attempt}")))
+                .expect("deliver the read failure");
+            let error = await_physical_topology_reply(reply_rx, Duration::from_secs(2))
+                .await
+                .expect_err("a failed enumeration reply stays an Err observation");
+            assert!(
+                !apply_physical_topology_update(
+                    &mut state,
+                    &params.settings,
+                    &media_tx,
+                    &ctl_tx,
+                    Err(error),
+                )
+                .await
+                .expect("the failed observation must apply cleanly")
+            );
+            assert!(state.physical_topology_candidate.is_none());
+            assert!(
+                state.physical_topology_confirmation_pending,
+                "an Err observation must not clear pending"
+            );
+            assert_eq!(
+                state.all_tracks_failure_defer_started,
+                Some(started),
+                "consecutive Err observations must not restart the deadline"
+            );
+            assert_eq!(
+                state.physical_topology_confirmation_generation,
+                request_generation
+            );
+            state
+                .absorb_terminal_track_failures(&ctl_tx)
+                .expect("a failed confirmation still defers within the total deadline");
+            assert_eq!(state.all_tracks_failure_defer_started, Some(started));
+        }
+        let messages: Vec<ControlMessage> = std::iter::from_fn(|| ctl_rx.try_recv().ok()).collect();
+        assert!(
+            !messages.iter().any(|message| matches!(
+                message,
+                ControlMessage::AuthResult {
+                    accepted: false,
+                    ..
+                }
+            )),
+            "failed polls within the deadline must not reject the session: {messages:?}"
+        );
+        state.all_tracks_failure_defer_started =
+            Some(started - ALL_TRACK_FAILURE_TOPOLOGY_DEFER_LIMIT);
+        let rejection = state
+            .absorb_terminal_track_failures(&ctl_tx)
+            .expect_err("consecutive failed polls cannot outlive the total deadline");
+        assert!(rejection.reason.contains("display read failed mid-confirm"));
+    }
+
+    #[tokio::test]
+    async fn failed_confirmation_then_unchanged_ok_rejects_after_clearing_pending() {
+        let info = single_physical_display_info();
+        let (params, _) = test_params(0xE060_0132, "Secret99");
+        let (media_tx, media_rx) = std_mpsc::channel();
+        let mut state = test_state(
+            &info,
+            direct_ip(108),
+            Arc::new(Mutex::new(AuthThrottle::new())),
+        );
+        state.authenticated = true;
+        state.tracks = BTreeMap::from([(1, 0)]);
+        let generation = state.media.begin_track_profile(1);
+        let failure = TrackFailure {
+            epoch: state.media.current(),
+            track_id: 1,
+            display_id: 0,
+            profile_generation: generation,
+            track_token: state.media.track_token(1).expect("failure token"),
+            error: "display gone after failed read".into(),
+        };
+        assert!(state.media.record_quarantined_track(failure.clone()));
+        assert!(
+            state
+                .media
+                .record_all_tracks_failed(state.media.current(), vec![failure])
+        );
+        let (ctl_tx, _ctl_rx) = mpsc::unbounded_channel();
+        state
+            .absorb_terminal_track_failures(&ctl_tx)
+            .expect("the initial failure requests a bounded confirmation");
+        let started = state.all_tracks_failure_defer_started.expect("deadline");
+
+        let mut in_flight = false;
+        let failed_reply_rx =
+            start_requested_physical_topology_poll(&mut state, &media_tx, &mut in_flight)
+                .expect("first confirmation poll");
+        let failed_poll_reply = match media_rx.try_recv().expect("poll command queued") {
+            MediaCmd::PollPhysicalTopology { reply } => reply,
+            _ => panic!("expected PollPhysicalTopology"),
+        };
+        failed_poll_reply
+            .send(Err("first read failed".into()))
+            .expect("deliver failed read");
+        let error = await_physical_topology_reply(failed_reply_rx, Duration::from_secs(2))
+            .await
+            .expect_err("failed read stays Err");
+        in_flight = false;
+        assert!(
+            !apply_physical_topology_update(
+                &mut state,
+                &params.settings,
+                &media_tx,
+                &ctl_tx,
+                Err(error),
+            )
+            .await
+            .expect("failed observation applies cleanly")
+        );
+        assert!(state.physical_topology_confirmation_pending);
+        state
+            .absorb_terminal_track_failures(&ctl_tx)
+            .expect("a failed read keeps deferring");
+
+        let ok_reply_rx =
+            start_requested_physical_topology_poll(&mut state, &media_tx, &mut in_flight)
+                .expect("retry confirmation poll");
+        assert!(in_flight);
+        let ok_poll_reply = match media_rx.try_recv().expect("retry poll command queued") {
+            MediaCmd::PollPhysicalTopology { reply } => reply,
+            _ => panic!("expected PollPhysicalTopology"),
+        };
+        ok_poll_reply
+            .send(Ok(info.topology.clone()))
+            .expect("deliver unchanged observation");
+        let observation = await_physical_topology_reply(ok_reply_rx, Duration::from_secs(2))
+            .await
+            .expect("unchanged observation");
+        assert!(
+            !apply_physical_topology_update(
+                &mut state,
+                &params.settings,
+                &media_tx,
+                &ctl_tx,
+                Ok(observation),
+            )
+            .await
+            .expect("unchanged observation applies cleanly")
+        );
+        assert!(!state.physical_topology_confirmation_pending);
+        assert!(state.physical_topology_candidate.is_none());
+        assert_eq!(state.all_tracks_failure_defer_started, Some(started));
+        let rejection = state
+            .absorb_terminal_track_failures(&ctl_tx)
+            .expect_err("a successful unchanged observation rejects immediately");
+        assert!(rejection.reason.contains("display gone after failed read"));
+    }
+
+    #[tokio::test]
+    async fn unauthenticated_observation_does_not_clear_pending_confirmation() {
+        let info = single_physical_display_info();
+        let (params, _) = test_params(0xE060_0133, "Secret99");
+        let (media_tx, media_rx) = std_mpsc::channel();
+        let mut state = test_state(
+            &info,
+            direct_ip(109),
+            Arc::new(Mutex::new(AuthThrottle::new())),
+        );
+        state.authenticated = true;
+        state.tracks = BTreeMap::from([(1, 0)]);
+        let generation = state.media.begin_track_profile(1);
+        let failure = TrackFailure {
+            epoch: state.media.current(),
+            track_id: 1,
+            display_id: 0,
+            profile_generation: generation,
+            track_token: state.media.track_token(1).expect("failure token"),
+            error: "unauthenticated observation".into(),
+        };
+        assert!(state.media.record_quarantined_track(failure.clone()));
+        assert!(
+            state
+                .media
+                .record_all_tracks_failed(state.media.current(), vec![failure])
+        );
+        let (ctl_tx, _ctl_rx) = mpsc::unbounded_channel();
+        state
+            .absorb_terminal_track_failures(&ctl_tx)
+            .expect("the initial failure requests a bounded confirmation");
+        assert!(state.physical_topology_confirmation_pending);
+        let started = state.all_tracks_failure_defer_started.expect("deadline");
+        let mut in_flight = false;
+        let _reply_rx =
+            start_requested_physical_topology_poll(&mut state, &media_tx, &mut in_flight)
+                .expect("start poll before authentication is lost");
+        let _poll_reply = match media_rx.try_recv().expect("poll command queued") {
+            MediaCmd::PollPhysicalTopology { reply } => reply,
+            _ => panic!("expected PollPhysicalTopology"),
+        };
+        state.authenticated = false;
+        state.physical_topology_candidate = Some(info.topology.clone());
+        assert!(
+            !apply_physical_topology_update(
+                &mut state,
+                &params.settings,
+                &media_tx,
+                &ctl_tx,
+                Ok(info.topology.clone()),
+            )
+            .await
+            .expect("unauthenticated observation is ignored")
+        );
+        assert!(
+            state.physical_topology_confirmation_pending,
+            "the unauthenticated early return must not mark the confirmation complete"
+        );
+        assert!(state.physical_topology_candidate.is_none());
+        assert_eq!(state.all_tracks_failure_defer_started, Some(started));
+    }
+
+    #[tokio::test]
+    async fn stale_periodic_poll_does_not_satisfy_new_confirmation_request() {
+        let info = single_physical_display_info();
+        let (params, _) = test_params(0xE060_0134, "Secret99");
+        let (media_tx, media_rx) = std_mpsc::channel();
+        let mut state = test_state(
+            &info,
+            direct_ip(110),
+            Arc::new(Mutex::new(AuthThrottle::new())),
+        );
+        state.authenticated = true;
+        state.tracks = BTreeMap::from([(1, 0)]);
+        let generation = state.media.begin_track_profile(1);
+        let failure = TrackFailure {
+            epoch: state.media.current(),
+            track_id: 1,
+            display_id: 0,
+            profile_generation: generation,
+            track_token: state.media.track_token(1).expect("failure token"),
+            error: "display disappeared after the stale poll".into(),
+        };
+        assert!(state.media.record_quarantined_track(failure.clone()));
+        assert!(
+            state
+                .media
+                .record_all_tracks_failed(state.media.current(), vec![failure])
+        );
+        let (ctl_tx, _ctl_rx) = mpsc::unbounded_channel();
+        let mut in_flight = false;
+        let old_reply_rx =
+            maybe_request_physical_topology_poll(&mut state, &media_tx, &mut in_flight)
+                .expect("periodic poll in flight before the failure");
+        assert!(in_flight);
+        assert_eq!(
+            state.physical_topology_poll_owner, None,
+            "a periodic poll started before the request is unowned"
+        );
+        let old_poll_reply = match media_rx.try_recv().expect("periodic poll command queued") {
+            MediaCmd::PollPhysicalTopology { reply } => reply,
+            _ => panic!("expected PollPhysicalTopology"),
+        };
+
+        state
+            .absorb_terminal_track_failures(&ctl_tx)
+            .expect("the failure requests confirmation while the old poll is in flight");
+        assert!(state.physical_topology_confirmation_pending);
+        let started = state.all_tracks_failure_defer_started.expect("deadline");
+        let request_generation = state.physical_topology_confirmation_generation;
+        assert!(
+            start_requested_physical_topology_poll(&mut state, &media_tx, &mut in_flight).is_none(),
+            "single-flight keeps waiting for the old poll"
+        );
+        assert!(media_rx.try_recv().is_err());
+
+        old_poll_reply
+            .send(Ok(info.topology.clone()))
+            .expect("deliver the stale unchanged observation");
+        let old_observation = await_physical_topology_reply(old_reply_rx, Duration::from_secs(2))
+            .await
+            .expect("stale unchanged observation");
+        in_flight = false;
+        assert!(
+            !apply_physical_topology_update(
+                &mut state,
+                &params.settings,
+                &media_tx,
+                &ctl_tx,
+                Ok(old_observation),
+            )
+            .await
+            .expect("stale observation applies without confirming the request")
+        );
+        assert!(
+            state.physical_topology_confirmation_pending,
+            "the old periodic poll must not clear the new confirmation request"
+        );
+        state
+            .absorb_terminal_track_failures(&ctl_tx)
+            .expect("the new confirmation request still defers after the stale response");
+        assert_eq!(state.all_tracks_failure_defer_started, Some(started));
+
+        let new_reply_rx =
+            start_requested_physical_topology_poll(&mut state, &media_tx, &mut in_flight)
+                .expect("the next tick starts a poll owned by the confirmation request");
+        assert!(in_flight);
+        assert_eq!(
+            state.physical_topology_poll_owner,
+            Some(request_generation),
+            "the replacement poll belongs to the pending confirmation generation"
+        );
+        let new_poll_reply = match media_rx
+            .try_recv()
+            .expect("confirmation poll command queued")
+        {
+            MediaCmd::PollPhysicalTopology { reply } => reply,
+            _ => panic!("expected PollPhysicalTopology"),
+        };
+        assert!(state.physical_topology_confirmation_pending);
+        new_poll_reply
+            .send(Ok(info.topology.clone()))
+            .expect("deliver the owned unchanged observation");
+        let new_observation = await_physical_topology_reply(new_reply_rx, Duration::from_secs(2))
+            .await
+            .expect("owned unchanged observation");
+        assert!(
+            !apply_physical_topology_update(
+                &mut state,
+                &params.settings,
+                &media_tx,
+                &ctl_tx,
+                Ok(new_observation),
+            )
+            .await
+            .expect("owned observation applies cleanly")
+        );
+        assert!(!state.physical_topology_confirmation_pending);
+        let rejection = state
+            .absorb_terminal_track_failures(&ctl_tx)
+            .expect_err("only the owned observation confirms and rejects");
+        assert!(
+            rejection
+                .reason
+                .contains("display disappeared after the stale poll")
+        );
+    }
+
+    #[tokio::test]
+    async fn deferred_all_tracks_failure_removes_control_failed_track_once() {
+        let info = single_physical_display_info();
+        let (_params, _) = test_params(0xE060_0135, "Secret99");
+        let mut state = test_state(
+            &info,
+            direct_ip(111),
+            Arc::new(Mutex::new(AuthThrottle::new())),
+        );
+        state.authenticated = true;
+        state.tracks = BTreeMap::from([(1, 0)]);
+        let generation = state.media.begin_track_profile(1);
+        let token = state.media.track_token(1).expect("track token");
+        let fence = TrackFence {
+            epoch: state.media.current(),
+            track_id: 1,
+            display_id: 0,
+            profile_generation: generation,
+            track_token: token,
+        };
+        let failure = TrackFailure {
+            epoch: fence.epoch,
+            track_id: 1,
+            display_id: 0,
+            profile_generation: generation,
+            track_token: token,
+            error: format!("{TRACK_CONTROL_SEND_FAILURE_PREFIX}reliable control queue full"),
+        };
+        assert!(
+            state
+                .media
+                .record_all_tracks_failed(fence.epoch, vec![failure])
+        );
+        assert!(
+            state
+                .media
+                .track_control_failed(fence, "reliable control queue full".into())
+        );
+        let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel();
+        state
+            .absorb_terminal_track_failures(&ctl_tx)
+            .expect("the all-tracks failure defers for physical confirmation");
+        assert!(state.physical_topology_confirmation_pending);
+        assert!(state.tracks.is_empty());
+        let messages: Vec<ControlMessage> = std::iter::from_fn(|| ctl_rx.try_recv().ok()).collect();
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|message| matches!(
+                    message,
+                    ControlMessage::RemoveVideoTrack { track_id } if *track_id == 1
+                ))
+                .count(),
+            1,
+            "the defer branch must not resend a removal already queued for a control failure: {messages:?}"
+        );
+        assert!(!messages.iter().any(|message| matches!(
+            message,
+            ControlMessage::AuthResult {
+                accepted: false,
+                ..
+            }
+        )));
+    }
+
+    #[tokio::test]
+    async fn sync_tracks_during_pending_confirmation_starts_new_generation_and_deadline() {
+        let session_id = 0xE060_0136;
+        let (params, _) = test_params(session_id, "Secret99");
+        let info = single_physical_display_info();
+        let terminal_error = format!("{E10_TERMINAL_PREFIX}: display 0 is terminal");
+        let backend_state = Arc::new(Mutex::new({
+            let mut state =
+                FakeMediaBackendState::new(e10_profile(VideoCodec::H264, ChromaFormat::Yuv420));
+            state.topology = info.topology.clone();
+            state.configure_errors.insert(0, terminal_error.clone());
+            state
+        }));
+        let media = FakeMediaLoop::start(Arc::clone(&backend_state)).await;
+        let mut state = test_state(
+            &info,
+            direct_ip(112),
+            Arc::new(Mutex::new(AuthThrottle::new())),
+        );
+        state.authenticated = true;
+        state.view_mode = SessionViewMode::FullDesktop {
+            active_display_ids: vec![0],
+        };
+        state.media = Arc::clone(&media.media);
+        let (ctl_tx, _ctl_rx) = mpsc::unbounded_channel();
+        sync_tracks(&mut state, &params.settings, &media.media_tx, &ctl_tx)
+            .await
+            .expect("terminal configure failure parks behind a bounded confirmation");
+        assert!(state.physical_topology_confirmation_pending);
+        assert!(state.deferred_all_tracks_failed.is_some());
+        let old_generation = state.physical_topology_confirmation_generation;
+        let old_started = state
+            .all_tracks_failure_defer_started
+            .expect("old deferral deadline");
+        let mut in_flight = false;
+        let old_reply_rx =
+            start_requested_physical_topology_poll(&mut state, &media.media_tx, &mut in_flight)
+                .expect("the pending confirmation starts an immediate poll");
+        assert!(in_flight);
+        assert_eq!(
+            state.physical_topology_poll_owner,
+            Some(old_generation),
+            "the first poll belongs to the old confirmation generation"
+        );
+        let old_observation = await_physical_topology_reply(old_reply_rx, Duration::from_secs(2))
+            .await
+            .expect("fake media loop answers the old physical poll");
+        // Age the old request past its limit so only a fresh deadline can let the new request defer.
+        state.all_tracks_failure_defer_started =
+            Some(old_started - ALL_TRACK_FAILURE_TOPOLOGY_DEFER_LIMIT);
+
+        // A capability or view-mode change runs sync_tracks while the old poll reply has not been
+        // consumed yet; the epoch change discards the stale summary and the new all-failure pass
+        // must start generation N+1 with its own deadline.
+        sync_tracks(&mut state, &params.settings, &media.media_tx, &ctl_tx)
+            .await
+            .expect("resync after the epoch change starts a fresh confirmation request");
+        assert!(
+            state.physical_topology_confirmation_pending,
+            "the new all-tracks failure requests confirmation again"
+        );
+        assert!(state.deferred_all_tracks_failed.is_some());
+        let new_generation = state.physical_topology_confirmation_generation;
+        assert!(
+            new_generation > old_generation,
+            "a new confirmation request must advance the generation even if the old request was pending: old={old_generation} new={new_generation}"
+        );
+        let new_started = state
+            .all_tracks_failure_defer_started
+            .expect("new deferral deadline");
+        assert!(
+            new_started > old_started - ALL_TRACK_FAILURE_TOPOLOGY_DEFER_LIMIT,
+            "the new request must not inherit the aged-out old deadline"
+        );
+        assert!(new_started.elapsed() < ALL_TRACK_FAILURE_TOPOLOGY_DEFER_LIMIT);
+        assert_eq!(
+            state.physical_topology_poll_owner, None,
+            "the old in-flight poll cannot own the new request generation"
+        );
+
+        // The old poll reply arrives after the epoch change and must not satisfy the new request.
+        in_flight = false;
+        assert!(
+            !apply_physical_topology_update(
+                &mut state,
+                &params.settings,
+                &media.media_tx,
+                &ctl_tx,
+                Ok(old_observation),
+            )
+            .await
+            .expect("old unchanged observation applies cleanly")
+        );
+        assert!(
+            state.physical_topology_confirmation_pending,
+            "the old poll Ok must not clear the new pending confirmation"
+        );
+        assert_eq!(
+            state.physical_topology_confirmation_generation,
+            new_generation
+        );
+        state
+            .absorb_terminal_track_failures(&ctl_tx)
+            .expect("the new confirmation still defers after the stale observation");
+        assert_eq!(state.all_tracks_failure_defer_started, Some(new_started));
+
+        let new_reply_rx =
+            start_requested_physical_topology_poll(&mut state, &media.media_tx, &mut in_flight)
+                .expect("the next tick starts a retry poll for the new generation");
+        assert!(in_flight);
+        assert_eq!(
+            state.physical_topology_poll_owner,
+            Some(new_generation),
+            "the replacement poll is owned by generation N+1"
+        );
+        let new_observation = await_physical_topology_reply(new_reply_rx, Duration::from_secs(2))
+            .await
+            .expect("fake media loop answers the new poll");
+        assert!(
+            !apply_physical_topology_update(
+                &mut state,
+                &params.settings,
+                &media.media_tx,
+                &ctl_tx,
+                Ok(new_observation),
+            )
+            .await
+            .expect("owned unchanged observation applies cleanly")
+        );
+        assert!(!state.physical_topology_confirmation_pending);
+        let rejection = state
+            .absorb_terminal_track_failures(&ctl_tx)
+            .expect_err("the owned unchanged observation rejects the deferred failure");
+        assert!(rejection.reason.contains("display 0 is terminal"));
+    }
+
+    #[tokio::test]
+    async fn track_recovery_without_failure_summary_clears_pending_confirmation() {
+        let session_id = 0xE060_0137;
+        let (params, _) = test_params(session_id, "Secret99");
+        let info = single_physical_display_info();
+        let backend_state = Arc::new(Mutex::new({
+            let mut state =
+                FakeMediaBackendState::new(e10_profile(VideoCodec::H264, ChromaFormat::Yuv420));
+            state.topology = info.topology.clone();
+            state
+        }));
+        let media = FakeMediaLoop::start(Arc::clone(&backend_state)).await;
+        let mut state = test_state(
+            &info,
+            direct_ip(113),
+            Arc::new(Mutex::new(AuthThrottle::new())),
+        );
+        state.authenticated = true;
+        state.view_mode = SessionViewMode::FullDesktop {
+            active_display_ids: vec![0],
+        };
+        state.media = Arc::clone(&media.media);
+        let (ctl_tx, _ctl_rx) = mpsc::unbounded_channel();
+        sync_tracks(&mut state, &params.settings, &media.media_tx, &ctl_tx)
+            .await
+            .expect("initial healthy track configuration");
+        assert_eq!(state.tracks.len(), 1);
+        let (&track_id, &display_id) = state.tracks.iter().next().expect("configured track");
+        assert!(state.media.track_profile_is_current(track_id, 1));
+        let token = state.media.track_token(track_id).expect("track token");
+        let epoch = state.media.current();
+        let failure = TrackFailure {
+            epoch,
+            track_id,
+            display_id,
+            profile_generation: 1,
+            track_token: token,
+            error: "quarantined track failure".into(),
+        };
+        assert!(state.media.record_quarantined_track(failure.clone()));
+        assert!(state.media.record_all_tracks_failed(epoch, vec![failure]));
+        state
+            .absorb_terminal_track_failures(&ctl_tx)
+            .expect("the all-tracks failure requests bounded confirmation");
+        assert!(state.physical_topology_confirmation_pending);
+        assert!(state.deferred_all_tracks_failed.is_some());
+        assert!(state.tracks.is_empty());
+        state
+            .absorb_terminal_track_failures(&ctl_tx)
+            .expect("an unanswered confirmation keeps deferring");
+        assert!(state.physical_topology_confirmation_pending);
+
+        // Recovery: a healthy resync restores a track and must end the old confirmation request.
+        sync_tracks(&mut state, &params.settings, &media.media_tx, &ctl_tx)
+            .await
+            .expect("healthy reconfigure restores the track");
+        assert!(!state.tracks.is_empty());
+        assert!(
+            !state.physical_topology_confirmation_pending,
+            "track recovery without a failure summary must clear the pending confirmation"
+        );
+        assert!(state.deferred_all_tracks_failed.is_none());
+        assert!(state.all_tracks_failure_defer_started.is_none());
+        assert_eq!(state.physical_topology_poll_owner, None);
+        let mut in_flight = false;
+        assert!(
+            start_requested_physical_topology_poll(&mut state, &media.media_tx, &mut in_flight)
+                .is_none(),
+            "a recovered track without a summary must not keep polling on every tick"
+        );
+        assert!(!in_flight);
+        state
+            .absorb_terminal_track_failures(&ctl_tx)
+            .expect("recovered track stays healthy");
+        assert!(!state.physical_topology_confirmation_pending);
+
+        // A residual pending flag without any failure summary is also cleared by the next absorb.
+        state.physical_topology_confirmation_pending = true;
+        state
+            .absorb_terminal_track_failures(&ctl_tx)
+            .expect("no summary means no confirmation work");
+        assert!(!state.physical_topology_confirmation_pending);
+    }
+
+    #[tokio::test]
+    async fn cross_tick_dual_track_failure_announces_remove_once() {
+        let session_id = 0xE060_0138;
+        let info = two_physical_display_info();
+        let backend_state = Arc::new(Mutex::new({
+            let mut state =
+                FakeMediaBackendState::new(e10_profile(VideoCodec::H264, ChromaFormat::Yuv420));
+            state.topology = info.topology.clone();
+            // Display 0 fails on tick 1 while display 1 stays healthy; display 1 fails on tick 2.
+            state.terminal_displays.insert(0);
+            state.terminal_after_captures.insert(1, 2);
+            state
+        }));
+        let mut media = FakeMediaLoop::start(Arc::clone(&backend_state)).await;
+        media.configure_track(1, 0).await;
+        media.configure_track(2, 1).await;
+        media.set_streaming_at_fps(vec![(1, 0), (2, 1)], 360);
+        wait_for_all_tracks_failed(&media).await;
+
+        let media_messages: Vec<ControlMessage> =
+            std::iter::from_fn(|| media.ctl_rx.try_recv().ok()).collect();
+        let mut media_removed: Vec<u16> = media_messages
+            .iter()
+            .filter_map(|message| match message {
+                ControlMessage::RemoveVideoTrack { track_id } => Some(*track_id),
+                _ => None,
+            })
+            .collect();
+        media_removed.sort_unstable();
+        assert_eq!(
+            media_removed,
+            vec![1],
+            "tick 1 must remove only the failed active track and tick 2 records the summary: {media_messages:?}"
+        );
+
+        let (_params, _) = test_params(session_id, "Secret99");
+        let mut control = test_state(
+            &info,
+            direct_ip(114),
+            Arc::new(Mutex::new(AuthThrottle::new())),
+        );
+        control.authenticated = true;
+        control.view_mode = SessionViewMode::FullDesktop {
+            active_display_ids: vec![0, 1],
+        };
+        control.tracks = BTreeMap::from([(1, 0), (2, 1)]);
+        control.next_track_id = 3;
+        control.media = Arc::clone(&media.media);
+        let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel();
+        control
+            .absorb_terminal_track_failures(&ctl_tx)
+            .expect("the cross-tick all-tracks failure defers for physical confirmation");
+        assert!(control.physical_topology_confirmation_pending);
+        let control_messages: Vec<ControlMessage> =
+            std::iter::from_fn(|| ctl_rx.try_recv().ok()).collect();
+        let control_removed: Vec<u16> = control_messages
+            .iter()
+            .filter_map(|message| match message {
+                ControlMessage::RemoveVideoTrack { track_id } => Some(*track_id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            control_removed,
+            vec![2],
+            "the deferred branch must announce only the track the media thread did not announce: {control_messages:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn set_streaming_missing_token_announces_remove_once() {
+        let session_id = 0xE060_0139;
+        let info = single_physical_display_info();
+        let backend_state = Arc::new(Mutex::new({
+            let mut state =
+                FakeMediaBackendState::new(e10_profile(VideoCodec::H264, ChromaFormat::Yuv420));
+            state.topology = info.topology.clone();
+            state
+        }));
+        let mut media = FakeMediaLoop::start(Arc::clone(&backend_state)).await;
+        media.configure_track(9, 0).await;
+        media.media.invalidate_track(9);
+        media.set_streaming(vec![(9, 0)]);
+        wait_for_all_tracks_failed(&media).await;
+
+        let media_messages: Vec<ControlMessage> =
+            std::iter::from_fn(|| media.ctl_rx.try_recv().ok()).collect();
+        let media_removed: Vec<u16> = media_messages
+            .iter()
+            .filter_map(|message| match message {
+                ControlMessage::RemoveVideoTrack { track_id } => Some(*track_id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            media_removed,
+            vec![9],
+            "SetStreaming missing-token announces the removal once: {media_messages:?}"
+        );
+
+        let (_params, _) = test_params(session_id, "Secret99");
+        let mut control = test_state(
+            &info,
+            direct_ip(115),
+            Arc::new(Mutex::new(AuthThrottle::new())),
+        );
+        control.authenticated = true;
+        control.view_mode = SessionViewMode::FullDesktop {
+            active_display_ids: vec![0],
+        };
+        control.tracks = BTreeMap::from([(9, 0)]);
+        control.next_track_id = 10;
+        control.media = Arc::clone(&media.media);
+        let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel();
+        control
+            .absorb_terminal_track_failures(&ctl_tx)
+            .expect("the missing-token all-tracks failure defers for physical confirmation");
+        assert!(control.physical_topology_confirmation_pending);
+        let control_messages: Vec<ControlMessage> =
+            std::iter::from_fn(|| ctl_rx.try_recv().ok()).collect();
+        assert!(
+            !control_messages.iter().any(|message| matches!(
+                message,
+                ControlMessage::RemoveVideoTrack { track_id } if *track_id == 9
+            )),
+            "the deferred branch must not re-announce a track already removed by SetStreaming: {control_messages:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn reliable_non_critical_control_initial_send_failure_is_not_reported_to_flush() {
+        let session_id = 0xE10F_105B;
+        let host_tx = host_transport_without_active_path(session_id);
+        assert!(host_tx.active_path().is_none());
+        let media = Arc::new(MediaGate::new());
+        let (egress_tx, flush, egress) =
+            spawn_test_egress_task(Arc::clone(&host_tx), Arc::clone(&media));
+        let message = privacy_status_message((
+            false,
+            prismadesk_proto::encode_privacy_curtain_coverage(0, 2),
+            false,
+            false,
+        ));
+        assert!(!is_critical_control_message(&message));
+        assert!(!uses_unreliable_control_path(&message));
+        egress_tx
+            .send(message)
+            .expect("queue non-critical reliable control on the egress FIFO");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while host_tx.pending_reliable_control_count() == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "the reliable queue must take ownership even when the initial send fails"
+            );
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert_eq!(host_tx.pending_reliable_control_count(), 1);
+        let outcome = flush
+            .flush_async(Duration::from_secs(4))
+            .await
+            .expect("flush outcome");
+        assert!(!outcome.acknowledged);
+        assert_eq!(outcome.pending_control, 1);
+        assert!(
+            outcome.send_error.is_none(),
+            "a queue-owned initial send failure of non-critical reliable control must not be reported to Flush: {:?}",
+            outcome.send_error
+        );
+        assert!(
+            !egress.is_finished(),
+            "a queue-owned non-critical control must not end egress"
+        );
+        egress.abort();
+        let _ = egress.await;
+    }
+
+    #[tokio::test]
+    async fn unreliable_pong_fallback_does_not_feed_flush_send_error() {
+        let session_id = 0xE10F_105C;
+        let host_tx = host_transport_without_active_path(session_id);
+        assert!(host_tx.active_path().is_none());
+        let media = Arc::new(MediaGate::new());
+        let (egress_tx, flush, egress) =
+            spawn_test_egress_task(Arc::clone(&host_tx), Arc::clone(&media));
+        let pong = ControlMessage::Pong {
+            client_send_us: 1,
+            host_recv_us: 2,
+        };
+        assert!(uses_unreliable_control_path(&pong));
+        egress_tx
+            .send(pong)
+            .expect("queue unreliable Pong on the egress FIFO");
+        let outcome = flush
+            .flush_async(Duration::from_secs(2))
+            .await
+            .expect("flush outcome");
+        assert!(outcome.acknowledged);
+        assert_eq!(outcome.pending_control, 0);
+        assert!(
+            outcome.send_error.is_none(),
+            "an unreliable Pong send failure must not be reported as a reliable-control admission failure: {:?}",
+            outcome.send_error
+        );
+        egress.abort();
+        let _ = egress.await;
+    }
+
+    #[test]
+    fn unreliable_control_path_matches_transport_early_exit_classification() {
+        let pointer = InputEvent::MouseMoveAbsolute {
+            surface_id: 0,
+            norm_x: 0.5,
+            norm_y: 0.5,
+        };
+        let reliable = privacy_status_message((
+            false,
+            prismadesk_proto::encode_privacy_curtain_coverage(0, 2),
+            false,
+            false,
+        ));
+        let cases: Vec<(ControlMessage, bool)> = vec![
+            (ControlMessage::Ping { client_send_us: 1 }, true),
+            (
+                ControlMessage::Pong {
+                    client_send_us: 1,
+                    host_recv_us: 2,
+                },
+                true,
+            ),
+            (ControlMessage::InputBatch(vec![pointer.clone()]), true),
+            (
+                ControlMessage::InputBatch(vec![InputEvent::MouseMoveRelative { dx: 1, dy: -1 }]),
+                true,
+            ),
+            (ControlMessage::InputBatch(Vec::new()), false),
+            (
+                ControlMessage::InputBatch(vec![
+                    pointer.clone(),
+                    InputEvent::MouseButton {
+                        surface_id: 0,
+                        button: prismadesk_proto::MouseButton::Left,
+                        pressed: true,
+                    },
+                ]),
+                false,
+            ),
+            (
+                ControlMessage::InputBatch(vec![
+                    pointer.clone(),
+                    InputEvent::MouseWheel {
+                        surface_id: 0,
+                        delta_x: 0.0,
+                        delta_y: -1.0,
+                        is_pixel_precise: false,
+                    },
+                ]),
+                false,
+            ),
+            (
+                ControlMessage::InputBatch(vec![
+                    pointer.clone(),
+                    InputEvent::KeyboardKey {
+                        scancode: 30,
+                        vk_code: 65,
+                        pressed: true,
+                        is_extended: false,
+                    },
+                ]),
+                false,
+            ),
+            (reliable.clone(), false),
+            (
+                ControlMessage::VideoFeedback(VideoFeedback::RequestKeyframe { track_id: 1 }),
+                false,
+            ),
+        ];
+        for (message, expected) in &cases {
+            let host = uses_unreliable_control_path(message);
+            let transport = prismadesk_net::uses_unreliable_control_path(message);
+            assert_eq!(
+                host, *expected,
+                "host classification diverged for {message:?}"
+            );
+            assert_eq!(
+                transport, *expected,
+                "transport classification diverged for {message:?}"
+            );
+            assert_eq!(
+                host, transport,
+                "host classification must match transport classification for {message:?}"
+            );
+        }
+        assert!(!is_critical_control_message(&reliable));
     }
 }

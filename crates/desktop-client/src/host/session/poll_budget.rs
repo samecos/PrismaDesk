@@ -1,24 +1,15 @@
 //! Capture poll timeout budgeting for the host media thread.
+//!
+//! The budget decision lives with [`super::media_flow::TrackScheduler`] so the scheduler and the
+//! media loop share one implementation; this module re-exports it for focused tests.
 
-use std::time::Duration;
-
-/// Returns the capture wait timeout (milliseconds) used for every active track in one tick.
-///
-/// A single track gets the full single-track budget (`period / 2`, clamped to 1..=8 ms). With
-/// multiple tracks the budget is split evenly so each track still gets at least 1 ms and no
-/// stream is polled with a zero timeout; the per-track share shrinks as tracks are added so idle
-/// monitors cannot stall the loop for the whole capture period.
-pub(crate) fn track_capture_timeout_ms(track_count: usize, period: Duration) -> u32 {
-    let single_timeout_ms = ((period.as_millis() as u32) / 2).clamp(1, 8);
-    if track_count <= 1 {
-        return single_timeout_ms;
-    }
-    (single_timeout_ms / track_count as u32).max(1)
-}
+#[allow(unused_imports)]
+pub(crate) use super::media_flow::track_capture_timeout_ms;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn single_track_keeps_the_full_budget_clamped_to_1_to_8_ms() {

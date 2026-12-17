@@ -896,6 +896,21 @@ impl AudioPlayer {
         self.shared.packets_received.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Advances the packet PTS high-water mark without decoding or enqueueing `packet`.
+    ///
+    /// Unmuting drains the viewer receive queue through this method while the player is
+    /// muted, so backlogged packets are discarded instead of played in arrival order while
+    /// the high-water mark still rejects late packets from an older source generation.
+    pub fn discard_packet(&self, packet: &AudioPacket) {
+        let mut q = self.shared.queue.lock();
+        q.latest_packet_pts_us = Some(
+            q.latest_packet_pts_us
+                .unwrap_or(packet.capture_pts_us)
+                .max(packet.capture_pts_us),
+        );
+    }
+
+
     /// Sets playback volume percentage (`0..=150`, where `100` = unity gain).
     ///
     /// Values above `150` are clamped to `150`.
@@ -1643,6 +1658,30 @@ mod tests {
         assert_eq!(queue.chunks[0].start_pts_us, 60_030_000);
         drop(queue);
         assert_eq!(player.telemetry().packets_received, 2);
+    }
+
+    #[test]
+    fn discard_packet_advances_pts_watermark_without_enqueueing_or_counting_received() {
+        let clock = AvSyncClock::new();
+        let mut player = AudioPlayer::spawn_headless(clock);
+        player.stop();
+
+        player.set_muted(true);
+        player.discard_packet(&make_48khz_sine_packet(1, 60_020_000, 440.0, 0.5));
+        assert!(player.shared.queue.lock().chunks.is_empty());
+        assert_eq!(player.telemetry().packets_received, 0);
+        player.set_muted(false);
+
+        // The discarded packet still raised the high-water mark, so older backlog is late.
+        player.push_packet(make_48khz_sine_packet(2, 60_000_000, 440.0, 0.5));
+        assert!(player.shared.queue.lock().chunks.is_empty());
+        // A packet newer than the discarded backlog is accepted and counted normally.
+        player.push_packet(make_48khz_sine_packet(3, 60_030_000, 440.0, 0.5));
+        let queue = player.shared.queue.lock();
+        assert_eq!(queue.chunks.len(), 1);
+        assert_eq!(queue.chunks[0].start_pts_us, 60_030_000);
+        drop(queue);
+        assert_eq!(player.telemetry().packets_received, 1);
     }
 
     #[test]

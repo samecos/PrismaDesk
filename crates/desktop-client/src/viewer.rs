@@ -22,7 +22,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc as std_mpsc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use parking_lot::Mutex;
@@ -35,7 +35,7 @@ use prismadesk_proto::{
     AudioCodec, AudioPacket, ChromaFormat, ClientMonitorSpec, ClipboardPayload, ControlMessage,
     CursorFastUpdate, CursorPixelFormat, CursorShapePayload, DisplayDescriptor, DisplayMappingReport,
     DisplayMappingStatus, DisplayTopology, ServerClusterConfig, SessionViewMode, VideoCodec,
-    VideoFeedback, VirtualDisplayCommand,
+    VirtualDisplayCommand,
 };
 
 pub(crate) mod connection_recovery;
@@ -172,8 +172,7 @@ pub struct TrackMetadata {
     pub fps: f32,
     /// Most recent host frame sequence number.
     pub frame_id: u32,
-    /// Host `capture_pts_us` of the most recent frame, or a wall-clock fallback when the host
-    /// reported zero.
+    /// Host `capture_pts_us` of the most recent frame, or `0` when unknown.
     pub capture_pts_us: u64,
     /// Total chunks routed to this track since the sink created it.
     pub frames_routed: u64,
@@ -290,6 +289,8 @@ pub struct MultiTrackSink {
     keyframe_cb: Arc<Mutex<Option<KeyframeCallback>>>,
     /// Session-local gate that sees the original shard tag before decoder creation.
     decode_gate: Mutex<DecodeGate>,
+    /// Connection-owned snapshot copied into each decoder thread at creation.
+    decoder_capabilities: Arc<Mutex<Option<ClientCodecCapabilitiesSpec>>>,
 }
 
 impl MultiTrackSink {
@@ -298,6 +299,8 @@ impl MultiTrackSink {
     pub fn new(ffmpeg: Option<PathBuf>, repaint: Option<Arc<dyn Fn() + Send + Sync>>) -> Arc<Self> {
         let keyframe_cb: Arc<Mutex<Option<KeyframeCallback>>> = Arc::new(Mutex::new(None));
         let kf_shared = Arc::clone(&keyframe_cb);
+        let decoder_capabilities = Arc::new(Mutex::new(None));
+        let thread_capabilities = Arc::clone(&decoder_capabilities);
         let spawner: TrackDecoderSpawner = Arc::new(move |_track_id| {
             let (tx, rx) = bounded_decoder_queue();
             let repaint_box: Option<Box<dyn Fn() + Send + Sync>> = repaint.as_ref().map(|cb| {
@@ -310,8 +313,13 @@ impl MultiTrackSink {
                     cb(tid, damaged_fid);
                 }
             });
-            let decoder =
-                Decoder::spawn_with_recovery(rx, ffmpeg.clone(), repaint_box, Some(kf_proxy));
+            let decoder = Decoder::spawn_with_recovery_and_capabilities(
+                rx,
+                ffmpeg.clone(),
+                repaint_box,
+                Some(kf_proxy),
+                *thread_capabilities.lock(),
+            );
             let slot = Arc::clone(decoder.slot());
             (tx, slot, Some(decoder))
         });
@@ -323,6 +331,7 @@ impl MultiTrackSink {
             spawner,
             keyframe_cb,
             decode_gate: Mutex::new(DecodeGate::permissive()),
+            decoder_capabilities,
         })
     }
 
@@ -336,11 +345,13 @@ impl MultiTrackSink {
             spawner,
             keyframe_cb: Arc::new(Mutex::new(None)),
             decode_gate: Mutex::new(DecodeGate::permissive()),
+            decoder_capabilities: Arc::new(Mutex::new(None)),
         })
     }
 
     /// Installs this connection's advertised decode formats before its first frame is routed.
     pub fn set_decode_capabilities(&self, spec: ClientCodecCapabilitiesSpec) {
+        *self.decoder_capabilities.lock() = Some(spec);
         self.decode_gate.lock().set_declared(spec);
     }
 
@@ -351,16 +362,10 @@ impl MultiTrackSink {
 
     /// Demultiplexes an [`AssembledVideoFrame`] from `client-core` into its track's dedicated decoder.
     ///
-    /// Uses `capture_pts_us` as the sync timestamp; when the host reported zero, falls back to the
-    /// local wall clock minus the reported network transit and host encode durations.
+    /// Uses the host `capture_pts_us` as the sync timestamp; zero remains unknown rather than
+    /// substituting a local wall-clock estimate from a different clock domain.
     pub fn push_assembled_frame(&self, frame: &AssembledVideoFrame) {
-        let pts_us = if frame.capture_pts_us > 0 {
-            frame.capture_pts_us
-        } else {
-            now_us().saturating_sub(
-                u64::from(frame.network_transit_us) + u64::from(frame.host_encode_us),
-            )
-        };
+        let pts_us = frame.capture_pts_us;
         let chunk = EncodedChunk {
             track_id: frame.track_id,
             frame_id: frame.frame_id,
@@ -1277,16 +1282,7 @@ pub fn keyframe_requester(session: &Arc<ClientSession>) -> KeyframeCallback {
         let Some(sess) = weak.upgrade() else {
             return;
         };
-        let _ = sess.send_control(ControlMessage::VideoFeedback(
-            VideoFeedback::InvalidateReferenceFrame {
-                track_id,
-                damaged_frame_id,
-                last_good_frame_id: 0,
-            },
-        ));
-        let _ = sess.send_control(ControlMessage::VideoFeedback(
-            VideoFeedback::RequestKeyframe { track_id },
-        ));
+        let _ = sess.request_keyframe_recovery(track_id, damaged_frame_id);
     })
 }
 
@@ -1320,7 +1316,6 @@ pub fn capabilities(max_fps: u16, has_ffmpeg: bool) -> ClientCodecCapabilitiesSp
             // VideoToolbox (or FFmpeg) decodes H.264 4:2:0 on macOS.
             supports_420: None,
         };
-        crate::decode::publish_declared_caps(caps);
         caps
     }
     #[cfg(not(target_os = "macos"))]
@@ -1688,14 +1683,6 @@ fn describe_error(raw: &str) -> String {
     }
 }
 
-/// Returns the current Unix time in microseconds, or `0` if the clock is before the epoch.
-fn now_us() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_micros() as u64
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1925,6 +1912,20 @@ mod tests {
             })
         });
         (sink, spawns, receivers)
+    }
+
+    #[test]
+    fn missing_host_capture_pts_remains_unknown_without_local_clock_substitution() {
+        let (sink, _, _) = sink_with_decoder_observer();
+        let mut frame = assemble_raw_format_frame(7, false, 0x02);
+        frame.capture_pts_us = 0;
+        frame.network_transit_us = 500;
+        frame.host_encode_us = 700;
+        sink.push_assembled_frame(&frame);
+        assert_eq!(
+            sink.track_metadata(7).expect("track metadata").capture_pts_us,
+            0
+        );
     }
 
     fn assemble_raw_dual_format_frame(

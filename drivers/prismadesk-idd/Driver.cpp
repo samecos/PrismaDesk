@@ -17,10 +17,24 @@
 #include "Log.h"
 
 #include <cstring>
+#include <map>
 #include <memory>
+#include <mutex>
 
 using namespace PrismaDeskIdd;
 using namespace Microsoft::WRL;
+
+/// Implemented beside the parser so offline protocol tests exercise the same authorization rules.
+std::string GetIddOwnerToken(const ControlCommand& command);
+const char* ValidateIddCreateCommand(const ControlCommand& command, bool displayExists, bool autoCreated);
+const char* ValidateIddRemoveCommand(const ControlCommand& command, const std::string& currentOwner);
+const char* ValidateIddResizeCommand(const ControlCommand& command, const std::string& currentOwner);
+void ResolveIddOwnerAfterCreateFailure(
+    bool owned,
+    bool matchingActiveSlot,
+    void* context,
+    std::uint32_t displayId,
+    void (*eraseOwner)(void*, std::uint32_t));
 
 /// WDF cleanup callback that deletes the IndirectMonitorContext of a monitor object.
 EVT_WDF_OBJECT_CONTEXT_CLEANUP IddMonitorCleanup;
@@ -61,6 +75,57 @@ std::shared_ptr<MonitorConfig> g_pendingMonitorConfig;
 SRWLOCK g_monitorCreateLock = SRWLOCK_INIT;
 /// Process-wide claim flag for the single control pipe listener, updated with interlocked ops.
 volatile LONG g_pipeOwnerAssigned = 0;
+
+/// Session leases are sidecar data so MonitorSlot and the WDF-facing header remain unchanged.
+/// The process-wide mutex also serializes different device contexts during shutdown and commands.
+using MonitorOwnerKey = std::pair<const IndirectDeviceContext*, UINT>;
+std::mutex g_monitorOwnersMutex;
+std::map<MonitorOwnerKey, std::string> g_monitorOwners;
+
+/// Publishes one lease before IddCx side effects begin.
+void SetMonitorOwner(const IndirectDeviceContext* context, UINT displayId, const std::string& owner)
+{
+    const std::lock_guard<std::mutex> lock(g_monitorOwnersMutex);
+    g_monitorOwners[{context, displayId}] = owner;
+}
+
+/// Returns a copy because removal may clear the slot and erase the map entry.
+std::string GetMonitorOwner(const IndirectDeviceContext* context, UINT displayId)
+{
+    const std::lock_guard<std::mutex> lock(g_monitorOwnersMutex);
+    const auto found = g_monitorOwners.find({context, displayId});
+    return found == g_monitorOwners.end() ? std::string{} : found->second;
+}
+
+/// Forgets one lease after its slot has finally departed without a rollback.
+void EraseMonitorOwner(const IndirectDeviceContext* context, UINT displayId)
+{
+    const std::lock_guard<std::mutex> lock(g_monitorOwnersMutex);
+    g_monitorOwners.erase({context, displayId});
+}
+
+/// Adapts the control-path failure resolver to this device context's lease side table.
+void EraseMonitorOwnerForControl(void* context, std::uint32_t displayId)
+{
+    EraseMonitorOwner(static_cast<IndirectDeviceContext*>(context), displayId);
+}
+
+/// Forgets all leases owned by a device context during shutdown.
+void EraseMonitorOwners(const IndirectDeviceContext* context)
+{
+    const std::lock_guard<std::mutex> lock(g_monitorOwnersMutex);
+    for (auto it = g_monitorOwners.begin(); it != g_monitorOwners.end();)
+    {
+        if (it->first.first == context)
+        {
+            it = g_monitorOwners.erase(it);
+        }
+        else
+        {
+            ++it;
+        }
+    }
+}
 
 /// Replaces the pending monitor config under g_pendingConfigLock exclusively.
 void SetPendingMonitorConfig(std::shared_ptr<MonitorConfig> config)
@@ -725,6 +790,7 @@ void IndirectDeviceContext::Shutdown()
         // WDF already ran child adapter/monitor cleanup callbacks before this device cleanup
         // callback, so only release bookkeeping here and never touch IDDCX monitor handles.
         m_Slots.clear();
+        EraseMonitorOwners(this);
         m_Adapter = nullptr;
         m_AdapterReady = false;
         m_PipeStarted = false;
@@ -1245,6 +1311,7 @@ ControlResponse IndirectDeviceContext::ReplaceMonitorInSlot(
     {
         // The departure call consumed the old object. Do not create a possible duplicate on the
         // same connector when the OS did not confirm departure.
+        EraseMonitorOwner(this, previousConfig ? previousConfig->DisplayId : config->DisplayId);
         ClearSlot(slotIndex);
         response.error = "iddcx_monitor_departure_failed";
         return response;
@@ -1277,6 +1344,7 @@ ControlResponse IndirectDeviceContext::ReplaceMonitorInSlot(
     // Clear the slot when neither the requested nor the previous display ended up present.
     if (FindSlotByDisplayId(previousConfig ? previousConfig->DisplayId : config->DisplayId) < 0)
     {
+        EraseMonitorOwner(this, previousConfig ? previousConfig->DisplayId : config->DisplayId);
         ClearSlot(slotIndex);
     }
 
@@ -1289,17 +1357,25 @@ ControlResponse IndirectDeviceContext::ReplaceMonitorInSlot(
     return response;
 }
 
-/// Creates a monitor for command.display_id or updates an existing one.
+/// Creates only a previously unknown command.display_id.
 ///
-/// Rejects geometry outside IsValidGeometry() with invalid_geometry. An existing display_id
-/// gets a config copy with updated geometry, DPI, HDR, sandbox and AutoCreated flags; if the
-/// geometry is unchanged and the monitor is present, only the config is replaced and the
-/// existing identity is returned. Otherwise ReplaceMonitorInSlot() performs a departure and
-/// arrival. A new display_id uses AllocateSlot(), failing with monitor_limit when the connector
-/// budget is full, derives ContainerId from display_id and calls CreateMonitorInSlot().
+/// Any existing ID returns display_already_exists before geometry or IddCx mutation. Every
+/// external create requires create_owned and a lease; only the internal headless bootstrap is
+/// exempt. The lease is registered before IddCx arrival and rolled back on every failure, so a lost
+/// response can be cleaned up later with the same token, never with the numeric ID alone.
 ControlResponse IndirectDeviceContext::HandleCreate(const ControlCommand& command, bool autoCreated)
 {
     ControlResponse response;
+    const int existingSlot = FindSlotByDisplayId(command.display_id);
+    if (const char* error = ValidateIddCreateCommand(command, existingSlot >= 0, autoCreated))
+    {
+        PrismaIddLog(
+            "create rejected before execution for display_id=%u: %s",
+            command.display_id,
+            error);
+        response.error = error;
+        return response;
+    }
     if (!IsValidGeometry(command.width, command.height, command.refresh_hz))
     {
         PrismaIddLog(
@@ -1310,33 +1386,6 @@ ControlResponse IndirectDeviceContext::HandleCreate(const ControlCommand& comman
             command.refresh_hz);
         response.error = "invalid_geometry";
         return response;
-    }
-
-    int existingSlot = FindSlotByDisplayId(command.display_id);
-    if (existingSlot >= 0)
-    {
-        auto config = std::make_shared<MonitorConfig>(*m_Slots[existingSlot].Config);
-        const bool geometryChanged = config->Width != command.width ||
-                                     config->Height != command.height ||
-                                     config->RefreshHz != command.refresh_hz;
-        config->Width = command.width;
-        config->Height = command.height;
-        config->RefreshHz = command.refresh_hz;
-        config->DpiScalePercent = ClampDpi(command.dpi_scale_percent);
-        config->Hdr = command.hdr;
-        config->Sandbox = command.sandbox;
-        config->AutoCreated = config->AutoCreated || autoCreated;
-        // Repeated create with the same geometry refreshes flags and DPI only; the
-        // existing identity stays valid.
-        if (!geometryChanged && m_Slots[existingSlot].HasMonitor)
-        {
-            m_Slots[existingSlot].Config = config;
-            response.ok = true;
-            FillMonitorIdentity(response, static_cast<UINT>(existingSlot));
-            PrismaIddLog("create for existing display %u kept current geometry", command.display_id);
-            return response;
-        }
-        return ReplaceMonitorInSlot(static_cast<UINT>(existingSlot), config);
     }
 
     int freeSlot = AllocateSlot();
@@ -1367,16 +1416,52 @@ ControlResponse IndirectDeviceContext::HandleCreate(const ControlCommand& comman
         command.width,
         command.height,
         command.refresh_hz);
-    return CreateMonitorInSlot(static_cast<UINT>(freeSlot), config);
+    const std::string ownerToken = GetIddOwnerToken(command);
+    const bool owned = command.op == "create_owned";
+    if (owned)
+    {
+        // Allocate the lease before IddCx side effects so a successful arrival is always removable.
+        SetMonitorOwner(this, command.display_id, ownerToken);
+    }
+    const auto hasActiveCreatedSlot = [&]() {
+        const int slotIndex = FindSlotByDisplayId(command.display_id);
+        return slotIndex >= 0 && m_Slots[slotIndex].HasMonitor &&
+               m_Slots[slotIndex].Monitor != nullptr;
+    };
+    try
+    {
+        response = CreateMonitorInSlot(static_cast<UINT>(freeSlot), config);
+    }
+    catch (...)
+    {
+        // Response construction can throw after arrival published the slot. Preserve the lease
+        // whenever that exact monitor survives so unconfirmed-create compensation can remove it.
+        ResolveIddOwnerAfterCreateFailure(
+            owned,
+            hasActiveCreatedSlot(),
+            this,
+            command.display_id,
+            &EraseMonitorOwnerForControl);
+        throw;
+    }
+    if (!response.ok)
+    {
+        ResolveIddOwnerAfterCreateFailure(
+            owned,
+            hasActiveCreatedSlot(),
+            this,
+            command.display_id,
+            &EraseMonitorOwnerForControl);
+    }
+    return response;
 }
 
-/// Resizes the existing monitor with command.display_id.
+/// Resizes the existing monitor only after resize_owned proves the current session lease.
 ///
 /// Rejects invalid geometry with invalid_geometry and unknown display_id with
-/// display_not_found; it never guesses a monitor from enumeration order or converts a resize
-/// into a create. When width, height and refresh are unchanged, only DpiScalePercent is
-/// updated and the existing identity is returned (or monitor_not_arrived if the monitor has
-/// not arrived). Otherwise ReplaceMonitorInSlot() applies the new mode.
+/// display_not_found. Legacy resize, missing tokens and mismatches are rejected before config
+/// publication or IddCx side effects. DPI-only changes require the same authorization as geometry
+/// replacement. A successful or rolled-back replacement keeps the original lease.
 ControlResponse IndirectDeviceContext::HandleResize(const ControlCommand& command)
 {
     ControlResponse response;
@@ -1399,6 +1484,19 @@ ControlResponse IndirectDeviceContext::HandleResize(const ControlCommand& comman
         // monitor from enumeration order or implicitly turn a mistargeted resize into a create.
         PrismaIddLog("resize rejected: display_id=%u not found", command.display_id);
         response.error = "display_not_found";
+        return response;
+    }
+
+    const std::string currentOwner = GetMonitorOwner(this, command.display_id);
+    if (const char* error = ValidateIddResizeCommand(command, currentOwner))
+    {
+        // Authorize before copying or publishing config, and before either DPI-only updates or
+        // ReplaceMonitorInSlot() can departure the current generation.
+        PrismaIddLog(
+            "resize rejected before execution for display_id=%u: %s",
+            command.display_id,
+            error);
+        response.error = error;
         return response;
     }
 
@@ -1443,11 +1541,11 @@ ControlResponse IndirectDeviceContext::HandleResize(const ControlCommand& comman
     return ReplaceMonitorInSlot(static_cast<UINT>(slotIndex), config);
 }
 
-/// Departs the monitor for command.display_id and clears its slot.
+/// Departs command.display_id only after its session lease check passes.
 ///
-/// Returns display_not_found for an unknown id. The slot is cleared even if departure fails
-/// because the call consumes the monitor object; failure returns
-/// iddcx_monitor_departure_failed, success returns ok=true.
+/// Legacy remove and missing or mismatched tokens are rejected before departure. Once
+/// authorized, the slot and lease are cleared even if departure fails because
+/// IddCxMonitorDeparture consumes the monitor object.
 ControlResponse IndirectDeviceContext::HandleRemove(const ControlCommand& command)
 {
     ControlResponse response;
@@ -1459,9 +1557,21 @@ ControlResponse IndirectDeviceContext::HandleRemove(const ControlCommand& comman
         return response;
     }
 
+    const std::string currentOwner = GetMonitorOwner(this, command.display_id);
+    if (const char* error = ValidateIddRemoveCommand(command, currentOwner))
+    {
+        PrismaIddLog(
+            "remove rejected before departure for display_id=%u: %s",
+            command.display_id,
+            error);
+        response.error = error;
+        return response;
+    }
+
     PrismaIddLog("remove request display_id=%u slot=%d", command.display_id, slotIndex);
     const bool departed = RemoveMonitorFromSlot(static_cast<UINT>(slotIndex));
     // Clear regardless: a failed departure still consumed the monitor object.
+    EraseMonitorOwner(this, command.display_id);
     ClearSlot(static_cast<UINT>(slotIndex));
     if (!departed)
     {

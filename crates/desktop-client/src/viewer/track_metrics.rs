@@ -177,15 +177,16 @@ impl TrackMetrics {
         self.awaiting_submission = true;
     }
     pub fn note_submitted(&mut self, now: Instant) -> bool {
-        if self.hidden
-            || self.presentation_path != PresentationPath::PaintSubmit
-            || !self.awaiting_submission
-        {
+        if self.hidden || !self.awaiting_submission {
             return false;
         }
         self.awaiting_submission = false;
         self.submitted.increment(now);
-        self.output_pending = false;
+        // Main-window submits accumulate independently of satellite presents; the selected
+        // presentation path only decides which counter drives stall detection.
+        if self.presentation_path == PresentationPath::PaintSubmit {
+            self.output_pending = false;
+        }
         true
     }
 
@@ -559,7 +560,7 @@ mod tests {
                 metrics.note_received(now);
                 metrics.observe_decoded(frame + 1, now);
                 metrics.note_uploaded(now);
-                assert!(!metrics.note_submitted(now));
+                assert!(metrics.note_submitted(now));
             }
             after_success.observe_presented(1, 1, now);
             before_success.observe_presented(1, 0, now);
@@ -576,12 +577,13 @@ mod tests {
         assert!(!before.has_present_receipt);
         assert!(!after.awaiting_present_receipt());
         assert!(before.awaiting_present_receipt());
-        // Paint submissions stay separate from satellite presents on both tracks.
-        assert_eq!(after.submitted.total, 1);
-        assert_eq!(after.submitted.fps, 0.0);
-        assert_eq!(after.submitted.age_ms, Some(3_000));
-        assert_eq!(before.submitted.total, 1);
-        assert_eq!(before.submitted.age_ms, Some(3_000));
+        // Main-window submissions accumulate independently even while the satellite path
+        // drives liveness; missing presents still leave both tracks stalled.
+        assert_eq!(after.submitted.total, 181);
+        assert!(after.submitted.fps > 0.0);
+        assert_eq!(after.submitted.age_ms, Some(0));
+        assert_eq!(before.submitted.total, 181);
+        assert_eq!(before.submitted.age_ms, Some(0));
         assert_eq!(after.presented.total, 1);
         assert_eq!(after.presented.fps, 0.0);
         assert_eq!(after.presented.age_ms, Some(3_000));
@@ -919,5 +921,59 @@ mod tests {
         assert_eq!(second.presented.total, 2);
         assert_eq!(second.presented_history_total, 5);
         assert!(second.has_present_receipt);
+    }
+
+    #[test]
+    fn paint_submissions_accumulate_independently_while_satellite_presents() {
+        let mut metrics = TrackMetrics::default();
+        let base = Instant::now();
+        // Without a freshly uploaded frame there is nothing to submit.
+        assert!(!metrics.note_submitted(base));
+
+        metrics.note_received(base);
+        metrics.observe_decoded(1, base);
+        metrics.note_uploaded(base);
+        assert!(metrics.note_submitted(base));
+        assert!(
+            !metrics.note_submitted(base),
+            "repainting the same uploaded frame must not count a second submit"
+        );
+
+        // Satellite presents select the satellite path for stall detection.
+        assert!(metrics.observe_presented(1, 1, base));
+        let shown = metrics.snapshot(base);
+        assert_eq!(shown.presentation_path, PresentationPath::SatellitePresent);
+        assert_eq!(shown.submitted.total, 1);
+        assert_eq!(shown.presented.total, 1);
+
+        // The main window keeps painting the same track while the satellite stays active:
+        // both counters advance independently.
+        for frame in 2..=5u64 {
+            let now = base + Duration::from_millis(16 * frame);
+            metrics.note_received(now);
+            metrics.observe_decoded(frame, now);
+            metrics.note_uploaded(now);
+            assert!(metrics.note_submitted(now));
+        }
+        let both_at = base + Duration::from_millis(16 * 5);
+        let snapshot = metrics.snapshot(both_at);
+        assert_eq!(snapshot.presentation_path, PresentationPath::SatellitePresent);
+        assert_eq!(snapshot.submitted.total, 5);
+        assert_eq!(snapshot.submitted.fps, 5.0);
+        assert_eq!(snapshot.presented.total, 1);
+        assert_eq!(snapshot.activity, TrackActivity::Live);
+
+        // A further present receipt advances only the present counter.
+        assert!(metrics.observe_presented(1, 2, both_at + Duration::from_millis(1)));
+        let after = metrics.snapshot(both_at + Duration::from_millis(2));
+        assert_eq!(after.submitted.total, 5);
+        assert_eq!(after.presented.total, 2);
+
+        // Switching back to main-window presentation keeps both totals.
+        metrics.use_paint_submit(both_at + Duration::from_millis(3));
+        let back = metrics.snapshot(both_at + Duration::from_millis(4));
+        assert_eq!(back.presentation_path, PresentationPath::PaintSubmit);
+        assert_eq!(back.submitted.total, 5);
+        assert_eq!(back.presented.total, 2);
     }
 }
