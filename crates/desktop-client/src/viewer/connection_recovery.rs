@@ -21,6 +21,7 @@ pub enum FailureClass {
     RecoverableNetwork,
     Authentication,
     Identity,
+    HostFailure,
     Decoder,
     Capture,
     UserExit,
@@ -183,6 +184,10 @@ pub fn classify_failure(detail: &str) -> FailureClass {
         || lower.contains("公钥")
     {
         FailureClass::Identity
+    } else if lower.contains("host capture/encode failed")
+        || lower.starts_with("host terminated the session")
+    {
+        FailureClass::HostFailure
     } else if lower.contains("auth") || lower.contains("password") || lower.contains("密码") {
         FailureClass::Authentication
     } else if lower.contains("decode") || lower.contains("解码") {
@@ -224,6 +229,9 @@ pub fn failure_advice(class: Option<FailureClass>) -> &'static str {
             "认证未通过：核对访问密码后手动重连，不会自动重复尝试。"
         }
         Some(FailureClass::Identity) => "主机身份异常：核对设备与钉扎公钥；确认前不要重连。",
+        Some(FailureClass::HostFailure) => {
+            "宿主采集或编码失败：检查宿主显卡驱动、编码器和显示器状态；不会自动重试，排除后可手动重连。"
+        }
         Some(FailureClass::Decoder) => "解码失败：查看逐轨解码指标并重置异常屏解码器。",
         Some(FailureClass::Capture) => "采集失败：检查宿主屏幕采集权限和显示器状态。",
         Some(FailureClass::RecoverableNetwork) => {
@@ -386,6 +394,43 @@ mod tests {
             FailureClass::Identity
         );
         assert_eq!(classify_failure("user exit"), FailureClass::UserExit);
+    }
+
+    #[test]
+    fn host_capture_or_encode_failure_is_classified_as_host_failure() {
+        let details = [
+            "Authentication rejected: host capture/encode failed: encoder initialization failed",
+            "Host terminated the session: host capture/encode failed: all video tracks failed",
+            "Host terminated the session: encoder stopped",
+        ];
+        for detail in details {
+            let class = classify_failure(detail);
+            assert_eq!(class, FailureClass::HostFailure);
+            let advice = failure_advice(Some(class));
+            assert!(advice.contains("显卡驱动"));
+            assert!(advice.contains("编码器"));
+            assert!(advice.contains("显示器"));
+            assert!(!advice.contains("密码"));
+
+            let now = Instant::now();
+            let mut state = displaying(now);
+            state.fail(class, detail.into(), now);
+            assert_eq!(state.retry_at(), None);
+            assert_eq!(
+                state.tick(now + Duration::from_secs(60)),
+                RecoveryAction::None
+            );
+        }
+    }
+
+    #[test]
+    fn authentication_and_identity_rejections_keep_their_classification() {
+        let auth = classify_failure("Authentication rejected: invalid access password");
+        assert_eq!(auth, FailureClass::Authentication);
+        assert!(failure_advice(Some(auth)).contains("密码"));
+
+        let identity = classify_failure("Host terminated the session: host identity mismatch");
+        assert_eq!(identity, FailureClass::Identity);
     }
 
     #[test]

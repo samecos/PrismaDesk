@@ -276,8 +276,9 @@ pub enum SessionConnectionState {
     Authenticating,
     /// The host accepted authentication.
     Connected,
-    /// The session failed: the host rejected authentication, or an established connection was
-    /// declared lost after the inbound idle timeout expired.
+    /// The session failed: the host rejected authentication, terminated an authenticated
+    /// session (for example after a capture or encoder failure), or an established connection
+    /// was declared lost after the inbound idle timeout expired.
     Failed,
 }
 
@@ -1960,8 +1961,11 @@ impl ClientSession {
     /// Accepted messages are handled as follows:
     /// - `AuthResult`: acceptance moves the session to `Connected`, records `host_gpu_name` (which
     ///   may carry the display-reconciliation capability suffix), and publishes the optional
-    ///   topology; rejection moves it to `Failed`. The transport and tasks keep running either
-    ///   way.
+    ///   topology. A rejection during the handshake moves it to `Failed` with
+    ///   `Authentication rejected: ...`; a rejection after the session was authenticated is a
+    ///   host-side termination and moves it to `Failed` with `Host terminated the session: ...`
+    ///   instead (for example, host capture or encoder failure). The transport and tasks keep
+    ///   running either way.
     /// - `Pong`: updates `rtt_ms` from the echoed `client_send_us` using the local clock
     ///   (saturating).
     /// - `ConfigureVideoTrack` / `RemoveVideoTrack`: updates stats and the demuxer, then emits the
@@ -2039,11 +2043,23 @@ impl ClientSession {
                         callbacks.emit_ui(UiEvent::DisplayTopologyChanged { topology: t });
                     }
                 } else {
-                    stats.write().state = SessionConnectionState::Failed;
+                    let was_authenticated = {
+                        let mut st = stats.write();
+                        let was_authenticated = st.state == SessionConnectionState::Connected;
+                        st.state = SessionConnectionState::Failed;
+                        was_authenticated
+                    };
                     idle_watch.lock().disarm();
+                    let detail = if was_authenticated {
+                        // A rejection after authentication is a host-side termination (for
+                        // example, capture or encoder failure), not a password rejection.
+                        format!("Host terminated the session: {reason}")
+                    } else {
+                        format!("Authentication rejected: {reason}")
+                    };
                     callbacks.emit_ui(UiEvent::ConnectionStateChanged {
                         state: SessionConnectionState::Failed,
-                        detail: format!("Authentication rejected: {reason}"),
+                        detail,
                     });
                 }
             }
@@ -2801,5 +2817,105 @@ mod tests {
                 },
             }
         );
+    }
+
+    #[test]
+    fn auth_rejection_after_authentication_is_host_termination_but_handshake_rejection_is_not() {
+        let send = |message: ControlMessage,
+                    stats: &Arc<RwLock<SessionStats>>,
+                    events: &Arc<Mutex<Vec<UiEvent>>>| {
+            let sink = Arc::clone(events);
+            let callbacks = SessionCallbacks {
+                on_ui_event: Some(Arc::new(move |ev| sink.lock().push(ev))),
+                ..SessionCallbacks::default()
+            };
+            ClientSession::handle_inbound_control(
+                message,
+                &Arc::new(Mutex::new(MultiTrackVideoDemuxer::new())),
+                stats,
+                &Arc::default(), // seamless
+                &Arc::default(), // topology
+                &Arc::default(), // display_mapping
+                &Arc::default(), // clipboard_policy
+                &Arc::default(), // pending_clipboard_pull
+                &Arc::default(), // rejected_reverse_commands
+                &Arc::default(), // rejected_clipboard_payloads
+                &Arc::default(), // media_sync_clock
+                &callbacks,
+                &Arc::new(Mutex::new(IdleWatch::new(Instant::now()))),
+            );
+        };
+
+        let handshake_stats = Arc::new(RwLock::new(SessionStats {
+            state: SessionConnectionState::Authenticating,
+            ..SessionStats::default()
+        }));
+        let handshake_events = Arc::new(Mutex::new(Vec::new()));
+        send(
+            ControlMessage::AuthResult {
+                accepted: false,
+                reason: "invalid access password".into(),
+                host_gpu_name: String::new(),
+                topology: None,
+            },
+            &handshake_stats,
+            &handshake_events,
+        );
+        assert_eq!(handshake_stats.read().state, SessionConnectionState::Failed);
+        match handshake_events.lock().pop().expect("rejection event") {
+            UiEvent::ConnectionStateChanged { state, detail } => {
+                assert_eq!(state, SessionConnectionState::Failed);
+                assert_eq!(detail, "Authentication rejected: invalid access password");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        let session_stats = Arc::new(RwLock::new(SessionStats {
+            state: SessionConnectionState::Authenticating,
+            ..SessionStats::default()
+        }));
+        let session_events = Arc::new(Mutex::new(Vec::new()));
+        send(
+            ControlMessage::AuthResult {
+                accepted: true,
+                reason: String::new(),
+                host_gpu_name: "Test GPU".into(),
+                topology: None,
+            },
+            &session_stats,
+            &session_events,
+        );
+        assert_eq!(
+            session_stats.read().state,
+            SessionConnectionState::Connected
+        );
+        send(
+            ControlMessage::AuthResult {
+                accepted: false,
+                reason: "host capture/encode failed: encoder initialization failed".into(),
+                host_gpu_name: String::new(),
+                topology: None,
+            },
+            &session_stats,
+            &session_events,
+        );
+        assert_eq!(session_stats.read().state, SessionConnectionState::Failed);
+        match session_events.lock().pop().expect("termination event") {
+            UiEvent::ConnectionStateChanged { state, detail } => {
+                assert_eq!(state, SessionConnectionState::Failed);
+                assert_eq!(
+                    detail,
+                    "Host terminated the session: host capture/encode failed: encoder initialization failed"
+                );
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        assert!(session_events.lock().iter().any(|event| matches!(
+            event,
+            UiEvent::ConnectionStateChanged {
+                state: SessionConnectionState::Connected,
+                ..
+            }
+        )));
     }
 }
