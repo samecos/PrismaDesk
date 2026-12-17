@@ -198,6 +198,33 @@ impl<T> BoundedVideoQueue<T> {
         }
     }
 
+    /// Drops every queued entry belonging to `track_id` and clears its dependency state.
+    ///
+    /// Used when a track is closed so stale frames can neither occupy shared queue capacity nor
+    /// be delivered after the peer removed the track. Entries of other tracks stay in FIFO order.
+    pub fn invalidate_track(&mut self, track_id: u16) {
+        let mut dropped_frames = 0u64;
+        let mut dropped_bytes = 0usize;
+        let entries = std::mem::take(&mut self.entries);
+        for entry in entries {
+            if entry.track_id == track_id {
+                dropped_frames = dropped_frames.saturating_add(1);
+                dropped_bytes = dropped_bytes.saturating_add(entry.bytes);
+            } else {
+                self.entries.push_back(entry);
+            }
+        }
+        self.bytes = self.bytes.saturating_sub(dropped_bytes);
+        self.needs_keyframe.remove(&track_id);
+        if dropped_frames > 0 {
+            self.stats.dropped_frames = self.stats.dropped_frames.saturating_add(dropped_frames);
+            self.stats.dropped_bytes = self
+                .stats
+                .dropped_bytes
+                .saturating_add(dropped_bytes as u64);
+        }
+    }
+
     fn clear_track_for_keyframe(&mut self, track_id: u16) {
         let mut dropped = 0u64;
         let entries = std::mem::take(&mut self.entries);
@@ -252,6 +279,10 @@ impl<T> SharedQueue<T> {
         self.sync_wake.notify_all();
         self.async_wake.notify_waiters();
     }
+
+    fn invalidate_track(&self, track_id: u16) {
+        self.state.lock().queue.invalidate_track(track_id);
+    }
 }
 
 #[derive(Debug)]
@@ -262,6 +293,19 @@ pub struct AsyncVideoSender<T> {
 #[derive(Debug)]
 pub struct AsyncVideoReceiver<T> {
     shared: Arc<SharedQueue<T>>,
+}
+
+/// Cloneable queue control handle that invalidates a single track without closing the queue.
+#[derive(Debug)]
+pub struct AsyncVideoQueueInvalidator<T> {
+    shared: Arc<SharedQueue<T>>,
+}
+
+impl<T> AsyncVideoQueueInvalidator<T> {
+    /// Removes every queued frame of `track_id` while leaving other tracks untouched.
+    pub fn invalidate_track(&self, track_id: u16) {
+        self.shared.invalidate_track(track_id);
+    }
 }
 
 pub fn async_video_queue<T>(limits: QueueLimits) -> (AsyncVideoSender<T>, AsyncVideoReceiver<T>) {
@@ -293,6 +337,13 @@ impl<T> AsyncVideoSender<T> {
 
     pub fn stats(&self) -> QueueStats {
         self.shared.state.lock().queue.stats()
+    }
+
+    /// Creates a handle that can invalidate one track while this sender keeps the queue open.
+    pub fn invalidator(&self) -> AsyncVideoQueueInvalidator<T> {
+        AsyncVideoQueueInvalidator {
+            shared: Arc::clone(&self.shared),
+        }
     }
 }
 
@@ -632,6 +683,27 @@ mod tests {
         assert!(!queue.push(1, 3, 9, true, t0));
         assert!(queue.push(1, 4, 8, true, t0));
         assert_eq!(queue.stats().high_water_bytes, 8);
+    }
+
+    #[test]
+    fn s04_invalidating_one_track_preserves_other_tracks_in_shared_queue() {
+        let t0 = Instant::now();
+        let mut queue = BoundedVideoQueue::new(QueueLimits {
+            max_frames: 4,
+            max_bytes: 64,
+            max_age: Duration::from_millis(20),
+        });
+        assert!(queue.push(1, "old-1a", 4, true, t0));
+        assert!(queue.push(2, "healthy-2", 4, true, t0));
+        assert!(queue.push(1, "old-1b", 4, false, t0));
+        queue.invalidate_track(1);
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue.bytes(), 4);
+        assert_eq!(queue.stats().dropped_frames, 2);
+        assert_eq!(queue.stats().dropped_bytes, 8);
+        assert!(!queue.needs_keyframe(1));
+        assert_eq!(queue.pop_front(t0), Some("healthy-2"));
+        assert!(queue.is_empty());
     }
 
     #[tokio::test]
