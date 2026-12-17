@@ -439,6 +439,67 @@ fn baseline_codec(mut cfg: NvencSessionConfig, caps: &ClientCaps) -> NvencSessio
     cfg
 }
 
+/// Common keyframe submission boundary for the two GDI software encoders.
+trait SoftwareEncode {
+    /// Submits one keyframe request, restarting the encoder only when its native force operation
+    /// is unavailable.
+    fn submit_keyframe(&mut self) -> Result<(), String>;
+
+    /// Feeds one frame and drains every output that is ready.
+    fn encode(&mut self, pixels: &[u8]) -> Result<Vec<EncodedFrame>, String>;
+}
+
+impl SoftwareEncode for MfEncoder {
+    fn submit_keyframe(&mut self) -> Result<(), String> {
+        // Rebuilding the transform would cost its whole look-ahead again.
+        if let Err(err) = self.force_keyframe() {
+            warn!("encoder cannot force a keyframe ({err}); restarting it");
+            self.restart()?;
+        }
+        Ok(())
+    }
+
+    fn encode(&mut self, pixels: &[u8]) -> Result<Vec<EncodedFrame>, String> {
+        MfEncoder::encode(self, pixels)
+    }
+}
+
+impl SoftwareEncode for FfmpegEncoder {
+    fn submit_keyframe(&mut self) -> Result<(), String> {
+        self.restart()
+    }
+
+    fn encode(&mut self, pixels: &[u8]) -> Result<Vec<EncodedFrame>, String> {
+        FfmpegEncoder::encode(self, pixels)
+    }
+}
+
+/// Submits a pending keyframe at most once, then keeps feeding input until its IDR is drained.
+fn encode_software<E: SoftwareEncode>(
+    recovery: &mut KeyframeRecovery,
+    display_id: u32,
+    encoder: &mut E,
+    pixels: &[u8],
+) -> Result<Vec<EncodedFrame>, String> {
+    if recovery.needs_submission(display_id) {
+        encoder.submit_keyframe()?;
+        recovery.force_submitted(display_id);
+    }
+    let frames = match encoder.encode(pixels) {
+        Ok(frames) => frames,
+        Err(err) => {
+            recovery.encode_failed(display_id);
+            return Err(err);
+        }
+    };
+    if recovery.pending(display_id)
+        && keyframe_recovery::outputs_confirm_keyframe(frames.iter().map(|frame| frame.is_keyframe))
+    {
+        recovery.keyframe_confirmed(display_id);
+    }
+    Ok(frames)
+}
+
 impl HostBackend for WinBackend {
     /// Returns `true`: this backend supports full `ReconcileClientDisplays` requests and
     /// records a display-mapping report for them.
@@ -595,6 +656,9 @@ impl HostBackend for WinBackend {
                     }
                 };
                 self.tracks.insert(display_id, track);
+                // A fresh software encoder already owes an initial IDR; do not restart it when
+                // SetStreaming immediately asks for a keyframe.
+                self.keyframe_recovery.encoder_started(display_id);
                 Ok(profile)
             }
         }
@@ -618,9 +682,9 @@ impl HostBackend for WinBackend {
     /// `timeout_ms`; a timeout with no new frame still moves any pending cursor update into
     /// `latest_cursor` and returns an empty vector. Cursor updates attached to a captured frame
     /// are buffered the same way. `host_encode_us` is the larger of the measured encode time
-    /// and the value reported by the encoder. On the GDI path a keyframe request is forwarded
-    /// to the Media Foundation encoder (restarting it if the transform refuses to force one) or
-    /// restarts the FFmpeg process.
+    /// and the value reported by the encoder. On the GDI path a keyframe request is submitted
+    /// once to Media Foundation (restarting only if the transform refuses to force one) or FFmpeg;
+    /// later polls feed frames and drain asynchronous output until an IDR confirms the request.
     ///
     /// # Errors
     ///
@@ -632,6 +696,7 @@ impl HostBackend for WinBackend {
         timeout_ms: u32,
     ) -> Result<Vec<EncodedFrame>, String> {
         let pending_force = self.keyframe_recovery.pending(display_id);
+        let submit_force = self.keyframe_recovery.needs_submission(display_id);
         match self.capture {
             Capture::Dxgi(ref mut dxgi) => {
                 let Some(Track::Nvenc(encoder)) = self.tracks.get_mut(&display_id) else {
@@ -651,9 +716,16 @@ impl HostBackend for WinBackend {
                     self.latest_cursor.insert(display_id, cur);
                 }
                 let started = Instant::now();
-                let outputs = encoder
-                    .encode_frame(&frame, pending_force)
-                    .map_err(|e| format!("NVENC encode: {e}"))?;
+                let outputs = match encoder.encode_frame(&frame, submit_force) {
+                    Ok(outputs) => outputs,
+                    Err(err) => {
+                        self.keyframe_recovery.encode_failed(display_id);
+                        return Err(format!("NVENC encode: {err}"));
+                    }
+                };
+                if submit_force {
+                    self.keyframe_recovery.force_submitted(display_id);
+                }
                 let candidate = keyframe_recovery::outputs_confirm_keyframe(
                     outputs.iter().map(|out| out.is_keyframe),
                 );
@@ -677,33 +749,15 @@ impl HostBackend for WinBackend {
             }
             Capture::Gdi(ref mut gdi) => {
                 let pixels = gdi.capture_display(display_id)?;
-                let frames = match self.tracks.get_mut(&display_id) {
+                match self.tracks.get_mut(&display_id) {
                     Some(Track::Mf(encoder)) => {
-                        if pending_force {
-                            // Rebuilding the encoder would cost its whole look-ahead again.
-                            if let Err(err) = encoder.force_keyframe() {
-                                warn!("encoder cannot force a keyframe ({err}); restarting it");
-                                encoder.restart()?;
-                            }
-                        }
-                        encoder.encode(pixels)?
+                        encode_software(&mut self.keyframe_recovery, display_id, encoder, pixels)
                     }
                     Some(Track::Ffmpeg(encoder)) => {
-                        if pending_force {
-                            encoder.restart()?;
-                        }
-                        encoder.encode(pixels)?
+                        encode_software(&mut self.keyframe_recovery, display_id, encoder, pixels)
                     }
-                    _ => return Err(format!("display {display_id} has no encoder")),
-                };
-                if pending_force
-                    && keyframe_recovery::outputs_confirm_keyframe(
-                        frames.iter().map(|frame| frame.is_keyframe),
-                    )
-                {
-                    self.keyframe_recovery.keyframe_confirmed(display_id);
+                    _ => Err(format!("display {display_id} has no encoder")),
                 }
-                Ok(frames)
             }
         }
     }
@@ -1987,6 +2041,123 @@ impl Drop for FfmpegEncoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct AsyncFakeEncoder {
+        restarts: usize,
+        empty_outputs: usize,
+        initial_idr: bool,
+        queued_idr: bool,
+        fail_once: bool,
+    }
+
+    impl AsyncFakeEncoder {
+        fn delayed(empty_outputs: usize) -> Self {
+            Self {
+                restarts: 0,
+                empty_outputs,
+                initial_idr: false,
+                queued_idr: false,
+                fail_once: false,
+            }
+        }
+
+        fn output(is_keyframe: bool) -> EncodedFrame {
+            EncodedFrame {
+                substream_id: 0,
+                frame_id: 1,
+                is_keyframe,
+                is_intra_refresh: false,
+                host_encode_us: 1,
+                format_tag: format_tag(VideoCodec::H264, ChromaFormat::Yuv420),
+                bitstream: Bytes::from_static(&[0]),
+            }
+        }
+    }
+
+    impl SoftwareEncode for AsyncFakeEncoder {
+        fn submit_keyframe(&mut self) -> Result<(), String> {
+            self.restarts += 1;
+            self.queued_idr = true;
+            Ok(())
+        }
+
+        fn encode(&mut self, _pixels: &[u8]) -> Result<Vec<EncodedFrame>, String> {
+            if self.fail_once {
+                self.fail_once = false;
+                return Err("recoverable test encode failure".into());
+            }
+            if self.empty_outputs > 0 {
+                self.empty_outputs -= 1;
+                return Ok(Vec::new());
+            }
+            let is_keyframe = self.initial_idr || self.queued_idr;
+            self.initial_idr = false;
+            self.queued_idr = false;
+            Ok(vec![Self::output(is_keyframe)])
+        }
+    }
+
+    #[test]
+    fn software_keyframe_request_restarts_async_encoder_only_once() {
+        let mut recovery = KeyframeRecovery::new();
+        let mut encoder = AsyncFakeEncoder::delayed(3);
+        recovery.request_keyframe(0);
+
+        for poll in 0..3 {
+            let frames = encode_software(&mut recovery, 0, &mut encoder, &[]).unwrap();
+            assert!(
+                frames.is_empty(),
+                "poll {poll} unexpectedly produced output"
+            );
+            assert_eq!(
+                encoder.restarts, 1,
+                "poll {poll} restarted the encoder again"
+            );
+            assert!(recovery.pending(0));
+            assert!(!recovery.needs_submission(0));
+        }
+
+        let frames = encode_software(&mut recovery, 0, &mut encoder, &[]).unwrap();
+        assert_eq!(frames.len(), 1);
+        assert!(frames[0].is_keyframe);
+        assert_eq!(encoder.restarts, 1);
+        assert!(!recovery.pending(0));
+
+        let frames = encode_software(&mut recovery, 0, &mut encoder, &[]).unwrap();
+        assert!(!frames[0].is_keyframe);
+        assert_eq!(encoder.restarts, 1);
+    }
+
+    #[test]
+    fn software_keyframe_submission_retries_only_after_encode_failure() {
+        let mut recovery = KeyframeRecovery::new();
+        let mut encoder = AsyncFakeEncoder::delayed(0);
+        encoder.fail_once = true;
+        recovery.request_keyframe(0);
+
+        assert!(encode_software(&mut recovery, 0, &mut encoder, &[]).is_err());
+        assert_eq!(encoder.restarts, 1);
+        assert!(recovery.needs_submission(0));
+
+        let frames = encode_software(&mut recovery, 0, &mut encoder, &[]).unwrap();
+        assert!(frames[0].is_keyframe);
+        assert_eq!(encoder.restarts, 2);
+        assert!(!recovery.pending(0));
+    }
+
+    #[test]
+    fn fresh_software_encoder_uses_initial_idr_without_another_restart() {
+        let mut recovery = KeyframeRecovery::new();
+        let mut encoder = AsyncFakeEncoder::delayed(0);
+        encoder.initial_idr = true;
+        recovery.encoder_started(0);
+        recovery.request_keyframe(0);
+
+        let frames = encode_software(&mut recovery, 0, &mut encoder, &[]).unwrap();
+        assert!(frames[0].is_keyframe);
+        assert_eq!(encoder.restarts, 0);
+        assert!(!recovery.pending(0));
+    }
 
     #[test]
     fn e10_baseline_codec_checks_codec_and_chroma_separately() {

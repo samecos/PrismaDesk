@@ -19,6 +19,9 @@ pub(crate) const FALLBACK_KEYFRAME_MIN_INTERVAL: Duration = Duration::from_milli
 struct DisplayRecovery {
     /// True while the display still owes a confirmed keyframe output.
     keyframe_pending: bool,
+    /// True after the pending request was submitted to the encoder. Asynchronous encoders may
+    /// need several more input frames before the requested IDR can be drained.
+    force_submitted: bool,
     /// Time of the last fallback keyframe request armed after a failed invalidation.
     last_fallback_request: Option<Instant>,
 }
@@ -44,10 +47,21 @@ impl KeyframeRecovery {
     ///
     /// Repeated requests coalesce while a keyframe output is still pending.
     pub(crate) fn request_keyframe(&mut self, display_id: u32) {
-        self.displays
-            .entry(display_id)
-            .or_default()
-            .keyframe_pending = true;
+        let state = self.displays.entry(display_id).or_default();
+        if !state.keyframe_pending {
+            state.force_submitted = false;
+        }
+        state.keyframe_pending = true;
+    }
+
+    /// Records a fresh encoder whose first output is already guaranteed to be an IDR.
+    ///
+    /// A client request arriving before that output coalesces with the initial IDR instead of
+    /// restarting the new encoder again.
+    pub(crate) fn encoder_started(&mut self, display_id: u32) {
+        let state = self.displays.entry(display_id).or_default();
+        state.keyframe_pending = true;
+        state.force_submitted = true;
     }
 
     /// Arms a fallback keyframe after reference-frame invalidation could not be executed.
@@ -78,6 +92,33 @@ impl KeyframeRecovery {
             .is_some_and(|state| state.keyframe_pending)
     }
 
+    /// Returns whether the pending request still has to be submitted to the encoder.
+    pub(crate) fn needs_submission(&self, display_id: u32) -> bool {
+        self.displays
+            .get(&display_id)
+            .is_some_and(|state| state.keyframe_pending && !state.force_submitted)
+    }
+
+    /// Marks the pending request as submitted without consuming its output confirmation.
+    pub(crate) fn force_submitted(&mut self, display_id: u32) {
+        if let Some(state) = self.displays.get_mut(&display_id)
+            && state.keyframe_pending
+        {
+            state.force_submitted = true;
+        }
+    }
+
+    /// Allows one new submission after a real encode failure.
+    ///
+    /// Empty asynchronous output is not a failure and must not call this method.
+    pub(crate) fn encode_failed(&mut self, display_id: u32) {
+        if let Some(state) = self.displays.get_mut(&display_id)
+            && state.keyframe_pending
+        {
+            state.force_submitted = false;
+        }
+    }
+
     /// Consumes the pending request after the encoder confirmed a keyframe output.
     ///
     /// Returns `true` when a pending request was actually cleared.
@@ -87,6 +128,7 @@ impl KeyframeRecovery {
         };
         let consumed = state.keyframe_pending;
         state.keyframe_pending = false;
+        state.force_submitted = false;
         consumed
     }
 }
