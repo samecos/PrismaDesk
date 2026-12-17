@@ -102,8 +102,21 @@ pub(super) struct OneShotEncoder<F>
 where
     F: FnMut(NvencSessionConfig) -> Result<Box<dyn VideoEncoderBackend>, EncoderError> + Send,
 {
-    encoder: Box<dyn VideoEncoderBackend>,
+    /// Active backend. `None` after a failed backend was released to retry a successor, and in
+    /// the terminal state, so a failed encoder and its driver sessions are never kept alive while
+    /// another encoder is created.
+    encoder: Option<Box<dyn VideoEncoderBackend>>,
     create: F,
+    /// Configuration of the active or last-attempted backend; retained as inert metadata after
+    /// the backend has been released so `config()` keeps reporting the last attempted profile.
+    config: NvencSessionConfig,
+    /// Backend identity and last invalidation of the active or last-attempted backend, retained
+    /// as metadata after its release.
+    is_hardware: bool,
+    backend_name: &'static str,
+    last_invalidation: Option<ReferenceInvalidationRecord>,
+    /// 1-based id of the last complete frame returned through this wrapper.
+    last_frame_id: u32,
     retry_blocked: bool,
     first_frame_pending: bool,
     terminal_reason: Option<String>,
@@ -114,14 +127,20 @@ impl<F> OneShotEncoder<F>
 where
     F: FnMut(NvencSessionConfig) -> Result<Box<dyn VideoEncoderBackend>, EncoderError> + Send,
 {
-    pub(super) fn new(
-        encoder: Box<dyn VideoEncoderBackend>,
-        create: F,
-        retry_used: bool,
-    ) -> Self {
+    pub(super) fn new(encoder: Box<dyn VideoEncoderBackend>, create: F, retry_used: bool) -> Self {
+        let config = encoder.config().clone();
+        let is_hardware = encoder.is_hardware();
+        let backend_name = encoder.backend_name();
+        let last_invalidation = encoder.last_invalidation();
+        let last_frame_id = encoder.last_frame_id();
         Self {
-            encoder,
+            encoder: Some(encoder),
             create,
+            config,
+            is_hardware,
+            backend_name,
+            last_invalidation,
+            last_frame_id,
             retry_blocked: retry_used,
             first_frame_pending: true,
             terminal_reason: None,
@@ -138,7 +157,20 @@ where
         }
     }
 
+    /// Makes `encoder` the active backend and refreshes the retained metadata from it.
+    fn adopt_backend(&mut self, encoder: Box<dyn VideoEncoderBackend>) {
+        self.config = encoder.config().clone();
+        self.is_hardware = encoder.is_hardware();
+        self.backend_name = encoder.backend_name();
+        self.last_invalidation = encoder.last_invalidation();
+        self.last_frame_id = encoder.last_frame_id();
+        self.encoder = Some(encoder);
+    }
+
+    /// Records the terminal state and releases every backend still held so a terminal track keeps
+    /// only inert metadata (configuration, frame-id position, backend identity, error reason).
     fn fail_terminal(&mut self, reason: String) -> EncoderError {
+        self.encoder = None;
         self.first_frame_pending = false;
         self.pending_fallback_config = None;
         self.terminal_reason = Some(reason.clone());
@@ -152,8 +184,12 @@ where
         first_err: EncoderError,
     ) -> Result<Vec<EncodedFrameOutput>, EncoderError> {
         // The replacement encoder starts at the frame id the old backend would have used next,
-        // so ids stay continuous across the swap.
-        let next_frame_id = self.encoder.last_frame_id().wrapping_add(1);
+        // so ids stay continuous across the swap. Capture that position and the failed
+        // configuration first, then release the failed backend (and with it every NVENC session
+        // it still holds) BEFORE creating any successor: near the driver's session limit a
+        // successor can only open its sessions after the failed encoder has let go of them.
+        let next_frame_id = self.last_frame_id.wrapping_add(1);
+        self.encoder = None;
         let initial_error = first_err.to_string();
         let mut failed_config = initial_config;
         let mut last_err = initial_error.clone();
@@ -192,6 +228,7 @@ where
                         failed_config.codec, failed_config.chroma
                     )
                 };
+                self.config = failed_config;
                 return Err(self.fail_terminal(reason));
             };
             retries += 1;
@@ -216,6 +253,7 @@ where
                         failed_config.chroma
                     );
                     failed_config = fallback_config;
+                    self.config = failed_config.clone();
                     continue;
                 }
             };
@@ -223,16 +261,20 @@ where
             fallback.force_keyframe();
             self.pending_fallback_config = Some(fallback_config.clone());
             let result = fallback.encode_frame(frame, true);
-            self.encoder = fallback;
             match result {
                 Ok(outputs) => {
+                    self.adopt_backend(fallback);
                     self.first_frame_pending = false;
                     return Ok(outputs);
                 }
                 Err(fallback_err) => {
                     self.pending_fallback_config = None;
                     failed_config = fallback_config;
+                    self.config = failed_config.clone();
                     last_err = fallback_err.to_string();
+                    // The failed candidate must not keep its sessions alive while the next
+                    // candidate is created.
+                    drop(fallback);
                 }
             }
         }
@@ -244,7 +286,7 @@ where
     F: FnMut(NvencSessionConfig) -> Result<Box<dyn VideoEncoderBackend>, EncoderError> + Send,
 {
     fn config(&self) -> &NvencSessionConfig {
-        self.encoder.config()
+        &self.config
     }
 
     fn take_fallback_config(&mut self) -> Option<NvencSessionConfig> {
@@ -252,26 +294,32 @@ where
     }
 
     fn is_hardware(&self) -> bool {
-        self.encoder.is_hardware()
+        self.is_hardware
     }
 
     fn backend_name(&self) -> &'static str {
-        self.encoder.backend_name()
+        self.backend_name
     }
 
     fn force_keyframe(&mut self) {
         if self.terminal_reason.is_none() {
-            self.encoder.force_keyframe();
+            if let Some(encoder) = self.encoder.as_mut() {
+                encoder.force_keyframe();
+            }
         }
     }
 
     fn last_frame_id(&self) -> u32 {
-        self.encoder.last_frame_id()
+        self.last_frame_id
     }
 
     fn set_next_frame_id(&mut self, next_frame_id: u32) {
         if self.terminal_reason.is_none() {
-            self.encoder.set_next_frame_id(next_frame_id);
+            if let Some(encoder) = self.encoder.as_mut() {
+                encoder.set_next_frame_id(next_frame_id);
+                let last_frame_id = encoder.last_frame_id();
+                self.last_frame_id = last_frame_id;
+            }
         }
     }
 
@@ -279,7 +327,12 @@ where
         if self.terminal_reason.is_some() {
             return Err(self.stored_terminal_error());
         }
-        self.encoder.reconfigure(config)?;
+        let encoder = self
+            .encoder
+            .as_mut()
+            .expect("active backend exists while non-terminal");
+        encoder.reconfigure(config.clone())?;
+        self.config = config;
         // A new configuration starts with its own fresh first-frame fallback chain.
         self.first_frame_pending = true;
         self.pending_fallback_config = None;
@@ -296,11 +349,29 @@ where
             return Err(self.stored_terminal_error());
         }
         if !self.first_frame_pending {
-            return self.encoder.encode_frame(frame, force_idr);
+            let encoder = self
+                .encoder
+                .as_mut()
+                .expect("active backend exists while non-terminal");
+            let (result, last_frame_id) = {
+                let result = encoder.encode_frame(frame, force_idr);
+                (result, encoder.last_frame_id())
+            };
+            self.last_frame_id = last_frame_id;
+            return result;
         }
-        let initial_config = self.encoder.config().clone();
-        match self.encoder.encode_frame(frame, force_idr) {
+        let initial_config = self.config.clone();
+        let (result, last_frame_id) = {
+            let encoder = self
+                .encoder
+                .as_mut()
+                .expect("active backend exists while non-terminal");
+            let result = encoder.encode_frame(frame, force_idr);
+            (result, encoder.last_frame_id())
+        };
+        match result {
             Ok(outputs) => {
+                self.last_frame_id = last_frame_id;
                 self.first_frame_pending = false;
                 Ok(outputs)
             }
@@ -316,11 +387,15 @@ where
         if self.terminal_reason.is_some() {
             return Ok(false);
         }
-        self.encoder
-            .invalidate_reference_frames(damaged_frame_id, last_good_frame_id)
+        let Some(encoder) = self.encoder.as_mut() else {
+            return Ok(false);
+        };
+        let result = encoder.invalidate_reference_frames(damaged_frame_id, last_good_frame_id);
+        self.last_invalidation = encoder.last_invalidation();
+        result
     }
 
     fn last_invalidation(&self) -> Option<ReferenceInvalidationRecord> {
-        self.encoder.last_invalidation()
+        self.last_invalidation
     }
 }

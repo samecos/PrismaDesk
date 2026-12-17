@@ -1395,6 +1395,12 @@ pub type PfnNvEncOpenEncodeSessionEx =
 /// Signature of `nvEncGetEncodeCaps`.
 pub type PfnNvEncGetEncodeCaps =
     unsafe extern "system" fn(*mut c_void, NvEncGuid, *mut NvEncCapsParam, *mut i32) -> u32;
+/// Signature of `nvEncGetEncodePresetCount`.
+pub type PfnNvEncGetEncodePresetCount =
+    unsafe extern "system" fn(*mut c_void, NvEncGuid, *mut u32) -> u32;
+/// Signature of `nvEncGetEncodePresetGuids`.
+pub type PfnNvEncGetEncodePresetGuids =
+    unsafe extern "system" fn(*mut c_void, NvEncGuid, *mut NvEncGuid, u32, *mut u32) -> u32;
 /// Signature of `nvEncGetEncodePresetConfigEx`.
 pub type PfnNvEncGetEncodePresetConfigEx = unsafe extern "system" fn(
     *mut c_void,
@@ -1453,10 +1459,10 @@ pub struct NvEncodeApiFunctionList {
     pub nv_enc_get_input_formats: Option<PfnNvEncGetInputFormats>,
     /// `nvEncgetEncodeCaps` entry point; `None` when the driver does not export it.
     pub nv_enc_get_encode_caps: Option<PfnNvEncGetEncodeCaps>,
-    /// Unused table slot for `nvEncgetEncodePresetCount`; kept for layout.
-    pub nv_enc_get_encode_preset_count: *mut c_void,
-    /// Unused table slot for `nvEncgetEncodePresetGuids`; kept for layout.
-    pub nv_enc_get_encode_preset_guids: *mut c_void,
+    /// `nvEncGetEncodePresetCount` entry point; `None` when the driver does not export it.
+    pub nv_enc_get_encode_preset_count: Option<PfnNvEncGetEncodePresetCount>,
+    /// `nvEncGetEncodePresetGuids` entry point; `None` when the driver does not export it.
+    pub nv_enc_get_encode_preset_guids: Option<PfnNvEncGetEncodePresetGuids>,
     /// Unused table slot for `nvEncgetEncodePresetConfig`; kept for layout.
     pub nv_enc_get_encode_preset_config: *mut c_void,
     /// `nvEncinitializeEncoder` entry point; `None` when the driver does not export it.
