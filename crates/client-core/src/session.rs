@@ -63,7 +63,8 @@ use prismadesk_net::{
     read_maybe_encrypted_signaling_frame, send_udp_dual_stack, write_signaling_frame_auto,
 };
 use prismadesk_proto::{
-    AudioCodec, AudioPacket, ChromaFormat, ClipboardFormatKind, ClipboardPayload, ClipboardPolicy,
+    AudioCodec, AudioPacket, Chroma420Caps, ChromaFormat, ClipboardFormatKind, ClipboardPayload,
+    ClipboardPolicy,
     ControlMessage, CursorFastUpdate, DeviceRole, DisplayMappingReport, DisplayTopology,
     DroppedFileMeta, EndpointCandidate, HostPowerCommand, InputEvent, NatType, RelayNodeConfig,
     SeamlessClientCommand, ServerClusterConfig, SessionViewMode, SignalingMessage,
@@ -354,7 +355,8 @@ impl Default for SessionStats {
 
 /// Decoder capabilities advertised by the client during session authentication.
 ///
-/// Sent to the host as `VideoFeedback::ClientCodecCapabilities` immediately after
+/// Sent to the host as `VideoFeedback::ClientCodecCapabilities` (plus
+/// `ClientCodecCapabilitiesV2` when the client cannot decode H.264 4:2:0) immediately after
 /// `Authenticate` so the host can choose a codec, chroma layout, and refresh rate the client
 /// can decode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -369,6 +371,10 @@ pub struct ClientCodecCapabilitiesSpec {
     pub supports_hdr10: bool,
     /// Maximum display refresh rate in hertz the client supports.
     pub max_refresh_hz: u16,
+    /// Per-codec 4:2:0 decode capability; `None` when the client did not probe it or can decode
+    /// H.264 4:2:0 (only the legacy advertisement is sent).
+    #[serde(default)]
+    pub supports_420: Option<Chroma420Caps>,
 }
 
 impl Default for ClientCodecCapabilitiesSpec {
@@ -380,12 +386,14 @@ impl Default for ClientCodecCapabilitiesSpec {
             supports_dual_nv12_shader: true,
             supports_hdr10: true,
             max_refresh_hz: 120,
+            supports_420: None,
         }
     }
 }
 
 impl ClientCodecCapabilitiesSpec {
-    /// Converts these capabilities into the `VideoFeedback::ClientCodecCapabilities` message.
+    /// Converts these capabilities into the legacy `VideoFeedback::ClientCodecCapabilities`
+    /// message.
     pub fn into_feedback(self) -> VideoFeedback {
         VideoFeedback::ClientCodecCapabilities {
             supports_hevc_444_hw: self.supports_hevc_444_hw,
@@ -393,6 +401,32 @@ impl ClientCodecCapabilitiesSpec {
             supports_dual_nv12_shader: self.supports_dual_nv12_shader,
             supports_hdr10: self.supports_hdr10,
             max_refresh_hz: self.max_refresh_hz,
+        }
+    }
+
+    /// Converts these capabilities into the ordered feedback messages sent after `Authenticate`.
+    ///
+    /// A client with `supports_420 == None` or `supports_420.h264 == true` sends only the legacy
+    /// `ClientCodecCapabilities` message, keeping compatibility with older hosts. Only a client
+    /// that cannot decode H.264 4:2:0 sends the legacy message followed by
+    /// `ClientCodecCapabilitiesV2`. Trade-off: an older host cannot decode the new bincode
+    /// variant and may drop the message or disconnect the session; such a client could not
+    /// decode the H.264 stream that older host would send anyway.
+    pub fn into_feedback_messages(self) -> Vec<VideoFeedback> {
+        let legacy = self.into_feedback();
+        match self.supports_420 {
+            Some(supports_420) if !supports_420.h264 => vec![
+                legacy,
+                VideoFeedback::ClientCodecCapabilitiesV2 {
+                    supports_hevc_444_hw: self.supports_hevc_444_hw,
+                    supports_av1_444_hw: self.supports_av1_444_hw,
+                    supports_dual_nv12_shader: self.supports_dual_nv12_shader,
+                    supports_hdr10: self.supports_hdr10,
+                    max_refresh_hz: self.max_refresh_hz,
+                    supports_420,
+                },
+            ],
+            _ => vec![legacy],
         }
     }
 }
@@ -1581,7 +1615,9 @@ impl ClientSession {
     /// Sends the authentication handshake and starts the session tasks on an installed transport.
     ///
     /// Immediately sends `ControlMessage::Authenticate` with the derived password proof and
-    /// `VideoFeedback::ClientCodecCapabilities` directly on `transport` before any background task
+    /// the codec capability feedback messages (`ClientCodecCapabilities`, plus
+    /// `ClientCodecCapabilitiesV2` for clients without H.264 4:2:0) directly on `transport`
+    /// before any background task
     /// is spawned, so those two messages precede every queued command. `initial_path` seeds the
     /// initial transport tier, relay flag, remote endpoint, and RTT in `SessionStats`, and the
     /// state starts as `Authenticating` until `AuthResult` is handled.
@@ -1650,9 +1686,11 @@ impl ClientSession {
             requested_mode: view_mode,
         };
         transport.send_control(&auth_msg).await?;
-        transport
-            .send_control(&ControlMessage::VideoFeedback(capabilities.into_feedback()))
-            .await?;
+        for feedback in capabilities.into_feedback_messages() {
+            transport
+                .send_control(&ControlMessage::VideoFeedback(feedback))
+                .await?;
+        }
 
         let demuxer = Arc::new(Mutex::new(MultiTrackVideoDemuxer::new()));
 
@@ -2691,5 +2729,77 @@ mod tests {
         assert!(matches!(err, ClientError::HostKeyMismatch));
         assert!(!err.to_string().contains("5a5a"));
         assert!(!err.to_string().contains("a5a5"));
+    }
+
+    #[test]
+    fn client_codec_capabilities_gate_v2_on_missing_h264_420_decode() {
+        let base = ClientCodecCapabilitiesSpec {
+            supports_hevc_444_hw: false,
+            supports_av1_444_hw: false,
+            supports_dual_nv12_shader: false,
+            supports_hdr10: false,
+            max_refresh_hz: 120,
+            supports_420: None,
+        };
+
+        let none = base.into_feedback_messages();
+        assert_eq!(none.len(), 1);
+        assert!(matches!(
+            &none[0],
+            VideoFeedback::ClientCodecCapabilities { max_refresh_hz: 120, .. }
+        ));
+
+        let h264_true = ClientCodecCapabilitiesSpec {
+            supports_420: Some(Chroma420Caps {
+                h264: true,
+                hevc: true,
+                av1: false,
+            }),
+            ..base
+        }
+        .into_feedback_messages();
+        assert_eq!(h264_true.len(), 1);
+        assert!(matches!(
+            &h264_true[0],
+            VideoFeedback::ClientCodecCapabilities { max_refresh_hz: 120, .. }
+        ));
+
+        let hevc_only = ClientCodecCapabilitiesSpec {
+            supports_hevc_444_hw: false,
+            supports_av1_444_hw: false,
+            supports_dual_nv12_shader: false,
+            supports_hdr10: false,
+            max_refresh_hz: 144,
+            supports_420: Some(Chroma420Caps {
+                h264: false,
+                hevc: true,
+                av1: false,
+            }),
+        };
+        assert!(matches!(
+            hevc_only.into_feedback(),
+            VideoFeedback::ClientCodecCapabilities { max_refresh_hz: 144, .. }
+        ));
+        let messages = hevc_only.into_feedback_messages();
+        assert_eq!(messages.len(), 2);
+        assert!(matches!(
+            &messages[0],
+            VideoFeedback::ClientCodecCapabilities { max_refresh_hz: 144, .. }
+        ));
+        assert_eq!(
+            messages[1],
+            VideoFeedback::ClientCodecCapabilitiesV2 {
+                supports_hevc_444_hw: false,
+                supports_av1_444_hw: false,
+                supports_dual_nv12_shader: false,
+                supports_hdr10: false,
+                max_refresh_hz: 144,
+                supports_420: Chroma420Caps {
+                    h264: false,
+                    hevc: true,
+                    av1: false,
+                },
+            }
+        );
     }
 }

@@ -1006,7 +1006,8 @@ mod codec_capabilities;
 /// `PRISMADESK_FORCE_DUAL_NV12=1` disables the 4:4:4 hardware codecs in favor of Dual-NV12.
 /// Elsewhere, 4:4:4 support requires Windows with FFmpeg and is disabled when D3D11 Dual-NV12 is
 /// available unless `PRISMADESK_FORCE_FFMPEG_444=1` forces the software path. HDR10 is not
-/// advertised on any platform.
+/// advertised on any platform. `supports_420` is populated only when a real decoder probe shows
+/// that H.264 4:2:0 cannot be decoded; inconclusive probes keep the legacy advertisement.
 pub fn capabilities(max_fps: u16, has_ffmpeg: bool) -> ClientCodecCapabilitiesSpec {
     #[cfg(target_os = "macos")]
     {
@@ -1022,6 +1023,8 @@ pub fn capabilities(max_fps: u16, has_ffmpeg: bool) -> ClientCodecCapabilitiesSp
             supports_dual_nv12_shader: dual_nv12,
             supports_hdr10: false,
             max_refresh_hz: max_fps.clamp(15, 360),
+            // VideoToolbox (or FFmpeg) decodes H.264 4:2:0 on macOS.
+            supports_420: None,
         }
     }
     #[cfg(not(target_os = "macos"))]
@@ -1029,7 +1032,14 @@ pub fn capabilities(max_fps: u16, has_ffmpeg: bool) -> ClientCodecCapabilitiesSp
         let force_ffmpeg_444 = std::env::var("PRISMADESK_FORCE_FFMPEG_444")
             .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
         let hw_dual_nv12 = crate::decode::supports_d3d11_dual_nv12();
-        codec_capabilities::non_macos(max_fps, has_ffmpeg, hw_dual_nv12, force_ffmpeg_444)
+        let decoder_420 = crate::decode::probe_420_decoders();
+        codec_capabilities::non_macos(
+            max_fps,
+            has_ffmpeg,
+            hw_dual_nv12,
+            force_ffmpeg_444,
+            decoder_420,
+        )
     }
 }
 
@@ -1495,6 +1505,10 @@ mod tests {
             assert!(!capabilities(60, false).supports_hevc_444_hw);
         }
         assert_eq!(caps.max_refresh_hz, 60);
+        // FFmpeg covers H.264 4:2:0, so the legacy-only capability advertisement is kept and any
+        // extended 4:2:0 declaration must never claim H.264 support.
+        assert_eq!(caps.supports_420, None);
+        assert!(!capabilities(60, false).supports_420.is_some_and(|c| c.h264));
         assert_eq!(capabilities(5, true).max_refresh_hz, 15);
         assert_eq!(capabilities(160, true).max_refresh_hz, 160);
         assert_eq!(capabilities(360, true).max_refresh_hz, 360);

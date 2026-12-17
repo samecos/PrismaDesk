@@ -1,52 +1,120 @@
 use prismadesk_client_core::ClientCodecCapabilitiesSpec;
+use prismadesk_proto::Chroma420Caps;
 
-/// Maps probed Windows decode support onto the unchanged legacy capability wire fields.
+use crate::decode::Decoder420Probe;
+
+/// Maps probed Windows decode support onto the legacy capability wire fields and, only when
+/// H.264 4:2:0 is conclusively undecodable, the per-codec 4:2:0 capability advertisement.
 ///
-/// The wire has no HEVC/AV1 4:2:0-only bits. Native 4:4:4 is therefore advertised only for the
-/// known FFmpeg path, while the Dual-NV12 bit means that two H.264 NV12 substreams can be decoded
-/// and reconstructed by the D3D11 shader.
+/// Native 4:4:4 is therefore advertised only for the known FFmpeg path, while the Dual-NV12 bit
+/// means that two H.264 NV12 substreams can be decoded and reconstructed by the D3D11 shader.
+/// `supports_420` stays `None` whenever H.264 4:2:0 is known or conservatively assumed decodable,
+/// so compatible clients keep sending only the legacy advertisement.
 pub(super) fn non_macos(
     max_fps: u16,
     has_ffmpeg: bool,
     hw_h264_dual_nv12: bool,
     force_ffmpeg_444: bool,
+    decoder_420: Option<Decoder420Probe>,
 ) -> ClientCodecCapabilitiesSpec {
     let software_444 = cfg!(windows) && has_ffmpeg && (!hw_h264_dual_nv12 || force_ffmpeg_444);
+    let supports_420 = if has_ffmpeg {
+        // FFmpeg decodes H.264/HEVC/AV1 4:2:0 in software whenever it is available.
+        None
+    } else {
+        match decoder_420 {
+            Some(probe) if !probe.h264 => Some(Chroma420Caps {
+                h264: false,
+                hevc: probe.hevc,
+                av1: probe.av1,
+            }),
+            // H.264 decodable, or the probe is inconclusive: stay on the legacy advertisement.
+            _ => None,
+        }
+    };
     ClientCodecCapabilitiesSpec {
         supports_hevc_444_hw: software_444,
         supports_av1_444_hw: software_444,
         supports_dual_nv12_shader: hw_h264_dual_nv12,
         supports_hdr10: false,
         max_refresh_hz: max_fps.clamp(15, 360),
+        supports_420,
     }
 }
 
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
+    use crate::decode::Decoder420Probe;
+
+    fn probe(h264: bool, hevc: bool, av1: bool) -> Option<Decoder420Probe> {
+        Some(Decoder420Probe { h264, hevc, av1 })
+    }
 
     #[test]
     fn e10_windows_wire_capabilities_do_not_infer_single_stream_decoders() {
-        let h264_only = non_macos(60, false, false, false);
+        let h264_only = non_macos(60, false, false, false, probe(true, false, false));
         assert!(!h264_only.supports_hevc_444_hw);
         assert!(!h264_only.supports_av1_444_hw);
         assert!(!h264_only.supports_dual_nv12_shader);
+        assert_eq!(h264_only.supports_420, None);
 
-        let h264_dual = non_macos(60, false, true, false);
+        let h264_dual = non_macos(60, false, true, false, probe(true, false, false));
         assert!(!h264_dual.supports_hevc_444_hw);
         assert!(!h264_dual.supports_av1_444_hw);
         assert!(h264_dual.supports_dual_nv12_shader);
+        assert_eq!(h264_dual.supports_420, None);
 
-        let native_444 = non_macos(60, true, false, false);
+        let native_444 = non_macos(60, true, false, false, probe(false, false, false));
         assert!(native_444.supports_hevc_444_hw);
         assert!(native_444.supports_av1_444_hw);
         assert!(!native_444.supports_dual_nv12_shader);
+        assert_eq!(native_444.supports_420, None);
 
-        let forced_ffmpeg = non_macos(60, true, true, true);
+        let forced_ffmpeg = non_macos(60, true, true, true, probe(false, false, false));
         assert!(forced_ffmpeg.supports_hevc_444_hw);
         assert!(forced_ffmpeg.supports_av1_444_hw);
         assert!(forced_ffmpeg.supports_dual_nv12_shader);
-        assert_eq!(non_macos(5, false, false, false).max_refresh_hz, 15);
-        assert_eq!(non_macos(500, false, false, false).max_refresh_hz, 360);
+        assert_eq!(forced_ffmpeg.supports_420, None);
+        assert_eq!(non_macos(5, false, false, false, None).max_refresh_hz, 15);
+        assert_eq!(non_macos(500, false, false, false, None).max_refresh_hz, 360);
+    }
+
+    #[test]
+    fn e10_windows_supports_420_is_declared_only_when_h264_420_is_undecodable() {
+        // An inconclusive probe stays conservative (legacy advertisement only).
+        assert_eq!(non_macos(60, false, false, false, None).supports_420, None);
+        // H.264 4:2:0 decodable keeps the legacy-only advertisement.
+        assert_eq!(
+            non_macos(60, false, false, false, probe(true, false, false)).supports_420,
+            None
+        );
+        // FFmpeg covers H.264 4:2:0 even when Media Foundation reports no H.264 decoder.
+        assert_eq!(
+            non_macos(60, true, false, false, probe(false, true, false)).supports_420,
+            None
+        );
+        // Only a conclusive missing H.264 4:2:0 decoder declares the extended advertisement; the
+        // HEVC and AV1 bits come from the same probe.
+        let hevc_only = non_macos(60, false, false, false, probe(false, true, false));
+        assert_eq!(
+            hevc_only.supports_420,
+            Some(Chroma420Caps {
+                h264: false,
+                hevc: true,
+                av1: false,
+            })
+        );
+        assert!(!hevc_only.supports_hevc_444_hw);
+        assert!(!hevc_only.supports_av1_444_hw);
+        let av1_only = non_macos(60, false, false, false, probe(false, false, true));
+        assert_eq!(
+            av1_only.supports_420,
+            Some(Chroma420Caps {
+                h264: false,
+                hevc: false,
+                av1: true,
+            })
+        );
     }
 }

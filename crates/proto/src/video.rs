@@ -346,6 +346,17 @@ pub enum VirtualDisplayCommand {
     },
 }
 
+/// Per-codec 4:2:0 decode capability declared by a client that cannot rely on the H.264 baseline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Chroma420Caps {
+    /// Client can decode H.264 4:2:0.
+    pub h264: bool,
+    /// Client can decode HEVC 4:2:0.
+    pub hevc: bool,
+    /// Client can decode AV1 4:2:0.
+    pub av1: bool,
+}
+
 /// Client -> Host real-time decoder feedback (Selective NACK & Reference Frame Invalidation).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum VideoFeedback {
@@ -397,4 +408,69 @@ pub enum VideoFeedback {
         /// Maximum display refresh rate supported by the client in hertz.
         max_refresh_hz: u16,
     },
+    /// Extended decoder capability advertisement carrying per-codec 4:2:0 decode support.
+    ClientCodecCapabilitiesV2 {
+        /// Whether the client supports hardware HEVC 4:4:4 decoding.
+        supports_hevc_444_hw: bool,
+        /// Whether the client supports hardware AV1 4:4:4 decoding.
+        supports_av1_444_hw: bool,
+        /// Whether the client can reconstruct Dual-NV12 4:4:4 with a GPU shader.
+        supports_dual_nv12_shader: bool,
+        /// Whether the client supports HDR10 output.
+        supports_hdr10: bool,
+        /// Maximum display refresh rate supported by the client in hertz.
+        max_refresh_hz: u16,
+        /// Per-codec 4:2:0 decode support declared by the client.
+        supports_420: Chroma420Caps,
+    },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ControlMessage, decode_bincode, encode_bincode};
+
+    #[test]
+    fn client_codec_capabilities_v2_roundtrips_and_is_appended_last() {
+        let legacy = VideoFeedback::ClientCodecCapabilities {
+            supports_hevc_444_hw: true,
+            supports_av1_444_hw: false,
+            supports_dual_nv12_shader: true,
+            supports_hdr10: false,
+            max_refresh_hz: 120,
+        };
+        let legacy_bytes = encode_bincode(&legacy).expect("encode legacy capabilities");
+        // `ClientCodecCapabilities` stays at variant index 4; appending V2 after it cannot
+        // renumber any existing feedback message.
+        assert_eq!(legacy_bytes[0], 4);
+        assert_eq!(
+            decode_bincode::<VideoFeedback>(&legacy_bytes).expect("decode legacy capabilities"),
+            legacy
+        );
+
+        let extended = VideoFeedback::ClientCodecCapabilitiesV2 {
+            supports_hevc_444_hw: false,
+            supports_av1_444_hw: false,
+            supports_dual_nv12_shader: false,
+            supports_hdr10: false,
+            max_refresh_hz: 144,
+            supports_420: Chroma420Caps {
+                h264: false,
+                hevc: true,
+                av1: false,
+            },
+        };
+        let bytes = encode_bincode(&extended).expect("encode extended capabilities");
+        assert_eq!(bytes[0], 5);
+        assert_eq!(
+            decode_bincode::<VideoFeedback>(&bytes).expect("decode extended capabilities"),
+            extended
+        );
+
+        // Same Client -> Host direction as the legacy advertisement.
+        let control = ControlMessage::VideoFeedback(extended);
+        assert!(control.is_client_to_host_only());
+        assert!(!control.is_host_to_client_allowed());
+        assert!(control.requires_authenticated_session());
+    }
 }

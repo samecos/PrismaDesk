@@ -179,6 +179,40 @@ fn av1_444_config() -> NvencSessionConfig {
     )
 }
 
+fn hevc_420_only_client_config() -> NvencSessionConfig {
+    NvencSessionConfig::negotiate(
+        &GpuCapabilityProfile::rtx_5070_ti(),
+        &ClientCodecCaps {
+            supports_420: Some(Chroma420Caps {
+                h264: false,
+                hevc: true,
+                av1: false,
+            }),
+            ..ClientCodecCaps::default()
+        },
+        EncodeQualityMode::AdaptiveWan,
+        1920,
+        1080,
+        60,
+        40_000,
+    )
+}
+
+fn legacy_hevc_420_config() -> NvencSessionConfig {
+    NvencSessionConfig::negotiate(
+        &GpuCapabilityProfile::rtx_5070_ti(),
+        &ClientCodecCaps {
+            supports_hevc_444_hw: true,
+            ..ClientCodecCaps::default()
+        },
+        EncodeQualityMode::AdaptiveWan,
+        1920,
+        1080,
+        60,
+        40_000,
+    )
+}
+
 #[test]
 fn e10_create_h264_rejection_has_no_cross_codec_candidate() {
     let config = h264_420_config();
@@ -314,5 +348,89 @@ fn e10_direct_h264_first_frame_failure_never_recreates() {
             codec: VideoCodec::H264,
             force_idr: false,
         }]
+    );
+}
+
+#[test]
+fn e10_hevc_420_only_client_first_frame_failure_is_terminal_without_h264_fallback() {
+    let config = hevc_420_only_client_config();
+    assert_eq!(config.codec, VideoCodec::Hevc);
+    assert_eq!(config.chroma, ChromaFormat::Yuv420);
+    assert!(
+        !config.allow_h264_fallback,
+        "a client that declared H.264 4:2:0 undecodable must not allow the H.264 retry"
+    );
+    assert!(
+        config.fallback_after_first_frame_failure().is_none(),
+        "the negotiated HEVC 4:2:0 profile has no compatibility retry"
+    );
+
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let mut encoder = one_shot_encoder(config.clone(), false, events.clone());
+
+    let err = encoder
+        .encode_frame(&test_frame(), false)
+        .expect_err("the first-frame failure is terminal without an H.264 retry");
+    assert!(matches!(err, EncoderError::TerminalEncoder { .. }));
+    assert!(err.is_terminal());
+    assert_eq!(encoder.config().codec, VideoCodec::Hevc);
+    assert_eq!(encoder.config().chroma, ChromaFormat::Yuv420);
+    assert!(encoder.take_fallback_config().is_none());
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec![EncoderEvent::Encode {
+            codec: VideoCodec::Hevc,
+            force_idr: false,
+        }],
+        "no fallback encoder may be created"
+    );
+
+    let second = encoder
+        .encode_frame(&test_frame(), false)
+        .expect_err("a terminal track remains terminal");
+    assert!(second.is_terminal());
+    let reconfigure = encoder
+        .reconfigure(h264_420_config())
+        .expect_err("terminal tracks reject rebuild-oriented reconfiguration");
+    assert!(reconfigure.is_terminal());
+    assert_eq!(
+        events.lock().unwrap().len(),
+        1,
+        "no call may rebuild or re-encode"
+    );
+}
+
+#[test]
+fn e10_legacy_hevc_420_first_frame_failure_retries_h264_once() {
+    let config = legacy_hevc_420_config();
+    assert_eq!(config.codec, VideoCodec::Hevc);
+    assert_eq!(config.chroma, ChromaFormat::Yuv420);
+    assert!(config.allow_h264_fallback);
+
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let mut encoder = one_shot_encoder(config, false, events.clone());
+
+    let outputs = encoder
+        .encode_frame(&test_frame(), false)
+        .expect("the legacy client keeps its single H.264 4:2:0 retry");
+    assert_eq!(outputs.len(), 1);
+    assert!(outputs[0].is_keyframe);
+    assert_eq!(encoder.config().codec, VideoCodec::H264);
+    assert_eq!(encoder.config().chroma, ChromaFormat::Yuv420);
+    assert!(encoder.take_fallback_config().is_some());
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec![
+            EncoderEvent::Encode {
+                codec: VideoCodec::Hevc,
+                force_idr: false,
+            },
+            EncoderEvent::Create(VideoCodec::H264, ChromaFormat::Yuv420),
+            EncoderEvent::ForceKeyframe(VideoCodec::H264),
+            EncoderEvent::Encode {
+                codec: VideoCodec::H264,
+                force_idr: true,
+            },
+        ]
     );
 }

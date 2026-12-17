@@ -122,6 +122,47 @@ pub fn supports_d3d11_dual_nv12() -> bool {
     })
 }
 
+/// Probes Media Foundation for usable 4:2:0 decoders of H.264, HEVC and AV1.
+///
+/// Returns `None` when Media Foundation cannot be initialized, so callers cannot conclude that
+/// a codec is unsupported. H.264 and HEVC count hardware MFTs plus the in-box Microsoft
+/// decoder; AV1 has no in-box fallback. The result is cached for the lifetime of the process.
+pub fn probe_420_decoders() -> Option<super::Decoder420Probe> {
+    static CACHED: OnceLock<Option<super::Decoder420Probe>> = OnceLock::new();
+    *CACHED.get_or_init(|| {
+        let Ok(_com) = mf::start() else {
+            return None;
+        };
+        let Ok(_manager) = mf::device_manager() else {
+            return None;
+        };
+        let has_hw = |subtype: GUID| unsafe {
+            mf::hardware_transform(
+                MFT_CATEGORY_VIDEO_DECODER,
+                Some(subtype),
+                None,
+                false,
+            )
+            .is_some()
+        };
+        let has_inbox = |clsid: &GUID| unsafe {
+            CoCreateInstance::<_, IMFTransform>(
+                clsid,
+                None::<&IUnknown>,
+                CLSCTX_INPROC_SERVER,
+            )
+            .is_ok()
+        };
+        Some(super::Decoder420Probe {
+            h264: has_hw(MFVideoFormat_H264) || has_inbox(&CLSID_MSH264DecoderMFT),
+            hevc: has_hw(MFVideoFormat_HEVC)
+                || has_hw(MFVideoFormat_H265)
+                || has_inbox(&CLSID_MSH265DecoderMFT),
+            av1: has_hw(MFVideoFormat_AV1),
+        })
+    })
+}
+
 /// What the Media Foundation decoder hands back when it cannot continue.
 pub struct Handback {
     /// The channel, still open, for the next decoder.

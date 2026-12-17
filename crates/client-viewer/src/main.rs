@@ -173,6 +173,9 @@ async fn connect(
         supports_dual_nv12_shader: false,
         supports_hdr10: false,
         max_refresh_hz: args.max_fps.max(30),
+        // The FFmpeg subprocess decodes H.264 4:2:0 whenever this viewer can decode anything;
+        // keep the legacy advertisement so older hosts stay compatible.
+        supports_420: None,
     };
 
     let counters = Arc::clone(counters);

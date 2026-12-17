@@ -532,44 +532,129 @@ fn track_profile_from_config(cfg: &NvencSessionConfig) -> TrackProfile {
     }
 }
 
+/// Returns whether the client can decode `codec` in single-stream 4:2:0.
+///
+/// Legacy clients infer HEVC/AV1 4:2:0 from the native 4:4:4 bits; clients that advertise
+/// per-codec 4:2:0 capabilities use those bits only.
+fn client_decodes_420(caps: &ClientCaps, codec: VideoCodec) -> bool {
+    match caps.supports_420 {
+        Some(declared) => match codec {
+            VideoCodec::H264 => declared.h264,
+            VideoCodec::Hevc => declared.hevc,
+            VideoCodec::Av1 => declared.av1,
+        },
+        None => match codec {
+            VideoCodec::H264 => true,
+            VideoCodec::Hevc => caps.supports_hevc_444_hw,
+            VideoCodec::Av1 => caps.supports_av1_444_hw,
+        },
+    }
+}
+
 /// Guards the negotiated codec/chroma pair against the client's explicit decode capabilities.
 ///
-/// Native HEVC/AV1 support also covers that codec's 4:2:0 form. Without that explicit codec bit,
-/// the Dual-NV12 shader proves only H.264 substream decoding. Unsupported input falls back to
-/// H.264 Dual-NV12 only when that layout was already selected; otherwise it uses terminal H.264
-/// 4:2:0 (`chroma_format_idc = 1`, dual-NV12 disabled) and records the reason.
+/// For legacy clients (no V2 4:2:0 advertisement), native HEVC/AV1 support also covers that
+/// codec's 4:2:0 form and the Dual-NV12 shader proves only H.264 substream decoding. Clients with
+/// per-codec 4:2:0 capabilities are checked against those bits and fall back only to a codec
+/// they declared decodable, using the same preference order as negotiation. Unsupported input
+/// still terminates at H.264 4:2:0 (`chroma_format_idc = 1`, dual-NV12 disabled) with a reason.
 fn baseline_codec(cfg: NvencSessionConfig, caps: &ClientCaps) -> NvencSessionConfig {
     let mut cfg = normalize_actual_quality(cfg);
     let can_decode = match (cfg.codec, cfg.chroma) {
-        (VideoCodec::H264, ChromaFormat::Yuv420) => true,
-        (VideoCodec::H264, ChromaFormat::Yuv444DualNv12) => caps.supports_dual_nv12_shader,
-        (VideoCodec::Hevc, ChromaFormat::Yuv420 | ChromaFormat::Yuv444Native) => {
-            caps.supports_hevc_444_hw
-        }
-        (VideoCodec::Av1, ChromaFormat::Yuv420 | ChromaFormat::Yuv444Native) => {
-            caps.supports_av1_444_hw
-        }
-        (VideoCodec::Hevc, ChromaFormat::Yuv444DualNv12) => {
-            caps.supports_dual_nv12_shader && caps.supports_hevc_444_hw
-        }
-        (VideoCodec::Av1, ChromaFormat::Yuv444DualNv12) => {
-            caps.supports_dual_nv12_shader && caps.supports_av1_444_hw
-        }
+        (VideoCodec::H264, ChromaFormat::Yuv420) => client_decodes_420(caps, VideoCodec::H264),
+        (VideoCodec::Hevc, ChromaFormat::Yuv420) => client_decodes_420(caps, VideoCodec::Hevc),
+        (VideoCodec::Av1, ChromaFormat::Yuv420) => client_decodes_420(caps, VideoCodec::Av1),
+        (VideoCodec::Hevc, ChromaFormat::Yuv444Native) => caps.supports_hevc_444_hw,
+        (VideoCodec::Av1, ChromaFormat::Yuv444Native) => caps.supports_av1_444_hw,
+        (
+            codec @ (VideoCodec::H264 | VideoCodec::Hevc | VideoCodec::Av1),
+            ChromaFormat::Yuv444DualNv12,
+        ) => caps.supports_dual_nv12_shader && client_decodes_420(caps, codec),
         _ => false,
     };
     if can_decode {
         return cfg;
     }
 
-    // A shader bit alone proves only the H.264 Dual-NV12 path. Never use it to infer AV1/HEVC.
     let use_dual = caps.supports_dual_nv12_shader && cfg.chroma == ChromaFormat::Yuv444DualNv12;
-    let reason = if use_dual {
-        "client cannot decode the negotiated codec; using H.264 Dual-NV12"
-    } else {
-        "client cannot decode the negotiated codec/chroma; using H.264 4:2:0"
+    if caps.supports_420.is_none() {
+        // A shader bit alone proves only the H.264 Dual-NV12 path. Never use it to infer AV1/HEVC.
+        let reason = if use_dual {
+            "client cannot decode the negotiated codec; using H.264 Dual-NV12"
+        } else {
+            "client cannot decode the negotiated codec/chroma; using H.264 4:2:0"
+        };
+        warn!(negotiated = ?cfg.codec, chroma = ?cfg.chroma, reason, "using baseline video compatibility profile");
+        cfg.codec = VideoCodec::H264;
+        cfg.chroma = if use_dual {
+            ChromaFormat::Yuv444DualNv12
+        } else {
+            ChromaFormat::Yuv420
+        };
+        cfg.bit_depth = ColorBitDepth::Bit8Sdr;
+        cfg.quality_mode = actual_quality_mode(cfg.codec, cfg.chroma, cfg.requested_quality_mode);
+        cfg.degradation_reason = Some(reason);
+        cfg.tuning_info = NvEncTuningInfo::UltraLowLatency;
+        cfg.const_qp = None;
+        cfg.chroma_format_idc = 1;
+        cfg.dual_nv12_mode = use_dual;
+        return cfg;
+    }
+
+    // Preserve the negotiator's explicit empty-intersection H.264 4:2:0 result and its reason.
+    if cfg.codec == VideoCodec::H264 && cfg.chroma == ChromaFormat::Yuv420 {
+        if cfg.degradation_reason.is_none() {
+            cfg.degradation_reason = Some(
+                "client 4:2:0 decode capabilities match no host-encodable codec; using H.264 4:2:0",
+            );
+            warn!(negotiated = ?cfg.codec, chroma = ?cfg.chroma, "using baseline video compatibility profile");
+        }
+        return cfg;
+    }
+
+    // Fall back only to a codec the client declared decodable, following negotiate's preference:
+    // Dual-NV12 substreams H.264 -> HEVC -> AV1; single-stream 4:2:0 AV1 -> HEVC -> H.264 for
+    // AdaptiveWan and HEVC -> H.264 -> AV1 otherwise.
+    let dual_preference = [VideoCodec::H264, VideoCodec::Hevc, VideoCodec::Av1];
+    let single_preference: &[VideoCodec] = match cfg.requested_quality_mode {
+        EncodeQualityMode::AdaptiveWan => &[VideoCodec::Av1, VideoCodec::Hevc, VideoCodec::H264],
+        EncodeQualityMode::VisualLossless444 | EncodeQualityMode::HardwareLossless => {
+            &[VideoCodec::Hevc, VideoCodec::H264, VideoCodec::Av1]
+        }
     };
-    warn!(negotiated = ?cfg.codec, chroma = ?cfg.chroma, reason, "using baseline video compatibility profile");
-    cfg.codec = VideoCodec::H264;
+    let preference: &[VideoCodec] = if use_dual {
+        &dual_preference
+    } else {
+        single_preference
+    };
+    let Some(codec) = preference
+        .iter()
+        .copied()
+        .find(|&codec| client_decodes_420(caps, codec))
+    else {
+        // No client-decodable 4:2:0 codec remains: keep the terminal H.264 4:2:0 output with an
+        // explicit reason instead of inventing a stream the client cannot decode.
+        let reason =
+            "client 4:2:0 decode capabilities match no host-encodable codec; using H.264 4:2:0";
+        warn!(negotiated = ?cfg.codec, chroma = ?cfg.chroma, reason, "using baseline video compatibility profile");
+        cfg.codec = VideoCodec::H264;
+        cfg.chroma = ChromaFormat::Yuv420;
+        cfg.bit_depth = ColorBitDepth::Bit8Sdr;
+        cfg.quality_mode = actual_quality_mode(cfg.codec, cfg.chroma, cfg.requested_quality_mode);
+        cfg.degradation_reason = Some(reason);
+        cfg.tuning_info = NvEncTuningInfo::UltraLowLatency;
+        cfg.const_qp = None;
+        cfg.chroma_format_idc = 1;
+        cfg.dual_nv12_mode = false;
+        return cfg;
+    };
+    let reason = if use_dual {
+        "client cannot decode the negotiated codec; using a decodable Dual-NV12 codec"
+    } else {
+        "client cannot decode the negotiated codec/chroma; using a decodable 4:2:0 codec"
+    };
+    warn!(negotiated = ?cfg.codec, chroma = ?cfg.chroma, codec = ?codec, reason, "using baseline video compatibility profile");
+    cfg.codec = codec;
     cfg.chroma = if use_dual {
         ChromaFormat::Yuv444DualNv12
     } else {
@@ -707,6 +792,7 @@ impl HostBackend for WinBackend {
                         supports_dual_nv12_shader: caps.supports_dual_nv12_shader,
                         supports_hdr10: caps.supports_hdr10,
                         max_refresh_hz: caps.max_refresh_hz,
+                        supports_420: caps.supports_420,
                     },
                     quality,
                     display.width,
@@ -2450,6 +2536,7 @@ mod tests {
             supports_dual_nv12_shader: true,
             supports_hdr10: false,
             max_refresh_hz: 120,
+            supports_420: None,
         };
         let host = GpuCapabilityProfile::rtx_5070_ti();
         let codec_caps = ClientCodecCaps {
@@ -2458,6 +2545,7 @@ mod tests {
             supports_dual_nv12_shader: true,
             supports_hdr10: false,
             max_refresh_hz: 120,
+            supports_420: None,
         };
         let mut cfg = NvencSessionConfig::negotiate(
             &host,
@@ -2550,6 +2638,7 @@ mod tests {
             supports_dual_nv12_shader: false,
             supports_hdr10: false,
             max_refresh_hz: 60,
+            supports_420: None,
         };
         for codec in [VideoCodec::Hevc, VideoCodec::Av1, VideoCodec::H264] {
             let mut legacy = NvencSessionConfig::negotiate(
@@ -2592,6 +2681,7 @@ mod tests {
             supports_dual_nv12_shader: false,
             supports_hdr10: false,
             max_refresh_hz: 60,
+            supports_420: None,
         };
         let native = baseline_codec(
             NvencSessionConfig::negotiate(
@@ -2602,6 +2692,7 @@ mod tests {
                     supports_dual_nv12_shader: false,
                     supports_hdr10: false,
                     max_refresh_hz: 60,
+                    supports_420: None,
                 },
                 EncodeQualityMode::VisualLossless444,
                 1920,
@@ -2628,6 +2719,7 @@ mod tests {
             supports_dual_nv12_shader: true,
             supports_hdr10: false,
             max_refresh_hz: 60,
+            supports_420: None,
         };
         let dual = baseline_codec(
             NvencSessionConfig::negotiate(
@@ -2638,6 +2730,7 @@ mod tests {
                     supports_dual_nv12_shader: true,
                     supports_hdr10: false,
                     max_refresh_hz: 60,
+                    supports_420: None,
                 },
                 EncodeQualityMode::VisualLossless444,
                 1920,
@@ -2680,5 +2773,95 @@ mod tests {
         assert_eq!(profile.quality_mode, EncodeQualityMode::AdaptiveWan);
         assert_eq!(profile.codec, VideoCodec::H264);
         assert_eq!(profile.chroma, ChromaFormat::Yuv420);
+    }
+    #[test]
+    fn e10_hevc_420_only_client_negotiates_hevc_420_on_desktop_host() {
+        use prismadesk_proto::Chroma420Caps;
+
+        let host = GpuCapabilityProfile::rtx_5070_ti();
+        let hevc_420 = Chroma420Caps {
+            h264: false,
+            hevc: true,
+            av1: false,
+        };
+        let caps = ClientCaps {
+            supports_hevc_444_hw: false,
+            supports_av1_444_hw: false,
+            supports_dual_nv12_shader: false,
+            supports_hdr10: false,
+            max_refresh_hz: 120,
+            supports_420: Some(hevc_420),
+        };
+        let codec_caps = ClientCodecCaps {
+            supports_hevc_444_hw: false,
+            supports_av1_444_hw: false,
+            supports_dual_nv12_shader: false,
+            supports_hdr10: false,
+            max_refresh_hz: 120,
+            supports_420: Some(hevc_420),
+        };
+        for (requested, expected_quality, reason_expected) in [
+            (
+                EncodeQualityMode::HardwareLossless,
+                EncodeQualityMode::AdaptiveWan,
+                true,
+            ),
+            (
+                EncodeQualityMode::VisualLossless444,
+                EncodeQualityMode::AdaptiveWan,
+                true,
+            ),
+            (
+                EncodeQualityMode::AdaptiveWan,
+                EncodeQualityMode::AdaptiveWan,
+                false,
+            ),
+        ] {
+            let negotiated = NvencSessionConfig::negotiate(
+                &host,
+                &codec_caps,
+                requested,
+                1920,
+                1080,
+                60,
+                40_000,
+            );
+            let actual = baseline_codec(negotiated, &caps);
+            assert_eq!(actual.codec, VideoCodec::Hevc, "{requested:?}");
+            assert_eq!(actual.chroma, ChromaFormat::Yuv420, "{requested:?}");
+            assert!(!actual.dual_nv12_mode, "{requested:?}");
+            assert_eq!(actual.quality_mode, expected_quality, "{requested:?}");
+            assert_eq!(
+                actual.degradation_reason.is_some(),
+                reason_expected,
+                "{requested:?}: {:?}",
+                actual.degradation_reason
+            );
+        }
+
+        // A HEVC 4:2:0-only client with the Dual-NV12 shader keeps Dual-NV12 substreams on HEVC.
+        let dual_caps = ClientCaps {
+            supports_dual_nv12_shader: true,
+            ..caps
+        };
+        let dual_codec_caps = ClientCodecCaps {
+            supports_dual_nv12_shader: true,
+            ..codec_caps
+        };
+        let dual = baseline_codec(
+            NvencSessionConfig::negotiate(
+                &host,
+                &dual_codec_caps,
+                EncodeQualityMode::VisualLossless444,
+                1920,
+                1080,
+                60,
+                40_000,
+            ),
+            &dual_caps,
+        );
+        assert_eq!(dual.codec, VideoCodec::Hevc);
+        assert_eq!(dual.chroma, ChromaFormat::Yuv444DualNv12);
+        assert!(dual.dual_nv12_mode);
     }
 }

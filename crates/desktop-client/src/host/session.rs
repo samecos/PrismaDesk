@@ -1239,6 +1239,25 @@ async fn handle_event(
                     supports_dual_nv12_shader,
                     supports_hdr10,
                     max_refresh_hz,
+                    supports_420: None,
+                };
+                sync_tracks(state, settings, media_tx, ctl_tx).await?;
+            }
+            VideoFeedback::ClientCodecCapabilitiesV2 {
+                supports_hevc_444_hw,
+                supports_av1_444_hw,
+                supports_dual_nv12_shader,
+                supports_hdr10,
+                max_refresh_hz,
+                supports_420,
+            } => {
+                state.caps = ClientCaps {
+                    supports_hevc_444_hw,
+                    supports_av1_444_hw,
+                    supports_dual_nv12_shader,
+                    supports_hdr10,
+                    max_refresh_hz,
+                    supports_420: Some(supports_420),
                 };
                 sync_tracks(state, settings, media_tx, ctl_tx).await?;
             }

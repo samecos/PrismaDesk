@@ -206,6 +206,7 @@ async fn main() -> Result<()> {
             supports_dual_nv12_shader: true,
             supports_hdr10: false,
             max_refresh_hz: 120,
+            supports_420: None,
         }
     } else {
         ClientCodecCapabilitiesSpec::default()

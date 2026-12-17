@@ -12,6 +12,7 @@ fn caps(native_hevc_444: bool, dual_nv12: bool) -> ClientCodecCaps {
         supports_dual_nv12_shader: dual_nv12,
         supports_hdr10: false,
         max_refresh_hz: 120,
+        supports_420: None,
     }
 }
 

@@ -32,7 +32,7 @@ use std::time::Instant;
 use bytes::Bytes;
 use std::collections::VecDeque;
 use prismadesk_proto::{
-    ChromaFormat, ColorBitDepth, EncodeQualityMode, VideoCodec, VideoTrackConfig,
+    Chroma420Caps, ChromaFormat, ColorBitDepth, EncodeQualityMode, VideoCodec, VideoTrackConfig,
 };
 use thiserror::Error;
 use tracing::{debug, error, info, warn};
@@ -310,7 +310,15 @@ pub struct ClientCodecCaps {
     pub supports_hdr10: bool,
     /// Client display refresh cap in Hz used to clamp `NvencSessionConfig::target_fps`.
     pub max_refresh_hz: u16,
+    /// Per-codec 4:2:0 decode capability from `ClientCodecCapabilitiesV2`; `None` for legacy
+    /// clients that did not declare it.
+    pub supports_420: Option<Chroma420Caps>,
 }
+
+/// Degradation reason recorded when the client's declared 4:2:0 decoders and the host encoder
+/// share no codec.
+const NO_COMMON_420_CODEC_REASON: &str =
+    "client 4:2:0 decode capabilities and host encoder capabilities have no codec in common; using H.264 4:2:0";
 
 /// Default capabilities for a client that has not advertised any: only the mutually known H.264
 /// 4:2:0 compatibility path, up to 120 Hz.
@@ -322,6 +330,7 @@ impl Default for ClientCodecCaps {
             supports_dual_nv12_shader: false,
             supports_hdr10: false,
             max_refresh_hz: 120,
+            supports_420: None,
         }
     }
 }
@@ -367,6 +376,13 @@ pub struct NvencSessionConfig {
     pub intra_refresh_duration_frames: u32,
     /// True when two independent NV12 hardware encoder instances encode Stream 0 + Stream 1.
     pub dual_nv12_mode: bool,
+    /// Whether a first-frame failure may retry once with H.264 4:2:0.
+    ///
+    /// Internal negotiation policy (not part of `VideoTrackConfig`): false when the client
+    /// declared H.264 4:2:0 undecodable, so the track becomes terminal instead of switching to
+    /// a stream the client cannot decode. Legacy clients that did not advertise per-codec 4:2:0
+    /// capabilities keep the single H.264 compatibility retry.
+    pub allow_h264_fallback: bool,
 }
 
 impl NvencSessionConfig {
@@ -378,7 +394,10 @@ impl NvencSessionConfig {
     /// client capability. Every other lossless/visual fallback uses H.264 Dual-NV12 when the
     /// shader is available and H.264 4:2:0 otherwise. Adaptive mode can use AV1/HEVC 4:2:0 only
     /// when the corresponding native codec capability is explicit; the shader bit alone never
-    /// implies single-stream AV1 or HEVC decoding.
+    /// implies single-stream AV1 or HEVC decoding. Clients that advertise per-codec 4:2:0
+    /// capabilities (`supports_420`) instead negotiate the intersection of their declared
+    /// decoders and the host encoders; an empty intersection falls back to H.264 4:2:0 with an
+    /// explicit degradation reason.
     pub fn negotiate(
         host_gpu: &GpuCapabilityProfile,
         client: &ClientCodecCaps,
@@ -401,7 +420,7 @@ impl NvencSessionConfig {
             ColorBitDepth::Bit8Sdr
         };
 
-        match requested_mode {
+        let mut config = match requested_mode {
             EncodeQualityMode::HardwareLossless => {
                 if host_gpu.supports_hevc_lossless && client.supports_hevc_444_hw {
                     Self {
@@ -424,29 +443,55 @@ impl NvencSessionConfig {
                         intra_refresh_period_frames: clamped_fps as u32 * 2,
                         intra_refresh_duration_frames: 15,
                         dual_nv12_mode: false,
+                        allow_h264_fallback: true,
                     }
                 } else if client.supports_dual_nv12_shader {
-                    let mut config = Self::build_dual_nv12(
-                        host_gpu,
-                        requested_mode,
-                        width,
-                        height,
-                        clamped_fps,
-                        max_bitrate_kbps,
-                    );
-                    // The shader bit does not advertise AV1/HEVC decode. Both substreams use the
-                    // universally available H.264 decoder unless native 4:4:4 was selected above.
-                    config.codec = VideoCodec::H264;
-                    config
+                    match client.supports_420 {
+                        Some(caps) => Self::build_negotiated_dual(
+                            host_gpu,
+                            caps,
+                            requested_mode,
+                            width,
+                            height,
+                            clamped_fps,
+                            max_bitrate_kbps,
+                        ),
+                        None => {
+                            let mut config = Self::build_dual_nv12(
+                                host_gpu,
+                                requested_mode,
+                                width,
+                                height,
+                                clamped_fps,
+                                max_bitrate_kbps,
+                            );
+                            // The shader bit does not advertise AV1/HEVC decode. Both substreams
+                            // use the universally available H.264 decoder unless native 4:4:4 was
+                            // selected above.
+                            config.codec = VideoCodec::H264;
+                            config
+                        }
+                    }
                 } else {
-                    Self::build_standard_420(
-                        VideoCodec::H264,
-                        requested_mode,
-                        width,
-                        height,
-                        clamped_fps,
-                        max_bitrate_kbps,
-                    )
+                    match client.supports_420 {
+                        Some(caps) => Self::build_negotiated_420(
+                            host_gpu,
+                            caps,
+                            requested_mode,
+                            width,
+                            height,
+                            clamped_fps,
+                            max_bitrate_kbps,
+                        ),
+                        None => Self::build_standard_420(
+                            VideoCodec::H264,
+                            requested_mode,
+                            width,
+                            height,
+                            clamped_fps,
+                            max_bitrate_kbps,
+                        ),
+                    }
                 }
             }
             EncodeQualityMode::VisualLossless444 => {
@@ -472,6 +517,7 @@ impl NvencSessionConfig {
                         intra_refresh_period_frames: clamped_fps as u32 * 2,
                         intra_refresh_duration_frames: 20,
                         dual_nv12_mode: false,
+                        allow_h264_fallback: true,
                     }
                 } else if host_gpu.supports_hevc_444 && client.supports_hevc_444_hw {
                     Self {
@@ -494,29 +540,55 @@ impl NvencSessionConfig {
                         intra_refresh_period_frames: clamped_fps as u32 * 2,
                         intra_refresh_duration_frames: 20,
                         dual_nv12_mode: false,
+                        allow_h264_fallback: true,
                     }
                 } else if client.supports_dual_nv12_shader {
-                    let mut config = Self::build_dual_nv12(
-                        host_gpu,
-                        requested_mode,
-                        width,
-                        height,
-                        clamped_fps,
-                        max_bitrate_kbps,
-                    );
-                    // The shader bit does not advertise AV1/HEVC decode. Both substreams use the
-                    // universally available H.264 decoder unless native 4:4:4 was selected above.
-                    config.codec = VideoCodec::H264;
-                    config
+                    match client.supports_420 {
+                        Some(caps) => Self::build_negotiated_dual(
+                            host_gpu,
+                            caps,
+                            requested_mode,
+                            width,
+                            height,
+                            clamped_fps,
+                            max_bitrate_kbps,
+                        ),
+                        None => {
+                            let mut config = Self::build_dual_nv12(
+                                host_gpu,
+                                requested_mode,
+                                width,
+                                height,
+                                clamped_fps,
+                                max_bitrate_kbps,
+                            );
+                            // The shader bit does not advertise AV1/HEVC decode. Both substreams
+                            // use the universally available H.264 decoder unless native 4:4:4 was
+                            // selected above.
+                            config.codec = VideoCodec::H264;
+                            config
+                        }
+                    }
                 } else {
-                    Self::build_standard_420(
-                        VideoCodec::H264,
-                        requested_mode,
-                        width,
-                        height,
-                        clamped_fps,
-                        max_bitrate_kbps,
-                    )
+                    match client.supports_420 {
+                        Some(caps) => Self::build_negotiated_420(
+                            host_gpu,
+                            caps,
+                            requested_mode,
+                            width,
+                            height,
+                            clamped_fps,
+                            max_bitrate_kbps,
+                        ),
+                        None => Self::build_standard_420(
+                            VideoCodec::H264,
+                            requested_mode,
+                            width,
+                            height,
+                            clamped_fps,
+                            max_bitrate_kbps,
+                        ),
+                    }
                 }
             }
             EncodeQualityMode::AdaptiveWan => {
@@ -541,44 +613,198 @@ impl NvencSessionConfig {
                         intra_refresh_period_frames: clamped_fps as u32,
                         intra_refresh_duration_frames: 15,
                         dual_nv12_mode: false,
+                        allow_h264_fallback: true,
                     }
                 } else if client.supports_dual_nv12_shader
                     && !client.supports_hevc_444_hw
                     && !client.supports_av1_444_hw
                 {
-                    let mut config = Self::build_dual_nv12(
-                        host_gpu,
-                        requested_mode,
-                        width,
-                        height,
-                        clamped_fps,
-                        max_bitrate_kbps,
-                    );
-                    config.codec = VideoCodec::H264;
-                    config
+                    match client.supports_420 {
+                        Some(caps) => Self::build_negotiated_dual(
+                            host_gpu,
+                            caps,
+                            requested_mode,
+                            width,
+                            height,
+                            clamped_fps,
+                            max_bitrate_kbps,
+                        ),
+                        None => {
+                            let mut config = Self::build_dual_nv12(
+                                host_gpu,
+                                requested_mode,
+                                width,
+                                height,
+                                clamped_fps,
+                                max_bitrate_kbps,
+                            );
+                            config.codec = VideoCodec::H264;
+                            config
+                        }
+                    }
                 } else {
-                    let codec = if host_gpu.supports_av1_420 && client.supports_av1_444_hw {
-                        VideoCodec::Av1
-                    } else if client.supports_hevc_444_hw {
-                        VideoCodec::Hevc
-                    } else {
-                        VideoCodec::H264
-                    };
-                    Self::build_standard_420(
-                        codec,
-                        EncodeQualityMode::AdaptiveWan,
-                        width,
-                        height,
-                        clamped_fps,
-                        max_bitrate_kbps,
-                    )
+                    match client.supports_420 {
+                        Some(caps) => Self::build_negotiated_420(
+                            host_gpu,
+                            caps,
+                            requested_mode,
+                            width,
+                            height,
+                            clamped_fps,
+                            max_bitrate_kbps,
+                        ),
+                        None => {
+                            let codec = if host_gpu.supports_av1_420 && client.supports_av1_444_hw
+                            {
+                                VideoCodec::Av1
+                            } else if client.supports_hevc_444_hw {
+                                VideoCodec::Hevc
+                            } else {
+                                VideoCodec::H264
+                            };
+                            Self::build_standard_420(
+                                codec,
+                                EncodeQualityMode::AdaptiveWan,
+                                width,
+                                height,
+                                clamped_fps,
+                                max_bitrate_kbps,
+                            )
+                        }
+                    }
                 }
+            }
+        };
+
+        // The H.264 4:2:0 retry is only valid when the client can decode it; legacy clients
+        // without per-codec 4:2:0 capabilities keep the historical compatibility retry.
+        config.allow_h264_fallback = client.supports_420.map_or(true, |caps| caps.h264);
+        config
+    }
+
+    /// Returns whether the host encoder can produce `codec` in 4:2:0.
+    fn host_can_encode_420(host_gpu: &GpuCapabilityProfile, codec: VideoCodec) -> bool {
+        match codec {
+            VideoCodec::H264 | VideoCodec::Hevc => true,
+            VideoCodec::Av1 => host_gpu.supports_av1_420,
+        }
+    }
+
+    /// Returns whether the client declared that it can decode `codec` in 4:2:0.
+    fn client_can_decode_420(caps: Chroma420Caps, codec: VideoCodec) -> bool {
+        match codec {
+            VideoCodec::H264 => caps.h264,
+            VideoCodec::Hevc => caps.hevc,
+            VideoCodec::Av1 => caps.av1,
+        }
+    }
+
+    /// Picks the first codec in `preference` that the client declared decodable and the host can
+    /// encode in 4:2:0. Returns `None` when the intersection is empty.
+    fn pick_420_codec(
+        host_gpu: &GpuCapabilityProfile,
+        caps: Chroma420Caps,
+        preference: &[VideoCodec],
+    ) -> Option<VideoCodec> {
+        preference.iter().copied().find(|&codec| {
+            Self::host_can_encode_420(host_gpu, codec) && Self::client_can_decode_420(caps, codec)
+        })
+    }
+
+    /// Builds a single-stream 4:2:0 configuration for a client with per-codec 4:2:0 caps.
+    ///
+    /// The codec is the first entry of the tier preference (`AdaptiveWan`: AV1, HEVC, H.264;
+    /// lossless/visual-lossless 4:2:0 fallback: HEVC, H.264, AV1) present in the intersection of
+    /// client-declared decoders and host encoders. An empty intersection still emits the terminal
+    /// H.264 4:2:0 stream with an explicit degradation reason and a warning log.
+    fn build_negotiated_420(
+        host_gpu: &GpuCapabilityProfile,
+        caps: Chroma420Caps,
+        requested_mode: EncodeQualityMode,
+        width: u32,
+        height: u32,
+        target_fps: u16,
+        max_bitrate_kbps: u32,
+    ) -> Self {
+        let preference: &[VideoCodec] = match requested_mode {
+            EncodeQualityMode::AdaptiveWan => {
+                &[VideoCodec::Av1, VideoCodec::Hevc, VideoCodec::H264]
+            }
+            EncodeQualityMode::VisualLossless444 | EncodeQualityMode::HardwareLossless => {
+                &[VideoCodec::Hevc, VideoCodec::H264, VideoCodec::Av1]
+            }
+        };
+        match Self::pick_420_codec(host_gpu, caps, preference) {
+            Some(codec) => Self::build_standard_420(
+                codec,
+                requested_mode,
+                width,
+                height,
+                target_fps,
+                max_bitrate_kbps,
+            ),
+            None => {
+                warn!(
+                    ?caps,
+                    host_av1_420 = host_gpu.supports_av1_420,
+                    "client 4:2:0 decode capabilities and host encoder capabilities have no codec in common; using H.264 4:2:0"
+                );
+                let mut config = Self::build_standard_420(
+                    VideoCodec::H264,
+                    requested_mode,
+                    width,
+                    height,
+                    target_fps,
+                    max_bitrate_kbps,
+                );
+                config.degradation_reason = Some(NO_COMMON_420_CODEC_REASON);
+                config
             }
         }
     }
 
-    /// Returns one H.264 4:2:0 retry after first-frame setup failure, or None at the terminal
-    /// compatibility profile. The returned configuration carries an explicit fallback reason.
+    /// Builds a Dual-NV12 configuration for a client with per-codec 4:2:0 caps.
+    ///
+    /// Substream codecs use the H.264, HEVC, AV1 preference inside the client/host 4:2:0
+    /// intersection; when the intersection is empty the single-stream 4:2:0 rule applies.
+    fn build_negotiated_dual(
+        host_gpu: &GpuCapabilityProfile,
+        caps: Chroma420Caps,
+        requested_mode: EncodeQualityMode,
+        width: u32,
+        height: u32,
+        target_fps: u16,
+        max_bitrate_kbps: u32,
+    ) -> Self {
+        let preference = [VideoCodec::H264, VideoCodec::Hevc, VideoCodec::Av1];
+        match Self::pick_420_codec(host_gpu, caps, &preference) {
+            Some(codec) => {
+                let mut config = Self::build_dual_nv12(
+                    host_gpu,
+                    requested_mode,
+                    width,
+                    height,
+                    target_fps,
+                    max_bitrate_kbps,
+                );
+                config.codec = codec;
+                config
+            }
+            None => Self::build_negotiated_420(
+                host_gpu,
+                caps,
+                requested_mode,
+                width,
+                height,
+                target_fps,
+                max_bitrate_kbps,
+            ),
+        }
+    }
+
+    /// Returns one H.264 4:2:0 retry after first-frame setup failure, or None when the current
+    /// configuration is already the terminal H.264 4:2:0 profile or the client declared H.264
+    /// 4:2:0 undecodable. The returned configuration carries an explicit fallback reason.
     pub fn fallback_after_first_frame_failure(&self) -> Option<Self> {
         first_frame_fallback::once(self)
     }
@@ -627,6 +853,7 @@ impl NvencSessionConfig {
             intra_refresh_period_frames: target_fps as u32 * 2,
             intra_refresh_duration_frames: 20,
             dual_nv12_mode: true,
+            allow_h264_fallback: true,
         }
     }
 
@@ -669,6 +896,7 @@ impl NvencSessionConfig {
             intra_refresh_period_frames: target_fps as u32 * 2,
             intra_refresh_duration_frames: 20,
             dual_nv12_mode: false,
+            allow_h264_fallback: true,
         }
     }
 
@@ -751,6 +979,7 @@ impl NvencSessionConfig {
             intra_refresh_period_frames: track.target_fps.max(30) as u32 * 2,
             intra_refresh_duration_frames: 20,
             dual_nv12_mode: is_dual,
+            allow_h264_fallback: true,
         }
     }
 

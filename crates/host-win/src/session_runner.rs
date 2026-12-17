@@ -690,7 +690,7 @@ pub struct HostSessionEngine {
     last_audio_seq: u32,
     /// Probed host GPU capability profile used for encoder negotiation.
     gpu_profile: GpuCapabilityProfile,
-    /// Latest client codec capabilities from `VideoFeedback::ClientCodecCapabilities`.
+    /// Latest client codec capabilities from `VideoFeedback::ClientCodecCapabilities` or `ClientCodecCapabilitiesV2`.
     client_caps: ClientCodecCaps,
     /// Current view mode selected by `Authenticate` or `SwitchViewMode`.
     view_mode: SessionViewMode,
@@ -1375,6 +1375,68 @@ impl HostSessionEngine {
         }
     }
 
+    /// Stores the newest client decoder capabilities and renegotiates every live track.
+    ///
+    /// Terminal tracks are skipped; other tracks are reconfigured and their profiles are
+    /// re-announced through `ensure_tracks`.
+    fn apply_client_codec_caps(
+        &mut self,
+        caps: ClientCodecCaps,
+    ) -> Result<Vec<SessionOutboundAction>, HostError> {
+        self.client_caps = caps;
+        let mut actions = Vec::new();
+        // Apply the new capabilities to every existing track and re-announce the resulting
+        // configuration so the client learns the new codec and chroma.
+        let track_ids: Vec<u16> = self.tracks.keys().copied().collect();
+        for track_id in track_ids {
+            if self.tracks[&track_id].health.terminal {
+                debug!(
+                    track_id,
+                    "skipping codec renegotiation for a terminal video track"
+                );
+                continue;
+            }
+            let curr = self.tracks[&track_id].encoder.config().clone();
+            let negotiated = NvencSessionConfig::negotiate(
+                &self.gpu_profile,
+                &self.client_caps,
+                self.config.default_quality,
+                curr.width,
+                curr.height,
+                self.config.target_fps,
+                self.config.max_bitrate_kbps,
+            );
+            info!(
+                track_id,
+                codec = ?negotiated.codec,
+                chroma = ?negotiated.chroma,
+                dual_nv12 = negotiated.dual_nv12_mode,
+                requested_quality_mode = ?negotiated.requested_quality_mode,
+                actual_quality_mode = ?negotiated.quality_mode,
+                degradation_reason = negotiated.degradation_reason,
+                "renegotiated NVENC profile from client codec capabilities"
+            );
+            if let Some(track) = self.tracks.get_mut(&track_id) {
+                match track.encoder.reconfigure(negotiated) {
+                    Ok(()) => {}
+                    Err(err) if err.is_terminal() => {
+                        let detail = err.to_string();
+                        track
+                            .health
+                            .record_terminal_failure(Duration::ZERO, &detail);
+                        warn!(
+                            track_id,
+                            "video track quarantined after terminal encoder reconfigure failure: {detail}"
+                        );
+                    }
+                    Err(err) => return Err(err.into()),
+                }
+            }
+        }
+        actions.extend(self.ensure_tracks());
+        Ok(actions)
+    }
+
     /// Processes an inbound encrypted `ControlMessage` and returns immediate outbound replies/retransmits.
     ///
     /// Control messages that require an authenticated session are dropped with an empty action
@@ -1657,62 +1719,31 @@ impl HostSessionEngine {
                     supports_hdr10,
                     max_refresh_hz,
                 } => {
-                    self.client_caps = ClientCodecCaps {
+                    actions.extend(self.apply_client_codec_caps(ClientCodecCaps {
                         supports_hevc_444_hw,
                         supports_av1_444_hw,
                         supports_dual_nv12_shader,
                         supports_hdr10,
                         max_refresh_hz,
-                    };
-                    // Apply the new capabilities to every existing track and re-announce the
-                    // resulting configuration so the client learns the new codec and chroma.
-                    let track_ids: Vec<u16> = self.tracks.keys().copied().collect();
-                    for track_id in track_ids {
-                        if self.tracks[&track_id].health.terminal {
-                            debug!(
-                                track_id,
-                                "skipping codec renegotiation for a terminal video track"
-                            );
-                            continue;
-                        }
-                        let curr = self.tracks[&track_id].encoder.config().clone();
-                        let negotiated = NvencSessionConfig::negotiate(
-                            &self.gpu_profile,
-                            &self.client_caps,
-                            self.config.default_quality,
-                            curr.width,
-                            curr.height,
-                            self.config.target_fps,
-                            self.config.max_bitrate_kbps,
-                        );
-                        info!(
-                            track_id,
-                            codec = ?negotiated.codec,
-                            chroma = ?negotiated.chroma,
-                            dual_nv12 = negotiated.dual_nv12_mode,
-                            requested_quality_mode = ?negotiated.requested_quality_mode,
-                            actual_quality_mode = ?negotiated.quality_mode,
-                            degradation_reason = negotiated.degradation_reason,
-                            "renegotiated NVENC profile from client codec capabilities"
-                        );
-                        if let Some(track) = self.tracks.get_mut(&track_id) {
-                            match track.encoder.reconfigure(negotiated) {
-                                Ok(()) => {}
-                                Err(err) if err.is_terminal() => {
-                                    let detail = err.to_string();
-                                    track
-                                        .health
-                                        .record_terminal_failure(Duration::ZERO, &detail);
-                                    warn!(
-                                        track_id,
-                                        "video track quarantined after terminal encoder reconfigure failure: {detail}"
-                                    );
-                                }
-                                Err(err) => return Err(err.into()),
-                            }
-                        }
-                    }
-                    actions.extend(self.ensure_tracks());
+                        supports_420: None,
+                    })?);
+                }
+                VideoFeedback::ClientCodecCapabilitiesV2 {
+                    supports_hevc_444_hw,
+                    supports_av1_444_hw,
+                    supports_dual_nv12_shader,
+                    supports_hdr10,
+                    max_refresh_hz,
+                    supports_420,
+                } => {
+                    actions.extend(self.apply_client_codec_caps(ClientCodecCaps {
+                        supports_hevc_444_hw,
+                        supports_av1_444_hw,
+                        supports_dual_nv12_shader,
+                        supports_hdr10,
+                        max_refresh_hz,
+                        supports_420: Some(supports_420),
+                    })?);
                 }
             },
             ControlMessage::SwitchViewMode(mode) => {
@@ -5388,6 +5419,7 @@ mod tests {
                 supports_dual_nv12_shader: true,
                 supports_hdr10: false,
                 max_refresh_hz: 120,
+                supports_420: None,
             },
             EncodeQualityMode::VisualLossless444,
             640,
@@ -5727,5 +5759,71 @@ mod tests {
             other => panic!("expected AllVideoTracksFailed, got {other:?}"),
         }
         assert_eq!(attempts.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn e10_v2_client_caps_negotiate_hevc_420_and_legacy_variant_resets_to_h264() {
+        use prismadesk_proto::{Chroma420Caps, ChromaFormat, VideoCodec};
+
+        let mut engine = local_auth_engine("", 0xE10C);
+        engine
+            .handle_control_message(auth_message("e10-hevc420", [0; 32]))
+            .expect("authenticate synthetic engine");
+        let track_id = engine.track_ids()[0];
+
+        engine
+            .handle_control_message(ControlMessage::VideoFeedback(
+                VideoFeedback::ClientCodecCapabilitiesV2 {
+                    supports_hevc_444_hw: false,
+                    supports_av1_444_hw: false,
+                    supports_dual_nv12_shader: false,
+                    supports_hdr10: false,
+                    max_refresh_hz: 120,
+                    supports_420: Chroma420Caps {
+                        h264: false,
+                        hevc: true,
+                        av1: false,
+                    },
+                },
+            ))
+            .expect("V2 capabilities handled");
+        assert_eq!(
+            engine.client_caps.supports_420,
+            Some(Chroma420Caps {
+                h264: false,
+                hevc: true,
+                av1: false,
+            })
+        );
+        let hevc = engine
+            .track_encoder(track_id)
+            .expect("track")
+            .config()
+            .clone();
+        assert_eq!(hevc.codec, VideoCodec::Hevc);
+        assert_eq!(hevc.chroma, ChromaFormat::Yuv420);
+        assert!(!hevc.dual_nv12_mode);
+
+        // The legacy variant carries no V2 capabilities and returns to the H.264 compatibility path.
+        engine
+            .handle_control_message(ControlMessage::VideoFeedback(
+                VideoFeedback::ClientCodecCapabilities {
+                    supports_hevc_444_hw: false,
+                    supports_av1_444_hw: false,
+                    supports_dual_nv12_shader: false,
+                    supports_hdr10: false,
+                    max_refresh_hz: 120,
+                },
+            ))
+            .expect("legacy capabilities handled");
+        assert_eq!(engine.client_caps.supports_420, None);
+        let h264 = engine
+            .track_encoder(track_id)
+            .expect("track")
+            .config()
+            .clone();
+        assert_eq!(h264.codec, VideoCodec::H264);
+        assert_eq!(h264.chroma, ChromaFormat::Yuv420);
+        assert!(!h264.dual_nv12_mode);
     }
 }

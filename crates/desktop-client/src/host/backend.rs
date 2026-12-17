@@ -12,7 +12,8 @@
 
 use bytes::Bytes;
 use prismadesk_proto::{
-    AudioCodec, AudioPacket, ChromaFormat, ClipboardFormatKind, ClipboardPayload, ColorBitDepth,
+    AudioCodec, AudioPacket, Chroma420Caps, ChromaFormat, ClipboardFormatKind, ClipboardPayload,
+    ColorBitDepth,
     CursorFastUpdate, DisplayMappingReport, DisplayTopology, EncodeQualityMode, HostPowerCommand,
     InputEvent, VideoCodec, VirtualDisplayCommand,
 };
@@ -20,7 +21,7 @@ use prismadesk_proto::{
 /// Decoder capabilities the connecting side advertises.
 ///
 /// The session starts with [`ClientCaps::default`] and replaces it when the peer sends
-/// `VideoFeedback::ClientCodecCapabilities`; backends use it in
+/// `VideoFeedback::ClientCodecCapabilities` or `ClientCodecCapabilitiesV2`; backends use it in
 /// [`HostBackend::configure_track`] to choose a codec and chroma pipeline the peer can decode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ClientCaps {
@@ -34,6 +35,9 @@ pub struct ClientCaps {
     pub supports_hdr10: bool,
     /// Highest refresh rate in hertz the peer reports it can decode.
     pub max_refresh_hz: u16,
+    /// Per-codec 4:2:0 decode capability from `ClientCodecCapabilitiesV2`; `None` for legacy
+    /// clients.
+    pub supports_420: Option<Chroma420Caps>,
 }
 
 impl Default for ClientCaps {
@@ -46,6 +50,7 @@ impl Default for ClientCaps {
             supports_dual_nv12_shader: false,
             supports_hdr10: false,
             max_refresh_hz: 160,
+            supports_420: None,
         }
     }
 }

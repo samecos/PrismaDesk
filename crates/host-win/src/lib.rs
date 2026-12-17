@@ -136,6 +136,7 @@ mod tests {
             supports_dual_nv12_shader: true,
             supports_hdr10: true,
             max_refresh_hz: 120,
+            supports_420: None,
         };
         let cfg_av1 = NvencSessionConfig::negotiate(
             &rtx5070ti,
@@ -162,6 +163,7 @@ mod tests {
             supports_dual_nv12_shader: true,
             supports_hdr10: true,
             max_refresh_hz: 120,
+            supports_420: None,
         };
         let cfg_hevc = NvencSessionConfig::negotiate(
             &rtx5070ti,
@@ -200,6 +202,7 @@ mod tests {
             supports_dual_nv12_shader: true,
             supports_hdr10: false,
             max_refresh_hz: 120,
+            supports_420: None,
         };
         let cfg_dual = NvencSessionConfig::negotiate(
             &rtx5070ti,
@@ -1459,6 +1462,7 @@ mod tests {
                 supports_dual_nv12_shader: true,
                 supports_hdr10: false,
                 max_refresh_hz: 120,
+                supports_420: None,
             };
             let cfg = NvencSessionConfig::negotiate(
                 &GpuCapabilityProfile::rtx_5070_ti(),
