@@ -1321,14 +1321,18 @@ pub fn build_callbacks(
 /// user-facing message.
 ///
 /// Host capture/encoder failures and other host terminations share the host-failure text;
-/// actual password rejections keep the password hint.
+/// actual password rejections keep the password hint, identity failures keep the existing
+/// handshake message, and every other class shows the concrete failure detail.
 fn describe_handshake_failure(detail: &str) -> String {
-    if connection_recovery::classify_failure(detail)
-        == connection_recovery::FailureClass::HostFailure
-    {
-        format!("连接失败：宿主采集或编码失败（{detail}）")
-    } else {
-        "连接失败：对方拒绝了访问密码（请核对对方设备页显示的访问密码）或会话已结束".to_string()
+    match connection_recovery::classify_failure(detail) {
+        connection_recovery::FailureClass::HostFailure => {
+            format!("连接失败：宿主采集或编码失败（{detail}）")
+        }
+        connection_recovery::FailureClass::Authentication
+        | connection_recovery::FailureClass::Identity => {
+            "连接失败：对方拒绝了访问密码（请核对对方设备页显示的访问密码）或会话已结束".to_string()
+        }
+        _ => format!("连接失败：{detail}"),
     }
 }
 
@@ -1775,5 +1779,31 @@ mod tests {
         let rendered = describe_handshake_failure(rejected);
         assert!(rendered.contains("对方拒绝了访问密码"));
         assert!(!rendered.contains("宿主采集或编码失败"));
+    }
+
+    #[test]
+    fn handshake_failure_message_shows_non_auth_detail_instead_of_password_hint() {
+        let unsupported = "application capture is not supported yet; choose full desktop mode";
+        assert_eq!(
+            connection_recovery::classify_failure(unsupported),
+            connection_recovery::FailureClass::Capture
+        );
+        let rendered = describe_handshake_failure(unsupported);
+        assert_eq!(rendered, format!("连接失败：{unsupported}"));
+        assert!(
+            !rendered.contains("访问密码"),
+            "non-auth capture rejection must not show the password hint: {rendered}"
+        );
+
+        let identity = "host identity public key mismatch";
+        assert_eq!(
+            connection_recovery::classify_failure(identity),
+            connection_recovery::FailureClass::Identity
+        );
+        let rendered = describe_handshake_failure(identity);
+        assert_eq!(
+            rendered, "连接失败：对方拒绝了访问密码（请核对对方设备页显示的访问密码）或会话已结束",
+            "identity failures keep the existing handshake message"
+        );
     }
 }
