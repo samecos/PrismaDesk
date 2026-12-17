@@ -260,6 +260,173 @@ impl CaptureLifecycle {
     }
 }
 
+/// Maximum number of forced encodes accepted by the encoder for one keyframe request before
+/// the tracker stops resubmitting and records [`KeyframeRequestState::Exhausted`].
+///
+/// The first submission answers a newly armed or re-armed request; the remaining ones are
+/// bounded retries for an asynchronous encoder that has not produced a confirming IDR output
+/// yet. VideoToolbox normally answers within a poll or two, so three accepted submissions cover
+/// ordinary callback jitter without re-encoding a static desktop forever.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) const MAX_FORCED_KEYFRAME_SUBMISSIONS: u32 = 3;
+
+/// Lifecycle state of one forced-keyframe request on a host track.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum KeyframeRequestState {
+    /// No keyframe request is outstanding.
+    #[default]
+    Idle,
+    /// A keyframe was requested (armed) and still has to be submitted to the encoder.
+    Requested,
+    /// The encoder accepted a forced submission; its asynchronous output has not confirmed a
+    /// real IDR yet.
+    Submitted,
+    /// A real IDR output confirmed the request.
+    Confirmed,
+    /// The bounded forced-submission budget ran out without a confirming IDR output. No more
+    /// forced submissions are made until a new request arms the tracker again, while late
+    /// encoder output is still drained and a late IDR still confirms the request.
+    Exhausted,
+}
+
+/// Tracks one display's forced-keyframe request from `Requested` through `Submitted` to
+/// `Confirmed`, with a bounded retry budget for asynchronous encoders.
+///
+/// A request is armed by [`Self::request`] (or starts armed through
+/// [`Self::initially_requested`] for a fresh encoder whose first output is a keyframe) and is
+/// only confirmed by [`Self::observe_output`] when the encoder reports a real keyframe output.
+/// Predicted frames never confirm it; a rejected submission re-arms it; an in-flight request is
+/// retried through at most [`MAX_FORCED_KEYFRAME_SUBMISSIONS`] accepted submissions before
+/// [`Self::settle_unconfirmed`] moves it to [`KeyframeRequestState::Exhausted`].
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct ForcedKeyframeTracker {
+    /// Current lifecycle state.
+    state: KeyframeRequestState,
+    /// Forced submissions accepted by the encoder for the current request.
+    submissions: u32,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl ForcedKeyframeTracker {
+    /// Creates a tracker whose first encoded output must be a keyframe.
+    pub(crate) fn initially_requested() -> Self {
+        Self {
+            state: KeyframeRequestState::Requested,
+            submissions: 0,
+        }
+    }
+
+    /// Arms a keyframe request.
+    ///
+    /// Repeated requests coalesce: a request already in flight keeps its remaining budget
+    /// because its forced output still answers the request. An idle, confirmed or exhausted
+    /// tracker starts a fresh bounded attempt sequence.
+    pub(crate) fn request(&mut self) {
+        if self.state != KeyframeRequestState::Submitted {
+            self.state = KeyframeRequestState::Requested;
+            self.submissions = 0;
+        }
+    }
+
+    /// Returns the current lifecycle state.
+    pub(crate) fn state(&self) -> KeyframeRequestState {
+        self.state
+    }
+
+    /// Returns whether the track still owes a confirming IDR output.
+    pub(crate) fn owed(&self) -> bool {
+        matches!(
+            self.state,
+            KeyframeRequestState::Requested
+                | KeyframeRequestState::Submitted
+                | KeyframeRequestState::Exhausted
+        )
+    }
+
+    /// Returns whether the next available image should be submitted with the forced-keyframe
+    /// flag: always when `Requested`, and while the bounded retry budget lasts when
+    /// `Submitted`.
+    pub(crate) fn should_submit_forced(&self) -> bool {
+        match self.state {
+            KeyframeRequestState::Requested => true,
+            KeyframeRequestState::Submitted => self.submissions < MAX_FORCED_KEYFRAME_SUBMISSIONS,
+            KeyframeRequestState::Idle
+            | KeyframeRequestState::Confirmed
+            | KeyframeRequestState::Exhausted => false,
+        }
+    }
+
+    /// Returns whether a forced submission is in flight awaiting output confirmation.
+    pub(crate) fn is_in_flight(&self) -> bool {
+        self.state == KeyframeRequestState::Submitted
+    }
+
+    /// Records that the encoder accepted a forced submission without confirming the request.
+    ///
+    /// Ignored when no forced submission is currently allowed.
+    pub(crate) fn forced_submitted(&mut self) {
+        if self.should_submit_forced() {
+            self.state = KeyframeRequestState::Submitted;
+            self.submissions = self.submissions.saturating_add(1);
+        }
+    }
+
+    /// Re-arms the request after the encoder rejected a forced submission synchronously.
+    ///
+    /// The rejected frame never became an in-flight sample, so the accepted-submission budget
+    /// is not consumed; the next poll submits the request again.
+    pub(crate) fn submission_failed(&mut self) {
+        if matches!(
+            self.state,
+            KeyframeRequestState::Requested | KeyframeRequestState::Submitted
+        ) {
+            self.state = KeyframeRequestState::Requested;
+        }
+    }
+
+    /// Observes one encoder output and returns whether it confirmed the request.
+    ///
+    /// Only a real keyframe output confirms an owed request (`Requested`, `Submitted` or
+    /// `Exhausted`); a predicted frame leaves the state untouched.
+    pub(crate) fn observe_output(&mut self, is_keyframe: bool) -> bool {
+        if is_keyframe && self.owed() {
+            self.state = KeyframeRequestState::Confirmed;
+            self.submissions = 0;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Observes a batch of encoder outputs; returns `true` when any of them confirmed the
+    /// request.
+    pub(crate) fn observe_outputs(&mut self, keyframes: impl IntoIterator<Item = bool>) -> bool {
+        let mut confirmed = false;
+        for is_keyframe in keyframes {
+            confirmed |= self.observe_output(is_keyframe);
+        }
+        confirmed
+    }
+
+    /// Marks an unconfirmed in-flight request as [`KeyframeRequestState::Exhausted`] once the
+    /// bounded submission budget is used up.
+    ///
+    /// Returns `true` only on the transition into `Exhausted`, so the caller can record the
+    /// explicit status once instead of waiting forever.
+    pub(crate) fn settle_unconfirmed(&mut self) -> bool {
+        if self.state == KeyframeRequestState::Submitted
+            && self.submissions >= MAX_FORCED_KEYFRAME_SUBMISSIONS
+        {
+            self.state = KeyframeRequestState::Exhausted;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 /// Capture + encode + input + host control boundary for the machine this client runs on.
 ///
 /// All methods run on one dedicated media thread (`prisma-media-<session_id>` in
@@ -333,10 +500,12 @@ pub trait HostBackend: Send {
     ///
     /// Waits up to `timeout_ms` for a new frame; an empty result means the screen did not change
     /// within that timeout. Implementations may ignore the timeout and poll without blocking
-    /// (macOS does, because capture is callback-driven). A pending keyframe request on a static
-    /// screen is answered by re-encoding the last captured frame with a forced keyframe; if no
-    /// frame has ever been captured the request stays pending and the call returns an empty
-    /// result without an error.
+    /// (macOS uses it only to bound its wait for asynchronous encoder output, because capture is
+    /// callback-driven). A pending keyframe request on a static screen is answered by
+    /// re-encoding the last captured frame with a forced keyframe; the request is confirmed only
+    /// by a real keyframe output and is retried a bounded number of times before it is recorded
+    /// as exhausted. If no frame has ever been captured the request stays pending and the call
+    /// returns an empty result without an error.
     ///
     /// # Errors
     ///
@@ -655,5 +824,129 @@ mod tests {
         };
         assert_eq!(replacement.emit(), 3);
         assert_eq!(replacement_next_frame_id(Some(u32::MAX)), 0);
+    }
+
+    #[test]
+    fn forced_keyframe_submission_failure_rearms_the_request() {
+        let mut request = ForcedKeyframeTracker::initially_requested();
+        assert_eq!(request.state(), KeyframeRequestState::Requested);
+        assert!(request.should_submit_forced());
+
+        // A rejected first submission keeps the request armed for the next poll.
+        request.submission_failed();
+        assert_eq!(request.state(), KeyframeRequestState::Requested);
+        assert!(request.should_submit_forced());
+        assert!(request.owed());
+
+        // An accepted submission is in flight; if a retry submission is rejected the request
+        // must be armed again instead of being dropped.
+        request.forced_submitted();
+        assert_eq!(request.state(), KeyframeRequestState::Submitted);
+        assert!(request.is_in_flight());
+        request.submission_failed();
+        assert_eq!(request.state(), KeyframeRequestState::Requested);
+        assert!(request.should_submit_forced());
+        assert!(request.owed());
+    }
+
+    #[test]
+    fn predicted_encoder_output_does_not_confirm_a_forced_keyframe() {
+        let mut request = ForcedKeyframeTracker::initially_requested();
+        request.forced_submitted();
+
+        assert!(!request.observe_output(false));
+        assert_eq!(request.state(), KeyframeRequestState::Submitted);
+        assert!(request.owed());
+        assert!(request.should_submit_forced());
+
+        assert!(request.observe_output(true));
+        assert_eq!(request.state(), KeyframeRequestState::Confirmed);
+        assert!(!request.owed());
+        assert!(!request.should_submit_forced());
+        assert!(!request.observe_output(true));
+    }
+
+    #[test]
+    fn late_idr_output_is_harvested_on_the_next_poll_and_confirms_the_request() {
+        let mut request = ForcedKeyframeTracker::initially_requested();
+
+        // Round one submits the forced frame, but the encoder callback misses the poll wait.
+        request.forced_submitted();
+        assert!(!request.settle_unconfirmed());
+        assert_eq!(request.state(), KeyframeRequestState::Submitted);
+        assert!(request.is_in_flight());
+
+        // Round two drains the callback queue: predicted output does not confirm, the late IDR
+        // harvested from the same queue does.
+        assert!(request.observe_outputs([false, true]));
+        assert_eq!(request.state(), KeyframeRequestState::Confirmed);
+        assert!(!request.owed());
+        assert!(!request.is_in_flight());
+        assert!(!request.should_submit_forced());
+    }
+
+    #[test]
+    fn bounded_forced_keyframe_submissions_end_in_exhausted_state() {
+        let mut request = ForcedKeyframeTracker::initially_requested();
+        for attempt in 1..=MAX_FORCED_KEYFRAME_SUBMISSIONS {
+            assert!(
+                request.should_submit_forced(),
+                "attempt {attempt} must be allowed"
+            );
+            request.forced_submitted();
+            assert_eq!(request.state(), KeyframeRequestState::Submitted);
+            let exhausted = request.settle_unconfirmed();
+            assert_eq!(
+                exhausted,
+                attempt == MAX_FORCED_KEYFRAME_SUBMISSIONS,
+                "only the last allowed submission exhausts the request"
+            );
+        }
+
+        assert_eq!(request.state(), KeyframeRequestState::Exhausted);
+        assert!(request.owed());
+        assert!(!request.is_in_flight());
+        assert!(!request.should_submit_forced());
+        assert!(!request.observe_output(false));
+        assert_eq!(request.state(), KeyframeRequestState::Exhausted);
+        // Late output is still observed while exhausted: a real IDR confirms the request.
+        assert!(!request.settle_unconfirmed());
+        assert!(request.observe_output(true));
+        assert_eq!(request.state(), KeyframeRequestState::Confirmed);
+    }
+
+    #[test]
+    fn new_keyframe_request_rearms_an_exhausted_tracker_with_a_fresh_budget() {
+        let mut request = ForcedKeyframeTracker::default();
+        assert_eq!(request.state(), KeyframeRequestState::Idle);
+        assert!(!request.owed());
+        // A keyframe output with no outstanding request confirms nothing and stays idle.
+        assert!(!request.observe_output(true));
+        assert_eq!(request.state(), KeyframeRequestState::Idle);
+
+        request.request();
+        assert_eq!(request.state(), KeyframeRequestState::Requested);
+        for _ in 0..MAX_FORCED_KEYFRAME_SUBMISSIONS {
+            request.forced_submitted();
+            request.settle_unconfirmed();
+        }
+        assert_eq!(request.state(), KeyframeRequestState::Exhausted);
+
+        request.request();
+        assert_eq!(request.state(), KeyframeRequestState::Requested);
+        assert!(request.should_submit_forced());
+
+        // In-flight requests coalesce with a repeated request instead of resetting the budget.
+        let mut attempts = 0;
+        while request.should_submit_forced() {
+            request.forced_submitted();
+            attempts += 1;
+            request.request();
+            assert_eq!(request.state(), KeyframeRequestState::Submitted);
+            assert!(attempts <= MAX_FORCED_KEYFRAME_SUBMISSIONS);
+            request.settle_unconfirmed();
+        }
+        assert_eq!(attempts, MAX_FORCED_KEYFRAME_SUBMISSIONS);
+        assert_eq!(request.state(), KeyframeRequestState::Exhausted);
     }
 }

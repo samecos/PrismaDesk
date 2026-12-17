@@ -78,9 +78,9 @@ use prismadesk_proto::{
 use tracing::{info, warn};
 
 use super::backend::{
-    CaptureLifecycle, CaptureStartOutcome, ClientCaps, EncodedFrame, HostBackend, TrackProfile,
-    VideoCaptureError, classify_start_wait, format_tag, is_terminal_capture_error,
-    replacement_next_frame_id,
+    CaptureLifecycle, CaptureStartOutcome, ClientCaps, EncodedFrame, ForcedKeyframeTracker,
+    HostBackend, MAX_FORCED_KEYFRAME_SUBMISSIONS, TrackProfile, VideoCaptureError,
+    classify_start_wait, format_tag, is_terminal_capture_error, replacement_next_frame_id,
 };
 use crate::annexb::{avcc_is_keyframe, avcc_to_annex_b};
 
@@ -128,12 +128,16 @@ struct Track {
     fps: u16,
     /// Next presentation timestamp value in frame units (1/`fps` seconds).
     next_pts: i64,
-    /// Set by `force_keyframe` / `invalidate_reference`; consumed by the next encode call,
-    /// unless no frame has been captured yet (the request then stays armed for the first frame).
-    force_keyframe: bool,
+    /// Forced-keyframe request state: armed by `force_keyframe` / `invalidate_reference`,
+    /// confirmed only by a real keyframe output, and retried a bounded number of times while a
+    /// forced submission is in flight.
+    keyframe: ForcedKeyframeTracker,
     /// Most recent image submitted to the encoder, replayed when a keyframe request is pending
     /// and the capture callback has not delivered a new frame yet.
     last_image: Option<CFRetained<CVImageBuffer>>,
+    /// Encoder output harvested on a poll whose encode then failed; carried to the next poll so
+    /// an already confirmed IDR is not lost.
+    ready_frames: Vec<EncodedFrame>,
 }
 
 /// Tracked macOS modifier-key state reconstructed from Windows virtual-key events.
@@ -1231,8 +1235,9 @@ impl HostBackend for MacBackend {
                 encoder,
                 fps,
                 next_pts: 0,
-                force_keyframe: true,
+                keyframe: ForcedKeyframeTracker::initially_requested(),
                 last_image: None,
+                ready_frames: Vec::new(),
             },
         );
         Ok(profile)
@@ -1251,9 +1256,11 @@ impl HostBackend for MacBackend {
     fn capture_and_encode(
         &mut self,
         display_id: u32,
-        _timeout_ms: u32,
+        timeout_ms: u32,
     ) -> Result<Vec<EncodedFrame>, VideoCaptureError> {
-        // Capture is callback-driven, so no wait is performed here and `_timeout_ms` is unused.
+        // Capture is callback-driven; `timeout_ms` bounds how long a poll waits for
+        // asynchronous encoder output once a frame was submitted, so a high-refresh poll never
+        // blocks past its scheduler budget.
         let track = self
             .tracks
             .get_mut(&display_id)
@@ -1264,46 +1271,83 @@ impl HostBackend for MacBackend {
             .ok()
             .and_then(|mut state| state.poll_terminal_error())
         {
-            return Err(err);
+            return Err(VideoCaptureError::Failed(err));
         }
+
+        // Drain completed encoder output before inspecting the capture mailbox. Empty capture
+        // rounds (static desktop) must still deliver late callbacks, such as the IDR of an
+        // earlier forced submission, instead of leaving them queued forever.
+        let mut frames = std::mem::take(&mut track.ready_frames);
+        while let Ok(frame) = track.encoder.frames.try_recv() {
+            track.keyframe.observe_output(frame.is_keyframe);
+            frames.push(frame);
+        }
+
         let fresh = track
             .latest
             .lock()
             .ok()
             .and_then(|mut latest| latest.take());
+        let submit_forced = track.keyframe.should_submit_forced();
         let image = match fresh {
             Some(image) => {
                 // Retain the newest image so a pending keyframe request can be answered on a
                 // static desktop without waiting for another ScreenCaptureKit callback.
                 track.last_image = Some(image.clone());
-                image
+                Some(image)
             }
-            None if track.force_keyframe => match track.last_image.as_ref() {
-                Some(image) => image.clone(),
-                None => {
-                    // No frame has been captured yet: keep `force_keyframe` armed for the first
-                    // real frame instead of returning a synthetic or empty frame.
-                    return Ok(Vec::new());
-                }
-            },
-            None => return Ok(Vec::new()),
+            None if submit_forced => track.last_image.clone(),
+            // No new image and no forced frame to submit: any drained output (including a late
+            // IDR) is returned below.
+            None => None,
         };
-        // SAFETY: constructs `CMTime` values from the frame counter and a non-zero timescale
-        // (`fps` is clamped to `15..=120` in `configure_track`).
-        let pts = unsafe { CMTime::new(track.next_pts, track.fps as i32) };
-        let duration = unsafe { CMTime::new(1, track.fps as i32) };
-        track.next_pts += 1;
-        let force = std::mem::take(&mut track.force_keyframe);
-        track.encoder.encode(&image, pts, duration, force)?;
-        drop(image);
 
-        // VideoToolbox delivers asynchronously; wait briefly for this frame's output.
-        let mut frames = Vec::new();
-        if let Ok(first) = track.encoder.frames.recv_timeout(Duration::from_millis(20)) {
-            frames.push(first);
+        let mut submitted = false;
+        if let Some(image) = image {
+            // SAFETY: constructs `CMTime` values from the frame counter and a non-zero timescale
+            // (`fps` is clamped to `15..=120` in `configure_track`).
+            let pts = unsafe { CMTime::new(track.next_pts, track.fps as i32) };
+            let duration = unsafe { CMTime::new(1, track.fps as i32) };
+            track.next_pts += 1;
+            let force = submit_forced;
+            if let Err(err) = track.encoder.encode(&image, pts, duration, force) {
+                if force {
+                    // The encoder rejected the forced frame: keep the request armed so a later
+                    // poll submits it again instead of silently dropping it.
+                    track.keyframe.submission_failed();
+                }
+                // Preserve frames harvested before the failed encode for the next poll.
+                track.ready_frames = frames;
+                return Err(VideoCaptureError::Failed(err));
+            }
+            drop(image);
+            if force {
+                // The forced frame is in flight; only a real keyframe output confirms it.
+                track.keyframe.forced_submitted();
+            }
+            submitted = true;
         }
-        while let Ok(frame) = track.encoder.frames.try_recv() {
-            frames.push(frame);
+
+        // VideoToolbox delivers asynchronously. A poll that submitted a frame, or an in-flight
+        // forced request with no retry budget left, waits up to `timeout_ms`; every other poll
+        // has already harvested completed output without blocking.
+        if submitted || track.keyframe.is_in_flight() {
+            let wait = Duration::from_millis(u64::from(timeout_ms));
+            if let Ok(frame) = track.encoder.frames.recv_timeout(wait) {
+                track.keyframe.observe_output(frame.is_keyframe);
+                frames.push(frame);
+            }
+            while let Ok(frame) = track.encoder.frames.try_recv() {
+                track.keyframe.observe_output(frame.is_keyframe);
+                frames.push(frame);
+            }
+        }
+        if track.keyframe.settle_unconfirmed() {
+            warn!(
+                display_id,
+                "forced keyframe request exhausted after {MAX_FORCED_KEYFRAME_SUBMISSIONS} \
+                 forced submissions without a confirming keyframe output"
+            );
         }
         Ok(frames)
     }
@@ -1314,7 +1358,7 @@ impl HostBackend for MacBackend {
 
     fn force_keyframe(&mut self, display_id: u32) {
         if let Some(track) = self.tracks.get_mut(&display_id) {
-            track.force_keyframe = true;
+            track.keyframe.request();
         }
     }
 
