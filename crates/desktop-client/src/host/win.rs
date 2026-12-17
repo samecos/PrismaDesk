@@ -830,13 +830,21 @@ impl HostBackend for WinBackend {
         cmd: VirtualDisplayCommand,
     ) -> Result<DisplayTopology, String> {
         let is_reconcile = matches!(&cmd, VirtualDisplayCommand::ReconcileClientDisplays { .. });
+        let changes_idd_outputs = matches!(
+            &cmd,
+            VirtualDisplayCommand::CreateMonitor { .. }
+                | VirtualDisplayCommand::ResizeMonitor { .. }
+                | VirtualDisplayCommand::RemoveMonitor { .. }
+                | VirtualDisplayCommand::MatchClientDisplays { .. }
+                | VirtualDisplayCommand::ReconcileClientDisplays { .. }
+        );
         let virtual_display = self.virtual_display.get_mut();
         let mut topo = virtual_display
             .apply_command(cmd)
             .map_err(|e| e.to_string())?;
         PRIVACY_BLANK_ACTIVE.store(topo.privacy_blank_screen, Ordering::Release);
 
-        if is_reconcile
+        if changes_idd_outputs
             && !self._dry_run
             && let Capture::Dxgi(ref mut dxgi) = self.capture
         {
@@ -847,7 +855,8 @@ impl HostBackend for WinBackend {
                 match dxgi.refresh_display_topology_with_idd_identities(&identities) {
                     Ok(actual) => {
                         let outputs_present =
-                            virtual_display.pending_display_mapping_outputs_present(&actual);
+                            virtual_display.pending_display_mapping_outputs_present(&actual)
+                                && virtual_display.idd_output_ids_match_actual(&actual);
                         refreshed = Some(actual);
                         if outputs_present {
                             break;

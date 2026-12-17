@@ -382,6 +382,27 @@ impl VirtualDisplayController {
             })
     }
 
+    /// Returns whether the actual snapshot contains exactly the currently expected IDD outputs.
+    ///
+    /// Unlike a driver write/acknowledgement, this checks both delayed arrival and delayed removal.
+    /// Physical outputs are deliberately excluded; their per-request presence is checked above.
+    pub fn idd_output_ids_match_actual(&self, actual: &DisplayTopology) -> bool {
+        let expected: BTreeSet<u32> = self
+            .topology
+            .displays
+            .iter()
+            .filter(|display| display.is_virtual_idd)
+            .map(|display| display.display_id)
+            .collect();
+        let observed: BTreeSet<u32> = actual
+            .displays
+            .iter()
+            .filter(|display| display.is_virtual_idd)
+            .map(|display| display.display_id)
+            .collect();
+        expected == observed
+    }
+
     /// Replaces provisional descriptors with the actual OS generation and recomputes each result.
     ///
     /// An entry's provisional descriptor is matched in `actual` by display ID and virtual/physical
@@ -2090,6 +2111,66 @@ mod tests {
         assert!(report.entries[1].applied.is_none());
         controller.commit_display_topology(actual);
         assert!(controller.idd_os_identity(100).is_none());
+    }
+
+    #[test]
+    fn legacy_match_waits_for_actual_create_and_drops_a_missing_provisional_output() {
+        let initial = topology(vec![
+            physical_display(0),
+            preexisting_virtual_display(5, false),
+        ]);
+        let mut controller = VirtualDisplayController::new(initial).with_dry_run(true);
+        let specs: Vec<_> = (0..3)
+            .map(|display_index| prismadesk_proto::ClientDisplaySpec {
+                display_index,
+                width: 1920,
+                height: 1080,
+                refresh_hz: 60,
+                dpi_scale_percent: 100,
+            })
+            .collect();
+        controller
+            .apply_command(VirtualDisplayCommand::MatchClientDisplays {
+                specs,
+                restore_on_disconnect: true,
+            })
+            .unwrap();
+        assert_eq!(topology_display_ids(&controller), vec![0, 5, 100]);
+
+        let delayed = topology(vec![
+            physical_display(0),
+            preexisting_virtual_display(5, false),
+        ]);
+        assert!(!controller.idd_output_ids_match_actual(&delayed));
+        let arrived = topology(vec![
+            physical_display(0),
+            preexisting_virtual_display(5, false),
+            preexisting_virtual_display(100, false),
+        ]);
+        assert!(controller.idd_output_ids_match_actual(&arrived));
+
+        // A legacy write-only command has no per-screen report. Committing the last real snapshot
+        // must still discard the missing provisional descriptor and preserve the pre-existing IDD.
+        controller.commit_display_topology(delayed);
+        assert_eq!(topology_display_ids(&controller), vec![0, 5]);
+        assert!(controller.session_mounted_virtual_ids.contains(&100));
+    }
+
+    #[test]
+    fn idd_removal_waits_until_the_actual_output_disappears() {
+        let mut controller =
+            VirtualDisplayController::new(topology(vec![physical_display(0)])).with_dry_run(true);
+        controller.apply_command(create_command()).unwrap();
+        controller
+            .apply_command(VirtualDisplayCommand::RemoveMonitor { display_id: 100 })
+            .unwrap();
+
+        let stale = topology(vec![
+            physical_display(0),
+            preexisting_virtual_display(100, false),
+        ]);
+        assert!(!controller.idd_output_ids_match_actual(&stale));
+        assert!(controller.idd_output_ids_match_actual(&topology(vec![physical_display(0)])));
     }
 
     #[test]

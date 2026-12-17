@@ -1559,6 +1559,14 @@ impl HostSessionEngine {
                     } => Some((*request_id, displays.clone())),
                     _ => None,
                 };
+                let changes_idd_outputs = matches!(
+                    &cmd,
+                    VirtualDisplayCommand::CreateMonitor { .. }
+                        | VirtualDisplayCommand::ResizeMonitor { .. }
+                        | VirtualDisplayCommand::RemoveMonitor { .. }
+                        | VirtualDisplayCommand::MatchClientDisplays { .. }
+                        | VirtualDisplayCommand::ReconcileClientDisplays { .. }
+                );
                 let is_privacy_cmd = matches!(
                     cmd,
                     VirtualDisplayCommand::SetPrivacyMode { .. }
@@ -1584,7 +1592,7 @@ impl HostSessionEngine {
                 // A real capture backend must re-read the OS topology after IDD changes; the
                 // synthetic backend has no OS outputs to refresh and keeps the descriptors
                 // returned by `apply_command`.
-                if reconcile_request.is_some() && self.d3d11_device.is_some() {
+                if changes_idd_outputs && self.d3d11_device.is_some() {
                     let identities = self.virtual_display.idd_os_identity_snapshot();
                     let mut refreshed = None;
                     let mut last_error = String::new();
@@ -1598,7 +1606,8 @@ impl HostSessionEngine {
                             Ok(actual) => {
                                 let outputs_present = self
                                     .virtual_display
-                                    .pending_display_mapping_outputs_present(&actual);
+                                    .pending_display_mapping_outputs_present(&actual)
+                                    && self.virtual_display.idd_output_ids_match_actual(&actual);
                                 refreshed = Some(actual);
                                 if outputs_present {
                                     break;
