@@ -34,7 +34,7 @@ use prismadesk_proto::{
     VideoFeedback, VideoTrackConfig, VirtualDisplayCommand,
 };
 use sha2::{Digest, Sha256};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{debug, info, warn};
 
 use self::audio_clock::AudioPtsRebaser;
@@ -1508,6 +1508,10 @@ struct CtlState {
     physical_topology_poll_owner: Option<u64>,
     /// Start of the total all-failure deferral, never extended by changing candidates.
     all_tracks_failure_defer_started: Option<Instant>,
+    /// Stop watch of the egress task, carrying its failure reason once it ends. A control-plane
+    /// wait for a media reply observes it so an egress failure is never hidden behind a stuck
+    /// media thread. `None` in tests that do not spawn an egress task.
+    egress_stopped: Option<watch::Receiver<Option<String>>>,
     /// All-tracks-failed summary deferred while a physical topology candidate is pending.
     ///
     /// The summary is revalidated on every absorb pass: it is rejected once the candidate is
@@ -1853,16 +1857,29 @@ async fn run_inner(
     info!(session_id = params.session_id, backend = %info.name, displays = info.topology.displays.len(), "host backend ready");
 
     // Single sender: control, flush barriers, 0ms cursor fast-path, audio, and retransmits take
-    // priority over bulk video shards.
-    let mut egress = tokio::spawn(run_egress_task(
-        Arc::clone(transport),
-        ctl_rx,
-        cursor_rx,
-        audio_rx,
-        retx_rx,
-        shard_rx,
-        Arc::clone(&media),
-    ));
+    // priority over bulk video shards. The stop watch mirrors the join result so any control-plane
+    // wait for a media reply can abandon that wait as soon as egress ends.
+    let (egress_stopped_tx, egress_stopped_rx) = watch::channel::<Option<String>>(None);
+    let egress_transport = Arc::clone(transport);
+    let egress_media = Arc::clone(&media);
+    let mut egress = tokio::spawn(async move {
+        let result = run_egress_task(
+            egress_transport,
+            ctl_rx,
+            cursor_rx,
+            audio_rx,
+            retx_rx,
+            shard_rx,
+            egress_media,
+        )
+        .await;
+        let stop_reason = match &result {
+            Err(reason) => reason.clone(),
+            Ok(()) => "egress task stopped unexpectedly".to_string(),
+        };
+        let _ = egress_stopped_tx.send(Some(stop_reason));
+        result
+    });
 
     let mut state = CtlState {
         authenticated: false,
@@ -1879,6 +1896,7 @@ async fn run_inner(
         physical_topology_confirmation_generation: 0,
         physical_topology_poll_owner: None,
         all_tracks_failure_defer_started: None,
+        egress_stopped: Some(egress_stopped_rx),
         deferred_all_tracks_failed: None,
         pending_control_all_tracks_failed: None,
         privacy_updates: None,
@@ -2924,7 +2942,7 @@ async fn handle_event<S: ControlSend + Sync>(
                 warn!("media thread stopped before virtual display command");
                 return Ok(());
             }
-            match reply_rx.await {
+            match state.await_media_reply(reply_rx, ctl_tx).await? {
                 Ok(Ok((new_topology, privacy_status, mapping_report))) => {
                     state.topology = new_topology.clone();
                     // An explicit virtual-display command supersedes any unconfirmed poll snapshot.
@@ -3015,6 +3033,57 @@ impl CtlState {
         self.physical_topology_confirmation_pending = true;
         // Any poll already in flight predates this request and must not own it.
         self.physical_topology_poll_owner = None;
+    }
+
+    /// Absolute deadline of the current all-tracks-failure deferral, if one is active.
+    fn all_tracks_failure_defer_deadline(&self) -> Option<Instant> {
+        self.all_tracks_failure_defer_started
+            .map(|started| started + ALL_TRACK_FAILURE_TOPOLOGY_DEFER_LIMIT)
+    }
+
+    /// Waits for one media-thread reply while staying responsive to the current confirmation
+    /// deadline and to egress termination.
+    ///
+    /// The command that owns `reply_rx` was already queued on the media FIFO and may still
+    /// execute; a deadline failure ends the session through the regular absorb rejection and
+    /// never reports the command as unexecuted.
+    async fn await_media_reply<R, S: ControlSend>(
+        &mut self,
+        mut reply_rx: oneshot::Receiver<R>,
+        ctl_tx: &S,
+    ) -> Result<Result<R, oneshot::error::RecvError>, SessionFailure> {
+        let mut egress_stopped = self.egress_stopped.take();
+        loop {
+            let deadline = self.all_tracks_failure_defer_deadline();
+            tokio::select! {
+                reply = &mut reply_rx => {
+                    self.egress_stopped = egress_stopped;
+                    return Ok(reply);
+                }
+                reason = await_egress_stop(&mut egress_stopped) => {
+                    self.egress_stopped = egress_stopped;
+                    return Err(SessionFailure::failed(reason));
+                }
+                _ = sleep_until_optional(deadline) => {
+                    warn!(
+                        "all-tracks-failure confirmation deadline reached while waiting for a media reply; the queued command may still execute"
+                    );
+                    if let Err(failure) = self.absorb_terminal_track_failures(ctl_tx) {
+                        self.egress_stopped = egress_stopped;
+                        return Err(failure);
+                    }
+                    // Absorb may have discarded a now-stale summary without rejecting (for example
+                    // when a Configure wait just allocated a replacement track). The absolute
+                    // deadline still bounds this blocked reply wait instead of losing it silently.
+                    self.all_tracks_failure_defer_started = None;
+                    self.egress_stopped = egress_stopped;
+                    return Err(reject_with_reason(
+                        ctl_tx,
+                        "all-tracks-failed confirmation deadline expired while waiting for a media reply; the queued command may still execute".to_string(),
+                    ));
+                }
+            }
+        }
     }
 
     /// Queues `RemoveVideoTrack` unless this session already announced removal of `track_id`.
@@ -3270,6 +3339,11 @@ impl CtlState {
             self.end_physical_topology_confirmation();
         }
         if all_failed_current {
+            // A fresh summary supersedes any deferred request and starts its own absolute
+            // deferral window instead of inheriting the age of the superseded request.
+            if fresh_summary {
+                self.all_tracks_failure_defer_started = None;
+            }
             // A hot-unplug removes a display before the two-poll debounce commits its topology.
             // If the pending physical candidate covers every display implicated by the summary
             // and the recorded failures, defer rejection and re-evaluate once the candidate is
@@ -3308,23 +3382,34 @@ impl CtlState {
                         .iter()
                         .any(|display| display.display_id == *display_id && !display.is_virtual_idd)
                 });
+            // An unowned poll that started before the current confirmation request can still write
+            // an ordinary candidate observation. While the request is pending, that stale
+            // observation is never evidence to end deferral early: the request's own poll or the
+            // absolute deadline must decide instead.
+            let protected_pending_request =
+                self.physical_topology_confirmation_pending && pending_summary.is_some();
             let within_defer_limit = self
-                .all_tracks_failure_defer_started
-                .is_none_or(|started| started.elapsed() < ALL_TRACK_FAILURE_TOPOLOGY_DEFER_LIMIT);
-            if within_defer_limit && (covered_by_pending_candidate || initial_bounded_confirmation)
+                .all_tracks_failure_defer_deadline()
+                .is_none_or(|deadline| Instant::now() < deadline);
+            if within_defer_limit
+                && (covered_by_pending_candidate
+                    || initial_bounded_confirmation
+                    || protected_pending_request)
             {
-                self.all_tracks_failure_defer_started
-                    .get_or_insert_with(Instant::now);
-                if initial_bounded_confirmation {
+                if initial_bounded_confirmation
+                    && (fresh_summary || !self.physical_topology_confirmation_pending)
+                {
                     // A fresh summary always starts a new request generation, even if an older
                     // pending flag was left behind; retries of the same request keep their
-                    // current generation.
-                    if fresh_summary || !self.physical_topology_confirmation_pending {
-                        self.begin_physical_topology_confirmation();
-                    } else {
-                        self.physical_topology_confirmation_pending = true;
-                    }
+                    // current generation. The new request gets its own absolute deadline instead
+                    // of inheriting the age of a superseded request.
+                    self.begin_physical_topology_confirmation();
+                    self.all_tracks_failure_defer_started = Some(Instant::now());
+                } else if initial_bounded_confirmation {
+                    self.physical_topology_confirmation_pending = true;
                 }
+                self.all_tracks_failure_defer_started
+                    .get_or_insert_with(Instant::now);
                 debug!(
                     displays = ?failure_record_ids,
                     immediate_poll = initial_bounded_confirmation,
@@ -3626,6 +3711,36 @@ fn start_requested_physical_topology_poll(
 ///
 /// A dropped reply or timeout is converted into a read error so the caller keeps the previous
 /// topology and retries only on the next fixed poll.
+/// Sleeps until `deadline`, or forever when no deadline is active.
+async fn sleep_until_optional(deadline: Option<Instant>) {
+    match deadline {
+        Some(deadline) => {
+            tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+        }
+        None => std::future::pending::<()>().await,
+    }
+}
+
+/// Resolves with the egress stop reason once the session's egress task has ended.
+async fn await_egress_stop(
+    egress_stopped: &mut Option<watch::Receiver<Option<String>>>,
+) -> String {
+    match egress_stopped {
+        Some(receiver) => {
+            let current = receiver.borrow().clone();
+            if let Some(reason) = current {
+                return reason;
+            }
+            let _ = receiver.changed().await;
+            receiver
+                .borrow()
+                .clone()
+                .unwrap_or_else(|| "egress task stopped unexpectedly".to_string())
+        }
+        None => std::future::pending::<String>().await,
+    }
+}
+
 async fn await_physical_topology_reply(
     reply_rx: oneshot::Receiver<Result<DisplayTopology, String>>,
     timeout: Duration,
@@ -3956,7 +4071,7 @@ async fn sync_tracks_preserving_epoch<S: ControlSend + Sync>(
                 ),
             ));
         }
-        let profile = match reply_rx.await {
+        let profile = match state.await_media_reply(reply_rx, ctl_tx).await? {
             Ok(Ok(profile)) => profile,
             Ok(Err(err)) if is_terminal_track_config_error(&err) => {
                 let failure = TrackFailure {
@@ -5299,6 +5414,7 @@ mod tests {
             physical_topology_confirmation_generation: 0,
             physical_topology_poll_owner: None,
             all_tracks_failure_defer_started: None,
+            egress_stopped: None,
             deferred_all_tracks_failed: None,
             pending_control_all_tracks_failed: None,
             privacy_updates: None,
@@ -14006,6 +14122,432 @@ mod tests {
                 .reason
                 .contains("display disappeared after the stale poll")
         );
+    }
+
+    #[tokio::test]
+    async fn stale_periodic_poll_candidate_does_not_reject_pending_confirmation() {
+        let info = two_physical_display_info();
+        let (params, _) = test_params(0xE060_0139, "Secret99");
+        let (media_tx, media_rx) = std_mpsc::channel();
+        let mut state = test_state(
+            &info,
+            direct_ip(114),
+            Arc::new(Mutex::new(AuthThrottle::new())),
+        );
+        state.authenticated = true;
+        state.view_mode = SessionViewMode::FullDesktop {
+            active_display_ids: vec![0],
+        };
+        state.tracks = BTreeMap::from([(1, 0)]);
+        let generation = state.media.begin_track_profile(1);
+        let failure = TrackFailure {
+            epoch: state.media.current(),
+            track_id: 1,
+            display_id: 0,
+            profile_generation: generation,
+            track_token: state.media.track_token(1).expect("failure token"),
+            error: "display 0 failed before confirmation".into(),
+        };
+        assert!(state.media.record_quarantined_track(failure.clone()));
+        assert!(
+            state
+                .media
+                .record_all_tracks_failed(state.media.current(), vec![failure])
+        );
+        let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel();
+        let mut in_flight = false;
+        let old_reply_rx =
+            maybe_request_physical_topology_poll(&mut state, &media_tx, &mut in_flight)
+                .expect("periodic poll in flight before the failure");
+        assert!(in_flight);
+        assert_eq!(state.physical_topology_poll_owner, None);
+        let old_poll_reply = match media_rx.try_recv().expect("periodic poll command queued") {
+            MediaCmd::PollPhysicalTopology { reply } => reply,
+            _ => panic!("expected PollPhysicalTopology"),
+        };
+        state
+            .absorb_terminal_track_failures(&ctl_tx)
+            .expect("the failure requests confirmation while the old poll is in flight");
+        assert!(state.physical_topology_confirmation_pending);
+        let started = state.all_tracks_failure_defer_started.expect("deadline");
+        let request_generation = state.physical_topology_confirmation_generation;
+
+        // The stale poll observes a mode change on the unselected display 1. This stays a
+        // candidate observation, but it is not evidence owned by the pending confirmation.
+        let mut stale_observed = info.topology.clone();
+        stale_observed.displays[1] = physical_descriptor(1, false, 1920, 2560, 1440);
+        old_poll_reply
+            .send(Ok(stale_observed))
+            .expect("deliver the stale unrelated change");
+        let old_observation = await_physical_topology_reply(old_reply_rx, Duration::from_secs(2))
+            .await
+            .expect("stale unrelated observation");
+        in_flight = false;
+        assert!(
+            !apply_physical_topology_update(
+                &mut state,
+                &params.settings,
+                &media_tx,
+                &ctl_tx,
+                Ok(old_observation),
+            )
+            .await
+            .expect("stale observation applies without confirming the request")
+        );
+        assert!(
+            state.physical_topology_confirmation_pending,
+            "the stale poll must not complete the pending confirmation request"
+        );
+        assert_eq!(
+            state
+                .physical_topology_candidate
+                .as_ref()
+                .map(|candidate| physical_change_display_ids(&info.topology, candidate)),
+            Some(BTreeSet::from([1])),
+            "the stale observation still records its ordinary candidate"
+        );
+        state
+            .absorb_terminal_track_failures(&ctl_tx)
+            .expect("a stale candidate outside the pending request must not reject the session");
+        assert_eq!(state.all_tracks_failure_defer_started, Some(started));
+        assert_eq!(
+            state.physical_topology_confirmation_generation,
+            request_generation
+        );
+        let queued: Vec<ControlMessage> = std::iter::from_fn(|| ctl_rx.try_recv().ok()).collect();
+        assert!(
+            !queued.iter().any(|message| matches!(
+                message,
+                ControlMessage::AuthResult {
+                    accepted: false,
+                    ..
+                }
+            )),
+            "the stale candidate must not queue a rejection: {queued:?}"
+        );
+
+        let new_reply_rx =
+            start_requested_physical_topology_poll(&mut state, &media_tx, &mut in_flight)
+                .expect("the next tick starts a poll owned by the pending request");
+        assert_eq!(
+            state.physical_topology_poll_owner,
+            Some(request_generation)
+        );
+        let new_poll_reply = match media_rx
+            .try_recv()
+            .expect("confirmation poll command queued")
+        {
+            MediaCmd::PollPhysicalTopology { reply } => reply,
+            _ => panic!("expected PollPhysicalTopology"),
+        };
+        new_poll_reply
+            .send(Ok(info.topology.clone()))
+            .expect("deliver the owned unchanged observation");
+        let new_observation = await_physical_topology_reply(new_reply_rx, Duration::from_secs(2))
+            .await
+            .expect("owned unchanged observation");
+        assert!(
+            !apply_physical_topology_update(
+                &mut state,
+                &params.settings,
+                &media_tx,
+                &ctl_tx,
+                Ok(new_observation),
+            )
+            .await
+            .expect("owned observation applies cleanly")
+        );
+        assert!(!state.physical_topology_confirmation_pending);
+        let rejection = state
+            .absorb_terminal_track_failures(&ctl_tx)
+            .expect_err("the owned unchanged observation rejects the deferred failure");
+        assert!(
+            rejection
+                .reason
+                .contains("display 0 failed before confirmation")
+        );
+    }
+
+    #[tokio::test]
+    async fn fresh_summary_starts_independent_confirmation_deadline() {
+        let info = single_physical_display_info();
+        let (_params, _) = test_params(0xE060_013A, "Secret99");
+        let (_media_tx, _media_rx) = std_mpsc::channel::<MediaCmd>();
+        let mut state = test_state(
+            &info,
+            direct_ip(115),
+            Arc::new(Mutex::new(AuthThrottle::new())),
+        );
+        state.authenticated = true;
+        state.tracks = BTreeMap::from([(1, 0)]);
+        let generation = state.media.begin_track_profile(1);
+        let failure = TrackFailure {
+            epoch: state.media.current(),
+            track_id: 1,
+            display_id: 0,
+            profile_generation: generation,
+            track_token: state.media.track_token(1).expect("failure token"),
+            error: "display 0 failed before the fresh summary".into(),
+        };
+        assert!(state.media.record_quarantined_track(failure.clone()));
+        assert!(
+            state
+                .media
+                .record_all_tracks_failed(state.media.current(), vec![failure.clone()])
+        );
+        let (ctl_tx, _ctl_rx) = mpsc::unbounded_channel();
+        state
+            .absorb_terminal_track_failures(&ctl_tx)
+            .expect("the initial failure requests bounded confirmation");
+        let old_generation = state.physical_topology_confirmation_generation;
+        let old_started = state.all_tracks_failure_defer_started.expect("old deadline");
+        // Age the superseded request past its deadline; a fresh summary must not inherit it.
+        state.all_tracks_failure_defer_started =
+            Some(old_started - ALL_TRACK_FAILURE_TOPOLOGY_DEFER_LIMIT);
+        assert!(
+            state
+                .media
+                .record_all_tracks_failed(state.media.current(), vec![failure])
+        );
+        state
+            .absorb_terminal_track_failures(&ctl_tx)
+            .expect("a fresh summary starts a new request with its own absolute deadline");
+        assert!(state.physical_topology_confirmation_pending);
+        let new_generation = state.physical_topology_confirmation_generation;
+        assert!(
+            new_generation > old_generation,
+            "the fresh summary must advance the confirmation generation"
+        );
+        let new_started = state.all_tracks_failure_defer_started.expect("new deadline");
+        assert!(
+            new_started > old_started - ALL_TRACK_FAILURE_TOPOLOGY_DEFER_LIMIT,
+            "the new request must not inherit the aged-out deadline"
+        );
+        assert!(new_started.elapsed() < ALL_TRACK_FAILURE_TOPOLOGY_DEFER_LIMIT);
+    }
+
+    #[tokio::test]
+    async fn media_reply_wait_rejects_at_absolute_confirmation_deadline() {
+        let info = single_physical_display_info();
+        let (params, _) = test_params(0xE060_013B, "Secret99");
+        let (media_tx, media_rx) = std_mpsc::channel::<MediaCmd>();
+        let mut state = test_state(
+            &info,
+            direct_ip(116),
+            Arc::new(Mutex::new(AuthThrottle::new())),
+        );
+        state.authenticated = true;
+        state.tracks = BTreeMap::from([(1, 0)]);
+        let generation = state.media.begin_track_profile(1);
+        let failure = TrackFailure {
+            epoch: state.media.current(),
+            track_id: 1,
+            display_id: 0,
+            profile_generation: generation,
+            track_token: state.media.track_token(1).expect("failure token"),
+            error: "display 0 blocked media replies".into(),
+        };
+        assert!(state.media.record_quarantined_track(failure.clone()));
+        assert!(
+            state
+                .media
+                .record_all_tracks_failed(state.media.current(), vec![failure])
+        );
+        let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel();
+        state
+            .absorb_terminal_track_failures(&ctl_tx)
+            .expect("the failure starts a bounded confirmation");
+        let started = state.all_tracks_failure_defer_started.expect("deadline");
+        let short_deadline = Duration::from_millis(200);
+        state.all_tracks_failure_defer_started =
+            Some(started - ALL_TRACK_FAILURE_TOPOLOGY_DEFER_LIMIT + short_deadline);
+        let (retx_tx, _retx_rx) = mpsc::channel::<(u64, u16, u64, EncodedVideoShard)>(1);
+        let wait_started = Instant::now();
+        let failure = tokio::time::timeout(
+            Duration::from_secs(3),
+            handle_event(
+                &params,
+                &params.settings,
+                &info,
+                &mut state,
+                InboundMediaEvent::Control(ControlMessage::VirtualDisplay(
+                    VirtualDisplayCommand::RemoveMonitor { display_id: 100 },
+                )),
+                &media_tx,
+                &ctl_tx,
+                &retx_tx,
+                Instant::now(),
+            ),
+        )
+        .await
+        .expect("the blocked media reply wait must end at the confirmation deadline")
+        .expect_err("the expired confirmation deadline rejects the session");
+        let elapsed = wait_started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(120) && elapsed < Duration::from_millis(1500),
+            "the wait must end near the absolute deadline: {elapsed:?}"
+        );
+        assert!(failure.rejection_queued);
+        assert!(
+            failure.reason.contains("display 0 blocked media replies"),
+            "the regular absorb rejection detail must be preserved: {}",
+            failure.reason
+        );
+        assert!(
+            !failure.reason.contains("media thread stopped")
+                && !failure.reason.contains("reply failed"),
+            "a deadline failure must not claim the queued command was unexecuted: {}",
+            failure.reason
+        );
+        match media_rx.try_recv().expect("queued virtual-display command") {
+            MediaCmd::VirtualDisplay { .. } => {}
+            _ => panic!("expected VirtualDisplay command"),
+        }
+        let messages: Vec<ControlMessage> = std::iter::from_fn(|| ctl_rx.try_recv().ok()).collect();
+        assert!(messages.iter().any(|message| matches!(
+            message,
+            ControlMessage::AuthResult {
+                accepted: false,
+                reason,
+                ..
+            } if reason.contains("display 0 blocked media replies")
+        )));
+    }
+
+    #[tokio::test]
+    async fn configure_reply_wait_rejects_at_confirmation_deadline_with_queued_command() {
+        let info = single_physical_display_info();
+        let (params, _) = test_params(0xE060_013D, "Secret99");
+        let (media_tx, media_rx) = std_mpsc::channel::<MediaCmd>();
+        let mut state = test_state(
+            &info,
+            direct_ip(118),
+            Arc::new(Mutex::new(AuthThrottle::new())),
+        );
+        state.authenticated = true;
+        state.tracks = BTreeMap::from([(1, 0)]);
+        let generation = state.media.begin_track_profile(1);
+        let failure = TrackFailure {
+            epoch: state.media.current(),
+            track_id: 1,
+            display_id: 0,
+            profile_generation: generation,
+            track_token: state.media.track_token(1).expect("failure token"),
+            error: "display 0 failed before configure wait".into(),
+        };
+        assert!(state.media.record_quarantined_track(failure.clone()));
+        assert!(
+            state
+                .media
+                .record_all_tracks_failed(state.media.current(), vec![failure])
+        );
+        let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel();
+        state
+            .absorb_terminal_track_failures(&ctl_tx)
+            .expect("the failure starts a bounded confirmation");
+        let started = state.all_tracks_failure_defer_started.expect("deadline");
+        let short_deadline = Duration::from_millis(200);
+        state.all_tracks_failure_defer_started =
+            Some(started - ALL_TRACK_FAILURE_TOPOLOGY_DEFER_LIMIT + short_deadline);
+        let wait_started = Instant::now();
+        let failure = tokio::time::timeout(
+            Duration::from_secs(3),
+            sync_tracks_preserving_epoch(&mut state, &params.settings, &media_tx, &ctl_tx),
+        )
+        .await
+        .expect("the blocked configure wait must end at the confirmation deadline")
+        .expect_err("the expired confirmation deadline rejects the session");
+        let elapsed = wait_started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(120) && elapsed < Duration::from_millis(1500),
+            "the configure wait must end near the absolute deadline: {elapsed:?}"
+        );
+        assert!(failure.rejection_queued);
+        assert!(
+            failure.reason.contains("confirmation deadline expired")
+                && failure.reason.contains("may still execute"),
+            "a deadline failure must keep the queued command traceable without claiming it was unexecuted: {}",
+            failure.reason
+        );
+        assert!(
+            !failure.reason.contains("media thread stopped")
+                && !failure.reason.contains("configuration failed"),
+            "a deadline failure must not be reported as a configure reply error: {}",
+            failure.reason
+        );
+        match media_rx.try_recv().expect("queued configure command") {
+            MediaCmd::Configure {
+                track_id,
+                display_id,
+                reply,
+                ..
+            } => {
+                assert_eq!((track_id, display_id), (2, 0));
+                // The reply sender stays alive and owned by the queued command; dropping it
+                // here would simulate the media thread stopping instead.
+                let _ = reply;
+            }
+            _ => panic!("expected Configure command"),
+        }
+        let messages: Vec<ControlMessage> = std::iter::from_fn(|| ctl_rx.try_recv().ok()).collect();
+        assert!(messages.iter().any(|message| matches!(
+            message,
+            ControlMessage::AuthResult {
+                accepted: false,
+                reason,
+                ..
+            } if reason.contains("confirmation deadline expired")
+        )));
+    }
+
+    #[tokio::test]
+    async fn media_reply_wait_observes_egress_stop_reason() {
+        let info = single_physical_display_info();
+        let (_params, _) = test_params(0xE060_013C, "Secret99");
+        let mut state = test_state(
+            &info,
+            direct_ip(117),
+            Arc::new(Mutex::new(AuthThrottle::new())),
+        );
+        state.authenticated = true;
+        state.tracks = BTreeMap::from([(1, 0)]);
+        let generation = state.media.begin_track_profile(1);
+        let failure = TrackFailure {
+            epoch: state.media.current(),
+            track_id: 1,
+            display_id: 0,
+            profile_generation: generation,
+            track_token: state.media.track_token(1).expect("failure token"),
+            error: "display 0 waiting with dead egress".into(),
+        };
+        assert!(state.media.record_quarantined_track(failure.clone()));
+        assert!(
+            state
+                .media
+                .record_all_tracks_failed(state.media.current(), vec![failure])
+        );
+        let (ctl_tx, _ctl_rx) = mpsc::unbounded_channel();
+        state
+            .absorb_terminal_track_failures(&ctl_tx)
+            .expect("the failure starts a bounded confirmation");
+        let (egress_tx, egress_rx) = watch::channel::<Option<String>>(None);
+        state.egress_stopped = Some(egress_rx);
+        let (_reply_tx, reply_rx) = oneshot::channel::<Result<(), String>>();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let _ = egress_tx.send(Some("simulated egress transport failure".into()));
+        });
+        let wait_started = Instant::now();
+        let failure = tokio::time::timeout(
+            Duration::from_secs(2),
+            state.await_media_reply(reply_rx, &ctl_tx),
+        )
+        .await
+        .expect("the media reply wait must end when egress stops")
+        .expect_err("egress termination ends the wait");
+        assert_eq!(failure.reason, "simulated egress transport failure");
+        assert!(!failure.rejection_queued);
+        assert!(wait_started.elapsed() < Duration::from_secs(1));
     }
 
     #[tokio::test]
