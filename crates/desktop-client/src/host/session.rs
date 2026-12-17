@@ -28,8 +28,8 @@ use prismadesk_net::{
 use prismadesk_proto::{
     AudioCodec, AudioPacket, ClipboardFormatKind, ClipboardPayload, ControlMessage,
     DisplayMappingReport, DisplayMappingStatus, DisplayTopology, EncodeQualityMode,
-    HostPowerCommand, InputEvent, SessionViewMode, VideoFeedback, VideoTrackConfig,
-    VirtualDisplayCommand,
+    HostPowerCommand, InputEvent, SeamlessWindowEvent, SessionViewMode, VideoFeedback,
+    VideoTrackConfig, VirtualDisplayCommand,
 };
 use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, oneshot};
@@ -108,6 +108,11 @@ const AUTH_TRACKED_SOURCE_LIMIT: usize = 1024;
 const AUTH_MAX_FAILURES_PER_SESSION: u32 = 3;
 /// `AuthResult.reason` returned while an authentication throttle is active.
 const AUTH_LOCKED_REASON: &str = "too many failed attempts; retry later";
+/// `AuthResult.reason` / `AppLaunchFailed.reason` returned when a peer requests
+/// `SessionViewMode::SeamlessApp`: WGC window, menu-tree and process-isolated audio capture are
+/// not implemented, and falling back to a desktop display would expose the rest of the desktop.
+const SEAMLESS_APP_UNSUPPORTED_REASON: &str =
+    "application capture is not supported yet; choose full desktop mode";
 
 /// Observed network origin of an inbound session, used as the rate-limit key.
 ///
@@ -494,6 +499,12 @@ struct CtlState {
     tracks: BTreeMap<u16, u32>,
     /// Whether `MediaCmd::SetStreaming { on: true, .. }` is currently in effect.
     streaming: bool,
+    /// Set after a `SeamlessApp` request is rejected: no display is selected and audio stays
+    /// muted until the peer explicitly switches back to full desktop.
+    application_capture_rejected: bool,
+    /// Last audio configuration requested by the peer, replayed when an explicit full-desktop
+    /// switch lifts an application-capture rejection.
+    audio_config: Option<(bool, AudioCodec, u32, u8)>,
 }
 
 /// Outcome of one inbound wait in the session loop.
@@ -676,6 +687,8 @@ async fn run_inner(
         caps: ClientCaps::default(),
         tracks: BTreeMap::new(),
         streaming: false,
+        application_capture_rejected: false,
+        audio_config: None,
     };
     let started = Instant::now();
     let mut last_inbound = Instant::now();
@@ -928,6 +941,11 @@ async fn handle_event(
                 }
                 (accepted, rate_limited, failure_outcome)
             };
+            // Application window capture is not implemented yet; reject the request instead of
+            // accepting the session and streaming a desktop display in its place.
+            let unsupported_mode =
+                accepted && matches!(&requested_mode, SessionViewMode::SeamlessApp { .. });
+            let accepted = accepted && !unsupported_mode;
             if accepted {
                 state.auth_failures = 0;
                 state.peer_device_id = Some(device_id.clone());
@@ -941,7 +959,14 @@ async fn handle_event(
                 });
                 info!(session_id = params.session_id, peer = %device_id, "peer authenticated");
             }
-            let reason = if accepted {
+            let reason = if unsupported_mode {
+                warn!(
+                    session_id = params.session_id,
+                    peer = %device_id,
+                    "peer authentication rejected: seamless application capture is not implemented"
+                );
+                SEAMLESS_APP_UNSUPPORTED_REASON.to_string()
+            } else if accepted {
                 "authenticated".to_string()
             } else if session_limit_reached {
                 warn!(
@@ -1077,8 +1102,47 @@ async fn handle_event(
             }
         }
         ControlMessage::SwitchViewMode(mode) => {
+            if let SessionViewMode::SeamlessApp { app_id, .. } = &mode {
+                // WGC window, menu-tree and process-isolated audio capture are not implemented.
+                // Reject instead of falling back to a desktop display, stop every existing track
+                // and mute audio until the peer explicitly asks for full desktop again.
+                warn!(
+                    session_id = params.session_id,
+                    app_id = %app_id,
+                    "rejecting unsupported seamless application view mode"
+                );
+                state.application_capture_rejected = true;
+                let _ = media_tx.send(MediaCmd::AudioConfig {
+                    enabled: false,
+                    codec: AudioCodec::PcmI16Lossless,
+                    sample_rate_hz: 48_000,
+                    channels: 2,
+                });
+                sync_tracks(state, settings, media_tx, ctl_tx).await?;
+                let _ = ctl_tx.send(ControlMessage::SeamlessEvent(
+                    SeamlessWindowEvent::AppLaunchFailed {
+                        app_id: app_id.clone(),
+                        reason: SEAMLESS_APP_UNSUPPORTED_REASON.to_string(),
+                    },
+                ));
+                return Ok(());
+            }
+            let restore_audio = state.application_capture_rejected;
+            state.application_capture_rejected = false;
             state.mapped_display_ids = None;
             state.view_mode = mode;
+            if restore_audio {
+                let (enabled, codec, sample_rate_hz, channels) =
+                    state
+                        .audio_config
+                        .unwrap_or((true, AudioCodec::PcmI16Lossless, 48_000, 2));
+                let _ = media_tx.send(MediaCmd::AudioConfig {
+                    enabled,
+                    codec,
+                    sample_rate_hz,
+                    channels,
+                });
+            }
             sync_tracks(state, settings, media_tx, ctl_tx).await?;
         }
         ControlMessage::Power(cmd) => {
@@ -1179,12 +1243,15 @@ async fn handle_event(
             sample_rate_hz,
             channels,
         } => {
-            let _ = media_tx.send(MediaCmd::AudioConfig {
-                enabled,
-                codec,
-                sample_rate_hz,
-                channels,
-            });
+            state.audio_config = Some((enabled, codec, sample_rate_hz, channels));
+            if !state.application_capture_rejected {
+                let _ = media_tx.send(MediaCmd::AudioConfig {
+                    enabled,
+                    codec,
+                    sample_rate_hz,
+                    channels,
+                });
+            }
         }
         other => debug!(
             session_id = params.session_id,
@@ -1214,8 +1281,9 @@ fn remove_all_tracks_without_backend(
 /// simultaneously so multi-monitor clients immediately receive every screen, and if every display
 /// is a sandbox display the first display is used as the fallback. A non-empty list whose ids are
 /// all unknown yields an empty selection instead of falling back to every monitor.
-/// For `SessionViewMode::SeamlessApp`, only the primary display is selected (the first non-sandbox
-/// primary, else the first non-sandbox display, else the first display).
+/// For `SessionViewMode::SeamlessApp`, no display is selected: application window capture is not
+/// implemented, and falling back to any desktop display (including the seamless sandbox) would
+/// expose the rest of the desktop under an application track.
 pub fn select_wanted_displays(topology: &DisplayTopology, view_mode: &SessionViewMode) -> Vec<u32> {
     let primary = topology
         .displays
@@ -1248,7 +1316,7 @@ pub fn select_wanted_displays(topology: &DisplayTopology, view_mode: &SessionVie
                 picked
             }
         }
-        SessionViewMode::SeamlessApp { .. } => primary.into_iter().collect(),
+        SessionViewMode::SeamlessApp { .. } => Vec::new(),
     }
 }
 
@@ -1270,7 +1338,11 @@ async fn sync_tracks(
     media_tx: &std_mpsc::Sender<MediaCmd>,
     ctl_tx: &mpsc::UnboundedSender<ControlMessage>,
 ) -> Result<(), String> {
-    let view_wanted = select_wanted_displays(&state.topology, &state.view_mode);
+    let view_wanted = if state.application_capture_rejected {
+        Vec::new()
+    } else {
+        select_wanted_displays(&state.topology, &state.view_mode)
+    };
     let wanted = if let Some(allowed) = &state.mapped_display_ids {
         view_wanted
             .into_iter()
@@ -1645,7 +1717,10 @@ mod tests {
     use std::net::Ipv4Addr;
 
     use prismadesk_client_core::ClientSession;
-    use prismadesk_proto::{DisplayDescriptor, TransportTier};
+    use prismadesk_proto::{
+        AudioCodec, ChromaFormat, ColorBitDepth, DisplayDescriptor, SeamlessWindowEvent,
+        TransportTier, VideoCodec,
+    };
 
     fn direct_ip(last: u8) -> AuthPeerSource {
         AuthPeerSource::Direct(IpAddr::V4(Ipv4Addr::new(10, 0, 0, last)))
@@ -1720,6 +1795,43 @@ mod tests {
             removed_selection.is_empty(),
             "an explicitly removed display must not fall back to streaming every monitor"
         );
+    }
+
+    #[test]
+    fn seamless_app_mode_selects_no_displays() {
+        let mk = |id: u32, primary: bool, sandbox: bool| DisplayDescriptor {
+            display_id: id,
+            name: format!("DISPLAY{id}"),
+            gpu_adapter_name: "RTX 5070 Ti".into(),
+            is_primary: primary,
+            is_virtual_idd: sandbox,
+            is_seamless_sandbox: sandbox,
+            desktop_x: 0,
+            desktop_y: 0,
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60,
+            dpi_scale_percent: 100,
+            hdr_enabled: false,
+        };
+        let topo = DisplayTopology {
+            displays: vec![mk(0, true, false), mk(100, false, true)],
+            privacy_blank_screen: false,
+        };
+        for (sandbox, isolate_audio) in [(false, false), (true, true)] {
+            let wanted = select_wanted_displays(
+                &topo,
+                &SessionViewMode::SeamlessApp {
+                    app_id: "notepad.exe".into(),
+                    use_virtual_display_sandbox: sandbox,
+                    isolate_process_audio: isolate_audio,
+                },
+            );
+            assert!(
+                wanted.is_empty(),
+                "unimplemented application capture must not fall back to a desktop or sandbox display: {wanted:?}"
+            );
+        }
     }
 
     #[test]
@@ -1893,6 +2005,8 @@ mod tests {
             caps: ClientCaps::default(),
             tracks: BTreeMap::new(),
             streaming: false,
+            application_capture_rejected: false,
+            audio_config: None,
         }
     }
 
@@ -2226,5 +2340,459 @@ mod tests {
             auth_peer_source_from_path(None),
             AuthPeerSource::SharedOrUnknown
         );
+    }
+
+    fn f05_info() -> BackendInfo {
+        let mk = |id: u32, primary: bool, sandbox: bool, x: i32| DisplayDescriptor {
+            display_id: id,
+            name: format!("DISPLAY{id}"),
+            gpu_adapter_name: "RTX 5070 Ti".into(),
+            is_primary: primary,
+            is_virtual_idd: sandbox,
+            is_seamless_sandbox: sandbox,
+            desktop_x: x,
+            desktop_y: 0,
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60,
+            dpi_scale_percent: 100,
+            hdr_enabled: false,
+        };
+        BackendInfo {
+            name: "Test Backend".into(),
+            topology: DisplayTopology {
+                displays: vec![mk(0, true, false, 0), mk(100, false, true, 1920)],
+                privacy_blank_screen: false,
+            },
+            supports_display_reconciliation: false,
+        }
+    }
+
+    fn f05_profile() -> TrackProfile {
+        TrackProfile {
+            codec: VideoCodec::H264,
+            chroma: ChromaFormat::Yuv420,
+            bit_depth: ColorBitDepth::Bit8Sdr,
+            quality_mode: EncodeQualityMode::VisualLossless444,
+            width: 1920,
+            height: 1080,
+            target_fps: 60,
+            max_bitrate_kbps: 20_000,
+            intra_refresh: false,
+        }
+    }
+
+    fn f05_seamless_mode() -> SessionViewMode {
+        SessionViewMode::SeamlessApp {
+            app_id: "notepad.exe".into(),
+            use_virtual_display_sandbox: true,
+            isolate_process_audio: true,
+        }
+    }
+
+    fn f05_desktop_mode() -> SessionViewMode {
+        SessionViewMode::FullDesktop {
+            active_display_ids: Vec::new(),
+        }
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum RecordedMediaCmd {
+        Configure(u32),
+        Close(u32),
+        SetStreaming { on: bool, tracks: Vec<(u16, u32)> },
+        AudioConfig { enabled: bool },
+        Shutdown,
+        Other,
+    }
+
+    /// Spawns a fake media thread that answers `Configure` so `handle_event` can finish,
+    /// recording every command in order.
+    fn spawn_fake_media_thread() -> (
+        std_mpsc::Sender<MediaCmd>,
+        Arc<Mutex<Vec<RecordedMediaCmd>>>,
+        std::thread::JoinHandle<()>,
+    ) {
+        let (tx, rx) = std_mpsc::channel::<MediaCmd>();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let thread_log = Arc::clone(&log);
+        let handle = std::thread::spawn(move || {
+            while let Ok(cmd) = rx.recv() {
+                match cmd {
+                    MediaCmd::Configure {
+                        display_id, reply, ..
+                    } => {
+                        thread_log
+                            .lock()
+                            .push(RecordedMediaCmd::Configure(display_id));
+                        let _ = reply.send(Ok(f05_profile()));
+                    }
+                    MediaCmd::Close { display_id } => {
+                        thread_log.lock().push(RecordedMediaCmd::Close(display_id));
+                    }
+                    MediaCmd::SetStreaming { on, tracks, .. } => {
+                        thread_log
+                            .lock()
+                            .push(RecordedMediaCmd::SetStreaming { on, tracks });
+                    }
+                    MediaCmd::AudioConfig { enabled, .. } => {
+                        thread_log
+                            .lock()
+                            .push(RecordedMediaCmd::AudioConfig { enabled });
+                    }
+                    // Test-only FIFO barrier: all earlier queued commands are already handled.
+                    MediaCmd::VirtualDisplay { reply, .. } => {
+                        let _ = reply.send(Err("sync".to_string()));
+                    }
+                    MediaCmd::Shutdown => {
+                        thread_log.lock().push(RecordedMediaCmd::Shutdown);
+                        break;
+                    }
+                    _ => thread_log.lock().push(RecordedMediaCmd::Other),
+                }
+            }
+        });
+        (tx, log, handle)
+    }
+
+    /// Waits until the fake media thread has processed every earlier queued command.
+    async fn flush_fake_media(media_tx: &std_mpsc::Sender<MediaCmd>) {
+        let (reply, rx) = oneshot::channel();
+        media_tx
+            .send(MediaCmd::VirtualDisplay {
+                cmd: VirtualDisplayCommand::SetPrivacyMode {
+                    blank_physical_monitors: false,
+                    block_physical_input: false,
+                    mute_local_speakers: false,
+                },
+                reply,
+            })
+            .expect("media channel open");
+        let _ = rx.await;
+    }
+
+    fn f05_fixed_authenticate_event(
+        device_id: &str,
+        session_id: u64,
+        requested_mode: SessionViewMode,
+    ) -> InboundMediaEvent {
+        InboundMediaEvent::Control(ControlMessage::Authenticate {
+            device_id: device_id.into(),
+            password_proof_sha256: direct_lan_psk("Secret99", session_id),
+            requested_mode,
+        })
+    }
+
+    #[tokio::test]
+    async fn seamless_app_authenticate_is_rejected_before_any_track_is_configured() {
+        let session_id = 0x6001;
+        let (params, _) = test_params(session_id, "Secret99");
+        let info = f05_info();
+        let throttle = Arc::new(Mutex::new(AuthThrottle::new()));
+        let mut state = test_state(&info, direct_ip(30), throttle);
+        let (media_tx, media_log, media_thread) = spawn_fake_media_thread();
+        let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel();
+        let (retx_tx, _retx_rx) = mpsc::unbounded_channel();
+        let cache = Arc::new(Mutex::new(OutboundShardRetransmitCache::new(8)));
+        let result = handle_event(
+            &params,
+            &params.settings,
+            &info,
+            &mut state,
+            f05_fixed_authenticate_event("legacy-seamless-client", session_id, f05_seamless_mode()),
+            &media_tx,
+            &ctl_tx,
+            &retx_tx,
+            &cache,
+            Instant::now(),
+        )
+        .await;
+        assert!(
+            result.is_err(),
+            "an application-mode request must be rejected"
+        );
+        assert!(!state.authenticated);
+        assert!(state.tracks.is_empty());
+        let messages: Vec<ControlMessage> = std::iter::from_fn(|| ctl_rx.try_recv().ok()).collect();
+        assert!(
+            messages.iter().any(|m| matches!(
+                m,
+                ControlMessage::AuthResult {
+                    accepted: false,
+                    reason,
+                    ..
+                } if reason == SEAMLESS_APP_UNSUPPORTED_REASON
+            )),
+            "peer must receive a clear rejection reason: {messages:?}"
+        );
+        assert!(
+            !messages
+                .iter()
+                .any(|m| matches!(m, ControlMessage::ConfigureVideoTrack(_))),
+            "no track may be announced for a rejected application session: {messages:?}"
+        );
+        drop(media_tx);
+        media_thread.join().expect("fake media thread");
+        let recorded = media_log.lock();
+        assert!(
+            !recorded
+                .iter()
+                .any(|c| matches!(c, RecordedMediaCmd::Configure(_))),
+            "no track may be configured: {recorded:?}"
+        );
+        assert!(
+            !recorded.iter().any(|c| matches!(
+                c,
+                RecordedMediaCmd::SetStreaming { on: true, .. }
+                    | RecordedMediaCmd::AudioConfig { enabled: true }
+            )),
+            "no video or audio may start: {recorded:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn seamless_app_switch_stops_tracks_and_audio_until_explicit_desktop_switch() {
+        let session_id = 0x6002;
+        let (params, _) = test_params(session_id, "Secret99");
+        let info = f05_info();
+        let throttle = Arc::new(Mutex::new(AuthThrottle::new()));
+        let mut state = test_state(&info, direct_ip(31), throttle);
+        let (media_tx, media_log, media_thread) = spawn_fake_media_thread();
+        let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel();
+        let (retx_tx, _retx_rx) = mpsc::unbounded_channel();
+        let cache = Arc::new(Mutex::new(OutboundShardRetransmitCache::new(8)));
+        let now = Instant::now();
+
+        // Establish a full-desktop session with one active track and streaming enabled.
+        handle_event(
+            &params,
+            &params.settings,
+            &info,
+            &mut state,
+            f05_fixed_authenticate_event("desktop-client", session_id, f05_desktop_mode()),
+            &media_tx,
+            &ctl_tx,
+            &retx_tx,
+            &cache,
+            now,
+        )
+        .await
+        .expect("desktop auth accepted");
+        assert!(state.authenticated);
+        assert_eq!(state.tracks.values().copied().collect::<Vec<_>>(), vec![0]);
+        state.streaming = true;
+        let _: Vec<_> = std::iter::from_fn(|| ctl_rx.try_recv().ok()).collect();
+        media_log.lock().clear();
+
+        // Client enables audio while in desktop mode.
+        handle_event(
+            &params,
+            &params.settings,
+            &info,
+            &mut state,
+            InboundMediaEvent::Control(ControlMessage::AudioConfig {
+                enabled: true,
+                codec: AudioCodec::PcmI16Lossless,
+                sample_rate_hz: 48_000,
+                channels: 2,
+            }),
+            &media_tx,
+            &ctl_tx,
+            &retx_tx,
+            &cache,
+            now,
+        )
+        .await
+        .expect("audio config");
+        flush_fake_media(&media_tx).await;
+        media_log.lock().clear();
+
+        // Requesting application capture must be rejected, stop old tracks and mute audio.
+        handle_event(
+            &params,
+            &params.settings,
+            &info,
+            &mut state,
+            InboundMediaEvent::Control(ControlMessage::SwitchViewMode(f05_seamless_mode())),
+            &media_tx,
+            &ctl_tx,
+            &retx_tx,
+            &cache,
+            now,
+        )
+        .await
+        .expect("rejected mode switch keeps the session alive");
+        flush_fake_media(&media_tx).await;
+        assert!(state.authenticated);
+        assert!(
+            state.tracks.is_empty(),
+            "old desktop tracks must be stopped"
+        );
+        let messages: Vec<ControlMessage> = std::iter::from_fn(|| ctl_rx.try_recv().ok()).collect();
+        assert!(
+            messages
+                .iter()
+                .any(|m| matches!(m, ControlMessage::RemoveVideoTrack { track_id: 1 })),
+            "old track must be removed: {messages:?}"
+        );
+        assert!(
+            messages.iter().any(|m| matches!(
+                m,
+                ControlMessage::SeamlessEvent(SeamlessWindowEvent::AppLaunchFailed {
+                    app_id,
+                    reason,
+                }) if app_id == "notepad.exe" && reason == SEAMLESS_APP_UNSUPPORTED_REASON
+            )),
+            "peer must receive a clear rejection reason: {messages:?}"
+        );
+        assert!(
+            !messages
+                .iter()
+                .any(|m| matches!(m, ControlMessage::ConfigureVideoTrack(_))),
+            "no replacement track may be configured: {messages:?}"
+        );
+        {
+            let recorded = media_log.lock();
+            assert!(
+                recorded.contains(&RecordedMediaCmd::Close(0)),
+                "old track encoder must close: {recorded:?}"
+            );
+            assert!(
+                recorded
+                    .iter()
+                    .any(|c| matches!(c, RecordedMediaCmd::AudioConfig { enabled: false })),
+                "system audio must be disabled: {recorded:?}"
+            );
+            assert!(
+                recorded.iter().any(|c| matches!(
+                    c,
+                    RecordedMediaCmd::SetStreaming { on: true, tracks } if tracks.is_empty()
+                )),
+                "streaming must be left with no tracks: {recorded:?}"
+            );
+            assert!(
+                !recorded
+                    .iter()
+                    .any(|c| matches!(c, RecordedMediaCmd::Configure(_))),
+                "no desktop track may be configured for an application request: {recorded:?}"
+            );
+        }
+        media_log.lock().clear();
+
+        // Control traffic while rejected must not revive tracks or system audio.
+        handle_event(
+            &params,
+            &params.settings,
+            &info,
+            &mut state,
+            InboundMediaEvent::Control(ControlMessage::AudioConfig {
+                enabled: true,
+                codec: AudioCodec::PcmI16Lossless,
+                sample_rate_hz: 48_000,
+                channels: 2,
+            }),
+            &media_tx,
+            &ctl_tx,
+            &retx_tx,
+            &cache,
+            now,
+        )
+        .await
+        .expect("audio config while rejected");
+        handle_event(
+            &params,
+            &params.settings,
+            &info,
+            &mut state,
+            InboundMediaEvent::Control(ControlMessage::VideoFeedback(
+                VideoFeedback::ClientCodecCapabilities {
+                    supports_hevc_444_hw: false,
+                    supports_av1_444_hw: false,
+                    supports_dual_nv12_shader: false,
+                    supports_hdr10: false,
+                    max_refresh_hz: 160,
+                },
+            )),
+            &media_tx,
+            &ctl_tx,
+            &retx_tx,
+            &cache,
+            now,
+        )
+        .await
+        .expect("caps while rejected");
+        flush_fake_media(&media_tx).await;
+        assert!(state.tracks.is_empty());
+        {
+            let recorded = media_log.lock();
+            assert!(
+                !recorded
+                    .iter()
+                    .any(|c| matches!(c, RecordedMediaCmd::Configure(_))),
+                "no track may be recreated while rejected: {recorded:?}"
+            );
+            assert!(
+                !recorded.iter().any(|c| matches!(
+                    c,
+                    RecordedMediaCmd::SetStreaming { on: true, tracks } if !tracks.is_empty()
+                )),
+                "streaming must not restart with tracks while rejected: {recorded:?}"
+            );
+            assert!(
+                !recorded
+                    .iter()
+                    .any(|c| matches!(c, RecordedMediaCmd::AudioConfig { enabled: true })),
+                "audio must stay muted while rejected: {recorded:?}"
+            );
+        }
+        media_log.lock().clear();
+        let _: Vec<_> = std::iter::from_fn(|| ctl_rx.try_recv().ok()).collect();
+
+        // Only an explicit full-desktop selection restores desktop video and audio.
+        handle_event(
+            &params,
+            &params.settings,
+            &info,
+            &mut state,
+            InboundMediaEvent::Control(ControlMessage::SwitchViewMode(f05_desktop_mode())),
+            &media_tx,
+            &ctl_tx,
+            &retx_tx,
+            &cache,
+            now,
+        )
+        .await
+        .expect("explicit desktop switch");
+        flush_fake_media(&media_tx).await;
+        assert_eq!(state.tracks.len(), 1);
+        let messages: Vec<ControlMessage> = std::iter::from_fn(|| ctl_rx.try_recv().ok()).collect();
+        assert!(
+            messages
+                .iter()
+                .any(|m| matches!(m, ControlMessage::ConfigureVideoTrack(_))),
+            "desktop track must be announced again: {messages:?}"
+        );
+        {
+            let recorded = media_log.lock();
+            assert!(
+                recorded.contains(&RecordedMediaCmd::Configure(0)),
+                "desktop track must be configured again: {recorded:?}"
+            );
+            assert!(
+                recorded.iter().any(|c| matches!(
+                    c,
+                    RecordedMediaCmd::SetStreaming { on: true, tracks } if !tracks.is_empty()
+                )),
+                "desktop streaming must restart explicitly: {recorded:?}"
+            );
+            assert!(
+                recorded
+                    .iter()
+                    .any(|c| matches!(c, RecordedMediaCmd::AudioConfig { enabled: true })),
+                "audio preference must be restored on explicit desktop switch: {recorded:?}"
+            );
+        }
+        drop(media_tx);
+        media_thread.join().expect("fake media thread");
     }
 }

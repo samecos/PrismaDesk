@@ -2499,6 +2499,49 @@ pub mod windows_dxgi {
         }
     }
 
+    /// Maps a capture target to `(display_id, surface_id, is_desktop)` for DXGI Desktop
+    /// Duplication.
+    ///
+    /// Seamless window targets are refused until WGC window capture is implemented; falling back
+    /// to display `0` would stream the whole desktop under an application track.
+    fn resolve_capture_target(target: CaptureTarget) -> Result<(u32, u64, bool), CaptureError> {
+        match target {
+            CaptureTarget::DesktopDisplay { display_id } => {
+                Ok((display_id, display_id as u64, true))
+            }
+            CaptureTarget::SeamlessWindow { .. } => Err(CaptureError::Platform(
+                "WGC seamless window capture is not implemented".to_string(),
+            )),
+        }
+    }
+
+    #[cfg(test)]
+    mod f05_window_target_tests {
+        use super::resolve_capture_target;
+        use crate::capture_dxgi_wgc::{CaptureError, CaptureTarget};
+
+        #[test]
+        fn desktop_target_resolves_to_its_own_display() {
+            assert!(matches!(
+                resolve_capture_target(CaptureTarget::DesktopDisplay { display_id: 7 }),
+                Ok((7, 7, true))
+            ));
+        }
+
+        #[test]
+        fn seamless_window_target_is_refused_instead_of_falling_back_to_display_zero() {
+            let err = resolve_capture_target(CaptureTarget::SeamlessWindow {
+                hwnd: 0x1234,
+                borderless_win11: true,
+            })
+            .expect_err("window capture must fail until WGC is implemented");
+            assert!(
+                matches!(err, CaptureError::Platform(ref msg) if msg.contains("not implemented")),
+                "unexpected error: {err}"
+            );
+        }
+    }
+
     impl FrameCaptureBackend for DxgiWgcCaptureBackend {
         /// Enumerates displays and installs the resulting lookup tables; bound outputs whose
         /// identity changed are not pruned here (only `refresh_display_topology` does that).
@@ -2521,19 +2564,15 @@ pub mod windows_dxgi {
         /// 100 ms bind backoff, and treats `DXGI_ERROR_WAIT_TIMEOUT` as a static desktop (cursor
         /// keepalive only) and `DXGI_ERROR_ACCESS_LOST` as a dropped duplication to re-bind on the
         /// next call. A pointer-only image is skipped while keeping the paired `ReleaseFrame`.
-        /// Window targets currently use display 0 with the HWND as `surface_id`.
+        /// Window targets are refused until WGC window capture is implemented.
         fn capture_next_frame(
             &mut self,
             target: CaptureTarget,
             timeout_ms: u32,
         ) -> Result<Option<CapturedFrame>, CaptureError> {
-            // WGC window capture is not implemented: a window target falls back to the primary output.
-            let (display_id, surface_id, is_desktop) = match target {
-                CaptureTarget::DesktopDisplay { display_id } => {
-                    (display_id, display_id as u64, true)
-                }
-                CaptureTarget::SeamlessWindow { hwnd, .. } => (0, hwnd, false),
-            };
+            // WGC window capture is not implemented: refuse window targets instead of falling
+            // back to display 0, which would stream the whole desktop under an application track.
+            let (display_id, surface_id, is_desktop) = resolve_capture_target(target)?;
 
             let output_is_stale = self.outputs.get(&display_id).is_some_and(|output| {
                 self.display_identities.borrow().get(&display_id) != Some(&output.identity)
