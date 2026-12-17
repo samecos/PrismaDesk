@@ -568,6 +568,18 @@ fn resolve_record_pts(
     entry.capture_pts_us
 }
 
+/// Smallest `-probesize` FFmpeg accepts; smaller values are rejected with `ERANGE` before the
+/// input is opened, so tiny first chunks must be clamped instead of failing the spawn.
+const MIN_PROBE_SIZE: usize = 32;
+
+/// Returns the `-probesize` value for a first chunk of `first_len` bytes.
+///
+/// The limit stays at or below the bytes written by the duplicated probe write so stream probing
+/// finishes without waiting for more stdin, while never dropping below FFmpeg's option minimum.
+fn probe_size_for(first_len: usize) -> usize {
+    first_len.max(MIN_PROBE_SIZE)
+}
+
 /// One running ffmpeg process: raw bitstream on stdin, raw RGBA8 frames on stdout.
 struct Running {
     /// Running ffmpeg child process.
@@ -620,7 +632,7 @@ impl Running {
         // must stay below the bytes written by those copies (2 * first chunk length, plus the
         // SEI for H.264/HEVC). Using the undecorated first chunk length satisfies that bound and
         // lets probing finish from the duplicated write instead of stalling for another frame.
-        let probe_size = first_bytes.len().max(1);
+        let probe_size = probe_size_for(first_bytes.len());
         let filter = format!(
             "scale={}:{}:flags=lanczos+accurate_rnd+full_chroma_int+full_chroma_inp,format=rgba,showinfo",
             first.width, first.height
@@ -1487,6 +1499,14 @@ mod tests {
                 record(3, false, None, None),
             ]
         );
+    }
+
+    #[test]
+    fn probe_size_never_drops_below_the_ffmpeg_option_minimum() {
+        assert_eq!(probe_size_for(1), MIN_PROBE_SIZE);
+        assert_eq!(probe_size_for(31), MIN_PROBE_SIZE);
+        assert_eq!(probe_size_for(32), 32);
+        assert_eq!(probe_size_for(4096), 4096);
     }
 
     #[test]
