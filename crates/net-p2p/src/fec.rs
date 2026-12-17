@@ -109,6 +109,48 @@ pub struct EncodedVideoShard {
     pub payload: Bytes,
 }
 
+/// Compile-time GF(2^8) product table used by the packetizer's Cauchy parity rows.
+///
+/// Row `c` maps every input byte `b` to `c * b`, so each byte of the parity inner loop costs
+/// one table lookup instead of repeated zero checks and log/exp lookups.
+struct Gf256MulTable([[u8; 256]; 256]);
+
+impl Gf256MulTable {
+    /// Builds the product table with the same primitive polynomial `0x11d` as [`Gf256Tables`].
+    const fn build() -> Self {
+        let mut exp = [0u8; 512];
+        let mut log = [0u8; 256];
+        let mut x: u16 = 1;
+        let mut i = 0;
+        while i < 255 {
+            exp[i] = x as u8;
+            exp[i + 255] = x as u8;
+            log[x as usize] = i as u8;
+            x <<= 1;
+            if (x & 0x100) != 0 {
+                x ^= 0x11d;
+            }
+            i += 1;
+        }
+        let mut mul = [[0u8; 256]; 256];
+        let mut c = 1usize;
+        while c < 256 {
+            let mut b = 0usize;
+            while b < 256 {
+                if b != 0 {
+                    mul[c][b] = exp[log[c] as usize + log[b] as usize];
+                }
+                b += 1;
+            }
+            c += 1;
+        }
+        Self(mul)
+    }
+}
+
+/// Shared compile-time GF(2^8) product table used for FEC parity generation.
+static GF256_MUL: Gf256MulTable = Gf256MulTable::build();
+
 /// Splits an encoded GPU bitstream frame (e.g., HEVC 4:4:4 / AV1 4:4:4 / Lossless slice) into MTU-safe shards
 /// and generates systematic GF(2^8) Cauchy FEC parity shards so burst packet loss recovers with 0 RTT stall.
 ///
@@ -227,7 +269,8 @@ impl FecVideoPacketizer {
             base_flags |= VideoShardHeader::FLAG_INTRA_REFRESH;
         }
 
-        let mut out = Vec::with_capacity(frame_data_shards + block_count * 8);
+        let mut out =
+            Vec::with_capacity(frame_data_shards + block_count * MAX_FEC_BLOCK_PARITY_SHARDS);
 
         for block in 0..block_count {
             let first = block * block_data;
@@ -239,7 +282,7 @@ impl FecVideoPacketizer {
                     .clamp(1, MAX_FEC_BLOCK_PARITY_SHARDS)
             };
 
-            let mut padded_data: Vec<Vec<u8>> = Vec::with_capacity(data_shards);
+            let data_start = out.len();
             for local in 0..data_shards {
                 let idx = first + local;
                 let start = idx * shard_size;
@@ -250,9 +293,15 @@ impl FecVideoPacketizer {
                     &[][..]
                 };
 
-                let mut padded = vec![0u8; shard_size];
-                padded[..slice.len()].copy_from_slice(slice);
-                padded_data.push(padded.clone());
+                // Full shards copy straight into their payload; only a short trailing shard
+                // needs zero padding to the uniform shard size.
+                let payload = if slice.len() == shard_size {
+                    Bytes::copy_from_slice(slice)
+                } else {
+                    let mut padded = vec![0u8; shard_size];
+                    padded[..slice.len()].copy_from_slice(slice);
+                    Bytes::from(padded)
+                };
 
                 let mut flags = base_flags;
                 // Only the final data shard of the whole frame carries the end-of-frame marker.
@@ -277,7 +326,7 @@ impl FecVideoPacketizer {
                         format_tag,
                         capture_pts_us,
                     },
-                    payload: Bytes::from(padded),
+                    payload,
                 });
             }
 
@@ -285,10 +334,13 @@ impl FecVideoPacketizer {
             // Parity shard p is the XOR sum over data shards d of cauchy_coeff(p, d) * data[d].
             for p_idx in 0..parity_shards {
                 let mut parity_buf = vec![0u8; shard_size];
-                for (d_idx, d_buf) in padded_data.iter().enumerate() {
+                for (d_idx, data_shard) in
+                    out[data_start..data_start + data_shards].iter().enumerate()
+                {
                     let coeff = cauchy_coeff(p_idx, d_idx, data_shards);
-                    for (dst_b, &src_b) in parity_buf.iter_mut().zip(d_buf.iter()) {
-                        *dst_b ^= GF256.mul(coeff, src_b);
+                    let mul_row = &GF256_MUL.0[coeff as usize];
+                    for (dst_b, &src_b) in parity_buf.iter_mut().zip(data_shard.payload.iter()) {
+                        *dst_b ^= mul_row[src_b as usize];
                     }
                 }
                 // Parity shards sit after all frame data indices with a fixed per-block stride.
