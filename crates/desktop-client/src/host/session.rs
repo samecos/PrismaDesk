@@ -1510,11 +1510,27 @@ async fn sync_tracks(
             display_id,
             codec = ?profile.codec,
             chroma = ?profile.chroma,
+            requested_quality = ?settings.quality,
+            actual_quality = ?profile.quality_mode,
             width = profile.width,
             height = profile.height,
             fps = profile.target_fps,
             "video track configured"
         );
+        if settings.quality == EncodeQualityMode::HardwareLossless
+            && profile.quality_mode != settings.quality
+        {
+            warn!(
+                track_id,
+                display_id,
+                requested_quality = ?settings.quality,
+                actual_quality = ?profile.quality_mode,
+                codec = ?profile.codec,
+                chroma = ?profile.chroma,
+                reason = "negotiated codec/chroma cannot provide HEVC 4:4:4 const-QP-0 lossless",
+                "video quality request degraded"
+            );
+        }
         let _ = ctl_tx.send(ControlMessage::ConfigureVideoTrack(VideoTrackConfig {
             track_id,
             target_id: display_id as u64,
