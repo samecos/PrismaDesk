@@ -47,7 +47,6 @@ use prismadesk_proto::{
     DEFAULT_STUN_SECONDARY_PORT, DeviceRole, DisplayMappingReport, DisplayMappingStatus,
     EncodeQualityMode, SeamlessClientCommand, SeamlessWindowEvent, SessionViewMode,
     SignalingMessage, VideoFeedback, VideoTrackConfig, VirtualDisplayCommand,
-    encode_privacy_curtain_coverage,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -1068,6 +1067,32 @@ impl HostSessionEngine {
         !self.tracks.is_empty() && self.tracks.values().all(|t| t.encoder.is_hardware())
     }
 
+    /// Runs on the control loop, independent of streaming. Do not reconfigure tracks when
+    /// only the privacy flag changes. A command already queued its topology before this call.
+    fn poll_privacy_updates(&mut self, now: Instant) -> Vec<ControlMessage> {
+        if !self.is_authenticated() {
+            return Vec::new();
+        }
+        let blank = self.virtual_display.topology().privacy_blank_screen;
+        let Some((active, curtain_monitors, physical_input_blocked, local_speakers_muted)) =
+            self.virtual_display.poll_privacy_report(now)
+        else {
+            return Vec::new();
+        };
+        let topology = self.virtual_display.topology();
+        let mut updates = Vec::new();
+        if blank != topology.privacy_blank_screen {
+            updates.push(ControlMessage::DisplayTopologyChanged(topology.clone()));
+        }
+        updates.push(ControlMessage::PrivacyModeStatus {
+            active,
+            curtain_monitors,
+            physical_input_blocked,
+            local_speakers_muted,
+        });
+        updates
+    }
+
     /// Returns the virtual-display controller that owns topology and IDD state.
     pub fn virtual_display(&self) -> &VirtualDisplayController {
         &self.virtual_display
@@ -1570,19 +1595,11 @@ impl HostSessionEngine {
                     ));
                 }
                 if is_privacy_cmd {
-                    let st = self.virtual_display.privacy_status();
-                    let physical_monitors = self.virtual_display.privacy_physical_monitor_count();
-                    actions.push(SessionOutboundAction::Control(
-                        ControlMessage::PrivacyModeStatus {
-                            active: st.active,
-                            curtain_monitors: encode_privacy_curtain_coverage(
-                                st.curtain_monitors,
-                                physical_monitors,
-                            ),
-                            physical_input_blocked: st.physical_input_blocked,
-                            local_speakers_muted: st.local_speakers_muted,
-                        },
-                    ));
+                    actions.extend(
+                        self.poll_privacy_updates(Instant::now())
+                            .into_iter()
+                            .map(SessionOutboundAction::Control),
+                    );
                 }
                 actions.extend(self.ensure_tracks());
             }
@@ -2605,6 +2622,7 @@ async fn run_peer_session(
     // dropped (hiding the banner entry) when the session loop ends or this future is dropped.
     let mut banner_guard: Option<ControlBannerGuard> = None;
     let control_result: Result<(), HostError> = async {
+        let mut next_privacy_poll = Instant::now();
         loop {
             if preempted.load(std::sync::atomic::Ordering::Acquire) {
                 info!(
@@ -2614,8 +2632,15 @@ async fn run_peer_session(
                 break;
             }
             let silence_left = liveness.silence_remaining(Instant::now());
-            // Poll the preempt flag at least every 500ms so a newer session takes over promptly.
-            let wait = silence_left.min(Duration::from_millis(500));
+            let now = Instant::now();
+            if now >= next_privacy_poll {
+                next_privacy_poll = now + Duration::from_millis(200);
+                for update in engine.lock().poll_privacy_updates(now) {
+                    let _ = control_tx.send(EgressItem::Control(update));
+                }
+            }
+            // Bound privacy and preemption latency even on a quiet control channel.
+            let wait = silence_left.min(next_privacy_poll.saturating_duration_since(now));
             match tokio::time::timeout(wait, transport.recv_event()).await {
                 Ok(Ok(InboundMediaEvent::Control(ctrl_msg))) => {
                     liveness.on_inbound(Instant::now());
@@ -2755,6 +2780,62 @@ mod tests {
     use std::net::Ipv4Addr;
 
     use prismadesk_proto::{AudioCodec, SessionViewMode, TransportTier, WindowBounds};
+
+    #[test]
+    fn privacy_session_reports_emergency_unlock_without_another_request() {
+        let mut engine = local_auth_engine("", 101);
+        assert!(engine.virtual_display.is_dry_run());
+        assert!(engine.poll_privacy_updates(Instant::now()).is_empty());
+        engine
+            .handle_control_message(auth_message("operator", [0; 32]))
+            .unwrap();
+        let ordinary = engine
+            .handle_control_message(ControlMessage::VirtualDisplay(
+                VirtualDisplayCommand::MatchClientDisplays {
+                    specs: Vec::new(),
+                    restore_on_disconnect: false,
+                },
+            ))
+            .unwrap();
+        assert!(!ordinary.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::Control(ControlMessage::PrivacyModeStatus { .. })
+        )));
+        let enabled = engine
+            .handle_control_message(ControlMessage::VirtualDisplay(
+                VirtualDisplayCommand::SetPrivacyMode {
+                    blank_physical_monitors: true,
+                    block_physical_input: true,
+                    mute_local_speakers: false,
+                },
+            ))
+            .unwrap();
+        assert!(enabled.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::Control(ControlMessage::PrivacyModeStatus { active: true, .. })
+        )));
+        let now = Instant::now();
+        assert!(engine.poll_privacy_updates(now).is_empty());
+        assert_eq!(
+            engine
+                .poll_privacy_updates(now + Duration::from_secs(1))
+                .len(),
+            1
+        );
+        // Simulate a local worker reset without issuing a virtual display command.
+        engine.virtual_display.privacy_curtain_mut().disable_all();
+        let updates = engine.poll_privacy_updates(now + Duration::from_millis(1100));
+        assert!(matches!(updates.as_slice(), [
+            ControlMessage::DisplayTopologyChanged(topology),
+            ControlMessage::PrivacyModeStatus {
+                active: false, curtain_monitors, physical_input_blocked: false,
+                local_speakers_muted: false,
+            },
+        ] if !topology.privacy_blank_screen
+            && prismadesk_proto::decode_privacy_curtain_coverage(*curtain_monitors).verified
+            && prismadesk_proto::decode_privacy_curtain_coverage(*curtain_monitors).curtain_monitors == 0));
+        assert!(!engine.virtual_display.topology().privacy_blank_screen);
+    }
 
     #[test]
     fn empty_access_password_is_treated_as_passwordless_open_host() {

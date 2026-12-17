@@ -18,6 +18,7 @@
 //! `PRIVACY_BLANK_ACTIVE` is process-wide so a backend created while privacy blanking is active
 //! neither wakes the physical displays nor clears the privacy flag.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
 use std::io::{Read, Write};
@@ -46,7 +47,6 @@ use prismadesk_proto::{
     AudioCodec, AudioPacket, ChromaFormat, ClipboardFormatKind, ClipboardPayload, ColorBitDepth,
     CursorFastUpdate, DisplayDescriptor, DisplayMappingReport, DisplayTopology, EncodeQualityMode,
     HostPowerCommand, InputEvent, VideoCodec, VirtualDisplayCommand,
-    encode_privacy_curtain_coverage,
 };
 use tracing::{info, warn};
 use windows::Win32::Foundation::{LPARAM, RECT};
@@ -110,7 +110,7 @@ pub struct WinBackend {
     /// Current display topology; replaced by `apply_virtual_display`.
     topology: DisplayTopology,
     /// Owns IDD virtual displays, privacy blanking and display-mapping reconciliation.
-    virtual_display: VirtualDisplayController,
+    virtual_display: RefCell<VirtualDisplayController>,
     /// Software encoder selected at construction for the GDI capture path.
     software: SoftwareEncoder,
     /// Encoders by `display_id`, created by `configure_track` and dropped by `close_track`.
@@ -189,7 +189,7 @@ impl WinBackend {
                 gpu,
                 d3d11_device: device,
                 topology,
-                virtual_display,
+                virtual_display: RefCell::new(virtual_display),
                 software: SoftwareEncoder::Mf,
                 tracks: BTreeMap::new(),
                 latest_cursor: BTreeMap::new(),
@@ -240,7 +240,7 @@ impl WinBackend {
             },
             d3d11_device: ptr::null_mut(),
             topology,
-            virtual_display,
+            virtual_display: RefCell::new(virtual_display),
             software,
             tracks: BTreeMap::new(),
             latest_cursor: BTreeMap::new(),
@@ -432,7 +432,7 @@ impl HostBackend for WinBackend {
 
     /// Returns a clone of the current display topology.
     fn topology(&self) -> DisplayTopology {
-        self.topology.clone()
+        self.virtual_display.borrow().topology().clone()
     }
 
     /// Creates or reconfigures the encoder for `display_id`.
@@ -746,8 +746,8 @@ impl HostBackend for WinBackend {
         cmd: VirtualDisplayCommand,
     ) -> Result<DisplayTopology, String> {
         let is_reconcile = matches!(&cmd, VirtualDisplayCommand::ReconcileClientDisplays { .. });
-        let mut topo = self
-            .virtual_display
+        let virtual_display = self.virtual_display.get_mut();
+        let mut topo = virtual_display
             .apply_command(cmd)
             .map_err(|e| e.to_string())?;
         PRIVACY_BLANK_ACTIVE.store(topo.privacy_blank_screen, Ordering::Release);
@@ -756,7 +756,7 @@ impl HostBackend for WinBackend {
             && !self._dry_run
             && let Capture::Dxgi(ref mut dxgi) = self.capture
         {
-            let identities = self.virtual_display.idd_os_identity_snapshot();
+            let identities = virtual_display.idd_os_identity_snapshot();
             let mut refreshed = None;
             let mut last_error = String::new();
             for attempt in 0..10 {
@@ -774,7 +774,7 @@ impl HostBackend for WinBackend {
                 }
             }
             let Some(mut actual) = refreshed else {
-                let _ = self.virtual_display.take_display_mapping_report();
+                let _ = virtual_display.take_display_mapping_report();
                 return Err(format!(
                     "OS display topology did not stabilize after IDD changes: {last_error}"
                 ));
@@ -787,9 +787,8 @@ impl HostBackend for WinBackend {
                     display.is_seamless_sandbox = true;
                 }
             }
-            self.virtual_display
-                .revalidate_pending_display_mapping(&actual);
-            self.virtual_display.commit_display_topology(actual.clone());
+            virtual_display.revalidate_pending_display_mapping(&actual);
+            virtual_display.commit_display_topology(actual.clone());
             topo = actual;
         }
 
@@ -803,6 +802,7 @@ impl HostBackend for WinBackend {
                 }
             }
             topo.displays = merged;
+            virtual_display.commit_display_topology(topo.clone());
         }
         self.topology = topo.clone();
         self.input.mapper_mut().update_from_topology(&self.topology);
@@ -811,19 +811,16 @@ impl HostBackend for WinBackend {
 
     /// Takes the report produced by the newest full-topology reconciliation, if any.
     fn take_display_mapping_report(&mut self) -> Option<DisplayMappingReport> {
-        self.virtual_display.take_display_mapping_report()
+        self.virtual_display.get_mut().take_display_mapping_report()
     }
 
-    /// Reports verified privacy components instead of inferring them from the topology flag.
+    /// The media thread is the sole owner. Both immediate and asynchronous observations use
+    /// the same controller snapshot for the wire status, cached topology and wake guard.
     fn privacy_mode_status(&self) -> Option<(bool, u32, bool, bool)> {
-        let status = self.virtual_display.privacy_status();
-        let physical_monitors = self.virtual_display.privacy_physical_monitor_count();
-        Some((
-            status.active,
-            encode_privacy_curtain_coverage(status.curtain_monitors, physical_monitors),
-            status.physical_input_blocked,
-            status.local_speakers_muted,
-        ))
+        let mut displays = self.virtual_display.borrow_mut();
+        let report = displays.poll_privacy_report(Instant::now())?;
+        PRIVACY_BLANK_ACTIVE.store(displays.topology().privacy_blank_screen, Ordering::Release);
+        Some(report)
     }
 
     /// Writes `payload` to the local host clipboard.

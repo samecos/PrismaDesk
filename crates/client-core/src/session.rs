@@ -52,7 +52,7 @@
 //! and in the host crates.
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use parking_lot::{Mutex, RwLock};
@@ -518,6 +518,9 @@ pub enum UiEvent {
     },
     /// Host privacy-mode status changed.
     PrivacyModeChanged {
+        /// Local monotonic receive time, never serialized onto the wire or FFI event stream.
+        #[serde(skip)]
+        received_at: Option<Instant>,
         /// Whether privacy mode is active on the host.
         active: bool,
         /// Number of monitors covered by the privacy curtain.
@@ -760,6 +763,8 @@ struct PendingClipboardPull {
 enum OutboundSessionCmd {
     /// Control-channel message to send to the host.
     Control(ControlMessage),
+    /// The desktop needs a local send boundary, not a request identifier on the wire.
+    TrackedVirtualDisplay(VirtualDisplayCommand, Arc<OnceLock<Instant>>),
     /// Audio packet to send on the reverse (Client -> Host) audio path.
     Audio(AudioPacket),
 }
@@ -1663,6 +1668,15 @@ impl ClientSession {
                             warn!("outbound control send error: {err}");
                         }
                     }
+                    Some(OutboundSessionCmd::TrackedVirtualDisplay(cmd, sent_at)) => {
+                        let msg = ControlMessage::VirtualDisplay(cmd);
+                        match tx_transport.send_control(&msg).await {
+                            Ok(()) => {
+                                let _ = sent_at.set(Instant::now());
+                            }
+                            Err(err) => warn!("outbound virtual display send error: {err}"),
+                        }
+                    }
                     Some(OutboundSessionCmd::Audio(pkt)) => {
                         if let Err(err) = tx_transport.send_audio(&pkt).await {
                             warn!("outbound reverse audio send error: {err}");
@@ -2035,14 +2049,16 @@ impl ClientSession {
                 physical_input_blocked,
                 local_speakers_muted,
             } => {
+                let received_at = Instant::now();
                 let coverage = decode_privacy_curtain_coverage(curtain_monitors);
                 if let Some(ref mut topo) = *topology.write() {
+                    // The curtain flag is independent of hooks, mute and overall success.
                     topo.privacy_blank_screen = coverage.verified
-                        && active
                         && coverage.physical_monitors > 0
                         && coverage.curtain_monitors == coverage.physical_monitors;
                 }
                 callbacks.emit_ui(UiEvent::PrivacyModeChanged {
+                    received_at: Some(received_at),
                     active,
                     curtain_monitors: coverage.curtain_monitors,
                     physical_input_blocked,
@@ -2265,6 +2281,25 @@ impl ClientSession {
         self.send_control(ControlMessage::InputBatch(events))
     }
 
+    /// Queues a virtual-display command and records when the transport actually sent it.
+    /// A failed or still queued send has no timestamp and cannot confirm a privacy request.
+    pub fn send_virtual_display_tracked(
+        &self,
+        cmd: VirtualDisplayCommand,
+    ) -> Result<Arc<OnceLock<Instant>>, ClientError> {
+        if !self.running.load(Ordering::Relaxed) {
+            return Err(ClientError::Disconnected);
+        }
+        let sent_at = Arc::new(OnceLock::new());
+        self.tx_cmd
+            .send(OutboundSessionCmd::TrackedVirtualDisplay(
+                cmd,
+                Arc::clone(&sent_at),
+            ))
+            .map_err(|_| ClientError::Disconnected)?;
+        Ok(sent_at)
+    }
+
     /// Queues a `VirtualDisplayCommand` for the host.
     pub fn send_virtual_display(&self, cmd: VirtualDisplayCommand) -> Result<(), ClientError> {
         self.send_control(ControlMessage::VirtualDisplay(cmd))
@@ -2465,6 +2500,64 @@ impl Drop for ClientSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn privacy_status_caches_only_verified_full_curtain_coverage() {
+        use prismadesk_proto::encode_privacy_curtain_coverage;
+
+        let topology = Arc::new(RwLock::new(Some(DisplayTopology {
+            displays: Vec::new(),
+            privacy_blank_screen: false,
+        })));
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&events);
+        let callbacks = SessionCallbacks {
+            on_ui_event: Some(Arc::new(move |ev| sink.lock().push(ev))),
+            ..SessionCallbacks::default()
+        };
+        for (wire, active, blank, detailed) in [
+            (encode_privacy_curtain_coverage(2, 2), false, true, true), // Hook failure.
+            (encode_privacy_curtain_coverage(1, 2), true, false, true),
+            (encode_privacy_curtain_coverage(0, 0), true, false, true),
+            (encode_privacy_curtain_coverage(2, 2), true, true, true),
+            (2, true, false, false),  // Legacy host.
+            (0, false, false, false), // Unconfirmed worker.
+        ] {
+            ClientSession::handle_inbound_control(
+                ControlMessage::PrivacyModeStatus {
+                    active,
+                    curtain_monitors: wire,
+                    physical_input_blocked: false,
+                    local_speakers_muted: false,
+                },
+                &Arc::new(Mutex::new(MultiTrackVideoDemuxer::new())),
+                &Arc::default(),
+                &Arc::default(),
+                &topology,
+                &Arc::default(),
+                &Arc::new(RwLock::new(ClipboardPolicy::Disabled)),
+                &Arc::default(),
+                &Arc::default(),
+                &Arc::default(),
+                &Arc::default(),
+                &callbacks,
+                &Arc::new(Mutex::new(IdleWatch::new(Instant::now()))),
+            );
+            assert_eq!(
+                topology.read().as_ref().unwrap().privacy_blank_screen,
+                blank
+            );
+            let event = events.lock().pop().unwrap();
+            assert!(matches!(event, UiEvent::PrivacyModeChanged {
+                received_at: Some(_), detailed: verified, ..
+            } if verified == detailed));
+            assert!(
+                !serde_json::to_string(&event)
+                    .unwrap()
+                    .contains("received_at")
+            );
+        }
+    }
 
     #[test]
     fn idle_watch_requires_connection_and_activity_prevents_timeout() {

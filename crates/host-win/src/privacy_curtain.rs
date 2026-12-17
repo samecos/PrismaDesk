@@ -65,9 +65,24 @@ impl PrivacyModeConfig {
     }
 }
 
+/// Distinguishes a measured result (including partial success) from a definite failure
+/// before any effects were installed, and from an unavailable or stale observation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PrivacyEvidence {
+    /// A live worker observation or a deterministic dry run.
+    #[default]
+    Observed,
+    /// The worker could not start; no effects were installed.
+    Failed,
+    /// No timely evidence. Never encode component counts as verified.
+    Unconfirmed,
+}
+
 /// Live applied Privacy Mode status reported back to the client via `ControlMessage::PrivacyModeStatus`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct PrivacyModeAppliedStatus {
+    /// Whether the component readings can be used as evidence.
+    pub evidence: PrivacyEvidence,
     /// True only when every feature in the latest request was actually applied.
     pub active: bool,
     /// Number of live curtain windows currently covering monitors.
@@ -78,13 +93,24 @@ pub struct PrivacyModeAppliedStatus {
     pub local_speakers_muted: bool,
 }
 
+impl PrivacyModeAppliedStatus {
+    #[cfg(any(windows, test))]
+    fn unconfirmed() -> Self {
+        Self {
+            evidence: PrivacyEvidence::Unconfirmed,
+            ..Self::default()
+        }
+    }
+}
+
 /// Returns whether the latest privacy request is completely applied, not merely partially active.
 pub fn privacy_mode_request_fully_applied(
     config: PrivacyModeConfig,
     physical_monitors: u32,
     status: PrivacyModeAppliedStatus,
 ) -> bool {
-    config.any_enabled()
+    status.evidence == PrivacyEvidence::Observed
+        && config.any_enabled()
         && (!config.blank_physical_monitors
             || (physical_monitors > 0 && status.curtain_monitors == physical_monitors))
         && (!config.block_physical_input || status.physical_input_blocked)
@@ -227,74 +253,71 @@ impl PrivacyCurtainController {
         self.dry_run
     }
 
-    /// Returns the most recently requested privacy configuration.
+    /// Includes the worker's local emergency reset when merging a legacy blank-only command.
     pub fn config(&self) -> PrivacyModeConfig {
+        #[cfg(windows)]
+        if let Some(worker) = &self.worker {
+            return worker.config();
+        }
         self.current_config
     }
 
-    /// Returns the live worker status when available, otherwise the last applied status.
-    ///
-    /// In `dry_run` mode, or when the worker does not answer a status query within its timeout,
-    /// this falls back to `last_status`.
+    /// Reads a fresh worker sample without blocking the media loop. Never reuse an old success
+    /// when an active worker has stopped responding.
     pub fn status(&self) -> PrivacyModeAppliedStatus {
         #[cfg(windows)]
-        if !self.dry_run
-            && let Some(worker) = self.worker.as_ref()
-            && let Some(live) = worker.query_status()
-        {
-            return live;
+        if let Some(worker) = &self.worker {
+            return worker.query_status();
         }
         self.last_status
     }
 
-    /// Applies `config` on the dedicated Win32 GUI/hook thread (or simulates in `dry_run` mode)
-    /// and returns the verified applied status.
-    ///
-    /// In `dry_run` mode every requested flag is reported as applied. On Windows, disabling every
-    /// feature shuts the worker thread down and returns the default status; otherwise the worker is
-    /// spawned on first use. If spawning fails the error is logged and the default status returned.
-    /// The worker call blocks for up to the worker's apply timeout (3 seconds).
+    /// Applies the configuration, keeping a timeout distinct from a confirmed all-off result.
     pub fn apply(&mut self, config: PrivacyModeConfig) -> PrivacyModeAppliedStatus {
         self.current_config = config;
         if self.dry_run {
-            let status = PrivacyModeAppliedStatus {
+            self.last_status = PrivacyModeAppliedStatus {
+                evidence: PrivacyEvidence::Observed,
                 active: config.any_enabled(),
                 curtain_monitors: u32::from(config.blank_physical_monitors),
                 physical_input_blocked: config.block_physical_input,
                 local_speakers_muted: config.mute_local_speakers,
             };
-            self.last_status = status;
-            return status;
+            return self.last_status;
         }
 
         #[cfg(windows)]
         {
             if !config.any_enabled() {
-                if let Some(mut worker) = self.worker.take() {
-                    worker.shutdown();
-                }
-                self.last_status = PrivacyModeAppliedStatus::default();
+                let confirmed = self
+                    .worker
+                    .take()
+                    .is_none_or(|mut worker| worker.shutdown());
+                self.last_status = if confirmed {
+                    PrivacyModeAppliedStatus::default()
+                } else {
+                    PrivacyModeAppliedStatus::unconfirmed()
+                };
                 return self.last_status;
             }
 
             if self.worker.is_none() {
                 match win32_impl::CurtainWorkerHandle::spawn() {
                     Ok(handle) => self.worker = Some(handle),
-                    Err(err) => {
+                    Err((evidence, err)) => {
                         tracing::error!("failed to spawn Win32 privacy curtain thread: {err}");
-                        self.last_status = PrivacyModeAppliedStatus::default();
+                        self.last_status = PrivacyModeAppliedStatus {
+                            evidence,
+                            ..PrivacyModeAppliedStatus::default()
+                        };
                         return self.last_status;
                     }
                 }
             }
-
             if let Some(worker) = self.worker.as_ref() {
-                let status = worker.apply(config);
-                self.last_status = status;
-                return status;
+                self.last_status = worker.apply(config);
             }
         }
-
         self.last_status
     }
 
@@ -373,7 +396,7 @@ mod win32_impl {
     use windows::core::PCWSTR;
 
     use super::{
-        FailsafeChordDetector, PrivacyModeAppliedStatus, PrivacyModeConfig,
+        FailsafeChordDetector, PrivacyEvidence, PrivacyModeAppliedStatus, PrivacyModeConfig,
         WDA_EXCLUDEFROMCAPTURE_VALUE, should_block_host_ll_input,
     };
 
@@ -416,16 +439,47 @@ mod win32_impl {
             /// Reply channel that receives the live curtain list.
             reply: mpsc::SyncSender<Vec<(isize, u32)>>,
         },
-        /// Asks for the worker's current applied status.
-        QueryStatus {
-            /// Reply channel that receives the current status.
-            reply: mpsc::SyncSender<PrivacyModeAppliedStatus>,
-        },
         /// Tears down all state, exits the message loop, and acknowledges shutdown.
         Shutdown {
             /// Reply channel signaled after teardown.
             reply: mpsc::SyncSender<()>,
         },
+    }
+
+    /// The worker publishes its own samples, including changes with no waiting caller.
+    #[derive(Clone, Copy)]
+    struct WorkerSample {
+        config: PrivacyModeConfig,
+        status: PrivacyModeAppliedStatus,
+        observed_at: Instant,
+    }
+
+    impl WorkerSample {
+        fn fresh_status(&self, now: Instant) -> PrivacyModeAppliedStatus {
+            if now.saturating_duration_since(self.observed_at) >= Duration::from_millis(500) {
+                PrivacyModeAppliedStatus::unconfirmed()
+            } else {
+                self.status
+            }
+        }
+    }
+
+    #[test]
+    fn privacy_stalled_worker_cannot_renew_a_verified_success() {
+        let observed_at = Instant::now();
+        let sample = WorkerSample {
+            config: PrivacyModeConfig::default(),
+            status: PrivacyModeAppliedStatus {
+                active: true,
+                curtain_monitors: 2,
+                physical_input_blocked: true,
+                ..PrivacyModeAppliedStatus::default()
+            },
+            observed_at,
+        };
+        assert!(sample.fresh_status(observed_at).active);
+        let stale = sample.fresh_status(observed_at + Duration::from_millis(500));
+        assert_eq!(stale, PrivacyModeAppliedStatus::unconfirmed());
     }
 
     /// Handle to the dedicated Win32 privacy worker thread and its command queue.
@@ -434,6 +488,7 @@ mod win32_impl {
         thread_id: u32,
         /// Commands drained by the worker before it blocks in `GetMessageW`.
         queue: Arc<Mutex<VecDeque<WorkerCmd>>>,
+        sample: Arc<Mutex<Option<WorkerSample>>>,
         /// Join handle for the worker thread while it is running.
         join: Option<JoinHandle<()>>,
     }
@@ -444,25 +499,28 @@ mod win32_impl {
         ///
         /// Returns an error string if the OS thread cannot be spawned, the worker fails
         /// initialization, or the startup reply times out.
-        pub fn spawn() -> Result<Self, String> {
+        pub fn spawn() -> Result<Self, (PrivacyEvidence, String)> {
             let queue = Arc::new(Mutex::new(VecDeque::<WorkerCmd>::new()));
             let queue_bg = Arc::clone(&queue);
-            let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<u32, String>>(1);
-
+            let sample = Arc::new(Mutex::new(None));
+            let worker_sample = Arc::clone(&sample);
+            let (ready_tx, ready_rx) = mpsc::sync_channel(0);
             let join = std::thread::Builder::new()
                 .name("prisma-privacy-curtain".into())
-                .spawn(move || {
-                    worker_thread_main(queue_bg, ready_tx);
-                })
-                .map_err(|e| format!("spawn thread: {e}"))?;
+                .spawn(move || worker_thread_main(queue_bg, worker_sample, ready_tx))
+                .map_err(|e| (PrivacyEvidence::Failed, format!("spawn thread: {e}")))?;
 
-            let thread_id = ready_rx
-                .recv_timeout(Duration::from_secs(3))
-                .map_err(|e| format!("privacy thread startup timeout: {e}"))??;
+            let thread_id = ready_rx.recv_timeout(Duration::from_secs(3)).map_err(|e| {
+                (
+                    PrivacyEvidence::Unconfirmed,
+                    format!("privacy thread startup: {e}"),
+                )
+            })?;
 
             Ok(Self {
                 thread_id,
                 queue,
+                sample,
                 join: Some(join),
             })
         }
@@ -479,7 +537,7 @@ mod win32_impl {
 
         /// Enqueues `config` and waits up to 3 seconds for the applied status.
         ///
-        /// Returns the default (inactive) status if the worker does not reply in time.
+        /// A late apply can still take effect, so the timeout is not a negative result.
         pub fn apply(&self, config: PrivacyModeConfig) -> PrivacyModeAppliedStatus {
             let (tx, rx) = mpsc::sync_channel(1);
             self.queue.lock().push_back(WorkerCmd::Apply {
@@ -487,7 +545,8 @@ mod win32_impl {
                 reply: tx,
             });
             self.wake();
-            rx.recv_timeout(Duration::from_secs(3)).unwrap_or_default()
+            rx.recv_timeout(Duration::from_secs(3))
+                .unwrap_or_else(|_| PrivacyModeAppliedStatus::unconfirmed())
         }
 
         /// Queries the worker for live curtain windows and their display affinity, waiting up to
@@ -501,15 +560,22 @@ mod win32_impl {
             rx.recv_timeout(Duration::from_secs(2)).unwrap_or_default()
         }
 
-        /// Queries the worker for its current status, waiting up to 500 ms; returns `None` on
-        /// timeout.
-        pub fn query_status(&self) -> Option<PrivacyModeAppliedStatus> {
-            let (tx, rx) = mpsc::sync_channel(1);
-            self.queue
-                .lock()
-                .push_back(WorkerCmd::QueryStatus { reply: tx });
+        /// Request the next sample without blocking capture or piling up reply channels.
+        pub fn query_status(&self) -> PrivacyModeAppliedStatus {
             self.wake();
-            rx.recv_timeout(Duration::from_millis(500)).ok()
+            self.sample
+                .lock()
+                .as_ref()
+                .map(|sample| sample.fresh_status(Instant::now()))
+                .unwrap_or_else(PrivacyModeAppliedStatus::unconfirmed)
+        }
+
+        pub fn config(&self) -> PrivacyModeConfig {
+            self.sample
+                .lock()
+                .as_ref()
+                .map(|s| s.config)
+                .unwrap_or_default()
         }
 
         /// Disables input blocking immediately, asks the worker to tear down, waits up to 2
@@ -517,7 +583,7 @@ mod win32_impl {
         ///
         /// The join itself has no timeout and blocks until the worker exits. Safe to call more
         /// than once; the join handle is taken on the first call.
-        pub fn shutdown(&mut self) {
+        pub fn shutdown(&mut self) -> bool {
             // Immediately clear atomic hook block before even waiting for thread wakeup!
             LL_BLOCK_ENABLED.store(false, Ordering::SeqCst);
             let (tx, rx) = mpsc::sync_channel(1);
@@ -525,10 +591,9 @@ mod win32_impl {
                 .lock()
                 .push_back(WorkerCmd::Shutdown { reply: tx });
             self.wake();
-            let _ = rx.recv_timeout(Duration::from_secs(2));
-            if let Some(join) = self.join.take() {
-                let _ = join.join();
-            }
+            let acknowledged = rx.recv_timeout(Duration::from_secs(2)).is_ok();
+            let joined = self.join.take().is_none_or(|join| join.join().is_ok());
+            acknowledged && joined
         }
     }
 
@@ -716,6 +781,7 @@ mod win32_impl {
                 && self.mouse_hook.is_some()
                 && LL_BLOCK_ENABLED.load(Ordering::SeqCst);
             PrivacyModeAppliedStatus {
+                evidence: PrivacyEvidence::Observed,
                 active: valid_curtains > 0 || hooks_active || muted,
                 curtain_monitors: valid_curtains,
                 physical_input_blocked: hooks_active,
@@ -1128,7 +1194,8 @@ mod win32_impl {
     /// before COM is uninitialized and the shutdown reply is sent.
     fn worker_thread_main(
         queue: Arc<Mutex<VecDeque<WorkerCmd>>>,
-        ready_tx: mpsc::SyncSender<Result<u32, String>>,
+        sample: Arc<Mutex<Option<WorkerSample>>>,
+        ready_tx: mpsc::SyncSender<u32>,
     ) {
         // SAFETY: Thread-scoped DPI awareness call with no pointers or cross-thread state.
         unsafe {
@@ -1160,11 +1227,19 @@ mod win32_impl {
         ensure_curtain_window_class(black_brush);
 
         let mut state = WorkerState::new(black_brush);
-        let _ = ready_tx.send(Ok(thread_id));
+        let publish = |config, status| {
+            *sample.lock() = Some(WorkerSample {
+                config,
+                status,
+                observed_at: Instant::now(),
+            });
+        };
 
         let mut shutdown_ack: Option<mpsc::SyncSender<()>> = None;
 
-        'pump: loop {
+        // A startup timeout drops the receiver. Do not leave an orphaned message pump behind.
+        let started = ready_tx.send(thread_id).is_ok();
+        'pump: while started {
             // Drain all queued commands before blocking in `GetMessageW`
             loop {
                 let next_cmd = queue.lock().pop_front();
@@ -1174,13 +1249,11 @@ mod win32_impl {
                 match cmd {
                     WorkerCmd::Apply { config, reply } => {
                         let st = state.apply(config, thread_id);
+                        publish(config, st);
                         let _ = reply.send(st);
                     }
                     WorkerCmd::QueryCurtains { reply } => {
                         let _ = reply.send(state.query_curtains());
-                    }
-                    WorkerCmd::QueryStatus { reply } => {
-                        let _ = reply.send(state.current_status());
                     }
                     WorkerCmd::Shutdown { reply } => {
                         state.teardown_all();
@@ -1192,6 +1265,9 @@ mod win32_impl {
                 }
             }
 
+            // Also sample after wakeups, display rebuilds and window destruction, even when
+            // no request is pending. A stalled pump can never renew a successful observation.
+            publish(state.desired, state.current_status());
             // SAFETY: `msg` is a valid out pointer; `GetMessageW` blocks until a thread or window
             // message arrives. Return value > 0 is a message, 0 is `WM_QUIT`, -1 an error.
             let ret = unsafe { GetMessageW(&mut msg, None, 0, 0) };
@@ -1202,7 +1278,8 @@ mod win32_impl {
                 match msg.message {
                     WM_CURTAIN_WAKE => continue,
                     WM_CURTAIN_EMERGENCY_UNLOCK => {
-                        state.apply(PrivacyModeConfig::default(), thread_id);
+                        let off = state.apply(PrivacyModeConfig::default(), thread_id);
+                        publish(state.desired, off);
                         continue;
                     }
                     WM_DISPLAYCHANGE => {
@@ -1223,6 +1300,7 @@ mod win32_impl {
         }
 
         state.teardown_all();
+        *sample.lock() = None;
         if com_init.is_ok() {
             // SAFETY: Matches the successful `CoInitializeEx` call on this same thread.
             unsafe { CoUninitialize() };
@@ -1246,6 +1324,7 @@ mod tests {
             mute_local_speakers: false,
         };
         let partial = PrivacyModeAppliedStatus {
+            evidence: PrivacyEvidence::Observed,
             active: true,
             curtain_monitors: 1,
             physical_input_blocked: true,
@@ -1261,6 +1340,7 @@ mod tests {
         assert!(!privacy_mode_request_fully_applied(config, 2, hook_failed));
 
         let mute_only = PrivacyModeAppliedStatus {
+            evidence: PrivacyEvidence::Observed,
             active: true,
             curtain_monitors: 0,
             physical_input_blocked: false,
