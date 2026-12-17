@@ -759,13 +759,26 @@ impl VirtualDisplayController {
         let _ = self.try_revalidate_pending_display_mapping_with_capture(actual, ensure_capturable);
     }
 
+    /// Returns whether `display` is an owned virtual output whose removal was requested but not
+    /// yet confirmed by the driver or by the output disappearing from a complete OS snapshot.
+    ///
+    /// Such outputs stay in the controller's ownership bookkeeping for lifecycle purposes but are
+    /// never part of a revalidated advertised topology.
+    fn is_removal_pending_output(&self, display: &DisplayDescriptor) -> bool {
+        display.is_virtual_idd
+            && matches!(
+                self.idd_ownership.get(&display.display_id),
+                Some(IddOwnershipState::RemovalPending)
+            )
+    }
+
     /// Revalidates an IDD-changing command and returns only outputs which passed capture binding.
     ///
     /// The callback must acquire the same capture resource used by video tracks. For reconciliation,
     /// a failed bind fails only that report entry and clears its applied descriptor. Standalone
     /// create/resize commands fail on an absent or uncapturable target; legacy matching degrades
     /// individual outputs but fails when no non-sandbox output remains. In every case the returned
-    /// topology excludes failed, deliberately removed and pending-cleanup outputs.
+    /// topology excludes failed, deliberately removed, removal-pending and pending-cleanup outputs.
     pub fn try_revalidate_pending_display_mapping_with_capture<F>(
         &mut self,
         actual: &DisplayTopology,
@@ -856,6 +869,7 @@ impl VirtualDisplayController {
         validated.displays.retain(|display| {
             !failed_outputs.contains(&display.display_id)
                 && !self.pending_idd_cleanup.contains_key(&display.display_id)
+                && !self.is_removal_pending_output(display)
         });
         Ok(validated)
     }
@@ -872,9 +886,10 @@ impl VirtualDisplayController {
     {
         let Some(validation) = self.pending_capture_validation.take() else {
             let mut validated = actual.clone();
-            validated
-                .displays
-                .retain(|display| !self.pending_idd_cleanup.contains_key(&display.display_id));
+            validated.displays.retain(|display| {
+                !self.pending_idd_cleanup.contains_key(&display.display_id)
+                    && !self.is_removal_pending_output(display)
+            });
             return Ok(validated);
         };
         let provisionals: Vec<&DisplayDescriptor> = validation.expected.iter().collect();
@@ -933,6 +948,7 @@ impl VirtualDisplayController {
         validated.displays.retain(|display| {
             !failed_outputs.contains(&display.display_id)
                 && !self.pending_idd_cleanup.contains_key(&display.display_id)
+                && !self.is_removal_pending_output(display)
         });
         if let Some(detail) = first_error {
             return Err(VirtualDisplayError::DriverIo(detail));
@@ -4375,5 +4391,87 @@ mod tests {
         let absent = topology(vec![physical_display(0)]);
         controller.commit_display_topology_with_observed(&absent, absent.clone());
         assert!(!controller.owns_virtual_display(100));
+    }
+
+    #[test]
+    fn removal_pending_owned_output_is_excluded_from_revalidation() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut controller =
+            VirtualDisplayController::new(topology(vec![physical_display(0)])).with_dry_run(true);
+        controller.command_log = Some(log.clone());
+        let observed = hide_owned_display_100(&mut controller);
+        controller.push_forced_idd_outcome(IddCommandOutcome::WrittenUnverified(
+            "remove timeout".into(),
+        ));
+        controller
+            .apply_command(VirtualDisplayCommand::RemoveMonitor { display_id: 100 })
+            .expect("unconfirmed hidden owned remove still returns Ok");
+        assert_eq!(
+            controller.idd_ownership.get(&100),
+            Some(&IddOwnershipState::RemovalPending)
+        );
+
+        // A later command replaces pending capture validation while the OS still enumerates
+        // 100; revalidation must keep the removal-pending output out of its returned topology.
+        controller
+            .apply_command(VirtualDisplayCommand::ResizeMonitor {
+                display_id: 0,
+                width: 1280,
+                height: 720,
+                refresh_hz: 60,
+                dpi_scale_percent: 100,
+            })
+            .expect("physical resize stays allowed");
+        let validated = controller
+            .try_revalidate_pending_display_mapping_with_capture(&observed, |_| Ok(()))
+            .expect("revalidation succeeds for the physical output");
+        assert!(
+            validated
+                .displays
+                .iter()
+                .all(|display| display.display_id != 100),
+            "a RemovalPending output must stay hidden after a later unreported revalidation"
+        );
+        assert!(
+            validated
+                .displays
+                .iter()
+                .any(|display| display.display_id == 0)
+        );
+        assert!(controller.owns_virtual_display(100));
+
+        // Without pending capture validation the same removal-pending filter applies.
+        controller.pending_capture_validation = None;
+        let validated = controller
+            .try_revalidate_pending_display_mapping_with_capture(&observed, |_| Ok(()))
+            .expect("revalidation without pending validation succeeds");
+        assert!(
+            validated
+                .displays
+                .iter()
+                .all(|display| display.display_id != 100),
+            "a RemovalPending output must stay hidden without pending capture validation"
+        );
+
+        // A pending mapping report follows the same removal-pending filter.
+        controller.pending_display_mapping_report = Some(DisplayMappingReport {
+            request_id: 7,
+            entries: Vec::new(),
+        });
+        let validated = controller
+            .try_revalidate_pending_display_mapping_with_capture(&observed, |_| Ok(()))
+            .expect("mapping revalidation succeeds");
+        assert!(
+            validated
+                .displays
+                .iter()
+                .all(|display| display.display_id != 100),
+            "a RemovalPending output must stay hidden during mapping revalidation"
+        );
+        assert!(controller.owns_virtual_display(100));
+        assert_eq!(
+            controller.idd_ownership.get(&100),
+            Some(&IddOwnershipState::RemovalPending)
+        );
     }
 }

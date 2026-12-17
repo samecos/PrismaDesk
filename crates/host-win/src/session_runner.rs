@@ -1886,21 +1886,9 @@ struct RefreshedIddUpdate {
     evidence: IddRemovalEvidence,
 }
 
-/// Carries forward non-OS flags and validates capture targets for one refreshed topology.
-///
-/// The controller topology is snapshotted after revalidation and before
-/// `commit_display_topology_with_observed` replaces it with the advertised validated view; that
-/// snapshot is controller removal evidence, while the capture-filtered validated view is only
-/// used for advertising, tracks and reports.
-fn complete_refreshed_idd_update(
-    virtual_display: &mut VirtualDisplayController,
-    capture: &mut dyn FrameCaptureBackend,
-    provisional: &DisplayTopology,
-    mut actual: DisplayTopology,
-    os_complete: bool,
-) -> RefreshedIddUpdate {
-    // Carry forward flags the OS enumeration cannot report: privacy blanking and which
-    // virtual outputs are Seamless sandbox displays.
+/// Copies the non-OS flags that enumeration cannot report from `provisional` into `actual`:
+/// privacy blanking and which virtual outputs are Seamless sandbox displays.
+fn carry_forward_non_os_display_flags(actual: &mut DisplayTopology, provisional: &DisplayTopology) {
     actual.privacy_blank_screen = provisional.privacy_blank_screen;
     for display in &mut actual.displays {
         if provisional.displays.iter().any(|previous| {
@@ -1909,6 +1897,95 @@ fn complete_refreshed_idd_update(
             display.is_seamless_sandbox = true;
         }
     }
+}
+
+/// Returns whether two already-normalized snapshots describe the same OS display generation:
+/// the same set of output identities (display IDs, names, adapter names and virtual flags) with
+/// identical geometry, mode and layout.
+fn same_display_generation(left: &DisplayTopology, right: &DisplayTopology) -> bool {
+    if left.displays.len() != right.displays.len() {
+        return false;
+    }
+    let mut left_displays: Vec<&DisplayDescriptor> = left.displays.iter().collect();
+    let mut right_displays: Vec<&DisplayDescriptor> = right.displays.iter().collect();
+    left_displays.sort_by_key(|display| display.display_id);
+    right_displays.sort_by_key(|display| display.display_id);
+    left_displays == right_displays
+}
+
+/// Final same-generation read-back barrier run after the per-target capture rebindings and
+/// before any refreshed topology is committed.
+///
+/// Re-enumerates the OS once and rejects the commit when the snapshot no longer matches the
+/// refreshed generation (or when a snapshot that claimed completeness read back incomplete).
+/// Then confirms that every target whose rebinding succeeded still has a live capture binding by
+/// re-issuing `reconfigure_target`: on the DXGI backend that call re-resolves the output identity
+/// against a fresh enumeration and only succeeds while the target is still bound or bindable, so
+/// a binding silently dropped while later targets were rebound is caught instead of trusting a
+/// descriptor-only comparison.
+fn verify_refreshed_idd_capture_generation(
+    capture: &mut dyn FrameCaptureBackend,
+    provisional: &DisplayTopology,
+    actual: &DisplayTopology,
+    validated: &DisplayTopology,
+    os_complete: bool,
+    identities: &[IddOsIdentity],
+    capture_confirmed_ids: &BTreeSet<u32>,
+) -> Result<(), crate::virtual_display::VirtualDisplayError> {
+    let final_refresh = capture
+        .refresh_display_topology_with_idd_identities_complete(identities)
+        .map_err(|err| {
+            crate::virtual_display::VirtualDisplayError::DriverIo(format!(
+                "final IDD topology read-back failed before commit: {err}"
+            ))
+        })?;
+    let mut final_topology = final_refresh.topology;
+    carry_forward_non_os_display_flags(&mut final_topology, provisional);
+    if !same_display_generation(actual, &final_topology) {
+        return Err(crate::virtual_display::VirtualDisplayError::DriverIo(
+            "OS display topology changed while validating the refreshed IDD generation".into(),
+        ));
+    }
+    if os_complete && !final_refresh.complete {
+        return Err(crate::virtual_display::VirtualDisplayError::DriverIo(
+            "final IDD topology read-back was incomplete before commit".into(),
+        ));
+    }
+    for display in &validated.displays {
+        if !capture_confirmed_ids.contains(&display.display_id) {
+            continue;
+        }
+        capture
+            .reconfigure_target(CaptureTarget::DesktopDisplay {
+                display_id: display.display_id,
+            })
+            .map_err(|err| {
+                crate::virtual_display::VirtualDisplayError::DriverIo(format!(
+                    "capture binding for display {} disappeared after IDD rebinding: {err}",
+                    display.display_id
+                ))
+            })?;
+    }
+    Ok(())
+}
+
+/// Carries forward non-OS flags and validates capture targets for one refreshed topology.
+///
+/// The controller topology is snapshotted after revalidation and before
+/// `commit_display_topology_with_observed` replaces it with the advertised validated view; that
+/// snapshot is controller removal evidence, while the capture-filtered validated view is only
+/// used for advertising, tracks and reports. A validated view is committed only after the
+/// same-generation read-back and binding confirmation succeed, and the committed controller
+/// topology is returned so input mapping, tracks and broadcasts can never diverge from it.
+fn complete_refreshed_idd_update(
+    virtual_display: &mut VirtualDisplayController,
+    capture: &mut dyn FrameCaptureBackend,
+    provisional: &DisplayTopology,
+    mut actual: DisplayTopology,
+    os_complete: bool,
+    identities: &[IddOsIdentity],
+) -> RefreshedIddUpdate {
+    carry_forward_non_os_display_flags(&mut actual, provisional);
     let complete_observed_display_ids = os_complete.then(|| {
         actual
             .displays
@@ -1917,27 +1994,48 @@ fn complete_refreshed_idd_update(
             .collect::<BTreeSet<u32>>()
     });
     // Replace provisional descriptors in the pending report with the actual OS generation
-    // before committing it for input and tracks. Reuse the same guard for target validation.
+    // before committing it for input and tracks. Reuse the same guard for target validation and
+    // remember every target whose rebinding succeeded for the final binding verification.
+    let mut capture_confirmed_ids = BTreeSet::new();
     let validation = virtual_display
         .try_revalidate_pending_display_mapping_with_capture(&actual, |display_id| {
-            capture
+            let result = capture
                 .reconfigure_target(CaptureTarget::DesktopDisplay { display_id })
-                .map_err(|err| err.to_string())
+                .map_err(|err| err.to_string());
+            if result.is_ok() {
+                capture_confirmed_ids.insert(display_id);
+            }
+            result
         });
     // Snapshot the controller topology after revalidation (reclaimed created outputs are
     // already gone) and before the commit overwrites it with the advertised validated view.
     let controller_virtual_ids_after = idd_virtual_ids(virtual_display.topology());
     let controller_owned_ids_after = virtual_display.session_owned_display_ids();
-    let evidence = IddRemovalEvidence {
+    let mut evidence = IddRemovalEvidence {
         controller_virtual_ids_after,
         controller_owned_ids_after,
         complete_observed_display_ids,
     };
     let result = match validation {
-        Ok(validated) => {
-            virtual_display.commit_display_topology_with_observed(&actual, validated.clone());
-            Ok(validated)
-        }
+        Ok(validated) => match verify_refreshed_idd_capture_generation(
+            capture,
+            provisional,
+            &actual,
+            &validated,
+            os_complete,
+            identities,
+            &capture_confirmed_ids,
+        ) {
+            Ok(()) => {
+                virtual_display.commit_display_topology_with_observed(&actual, validated.clone());
+                Ok(virtual_display.topology().clone())
+            }
+            Err(error) => {
+                // A stale generation or lost binding is not removal evidence.
+                evidence.complete_observed_display_ids = None;
+                Err(error)
+            }
+        },
         Err(error) => Err(error),
     };
     RefreshedIddUpdate { result, evidence }
@@ -1975,6 +2073,10 @@ fn refresh_provisional_idd_topology(
                 }
             }
             Err(err) => {
+                // Only a snapshot from the final successful enumeration may be committed: a
+                // later failure clears any earlier result so the command takes the refresh
+                // failure path instead of committing a stale generation.
+                refreshed = None;
                 last_error = err.to_string();
                 if attempt + 1 < IDD_REFRESH_MAX_ATTEMPTS {
                     std::thread::sleep(IDD_REFRESH_RETRY_SLEEP);
@@ -2009,8 +2111,14 @@ fn refresh_provisional_idd_topology(
             Err(error) => Err(IddRefreshError::ValidationFailed { error, evidence }),
         };
     };
-    let refreshed =
-        complete_refreshed_idd_update(virtual_display, capture, &provisional, actual, os_complete);
+    let refreshed = complete_refreshed_idd_update(
+        virtual_display,
+        capture,
+        &provisional,
+        actual,
+        os_complete,
+        identities,
+    );
     match refreshed.result {
         Ok(updated) => Ok(RefreshedIddTopology {
             updated,
@@ -2154,12 +2262,16 @@ async fn finish_pending_idd_command_off_lock(
                 }
             }
             Ok(Err(err)) => {
+                // Only the snapshot from the final successful enumeration may be committed: a
+                // later failure clears any earlier result so no stale snapshot is committed.
+                refreshed = None;
                 last_error = err.to_string();
                 if attempt + 1 < IDD_REFRESH_MAX_ATTEMPTS {
                     tokio::time::sleep(IDD_REFRESH_RETRY_SLEEP).await;
                 }
             }
             Err(_) => {
+                refreshed = None;
                 last_error = format!(
                     "IDD topology refresh attempt timed out after {} ms",
                     IDD_REFRESH_ATTEMPT_TIMEOUT.as_millis()
@@ -2192,6 +2304,7 @@ async fn finish_pending_idd_command_off_lock(
         &provisional,
         actual,
         os_complete,
+        &identities,
         prelude_actions.take().unwrap_or_default(),
     )
     .await
@@ -2209,6 +2322,7 @@ async fn finish_pending_idd_refreshed_off_lock(
     provisional: &DisplayTopology,
     actual: DisplayTopology,
     os_complete: bool,
+    identities: &[IddOsIdentity],
     prelude_actions: Vec<SessionOutboundAction>,
 ) -> Result<Vec<SessionOutboundAction>, HostError> {
     let mut prelude_actions = Some(prelude_actions);
@@ -2228,6 +2342,7 @@ async fn finish_pending_idd_refreshed_off_lock(
                         provisional,
                         actual.clone(),
                         os_complete,
+                        identities,
                     )
                 })
             };
@@ -7822,6 +7937,105 @@ mod tests {
         fn reconfigure_target(&mut self, _target: CaptureTarget) -> Result<(), CaptureError> {
             Ok(())
         }
+    }
+
+    enum ScriptedRefreshResult {
+        Ok {
+            topology: DisplayTopology,
+            complete: bool,
+        },
+        Err(String),
+    }
+
+    struct ScriptedRefreshState {
+        default_topology: DisplayTopology,
+        refreshes: VecDeque<ScriptedRefreshResult>,
+        refresh_calls: usize,
+        reconfigure_calls: Vec<u32>,
+        reconfigure_outcomes: BTreeMap<u32, VecDeque<Result<(), String>>>,
+    }
+
+    /// Capture backend that serves scripted enumeration results and per-display rebind outcomes,
+    /// so tests can drive retry boundaries, read-back mismatches and lost bindings.
+    struct ScriptedRefreshCapture {
+        state: Arc<Mutex<ScriptedRefreshState>>,
+    }
+
+    impl FrameCaptureBackend for ScriptedRefreshCapture {
+        fn enumerate_displays(&self) -> Result<DisplayTopology, CaptureError> {
+            Ok(self.state.lock().default_topology.clone())
+        }
+
+        fn refresh_display_topology_with_idd_identities_complete(
+            &mut self,
+            _identities: &[IddOsIdentity],
+        ) -> Result<PhysicalTopologyRefresh, CaptureError> {
+            let mut state = self.state.lock();
+            state.refresh_calls += 1;
+            match state.refreshes.pop_front() {
+                Some(ScriptedRefreshResult::Ok {
+                    topology,
+                    complete,
+                }) => Ok(PhysicalTopologyRefresh { topology, complete }),
+                Some(ScriptedRefreshResult::Err(detail)) => Err(CaptureError::Platform(detail)),
+                None => Ok(PhysicalTopologyRefresh {
+                    topology: state.default_topology.clone(),
+                    complete: true,
+                }),
+            }
+        }
+
+        fn capture_next_frame(
+            &mut self,
+            _target: CaptureTarget,
+            _timeout_ms: u32,
+        ) -> Result<Option<CapturedFrame>, CaptureError> {
+            Ok(None)
+        }
+
+        fn reconfigure_target(&mut self, target: CaptureTarget) -> Result<(), CaptureError> {
+            let CaptureTarget::DesktopDisplay { display_id } = target else {
+                return Ok(());
+            };
+            let mut state = self.state.lock();
+            state.reconfigure_calls.push(display_id);
+            if let Some(outcomes) = state.reconfigure_outcomes.get_mut(&display_id)
+                && let Some(outcome) = outcomes.pop_front()
+            {
+                return outcome.map_err(CaptureError::Platform);
+            }
+            Ok(())
+        }
+    }
+
+    fn scripted_refresh_engine(
+        initial: DisplayTopology,
+    ) -> (HostSessionEngine, Arc<Mutex<ScriptedRefreshState>>) {
+        let gpu = GpuCapabilityProfile::rtx_5070_ti();
+        let state = Arc::new(Mutex::new(ScriptedRefreshState {
+            default_topology: initial,
+            refreshes: VecDeque::new(),
+            refresh_calls: 0,
+            reconfigure_calls: Vec::new(),
+            reconfigure_outcomes: BTreeMap::new(),
+        }));
+        let engine = HostSessionEngine::new(
+            HostConfig {
+                access_password: None,
+                dry_run_power: true,
+                ..HostConfig::default()
+            },
+            Box::new(ScriptedRefreshCapture {
+                state: Arc::clone(&state),
+            }),
+            Box::new(VirtualSilentAudioCapturer::new(
+                AudioCaptureConfig::default(),
+            )),
+            gpu,
+            None,
+        )
+        .expect("scripted refresh synthetic engine");
+        (engine, state)
     }
 
     struct BlockingRefreshCapture {
@@ -17328,10 +17542,12 @@ mod tests {
             ],
             privacy_blank_screen: false,
         };
+        // Each successful command consumes one refresh snapshot and one final read-back
+        // verification snapshot of the same generation.
         state
             .lock()
             .queued
-            .extend([with_created, with_resized]);
+            .extend([with_created.clone(), with_created, with_resized.clone(), with_resized]);
         drop(held);
         let drain_actions = process_inbound_control_off_lock(
             &engine,
@@ -17403,8 +17619,8 @@ mod tests {
         }
         assert_eq!(
             state.lock().refresh_calls,
-            2,
-            "each deferred command must refresh exactly once in order"
+            4,
+            "each deferred command must refresh once plus one final read-back in order"
         );
         lifecycle.abort();
     }
@@ -17605,8 +17821,8 @@ mod tests {
         assert!(engine.lock().excluded_display_ids.contains(&100));
         assert_eq!(
             refresh_state.lock().refresh_calls,
-            IDD_REFRESH_MAX_ATTEMPTS as usize + 1,
-            "reconcile must refresh once after the tombstone is established"
+            IDD_REFRESH_MAX_ATTEMPTS as usize + 2,
+            "reconcile must refresh once plus one final read-back verification after the tombstone is established"
         );
         lifecycle.abort();
     }
@@ -19734,13 +19950,14 @@ mod tests {
         let mut virtual_100 = hotplug_virtual_descriptor(100, 640, 0, 1280, 720);
         virtual_100.refresh_hz = 60;
         virtual_100.dpi_scale_percent = 100;
-        state.lock().queued.push_back(DisplayTopology {
-            displays: vec![
-                hotplug_descriptor(0, 0, 0, 640, 480),
-                virtual_100,
-            ],
+        let created_generation = DisplayTopology {
+            displays: vec![hotplug_descriptor(0, 0, 0, 640, 480), virtual_100],
             privacy_blank_screen: false,
-        });
+        };
+        state
+            .lock()
+            .queued
+            .extend([created_generation.clone(), created_generation]);
         drop(held);
         let drain_actions = process_inbound_control_off_lock(
             &engine,
@@ -19800,8 +20017,8 @@ mod tests {
         }
         assert_eq!(
             state.lock().refresh_calls,
-            1,
-            "the deferred create must refresh once and re-authentication must not refresh"
+            2,
+            "the deferred create must refresh once plus one final read-back and re-authentication must not refresh"
         );
         lifecycle.abort();
     }
@@ -20441,6 +20658,457 @@ mod tests {
             assert!(guard.excluded_display_ids.contains(&100));
         }
         fixture.lifecycle.abort();
+    }
+
+    #[tokio::test]
+    async fn e06_removal_pending_owned_idd_stays_hidden_after_later_idd_refresh() {
+        let fixture = hidden_owned_idd_fixture(0xE090).await;
+        // The OS keeps enumerating owned 100 for the whole scenario.
+        assert!(fixture
+            .refresh_state
+            .lock()
+            .topology
+            .displays
+            .iter()
+            .any(|display| display.display_id == 100));
+
+        fixture
+            .engine
+            .lock()
+            .virtual_display
+            .push_forced_idd_outcome(crate::idd_client::IddCommandOutcome::WrittenUnverified(
+                "remove timeout".into(),
+            ));
+        let remove_actions = process_inbound_control_off_lock(
+            &fixture.engine,
+            &fixture.capture_handle,
+            &fixture.lifecycle,
+            AuthPeerSource::SharedOrUnknown,
+            ControlMessage::VirtualDisplay(VirtualDisplayCommand::RemoveMonitor {
+                display_id: 100,
+            }),
+        )
+        .await
+        .expect("unconfirmed hidden owned remove stays harmless");
+        assert!(!remove_actions.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::CloseSession
+        )));
+        assert!(remove_actions.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::Control(ControlMessage::DisplayTopologyChanged(topology))
+                if topology
+                    .displays
+                    .iter()
+                    .all(|display| display.display_id != 100)
+        )));
+        {
+            let guard = fixture.engine.lock();
+            assert!(
+                !guard.excluded_display_ids.contains(&100),
+                "an unconfirmed remove keeps RemovalPending instead of tombstoning"
+            );
+            assert!(guard.owned_virtual_display_ids.contains(&100));
+            assert!(guard.virtual_display.owns_display(100));
+            assert!(guard.virtual_display.find_display(100).is_none());
+        }
+
+        // A later IDD command refreshes against the same OS generation, which still enumerates
+        // 100; the removal-pending output must stay out of the broadcast and input topology.
+        assert!(fixture
+            .refresh_state
+            .lock()
+            .topology
+            .displays
+            .iter()
+            .any(|display| display.display_id == 100));
+        let refresh_actions = process_inbound_control_off_lock(
+            &fixture.engine,
+            &fixture.capture_handle,
+            &fixture.lifecycle,
+            AuthPeerSource::SharedOrUnknown,
+            ControlMessage::VirtualDisplay(VirtualDisplayCommand::MatchClientDisplays {
+                specs: vec![prismadesk_proto::ClientDisplaySpec {
+                    display_index: 0,
+                    width: 640,
+                    height: 480,
+                    refresh_hz: 120,
+                    dpi_scale_percent: 150,
+                }],
+                restore_on_disconnect: true,
+            }),
+        )
+        .await
+        .expect("later IDD command refreshing against an OS that still enumerates 100");
+        assert!(!refresh_actions.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::CloseSession
+        )));
+        let topology = refresh_actions
+            .iter()
+            .find_map(|action| match action {
+                SessionOutboundAction::Control(ControlMessage::DisplayTopologyChanged(topology)) => {
+                    Some(topology)
+                }
+                _ => None,
+            })
+            .expect("later IDD command topology broadcast");
+        assert!(
+            topology
+                .displays
+                .iter()
+                .any(|display| display.display_id == 0),
+            "the physical display stays advertised: {topology:?}"
+        );
+        assert!(
+            topology
+                .displays
+                .iter()
+                .all(|display| display.display_id != 100),
+            "a RemovalPending owned output must not revive after a later IDD refresh: {topology:?}"
+        );
+        {
+            let guard = fixture.engine.lock();
+            assert!(guard.virtual_display.owns_display(100));
+            assert!(
+                !guard.excluded_display_ids.contains(&100),
+                "the OS still enumerates 100, so no removal evidence exists"
+            );
+            assert!(guard.owned_virtual_display_ids.contains(&100));
+            assert!(
+                guard.virtual_display.find_display(100).is_none(),
+                "the committed controller topology must stay hidden"
+            );
+            assert!(
+                !guard.tracks.values().any(|track| track.display_id == 100),
+                "no video track may be created for a removal-pending output"
+            );
+        }
+        fixture.lifecycle.abort();
+    }
+
+    #[tokio::test]
+    async fn e06_idd_refresh_retry_late_enumeration_failure_does_not_commit_stale_snapshot() {
+        let initial = DisplayTopology {
+            displays: vec![hotplug_descriptor(0, 0, 0, 640, 480)],
+            privacy_blank_screen: false,
+        };
+        let (mut engine, refresh_state) = scripted_refresh_engine(initial.clone());
+        authenticate_passwordless_engine(&mut engine, 0xE091, vec![0]);
+        engine.d3d11_device = Some(std::ptr::null_mut());
+        let capture_handle = engine.capture_handle();
+        let media = Arc::clone(&engine.media);
+        let lifecycle = AudioLifecycle::spawn(Arc::clone(&media));
+        engine.set_audio_lifecycle(lifecycle.clone());
+        let engine = Arc::new(Mutex::new(engine));
+
+        // The first attempt enumerates the created output at a stale mode (so the requested
+        // outputs are not yet present and the retry loop continues); every later attempt fails.
+        let mut stale_virtual_100 = hotplug_virtual_descriptor(100, 640, 0, 640, 480);
+        stale_virtual_100.refresh_hz = 60;
+        stale_virtual_100.dpi_scale_percent = 100;
+        {
+            let mut state = refresh_state.lock();
+            state.default_topology = initial;
+            state.refreshes.push_back(ScriptedRefreshResult::Ok {
+                topology: DisplayTopology {
+                    displays: vec![
+                        hotplug_descriptor(0, 0, 0, 640, 480),
+                        stale_virtual_100,
+                    ],
+                    privacy_blank_screen: false,
+                },
+                complete: true,
+            });
+            for _ in 1..IDD_REFRESH_MAX_ATTEMPTS {
+                state.refreshes.push_back(ScriptedRefreshResult::Err(
+                    "injected late IDD topology enumeration failure".into(),
+                ));
+            }
+        }
+
+        let result = process_inbound_control_off_lock(
+            &engine,
+            &capture_handle,
+            &lifecycle,
+            AuthPeerSource::SharedOrUnknown,
+            deferred_create_message(1280, 720),
+        )
+        .await;
+        let error = result.expect_err(
+            "a failed final enumeration must take the refresh-failure path instead of committing the stale mid-retry snapshot",
+        );
+        let message = error.to_string();
+        assert!(
+            message.contains("host output 100 was absent after OS topology re-enumeration"),
+            "the failure revalidation must run without the stale snapshot: {message}"
+        );
+        {
+            let state = refresh_state.lock();
+            assert_eq!(
+                state.refresh_calls,
+                IDD_REFRESH_MAX_ATTEMPTS as usize,
+                "every refresh attempt must run"
+            );
+            assert!(
+                state.reconfigure_calls.is_empty(),
+                "the stale mid-retry snapshot must never reach capture rebinding: {:?}",
+                state.reconfigure_calls
+            );
+        }
+        {
+            let guard = engine.lock();
+            assert!(
+                guard.excluded_display_ids.contains(&100),
+                "the unreported create is reclaimed by the failure revalidation"
+            );
+            assert!(guard.owned_virtual_display_ids.contains(&100));
+            assert!(
+                guard.virtual_display.find_display(100).is_none(),
+                "the stale snapshot must not be committed into the controller topology"
+            );
+        }
+        lifecycle.abort();
+    }
+
+    #[tokio::test]
+    async fn e06_idd_final_binding_verification_fails_when_rebound_target_binding_disappears() {
+        let initial = DisplayTopology {
+            displays: vec![hotplug_descriptor(0, 0, 0, 640, 480)],
+            privacy_blank_screen: false,
+        };
+        let (mut engine, refresh_state) = scripted_refresh_engine(initial);
+        authenticate_passwordless_engine(&mut engine, 0xE092, vec![0]);
+        engine.d3d11_device = Some(std::ptr::null_mut());
+        let capture_handle = engine.capture_handle();
+        let media = Arc::clone(&engine.media);
+        let lifecycle = AudioLifecycle::spawn(Arc::clone(&media));
+        engine.set_audio_lifecycle(lifecycle.clone());
+        let engine = Arc::new(Mutex::new(engine));
+
+        let mut virtual_100 = hotplug_virtual_descriptor(100, 640, 0, 1280, 720);
+        virtual_100.refresh_hz = 60;
+        virtual_100.dpi_scale_percent = 100;
+        let generation = DisplayTopology {
+            displays: vec![hotplug_descriptor(0, 0, 0, 640, 480), virtual_100],
+            privacy_blank_screen: false,
+        };
+        {
+            let mut state = refresh_state.lock();
+            state.default_topology = generation.clone();
+            state.refreshes.push_back(ScriptedRefreshResult::Ok {
+                topology: generation.clone(),
+                complete: true,
+            });
+            state.refreshes.push_back(ScriptedRefreshResult::Ok {
+                topology: generation,
+                complete: true,
+            });
+            state.reconfigure_outcomes.insert(
+                100,
+                VecDeque::from([
+                    Ok(()),
+                    Err("injected binding loss after rebind".into()),
+                ]),
+            );
+        }
+
+        let result = process_inbound_control_off_lock(
+            &engine,
+            &capture_handle,
+            &lifecycle,
+            AuthPeerSource::SharedOrUnknown,
+            deferred_create_message(1280, 720),
+        )
+        .await;
+        let error = result.expect_err(
+            "a target whose binding disappeared after the batch rebind must fail final verification",
+        );
+        let message = error.to_string();
+        assert!(
+            message.contains("capture binding for display 100 disappeared after IDD rebinding"),
+            "{message}"
+        );
+        assert!(
+            message.contains("injected binding loss after rebind"),
+            "{message}"
+        );
+        {
+            let state = refresh_state.lock();
+            assert_eq!(
+                state.refresh_calls, 2,
+                "one refresh attempt plus one final read-back verification"
+            );
+            assert_eq!(
+                state.reconfigure_calls,
+                vec![100, 100],
+                "one batch rebind plus one final binding confirmation"
+            );
+        }
+        {
+            let guard = engine.lock();
+            assert!(guard.owned_virtual_display_ids.contains(&100));
+            assert!(
+                !guard.excluded_display_ids.contains(&100),
+                "a failed final verification must not fabricate removal evidence"
+            );
+        }
+        lifecycle.abort();
+    }
+
+    #[tokio::test]
+    async fn e06_idd_final_readback_generation_mismatch_does_not_commit() {
+        let initial = DisplayTopology {
+            displays: vec![hotplug_descriptor(0, 0, 0, 640, 480)],
+            privacy_blank_screen: false,
+        };
+        let (mut engine, refresh_state) = scripted_refresh_engine(initial);
+        authenticate_passwordless_engine(&mut engine, 0xE093, vec![0]);
+        engine.d3d11_device = Some(std::ptr::null_mut());
+        let capture_handle = engine.capture_handle();
+        let media = Arc::clone(&engine.media);
+        let lifecycle = AudioLifecycle::spawn(Arc::clone(&media));
+        engine.set_audio_lifecycle(lifecycle.clone());
+        let engine = Arc::new(Mutex::new(engine));
+
+        let mut virtual_100 = hotplug_virtual_descriptor(100, 640, 0, 1280, 720);
+        virtual_100.refresh_hz = 60;
+        virtual_100.dpi_scale_percent = 100;
+        let validated_generation = DisplayTopology {
+            displays: vec![hotplug_descriptor(0, 0, 0, 640, 480), virtual_100.clone()],
+            privacy_blank_screen: false,
+        };
+        let mut moved_virtual_100 = virtual_100;
+        moved_virtual_100.desktop_x = 960;
+        let readback_generation = DisplayTopology {
+            displays: vec![hotplug_descriptor(0, 0, 0, 640, 480), moved_virtual_100],
+            privacy_blank_screen: false,
+        };
+        {
+            let mut state = refresh_state.lock();
+            state.default_topology = validated_generation.clone();
+            state.refreshes.push_back(ScriptedRefreshResult::Ok {
+                topology: validated_generation,
+                complete: true,
+            });
+            state.refreshes.push_back(ScriptedRefreshResult::Ok {
+                topology: readback_generation,
+                complete: true,
+            });
+        }
+
+        let result = process_inbound_control_off_lock(
+            &engine,
+            &capture_handle,
+            &lifecycle,
+            AuthPeerSource::SharedOrUnknown,
+            deferred_create_message(1280, 720),
+        )
+        .await;
+        let error = result.expect_err(
+            "a final read-back that differs from the refreshed generation must not commit",
+        );
+        let message = error.to_string();
+        assert!(
+            message
+                .contains("OS display topology changed while validating the refreshed IDD generation"),
+            "{message}"
+        );
+        {
+            let state = refresh_state.lock();
+            assert_eq!(
+                state.refresh_calls, 2,
+                "one refresh attempt plus one final read-back verification"
+            );
+            assert_eq!(
+                state.reconfigure_calls,
+                vec![100],
+                "the generation mismatch must fail before any final binding confirmation"
+            );
+        }
+        {
+            let guard = engine.lock();
+            assert!(guard.owned_virtual_display_ids.contains(&100));
+            assert!(!guard.excluded_display_ids.contains(&100));
+        }
+        lifecycle.abort();
+    }
+
+    #[test]
+    fn e06_sync_idd_refresh_retry_late_enumeration_failure_does_not_commit_stale_snapshot() {
+        let initial = DisplayTopology {
+            displays: vec![hotplug_descriptor(0, 0, 0, 640, 480)],
+            privacy_blank_screen: false,
+        };
+        let mut controller = VirtualDisplayController::new(initial.clone()).with_dry_run(true);
+        let provisional = controller
+            .apply_command(VirtualDisplayCommand::CreateMonitor {
+                width: 1280,
+                height: 720,
+                refresh_hz: 60,
+                dpi_scale_percent: 100,
+                hdr: false,
+                for_seamless_sandbox: false,
+            })
+            .expect("synthetic owned monitor");
+        let mut stale_virtual_100 = hotplug_virtual_descriptor(100, 640, 0, 640, 480);
+        stale_virtual_100.refresh_hz = 60;
+        stale_virtual_100.dpi_scale_percent = 100;
+        let mut refreshes = VecDeque::new();
+        refreshes.push_back(ScriptedRefreshResult::Ok {
+            topology: DisplayTopology {
+                displays: vec![hotplug_descriptor(0, 0, 0, 640, 480), stale_virtual_100],
+                privacy_blank_screen: false,
+            },
+            complete: true,
+        });
+        for _ in 1..IDD_REFRESH_MAX_ATTEMPTS {
+            refreshes.push_back(ScriptedRefreshResult::Err(
+                "injected late IDD topology enumeration failure".into(),
+            ));
+        }
+        let state = Arc::new(Mutex::new(ScriptedRefreshState {
+            default_topology: initial,
+            refreshes,
+            refresh_calls: 0,
+            reconfigure_calls: Vec::new(),
+            reconfigure_outcomes: BTreeMap::new(),
+        }));
+        let mut capture = ScriptedRefreshCapture {
+            state: Arc::clone(&state),
+        };
+        let identities = controller.idd_os_identity_snapshot();
+        let error = refresh_provisional_idd_topology(
+            &mut controller,
+            &mut capture,
+            provisional,
+            &identities,
+        )
+        .err()
+        .expect("a failed final enumeration must not commit the stale snapshot");
+        match error {
+            IddRefreshError::ValidationFailed { error, evidence } => {
+                assert!(
+                    error
+                        .to_string()
+                        .contains("host output 100 was absent after OS topology re-enumeration"),
+                    "{error}"
+                );
+                assert!(evidence.complete_observed_display_ids.is_none());
+            }
+            IddRefreshError::RefreshFailed { detail, .. } => {
+                panic!("unexpected refresh failure: {detail}")
+            }
+        }
+        assert!(controller.find_display(100).is_none());
+        assert!(!controller.owns_display(100));
+        let state = state.lock();
+        assert_eq!(state.refresh_calls, IDD_REFRESH_MAX_ATTEMPTS as usize);
+        assert!(
+            state.reconfigure_calls.is_empty(),
+            "the stale snapshot must never reach capture rebinding: {:?}",
+            state.reconfigure_calls
+        );
     }
 
     #[test]
@@ -21585,6 +22253,7 @@ mod tests {
             &pending.provisional,
             actual,
             true,
+            &pending.identities,
             pending.prelude_actions,
         )
         .await
