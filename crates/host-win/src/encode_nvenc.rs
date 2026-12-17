@@ -40,6 +40,8 @@ use tracing::{debug, error, info, warn};
 use crate::capture_dxgi_wgc::{CapturedFrame, CapturedPixelSource};
 use crate::nvenc_api::*;
 
+mod first_frame_fallback;
+
 // ============================================================================
 // GPU Capability Profile & Blackwell RTX 5070 Ti Negotiation
 // ============================================================================
@@ -298,15 +300,15 @@ pub struct ClientCodecCaps {
     pub max_refresh_hz: u16,
 }
 
-/// Default capabilities for a client that has not advertised any: HEVC 4:4:4 and Dual-NV12
-/// shader support, HDR10, no AV1 4:4:4, up to 120 Hz.
+/// Default capabilities for a client that has not advertised any: only the mutually known H.264
+/// 4:2:0 compatibility path, up to 120 Hz.
 impl Default for ClientCodecCaps {
     fn default() -> Self {
         Self {
-            supports_hevc_444_hw: true,
+            supports_hevc_444_hw: false,
             supports_av1_444_hw: false,
-            supports_dual_nv12_shader: true,
-            supports_hdr10: true,
+            supports_dual_nv12_shader: false,
+            supports_hdr10: false,
             max_refresh_hz: 120,
         }
     }
@@ -360,11 +362,11 @@ impl NvencSessionConfig {
     /// for the given host GPU (e.g. RTX 5070 Ti Blackwell) and client decoder capabilities.
     ///
     /// Width and height are rounded down to even values and `target_fps` is clamped to
-    /// `15..=max(client.max_refresh_hz, 30)`. `HardwareLossless` prefers HEVC 4:4:4 with
-    /// `constQP = 0`, then Dual-NV12, then HEVC 4:2:0. Lossy fallbacks retain the request and
-    /// report their actual tier plus a degradation reason. `VisualLossless444` prefers AV1 4:4:4,
-    /// then HEVC 4:4:4, Dual-NV12 and HEVC 4:2:0; `AdaptiveWan` prefers AV1 4:4:4, then AV1 4:2:0
-    /// or HEVC 4:2:0.
+    /// `15..=max(client.max_refresh_hz, 30)`. Native HEVC/AV1 4:4:4 requires its explicit
+    /// client capability. Every other lossless/visual fallback uses H.264 Dual-NV12 when the
+    /// shader is available and H.264 4:2:0 otherwise. Adaptive mode can use AV1/HEVC 4:2:0 only
+    /// when the corresponding native codec capability is explicit; the shader bit alone never
+    /// implies single-stream AV1 or HEVC decoding.
     pub fn negotiate(
         host_gpu: &GpuCapabilityProfile,
         client: &ClientCodecCaps,
@@ -412,17 +414,21 @@ impl NvencSessionConfig {
                         dual_nv12_mode: false,
                     }
                 } else if client.supports_dual_nv12_shader {
-                    Self::build_dual_nv12(
+                    let mut config = Self::build_dual_nv12(
                         host_gpu,
                         requested_mode,
                         width,
                         height,
                         clamped_fps,
                         max_bitrate_kbps,
-                    )
+                    );
+                    // The shader bit does not advertise AV1/HEVC decode. Both substreams use the
+                    // universally available H.264 decoder unless native 4:4:4 was selected above.
+                    config.codec = VideoCodec::H264;
+                    config
                 } else {
                     Self::build_standard_420(
-                        VideoCodec::Hevc,
+                        VideoCodec::H264,
                         requested_mode,
                         width,
                         height,
@@ -478,17 +484,21 @@ impl NvencSessionConfig {
                         dual_nv12_mode: false,
                     }
                 } else if client.supports_dual_nv12_shader {
-                    Self::build_dual_nv12(
+                    let mut config = Self::build_dual_nv12(
                         host_gpu,
                         requested_mode,
                         width,
                         height,
                         clamped_fps,
                         max_bitrate_kbps,
-                    )
+                    );
+                    // The shader bit does not advertise AV1/HEVC decode. Both substreams use the
+                    // universally available H.264 decoder unless native 4:4:4 was selected above.
+                    config.codec = VideoCodec::H264;
+                    config
                 } else {
                     Self::build_standard_420(
-                        VideoCodec::Hevc,
+                        VideoCodec::H264,
                         requested_mode,
                         width,
                         height,
@@ -520,11 +530,27 @@ impl NvencSessionConfig {
                         intra_refresh_duration_frames: 15,
                         dual_nv12_mode: false,
                     }
+                } else if client.supports_dual_nv12_shader
+                    && !client.supports_hevc_444_hw
+                    && !client.supports_av1_444_hw
+                {
+                    let mut config = Self::build_dual_nv12(
+                        host_gpu,
+                        requested_mode,
+                        width,
+                        height,
+                        clamped_fps,
+                        max_bitrate_kbps,
+                    );
+                    config.codec = VideoCodec::H264;
+                    config
                 } else {
-                    let codec = if host_gpu.supports_av1_420 {
+                    let codec = if host_gpu.supports_av1_420 && client.supports_av1_444_hw {
                         VideoCodec::Av1
-                    } else {
+                    } else if client.supports_hevc_444_hw {
                         VideoCodec::Hevc
+                    } else {
+                        VideoCodec::H264
                     };
                     Self::build_standard_420(
                         codec,
@@ -537,6 +563,12 @@ impl NvencSessionConfig {
                 }
             }
         }
+    }
+
+    /// Returns one H.264 4:2:0 retry after first-frame setup failure, or None at the terminal
+    /// compatibility profile. The returned configuration carries an explicit fallback reason.
+    pub fn fallback_after_first_frame_failure(&self) -> Option<Self> {
+        first_frame_fallback::once(self)
     }
 
     /// Builds a Dual-NV12 configuration (two NV12 substreams, 8-bit 4:2:0) with low-latency
@@ -2298,15 +2330,32 @@ pub fn create_best_encoder_checked(
     }
     match NvencHardwareEncoder::try_create(config.clone(), d3d11_device_ptr) {
         Ok(hw) => Ok(Box::new(hw)),
-        Err(err) if allow_synthetic_test => {
-            error!(
-                "hardware NVENC unavailable ({err}); using the explicit synthetic test encoder - the stream will NOT be decodable video"
-            );
-            Ok(Box::new(SyntheticVideoEncoder::new(config)))
-        }
-        Err(err) => {
-            error!("hardware NVENC encoder unavailable: {err}");
-            Err(err)
+        Err(first_err) => {
+            // One bounded compatibility retry: a first-frame setup failure may be specific to
+            // the negotiated profile, so H.264 4:2:0 is tried once before the terminal outcome.
+            let (config, err) = match config.fallback_after_first_frame_failure() {
+                Some(fallback) => {
+                    warn!(
+                        error = %first_err,
+                        reason = fallback.degradation_reason,
+                        "first encoder setup failed; applying the single H.264 compatibility retry"
+                    );
+                    match NvencHardwareEncoder::try_create(fallback.clone(), d3d11_device_ptr) {
+                        Ok(hw) => return Ok(Box::new(hw)),
+                        Err(err) => (fallback, err),
+                    }
+                }
+                None => (config, first_err),
+            };
+            if allow_synthetic_test {
+                error!(
+                    "hardware NVENC unavailable ({err}); using the explicit synthetic test encoder - the stream will NOT be decodable video"
+                );
+                Ok(Box::new(SyntheticVideoEncoder::new(config)))
+            } else {
+                error!("hardware NVENC encoder unavailable: {err}");
+                Err(err)
+            }
         }
     }
 }
