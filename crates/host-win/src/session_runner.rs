@@ -60,7 +60,8 @@ use crate::audio_wasapi::{
     AudioCaptureBackend, AudioCaptureConfig, VirtualSilentAudioCapturer, create_best_audio_capturer,
 };
 use crate::capture_dxgi_wgc::{
-    CaptureError, CaptureTarget, FrameCaptureBackend, SyntheticTestCaptureBackend,
+    CaptureError, CaptureTarget, FrameCaptureBackend, PhysicalTopologyRefresh,
+    SyntheticTestCaptureBackend,
 };
 use crate::clipboard_win::{ClipboardError, WinClipboardManager};
 use crate::control_banner::{ControlBannerGuard, show_control_banner};
@@ -721,6 +722,11 @@ pub struct HostSessionEngine {
     d3d11_device: Option<*mut c_void>,
     /// Capture backend polled for every track and read off-lock for OS topology polling.
     capture: Arc<Mutex<Box<dyn FrameCaptureBackend>>>,
+    /// Last differing complete physical observation awaiting a second consistent poll.
+    ///
+    /// A physical hotplug commits only after two consecutive complete observations agree, so
+    /// a single transient omission cannot remove a live display.
+    pending_physical_topology: Option<DisplayTopology>,
     /// Shared with the media pipeline so shards are recorded without the engine lock.
     retransmit_cache: Arc<Mutex<OutboundShardRetransmitCache>>,
     /// Display topology, IDD virtual monitors, privacy curtains and display-mode restore guard.
@@ -812,7 +818,14 @@ const CAPS_V2_GRACE: Duration = Duration::from_millis(500);
 ///
 /// 500 ms reports hotplug promptly at two low-cost enumerations per second, slower than the
 /// 200 ms privacy poll and capture frame cadence so transient OS enumeration is not amplified.
+/// A physical change is committed only after two consecutive complete polls agree.
 const PHYSICAL_TOPOLOGY_POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Maximum time the control loop waits for one off-lock OS topology refresh.
+///
+/// A stalled enumeration is treated as a failed poll so privacy and inbound control traffic
+/// keep flowing; an in-flight guard prevents timed-out blocking tasks from piling up.
+const PHYSICAL_TOPOLOGY_POLL_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ClientCodecNegotiationState {
@@ -1104,6 +1117,46 @@ fn merge_physical_topology(
     }
 }
 
+/// Runs one physical-topology refresh on the blocking pool without holding the engine lock.
+///
+/// `in_flight` prevents timed-out blocking calls from stacking up on later ticks. A timeout
+/// or join failure becomes a capture error so the engine treats it like any failed poll and
+/// keeps the previous topology. The guard clears the flag only when the blocking closure
+/// actually finishes, even if this future already timed out and returned.
+async fn refresh_physical_topology_off_lock(
+    capture: Arc<Mutex<Box<dyn FrameCaptureBackend>>>,
+    in_flight: Arc<AtomicBool>,
+    timeout: Duration,
+) -> Result<PhysicalTopologyRefresh, CaptureError> {
+    if in_flight.swap(true, Ordering::AcqRel) {
+        return Err(CaptureError::Platform(
+            "a previous physical display topology poll is still running".into(),
+        ));
+    }
+    struct InFlightGuard(Arc<AtomicBool>);
+    impl Drop for InFlightGuard {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
+    let guard = InFlightGuard(in_flight);
+    let mut task = tokio::task::spawn_blocking(move || {
+        let result = capture.lock().refresh_physical_display_topology();
+        drop(guard);
+        result
+    });
+    match tokio::time::timeout(timeout, &mut task).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(err)) => Err(CaptureError::Platform(format!(
+            "physical display topology poll task failed: {err}"
+        ))),
+        Err(_) => Err(CaptureError::Platform(format!(
+            "physical display topology poll timed out after {} ms",
+            timeout.as_millis()
+        ))),
+    }
+}
+
 impl HostSessionEngine {
     /// Creates an engine from explicit capture, audio and GPU inputs.
     ///
@@ -1177,6 +1230,7 @@ impl HostSessionEngine {
             next_track_id: 1,
             d3d11_device,
             capture: Arc::new(Mutex::new(capture)),
+            pending_physical_topology: None,
             retransmit_cache,
             virtual_display,
             seamless: SeamlessAppController::new(),
@@ -1900,24 +1954,27 @@ impl HostSessionEngine {
         updates
     }
 
-    /// Reconciles one OS-enumerated display topology snapshot for an authenticated session.
+    /// Reconciles one off-lock physical display-topology observation for an authenticated session.
     ///
-    /// The caller reads `observation` outside the engine lock. When the session is not
-    /// authenticated, the read failed, or physical outputs did not change, the previous
-    /// topology is kept and no action is returned. A physical change updates the controller
-    /// topology while preserving privacy blanking, Seamless sandbox markers and command-owned
-    /// IDD virtual outputs, then queues `DisplayTopologyChanged` and reconciles tracks through
-    /// `ensure_tracks` (including its codec-capability barrier).
+    /// The caller refreshes the OS topology outside the engine lock. An unauthenticated
+    /// session, a failed read, or an incomplete snapshot keeps the previous topology and clears
+    /// any pending confirmation. A complete observation whose physical projection changed is
+    /// held as pending until a second consecutive complete observation agrees; only then is the
+    /// controller's physical-only commit applied, preserving privacy blanking, Seamless sandbox
+    /// markers and every IDD lifecycle state. The confirmed change queues
+    /// `DisplayTopologyChanged` and reconciles tracks through `ensure_tracks` (including its
+    /// codec-capability barrier).
     fn poll_physical_topology_updates(
         &mut self,
-        observation: Result<DisplayTopology, CaptureError>,
+        observation: Result<PhysicalTopologyRefresh, CaptureError>,
     ) -> Vec<SessionOutboundAction> {
         if !self.is_authenticated() {
             return Vec::new();
         }
-        let observed = match observation {
-            Ok(observed) => observed,
+        let refresh = match observation {
+            Ok(refresh) => refresh,
             Err(err) => {
+                self.pending_physical_topology = None;
                 debug!(
                     error = %err,
                     "physical display topology poll failed; keeping previous topology"
@@ -1925,21 +1982,44 @@ impl HostSessionEngine {
                 return Vec::new();
             }
         };
+        if !refresh.complete {
+            // A partial snapshot may omit an output whose identity failed to resolve. Never
+            // treat that omission as a removal, and restart confirmation after it.
+            self.pending_physical_topology = None;
+            debug!(
+                "physical display topology poll returned a partial snapshot; keeping previous topology"
+            );
+            return Vec::new();
+        }
+        let observed = refresh.topology;
         let previous = self.virtual_display.topology().clone();
         let merged = merge_physical_topology(&previous, &observed);
         if !physical_display_topology_changed(&previous, &merged) {
+            self.pending_physical_topology = None;
             return Vec::new();
         }
+        let observed_states = physical_display_states(&observed);
+        let confirmed = self
+            .pending_physical_topology
+            .as_ref()
+            .is_some_and(|pending| physical_display_states(pending) == observed_states);
+        if !confirmed {
+            self.pending_physical_topology = Some(observed);
+            debug!(
+                previous_displays = previous.displays.len(),
+                pending_displays = observed_states.len(),
+                "physical display topology changed; waiting for a second consistent poll"
+            );
+            return Vec::new();
+        }
+        self.pending_physical_topology = None;
         info!(
             previous_displays = previous.displays.len(),
             next_displays = merged.displays.len(),
             "physical display topology changed; announcing updated topology"
         );
-        // Pass the merged view as the observed generation so every command-owned virtual output
-        // stays present in this commit: a physical hotplug must not release IDD ownership or
-        // prune driver identities. Virtual descriptors came verbatim from `previous`.
         self.virtual_display
-            .commit_display_topology_with_observed(&merged, merged.clone());
+            .commit_physical_display_topology(merged.clone());
         self.input.mapper_mut().update_from_topology(&merged);
         let mut actions = vec![SessionOutboundAction::Control(
             ControlMessage::DisplayTopologyChanged(merged),
@@ -4412,6 +4492,7 @@ async fn run_peer_session(
     let control_result: Result<(), HostError> = async {
         let mut next_privacy_poll = Instant::now();
         let mut next_physical_topology_poll = Instant::now() + PHYSICAL_TOPOLOGY_POLL_INTERVAL;
+        let physical_topology_poll_in_flight = Arc::new(AtomicBool::new(false));
         loop {
             if preempted.load(std::sync::atomic::Ordering::Acquire) {
                 info!(
@@ -4432,58 +4513,48 @@ async fn run_peer_session(
                 }
             }
             if now >= next_physical_topology_poll {
-                next_physical_topology_poll = now + PHYSICAL_TOPOLOGY_POLL_INTERVAL;
                 // Unauthenticated sessions never read the OS topology. The OS enumeration runs
-                // on the blocking pool with only the capture lock, never the engine lock; a
-                // failed read keeps the previous topology until the next fixed interval.
+                // on the blocking pool with only the capture lock, never the engine lock. A
+                // stalled or failed read is reported as a failed observation so the engine
+                // keeps the previous topology; the in-flight guard prevents timed-out tasks
+                // from piling up until the blocking call returns.
                 if engine.lock().is_authenticated() {
-                    let capture = Arc::clone(&capture_handle);
-                    let observation = match tokio::task::spawn_blocking(move || {
-                        capture.lock().enumerate_displays()
-                    })
-                    .await
-                    {
-                        Ok(observation) => Some(observation),
-                        Err(err) => {
-                            debug!(
-                                error = %err,
-                                "physical display topology poll task failed; keeping previous topology"
-                            );
-                            None
+                    let observation = refresh_physical_topology_off_lock(
+                        Arc::clone(&capture_handle),
+                        Arc::clone(&physical_topology_poll_in_flight),
+                        PHYSICAL_TOPOLOGY_POLL_TIMEOUT,
+                    )
+                    .await;
+                    let epoch = media.current();
+                    let close_session = {
+                        let mut guard = engine.lock();
+                        let actions = guard.poll_physical_topology_updates(observation);
+                        if actions.is_empty() {
+                            false
+                        } else {
+                            if epoch != media.current() {
+                                let _ = control_tx.send(EgressItem::MediaBarrier);
+                            }
+                            let (_, close_session) = enqueue_control_actions(actions, &control_tx);
+                            close_session
                         }
                     };
-                    if let Some(observation) = observation {
-                        let epoch = media.current();
-                        let close_session = {
-                            let mut guard = engine.lock();
-                            let actions = guard.poll_physical_topology_updates(observation);
-                            if actions.is_empty() {
-                                false
-                            } else {
-                                if epoch != media.current() {
-                                    let _ = control_tx.send(EgressItem::MediaBarrier);
-                                }
-                                let (_, close_session) =
-                                    enqueue_control_actions(actions, &control_tx);
-                                close_session
-                            }
-                        };
-                        if close_session {
-                            let outcome = flush_egress_pumping_inbound(
-                                &transport,
-                                &control_tx,
-                                EGRESS_FLUSH_TIMEOUT + EGRESS_FLUSH_GRACE,
-                            )
-                            .await;
-                            log_egress_flush_outcome(&outcome, "physical topology close flush");
-                            info!(
-                                session_id,
-                                "closing session after physical topology track failure"
-                            );
-                            break;
-                        }
+                    if close_session {
+                        let outcome = flush_egress_pumping_inbound(
+                            &transport,
+                            &control_tx,
+                            EGRESS_FLUSH_TIMEOUT + EGRESS_FLUSH_GRACE,
+                        )
+                        .await;
+                        log_egress_flush_outcome(&outcome, "physical topology close flush");
+                        info!(
+                            session_id,
+                            "closing session after physical topology track failure"
+                        );
+                        break;
                     }
                 }
+                next_physical_topology_poll = Instant::now() + PHYSICAL_TOPOLOGY_POLL_INTERVAL;
             }
             // Bound privacy, physical hotplug and preemption latency on a quiet control channel.
             let wait_now = Instant::now();
@@ -4803,6 +4874,94 @@ mod tests {
         (engine, topology)
     }
 
+    struct BlockingRefreshCapture {
+        topology: DisplayTopology,
+        refresh_calls: Arc<Mutex<usize>>,
+        entered: Option<tokio::sync::oneshot::Sender<()>>,
+        release: std::sync::mpsc::Receiver<()>,
+        finished: Option<tokio::sync::oneshot::Sender<()>>,
+    }
+
+    impl FrameCaptureBackend for BlockingRefreshCapture {
+        fn enumerate_displays(&self) -> Result<DisplayTopology, CaptureError> {
+            Ok(self.topology.clone())
+        }
+
+        fn refresh_physical_display_topology(
+            &mut self,
+        ) -> Result<PhysicalTopologyRefresh, CaptureError> {
+            *self.refresh_calls.lock() += 1;
+            if let Some(entered) = self.entered.take() {
+                let _ = entered.send(());
+                let _ = self.release.recv();
+                if let Some(finished) = self.finished.take() {
+                    let _ = finished.send(());
+                }
+            }
+            Ok(PhysicalTopologyRefresh {
+                topology: self.topology.clone(),
+                complete: true,
+            })
+        }
+
+        fn capture_next_frame(
+            &mut self,
+            _target: CaptureTarget,
+            _timeout_ms: u32,
+        ) -> Result<Option<CapturedFrame>, CaptureError> {
+            Ok(None)
+        }
+
+        fn reconfigure_target(&mut self, _target: CaptureTarget) -> Result<(), CaptureError> {
+            Ok(())
+        }
+    }
+
+    struct BindingRefreshCapture {
+        topology: Arc<Mutex<DisplayTopology>>,
+        bound_display_ids: Arc<Mutex<std::collections::BTreeSet<u32>>>,
+        refresh_calls: Arc<Mutex<usize>>,
+        enumerate_calls: Arc<Mutex<usize>>,
+    }
+
+    impl FrameCaptureBackend for BindingRefreshCapture {
+        fn enumerate_displays(&self) -> Result<DisplayTopology, CaptureError> {
+            *self.enumerate_calls.lock() += 1;
+            Ok(self.topology.lock().clone())
+        }
+
+        fn refresh_physical_display_topology(
+            &mut self,
+        ) -> Result<PhysicalTopologyRefresh, CaptureError> {
+            *self.refresh_calls.lock() += 1;
+            let topology = self.topology.lock().clone();
+            let live_ids: std::collections::BTreeSet<u32> = topology
+                .displays
+                .iter()
+                .map(|display| display.display_id)
+                .collect();
+            self.bound_display_ids
+                .lock()
+                .retain(|display_id| live_ids.contains(display_id));
+            Ok(PhysicalTopologyRefresh {
+                topology,
+                complete: true,
+            })
+        }
+
+        fn capture_next_frame(
+            &mut self,
+            _target: CaptureTarget,
+            _timeout_ms: u32,
+        ) -> Result<Option<CapturedFrame>, CaptureError> {
+            Ok(None)
+        }
+
+        fn reconfigure_target(&mut self, _target: CaptureTarget) -> Result<(), CaptureError> {
+            Ok(())
+        }
+    }
+
     fn authenticate_passwordless_engine(
         engine: &mut HostSessionEngine,
         session_id: u64,
@@ -4821,6 +4980,38 @@ mod tests {
             SessionOutboundAction::Control(ControlMessage::AuthResult { accepted: true, .. })
         )));
         let _ = settle_legacy_caps(engine);
+    }
+
+    fn complete_physical_observation(
+        topology: DisplayTopology,
+    ) -> Result<PhysicalTopologyRefresh, CaptureError> {
+        Ok(PhysicalTopologyRefresh {
+            topology,
+            complete: true,
+        })
+    }
+
+    fn partial_physical_observation(
+        topology: DisplayTopology,
+    ) -> Result<PhysicalTopologyRefresh, CaptureError> {
+        Ok(PhysicalTopologyRefresh {
+            topology,
+            complete: false,
+        })
+    }
+
+    /// Feeds one differing observation twice and returns the second poll's actions.
+    fn confirm_physical_topology_change(
+        engine: &mut HostSessionEngine,
+        observed: DisplayTopology,
+    ) -> Vec<SessionOutboundAction> {
+        let first =
+            engine.poll_physical_topology_updates(complete_physical_observation(observed.clone()));
+        assert!(
+            first.is_empty(),
+            "first differing physical observation must be debounced: {first:?}"
+        );
+        engine.poll_physical_topology_updates(complete_physical_observation(observed))
     }
 
     #[test]
@@ -4984,7 +5175,7 @@ mod tests {
             .displays
             .retain(|display| display.display_id != 1);
         let observed = os_topology.lock().clone();
-        let actions = engine.poll_physical_topology_updates(Ok(observed));
+        let actions = confirm_physical_topology_change(&mut engine, observed);
         let topology = actions
             .iter()
             .find_map(|action| match action {
@@ -5013,7 +5204,9 @@ mod tests {
         );
         assert_eq!(engine.track_ids(), vec![kept_track_id]);
         assert_eq!(engine.virtual_display.topology(), topology);
-        let again = engine.poll_physical_topology_updates(Ok(os_topology.lock().clone()));
+        let again = engine.poll_physical_topology_updates(complete_physical_observation(
+            os_topology.lock().clone(),
+        ));
         assert!(
             again.is_empty(),
             "unchanged topology must not notify: {again:?}"
@@ -5035,7 +5228,7 @@ mod tests {
             .lock()
             .displays
             .push(hotplug_descriptor(1, -1280, -360, 800, 600));
-        let actions = engine.poll_physical_topology_updates(Ok(os_topology.lock().clone()));
+        let actions = confirm_physical_topology_change(&mut engine, os_topology.lock().clone());
         let topology = actions
             .iter()
             .find_map(|action| match action {
@@ -5076,7 +5269,9 @@ mod tests {
         assert_ne!(new_track_id, original_track_id);
         assert!(
             engine
-                .poll_physical_topology_updates(Ok(os_topology.lock().clone()))
+                .poll_physical_topology_updates(complete_physical_observation(
+                    os_topology.lock().clone(),
+                ))
                 .is_empty()
         );
     }
@@ -5091,7 +5286,9 @@ mod tests {
         authenticate_passwordless_engine(&mut engine, 0xE06, Vec::new());
         assert!(
             engine
-                .poll_physical_topology_updates(Ok(os_topology.lock().clone()))
+                .poll_physical_topology_updates(complete_physical_observation(
+                    os_topology.lock().clone(),
+                ))
                 .is_empty()
         );
 
@@ -5099,7 +5296,7 @@ mod tests {
         privacy_only.privacy_blank_screen = true;
         assert!(
             engine
-                .poll_physical_topology_updates(Ok(privacy_only))
+                .poll_physical_topology_updates(complete_physical_observation(privacy_only))
                 .is_empty()
         );
         assert!(!engine.virtual_display.topology().privacy_blank_screen);
@@ -5109,7 +5306,8 @@ mod tests {
         virtual_only
             .displays
             .push(hotplug_virtual_descriptor(100, 0, 0, 1280, 720));
-        let actions = engine.poll_physical_topology_updates(Ok(virtual_only));
+        let actions =
+            engine.poll_physical_topology_updates(complete_physical_observation(virtual_only));
         assert!(
             actions.is_empty(),
             "virtual-only change must not notify: {actions:?}"
@@ -5140,7 +5338,9 @@ mod tests {
             .lock()
             .displays
             .push(hotplug_descriptor(1, 640, 0, 800, 600));
-        let actions = engine.poll_physical_topology_updates(Ok(os_topology.lock().clone()));
+        let actions = engine.poll_physical_topology_updates(complete_physical_observation(
+            os_topology.lock().clone(),
+        ));
         assert!(actions.is_empty());
         assert_eq!(engine.virtual_display.topology(), &before_topology);
         assert_eq!(engine.track_ids(), before_tracks);
@@ -5180,7 +5380,7 @@ mod tests {
             .lock()
             .displays
             .push(hotplug_descriptor(1, 640, 0, 800, 600));
-        let actions = engine.poll_physical_topology_updates(Ok(os_topology.lock().clone()));
+        let actions = confirm_physical_topology_change(&mut engine, os_topology.lock().clone());
         assert!(actions.iter().any(|action| matches!(
             action,
             SessionOutboundAction::Control(ControlMessage::DisplayTopologyChanged(_))
@@ -5256,7 +5456,7 @@ mod tests {
             .lock()
             .displays
             .push(hotplug_descriptor(1, -1024, 0, 800, 600));
-        let actions = engine.poll_physical_topology_updates(Ok(os_topology.lock().clone()));
+        let actions = confirm_physical_topology_change(&mut engine, os_topology.lock().clone());
         let topology = actions
             .iter()
             .find_map(|action| match action {
@@ -5300,7 +5500,7 @@ mod tests {
         os_rewrite.displays.push(wrong_virtual);
         assert!(
             engine
-                .poll_physical_topology_updates(Ok(os_rewrite))
+                .poll_physical_topology_updates(complete_physical_observation(os_rewrite))
                 .is_empty()
         );
         let virtual_still = engine
@@ -5312,6 +5512,306 @@ mod tests {
             .cloned()
             .expect("virtual display still present");
         assert_eq!(virtual_still, virtual_before);
+    }
+
+    #[test]
+    fn e06_physical_transient_absence_is_debounced_until_two_consistent_polls() {
+        let initial = DisplayTopology {
+            displays: vec![
+                hotplug_descriptor(0, 0, 0, 640, 360),
+                hotplug_descriptor(1, 1280, 0, 800, 600),
+            ],
+            privacy_blank_screen: false,
+        };
+        let (mut engine, _) = mutable_topology_engine(initial.clone());
+        authenticate_passwordless_engine(&mut engine, 0xE06, Vec::new());
+        let track_ids_before = engine.track_ids();
+        let mut removed = initial.clone();
+        removed.displays.retain(|display| display.display_id != 1);
+
+        let first =
+            engine.poll_physical_topology_updates(complete_physical_observation(removed.clone()));
+        assert!(
+            first.is_empty(),
+            "a single missing poll must be debounced: {first:?}"
+        );
+        assert_eq!(engine.virtual_display.topology(), &initial);
+        assert_eq!(engine.track_ids(), track_ids_before);
+
+        let recovered =
+            engine.poll_physical_topology_updates(complete_physical_observation(initial.clone()));
+        assert!(
+            recovered.is_empty(),
+            "a recovered observation must not announce changes: {recovered:?}"
+        );
+        assert_eq!(engine.virtual_display.topology(), &initial);
+        assert_eq!(engine.track_ids(), track_ids_before);
+
+        assert!(
+            engine
+                .poll_physical_topology_updates(complete_physical_observation(removed.clone()))
+                .is_empty()
+        );
+        let actions = engine.poll_physical_topology_updates(complete_physical_observation(removed));
+        assert!(actions.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::Control(ControlMessage::RemoveVideoTrack { .. })
+        )));
+        assert_eq!(engine.virtual_display.topology().displays.len(), 1);
+        assert_eq!(engine.track_ids().len(), 1);
+    }
+
+    #[test]
+    fn e06_physical_partial_snapshot_never_removes_and_restarts_debounce() {
+        let initial = DisplayTopology {
+            displays: vec![
+                hotplug_descriptor(0, 0, 0, 640, 360),
+                hotplug_descriptor(1, 1280, 0, 800, 600),
+            ],
+            privacy_blank_screen: false,
+        };
+        let (mut engine, _) = mutable_topology_engine(initial.clone());
+        authenticate_passwordless_engine(&mut engine, 0xE06, Vec::new());
+        let mut removed = initial.clone();
+        removed.displays.retain(|display| display.display_id != 1);
+        let mut partial_added = initial.clone();
+        partial_added
+            .displays
+            .push(hotplug_descriptor(2, 1920, 0, 1024, 768));
+
+        let addition =
+            engine.poll_physical_topology_updates(partial_physical_observation(partial_added));
+        assert!(addition.is_empty());
+        assert_eq!(engine.virtual_display.topology(), &initial);
+        assert_eq!(engine.track_ids().len(), 2);
+
+        let partial_removal =
+            engine.poll_physical_topology_updates(partial_physical_observation(removed.clone()));
+        assert!(
+            partial_removal.is_empty(),
+            "a partial snapshot must not remove a live display"
+        );
+        assert_eq!(engine.virtual_display.topology(), &initial);
+        assert_eq!(engine.track_ids().len(), 2);
+
+        assert!(
+            engine
+                .poll_physical_topology_updates(complete_physical_observation(removed.clone()))
+                .is_empty()
+        );
+        assert!(
+            engine
+                .poll_physical_topology_updates(partial_physical_observation(removed.clone()))
+                .is_empty()
+        );
+        assert_eq!(engine.virtual_display.topology(), &initial);
+        assert!(
+            engine
+                .poll_physical_topology_updates(complete_physical_observation(removed.clone()))
+                .is_empty()
+        );
+        assert_eq!(engine.virtual_display.topology(), &initial);
+        let actions = engine.poll_physical_topology_updates(complete_physical_observation(removed));
+        assert!(actions.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::Control(ControlMessage::RemoveVideoTrack { .. })
+        )));
+        assert_eq!(engine.virtual_display.topology().displays.len(), 1);
+    }
+
+    #[test]
+    fn e06_physical_poll_failure_clears_pending_confirmation_and_keeps_topology() {
+        let initial = DisplayTopology {
+            displays: vec![
+                hotplug_descriptor(0, 0, 0, 640, 360),
+                hotplug_descriptor(1, 1280, 0, 800, 600),
+            ],
+            privacy_blank_screen: false,
+        };
+        let (mut engine, _) = mutable_topology_engine(initial.clone());
+        authenticate_passwordless_engine(&mut engine, 0xE06, Vec::new());
+        let mut removed = initial.clone();
+        removed.displays.retain(|display| display.display_id != 1);
+
+        assert!(
+            engine
+                .poll_physical_topology_updates(complete_physical_observation(removed.clone()))
+                .is_empty()
+        );
+        let failed = engine.poll_physical_topology_updates(Err(CaptureError::Platform(
+            "physical display topology poll timed out after 2000 ms".into(),
+        )));
+        assert!(failed.is_empty());
+        assert_eq!(engine.virtual_display.topology(), &initial);
+        assert_eq!(engine.track_ids().len(), 2);
+
+        // The failure cleared the pending confirmation: one complete omission stays silent.
+        assert!(
+            engine
+                .poll_physical_topology_updates(complete_physical_observation(removed.clone()))
+                .is_empty()
+        );
+        assert_eq!(engine.virtual_display.topology(), &initial);
+        let actions = engine.poll_physical_topology_updates(complete_physical_observation(removed));
+        assert!(actions.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::Control(ControlMessage::RemoveVideoTrack { .. })
+        )));
+        assert_eq!(engine.virtual_display.topology().displays.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn e06_physical_refresh_timeout_keeps_topology_and_prevents_overlapping_polls() {
+        struct ReleaseGuard(std::sync::mpsc::Sender<()>);
+        impl Drop for ReleaseGuard {
+            fn drop(&mut self) {
+                let _ = self.0.send(());
+            }
+        }
+
+        let initial = DisplayTopology {
+            displays: vec![hotplug_descriptor(0, 0, 0, 640, 360)],
+            privacy_blank_screen: false,
+        };
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (finished_tx, finished_rx) = tokio::sync::oneshot::channel();
+        let refresh_calls = Arc::new(Mutex::new(0usize));
+        let capture: Arc<Mutex<Box<dyn FrameCaptureBackend>>> =
+            Arc::new(Mutex::new(Box::new(BlockingRefreshCapture {
+                topology: initial.clone(),
+                refresh_calls: Arc::clone(&refresh_calls),
+                entered: Some(entered_tx),
+                release: release_rx,
+                finished: Some(finished_tx),
+            })));
+        let in_flight = Arc::new(AtomicBool::new(false));
+        let release_guard = ReleaseGuard(release_tx);
+
+        let poll_task = tokio::spawn(refresh_physical_topology_off_lock(
+            Arc::clone(&capture),
+            Arc::clone(&in_flight),
+            Duration::from_millis(20),
+        ));
+        entered_rx.await.expect("blocking refresh must start");
+        let timed_out = poll_task.await.expect("poll task must finish");
+        assert!(
+            matches!(
+                timed_out,
+                Err(CaptureError::Platform(ref message)) if message.contains("timed out")
+            ),
+            "blocked refresh must time out: {timed_out:?}"
+        );
+        assert!(
+            in_flight.load(Ordering::Acquire),
+            "timed-out blocking work must keep the in-flight flag until it returns"
+        );
+        assert_eq!(*refresh_calls.lock(), 1);
+
+        let overlapping = refresh_physical_topology_off_lock(
+            Arc::clone(&capture),
+            Arc::clone(&in_flight),
+            Duration::from_secs(1),
+        )
+        .await;
+        assert!(
+            matches!(
+                overlapping,
+                Err(CaptureError::Platform(ref message)) if message.contains("still running")
+            ),
+            "overlapping poll must be rejected: {overlapping:?}"
+        );
+        assert_eq!(
+            *refresh_calls.lock(),
+            1,
+            "overlapping poll must not invoke the backend"
+        );
+
+        release_guard.0.send(()).expect("release blocked refresh");
+        finished_rx.await.expect("blocking refresh must finish");
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while in_flight.load(Ordering::Acquire) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("in-flight guard must clear after blocking work returns");
+
+        let recovered = refresh_physical_topology_off_lock(
+            Arc::clone(&capture),
+            Arc::clone(&in_flight),
+            Duration::from_secs(1),
+        )
+        .await
+        .expect("poll after the stalled task exits must succeed");
+        assert_eq!(recovered.topology, initial);
+        assert!(recovered.complete);
+        assert_eq!(*refresh_calls.lock(), 2);
+        drop(release_guard);
+    }
+
+    #[tokio::test]
+    async fn e06_physical_refresh_entry_prunes_disappeared_bindings_without_enumerating() {
+        let initial = DisplayTopology {
+            displays: vec![
+                hotplug_descriptor(0, 0, 0, 640, 360),
+                hotplug_descriptor(1, 1280, 0, 800, 600),
+            ],
+            privacy_blank_screen: false,
+        };
+        let topology = Arc::new(Mutex::new(initial.clone()));
+        let bound_display_ids = Arc::new(Mutex::new(std::collections::BTreeSet::from([0u32, 1])));
+        let refresh_calls = Arc::new(Mutex::new(0usize));
+        let enumerate_calls = Arc::new(Mutex::new(0usize));
+        let capture: Arc<Mutex<Box<dyn FrameCaptureBackend>>> =
+            Arc::new(Mutex::new(Box::new(BindingRefreshCapture {
+                topology: Arc::clone(&topology),
+                bound_display_ids: Arc::clone(&bound_display_ids),
+                refresh_calls: Arc::clone(&refresh_calls),
+                enumerate_calls: Arc::clone(&enumerate_calls),
+            })));
+        let in_flight = Arc::new(AtomicBool::new(false));
+
+        let initial_refresh = refresh_physical_topology_off_lock(
+            Arc::clone(&capture),
+            Arc::clone(&in_flight),
+            Duration::from_secs(1),
+        )
+        .await
+        .expect("initial physical refresh");
+        assert!(initial_refresh.complete);
+        assert_eq!(initial_refresh.topology, initial);
+        assert_eq!(*refresh_calls.lock(), 1);
+        assert_eq!(
+            *enumerate_calls.lock(),
+            0,
+            "physical polling must use the binding-pruning refresh entry"
+        );
+        assert_eq!(
+            *bound_display_ids.lock(),
+            std::collections::BTreeSet::from([0u32, 1])
+        );
+
+        topology
+            .lock()
+            .displays
+            .retain(|display| display.display_id != 1);
+        let after_removal = refresh_physical_topology_off_lock(
+            Arc::clone(&capture),
+            Arc::clone(&in_flight),
+            Duration::from_secs(1),
+        )
+        .await
+        .expect("refresh after physical removal");
+        assert!(after_removal.complete);
+        assert_eq!(after_removal.topology.displays.len(), 1);
+        assert_eq!(*refresh_calls.lock(), 2);
+        assert_eq!(*enumerate_calls.lock(), 0);
+        assert_eq!(
+            *bound_display_ids.lock(),
+            std::collections::BTreeSet::from([0u32]),
+            "disappeared display binding must be released during physical polling"
+        );
     }
 
     #[test]

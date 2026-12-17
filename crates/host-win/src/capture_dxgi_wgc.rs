@@ -419,10 +419,36 @@ impl CursorShapeCache {
     }
 }
 
+/// Result of one physical display-topology refresh performed during an active session.
+///
+/// `complete` is false when at least one enumerated output could not be resolved to a stable
+/// identity. Callers must ignore an incomplete snapshot for hotplug removal decisions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PhysicalTopologyRefresh {
+    /// OS-enumerated topology at the time of this refresh.
+    pub topology: DisplayTopology,
+    /// True only when every enumerated output resolved cleanly.
+    pub complete: bool,
+}
+
 /// Abstract frame capture backend implemented by DXGI/WGC on Windows and synthetic 4K pattern generator for tests.
 pub trait FrameCaptureBackend: Send {
     /// Enumerates the current displays and returns the OS topology snapshot.
     fn enumerate_displays(&self) -> Result<DisplayTopology, CaptureError>;
+
+    /// Refreshes the OS topology for physical hotplug polling without changing IDD hints.
+    ///
+    /// Backends that own output bindings must prune bindings and pending cursors whose stable
+    /// identity disappeared. Backends without private binding state default to a complete
+    /// snapshot from `enumerate_displays`.
+    fn refresh_physical_display_topology(
+        &mut self,
+    ) -> Result<PhysicalTopologyRefresh, CaptureError> {
+        Ok(PhysicalTopologyRefresh {
+            topology: self.enumerate_displays()?,
+            complete: true,
+        })
+    }
 
     /// Refreshes the real OS topology after IDD arrival/removal. Synthetic backends may ignore the
     /// hints; real backends must resolve them without treating target IDs as DXGI ordinals.
@@ -787,8 +813,8 @@ pub mod windows_dxgi {
 
     use super::{
         CaptureError, CaptureTarget, CapturedFrame, CapturedPixelSource, CursorShapeCache,
-        FrameCaptureBackend, IddOsIdentity, WgcWindowCaptureConfig, now_us,
-        prismadesk_display_id_from_container_id,
+        FrameCaptureBackend, IddOsIdentity, PhysicalTopologyRefresh, WgcWindowCaptureConfig,
+        now_us, prismadesk_display_id_from_container_id,
     };
 
     #[link(name = "user32")]
@@ -1033,6 +1059,8 @@ pub mod windows_dxgi {
         identities: BTreeMap<u32, DxgiOutputIdentity>,
         /// Desktop rectangle per logical display id, used for cursor-to-display lookup.
         rects: Vec<(u32, RECT)>,
+        /// True when every enumerated output resolved to a reliable identity.
+        complete: bool,
     }
 
     /// Accumulates per-output DXGI enumeration results into a snapshot.
@@ -1102,6 +1130,7 @@ pub mod windows_dxgi {
                     self.errors.join("; ")
                 )));
             }
+            let complete = self.errors.is_empty();
             Ok(DisplayTopologySnapshot {
                 topology: DisplayTopology {
                     displays: self.displays,
@@ -1109,6 +1138,7 @@ pub mod windows_dxgi {
                 },
                 identities: self.identities,
                 rects: self.rects,
+                complete,
             })
         }
     }
@@ -1877,6 +1907,23 @@ pub mod windows_dxgi {
         }
     }
 
+    /// Drops cached output bindings and pending cursors that no longer match `identities`.
+    ///
+    /// Bindings are matched by stable identity, so a renumbered or recreated output releases its
+    /// old duplication even when the logical display id is still present. Pending cursors only
+    /// depend on the display id still existing.
+    fn retain_current_display_bindings<B, C>(
+        outputs: &mut BTreeMap<u32, B>,
+        binding_identity: impl for<'a> Fn(&'a B) -> &'a DxgiOutputIdentity,
+        pending_cursors: &mut BTreeMap<u32, C>,
+        identities: &BTreeMap<u32, DxgiOutputIdentity>,
+    ) {
+        outputs.retain(|display_id, output| {
+            identities.get(display_id) == Some(binding_identity(output))
+        });
+        pending_cursors.retain(|display_id, _| identities.contains_key(display_id));
+    }
+
     /// Real Windows DXGI Output Duplication capture engine: one independent
     /// duplication and persistent VRAM texture per display, so every output can be its own track.
     pub struct DxgiWgcCaptureBackend {
@@ -2585,12 +2632,42 @@ pub mod windows_dxgi {
         /// stable identity disappeared or changed. Call this after every IDD hotplug/resize.
         pub fn refresh_display_topology(&mut self) -> Result<DisplayTopology, CaptureError> {
             let snapshot = self.collect_display_topology_snapshot()?;
-            self.outputs.retain(|display_id, output| {
-                snapshot.identities.get(display_id) == Some(&output.identity)
-            });
-            self.pending_cursors
-                .retain(|display_id, _| snapshot.identities.contains_key(display_id));
+            retain_current_display_bindings(
+                &mut self.outputs,
+                |output| &output.identity,
+                &mut self.pending_cursors,
+                &snapshot.identities,
+            );
             Ok(self.install_display_topology_snapshot(snapshot))
+        }
+
+        /// Refreshes physical hotplug topology without touching IDD hints or bind backoff state.
+        ///
+        /// An incomplete snapshot is returned without pruning bindings or installing its lookup
+        /// tables, so one unresolved output cannot make a live display look removed. A complete
+        /// snapshot releases output duplications and pending cursors whose stable identity
+        /// disappeared or changed, then installs the new snapshot.
+        pub fn refresh_physical_display_topology(
+            &mut self,
+        ) -> Result<PhysicalTopologyRefresh, CaptureError> {
+            let snapshot = self.collect_display_topology_snapshot()?;
+            if !snapshot.complete {
+                return Ok(PhysicalTopologyRefresh {
+                    topology: snapshot.topology,
+                    complete: false,
+                });
+            }
+            retain_current_display_bindings(
+                &mut self.outputs,
+                |output| &output.identity,
+                &mut self.pending_cursors,
+                &snapshot.identities,
+            );
+            let topology = self.install_display_topology_snapshot(snapshot);
+            Ok(PhysicalTopologyRefresh {
+                topology,
+                complete: true,
+            })
         }
 
         /// Replaces the full set of current IDD arrival identities, then refreshes the topology.
@@ -2852,9 +2929,12 @@ pub mod windows_dxgi {
 
     #[cfg(test)]
     mod identity_degradation_tests {
+        use std::collections::BTreeMap;
+
         use super::{
             CursorState, DisplayTopologySnapshotBuilder, DxgiOutputIdentity, OutputFailure,
-            QdcMonitorPath, build_direct_idd_paths, output_key, win32_cursor_on_display,
+            QdcMonitorPath, build_direct_idd_paths, output_key, retain_current_display_bindings,
+            win32_cursor_on_display,
         };
         use crate::capture_dxgi_wgc::{CaptureError, IddOsIdentity};
         use crate::virtual_display::VirtualDisplayController;
@@ -2956,6 +3036,10 @@ pub mod windows_dxgi {
             assert!(!snapshot.identities.contains_key(&100));
             assert_eq!(snapshot.rects.len(), 1);
             assert_eq!(snapshot.rects[0].0, 0);
+            assert!(
+                !snapshot.complete,
+                "an unresolved output must mark the snapshot partial"
+            );
         }
 
         #[test]
@@ -2979,6 +3063,10 @@ pub mod windows_dxgi {
                 .finish()
                 .expect("zero enumerated outputs is a reliable empty snapshot");
             assert!(empty.topology.displays.is_empty());
+            assert!(
+                empty.complete,
+                "zero enumerated outputs is a complete snapshot"
+            );
         }
 
         #[test]
@@ -2999,6 +3087,10 @@ pub mod windows_dxgi {
             let snapshot = builder.finish().expect("first output stays healthy");
             assert_eq!(snapshot.topology.displays.len(), 1);
             assert_eq!(snapshot.topology.displays[0].name, r"\\.\DISPLAY1");
+            assert!(
+                !snapshot.complete,
+                "a conflicting output must mark the snapshot partial"
+            );
             assert_eq!(
                 snapshot
                     .identities
@@ -3006,6 +3098,62 @@ pub mod windows_dxgi {
                     .map(|id| id.device_name.as_str()),
                 Some(r"\\.\DISPLAY1")
             );
+        }
+
+        #[test]
+        fn physical_refresh_pruning_releases_disappeared_and_changed_bindings() {
+            struct FakeBinding {
+                identity: DxgiOutputIdentity,
+            }
+
+            let mut outputs = BTreeMap::from([
+                (
+                    0,
+                    FakeBinding {
+                        identity: identity(0, r"\\.\DISPLAY1", false),
+                    },
+                ),
+                (
+                    1,
+                    FakeBinding {
+                        identity: identity(1, r"\\.\DISPLAY2", false),
+                    },
+                ),
+                (
+                    3,
+                    FakeBinding {
+                        identity: identity(3, r"\\.\DISPLAY4", false),
+                    },
+                ),
+            ]);
+            let mut pending_cursors = BTreeMap::from([(0, ()), (1, ()), (3, ())]);
+            let identities = BTreeMap::from([
+                (0, identity(0, r"\\.\DISPLAY1", false)),
+                (3, identity(3, r"\\.\DISPLAY9", false)),
+            ]);
+
+            retain_current_display_bindings(
+                &mut outputs,
+                |binding| &binding.identity,
+                &mut pending_cursors,
+                &identities,
+            );
+
+            assert!(
+                outputs.contains_key(&0),
+                "unchanged output binding must stay cached"
+            );
+            assert!(
+                !outputs.contains_key(&1),
+                "disappeared output binding must be released"
+            );
+            assert!(
+                !outputs.contains_key(&3),
+                "changed output identity must release its binding"
+            );
+            assert!(pending_cursors.contains_key(&0));
+            assert!(!pending_cursors.contains_key(&1));
+            assert!(pending_cursors.contains_key(&3));
         }
 
         #[test]
@@ -3109,10 +3257,12 @@ pub mod windows_dxgi {
                 r"\\.\PRISMA_EXTERNAL_100",
                 "IDD display 100 target id 7 now has container 0000, expected 1111; refusing stale target binding".into(),
             );
-            let actual = builder
-                .finish()
-                .expect("healthy output keeps snapshot")
-                .topology;
+            let snapshot = builder.finish().expect("healthy output keeps snapshot");
+            assert!(
+                !snapshot.complete,
+                "an unresolved IDD output must mark the snapshot partial"
+            );
+            let actual = snapshot.topology;
 
             let mut checked = Vec::new();
             controller.revalidate_pending_display_mapping_with_capture(&actual, |display_id| {
@@ -3199,6 +3349,14 @@ pub mod windows_dxgi {
         fn enumerate_displays(&self) -> Result<DisplayTopology, CaptureError> {
             let snapshot = self.collect_display_topology_snapshot()?;
             Ok(self.install_display_topology_snapshot(snapshot))
+        }
+
+        /// Forwards to the inherent refresh entry so physical hotplug polling prunes stale
+        /// bindings while leaving IDD hints and bind backoff state untouched.
+        fn refresh_physical_display_topology(
+            &mut self,
+        ) -> Result<PhysicalTopologyRefresh, CaptureError> {
+            DxgiWgcCaptureBackend::refresh_physical_display_topology(self)
         }
 
         /// Forwards to the inherent method so the IDD hints and topology are refreshed together.

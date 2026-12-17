@@ -489,6 +489,58 @@ impl VirtualDisplayController {
         self.topology = validated;
     }
 
+    /// Replaces only physical display descriptors in the committed topology.
+    ///
+    /// Physical hotplug polling calls this entry instead of any topology commit that reconciles
+    /// IDD lifecycle: `RemovalPending` ownership, `pending_idd_cleanup`, driver OS identities,
+    /// capture-validation state and every ownership state are left untouched. Caller-supplied
+    /// virtual descriptors are ignored; controller-owned virtual descriptors are kept verbatim,
+    /// and the privacy blanking bit plus existing physical Seamless sandbox markers are preserved.
+    pub fn commit_physical_display_topology(&mut self, mut validated: DisplayTopology) {
+        let virtual_displays: Vec<DisplayDescriptor> = self
+            .topology
+            .displays
+            .iter()
+            .filter(|display| display.is_virtual_idd)
+            .cloned()
+            .collect();
+        let virtual_ids: BTreeSet<u32> = virtual_displays
+            .iter()
+            .map(|display| display.display_id)
+            .collect();
+        let mut adopted = Vec::with_capacity(validated.displays.len().max(virtual_displays.len()));
+        let mut seen_virtual = BTreeSet::new();
+        for mut display in validated.displays {
+            if display.is_virtual_idd {
+                if let Some(owned) = virtual_displays
+                    .iter()
+                    .find(|owned| owned.display_id == display.display_id)
+                    && seen_virtual.insert(owned.display_id)
+                {
+                    adopted.push(owned.clone());
+                }
+                continue;
+            }
+            if virtual_ids.contains(&display.display_id) {
+                continue;
+            }
+            if let Some(previous) = self.topology.displays.iter().find(|previous| {
+                !previous.is_virtual_idd && previous.display_id == display.display_id
+            }) {
+                display.is_seamless_sandbox = previous.is_seamless_sandbox;
+            }
+            adopted.push(display);
+        }
+        for owned in virtual_displays {
+            if seen_virtual.insert(owned.display_id) {
+                adopted.push(owned);
+            }
+        }
+        validated.displays = adopted;
+        validated.privacy_blank_screen = self.topology.privacy_blank_screen;
+        self.topology = validated;
+    }
+
     /// Ranks one provisional output against one actual OS output, or returns `None` when they
     /// cannot be the same output.
     ///
@@ -3552,6 +3604,99 @@ mod tests {
         assert_eq!(command_ids(&log, "remove"), vec![100, 100]);
         controller.shutdown();
         assert_eq!(command_ids(&log, "remove"), vec![100, 100]);
+    }
+
+    #[test]
+    fn physical_hotplug_commit_preserves_removal_pending_ownership_and_shutdown_retries() {
+        let initial = topology(vec![physical_display(0)]);
+        let mut controller = VirtualDisplayController::new(initial).with_dry_run(true);
+        let log = Arc::new(Mutex::new(Vec::new()));
+        controller.command_log = Some(log.clone());
+        controller.apply_command(create_command()).unwrap();
+        controller
+            .forced_idd_outcomes
+            .push_back(IddCommandOutcome::WrittenUnverified(
+                "remove timeout".into(),
+            ));
+        controller
+            .apply_command(VirtualDisplayCommand::RemoveMonitor { display_id: 100 })
+            .unwrap();
+        assert_eq!(
+            controller.idd_ownership.get(&100),
+            Some(&IddOwnershipState::RemovalPending)
+        );
+        assert_eq!(topology_display_ids(&controller), vec![0]);
+
+        // The OS still enumerates the removal-pending 100 while physical display 1 is hotplugged.
+        // Passing an OS-style view that contains 100 must not reconcile IDD lifecycle.
+        let os_view = topology(vec![
+            physical_display(0),
+            physical_display(1),
+            preexisting_virtual_display(100, false),
+        ]);
+        controller.commit_physical_display_topology(os_view);
+        assert_eq!(
+            controller.idd_ownership.get(&100),
+            Some(&IddOwnershipState::RemovalPending),
+            "physical hotplug must not release removal-pending ownership"
+        );
+        assert_eq!(topology_display_ids(&controller), vec![0, 1]);
+
+        controller
+            .forced_idd_outcomes
+            .push_back(IddCommandOutcome::Applied(IddControlResponse {
+                request_id: 10,
+                op: "remove".into(),
+                display_id: 100,
+                ok: true,
+                ..Default::default()
+            }));
+        controller.shutdown();
+        assert!(controller.idd_ownership.is_empty());
+        assert_eq!(
+            command_ids(&log, "remove"),
+            vec![100, 100],
+            "shutdown must still retry the pending IDD remove"
+        );
+    }
+
+    #[test]
+    fn physical_hotplug_commit_keeps_confirmed_ownership_and_owned_virtual_descriptor() {
+        let initial = topology(vec![physical_display(0)]);
+        let mut controller = VirtualDisplayController::new(initial).with_dry_run(true);
+        controller.apply_command(create_command()).unwrap();
+        let virtual_before = controller
+            .topology()
+            .displays
+            .iter()
+            .find(|display| display.is_virtual_idd)
+            .cloned()
+            .expect("owned virtual display");
+        assert_eq!(
+            controller.idd_ownership.get(&100),
+            Some(&IddOwnershipState::Confirmed)
+        );
+        let mut rewritten = preexisting_virtual_display(100, true);
+        rewritten.width = 640;
+        let mut merged = topology(vec![physical_display(0), physical_display(1), rewritten]);
+        merged.privacy_blank_screen = true;
+        controller.commit_physical_display_topology(merged);
+        assert_eq!(
+            controller.idd_ownership.get(&100),
+            Some(&IddOwnershipState::Confirmed),
+            "physical hotplug must not advance confirmed ownership to appeared"
+        );
+        assert_eq!(
+            controller
+                .topology()
+                .displays
+                .iter()
+                .find(|display| display.is_virtual_idd),
+            Some(&virtual_before),
+            "caller-supplied virtual descriptors must be replaced by the owned descriptor"
+        );
+        assert!(!controller.topology().privacy_blank_screen);
+        assert_eq!(topology_display_ids(&controller), vec![0, 1, 100]);
     }
 
     #[test]
