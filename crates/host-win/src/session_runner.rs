@@ -30,6 +30,7 @@
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -600,8 +601,11 @@ pub struct HostSessionEngine {
     config: HostConfig,
     /// Signaling session ID bound by `set_session_id`; `0` until a session binds one.
     session_id: u64,
-    /// Whether control commands gated by `requires_authenticated_session` may run.
-    authenticated: bool,
+    /// A passwordless host satisfies only this half of authentication at construction.
+    password_verified: bool,
+    /// Every bound peer must request a supported initial mode, including passwordless peers.
+    initial_mode_accepted: bool,
+    media: Arc<MediaGate>,
     /// Whether legacy unsalted proofs are accepted while a non-zero `session_id` is bound.
     allow_unsalted_auth: bool,
     /// Consecutive failed `Authenticate` attempts observed in this session.
@@ -658,6 +662,38 @@ pub struct HostSessionEngine {
 // SAFETY: the raw D3D11 device pointer is only used to create encoders while the engine lock is held.
 unsafe impl Send for HostSessionEngine {}
 
+/// The engine lock pairs a capture (or NACK lookup) with its epoch and cache. Video and
+/// control share one sender, but direct audio/cursor sends must also finish before rejection.
+#[derive(Default)]
+struct MediaGate {
+    epoch: AtomicU64,
+    direct_sends: tokio::sync::RwLock<()>,
+}
+
+impl MediaGate {
+    fn current(&self) -> u64 {
+        self.epoch.load(Ordering::Acquire)
+    }
+
+    async fn send_if_current<T>(&self, epoch: u64, send: impl Future<Output = T>) -> Option<T> {
+        if self.current() != epoch {
+            return None;
+        }
+        Some(send.await)
+    }
+
+    async fn send_direct<T>(&self, epoch: u64, send: impl Future<Output = T>) -> Option<T> {
+        let _sending = self.direct_sends.read().await;
+        self.send_if_current(epoch, send).await
+    }
+
+    async fn wait_for_direct_sends(&self) {
+        // No engine lock is held across network I/O. Old work waiting for this lock will
+        // re-check its epoch after acquiring it, so only already-started sends can delay us.
+        drop(self.direct_sends.write().await);
+    }
+}
+
 impl HostSessionEngine {
     /// Creates an engine from explicit capture, audio and GPU inputs.
     ///
@@ -665,7 +701,7 @@ impl HostSessionEngine {
     /// topology and input mapper, and creates the initial per-display video tracks. When
     /// `d3d11_device` is `None` (synthetic mode), input injection, virtual displays and clipboard
     /// access run in dry-run mode; power and seamless-window OS calls are not affected. The
-    /// session starts authenticated only when no effective access password is configured.
+    /// initial tracks are also used for the hardware encoder check, not permission to stream.
     ///
     /// # Errors
     ///
@@ -704,11 +740,13 @@ impl HostSessionEngine {
         )));
         let power = PowerManager::new(config.dry_run_power);
 
-        let authenticated = config.effective_access_password().is_none();
+        let password_verified = config.effective_access_password().is_none();
         let mut engine = Self {
             config,
             session_id: 0,
-            authenticated,
+            password_verified,
+            initial_mode_accepted: false,
+            media: Arc::new(MediaGate::default()),
             allow_unsalted_auth: false,
             session_auth_failures: 0,
             auth_throttle: Arc::clone(&PROCESS_AUTH_THROTTLE),
@@ -761,7 +799,11 @@ impl HostSessionEngine {
         let audio = Box::new(VirtualSilentAudioCapturer::new(
             AudioCaptureConfig::default(),
         ));
-        Self::new(config, capture, audio, gpu, None)
+        let mut engine = Self::new(config, capture, audio, gpu, None)?;
+        // A standalone synthetic preview has no peer and selects the default desktop locally.
+        // Binding any session ID (including zero) always requires an explicit Authenticate.
+        engine.initial_mode_accepted = engine.password_verified;
+        Ok(engine)
     }
 
     /// Brings the track set in line with the view mode and topology: one track, with its own
@@ -951,9 +993,25 @@ impl HostSessionEngine {
         Self::new_synthetic_rtx5070ti(config, 1920, 1080)
     }
 
-    /// Returns whether the session is authenticated or passwordless.
+    /// Returns whether both the password check and the initial view selection succeeded.
     pub fn is_authenticated(&self) -> bool {
-        self.authenticated
+        self.password_verified && self.initial_mode_accepted
+    }
+
+    fn can_stream(&self) -> bool {
+        self.is_authenticated() && !self.application_capture_rejected
+    }
+
+    fn reject_application_capture(&mut self) -> Vec<SessionOutboundAction> {
+        self.media.epoch.fetch_add(1, Ordering::AcqRel);
+        // A blocking FEC job may finish after a desktop restart. It only has the old cache,
+        // so even reused track/frame IDs cannot expose its shards through a new NACK.
+        self.retransmit_cache = Arc::new(Mutex::new(OutboundShardRetransmitCache::new(
+            self.config.retransmit_cache_size,
+        )));
+        self.application_capture_rejected = true;
+        self.mapped_display_ids = None;
+        self.ensure_tracks()
     }
 
     /// Binds the signaling session ID used in salted password proofs.
@@ -962,6 +1020,7 @@ impl HostSessionEngine {
     /// the ID is `0`, salted and unsalted proofs are both accepted.
     pub fn set_session_id(&mut self, session_id: u64) {
         self.session_id = session_id;
+        self.initial_mode_accepted = false;
     }
 
     /// Returns the bound signaling session ID (`0` when unbound).
@@ -1104,7 +1163,7 @@ impl HostSessionEngine {
         now: Instant,
     ) -> Result<Vec<SessionOutboundAction>, HostError> {
         // Commands that mutate host state are never executed before authentication.
-        if msg.requires_authenticated_session() && !self.authenticated {
+        if msg.requires_authenticated_session() && !self.is_authenticated() {
             warn!(?msg, "rejecting unauthenticated control command");
             return Ok(Vec::new());
         }
@@ -1174,6 +1233,7 @@ impl HostSessionEngine {
                 };
                 // Application window capture is not implemented yet; reject the request instead
                 // of accepting the session and streaming a desktop display in its place.
+                self.password_verified = accepted;
                 let unsupported_mode =
                     accepted && matches!(&requested_mode, SessionViewMode::SeamlessApp { .. });
                 let accepted = accepted && !unsupported_mode;
@@ -1223,7 +1283,7 @@ impl HostSessionEngine {
                         "invalid access password".to_string()
                     }
                 };
-                self.authenticated = accepted;
+                self.initial_mode_accepted = accepted;
                 // Advertise the DisplayReconcileV1 capability in the GPU name field.
                 actions.push(SessionOutboundAction::Control(ControlMessage::AuthResult {
                     accepted,
@@ -1241,10 +1301,7 @@ impl HostSessionEngine {
                     actions.extend(self.ensure_tracks());
                 } else {
                     if unsupported_mode {
-                        // Close the pre-created desktop tracks before the session ends so no
-                        // frame can leave for a rejected application session.
-                        self.application_capture_rejected = true;
-                        actions.extend(self.ensure_tracks());
+                        actions.extend(self.reject_application_capture());
                     }
                     // A rejected authentication ends the session: the runner flushes the
                     // AuthResult above and tears the transport down instead of reading more.
@@ -1379,10 +1436,7 @@ impl HostSessionEngine {
                     // to a desktop or sandbox display, stop existing tracks and withhold audio
                     // until the peer explicitly asks for full desktop again.
                     warn!(app_id = %app_id, "rejecting unsupported seamless application view mode");
-                    self.application_capture_rejected = true;
-                    // An explicit view-mode switch abandons any previous reconciliation selection.
-                    self.mapped_display_ids = None;
-                    actions.extend(self.ensure_tracks());
+                    actions.extend(self.reject_application_capture());
                     actions.push(SessionOutboundAction::Control(
                         ControlMessage::SeamlessEvent(SeamlessWindowEvent::AppLaunchFailed {
                             app_id: app_id.clone(),
@@ -1656,7 +1710,7 @@ impl HostSessionEngine {
     ///
     /// Returns an error when the audio backend fails to read packets.
     pub fn drain_audio_packets(&mut self) -> Result<Vec<AudioPacket>, HostError> {
-        if self.application_capture_rejected || !self.audio_enabled {
+        if !self.can_stream() || !self.audio_enabled {
             return Ok(Vec::new());
         }
         let packets = self.audio.drain_packets()?;
@@ -1672,7 +1726,7 @@ impl HostSessionEngine {
     /// Returns an empty list until the session is authenticated, and records the new payload as
     /// `last_clipboard` so a later `ClipboardRequest` can be served without the OS clipboard.
     pub fn poll_clipboard_updates(&mut self) -> Vec<ControlMessage> {
-        if !self.authenticated {
+        if !self.is_authenticated() {
             return Vec::new();
         }
         let Some(change) = self.clipboard.poll_change() else {
@@ -1695,7 +1749,7 @@ impl HostSessionEngine {
     /// Returns `None` until the session is authenticated. The first track supplies the frame ID;
     /// with no tracks the message reports `track_id = 1` and `video_frame_id = 0`.
     pub fn build_media_sync_clock(&self) -> Option<ControlMessage> {
-        if !self.authenticated {
+        if !self.is_authenticated() {
             return None;
         }
         let (track_id, video_frame_id) = self
@@ -1744,6 +1798,9 @@ impl HostSessionEngine {
             fec_overhead_percent: self.config.fec_overhead_percent,
             ..RawMediaTick::default()
         };
+        if !self.can_stream() {
+            return Ok(out);
+        }
         let tick_pts_us = self.monotonic_pts_us();
 
         let targets: Vec<(u16, CaptureTarget)> = self
@@ -2352,8 +2409,8 @@ async fn run_peer_session(
         )));
     }
     initial_engine.set_session_id(session_id);
+    let media = Arc::clone(&initial_engine.media);
     let engine = Arc::new(Mutex::new(initial_engine));
-    let retransmit_cache = engine.lock().retransmit_cache();
 
     // One egress task serializes every burst: control replies first, then NACK retransmissions,
     // then new-frame shards. Control therefore jumps ahead of queued video, and overlapping
@@ -2363,7 +2420,9 @@ async fn run_peer_session(
         /// Control message sent before any queued video.
         Control(ControlMessage),
         /// Batch of video shards sent as one frame burst.
-        Shards(Vec<EncodedVideoShard>),
+        Shards(u64, Vec<EncodedVideoShard>),
+        /// Drain independent sends from the revoked epoch before delivering the rejection.
+        MediaBarrier,
         /// Barrier that acknowledges once every earlier queued control reply was sent.
         Flush(tokio::sync::oneshot::Sender<()>),
     }
@@ -2373,6 +2432,7 @@ async fn run_peer_session(
     let (media_tx, mut media_rx) = tokio::sync::mpsc::channel::<EgressItem>(1);
     let egress_task = {
         let transport = Arc::clone(&transport);
+        let media = Arc::clone(&media);
         tokio::spawn(async move {
             loop {
                 let item = tokio::select! {
@@ -2387,9 +2447,16 @@ async fn run_peer_session(
                     EgressItem::Control(msg) => {
                         let _ = transport.send_control(&msg).await;
                     }
-                    EgressItem::Shards(batch) => {
+                    EgressItem::MediaBarrier => media.wait_for_direct_sends().await,
+                    EgressItem::Shards(epoch, batch) => {
                         for (sent, shard) in batch.iter().enumerate() {
-                            let _ = transport.send_video_shard(shard).await;
+                            if media
+                                .send_if_current(epoch, transport.send_video_shard(shard))
+                                .await
+                                .is_none()
+                            {
+                                break;
+                            }
                             // Yield periodically so a large keyframe burst does not monopolize
                             // the runtime worker.
                             if sent % 16 == 15 {
@@ -2408,6 +2475,7 @@ async fn run_peer_session(
     // Independent fast 5ms audio drain + periodic MediaSyncClock + OS clipboard change poller:
     // decoupled from video FPS & heavy keyframe FEC so 48kHz audio never underruns or bursts.
     let audio_aux_task = {
+        let media = Arc::clone(&media);
         let engine = Arc::clone(&engine);
         let transport = Arc::clone(&transport);
         let control_tx = control_tx.clone();
@@ -2421,9 +2489,9 @@ async fn run_peer_session(
                     continue;
                 }
                 tick_count = tick_count.wrapping_add(1);
-                let (audio_packets, clip_msgs, sync_clock) = {
+                let (epoch, audio_packets, clip_msgs, sync_clock) = {
                     let mut guard = engine.lock();
-                    if !guard.is_authenticated() {
+                    if !guard.can_stream() {
                         continue;
                     }
                     let pkts = guard.drain_audio_packets().unwrap_or_default();
@@ -2438,11 +2506,17 @@ async fn run_peer_session(
                     } else {
                         None
                     };
-                    (pkts, clips, sync)
+                    (media.current(), pkts, clips, sync)
                 };
 
                 for pkt in &audio_packets {
-                    let _ = transport.send_audio(pkt).await;
+                    if media
+                        .send_direct(epoch, transport.send_audio(pkt))
+                        .await
+                        .is_none()
+                    {
+                        break;
+                    }
                 }
                 for msg in clip_msgs {
                     let _ = control_tx.send(EgressItem::Control(msg));
@@ -2459,7 +2533,7 @@ async fn run_peer_session(
     let media_task = {
         let engine = Arc::clone(&engine);
         let transport = Arc::clone(&transport);
-        let retransmit_cache = Arc::clone(&retransmit_cache);
+        let media = Arc::clone(&media);
         tokio::spawn(async move {
             let mut media_tick = tokio::time::interval(frame_period);
             // Never burst to catch up: a late tick just means the next frame is captured late.
@@ -2469,13 +2543,13 @@ async fn run_peer_session(
                 if transport.active_path().is_none() {
                     continue;
                 }
-                let raw = {
+                let (epoch, cache, raw) = {
                     let mut guard = engine.lock();
-                    if !guard.is_authenticated() {
+                    if !guard.can_stream() {
                         continue;
                     }
                     match guard.capture_and_encode_video_only() {
-                        Ok(raw) => raw,
+                        Ok(raw) => (media.current(), guard.retransmit_cache(), raw),
                         Err(err) => {
                             warn!("media tick failed: {err}");
                             continue;
@@ -2485,7 +2559,9 @@ async fn run_peer_session(
 
                 // Small, latency-sensitive items go out directly, before the video burst.
                 for cursor in &raw.cursors {
-                    let _ = transport.send_cursor(cursor).await;
+                    let _ = media
+                        .send_direct(epoch, transport.send_cursor(cursor))
+                        .await;
                 }
                 for ev in &raw.seamless_events {
                     let _ = transport
@@ -2494,7 +2570,6 @@ async fn run_peer_session(
                 }
 
                 // GF(256) FEC is CPU-bound: run it on the blocking pool, without the engine lock.
-                let cache = Arc::clone(&retransmit_cache);
                 let packetized = tokio::task::spawn_blocking(move || {
                     let shards = packetize_media_tick(&raw)?;
                     cache.lock().record_all(shards.clone());
@@ -2513,7 +2588,11 @@ async fn run_peer_session(
                     }
                 };
                 // Backpressure: wait until the egress task has room for this frame.
-                if media_tx.send(EgressItem::Shards(shards)).await.is_err() {
+                if media_tx
+                    .send(EgressItem::Shards(epoch, shards))
+                    .await
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -2551,6 +2630,7 @@ async fn run_peer_session(
                     // Resolve the observed peer source before taking the engine lock. Relay paths
                     // report the shared relay address, so they are bucketed globally only.
                     let auth_peer = auth_peer_source_from_path(transport.active_path());
+                    let epoch = media.current();
                     let (actions, authenticated_now) = {
                         let mut guard = engine.lock();
                         guard.set_auth_peer_source(auth_peer);
@@ -2563,6 +2643,11 @@ async fn run_peer_session(
                         }
                         (actions, authenticated_now)
                     };
+                    // Only this control loop advances the epoch. Queue the barrier on the same
+                    // FIFO as the rejection so a blocked audio send cannot overtake that reply.
+                    if epoch != media.current() {
+                        let _ = control_tx.send(EgressItem::MediaBarrier);
+                    }
                     // Show the anti-silent-control banner only after authentication succeeded;
                     // unauthenticated or rejected connections never reach this branch.
                     if authenticated_now && banner_guard.is_none() {
@@ -2587,7 +2672,7 @@ async fn run_peer_session(
                     // recovered when the client NACKs the missing shards again.
                     if !retransmit.is_empty()
                         && retransmit_tx
-                            .try_send(EgressItem::Shards(retransmit))
+                            .try_send(EgressItem::Shards(epoch, retransmit))
                             .is_err()
                     {
                         debug!(
@@ -3374,6 +3459,131 @@ mod tests {
         SessionViewMode::FullDesktop {
             active_display_ids: Vec::new(),
         }
+    }
+
+    #[test]
+    fn passwordless_peer_must_authenticate_a_supported_mode_before_media() {
+        for session_id in [0, 604] {
+            let mut engine = local_auth_engine("", session_id);
+            assert!(engine.password_verified && !engine.is_authenticated());
+            assert!(!engine.can_stream());
+            // Neither a ping nor a premature desktop switch substitutes for Authenticate.
+            engine
+                .handle_control_message(ControlMessage::Ping { client_send_us: 1 })
+                .unwrap();
+            assert!(
+                engine
+                    .handle_control_message(ControlMessage::SwitchViewMode(full_desktop_mode()))
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(
+                engine
+                    .capture_and_encode_video_only()
+                    .unwrap()
+                    .frames
+                    .is_empty()
+            );
+            assert!(engine.drain_audio_packets().unwrap().is_empty());
+            assert!(engine.build_media_sync_clock().is_none());
+            let actions = engine
+                .handle_control_message(ControlMessage::Authenticate {
+                    device_id: "open-peer".into(),
+                    password_proof_sha256: [0; 32],
+                    requested_mode: seamless_app_mode(),
+                })
+                .unwrap();
+            assert!(
+                matches!(actions.first(), Some(SessionOutboundAction::Control(ControlMessage::AuthResult { accepted: false, reason, .. })) if reason == SEAMLESS_APP_UNSUPPORTED_REASON)
+            );
+            assert!(!engine.can_stream() && engine.track_ids().is_empty());
+            let tick = engine.produce_media_tick().unwrap();
+            assert!(tick.video_shards.is_empty() && tick.audio_packets.is_empty());
+        }
+        let mut engine = local_auth_engine("", 605);
+        engine
+            .handle_control_message(auth_message("open-peer", [0; 32]))
+            .unwrap();
+        assert!(engine.can_stream());
+        let tick = engine.capture_and_encode().unwrap();
+        assert!(!tick.frames.is_empty() && !tick.audio_packets.is_empty());
+    }
+
+    #[tokio::test]
+    async fn seamless_rejection_fences_inflight_video_retransmits_and_direct_audio() {
+        let mut engine = local_auth_engine("", 606);
+        engine
+            .handle_control_message(auth_message("peer", [0; 32]))
+            .unwrap();
+        let media = Arc::clone(&engine.media);
+        let epoch = media.current();
+        let cache = engine.retransmit_cache();
+        let raw = engine.capture_and_encode().unwrap();
+        let shards = packetize_media_tick(&raw).unwrap();
+        cache.lock().record_all(shards.clone());
+        let header = &shards[0].header;
+        let nack = || {
+            ControlMessage::VideoFeedback(VideoFeedback::SelectiveNackSubstream {
+                track_id: header.track_id,
+                substream_id: header.substream_id,
+                frame_id: header.frame_id,
+                missing_shards: vec![header.shard_index],
+            })
+        };
+        let retx = engine.handle_control_message(nack()).unwrap();
+        assert!(matches!(
+            retx.as_slice(),
+            [SessionOutboundAction::RetransmitShard(_)]
+        ));
+        assert!(
+            media
+                .send_if_current(epoch, async { &shards[0] })
+                .await
+                .is_some()
+        );
+
+        // Hold one direct send open after the engine lock was released. The rejection must
+        // wait for that send, but a packet that has not started yet must never be sent.
+        let (done, blocked) = tokio::sync::oneshot::channel::<()>();
+        let sending = media.send_direct(epoch, blocked);
+        tokio::pin!(sending);
+        tokio::select! { biased;
+            _ = &mut sending => panic!("audio should still be in flight"),
+            _ = std::future::ready(()) => {}
+        }
+        let pending_audio = media.send_direct(epoch, async { &raw.audio_packets[0] });
+        engine
+            .handle_control_message(ControlMessage::SwitchViewMode(seamless_app_mode()))
+            .unwrap();
+        let barrier = media.wait_for_direct_sends();
+        tokio::pin!(barrier);
+        tokio::select! { biased;
+            _ = &mut barrier => panic!("rejection overtook in-flight audio"),
+            _ = std::future::ready(()) => {}
+        }
+        done.send(()).unwrap();
+        assert!(matches!(sending.await, Some(Ok(()))));
+        barrier.await;
+        assert!(pending_audio.await.is_none());
+        assert!(
+            media
+                .send_if_current(epoch, async { &shards[1..] })
+                .await
+                .is_none()
+        );
+        assert!(media.send_if_current(epoch, async { retx }).await.is_none());
+
+        // A late FEC job writes through its captured handle, not into the new desktop cache.
+        engine
+            .handle_control_message(ControlMessage::SwitchViewMode(full_desktop_mode()))
+            .unwrap();
+        cache.lock().record_all(packetize_media_tick(&raw).unwrap());
+        assert!(engine.handle_control_message(nack()).unwrap().is_empty());
+        assert!(media.send_direct(epoch, async { "old" }).await.is_none());
+        assert_eq!(
+            media.send_direct(media.current(), async { "new" }).await,
+            Some("new")
+        );
     }
 
     #[test]
