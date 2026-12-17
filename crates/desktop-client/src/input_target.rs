@@ -52,6 +52,28 @@ impl InputRoute {
     }
 }
 
+/// Returns whether `event` releases held state rather than starting new remote input.
+///
+/// Release events may still be delivered to a focused satellite surface while its stream is
+/// between generations, so a held key or button can never stay stuck on the host.
+pub fn is_release_event(event: &InputEvent) -> bool {
+    matches!(
+        event,
+        InputEvent::KeyboardKey { pressed: false, .. }
+            | InputEvent::MouseButton { pressed: false, .. }
+            | InputEvent::TouchPoint {
+                phase: prismadesk_proto::TouchPhase::Up | prismadesk_proto::TouchPhase::Cancel,
+                ..
+            }
+            | InputEvent::StylusPen {
+                phase: prismadesk_proto::TouchPhase::Up | prismadesk_proto::TouchPhase::Cancel,
+                ..
+            }
+            | InputEvent::ReleaseAllKeys
+    )
+}
+
+
 /// Which targets must receive a fail-safe release batch when input ownership transitions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReleaseTargets {
@@ -244,6 +266,10 @@ impl InputTargetState {
     }
 
     /// Resolves satellite input only when focus matches and its current stream was presented.
+    ///
+    /// Release events are the one exception: a focused satellite still receives key-ups,
+    /// button releases and touch/stylus endings while its stream is not ready, so an
+    /// in-progress press cannot stick on the host across a generation change.
     pub fn resolve_satellite_input_ready(
         &self,
         session: SessionId,
@@ -252,18 +278,20 @@ impl InputTargetState {
         broadcast: bool,
         stream_ready: bool,
     ) -> InputRoute {
-        if !stream_ready
-            || !self
-                .focused_satellite()
-                .is_some_and(|(id, display)| id == session && u64::from(display) == surface_id)
-        {
+        let Some((focused_session, display_id)) = self.focused_satellite() else {
+            return InputRoute::Paused;
+        };
+        if focused_session != session || u64::from(display_id) != surface_id {
+            return InputRoute::Paused;
+        }
+        if !stream_ready && !is_release_event(event) {
             return InputRoute::Paused;
         }
         let is_key = matches!(
             event,
             InputEvent::KeyboardKey { .. } | InputEvent::UnicodeText { .. }
         );
-        self.resolve(broadcast && is_key)
+        self.resolve_ungated(broadcast && is_key)
     }
 
     /// Change broadcast scope and return the old destinations that may still hold inputs.
@@ -280,6 +308,30 @@ impl InputTargetState {
     /// only applies when explicitly enabled; otherwise the focused satellite's session or the
     /// active tab owns the input.
     pub fn resolve(&self, broadcast: bool) -> InputRoute {
+        self.resolve_ungated(broadcast)
+    }
+
+    /// Resolves global input routes while gating any focused satellite on stream readiness.
+    ///
+    /// `satellite_ready` receives the focused satellite's session and display id. When it
+    /// returns `false` every route (including broadcast) pauses, so hooked keys, system chords,
+    /// synthesized keys and device actions cannot reach a satellite whose current binding has
+    /// not presented a frame yet. A focused main window never queries the satellite gate.
+    pub fn resolve_with_ready(
+        &self,
+        broadcast: bool,
+        satellite_ready: impl FnOnce(SessionId, u32) -> bool,
+    ) -> InputRoute {
+        if let Some((session, display_id)) = self.focused_satellite()
+            && !satellite_ready(session, display_id)
+        {
+            return InputRoute::Paused;
+        }
+        self.resolve_ungated(broadcast)
+    }
+
+    /// Routes an already focus-verified event without applying the satellite readiness gate.
+    fn resolve_ungated(&self, broadcast: bool) -> InputRoute {
         if self.sessions.is_empty() {
             return InputRoute::Paused;
         }
@@ -853,6 +905,122 @@ mod tests {
                 .received
                 .iter()
                 .any(|ev| matches!(ev, InputEvent::ReleaseAllKeys))
+        );
+    }
+
+    #[test]
+    fn satellite_readiness_gates_global_routes_and_releases_still_pass_when_unready() {
+        let (mut state, a, b, c) = make_three();
+        state.on_satellite_focus(c, 20, true);
+
+        // An unready focused satellite pauses single and broadcast global routes.
+        for broadcast in [false, true] {
+            assert_eq!(
+                state.resolve_with_ready(broadcast, |sid, did| (sid, did) != (c, 20)),
+                InputRoute::Paused
+            );
+            assert_eq!(
+                state.resolve_with_ready(broadcast, |sid, did| (sid, did) == (c, 20)),
+                if broadcast {
+                    InputRoute::Broadcast
+                } else {
+                    InputRoute::Single(c)
+                }
+            );
+        }
+
+        // A focused main window does not consult the satellite readiness gate.
+        state.on_main_focus(true);
+        assert_eq!(
+            state.resolve_with_ready(false, |_, _| false),
+            InputRoute::Single(b),
+            "main window input stays routed to the active tab"
+        );
+
+        // Return to the unready satellite: releases still pass, new input is paused.
+        state.on_satellite_focus(c, 20, true);
+        let key_down = key(0x1E, 0x41, true);
+        let key_up = key(0x1E, 0x41, false);
+        let pointer = InputEvent::MouseMoveAbsolute {
+            surface_id: 20,
+            norm_x: 0.5,
+            norm_y: 0.5,
+        };
+        let mouse_down = InputEvent::MouseButton {
+            surface_id: 20,
+            button: prismadesk_proto::MouseButton::Left,
+            pressed: true,
+        };
+        let mouse_up = InputEvent::MouseButton {
+            surface_id: 20,
+            button: prismadesk_proto::MouseButton::Left,
+            pressed: false,
+        };
+        let touch_down = InputEvent::TouchPoint {
+            surface_id: 20,
+            pointer_id: 1,
+            phase: prismadesk_proto::TouchPhase::Down,
+            norm_x: 0.5,
+            norm_y: 0.5,
+        };
+        let touch_up = InputEvent::TouchPoint {
+            surface_id: 20,
+            pointer_id: 1,
+            phase: prismadesk_proto::TouchPhase::Up,
+            norm_x: 0.5,
+            norm_y: 0.5,
+        };
+        assert_eq!(
+            state.resolve_satellite_input_ready(c, 20, &key_down, false, false),
+            InputRoute::Paused
+        );
+        assert_eq!(
+            state.resolve_satellite_input_ready(c, 20, &pointer, false, false),
+            InputRoute::Paused
+        );
+        assert_eq!(
+            state.resolve_satellite_input_ready(c, 20, &mouse_down, false, false),
+            InputRoute::Paused
+        );
+        assert_eq!(
+            state.resolve_satellite_input_ready(c, 20, &touch_down, false, false),
+            InputRoute::Paused
+        );
+        assert_eq!(
+            state.resolve_satellite_input_ready(c, 20, &key_up, false, false),
+            InputRoute::Single(c)
+        );
+        assert_eq!(
+            state.resolve_satellite_input_ready(c, 20, &mouse_up, true, false),
+            InputRoute::Single(c),
+            "releases are never broadcast even when broadcast mode is enabled"
+        );
+        assert_eq!(
+            state.resolve_satellite_input_ready(c, 20, &touch_up, false, false),
+            InputRoute::Single(c)
+        );
+        assert_eq!(
+            state.resolve_satellite_input_ready(
+                c,
+                20,
+                &InputEvent::ReleaseAllKeys,
+                false,
+                false
+            ),
+            InputRoute::Single(c)
+        );
+        // Releases for another surface or session stay paused.
+        assert_eq!(
+            state.resolve_satellite_input_ready(a, 20, &key_up, false, false),
+            InputRoute::Paused
+        );
+        assert_eq!(
+            state.resolve_satellite_input_ready(c, 10, &key_up, false, false),
+            InputRoute::Paused
+        );
+        assert_eq!(
+            state.resolve_satellite_input_ready(c, 20, &key_down, true, true),
+            InputRoute::Broadcast
         );
     }
 }

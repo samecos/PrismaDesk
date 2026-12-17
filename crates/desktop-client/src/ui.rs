@@ -667,6 +667,10 @@ struct Viewer {
     satellite_closed_displays: BTreeSet<u32>,
     /// Per-display input watermark for the current track generation.
     satellite_input_watermarks: BTreeMap<u32, SatelliteInputWatermark>,
+    /// Focused-satellite `(display_id, window_generation)` that last satisfied the input
+    /// readiness gate. Any change (rebind, decoder reset, gate closing) proactively releases
+    /// held inputs so a pressed key or button cannot stick on the host.
+    satellite_input_gate: Option<(u32, u64)>,
     /// Last cursor dedup key forwarded to satellite windows, if any.
     last_cursor_key_sent: Option<SatelliteCursorDedupKey>,
     /// Display `surface_id` most recently targeted by the pointer.
@@ -698,7 +702,39 @@ impl Viewer {
         self.satellite_track_bindings.clear();
         self.satellite_closed_displays.clear();
         self.satellite_input_watermarks.clear();
+        self.satellite_input_gate = None;
     }
+}
+
+/// Discards receive-side audio accumulated while muted before unmuting.
+///
+/// Muting flushes the playback queue while keeping `latest_packet_pts_us` as the generation
+/// boundary. On unmute the remaining receive backlog is drained through
+/// [`AudioPlayer::discard_packet`] while the player stays muted, so backlogged old packets are
+/// never played in arrival order and only packets whose PTS is still ahead of the watermark
+/// are accepted afterwards. This can happen after arbitrary UI delays, bursts or mute periods,
+/// not only after a fast reconnect; protocol-level stream generation tags remain the
+/// long-term fix.
+fn resume_audio_after_backlog_discard(
+    audio_player: &AudioPlayer,
+    backlog: Vec<prismadesk_proto::AudioPacket>,
+) {
+    audio_player.set_muted(true);
+    for packet in backlog {
+        audio_player.discard_packet(&packet);
+    }
+    audio_player.set_muted(false);
+}
+
+/// Enables or disables one viewer's audio, draining receive-side backlog on unmute.
+fn set_viewer_audio_enabled(viewer: &mut Viewer, enabled: bool) {
+    if enabled && !viewer.audio_enabled {
+        let backlog = viewer.remote.drain_audio_packets();
+        resume_audio_after_backlog_discard(&viewer.audio_player, backlog);
+    } else if !enabled {
+        viewer.audio_player.set_muted(true);
+    }
+    viewer.audio_enabled = enabled;
 }
 
 /// Sends one privacy request without treating local intent as host confirmation.
@@ -846,6 +882,58 @@ fn resolve_completed_pin_target(
         && key.target.endpoint == target.signaling_endpoint
         && manual_pin_session_matches(&target, request_route, session_target_device_id))
     .then_some(target)
+}
+
+/// Rebuilds a first-use pin target for a retry from the saved manual peer records.
+///
+/// A retry never revives a failed attempt's authorization: it re-checks the same device
+/// record (device id, the peer signaling override resolved to the same endpoint and the
+/// cluster route) and returns a target only while the matching peer still has no pin. Routes
+/// for devices without a manual peer, with a different resolved endpoint, or whose peer is
+/// already pinned yield `None`, so retries never write another device's pin or overwrite an
+/// existing one.
+fn manual_pin_target_for_retry_from_peers(
+    manual_peers: &[ManualPeer],
+    mut resolve_endpoint: impl FnMut(Option<&str>) -> Option<String>,
+    request: &ConnectRequest,
+) -> Option<ManualPinTarget> {
+    let Route::Cluster {
+        cluster,
+        device_id,
+    } = &request.route
+    else {
+        return None;
+    };
+    let peer = manual_peers.iter().find(|peer| {
+        if peer.device_id.as_str() != device_id.as_str() || peer.has_pinned_host_pubkey() {
+            return false;
+        }
+        let signaling = (!peer.signaling.trim().is_empty()).then(|| peer.signaling.as_str());
+        resolve_endpoint(signaling)
+            .is_some_and(|endpoint| endpoint == cluster.signaling_endpoint)
+    })?;
+    let target = ManualPinTarget {
+        device_id: peer.device_id.clone(),
+        signaling: peer.signaling.clone(),
+        signaling_endpoint: cluster.signaling_endpoint.clone(),
+    };
+    manual_pin_target_matches_route(&target, &request.route).then_some(target)
+}
+
+/// Stores the first-use pin on one matching manual peer and returns its display label.
+///
+/// Returns `None` without modifying the record when a pin already exists, so a retry can never
+/// overwrite another connection's pin.
+fn commit_first_use_pin(peer: &mut ManualPeer, host_pubkey: [u8; 32]) -> Option<String> {
+    if peer.has_pinned_host_pubkey() {
+        return None;
+    }
+    peer.set_pinned_host_pubkey(host_pubkey);
+    Some(if peer.name.trim().is_empty() {
+        peer.device_id.clone()
+    } else {
+        peer.name.clone()
+    })
 }
 
 /// One connection attempt dispatched to the background worker.
@@ -1370,6 +1458,21 @@ impl DesktopApp {
         self.start_connect_with_pin(request, Some(pin_target));
     }
 
+    /// Rebuilds a first-use pin target for a retry request from the current manual peer records.
+    ///
+    /// The retry is a new attempt: the target is recomputed from the same saved device record
+    /// and is only returned while that peer is still unpinned.
+    fn manual_pin_target_for_retry(&self, request: &ConnectRequest) -> Option<ManualPinTarget> {
+        manual_pin_target_for_retry_from_peers(
+            &self.cfg.manual_peers,
+            |signaling| {
+                self.cluster_for(signaling)
+                    .map(|cluster| cluster.signaling_endpoint)
+            },
+            request,
+        )
+    }
+
     /// Records the first negotiated host public key for a manual peer only when the successful
     /// session provably belongs to the exact attempt token and target bound to that peer.
     ///
@@ -1414,12 +1517,9 @@ impl DesktopApp {
             self.notify("已连接，但未获取到对方主机公钥，未能记录钉扎指纹", true);
             return;
         };
-        let peer = &mut self.cfg.manual_peers[index];
-        peer.set_pinned_host_pubkey(host_pubkey);
-        let display = if peer.name.trim().is_empty() {
-            peer.device_id.clone()
-        } else {
-            peer.name.clone()
+        let Some(display) = commit_first_use_pin(&mut self.cfg.manual_peers[index], host_pubkey)
+        else {
+            return;
         };
         let saved = config::save(&self.cfg, &self.cfg_path);
         self.draft = self.cfg.clone();
@@ -1452,6 +1552,13 @@ impl DesktopApp {
 
     /// Queues a fresh connection attempt with an optional first-use TOFU target bound to the new
     /// attempt token.
+    /// Allocates one fresh monotonic attempt token shared by fresh attempts and retries.
+    fn allocate_attempt_id(&mut self) -> u64 {
+        let attempt_id = self.next_attempt_id;
+        self.next_attempt_id = self.next_attempt_id.wrapping_add(1).max(1);
+        attempt_id
+    }
+
     fn start_connect_with_pin(
         &mut self,
         request: ConnectRequest,
@@ -1460,8 +1567,7 @@ impl DesktopApp {
         if self.connecting.is_some() {
             return false;
         }
-        let attempt_id = self.next_attempt_id;
-        self.next_attempt_id = self.next_attempt_id.wrapping_add(1).max(1);
+        let attempt_id = self.allocate_attempt_id();
         let key = RecoveryKey::new(&request.route, attempt_id);
         self.queue_connect(QueuedConnect {
             key,
@@ -1498,35 +1604,47 @@ impl DesktopApp {
         true
     }
 
-    /// Dispatches one retained recovery entry to the worker using its original attempt key and
-    /// carried recovery state (including the automatic-retry budget).
+    /// Dispatches one retained recovery entry to the worker as a fresh attempt.
+    ///
+    /// The retry carries the saved recovery state (including the automatic-retry budget) but
+    /// gets a new attempt token and recomputes any first-use pin target from the saved peer
+    /// records, so a failed attempt's authorization is never reused or revived.
     fn dispatch_recovery_entry(&mut self, key: &RecoveryKey) -> bool {
         if self.connecting.is_some() {
             return false;
         }
-        let Some(entry) = self.connection_recoveries.get(key) else {
+        let Some(entry) = self.connection_recoveries.remove(key) else {
             return false;
         };
         if entry.in_flight {
+            self.connection_recoveries.insert(key.clone(), entry);
             return false;
         }
+        let attempt_id = self.allocate_attempt_id();
+        let new_key = RecoveryKey::new(&entry.request.route, attempt_id);
+        let pin_target = self.manual_pin_target_for_retry(&entry.request);
         let queued = QueuedConnect {
-            key: key.clone(),
+            key: new_key.clone(),
             request: entry.request.clone(),
-            pin_target: None,
+            pin_target,
             carried_recovery: Some(entry.recovery.clone()),
         };
         if !self.queue_connect(queued) {
-            if let Some(entry) = self.connection_recoveries.get_mut(key) {
-                entry
-                    .recovery
-                    .fail(FailureClass::Other, "连接线程不可用".into(), Instant::now());
-            }
+            let mut entry = entry;
+            entry
+                .recovery
+                .fail(FailureClass::Other, "连接线程不可用".into(), Instant::now());
+            self.connection_recoveries.insert(key.clone(), entry);
             return false;
         }
-        if let Some(entry) = self.connection_recoveries.get_mut(key) {
-            entry.in_flight = true;
-        }
+        self.connection_recoveries.insert(
+            new_key,
+            ConnectionRecovery {
+                request: entry.request,
+                recovery: entry.recovery,
+                in_flight: true,
+            },
+        );
         true
     }
 
@@ -1610,12 +1728,15 @@ impl DesktopApp {
     }
 
     /// Toggles audio output for the active session and sends the updated `AudioConfig`.
+    ///
+    /// Unmuting drains the receive-side backlog through the PTS high-water mark before
+    /// playback resumes, so backlogged old packets are discarded instead of played in order.
     fn toggle_active_audio_mute(&mut self) {
         if let Some(v) = self.sessions.get_mut(self.active_session_idx) {
-            v.audio_enabled = !v.audio_enabled;
-            v.audio_player.set_muted(!v.audio_enabled);
+            let enabled = !v.audio_enabled;
+            set_viewer_audio_enabled(v, enabled);
             let _ = v.remote.session.send_control(ControlMessage::AudioConfig {
-                enabled: v.audio_enabled,
+                enabled,
                 codec: AudioCodec::PcmI16Lossless,
                 sample_rate_hz: 48_000,
                 channels: 2,
@@ -1689,9 +1810,57 @@ impl DesktopApp {
         self.set_fullscreen(false);
     }
 
+    /// Returns whether the focused satellite window belongs to a connected session and has
+    /// presented a frame for its current window and track generation.
+    fn satellite_stream_ready(&self, session_id: SessionId, display_id: u32) -> bool {
+        let Some(viewer) = self.sessions.iter().find(|v| v.session_id == session_id) else {
+            return false;
+        };
+        if viewer.remote.session.stats().state != SessionConnectionState::Connected {
+            return false;
+        }
+        let Some(generation) = viewer.satellites.window_generation(display_id) else {
+            return false;
+        };
+        viewer.satellites_open && satellite_input_ready(viewer, display_id, generation)
+    }
+
     /// Resolves the current input destination from the focused window and broadcast flag.
+    ///
+    /// Every global input path (low-level hooked keys, synthesized paste keys, operator chords
+    /// and remote device controls) resolves through this route, so a focused satellite whose
+    /// current binding has not presented a frame blocks new input even in broadcast mode.
     fn target_route(&self) -> InputRoute {
-        self.input_targets.resolve(self.broadcast_input)
+        self.input_targets.resolve_with_ready(
+            self.broadcast_input,
+            |session, display_id| self.satellite_stream_ready(session, display_id),
+        )
+    }
+
+    /// Returns whether the low-level system-chord grabber may capture local input.
+    ///
+    /// Grabbing additionally requires a connected remote page, a route that is not paused by
+    /// the satellite input gate, and at least one connected session with main-window capture
+    /// or open satellite windows.
+    fn should_grab(&self) -> bool {
+        self.page == Page::Remote
+            && self.target_route() != InputRoute::Paused
+            && self.sessions.iter().any(|v| {
+                matches!(
+                    v.remote.session.stats().state,
+                    SessionConnectionState::Connected
+                ) && (v.captured || v.satellites_open)
+            })
+    }
+
+    /// Synchronizes the low-level chord grabber with [`Self::should_grab`].
+    fn sync_chord_grab_enabled(&self) {
+        if let Some(grabber) = &self.chord_grabber {
+            let should_grab = self.should_grab();
+            if grabber.is_grab_enabled() != should_grab {
+                grabber.set_grab_enabled(should_grab);
+            }
+        }
     }
 
     /// Returns the `(active_idx, broadcast)` pair expected by `dispatch_input_to_sinks` for the
@@ -2243,6 +2412,7 @@ impl DesktopApp {
                         satellite_track_bindings: Vec::new(),
                         satellite_closed_displays: BTreeSet::new(),
                         satellite_input_watermarks: BTreeMap::new(),
+                        satellite_input_gate: None,
                         last_cursor_key_sent: None,
                         surface_id: primary_surface,
                         last_topology_display_ids: initial_display_ids,
@@ -2362,6 +2532,7 @@ impl DesktopApp {
                 SatelliteInputEvent::Input {
                     surface_id,
                     generation,
+                    lifecycle,
                     event,
                 } => {
                     let Ok(display_id) = u32::try_from(surface_id) else {
@@ -2370,11 +2541,16 @@ impl DesktopApp {
                     let current = self.sessions[idx]
                         .satellites
                         .window_generation(display_id);
-                    if current != Some(generation) {
+                    let current_lifecycle = self.sessions[idx]
+                        .satellites
+                        .window_lifecycle(display_id);
+                    if current != Some(generation) || current_lifecycle != Some(lifecycle) {
                         continue;
                     }
-                    let route = if satellite_input_ready(&self.sessions[idx], display_id, generation)
-                    {
+                    let stream_ready = self.sessions[idx].remote.session.stats().state
+                        == SessionConnectionState::Connected
+                        && satellite_input_ready(&self.sessions[idx], display_id, generation);
+                    let route = if stream_ready {
                         self.input_targets.resolve_satellite_input(
                             session_id,
                             surface_id,
@@ -2382,7 +2558,14 @@ impl DesktopApp {
                             self.broadcast_input,
                         )
                     } else {
-                        InputRoute::Paused
+                        // Releases are still delivered while the stream gate is closed.
+                        self.input_targets.resolve_satellite_input_ready(
+                            session_id,
+                            surface_id,
+                            &event,
+                            self.broadcast_input,
+                            false,
+                        )
                     };
                     if route != InputRoute::Paused {
                         self.dispatch_input_batch(idx, route == InputRoute::Broadcast, &[event]);
@@ -2390,11 +2573,12 @@ impl DesktopApp {
                 }
                 SatelliteInputEvent::FocusChanged {
                     display_id,
-                    generation,
+                    lifecycle,
                     focused,
+                    ..
                 } => {
-                    if self.sessions[idx].satellites.window_generation(display_id)
-                        != Some(generation)
+                    if self.sessions[idx].satellites.window_lifecycle(display_id)
+                        != Some(lifecycle)
                     {
                         continue;
                     }
@@ -2402,10 +2586,11 @@ impl DesktopApp {
                 }
                 SatelliteInputEvent::WindowClosed {
                     display_id,
-                    generation,
+                    lifecycle,
+                    ..
                 } => {
-                    if self.sessions[idx].satellites.window_generation(display_id)
-                        != Some(generation)
+                    if self.sessions[idx].satellites.window_lifecycle(display_id)
+                        != Some(lifecycle)
                     {
                         continue;
                     }
@@ -2419,7 +2604,6 @@ impl DesktopApp {
                         display_id,
                     );
                     viewer.satellites.close_window(display_id);
-                    viewer.satellite_input_watermarks.remove(&display_id);
                     viewer.satellite_closed_displays.insert(display_id);
                     if viewer.satellites.active_display_ids().is_empty() {
                         viewer.clear_satellite_state();
@@ -2430,11 +2614,7 @@ impl DesktopApp {
         }
 
         // Sync low-level `WH_KEYBOARD_LL` chord grabber with active capture state and drain grabbed events!
-        let should_grab = self.page == Page::Remote
-            && self
-                .sessions
-                .iter()
-                .any(|v| v.captured || v.satellites_open);
+        let should_grab = self.should_grab();
         let grabbed_events = if let Some(grabber) = &self.chord_grabber {
             if grabber.is_grab_enabled() != should_grab {
                 grabber.set_grab_enabled(should_grab);
@@ -2466,6 +2646,9 @@ impl DesktopApp {
 
         let mut mapping_notices = Vec::new();
         let mut satellite_window_updates: Vec<(SessionId, Vec<u32>)> = Vec::new();
+        let mut failed_satellite_sessions: Vec<SessionId> = Vec::new();
+        let mut satellite_gate_changed = false;
+        let focused_satellite = self.input_targets.focused_satellite();
         let all_at_once = self.cfg.multi_screen_all_at_once;
         let switch_now = Instant::now();
         let local_monitors = SatelliteWindowManager::enumerate_local_monitors();
@@ -2479,6 +2662,11 @@ impl DesktopApp {
                 snapshot.state,
                 SessionConnectionState::Disconnected | SessionConnectionState::Failed
             ) {
+                // Queue the cleanup even when recovery was already marked disconnected, so a
+                // failed session never keeps satellite focus or global grab eligibility.
+                if viewer.satellites_open {
+                    failed_satellite_sessions.push(viewer.session_id);
+                }
                 if viewer.remote.recovery.phase() != ConnectionPhase::Disconnected {
                     let detail = {
                         let events = viewer.remote.events.lock();
@@ -2914,6 +3102,25 @@ impl DesktopApp {
                     })
             });
 
+            // Track the focused satellite's readiness across frames. A change (window rebind,
+            // decoder reset or gate closing) proactively releases held inputs for every viewer.
+            let current_satellite_gate =
+                focused_satellite.and_then(|(focused_session, display_id)| {
+                    if focused_session != viewer.session_id {
+                        return None;
+                    }
+                    let generation = viewer.satellites.window_generation(display_id)?;
+                    (viewer.satellites_open
+                        && satellite_input_ready(viewer, display_id, generation))
+                    .then_some((display_id, generation))
+                });
+            if viewer.satellite_input_gate.is_some()
+                && viewer.satellite_input_gate != current_satellite_gate
+            {
+                satellite_gate_changed = true;
+            }
+            viewer.satellite_input_gate = current_satellite_gate;
+
             let arrived = arrived_display_ids(viewer);
             match viewer.display_switch.observe(&arrived, switch_now) {
                 display_switch::SwitchOutcome::Idle
@@ -2973,6 +3180,38 @@ impl DesktopApp {
                 // first valid frame has stayed stable for the required interval.
                 let _ = viewer.remote.recovery.tick(Instant::now());
             }
+        }
+
+        for &session_id in &failed_satellite_sessions {
+            // Close a failed session's satellite windows immediately, revoke its focus claim
+            // and release every session that may still hold inputs sent to it.
+            let old_route = self.target_route();
+            let old_focus = self.input_targets.focus_owner();
+            if let Some(viewer) = self
+                .sessions
+                .iter_mut()
+                .find(|v| v.session_id == session_id)
+            {
+                for (_tid, _meta, slot) in viewer.remote.tracks.track_snapshots() {
+                    slot.set_rgba_sink(None);
+                }
+                viewer.satellites.close_all();
+                viewer.clear_satellite_state();
+            }
+            self.input_targets
+                .clear_satellite_focus_for_session(session_id);
+            self.release_after_target_change(old_route, old_focus);
+            for viewer in &mut self.sessions {
+                release_viewer_holds(viewer, false);
+            }
+        }
+        if satellite_gate_changed {
+            for viewer in &mut self.sessions {
+                release_viewer_holds(viewer, false);
+            }
+        }
+        if !failed_satellite_sessions.is_empty() {
+            self.sync_chord_grab_enabled();
         }
 
         for (session_id, active_displays) in satellite_window_updates {
@@ -4432,10 +4671,10 @@ impl DesktopApp {
                     ))
                     .clicked()
                 {
-                    viewer.audio_enabled = !viewer.audio_enabled;
-                    viewer.audio_player.set_muted(!viewer.audio_enabled);
+                    let enabled = !viewer.audio_enabled;
+                    set_viewer_audio_enabled(viewer, enabled);
                     let _ = viewer.remote.session.send_control(ControlMessage::AudioConfig {
-                        enabled: viewer.audio_enabled,
+                        enabled,
                         codec: AudioCodec::PcmI16Lossless,
                         sample_rate_hz: 48_000,
                         channels: 2,
@@ -5713,6 +5952,10 @@ trait SatelliteSyncBackend {
     ) -> Result<(), String>;
     /// Returns a frame sink for `display_id`'s current window, or `None` when absent.
     fn make_frame_sink(&self, display_id: u32) -> Option<RgbaFrameSink>;
+    /// Returns and clears display IDs whose new or rebound windows need a fresh keyframe.
+    fn drain_keyframe_displays(&mut self) -> Vec<u32> {
+        Vec::new()
+    }
 }
 
 impl SatelliteSyncBackend for SatelliteWindowManager {
@@ -5747,6 +5990,10 @@ impl SatelliteSyncBackend for SatelliteWindowManager {
 
     fn make_frame_sink(&self, display_id: u32) -> Option<RgbaFrameSink> {
         SatelliteWindowManager::make_frame_sink(self, display_id)
+    }
+
+    fn drain_keyframe_displays(&mut self) -> Vec<u32> {
+        SatelliteWindowManager::drain_keyframe_displays(self)
     }
 }
 
@@ -6041,10 +6288,19 @@ fn sync_satellite_windows_with_report(
         }
     }
     let result = backend.sync_topology(&displays, mapping_report, track_displays);
-    // Replaced windows start with an empty mailbox; ask the host for a fresh keyframe so they
-    // show the current desktop without waiting for the next natural frame.
+    // Replaced windows and new or rebound windows that could not replay a retained frame start
+    // with an empty mailbox; ask the host for a fresh keyframe so they show the current desktop
+    // without waiting for the next natural frame. Draining on failure discards requests from
+    // windows that were rolled back by the failed sync.
+    let drained_keyframes = backend.drain_keyframe_displays();
+    let mut keyframe_displays = replaced_displays;
+    if result.is_ok() {
+        keyframe_displays.extend(drained_keyframes);
+    }
+    keyframe_displays.sort_unstable();
+    keyframe_displays.dedup();
     for &(track_id, display_id, _) in track_displays {
-        if replaced_displays.contains(&display_id) {
+        if keyframe_displays.contains(&display_id) {
             request_keyframe(track_id);
         }
     }
@@ -7484,6 +7740,107 @@ mod tests {
             vec![(1, false), (3, false), (1, true), (2, true), (3, false)]
         );
     }
+
+    #[test]
+    fn satellite_sync_requests_keyframe_for_drained_rebound_and_new_displays() {
+        struct FakeBackend {
+            replaced: Vec<u32>,
+            drained: Vec<u32>,
+            open: Vec<u32>,
+            sync_result: Result<(), String>,
+        }
+        impl SatelliteSyncBackend for FakeBackend {
+            fn displays_to_replace_or_remove(
+                &self,
+                _displays: &[DisplayDescriptor],
+                _mapping_report: Option<&DisplayMappingReport>,
+                _track_displays: &[(u16, u32, u64)],
+            ) -> Vec<u32> {
+                self.replaced.clone()
+            }
+            fn sync_topology(
+                &mut self,
+                _displays: &[DisplayDescriptor],
+                _mapping_report: Option<&DisplayMappingReport>,
+                _track_displays: &[(u16, u32, u64)],
+            ) -> Result<(), String> {
+                self.sync_result.clone()
+            }
+            fn make_frame_sink(&self, display_id: u32) -> Option<crate::decode::RgbaFrameSink> {
+                self.open.contains(&display_id).then(|| {
+                    Arc::new(|_view: crate::decode::RgbaFrameView<'_>| {})
+                        as crate::decode::RgbaFrameSink
+                })
+            }
+            fn drain_keyframe_displays(&mut self) -> Vec<u32> {
+                std::mem::take(&mut self.drained)
+            }
+        }
+        let display = |display_id: u32| DisplayDescriptor {
+            display_id,
+            name: format!("DISPLAY{display_id}"),
+            gpu_adapter_name: "test".into(),
+            is_primary: display_id == 10,
+            is_virtual_idd: false,
+            is_seamless_sandbox: false,
+            desktop_x: 0,
+            desktop_y: 0,
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60,
+            dpi_scale_percent: 100,
+            hdr_enabled: false,
+        };
+        let displays = vec![display(10), display(20), display(30)];
+        let track_displays = [(1u16, 10u32, 1u64), (2, 20, 1), (3, 30, 1)];
+
+        // Newly created or rebound windows that could not replay a frame ask for a keyframe even
+        // though they were not in the pre-sync replaced list.
+        let mut backend = FakeBackend {
+            replaced: Vec::new(),
+            drained: vec![30, 20, 20],
+            open: vec![10, 20, 30],
+            sync_result: Ok(()),
+        };
+        let mut keyframes = Vec::new();
+        let result = sync_satellite_windows_with(
+            &mut backend,
+            &displays,
+            None,
+            &track_displays,
+            |_track_id, _sink| {},
+            |track_id| keyframes.push(track_id),
+        );
+        assert_eq!(result, Ok(()));
+        assert_eq!(
+            keyframes,
+            vec![2, 3],
+            "drained display IDs request keyframes in track order, deduplicated"
+        );
+        assert!(backend.drained.is_empty(), "drained requests are consumed once");
+
+        // A failed sync discards drained requests because rollback restored or closed those
+        // windows instead of leaving them with empty mailboxes.
+        let mut backend = FakeBackend {
+            replaced: Vec::new(),
+            drained: vec![20],
+            open: vec![10],
+            sync_result: Err("display 30 failed".into()),
+        };
+        let mut keyframes = Vec::new();
+        let result = sync_satellite_windows_with(
+            &mut backend,
+            &displays,
+            None,
+            &track_displays,
+            |_track_id, _sink| {},
+            |track_id| keyframes.push(track_id),
+        );
+        assert_eq!(result, Err("display 30 failed".into()));
+        assert!(keyframes.is_empty());
+        assert!(backend.drained.is_empty());
+    }
+
     #[test]
     fn subscribed_track_displays_use_active_configuration_and_live_bindings_track_decoder_generation() {
         let tracks = subscribed_track_displays_from([1u16, 2, 3, 4, 5], |track_id| match track_id {
@@ -9050,6 +9407,180 @@ mod tests {
             signaling: signaling.to_string(),
             signaling_endpoint: signaling_endpoint.to_string(),
         }
+    }
+
+    fn test_pcm_audio_packet(sequence: u32, capture_pts_us: u64) -> prismadesk_proto::AudioPacket {
+        let frames = 480usize;
+        let mut payload = Vec::with_capacity(frames * 4);
+        for _ in 0..frames {
+            payload.extend_from_slice(&0i16.to_le_bytes());
+            payload.extend_from_slice(&0i16.to_le_bytes());
+        }
+        prismadesk_proto::AudioPacket {
+            sequence,
+            codec: prismadesk_proto::AudioCodec::PcmI16Lossless,
+            scope: prismadesk_proto::AudioCaptureScope::SystemGlobal,
+            sample_rate_hz: 48_000,
+            channels: 2,
+            frame_duration_us: 10_000,
+            capture_pts_us,
+            payload,
+        }
+    }
+
+    #[test]
+    fn resume_audio_after_backlog_discard_drops_old_backlog_and_keeps_pts_watermark() {
+        let clock = AvSyncClock::new();
+        let mut player = AudioPlayer::spawn_headless(clock);
+        player.stop();
+        player.set_muted(true);
+        let backlog = vec![
+            test_pcm_audio_packet(1, 60_020_000),
+            test_pcm_audio_packet(2, 60_000_000),
+        ];
+        resume_audio_after_backlog_discard(&player, backlog);
+        assert!(!player.is_muted());
+        assert_eq!(
+            player.telemetry().packets_received,
+            0,
+            "backlog packets are discarded instead of played"
+        );
+        assert_eq!(player.telemetry().queued_ms, 0.0);
+
+        // Delayed packets behind the retained high-water mark stay rejected; newer audio plays.
+        player.push_packet(test_pcm_audio_packet(3, 59_990_000));
+        assert_eq!(player.telemetry().packets_received, 0);
+        player.push_packet(test_pcm_audio_packet(4, 60_030_000));
+        let telemetry = player.telemetry();
+        assert_eq!(telemetry.packets_received, 1);
+        assert_eq!(telemetry.queued_ms, 10.0);
+    }
+
+    #[test]
+    fn manual_pin_retry_rebuilds_target_with_new_attempt_and_pins_only_its_device() {
+        let endpoint = "sig.example:21116";
+        let peers = vec![
+            ManualPeer {
+                device_id: "host-a".into(),
+                name: "Host A".into(),
+                signaling: String::new(),
+                pinned_host_pubkey: String::new(),
+            },
+            ManualPeer {
+                device_id: "host-b".into(),
+                name: "Host B".into(),
+                signaling: "sig-b.example:21116".into(),
+                pinned_host_pubkey: String::new(),
+            },
+        ];
+        let route_a = test_cluster_route("host-a", endpoint);
+        let request_a = ConnectRequest {
+            route: route_a.clone(),
+            password: String::new(),
+            label: "Host A".into(),
+            pinned_host_pubkey: None,
+        };
+        let resolve = |signaling: Option<&str>| {
+            Some(signaling.unwrap_or(endpoint).to_string())
+        };
+
+        // First manual connection fails: the failed attempt token is cleared and its pending
+        // target is gone. A retry allocates a fresh token and rebuilds the target from the
+        // same saved device record without reviving the failed authorization.
+        let failed_key = RecoveryKey::new(&route_a, 1);
+        let mut pending = PendingPinAttempts::default();
+        pending.register(failed_key.attempt_id, test_manual_pin("host-a", "", endpoint));
+        pending.clear(failed_key.attempt_id);
+        assert_eq!(
+            resolve_completed_pin_target(
+                &mut pending,
+                &failed_key,
+                Some(&test_manual_pin("host-a", "", endpoint)),
+                &route_a,
+                "host-a",
+            ),
+            None
+        );
+        let retry_key = RecoveryKey::new(&route_a, failed_key.attempt_id + 1);
+        let retry_target = manual_pin_target_for_retry_from_peers(&peers, &resolve, &request_a)
+            .expect("unpinned host-a peer yields a retry target");
+        assert_eq!(retry_target, test_manual_pin("host-a", "", endpoint));
+        pending.register(retry_key.attempt_id, retry_target.clone());
+        assert_eq!(
+            resolve_completed_pin_target(
+                &mut pending,
+                &failed_key,
+                Some(&retry_target),
+                &route_a,
+                "host-a",
+            ),
+            None,
+            "the failed attempt token stays unusable after a retry is queued"
+        );
+        let completed = resolve_completed_pin_target(
+            &mut pending,
+            &retry_key,
+            Some(&retry_target),
+            &route_a,
+            "host-a",
+        )
+        .expect("retry success resolves the rebuilt target");
+        assert_eq!(completed.device_id, "host-a");
+
+        // Persist the first-use key only to the matching peer record; another device stays
+        // untouched and an existing pin can never be overwritten.
+        let mut peers = peers;
+        let index = peers
+            .iter()
+            .position(|peer| {
+                peer.device_id == completed.device_id
+                    && peer.signaling.trim() == completed.signaling.trim()
+            })
+            .expect("matching peer record");
+        let host_key = [0x5Au8; 32];
+        assert_eq!(
+            commit_first_use_pin(&mut peers[index], host_key),
+            Some("Host A".to_string())
+        );
+        assert_eq!(peers[index].pinned_host_pubkey_bytes(), Ok(Some(host_key)));
+        assert!(
+            peers[1].pinned_host_pubkey.is_empty(),
+            "host-b record must not receive host-a's pin"
+        );
+        assert_eq!(
+            commit_first_use_pin(&mut peers[index], [0x11u8; 32]),
+            None
+        );
+        assert_eq!(peers[index].pinned_host_pubkey_bytes(), Ok(Some(host_key)));
+
+        // A different device resolves its own peer target, never host-a's.
+        let route_b = test_cluster_route("host-b", "sig-b.example:21116");
+        let request_b = ConnectRequest {
+            route: route_b.clone(),
+            password: String::new(),
+            label: "Host B".into(),
+            pinned_host_pubkey: None,
+        };
+        let target_b = manual_pin_target_for_retry_from_peers(&peers, &resolve, &request_b)
+            .expect("unpinned host-b peer yields its own target");
+        assert_eq!(target_b.device_id, "host-b");
+        assert_eq!(target_b.signaling_endpoint, "sig-b.example:21116");
+        assert_ne!(target_b.device_id, completed.device_id);
+
+        // Once pinned, retries no longer produce a first-use target; an endpoint mismatch also
+        // rejects the retry target.
+        assert_eq!(
+            manual_pin_target_for_retry_from_peers(&peers, &resolve, &request_a),
+            None
+        );
+        assert_eq!(
+            manual_pin_target_for_retry_from_peers(
+                &peers,
+                |_| Some("other.example:21116".to_string()),
+                &request_b
+            ),
+            None
+        );
     }
 
     #[test]
