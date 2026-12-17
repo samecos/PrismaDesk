@@ -15,7 +15,7 @@
 use std::collections::BTreeMap;
 
 use egui::{Event, ImeEvent, Key, PointerButton, Pos2, Rect};
-use prismadesk_proto::{InputEvent, MouseButton};
+use prismadesk_proto::{InputEvent, MouseButton, TouchPhase};
 
 /// A key in the form the host injects.
 ///
@@ -50,15 +50,41 @@ impl PointerTracker {
     }
 }
 
-/// Tracks every depressed `(scancode, vk_code, is_extended)` keyboard key and
-/// `(surface_id, MouseButton)` emitted to a remote session so focus loss, operator hotkeys, or
-/// session mode switches can atomically release all held inputs without leaving stuck modifiers.
+/// One active touch or stylus contact emitted to the remote host.
+#[derive(Debug, Clone, PartialEq)]
+enum HeldContact {
+    /// Active touch pointer identified by `(surface_id, pointer_id)` with its last position.
+    Touch {
+        surface_id: u64,
+        pointer_id: u32,
+        norm_x: f32,
+        norm_y: f32,
+    },
+    /// Active stylus contact on one surface with its last reported state.
+    Stylus {
+        surface_id: u64,
+        norm_x: f32,
+        norm_y: f32,
+        pressure: f32,
+        tilt_x: f32,
+        tilt_y: f32,
+        barrel_button: bool,
+        eraser: bool,
+    },
+}
+
+/// Tracks every depressed `(scancode, vk_code, is_extended)` keyboard key,
+/// `(surface_id, MouseButton)` and active touch/stylus contact emitted to a remote session so
+/// focus loss, operator hotkeys, or session mode switches can atomically release all held inputs
+/// without leaving stuck modifiers or primary pointer contacts.
 #[derive(Debug, Default, Clone)]
 pub struct HeldInputTracker {
     /// Keyed by `(scancode, is_extended)` -> `vk_code`.
     held_keys: BTreeMap<(u16, bool), u16>,
     /// Depressed `(surface_id, MouseButton)` pairs in press order.
     held_buttons: Vec<(u64, MouseButton)>,
+    /// Active touch and stylus contacts in contact order.
+    held_contacts: Vec<HeldContact>,
 }
 
 impl HeldInputTracker {
@@ -70,11 +96,13 @@ impl HeldInputTracker {
 
     /// Observes one outgoing [`InputEvent`] and updates held key/button state.
     ///
-    /// Presses add the key or button, releases remove it, and [`InputEvent::ReleaseAllKeys`]
-    /// clears everything. Key releases that do not match a recorded `(scancode, is_extended)`
-    /// entry fall back to removing every key with the same non-zero virtual-key code, covering
-    /// layout or scancode mismatches. Button presses are stored in press order and duplicates are
-    /// ignored. Other event kinds are ignored.
+    /// Presses add the key, button or touch/stylus contact, releases remove it, and
+    /// [`InputEvent::ReleaseAllKeys`] clears everything. Key releases that do not match a recorded
+    /// `(scancode, is_extended)` entry fall back to removing every key with the same non-zero
+    /// virtual-key code, covering layout or scancode mismatches. Button presses are stored in press
+    /// order and duplicates are ignored. Touch contacts are keyed by `(surface_id, pointer_id)`;
+    /// stylus contacts are keyed by `surface_id`, and Move updates their last reported state.
+    /// Other event kinds are ignored.
     pub fn observe(&mut self, event: &InputEvent) {
         match *event {
             InputEvent::KeyboardKey {
@@ -112,9 +140,106 @@ impl HeldInputTracker {
                 self.held_buttons
                     .retain(|&(sid, btn)| !(sid == surface_id && btn == button));
             }
+            InputEvent::TouchPoint {
+                surface_id,
+                pointer_id,
+                phase,
+                norm_x,
+                norm_y,
+            } => match phase {
+                TouchPhase::Down | TouchPhase::Move => {
+                    if let Some(HeldContact::Touch {
+                        norm_x: x,
+                        norm_y: y,
+                        ..
+                    }) = self.held_contacts.iter_mut().find(|contact| {
+                        matches!(
+                            contact,
+                            HeldContact::Touch { surface_id: sid, pointer_id: pid, .. }
+                                if *sid == surface_id && *pid == pointer_id
+                        )
+                    }) {
+                        *x = norm_x;
+                        *y = norm_y;
+                    } else {
+                        self.held_contacts.push(HeldContact::Touch {
+                            surface_id,
+                            pointer_id,
+                            norm_x,
+                            norm_y,
+                        });
+                    }
+                }
+                TouchPhase::Up | TouchPhase::Cancel => {
+                    self.held_contacts.retain(|contact| {
+                        !matches!(
+                            contact,
+                            HeldContact::Touch { surface_id: sid, pointer_id: pid, .. }
+                                if *sid == surface_id && *pid == pointer_id
+                        )
+                    });
+                }
+            },
+            InputEvent::StylusPen {
+                surface_id,
+                phase,
+                norm_x,
+                norm_y,
+                pressure,
+                tilt_x,
+                tilt_y,
+                barrel_button,
+                eraser,
+            } => match phase {
+                TouchPhase::Down | TouchPhase::Move => {
+                    if let Some(HeldContact::Stylus {
+                        norm_x: x,
+                        norm_y: y,
+                        pressure: p,
+                        tilt_x: tx,
+                        tilt_y: ty,
+                        barrel_button: barrel,
+                        eraser: eraser_mode,
+                        ..
+                    }) = self.held_contacts.iter_mut().find(|contact| {
+                        matches!(
+                            contact,
+                            HeldContact::Stylus { surface_id: sid, .. } if *sid == surface_id
+                        )
+                    }) {
+                        *x = norm_x;
+                        *y = norm_y;
+                        *p = pressure;
+                        *tx = tilt_x;
+                        *ty = tilt_y;
+                        *barrel = barrel_button;
+                        *eraser_mode = eraser;
+                    } else {
+                        self.held_contacts.push(HeldContact::Stylus {
+                            surface_id,
+                            norm_x,
+                            norm_y,
+                            pressure,
+                            tilt_x,
+                            tilt_y,
+                            barrel_button,
+                            eraser,
+                        });
+                    }
+                }
+                TouchPhase::Up | TouchPhase::Cancel => {
+                    self.held_contacts.retain(|contact| {
+                        !matches!(
+                            contact,
+                            HeldContact::Stylus { surface_id: sid, .. } if *sid == surface_id
+                        )
+                    });
+                }
+            },
             InputEvent::ReleaseAllKeys => {
                 self.held_keys.clear();
                 self.held_buttons.clear();
+                self.held_contacts.clear();
             }
             _ => {}
         }
@@ -142,23 +267,69 @@ impl HeldInputTracker {
         self.held_buttons.len()
     }
 
-    /// Returns `true` when no key or mouse button is currently held.
+    /// Returns the number of active touch and stylus contacts.
     #[allow(dead_code)]
-    pub fn is_empty(&self) -> bool {
-        self.held_keys.is_empty() && self.held_buttons.is_empty()
+    pub fn held_contact_count(&self) -> usize {
+        self.held_contacts.len()
     }
 
-    /// Drains all currently held mouse buttons and keyboard keys (releasing non-modifier keys
-    /// before modifier keys `Shift/Ctrl/Alt/Win`), followed by [`InputEvent::ReleaseAllKeys`].
+    /// Returns `true` when no key, mouse button or touch/stylus contact is currently held.
+    #[allow(dead_code)]
+    pub fn is_empty(&self) -> bool {
+        self.held_keys.is_empty() && self.held_buttons.is_empty() && self.held_contacts.is_empty()
+    }
+
+    /// Drains all currently held touch/stylus contacts, mouse buttons and keyboard keys
+    /// (releasing non-modifier keys before modifier keys `Shift/Ctrl/Alt/Win`), followed by
+    /// [`InputEvent::ReleaseAllKeys`].
     ///
-    /// Buttons are released first in press order, then keys with regular keys sorted by
-    /// `(scancode, extended)` before modifiers, then the final `ReleaseAllKeys` sentinel. The
-    /// tracker is empty afterwards; calling this on an empty tracker still returns one
-    /// `ReleaseAllKeys` event.
+    /// Active touch and stylus contacts are cancelled first with their last known coordinates so
+    /// a host that maps touch/pen input to the primary mouse button releases it. Buttons are
+    /// released next in press order, then keys with regular keys sorted by `(scancode, extended)`
+    /// before modifiers, then the final `ReleaseAllKeys` sentinel. The tracker is empty afterwards;
+    /// calling this on an empty tracker still returns one `ReleaseAllKeys` event.
     #[allow(dead_code)]
     pub fn release_all(&mut self) -> Vec<InputEvent> {
-        let mut out =
-            Vec::with_capacity(self.held_buttons.len() + self.held_keys.len() + 1);
+        let mut out = Vec::with_capacity(
+            self.held_contacts.len() + self.held_buttons.len() + self.held_keys.len() + 1,
+        );
+
+        for contact in self.held_contacts.drain(..) {
+            match contact {
+                HeldContact::Touch {
+                    surface_id,
+                    pointer_id,
+                    norm_x,
+                    norm_y,
+                } => out.push(InputEvent::TouchPoint {
+                    surface_id,
+                    pointer_id,
+                    phase: TouchPhase::Cancel,
+                    norm_x,
+                    norm_y,
+                }),
+                HeldContact::Stylus {
+                    surface_id,
+                    norm_x,
+                    norm_y,
+                    pressure,
+                    tilt_x,
+                    tilt_y,
+                    barrel_button,
+                    eraser,
+                } => out.push(InputEvent::StylusPen {
+                    surface_id,
+                    phase: TouchPhase::Cancel,
+                    norm_x,
+                    norm_y,
+                    pressure,
+                    tilt_x,
+                    tilt_y,
+                    barrel_button,
+                    eraser,
+                }),
+            }
+        }
 
         for (surface_id, button) in self.held_buttons.drain(..) {
             out.push(InputEvent::MouseButton {
@@ -765,5 +936,97 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn held_input_tracker_cancels_active_touch_and_stylus_contacts_on_release_all() {
+        let mut held = HeldInputTracker::new();
+        held.observe(&InputEvent::TouchPoint {
+            surface_id: 3,
+            pointer_id: 1,
+            phase: TouchPhase::Down,
+            norm_x: 0.25,
+            norm_y: 0.5,
+        });
+        held.observe(&InputEvent::TouchPoint {
+            surface_id: 3,
+            pointer_id: 1,
+            phase: TouchPhase::Move,
+            norm_x: 0.4,
+            norm_y: 0.6,
+        });
+        // A second contact that lifts normally must not remain tracked.
+        held.observe(&InputEvent::TouchPoint {
+            surface_id: 3,
+            pointer_id: 2,
+            phase: TouchPhase::Down,
+            norm_x: 0.1,
+            norm_y: 0.1,
+        });
+        held.observe(&InputEvent::TouchPoint {
+            surface_id: 3,
+            pointer_id: 2,
+            phase: TouchPhase::Up,
+            norm_x: 0.1,
+            norm_y: 0.1,
+        });
+        held.observe(&InputEvent::StylusPen {
+            surface_id: 4,
+            phase: TouchPhase::Down,
+            norm_x: 0.7,
+            norm_y: 0.3,
+            pressure: 0.8,
+            tilt_x: 0.1,
+            tilt_y: -0.2,
+            barrel_button: true,
+            eraser: false,
+        });
+        assert_eq!(held.held_contact_count(), 2);
+        assert!(!held.is_empty());
+
+        let releases = held.release_all();
+        assert!(held.is_empty());
+        assert_eq!(held.held_contact_count(), 0);
+        assert_eq!(
+            releases.first(),
+            Some(&InputEvent::TouchPoint {
+                surface_id: 3,
+                pointer_id: 1,
+                phase: TouchPhase::Cancel,
+                norm_x: 0.4,
+                norm_y: 0.6,
+            }),
+            "gate invalidation must cancel the active touch at its last position"
+        );
+        assert!(releases.contains(&InputEvent::StylusPen {
+            surface_id: 4,
+            phase: TouchPhase::Cancel,
+            norm_x: 0.7,
+            norm_y: 0.3,
+            pressure: 0.8,
+            tilt_x: 0.1,
+            tilt_y: -0.2,
+            barrel_button: true,
+            eraser: false,
+        }));
+        assert_eq!(releases.last(), Some(&InputEvent::ReleaseAllKeys));
+
+        // A cancelled contact is cleared; lifting a contact also removes it without a release.
+        held.observe(&InputEvent::TouchPoint {
+            surface_id: 5,
+            pointer_id: 9,
+            phase: TouchPhase::Down,
+            norm_x: 0.0,
+            norm_y: 0.0,
+        });
+        held.observe(&InputEvent::TouchPoint {
+            surface_id: 5,
+            pointer_id: 9,
+            phase: TouchPhase::Up,
+            norm_x: 0.0,
+            norm_y: 0.0,
+        });
+        assert!(held.is_empty());
+        assert_eq!(held.release_all(), vec![InputEvent::ReleaseAllKeys]);
     }
 }

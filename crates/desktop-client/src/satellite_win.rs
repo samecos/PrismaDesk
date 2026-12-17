@@ -832,6 +832,14 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
         ///
         /// The window thread takes a frame and calls this before `upload_and_present`, so a
         /// frame taken just before a rebind command is applied cannot present after it.
+        ///
+        /// Residual window accepted by design: a Rebind queued after this check returns (while
+        /// the window thread uploads and calls D3D11 Present) is applied on the next loop
+        /// iteration because the manager never holds the mailbox lock across Present. The old
+        /// frame may therefore finish presenting on screen for one frame; its telemetry keeps the
+        /// old applied generation, so the UI (which compares applied telemetry generation and the
+        /// actual window binding against the requested generation) never credits it to the new
+        /// binding or uses it to open input gating.
         fn frame_may_present(&self, frame_generation: u64) -> bool {
             self.apply_pending_rebind();
             self.frame_can_present(frame_generation)
@@ -2244,6 +2252,10 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
             if let Some(frame) = pending {
                 // Apply any rebind queued after the command drain and reject a superseded frame
                 // before Present, keeping the generation check serialized with the upload below.
+                // A Rebind arriving after this check is deliberately applied next iteration rather
+                // than locking the mailbox across Present; its old-generation receipt cannot unlock
+                // input or feed the rebound track because the UI requires the requested generation
+                // and the actual window binding to match.
                 if !mailbox.frame_may_present(frame.generation) {
                     continue;
                 }
@@ -2899,9 +2911,10 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
         /// Most recent frame retained per display so a rebound or recreated window can replay
         /// it immediately when its track binding still matches.
         replay_frames: HashMap<u32, PendingFrame>,
-        /// Displays whose new or rebound window had no matching frame to replay and therefore
-        /// needs a fresh keyframe from the host.
-        keyframe_requests: Vec<u32>,
+        /// Bindings whose new or rebound window had no matching frame to replay and therefore
+        /// need a fresh keyframe from the host, tagged with `(track_id, display_id,
+        /// track_generation)` so a later rollback only requests frames for the surviving binding.
+        keyframe_requests: Vec<(u16, u32, u64)>,
     }
 
     struct SyncAdapter<'a, F> {
@@ -2937,6 +2950,16 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
         fn restore_rebound_window(&mut self, display_id: u32, previous_binding: (u16, u64)) {
             self.inner
                 .restore_rebound_window(display_id, previous_binding);
+        }
+
+        fn can_reuse_window(&self, display_id: u32, monitor: LocalMonitorRect) -> bool {
+            self.inner.windows.get(&display_id).is_some_and(|existing| {
+                super::should_reuse_window(
+                    existing.mailbox.telem.closed.load(Ordering::Acquire),
+                    existing.monitor.placement(),
+                    monitor.placement(),
+                )
+            })
         }
     }
 
@@ -3111,10 +3134,23 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
                 .map(|worker| worker.mailbox.telem.lifecycle)
         }
 
+        /// Returns and clears the bindings whose windows requested a fresh keyframe since the
+        /// last call, sorted and deduplicated.
+        pub fn drain_keyframe_requests(&mut self) -> Vec<(u16, u32, u64)> {
+            let mut drained = std::mem::take(&mut self.keyframe_requests);
+            drained.sort_unstable();
+            drained.dedup();
+            drained
+        }
+
         /// Returns and clears the display IDs whose windows requested a fresh keyframe since the
         /// last call, sorted ascending and deduplicated.
         pub fn drain_keyframe_displays(&mut self) -> Vec<u32> {
-            let mut drained = std::mem::take(&mut self.keyframe_requests);
+            let mut drained: Vec<u32> = self
+                .drain_keyframe_requests()
+                .into_iter()
+                .map(|(_, display_id, _)| display_id)
+                .collect();
             drained.sort_unstable();
             drained.dedup();
             drained
@@ -3166,7 +3202,8 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
                 .get(&display_id)
                 .is_some_and(|frame| (frame.track_id, frame.track_generation) == binding);
             if !replayable {
-                self.keyframe_requests.push(display_id);
+                self.keyframe_requests
+                    .push((binding.0, display_id, binding.1));
                 return;
             }
             let Some(mut frame) = self.replay_frames.remove(&display_id) else {
@@ -3204,6 +3241,14 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
                     previous_binding.1,
                 );
             }
+        }
+
+        /// Returns the actual `(track_id, track_generation)` binding of `display_id`'s live
+        /// window, including a queued Rebind or rollback that the window thread has not applied yet.
+        pub fn window_track_binding(&self, display_id: u32) -> Option<(u16, u64)> {
+            self.windows
+                .get(&display_id)
+                .map(|worker| worker.track_binding())
         }
 
         /// Returns the final manager binding `(track_id, display_id, track_generation)` for
@@ -3401,6 +3446,18 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
         /// stops and joins its thread, so an outstanding sink never keeps the window alive; its
         /// generation check merely makes stale sinks inert. Returns `None` if no window is open for
         /// `display_id`.
+        pub fn make_frame_sink_for(
+            &self,
+            display_id: u32,
+            track_id: u16,
+        ) -> Option<RgbaFrameSink> {
+            let worker = self.windows.get(&display_id)?;
+            if worker.track_binding().0 != track_id {
+                return None;
+            }
+            self.make_frame_sink(display_id)
+        }
+
         pub fn make_frame_sink(&self, display_id: u32) -> Option<RgbaFrameSink> {
             let worker = self.windows.get(&display_id)?.clone();
             let generation = worker.requested_generation();
@@ -3550,14 +3607,41 @@ trait TopologySyncBackend {
     ) -> Result<WindowUpdate, String>;
     /// Restores a window rebound by this sync round back to its previous track binding.
     fn restore_rebound_window(&mut self, display_id: u32, previous_binding: (u16, u64));
+    /// Returns whether `display_id` already has a live window on `monitor` whose worker can be
+    /// reused (reused or rebound) instead of created or replaced.
+    ///
+    /// The conservative default treats every display as needing a create/replace operation; the
+    /// real adapter overrides it with `should_reuse_window`, so only backends that can prove reuse
+    /// defer the display to the second phase.
+    fn can_reuse_window(&self, _display_id: u32, _monitor: LocalMonitorRect) -> bool {
+        false
+    }
+}
+
+/// Rolls back the windows created or rebound by a failed sync round.
+fn rollback_topology_windows(
+    backend: &mut impl TopologySyncBackend,
+    created: &mut Vec<u32>,
+    rebound: &mut Vec<(u32, (u16, u64))>,
+) {
+    for &(display_id, previous_binding) in rebound.iter().rev() {
+        backend.restore_rebound_window(display_id, previous_binding);
+    }
+    created.sort_unstable();
+    created.dedup();
+    for display_id in created.drain(..) {
+        backend.close_window(display_id);
+    }
 }
 
 /// Reconciles satellite windows with a placement plan and rolls back this call's changes.
 ///
-/// Windows absent from `displays` are closed first. If creating or replacing a later display
-/// window fails, every window created by this call is closed again and every window rebound by
-/// this call is restored to its previous binding, so a failed sync never leaves partially created
-/// visible windows or mixed bindings behind.
+/// Windows absent from `displays` are closed first. The sync then creates or replaces every
+/// display that cannot reuse an existing window before it rebinds any reusable window, so a
+/// persistently failing new display cannot make an existing window rebind and roll back on every
+/// retry (A -> B -> A storms). If any step fails, every window rebound by this call is restored to
+/// its previous binding and every window created by this call is closed again, so a failed sync
+/// never leaves partially created visible windows or mixed bindings behind.
 fn sync_topology_windows(
     backend: &mut impl TopologySyncBackend,
     displays: &[DisplayDescriptor],
@@ -3575,25 +3659,31 @@ fn sync_topology_windows(
     for display_id in stale {
         backend.close_window(display_id);
     }
+    let requests: Vec<(&DisplayDescriptor, LocalMonitorRect)> = displays
+        .iter()
+        .zip(requested_monitors.iter().copied())
+        .collect();
+    let reusable: Vec<bool> = requests
+        .iter()
+        .map(|&(display, monitor)| backend.can_reuse_window(display.display_id, monitor))
+        .collect();
     let mut created: Vec<u32> = Vec::new();
     let mut rebound: Vec<(u32, (u16, u64))> = Vec::new();
-    for (display, monitor) in displays.iter().zip(requested_monitors.iter().copied()) {
-        match backend.open_or_update_window(display, monitor) {
-            Ok(WindowUpdate::Reused) => {}
-            Ok(WindowUpdate::Created) => created.push(display.display_id),
-            Ok(WindowUpdate::Rebound { previous_binding }) => {
-                rebound.push((display.display_id, previous_binding));
+    for phase_requires_reuse in [false, true] {
+        for (&(display, monitor), &can_reuse) in requests.iter().zip(reusable.iter()) {
+            if can_reuse != phase_requires_reuse {
+                continue;
             }
-            Err(err) => {
-                for &(display_id, previous_binding) in rebound.iter().rev() {
-                    backend.restore_rebound_window(display_id, previous_binding);
+            match backend.open_or_update_window(display, monitor) {
+                Ok(WindowUpdate::Reused) => {}
+                Ok(WindowUpdate::Created) => created.push(display.display_id),
+                Ok(WindowUpdate::Rebound { previous_binding }) => {
+                    rebound.push((display.display_id, previous_binding));
                 }
-                created.sort_unstable();
-                created.dedup();
-                for display_id in created {
-                    backend.close_window(display_id);
+                Err(err) => {
+                    rollback_topology_windows(backend, &mut created, &mut rebound);
+                    return Err(err);
                 }
-                return Err(err);
             }
         }
     }
@@ -4018,6 +4108,27 @@ impl SatelliteWindowManager {
         }
     }
 
+    /// Returns a frame sink for `display_id`'s window only when its actual track binding still
+    /// serves `track_id`, so a track whose window was rebound or rolled back to another track
+    /// is explicitly unwired instead of holding a sink for a mismatched binding.
+    ///
+    /// Always returns `None` on non-Windows platforms.
+    pub fn make_frame_sink_for(
+        &self,
+        display_id: u32,
+        track_id: u16,
+    ) -> Option<RgbaFrameSink> {
+        #[cfg(windows)]
+        {
+            self.inner.make_frame_sink_for(display_id, track_id)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (display_id, track_id);
+            None
+        }
+    }
+
     /// Updates hardware `HCURSOR` shape/visibility on the matching satellite window at 0ms lag.
     ///
     /// The window is selected by `cursor.surface_id as u32`; unknown surfaces are ignored, as is
@@ -4085,6 +4196,20 @@ impl SatelliteWindowManager {
         }
     }
 
+    /// Returns the actual `(track_id, track_generation)` binding of `display_id`'s live
+    /// window, or `None` when no window is open or on non-Windows platforms.
+    pub fn window_track_binding(&self, display_id: u32) -> Option<(u16, u64)> {
+        #[cfg(windows)]
+        {
+            self.inner.window_track_binding(display_id)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = display_id;
+            None
+        }
+    }
+
     /// Returns final `(track_id, display_id, track_generation)` bindings for live windows.
     pub fn window_track_bindings(&self) -> Vec<(u16, u32, u64)> {
         #[cfg(windows)]
@@ -4139,6 +4264,21 @@ impl SatelliteWindowManager {
         #[cfg(windows)]
         {
             self.inner.drain_keyframe_displays()
+        }
+        #[cfg(not(windows))]
+        {
+            Vec::new()
+        }
+    }
+
+    /// Returns and clears the `(track_id, display_id, track_generation)` bindings whose new
+    /// or rebound windows requested a fresh keyframe.
+    ///
+    /// Always returns an empty vector on non-Windows platforms.
+    pub fn drain_keyframe_requests(&mut self) -> Vec<(u16, u32, u64)> {
+        #[cfg(windows)]
+        {
+            self.inner.drain_keyframe_requests()
         }
         #[cfg(not(windows))]
         {
@@ -4381,6 +4521,137 @@ mod tests {
         assert_eq!(backend.restored, vec![(10, (1, 7))]);
         assert_eq!(backend.closed, vec![20]);
         assert_eq!(backend.windows, vec![(10, 2)]);
+    }
+
+    #[test]
+    fn sync_topology_windows_does_not_rebind_reusable_windows_before_new_window_failure() {
+        struct FakeBackend {
+            windows: Vec<(u32, u64)>,
+            next_generation: u64,
+            reusable: Vec<u32>,
+            rebind: Vec<(u32, (u16, u64))>,
+            fail_on: Option<u32>,
+            rebound_calls: Vec<u32>,
+            restored: Vec<(u32, (u16, u64))>,
+            closed: Vec<u32>,
+        }
+
+        impl TopologySyncBackend for FakeBackend {
+            fn window_snapshots(&self) -> Vec<(u32, u64)> {
+                self.windows.clone()
+            }
+
+            fn close_window(&mut self, display_id: u32) {
+                self.closed.push(display_id);
+                self.windows.retain(|(id, _)| *id != display_id);
+            }
+
+            fn can_reuse_window(&self, display_id: u32, _monitor: LocalMonitorRect) -> bool {
+                self.reusable.contains(&display_id)
+                    && self.windows.iter().any(|(id, _)| *id == display_id)
+            }
+
+            fn open_or_update_window(
+                &mut self,
+                display: &DisplayDescriptor,
+                _monitor: LocalMonitorRect,
+            ) -> Result<WindowUpdate, String> {
+                if self.fail_on == Some(display.display_id) {
+                    return Err(format!("display {} failed", display.display_id));
+                }
+                if let Some(&(_, previous_binding)) = self
+                    .rebind
+                    .iter()
+                    .find(|(id, _)| *id == display.display_id)
+                {
+                    self.rebound_calls.push(display.display_id);
+                    self.next_generation += 1;
+                    if let Some(entry) = self
+                        .windows
+                        .iter_mut()
+                        .find(|(id, _)| *id == display.display_id)
+                    {
+                        entry.1 = self.next_generation;
+                    }
+                    return Ok(WindowUpdate::Rebound { previous_binding });
+                }
+                if let Some(entry) = self
+                    .windows
+                    .iter_mut()
+                    .find(|(id, _)| *id == display.display_id)
+                {
+                    let _ = entry;
+                    return Ok(WindowUpdate::Reused);
+                }
+                self.next_generation += 1;
+                self.windows
+                    .push((display.display_id, self.next_generation));
+                Ok(WindowUpdate::Created)
+            }
+
+            fn restore_rebound_window(&mut self, display_id: u32, previous_binding: (u16, u64)) {
+                self.restored.push((display_id, previous_binding));
+            }
+        }
+
+        let descriptor = |display_id: u32| DisplayDescriptor {
+            display_id,
+            name: format!("DISPLAY{display_id}"),
+            gpu_adapter_name: "test".into(),
+            is_primary: display_id == 10,
+            is_virtual_idd: false,
+            is_seamless_sandbox: false,
+            desktop_x: 0,
+            desktop_y: 0,
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60,
+            dpi_scale_percent: 100,
+            hdr_enabled: false,
+        };
+        let monitor = LocalMonitorRect {
+            device_id: 1,
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+            work_left: 0,
+            work_top: 0,
+            work_right: 1920,
+            work_bottom: 1040,
+            is_primary: true,
+        };
+        let displays = vec![descriptor(10), descriptor(20)];
+        let requested = [monitor, monitor];
+        let mut backend = FakeBackend {
+            windows: vec![(10, 1)],
+            next_generation: 1,
+            reusable: vec![10],
+            rebind: vec![(10, (7, 3))],
+            fail_on: Some(20),
+            rebound_calls: Vec::new(),
+            restored: Vec::new(),
+            closed: Vec::new(),
+        };
+
+        // Display 20 cannot reuse a window and fails, so reusable display 10 must not be rebound
+        // and rolled back on every retry (the A -> B -> A storm).
+        let err = sync_topology_windows(&mut backend, &displays, &requested).unwrap_err();
+        assert_eq!(err, "display 20 failed");
+        assert!(
+            backend.rebound_calls.is_empty(),
+            "a failed new window must be attempted before rebinding any reusable window"
+        );
+        assert!(backend.restored.is_empty());
+        assert!(backend.closed.is_empty());
+        assert_eq!(backend.windows, vec![(10, 1)]);
+
+        // Once the new display succeeds, the reusable window is rebound in the second phase.
+        backend.fail_on = None;
+        sync_topology_windows(&mut backend, &displays, &requested).unwrap();
+        assert_eq!(backend.rebound_calls, vec![10]);
+        assert!(backend.restored.is_empty());
+        assert_eq!(backend.windows, vec![(10, 3), (20, 2)]);
     }
 
     #[cfg(windows)]
@@ -4886,8 +5157,8 @@ mod tests {
         assert!(!mgr.test_frame_can_present(10, 1));
         assert!(mgr.test_frame_can_present(10, rebound_gen));
         assert_eq!(mgr.telemetry(10).expect("telemetry").frames_presented, 0);
-        assert_eq!(mgr.inner.drain_keyframe_displays(), vec![10]);
-        assert!(mgr.inner.drain_keyframe_displays().is_empty());
+        assert_eq!(mgr.inner.drain_keyframe_requests(), vec![(2, 10, 5)]);
+        assert!(mgr.inner.drain_keyframe_requests().is_empty());
 
         // Restoring the previous binding replays the cached frame under the current generation
         // instead of requesting another keyframe.
@@ -4961,6 +5232,60 @@ mod tests {
         );
         sink(view(7));
         assert_eq!(mgr.test_latest_frame(10), Some((5, 7, 3)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn track_scoped_frame_sink_and_window_binding_follow_actual_rollback_binding() {
+        let (tx, _rx) = mpsc::channel();
+        let mut mgr = SatelliteWindowManager::new(tx);
+        let monitor = synthetic_monitor();
+        let spec = |track_id: u16, track_generation: u64| SatelliteDisplaySpec {
+            display_id: 10,
+            track_id,
+            track_generation,
+            name: "DISPLAY10".into(),
+            width: 1,
+            height: 1,
+            refresh_hz: 60,
+        };
+        mgr.inner.test_insert_window(spec(7, 3), monitor, 5, 0);
+        assert_eq!(mgr.window_track_binding(10), Some((7, 3)));
+        assert_eq!(mgr.window_track_binding(20), None);
+        assert!(
+            mgr.make_frame_sink_for(10, 8).is_none(),
+            "a track the window is not bound to must not receive a sink"
+        );
+        assert!(mgr.make_frame_sink_for(10, 7).is_some());
+        assert!(mgr.make_frame_sink_for(20, 7).is_none());
+
+        // Rebind to track 8, then roll back to track 7: binding queries and track-scoped sinks
+        // always follow the actual manager binding, even while Rebind is still queued.
+        mgr.inner
+            .open_or_update_window_on(spec(8, 1), monitor, false)
+            .expect("rebind to track 8");
+        assert_eq!(mgr.window_track_binding(10), Some((8, 1)));
+        assert!(mgr.make_frame_sink_for(10, 7).is_none());
+        assert!(mgr.make_frame_sink_for(10, 8).is_some());
+        mgr.inner.restore_rebound_window(10, (7, 3));
+        assert_eq!(mgr.window_track_binding(10), Some((7, 3)));
+        assert!(mgr.make_frame_sink_for(10, 8).is_none());
+        let sink = mgr
+            .make_frame_sink_for(10, 7)
+            .expect("rollback binding sink");
+        let view = |track_id| RgbaFrameView {
+            track_id,
+            frame_id: 1,
+            capture_pts_us: 500,
+            width: 1,
+            height: 1,
+            rgba: &[0, 0, 0, 255],
+        };
+        sink(view(8));
+        assert_eq!(mgr.test_latest_frame(10), None);
+        sink(view(7));
+        let generation = mgr.window_generation(10).expect("rollback generation");
+        assert_eq!(mgr.test_latest_frame(10), Some((generation, 7, 3)));
     }
 
     #[cfg(windows)]
