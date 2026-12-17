@@ -625,8 +625,8 @@ struct Viewer {
     last_cursor_seq_sent: (u64, i32, i32, u64, bool),
     /// Display `surface_id` most recently targeted by the pointer.
     surface_id: u64,
-    /// Last non-sandbox display count seen in the host topology, used to detect legacy hotplug.
-    last_topology_display_count: usize,
+    /// Last ordered preferred display IDs seen in the host topology, used to detect hotplug.
+    last_topology_display_ids: Vec<u32>,
     /// Request id of the last display-mapping report already announced to the operator.
     last_display_mapping_request_id: u64,
     /// Mirrors only a fully confirmed host privacy state for toolbar selection.
@@ -1373,8 +1373,13 @@ impl DesktopApp {
             batch,
             |idx, batch| {
                 let viewer = &mut self.sessions[idx];
-                viewer.held_inputs.observe_batch(batch);
-                let _ = viewer.remote.session.send_input_batch(batch.to_vec());
+                let batch =
+                    input_batch_for_display_switch(batch, viewer.display_switch.is_input_paused());
+                if batch.is_empty() {
+                    return;
+                }
+                viewer.held_inputs.observe_batch(&batch);
+                let _ = viewer.remote.session.send_input_batch(batch.into_owned());
             },
         );
     }
@@ -1607,46 +1612,24 @@ impl DesktopApp {
             closed_satellite_session = Some(viewer.session_id);
             self.notify("已关闭原生多屏独立窗口，恢复主控舱内嵌同显", false);
         } else {
-            let Some(topo) = viewer.remote.session.topology() else {
+            if viewer.remote.session.topology().is_none() {
                 self.notify("尚未收到远端多屏拓扑，请稍候重试", true);
                 return;
-            };
-            let preferred_ids = viewer.remote.preferred_display_ids(&topo);
-            let displays = display_switch::ordered_preferred_displays(&topo, &preferred_ids);
-            let mapping_report = viewer.remote.session.display_mapping_report();
-            let snapshots = viewer.remote.tracks.track_snapshots();
-            let sess = Arc::clone(&viewer.remote.session);
-            if let Err(err) = viewer.satellites.sync_topology(
-                &displays,
-                mapping_report.as_ref(),
-                |did| {
-                    snapshots
-                        .iter()
-                        .find(|(tid, _, _)| {
-                            sess.track_config(*tid)
-                                .is_some_and(|c| c.target_id == u64::from(did))
-                        })
-                        .map_or(did as u16, |(tid, _, _)| *tid)
-                },
-                true,
-            ) {
-                self.notify(format!("开启原生 D3D11 多屏窗口失败：{err}"), true);
-                return;
             }
-            for (tid, _meta, slot) in &snapshots {
-                let did = sess
-                    .track_config(*tid)
-                    .map_or(u32::from(*tid), |c| c.target_id as u32);
-                slot.set_rgba_sink(viewer.satellites.make_frame_sink(did));
+            match sync_satellite_windows(viewer) {
+                Ok(count) => {
+                    viewer.satellites_open = true;
+                    self.notify(
+                        format!(
+                            "已弹出 {count} 个原生 D3D11 Flip-Model (ALLOW_TEARING) 独立显示器窗口（Ctrl+Alt+Shift+F 切换无边框 1:1 全屏；裸 F11 转发给远端）"
+                        ),
+                        false,
+                    );
+                }
+                Err(err) => {
+                    self.notify(format!("开启原生 D3D11 多屏窗口失败：{err}"), true);
+                }
             }
-            viewer.satellites_open = true;
-            self.notify(
-                format!(
-                    "已弹出 {} 个原生 D3D11 Flip-Model (ALLOW_TEARING) 独立显示器窗口（Ctrl+Alt+Shift+F 切换无边框 1:1 全屏；裸 F11 转发给远端）",
-                    displays.len()
-                ),
-                false,
-            );
         }
         if let Some(session_id) = closed_satellite_session {
             let old_route = self.target_route();
@@ -1730,9 +1713,13 @@ impl DesktopApp {
                     } else {
                         MonitorLayoutMode::SingleDisplay(initial_single_id)
                     };
-                    let initial_disp_count = topology
+                    let initial_display_ids = topology
                         .as_ref()
-                        .map_or(0, |t| remote.preferred_display_ids(t).len());
+                        .map(|topo| {
+                            let preferred = remote.preferred_display_ids(topo);
+                            display_switch::ordered_preferred_ids(topo, &preferred)
+                        })
+                        .unwrap_or_default();
                     let primary_surface = u64::from(initial_single_id);
 
                     self.release_captured_modifiers();
@@ -1766,7 +1753,7 @@ impl DesktopApp {
                         satellites_open: false,
                         last_cursor_seq_sent: (u64::MAX, 0, 0, 0, false),
                         surface_id: primary_surface,
-                        last_topology_display_count: initial_disp_count,
+                        last_topology_display_ids: initial_display_ids,
                         last_display_mapping_request_id: 0,
                         privacy_mode_active: false,
                         privacy: PrivacyModeState::default(),
@@ -2174,12 +2161,23 @@ impl DesktopApp {
                 }
             }
 
+            let mut mapping_receipt_changed = false;
             if let Some(report) = viewer.remote.session.display_mapping_report()
                 && viewer.last_display_mapping_request_id != report.request_id
             {
                 viewer.last_display_mapping_request_id = report.request_id;
+                mapping_receipt_changed = true;
                 let mapped_ids = viewer.remote.mapped_display_ids().unwrap_or_default();
-                viewer.last_topology_display_count = mapped_ids.len();
+                let current_ids = viewer
+                    .remote
+                    .session
+                    .topology()
+                    .map(|topo| {
+                        let preferred = viewer.remote.preferred_display_ids(&topo);
+                        display_switch::ordered_preferred_ids(&topo, &preferred)
+                    })
+                    .unwrap_or_else(|| mapped_ids.clone());
+                update_topology_display_ids(&mut viewer.last_topology_display_ids, &current_ids);
                 if let MonitorLayoutMode::SingleDisplay(current) = viewer.layout_mode
                     && !mapped_ids.contains(&current)
                 {
@@ -2225,8 +2223,26 @@ impl DesktopApp {
                 viewer.privacy_mode_active = viewer.privacy.is_fully_active();
                 let non_sandbox = viewer.remote.preferred_display_ids(&topo);
                 let ordered_usable = display_switch::ordered_preferred_ids(&topo, &non_sandbox);
-                let count_changed = ordered_usable.len() != viewer.last_topology_display_count;
-                viewer.last_topology_display_count = ordered_usable.len();
+                let display_ids_changed = update_topology_display_ids(
+                    &mut viewer.last_topology_display_ids,
+                    &ordered_usable,
+                );
+                if should_resync_satellites(
+                    viewer.satellites_open,
+                    mapping_receipt_changed,
+                    display_ids_changed,
+                ) {
+                    match sync_satellite_windows(viewer) {
+                        Ok(_) if viewer.satellites.active_display_ids().is_empty() => {
+                            viewer.satellites_open = false;
+                        }
+                        Ok(_) => {}
+                        Err(err) => mapping_notices.push((
+                            format!("{}：同步原生卫星窗口失败：{err}", viewer.label),
+                            true,
+                        )),
+                    }
+                }
                 if let Some(target) = display_switch::reconcile_selection_on_topology(
                     selection_from_layout(viewer.layout_mode),
                     &ordered_usable,
@@ -2245,7 +2261,7 @@ impl DesktopApp {
                         false,
                     ));
                 } else if viewer.layout_mode == MonitorLayoutMode::AllScreensWall
-                    && count_changed
+                    && display_ids_changed
                     && !ordered_usable.is_empty()
                     && let Some(notice) = apply_display_selection(
                         viewer,
@@ -4538,6 +4554,44 @@ impl eframe::App for DesktopApp {
     }
 }
 
+/// Applies the per-session display-switch pause without suppressing release events.
+///
+/// Satellite windows and the global low-level keyboard hook both reach this filter through
+/// `dispatch_input_batch`. Releases remain deliverable so a key, button, touch or stylus contact
+/// held before the switch cannot stick on the old surface.
+fn input_batch_for_display_switch(
+    batch: &[InputEvent],
+    paused: bool,
+) -> std::borrow::Cow<'_, [InputEvent]> {
+    if !paused {
+        return std::borrow::Cow::Borrowed(batch);
+    }
+    std::borrow::Cow::Owned(
+        batch
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event,
+                    InputEvent::KeyboardKey { pressed: false, .. }
+                        | InputEvent::MouseButton { pressed: false, .. }
+                        | InputEvent::TouchPoint {
+                            phase: prismadesk_proto::TouchPhase::Up
+                                | prismadesk_proto::TouchPhase::Cancel,
+                            ..
+                        }
+                        | InputEvent::StylusPen {
+                            phase: prismadesk_proto::TouchPhase::Up
+                                | prismadesk_proto::TouchPhase::Cancel,
+                            ..
+                        }
+                        | InputEvent::ReleaseAllKeys
+                )
+            })
+            .cloned()
+            .collect(),
+    )
+}
+
 /// Dispatches an input batch to all sessions or strictly to the active session.
 ///
 /// Pure helper shared by the pointer, keyboard and system-chord paths: when `broadcast` is
@@ -4655,6 +4709,68 @@ fn selection_label(selection: DisplaySelection) -> String {
         DisplaySelection::Wall => "屏幕墙".to_string(),
         DisplaySelection::Single(display_id) => format!("显示器 {display_id}"),
     }
+}
+
+/// Returns whether open satellite windows must resynchronize after a mapping receipt or a
+/// usable-display-set change.
+fn should_resync_satellites(
+    satellites_open: bool,
+    mapping_receipt_changed: bool,
+    usable_display_ids_changed: bool,
+) -> bool {
+    satellites_open && (mapping_receipt_changed || usable_display_ids_changed)
+}
+
+/// Synchronizes open native satellite windows with the current topology and mapping report,
+/// then rebinds every live track's RGBA sink to the window for its remote display.
+///
+/// Existing sinks are cleared before `sync_topology` so windows removed or recreated on a new
+/// local monitor shut down before replacement sinks are installed. Returns the number of remote
+/// displays synchronized.
+fn sync_satellite_windows(viewer: &mut Viewer) -> Result<usize, String> {
+    let Some(topo) = viewer.remote.session.topology() else {
+        return Ok(0);
+    };
+    let preferred_ids = viewer.remote.preferred_display_ids(&topo);
+    let displays = display_switch::ordered_preferred_displays(&topo, &preferred_ids);
+    let mapping_report = viewer.remote.session.display_mapping_report();
+    let snapshots = viewer.remote.tracks.track_snapshots();
+    for (_tid, _meta, slot) in &snapshots {
+        slot.set_rgba_sink(None);
+    }
+    let sess = Arc::clone(&viewer.remote.session);
+    viewer.satellites.sync_topology(
+        &displays,
+        mapping_report.as_ref(),
+        |did| {
+            snapshots
+                .iter()
+                .find(|(tid, _, _)| {
+                    sess.track_config(*tid)
+                        .is_some_and(|c| c.target_id == u64::from(did))
+                })
+                .map_or(did as u16, |(tid, _, _)| *tid)
+        },
+        true,
+    )?;
+    for (tid, _meta, slot) in &snapshots {
+        let did = sess
+            .track_config(*tid)
+            .map_or(u32::from(*tid), |c| c.target_id as u32);
+        slot.set_rgba_sink(viewer.satellites.make_frame_sink(did));
+    }
+    Ok(displays.len())
+}
+
+/// Updates the ordered topology cache and reports any ID or ordering change, including
+/// same-count replacements that a display-count-only check would miss.
+fn update_topology_display_ids(cached: &mut Vec<u32>, current: &[u32]) -> bool {
+    if cached.as_slice() == current {
+        return false;
+    }
+    cached.clear();
+    cached.extend_from_slice(current);
+    true
 }
 
 /// Unified display-selection entry shared by the layout menu, number hotkeys, mapping reports
@@ -5411,6 +5527,214 @@ mod tests {
             );
         }
         assert_eq!(released_events[8], InputEvent::ReleaseAllKeys);
+    }
+
+    #[test]
+    fn display_switch_pause_filters_satellite_and_global_hook_input_per_session() {
+        let key_down = InputEvent::KeyboardKey {
+            scancode: 0x1E,
+            vk_code: 0x41,
+            pressed: true,
+            is_extended: false,
+        };
+        let key_up = InputEvent::KeyboardKey {
+            scancode: 0x1E,
+            vk_code: 0x41,
+            pressed: false,
+            is_extended: false,
+        };
+        let mouse_down = InputEvent::MouseButton {
+            surface_id: 10,
+            button: prismadesk_proto::MouseButton::Left,
+            pressed: true,
+        };
+        let mouse_up = InputEvent::MouseButton {
+            surface_id: 10,
+            button: prismadesk_proto::MouseButton::Left,
+            pressed: false,
+        };
+        let batch = vec![
+            key_down,
+            key_up.clone(),
+            mouse_down,
+            mouse_up.clone(),
+            InputEvent::UnicodeText {
+                text: "blocked".into(),
+            },
+            InputEvent::ReleaseAllKeys,
+        ];
+        let releases = vec![key_up, mouse_up, InputEvent::ReleaseAllKeys];
+        let paused = [false, true, false];
+
+        // The focused satellite or global hook targets only session 1: new input is paused, but
+        // release events still reach the old surface so nothing remains held.
+        let mut received: Vec<Vec<InputEvent>> = vec![Vec::new(); 3];
+        dispatch_input_to_sinks(3, 1, false, &batch, |idx, batch| {
+            let filtered = input_batch_for_display_switch(batch, paused[idx]);
+            received[idx].extend_from_slice(&filtered);
+        });
+        assert!(received[0].is_empty());
+        assert_eq!(received[1], releases);
+        assert!(received[2].is_empty());
+
+        // Broadcast keeps sessions 0 and 2 unchanged while only the switching session is paused.
+        let mut received: Vec<Vec<InputEvent>> = vec![Vec::new(); 3];
+        dispatch_input_to_sinks(3, 1, true, &batch, |idx, batch| {
+            let filtered = input_batch_for_display_switch(batch, paused[idx]);
+            received[idx].extend_from_slice(&filtered);
+        });
+        assert_eq!(received[0], batch);
+        assert_eq!(received[1], releases);
+        assert_eq!(received[2], batch);
+    }
+
+    #[test]
+    fn same_count_display_id_change_refreshes_the_wall_subscription() {
+        let mut cached = vec![10, 20];
+        assert!(!update_topology_display_ids(&mut cached, &[10, 20]));
+        assert!(update_topology_display_ids(&mut cached, &[10, 30]));
+        assert_eq!(cached, vec![10, 30]);
+        assert_eq!(
+            display_switch::switch_subscription(DisplaySelection::Wall, false, &cached),
+            Some(vec![10, 30]),
+            "replacing B with C at the same display count must produce a new subscription"
+        );
+    }
+
+    #[test]
+    fn satellites_resync_when_open_and_mapping_receipt_or_usable_display_ids_change() {
+        assert!(!should_resync_satellites(false, true, false));
+        assert!(!should_resync_satellites(false, false, true));
+        assert!(!should_resync_satellites(true, false, false));
+        assert!(should_resync_satellites(true, true, false));
+        assert!(should_resync_satellites(true, false, true));
+        assert!(should_resync_satellites(true, true, true));
+    }
+
+    #[test]
+    fn receipt_after_satellites_open_rebinds_monitor_slots_and_hotplug_updates_display_set() {
+        use prismadesk_proto::{
+            ClientMonitorSpec, DisplayDescriptor, DisplayMappingEntry, DisplayMappingReport,
+            DisplayMappingStatus, DisplayTopology,
+        };
+
+        let descriptor =
+            |display_id: u32, desktop_x: i32, width: u32, height: u32, is_primary: bool| {
+                DisplayDescriptor {
+                    display_id,
+                    name: format!("DISPLAY{display_id}"),
+                    gpu_adapter_name: "test".into(),
+                    is_primary,
+                    is_virtual_idd: false,
+                    is_seamless_sandbox: false,
+                    desktop_x,
+                    desktop_y: 0,
+                    width,
+                    height,
+                    refresh_hz: 60,
+                    dpi_scale_percent: 100,
+                    hdr_enabled: false,
+                }
+            };
+        let requested =
+            |display_index: u32, desktop_x: i32, width: u32, height: u32, is_primary: bool| {
+                ClientMonitorSpec {
+                    display_index,
+                    desktop_x,
+                    desktop_y: 0,
+                    width,
+                    height,
+                    refresh_hz: 60,
+                    dpi_scale_percent: 100,
+                    is_primary,
+                }
+            };
+
+        let remote_primary = descriptor(10, 0, 2560, 1440, true);
+        let remote_left = descriptor(20, -1920, 1920, 1080, false);
+        let local_monitors = vec![(-1920, 0, 1920, 1080), (0, 0, 2560, 1440)];
+
+        // Before any mapping receipt exists, open satellites bind in spatial slice order.
+        let before = display_switch::ordered_preferred_displays(
+            &DisplayTopology {
+                displays: vec![remote_primary.clone(), remote_left.clone()],
+                privacy_blank_screen: false,
+            },
+            &[10, 20],
+        );
+        assert_eq!(
+            display_switch::satellite_monitor_slots(&before, &local_monitors, None),
+            vec![0, 1]
+        );
+        assert!(should_resync_satellites(true, true, false));
+
+        // The receipt arrives after the windows are already open: remote display 20 is mapped
+        // to the right-hand primary monitor and display 10 to the left-hand monitor, so both
+        // open windows must rebind away from the initial spatial slot order.
+        let report = DisplayMappingReport {
+            request_id: 7,
+            entries: vec![
+                DisplayMappingEntry {
+                    display_index: 0,
+                    requested: requested(0, 0, 2560, 1440, true),
+                    applied: Some(remote_left.clone()),
+                    status: DisplayMappingStatus::Exact,
+                    detail: String::new(),
+                },
+                DisplayMappingEntry {
+                    display_index: 1,
+                    requested: requested(1, -1920, 1920, 1080, false),
+                    applied: Some(remote_primary.clone()),
+                    status: DisplayMappingStatus::Exact,
+                    detail: String::new(),
+                },
+            ],
+        };
+        let after_receipt = display_switch::ordered_preferred_displays(
+            &DisplayTopology {
+                displays: vec![remote_primary.clone(), remote_left.clone()],
+                privacy_blank_screen: false,
+            },
+            &[10, 20],
+        );
+        assert_eq!(
+            display_switch::satellite_monitor_slots(&after_receipt, &local_monitors, Some(&report)),
+            vec![1, 0]
+        );
+
+        // A host hotplug that removes display 20 and adds display 30 changes the ordered usable
+        // id set, which triggers the same resync path and drops/creates the matching window.
+        let hotplug_topology = DisplayTopology {
+            displays: vec![
+                remote_primary.clone(),
+                descriptor(30, 2560, 1920, 1080, false),
+            ],
+            privacy_blank_screen: false,
+        };
+        let before_ids = display_switch::ordered_preferred_ids(
+            &DisplayTopology {
+                displays: vec![remote_primary.clone(), remote_left.clone()],
+                privacy_blank_screen: false,
+            },
+            &[10, 20],
+        );
+        let after_ids = display_switch::ordered_preferred_ids(&hotplug_topology, &[10, 20, 30]);
+        let mut cached = before_ids.clone();
+        let changed = update_topology_display_ids(&mut cached, &after_ids);
+        assert_eq!(before_ids, vec![20, 10]);
+        assert_eq!(after_ids, vec![10, 30]);
+        assert!(changed);
+        assert!(should_resync_satellites(true, false, changed));
+        let hotplug_displays =
+            display_switch::ordered_preferred_displays(&hotplug_topology, &[10, 20, 30]);
+        assert_eq!(
+            hotplug_displays
+                .iter()
+                .map(|display| display.display_id)
+                .collect::<Vec<_>>(),
+            vec![10, 30],
+            "disappeared display 20 is dropped while new display 30 creates a window"
+        );
     }
 
     #[test]
