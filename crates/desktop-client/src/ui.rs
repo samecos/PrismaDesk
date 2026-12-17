@@ -625,8 +625,8 @@ struct Viewer {
     last_cursor_seq_sent: (u64, i32, i32, u64, bool),
     /// Display `surface_id` most recently targeted by the pointer.
     surface_id: u64,
-    /// Last non-sandbox display count seen in the host topology, used to detect legacy hotplug.
-    last_topology_display_count: usize,
+    /// Last ordered preferred display IDs seen in the host topology, used to detect hotplug.
+    last_topology_display_ids: Vec<u32>,
     /// Request id of the last display-mapping report already announced to the operator.
     last_display_mapping_request_id: u64,
     /// Mirrors only a fully confirmed host privacy state for toolbar selection.
@@ -1735,9 +1735,13 @@ impl DesktopApp {
                     } else {
                         MonitorLayoutMode::SingleDisplay(initial_single_id)
                     };
-                    let initial_disp_count = topology
+                    let initial_display_ids = topology
                         .as_ref()
-                        .map_or(0, |t| remote.preferred_display_ids(t).len());
+                        .map(|topo| {
+                            let preferred = remote.preferred_display_ids(topo);
+                            display_switch::ordered_preferred_ids(topo, &preferred)
+                        })
+                        .unwrap_or_default();
                     let primary_surface = u64::from(initial_single_id);
 
                     self.release_captured_modifiers();
@@ -1771,7 +1775,7 @@ impl DesktopApp {
                         satellites_open: false,
                         last_cursor_seq_sent: (u64::MAX, 0, 0, 0, false),
                         surface_id: primary_surface,
-                        last_topology_display_count: initial_disp_count,
+                        last_topology_display_ids: initial_display_ids,
                         last_display_mapping_request_id: 0,
                         privacy_mode_active: false,
                         privacy: PrivacyModeState::default(),
@@ -2184,7 +2188,16 @@ impl DesktopApp {
             {
                 viewer.last_display_mapping_request_id = report.request_id;
                 let mapped_ids = viewer.remote.mapped_display_ids().unwrap_or_default();
-                viewer.last_topology_display_count = mapped_ids.len();
+                let current_ids = viewer
+                    .remote
+                    .session
+                    .topology()
+                    .map(|topo| {
+                        let preferred = viewer.remote.preferred_display_ids(&topo);
+                        display_switch::ordered_preferred_ids(&topo, &preferred)
+                    })
+                    .unwrap_or_else(|| mapped_ids.clone());
+                update_topology_display_ids(&mut viewer.last_topology_display_ids, &current_ids);
                 if let MonitorLayoutMode::SingleDisplay(current) = viewer.layout_mode
                     && !mapped_ids.contains(&current)
                 {
@@ -2230,8 +2243,10 @@ impl DesktopApp {
                 viewer.privacy_mode_active = viewer.privacy.is_fully_active();
                 let non_sandbox = viewer.remote.preferred_display_ids(&topo);
                 let ordered_usable = display_switch::ordered_preferred_ids(&topo, &non_sandbox);
-                let count_changed = ordered_usable.len() != viewer.last_topology_display_count;
-                viewer.last_topology_display_count = ordered_usable.len();
+                let display_ids_changed = update_topology_display_ids(
+                    &mut viewer.last_topology_display_ids,
+                    &ordered_usable,
+                );
                 if let Some(target) = display_switch::reconcile_selection_on_topology(
                     selection_from_layout(viewer.layout_mode),
                     &ordered_usable,
@@ -2250,7 +2265,7 @@ impl DesktopApp {
                         false,
                     ));
                 } else if viewer.layout_mode == MonitorLayoutMode::AllScreensWall
-                    && count_changed
+                    && display_ids_changed
                     && !ordered_usable.is_empty()
                     && let Some(notice) = apply_display_selection(
                         viewer,
@@ -4678,6 +4693,17 @@ fn selection_label(selection: DisplaySelection) -> String {
     }
 }
 
+/// Updates the ordered topology cache and reports any ID or ordering change, including
+/// same-count replacements that a display-count-only check would miss.
+fn update_topology_display_ids(cached: &mut Vec<u32>, current: &[u32]) -> bool {
+    if cached.as_slice() == current {
+        return false;
+    }
+    cached.clear();
+    cached.extend_from_slice(current);
+    true
+}
+
 /// Unified display-selection entry shared by the layout menu, number hotkeys, mapping reports
 /// and hotplug reconciliation.
 ///
@@ -5491,6 +5517,19 @@ mod tests {
         assert_eq!(received[0], batch);
         assert_eq!(received[1], releases);
         assert_eq!(received[2], batch);
+    }
+
+    #[test]
+    fn same_count_display_id_change_refreshes_the_wall_subscription() {
+        let mut cached = vec![10, 20];
+        assert!(!update_topology_display_ids(&mut cached, &[10, 20]));
+        assert!(update_topology_display_ids(&mut cached, &[10, 30]));
+        assert_eq!(cached, vec![10, 30]);
+        assert_eq!(
+            display_switch::switch_subscription(DisplaySelection::Wall, false, &cached),
+            Some(vec![10, 30]),
+            "replacing B with C at the same display count must produce a new subscription"
+        );
     }
 
     #[test]
