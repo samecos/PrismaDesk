@@ -553,6 +553,20 @@ struct TrackCommitResult {
     announced: bool,
 }
 
+/// Outcome of presenting one encoded logical frame to the media gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FrameRecordOutcome {
+    /// The frame belongs to the current epoch and active lifetime, its Configure was admitted,
+    /// and it is cached for retransmission and ready for the send queue.
+    Recorded,
+    /// The frame still belongs to the current epoch and active lifetime, but its replacement
+    /// profile Configure has not entered the reliable transport yet. The media loop re-arms
+    /// the keyframe request and counts this as an admission wait, not a backend no-output poll.
+    NotReady,
+    /// The frame belongs to a superseded epoch, track id or lifetime token and is discarded.
+    Stale,
+}
+
 /// Latest failure retained for one selected display, tied to the media epoch and track
 /// configuration generation that produced it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1153,6 +1167,41 @@ impl MediaGate {
             == Some(generation)
     }
 
+    /// Records one encoded logical frame against its lifetime fence and reports why it was
+    /// accepted or withheld.
+    ///
+    /// A frame whose epoch or active token is current but whose current Configure has not
+    /// been admitted yet is `NotReady`, not `Stale`: the media loop keeps the fallback
+    /// keyframe request armed and waits for admission instead of discarding the recovery
+    /// point as if the track had been reconfigured away.
+    fn record_frame(
+        &self,
+        epoch: u64,
+        track_id: u16,
+        track_token: u64,
+        shards: &[EncodedVideoShard],
+    ) -> FrameRecordOutcome {
+        // Check under the state lock so late FEC cannot repopulate a closed track's cache.
+        let mut state = self.state.lock();
+        if state.epoch != epoch || state.active_tracks.get(&track_id) != Some(&track_token) {
+            return FrameRecordOutcome::Stale;
+        }
+        if !state
+            .ready_tracks
+            .get(&track_id)
+            .is_some_and(|fence| fence.epoch == epoch && fence.track_token == track_token)
+        {
+            return FrameRecordOutcome::NotReady;
+        }
+        let cache = state
+            .caches
+            .entry(track_id)
+            .or_insert_with(|| OutboundShardRetransmitCache::new(RETRANSMIT_CACHE_ENTRIES));
+        cache.record_all(shards.to_vec());
+        FrameRecordOutcome::Recorded
+    }
+
+    #[cfg(test)]
     fn record(
         &self,
         epoch: u64,
@@ -1160,23 +1209,7 @@ impl MediaGate {
         track_token: u64,
         shards: &[EncodedVideoShard],
     ) -> bool {
-        // Check under the state lock so late FEC cannot repopulate a closed track's cache.
-        let mut state = self.state.lock();
-        if state.epoch != epoch
-            || state.active_tracks.get(&track_id) != Some(&track_token)
-            || !state
-                .ready_tracks
-                .get(&track_id)
-                .is_some_and(|fence| fence.epoch == epoch && fence.track_token == track_token)
-        {
-            return false;
-        }
-        let cache = state
-            .caches
-            .entry(track_id)
-            .or_insert_with(|| OutboundShardRetransmitCache::new(RETRANSMIT_CACHE_ENTRIES));
-        cache.record_all(shards.to_vec());
-        true
+        self.record_frame(epoch, track_id, track_token, shards) == FrameRecordOutcome::Recorded
     }
 
     /// Looks up cached shards only while `track_id` is still active.
@@ -4311,6 +4344,10 @@ fn media_loop<S: ControlSend + Send + 'static>(
     let mut failed_tracks: BTreeMap<u16, TrackFailure> = BTreeMap::new();
     let mut privacy_watch = None;
     let mut next_privacy_poll = Instant::now();
+    // Rotates the single per-tick cursor sample anchor across active tracks. GDI ignores the
+    // anchor and picks the target from its active reportable set; multi-surface backends use the
+    // rotation to drain every active surface without sampling more than once per tick.
+    let mut cursor_anchor_index = 0usize;
 
     loop {
         let wait = if streaming {
@@ -4437,6 +4474,7 @@ fn media_loop<S: ControlSend + Send + 'static>(
                     let _ = media.record_all_tracks_failed(next_epoch, failures);
                 }
                 track_scheduler.reset();
+                cursor_anchor_index = 0;
                 period = Duration::from_micros((1_000_000 / u64::from(fps.clamp(15, 360))).max(1));
                 next_tick = Instant::now();
                 if streaming {
@@ -4666,9 +4704,8 @@ fn media_loop<S: ControlSend + Send + 'static>(
                 }
                 match captured {
                     Ok(frames) => {
-                        if let Some(cursor) = backend.take_cursor(display_id) {
-                            let _ = cursor_tx.try_send((epoch, cursor));
-                        }
+                        // Cursor sampling happens once per media tick, never per track: two samples
+                        // inside one tick could publish two competing cursor owners.
                         // Packetize every substream first, then commit one complete logical
                         // frame. Dual-NV12 therefore occupies one queue entry and cannot expire
                         // or be displaced independently between its luma/chroma halves.
@@ -4702,43 +4739,69 @@ fn media_loop<S: ControlSend + Send + 'static>(
                                 }
                             }
                         }
+                        // `produced_output` means the encoder produced at least one complete
+                        // valid logical frame; it is not send success. Only `enqueued_output`
+                        // means a logical frame actually entered the bounded send queue, which
+                        // is what capture health accounts as `CaptureResult::Output`.
                         let mut produced_output = false;
+                        let mut enqueued_output = false;
+                        let mut admission_pending = false;
                         for (_, is_keyframe, valid, shards) in logical_frames {
                             if !valid || shards.is_empty() {
                                 backend.force_keyframe(display_id);
                                 continue;
                             }
-                            if media.record(epoch, track_id, current_token, &shards) {
-                                produced_output = true;
-                                let bytes = shards.iter().map(|shard| shard.payload.len()).sum();
-                                let batch = QueuedVideoBatch {
-                                    epoch,
-                                    track_id,
-                                    track_token: current_token,
-                                    shards,
-                                };
-                                if !shard_tx.push(
-                                    track_id,
-                                    batch,
-                                    bytes,
-                                    is_keyframe,
-                                    Instant::now(),
-                                ) {
-                                    let stats = shard_tx.stats();
-                                    debug!(
+                            match media.record_frame(epoch, track_id, current_token, &shards) {
+                                FrameRecordOutcome::Recorded => {
+                                    produced_output = true;
+                                    let bytes =
+                                        shards.iter().map(|shard| shard.payload.len()).sum();
+                                    let batch = QueuedVideoBatch {
+                                        epoch,
                                         track_id,
-                                        display_id,
-                                        queued_frames = stats.high_water_frames,
-                                        queued_bytes = stats.high_water_bytes,
-                                        dropped_frames = stats.dropped_frames,
-                                        "video queue rejected a frame; requesting keyframe"
-                                    );
+                                        track_token: current_token,
+                                        shards,
+                                    };
+                                    if shard_tx.push(
+                                        track_id,
+                                        batch,
+                                        bytes,
+                                        is_keyframe,
+                                        Instant::now(),
+                                    ) {
+                                        enqueued_output = true;
+                                    } else {
+                                        let stats = shard_tx.stats();
+                                        debug!(
+                                            track_id,
+                                            display_id,
+                                            queued_frames = stats.high_water_frames,
+                                            queued_bytes = stats.high_water_bytes,
+                                            dropped_frames = stats.dropped_frames,
+                                            "video queue rejected a frame; requesting keyframe"
+                                        );
+                                        backend.force_keyframe(display_id);
+                                    }
+                                }
+                                FrameRecordOutcome::NotReady => {
+                                    // The fallback Configure that cleared readiness has not been
+                                    // admitted into the reliable transport yet. Keep this logical
+                                    // keyframe armed (bounded by that admission) instead of losing
+                                    // it on a static desktop, and do not count the poll as a
+                                    // backend no-output overrun.
+                                    produced_output = true;
+                                    admission_pending = true;
                                     backend.force_keyframe(display_id);
                                 }
+                                FrameRecordOutcome::Stale => {}
                             }
                         }
-                        let outcome = if produced_output {
+                        let outcome = if enqueued_output {
                             media_flow::CaptureResult::Output
+                        } else if admission_pending {
+                            media_flow::CaptureResult::AdmissionPending
+                        } else if produced_output {
+                            media_flow::CaptureResult::QueueRejected
                         } else {
                             media_flow::CaptureResult::NoOutput
                         };
@@ -5013,6 +5076,26 @@ fn media_loop<S: ControlSend + Send + 'static>(
                     {
                         let _ = ctl_tx.send(ControlMessage::RemoveVideoTrack { track_id });
                     }
+                }
+            }
+
+            // Sample the remote cursor once per media tick across the active track set. The
+            // backend chooses the target from its actually active reportable displays; the
+            // anchor only rotates which active surface a multi-surface backend drains so no
+            // surface starves and no tick ever samples more than once.
+            if !tracks.is_empty() {
+                let anchor_index = cursor_anchor_index % tracks.len();
+                let anchor_display = tracks[anchor_index].display_id;
+                if let Some(cursor) = backend.take_cursor(anchor_display) {
+                    let surface_id = cursor.surface_id;
+                    let _ = cursor_tx.try_send((epoch, cursor));
+                    cursor_anchor_index = tracks
+                        .iter()
+                        .position(|track| surface_id == u64::from(track.display_id))
+                        .map_or(anchor_index + 1, |index| index + 1)
+                        % tracks.len();
+                } else {
+                    cursor_anchor_index = (anchor_index + 1) % tracks.len();
                 }
             }
 
@@ -6900,6 +6983,10 @@ mod tests {
         configure_errors: BTreeMap<u32, String>,
         close_calls: Vec<u32>,
         capture_calls: Vec<u32>,
+        /// Display ids passed to `take_cursor`, in call order.
+        cursor_calls: Vec<u32>,
+        /// Synthetic global cursor update returned by the next `take_cursor` call.
+        pending_cursor_update: Option<prismadesk_proto::CursorFastUpdate>,
         /// Per-display synthetic delay inside the fake capture/encode call.
         capture_delay: BTreeMap<u32, Duration>,
         /// Display ids passed to force_keyframe, in call order.
@@ -6943,6 +7030,8 @@ mod tests {
                 configure_errors: BTreeMap::new(),
                 close_calls: Vec::new(),
                 capture_calls: Vec::new(),
+                cursor_calls: Vec::new(),
+                pending_cursor_update: None,
                 capture_delay: BTreeMap::new(),
                 force_keyframe_calls: Vec::new(),
                 keyframe_period: 1,
@@ -7184,6 +7273,12 @@ mod tests {
             message.starts_with(E10_TERMINAL_PREFIX)
         }
 
+        fn take_cursor(&mut self, display_id: u32) -> Option<prismadesk_proto::CursorFastUpdate> {
+            let mut state = self.state.lock();
+            state.cursor_calls.push(display_id);
+            state.pending_cursor_update.take()
+        }
+
         fn force_keyframe(&mut self, display_id: u32) {
             let mut state = self.state.lock();
             state.force_keyframe_calls.push(display_id);
@@ -7215,6 +7310,7 @@ mod tests {
         media_tx: std_mpsc::Sender<MediaCmd>,
         ctl_rx: mpsc::UnboundedReceiver<ControlMessage>,
         shard_rx: media_flow::AsyncVideoReceiver<QueuedVideoBatch>,
+        cursor_rx: mpsc::Receiver<(u64, prismadesk_proto::CursorFastUpdate)>,
         media: Arc<MediaGate>,
         track_probe: TrackProbe,
         thread: Option<std::thread::JoinHandle<()>>,
@@ -7234,7 +7330,7 @@ mod tests {
             let (media_tx, media_rx) = std_mpsc::channel::<MediaCmd>();
             let (shard_tx, shard_rx) = media_flow::async_video_queue(HOST_VIDEO_QUEUE_LIMITS);
             let video_queue_invalidator = shard_tx.invalidator();
-            let (cursor_tx, _cursor_rx) = mpsc::channel(CURSOR_QUEUE_CAPACITY);
+            let (cursor_tx, cursor_rx) = mpsc::channel(CURSOR_QUEUE_CAPACITY);
             let (audio_tx, _audio_rx) = mpsc::channel(AUDIO_QUEUE_CAPACITY);
             let (ctl_tx, ctl_rx) = mpsc::unbounded_channel();
             let media = Arc::new(MediaGate::with_video_queue(video_queue_invalidator));
@@ -7266,6 +7362,7 @@ mod tests {
                 media_tx,
                 ctl_rx,
                 shard_rx,
+                cursor_rx,
                 media,
                 track_probe,
                 thread: Some(thread),
@@ -7750,6 +7847,353 @@ mod tests {
                 .iter()
                 .any(|msg| matches!(msg, ControlMessage::ConfigureVideoTrack(_))),
             "fallback profile must be announced exactly once: {later:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn fallback_keyframe_is_rearmed_while_async_configure_admission_is_pending() {
+        let initial = e10_profile(VideoCodec::Hevc, ChromaFormat::Yuv444Native);
+        let actual = TrackProfile {
+            codec: VideoCodec::H264,
+            chroma: ChromaFormat::Yuv420,
+            bit_depth: ColorBitDepth::Bit8Sdr,
+            quality_mode: EncodeQualityMode::AdaptiveWan,
+            width: 1280,
+            height: 720,
+            target_fps: 15,
+            max_bitrate_kbps: 8_000,
+            intra_refresh: false,
+        };
+        let backend_state = Arc::new(Mutex::new({
+            let mut state = FakeMediaBackendState::new(initial);
+            state.fallback_display = Some(0);
+            state.fallback_profile = Some(actual);
+            state
+        }));
+        let (media_tx, media_rx) = std_mpsc::channel::<MediaCmd>();
+        let (shard_tx, shard_rx) =
+            media_flow::async_video_queue::<QueuedVideoBatch>(HOST_VIDEO_QUEUE_LIMITS);
+        let media = Arc::new(MediaGate::with_video_queue(shard_tx.invalidator()));
+        let track_probe: TrackProbe = Arc::new(Mutex::new(Vec::new()));
+        media.set_track_probe(Arc::clone(&track_probe));
+        let (cursor_tx, _cursor_rx) = mpsc::channel(CURSOR_QUEUE_CAPACITY);
+        let (audio_tx, _audio_rx) = mpsc::channel(AUDIO_QUEUE_CAPACITY);
+        // The egress queue is intentionally not drained: the fallback Configure is announced
+        // asynchronously and stays unadmitted until the test marks its fence sent.
+        let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel::<EgressControlItem>();
+        let egress_sender = EgressControlSender { tx: ctl_tx };
+        let settings = Arc::new(HostSettings {
+            device_id: "e10-test-host".into(),
+            device_name: "E10 Test Host".into(),
+            password: None,
+            quality: EncodeQualityMode::VisualLossless444,
+            target_fps: 15,
+            max_bitrate_kbps: 20_000,
+            fec_overhead_percent: 20,
+        });
+        let (init_tx, init_rx) = oneshot::channel();
+        let factory: BackendFactory = {
+            let state = Arc::clone(&backend_state);
+            Arc::new(move || {
+                Ok(Box::new(FakeMediaBackend {
+                    state: Arc::clone(&state),
+                }) as Box<dyn HostBackend>)
+            })
+        };
+        let media_thread = {
+            let media = Arc::clone(&media);
+            std::thread::spawn(move || {
+                media_loop(
+                    0xE10F,
+                    factory,
+                    settings,
+                    media_rx,
+                    shard_tx,
+                    cursor_tx,
+                    audio_tx,
+                    egress_sender,
+                    media,
+                    init_tx,
+                );
+            })
+        };
+        init_rx
+            .await
+            .expect("media loop reports backend info")
+            .expect("fake backend initializes");
+
+        media.ensure_track(1);
+        let generation = media.begin_track_profile(1);
+        let initial_token = media.track_token(1).expect("initial track token");
+        let initial_fence = TrackFence {
+            epoch: media.current(),
+            track_id: 1,
+            display_id: 0,
+            profile_generation: generation,
+            track_token: initial_token,
+        };
+        let (reply, reply_rx) = oneshot::channel();
+        media_tx
+            .send(MediaCmd::Configure {
+                track_id: 1,
+                display_id: 0,
+                profile_generation: generation,
+                caps: ClientCaps::default(),
+                quality: EncodeQualityMode::VisualLossless444,
+                target_fps: 15,
+                max_bitrate_kbps: 20_000,
+                reply,
+            })
+            .expect("media command channel open");
+        reply_rx
+            .await
+            .expect("configure reply")
+            .expect("fake backend configures display 0");
+        assert!(media.track_control_sent(initial_fence));
+        media_tx
+            .send(MediaCmd::SetStreaming {
+                on: true,
+                epoch: media.current(),
+                tracks: vec![(1, 0)],
+                fps: 15,
+            })
+            .expect("media command channel open");
+
+        // Wait for the fallback tick to record its admission-pending poll. The fallback Configure
+        // has not been consumed from ctl_rx, so the new lifetime token is never marked ready.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let admission_pending = loop {
+            if let Some(observation) = track_probe
+                .lock()
+                .iter()
+                .find(|observation| {
+                    observation.result == media_flow::CaptureResult::AdmissionPending
+                })
+                .copied()
+            {
+                break observation;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the fallback frame must be classified as AdmissionPending until Configure is admitted"
+            );
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        };
+        assert_eq!(admission_pending.track_id, 1);
+        assert_eq!(
+            admission_pending.health.consecutive_no_output_overruns, 0,
+            "a pending admission is not a backend no-output overrun"
+        );
+        assert_eq!(admission_pending.health.attempts, 0);
+        assert_eq!(admission_pending.health.failures, 0);
+        assert!(!admission_pending.health.quarantined);
+        assert!(admission_pending.quarantined_now.is_none());
+
+        // The encoded fallback frame was withheld from the send queue, and the keyframe request
+        // stays armed for the eventual admitted capture on this static desktop.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), shard_rx.recv())
+                .await
+                .is_err(),
+            "no frame may be sent before the fallback Configure is admitted"
+        );
+        let current_token = media.track_token(1).expect("fallback lifetime token");
+        assert_ne!(current_token, initial_token);
+        let (configure_fence, configure_message) = match ctl_rx.try_recv() {
+            Ok(EgressControlItem::TrackControl { message, fence }) => (fence, message),
+            _ => panic!("expected the asynchronous fallback TrackControl item"),
+        };
+        match configure_message {
+            ControlMessage::ConfigureVideoTrack(config) => {
+                assert_eq!(config.track_id, 1);
+                assert_eq!(config.target_id, 0);
+                assert_eq!(config.codec, VideoCodec::H264);
+                assert_eq!(config.chroma, ChromaFormat::Yuv420);
+                assert_eq!(config.quality_mode, EncodeQualityMode::AdaptiveWan);
+            }
+            other => panic!("expected fallback ConfigureVideoTrack, got {other:?}"),
+        }
+        assert_eq!(
+            configure_fence,
+            TrackFence {
+                epoch: media.current(),
+                track_id: 1,
+                display_id: 0,
+                profile_generation: generation + 1,
+                track_token: current_token,
+            }
+        );
+        {
+            let snapshot = backend_state.lock();
+            assert_eq!(snapshot.capture_calls, vec![0]);
+            assert!(
+                snapshot.force_keyframe_pending.contains(&0),
+                "the fallback keyframe must remain armed while admission is pending"
+            );
+            assert_eq!(snapshot.force_keyframe_calls.last(), Some(&0));
+        }
+
+        assert!(media.track_control_sent(configure_fence));
+        let batch = tokio::time::timeout(Duration::from_secs(2), shard_rx.recv())
+            .await
+            .expect("admitted fallback keyframe within timeout")
+            .expect("video queue open");
+        assert_eq!(batch.shards[0].header.track_id, 1);
+        assert!(
+            batch.shards.iter().any(|shard| shard.header.is_keyframe()),
+            "the re-armed fallback keyframe must be delivered after admission"
+        );
+        assert_eq!(batch.shards[0].header.frame_id, 2);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if track_probe
+                .lock()
+                .iter()
+                .any(|observation| observation.result == media_flow::CaptureResult::Output)
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the admitted fallback frame must be accounted as Output"
+            );
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+
+        media_tx
+            .send(MediaCmd::Shutdown)
+            .expect("media command channel open");
+        media_thread.join().expect("media thread exits");
+    }
+
+    #[tokio::test]
+    async fn queue_backpressure_rejection_is_not_counted_as_send_success() {
+        let state = Arc::new(Mutex::new({
+            let mut state =
+                FakeMediaBackendState::new(e10_profile(VideoCodec::H264, ChromaFormat::Yuv420));
+            // Only forced requests are keyframes, so the unconsumed queue fills instead of
+            // clearing itself on every produced keyframe.
+            state.keyframe_period = 1_000;
+            state
+        }));
+        let mut media = FakeMediaLoop::start(Arc::clone(&state)).await;
+        media.configure_track(7, 0).await;
+        media.set_streaming_at_fps(vec![(7, 0)], 360);
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !media
+            .track_probe
+            .lock()
+            .iter()
+            .any(|observation| observation.result == media_flow::CaptureResult::QueueRejected)
+        {
+            assert!(
+                Instant::now() < deadline,
+                "an unconsumed bounded video queue must reject a produced frame"
+            );
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        media.shutdown();
+        let probes = media.track_probe.lock().clone();
+        let rejected_index = probes
+            .iter()
+            .position(|observation| {
+                observation.result == media_flow::CaptureResult::QueueRejected
+            })
+            .expect("a queue-rejected poll must be recorded");
+        assert!(rejected_index > 0);
+        let queued = &probes[rejected_index];
+        let previous_queued = &probes[rejected_index - 1];
+        assert_eq!(
+            previous_queued.result,
+            media_flow::CaptureResult::Output,
+            "the first rejection follows the four frames that filled the queue"
+        );
+        assert_eq!(
+            queued.health.attempts, previous_queued.health.attempts,
+            "queue backpressure must not record a send attempt or success"
+        );
+        assert_eq!(queued.health.attempts, 4);
+        assert_eq!(queued.health.failures, 0);
+        assert_eq!(queued.health.consecutive_failures, 0);
+        assert_eq!(queued.health.consecutive_no_output_overruns, 0);
+        assert!(!queued.health.quarantined);
+        assert!(queued.quarantined_now.is_none());
+    }
+
+    #[tokio::test]
+    async fn media_loop_samples_cursor_once_per_tick_across_multiple_tracks() {
+        let (started_tx, started_rx) = std_mpsc::channel();
+        let release = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let state = Arc::new(Mutex::new({
+            let mut state =
+                FakeMediaBackendState::new(e10_profile(VideoCodec::H264, ChromaFormat::Yuv420));
+            state.pending_cursor_update = Some(prismadesk_proto::CursorFastUpdate {
+                surface_id: 1,
+                x: 5,
+                y: 6,
+                visible: true,
+                shape_hash: 7,
+                shape: None,
+            });
+            state.capture_block = Some(BlockingCapture {
+                display_id: 1,
+                started: started_tx,
+                release: Arc::clone(&release),
+                stale_error: None,
+            });
+            state
+        }));
+        let mut media = FakeMediaLoop::start(Arc::clone(&state)).await;
+        media.configure_track(1, 0).await;
+        media.configure_track(2, 1).await;
+        media.set_streaming_at_fps(vec![(1, 0), (2, 1)], 15);
+
+        // Hold the first tick inside the second track's capture so the stop command is queued
+        // before the tick finishes its single cursor sampling round.
+        let started = started_rx.recv_timeout(Duration::from_secs(2));
+        let _ = media.media_tx.send(MediaCmd::SetStreaming {
+            on: false,
+            epoch: media.media.current(),
+            tracks: Vec::new(),
+            fps: 15,
+        });
+        {
+            let (lock, condvar) = &*release;
+            *lock.lock().expect("capture gate mutex") = true;
+            condvar.notify_all();
+        }
+        started.expect("first tick reaches the second track capture before cursor sampling");
+        let (barrier_tx, barrier_rx) = oneshot::channel();
+        media
+            .media_tx
+            .send(MediaCmd::PollPhysicalTopology { reply: barrier_tx })
+            .expect("media command channel open");
+        barrier_rx
+            .await
+            .expect("barrier reply")
+            .expect("fake backend enumerates topology");
+
+        let snapshot = state.lock();
+        assert_eq!(snapshot.capture_calls, vec![0, 1]);
+        assert_eq!(
+            snapshot.cursor_calls,
+            vec![0],
+            "two active tracks must still sample the backend cursor once per tick"
+        );
+        drop(snapshot);
+        let (cursor_epoch, cursor) = media
+            .cursor_rx
+            .try_recv()
+            .expect("the tick publishes one cursor update");
+        assert_eq!(cursor_epoch, media.media.current());
+        assert_eq!(
+            (cursor.surface_id, cursor.x, cursor.y, cursor.visible),
+            (1, 5, 6, true)
+        );
+        assert!(
+            media.cursor_rx.try_recv().is_err(),
+            "one tick must not publish competing cursor updates"
         );
     }
 

@@ -2485,9 +2485,17 @@ struct GdiCapture {
 // SAFETY: GDI handles are owned by this value and only used from the media thread.
 unsafe impl Send for GdiCapture {}
 
-/// Chooses the sole global cursor update target for one GDI sampling round.
+/// Chooses the sole global cursor update target for one GDI sampling round from the actually
+/// active reportable display set.
+///
+/// A visible pointer inside a reportable display owns the cursor there. Any other position
+/// (hidden pointer, or a pointer outside every reportable display such as an unstreamed
+/// monitor) falls back only to the previous owner while that owner is still reportable, so the
+/// caller can emit one hidden update before releasing ownership. Without a still-reportable
+/// previous owner there is no target and no update is published.
 fn gdi_cursor_target_display(
     displays: &[DisplayDescriptor],
+    reportable: &BTreeSet<u32>,
     active: Option<u32>,
     screen_x: i32,
     screen_y: i32,
@@ -2496,28 +2504,24 @@ fn gdi_cursor_target_display(
     displays
         .iter()
         .find(|display| {
-            visible
+            reportable.contains(&display.display_id)
+                && visible
                 && screen_x >= display.desktop_x
                 && screen_y >= display.desktop_y
                 && screen_x < display.desktop_x.saturating_add(display.width as i32)
                 && screen_y < display.desktop_y.saturating_add(display.height as i32)
         })
         .map(|display| display.display_id)
-        .or(active.filter(|id| displays.iter().any(|display| display.display_id == *id)))
-        .or_else(|| {
-            displays
-                .iter()
-                .find(|display| display.is_primary)
-                .or_else(|| displays.first())
-                .map(|display| display.display_id)
-        })
+        .or_else(|| active.filter(|id| reportable.contains(id)))
 }
 
 impl GdiCapture {
-    /// Creates the desktop DC and captures the initial display layout and surfaces.
+    /// Creates the desktop DC and captures the initial display layout.
     ///
     /// The process is made per-monitor DPI aware (v2) so capture and coordinate mapping use
-    /// physical pixels.
+    /// physical pixels. Monitor surfaces are allocated lazily by `configure_track` or
+    /// `capture_display`, so the surface map always mirrors the active reportable display set
+    /// instead of every attached monitor.
     ///
     /// # Errors
     ///
@@ -2546,15 +2550,6 @@ impl GdiCapture {
                 ReleaseDC(ptr::null_mut(), this.screen_dc);
                 this.screen_dc = ptr::null_mut();
                 return Err("没有可抓取的桌面（当前会话可能没有显示设备）".into());
-            }
-            for d in &topo.displays {
-                this.ensure_surface(
-                    d.display_id,
-                    d.desktop_x,
-                    d.desktop_y,
-                    d.width as i32,
-                    d.height as i32,
-                )?;
             }
             Ok(this)
         }
@@ -2681,25 +2676,16 @@ impl GdiCapture {
         self.cursor_states.remove(&display_id);
     }
 
-    /// Reads the live Win32 cursor and returns a fast-path update for `display_id` when the
-    /// pointer moved, its visibility or shape changed, or the 4 Hz keepalive is due.
+    /// Reads the live Win32 cursor once for the media tick and returns the next fast-path
+    /// update for the actually active reportable display set.
     ///
-    /// Coordinates are relative to the display desktop origin. The returned update feeds the
-    /// remote cursor overlay; the cursor is never painted into the captured BGRA frame.
-    fn take_cursor_update(&mut self, display_id: u32) -> Option<CursorFastUpdate> {
-        let Some(display) = self
-            .displays
-            .iter()
-            .find(|display| display.display_id == display_id)
-        else {
-            return None;
-        };
-        let (origin_x, origin_y, width, height) = (
-            display.desktop_x,
-            display.desktop_y,
-            display.width as i32,
-            display.height as i32,
-        );
+    /// The `display_id` argument is intentionally ignored: GDI samples the single global Win32
+    /// cursor and chooses the target from the configured (surface-backed) display set, so
+    /// moving from a streamed display to an unstreamed one emits one hidden update to the
+    /// previous owner instead of leaving a stale visible cursor on it. Coordinates are relative
+    /// to the target display desktop origin. The returned update feeds the remote cursor
+    /// overlay; the cursor is never painted into the captured BGRA frame.
+    fn take_cursor_update(&mut self, _display_id: u32) -> Option<CursorFastUpdate> {
         let mut info = CursorInfoRaw {
             cb_size: std::mem::size_of::<CursorInfoRaw>() as u32,
             flags: 0,
@@ -2713,48 +2699,99 @@ impl GdiCapture {
             return None;
         }
         let visible = (info.flags & CURSOR_SHOWING_BIT) != 0 && !info.hcursor.is_null();
+        let handle = info.hcursor as usize;
+        let cursor_handle = info.hcursor;
+        let (screen_x, screen_y) = (info.pt_screen_x, info.pt_screen_y);
+        self.sample_cursor_update(visible, screen_x, screen_y, handle, |_| {
+            // SAFETY: `cursor_handle` came from `GetCursorInfo` on this thread and remains valid
+            // for this sampling round; the helper deletes both GDI bitmaps before returning.
+            if visible {
+                unsafe { read_cursor_icon_shape(cursor_handle) }
+            } else {
+                None
+            }
+        })
+    }
+
+    /// Applies one sampled cursor observation to the reportable display set and owner state.
+    ///
+    /// Pure over its inputs so tests exercise owner handoff without reading the live desktop
+    /// cursor. `read_shape` is invoked at most once, only for a visible inside pointer whose
+    /// shape is not cached.
+    fn sample_cursor_update<F>(
+        &mut self,
+        visible: bool,
+        screen_x: i32,
+        screen_y: i32,
+        handle: usize,
+        read_shape: F,
+    ) -> Option<CursorFastUpdate>
+    where
+        F: FnOnce(usize) -> Option<CursorShapePayload>,
+    {
+        // A closed track removes its surface; drop an owner that can no longer be reported.
+        if self
+            .active_cursor_display
+            .is_some_and(|display_id| !self.surfaces.contains_key(&display_id))
+        {
+            self.active_cursor_display = None;
+        }
+        let reportable: BTreeSet<u32> = self.surfaces.keys().copied().collect();
         let target_display = gdi_cursor_target_display(
             &self.displays,
+            &reportable,
             self.active_cursor_display,
-            info.pt_screen_x,
-            info.pt_screen_y,
+            screen_x,
+            screen_y,
             visible,
+        )?;
+        let display = self
+            .displays
+            .iter()
+            .find(|display| display.display_id == target_display)?
+            .clone();
+        let (origin_x, origin_y, width, height) = (
+            display.desktop_x,
+            display.desktop_y,
+            display.width as i32,
+            display.height as i32,
         );
-        if target_display != Some(display_id) {
-            return None;
-        }
-        let owner_changed = self.active_cursor_display != Some(display_id);
+        let owner_changed = self.active_cursor_display != Some(target_display);
         let inside = visible
-            && info.pt_screen_x >= origin_x
-            && info.pt_screen_y >= origin_y
-            && info.pt_screen_x < origin_x.saturating_add(width)
-            && info.pt_screen_y < origin_y.saturating_add(height);
-        let handle = info.hcursor as usize;
-        let state = self.cursor_states.entry(display_id).or_default();
+            && screen_x >= origin_x
+            && screen_y >= origin_y
+            && screen_x < origin_x.saturating_add(width)
+            && screen_y < origin_y.saturating_add(height);
+        let state = self.cursor_states.entry(target_display).or_default();
         if owner_changed {
             state.last_sample = None;
         }
         let shape = if inside && state.needs_shape(handle) {
-            // SAFETY: `info.hcursor` came from `GetCursorInfo` on this thread and the helper
-            // deletes both GDI bitmaps returned by `GetIconInfo` before returning.
-            unsafe { read_cursor_icon_shape(info.hcursor) }
+            read_shape(handle)
         } else {
             None
         };
         let update = state.update(
-            display_id,
+            target_display,
             origin_x,
             origin_y,
             width,
             height,
-            info.pt_screen_x,
-            info.pt_screen_y,
+            screen_x,
+            screen_y,
             visible,
             handle,
             shape,
         );
         if update.is_some() {
-            self.active_cursor_display = Some(display_id);
+            // A visible inside update takes ownership; a hidden update (pointer left the
+            // reportable set or became invisible) releases the previous owner after being sent
+            // once so later ticks never emit keepalive hidden updates forever.
+            self.active_cursor_display = if inside {
+                Some(target_display)
+            } else {
+                None
+            };
         }
         update
     }
@@ -4376,7 +4413,8 @@ mod tests {
         let mut right = win_test_physical_descriptor(1, false, 100, 60, 60);
         right.desktop_x = 100;
         let displays = vec![left, right];
-        let target = gdi_cursor_target_display(&displays, Some(0), 120, 10, true);
+        let both = BTreeSet::from([0, 1]);
+        let target = gdi_cursor_target_display(&displays, &both, Some(0), 120, 10, true);
         assert_eq!(target, Some(1));
         let emitted: Vec<u32> = displays
             .iter()
@@ -4385,15 +4423,124 @@ mod tests {
             .collect();
         assert_eq!(emitted, [1], "only the display under the pointer emits");
         assert_eq!(
-            gdi_cursor_target_display(&displays, Some(0), 80, 10, true),
+            gdi_cursor_target_display(&displays, &both, Some(0), 80, 10, true),
             Some(0),
             "a gap between displays explicitly hides the previous global cursor"
         );
         assert_eq!(
-            gdi_cursor_target_display(&displays, Some(1), 120, 10, false),
+            gdi_cursor_target_display(&displays, &both, Some(1), 120, 10, false),
             Some(1),
             "one visibility loss update remains on the previous owner"
         );
+        let only_left = BTreeSet::from([0]);
+        assert_eq!(
+            gdi_cursor_target_display(&displays, &only_left, Some(0), 120, 10, true),
+            Some(0),
+            "a pointer over an unstreamed display falls back to the still-reportable previous owner"
+        );
+        assert_eq!(
+            gdi_cursor_target_display(&displays, &only_left, None, 120, 10, true),
+            None,
+            "an unstreamed display never becomes the cursor target"
+        );
+        assert_eq!(
+            gdi_cursor_target_display(&displays, &BTreeSet::from([1]), Some(0), 80, 10, true),
+            None,
+            "a previous owner that is no longer reportable receives no update"
+        );
+    }
+
+    #[test]
+    fn gdi_cursor_unstreamed_display_handoff_emits_one_hidden_update_and_releases_owner() {
+        let left = win_test_physical_descriptor(0, true, 0, 64, 64);
+        let right = win_test_physical_descriptor(1, false, 64, 64, 64);
+        let mut gdi = GdiCapture {
+            adapter_name: "test-gdi".into(),
+            screen_dc: ptr::null_mut(),
+            displays: vec![left.clone(), right],
+            surfaces: BTreeMap::new(),
+            cursor_states: BTreeMap::new(),
+            active_cursor_display: None,
+        };
+        gdi.surfaces.insert(
+            left.display_id,
+            GdiMonitorSurface::new(ptr::null_mut(), 0, 0, 64, 64)
+                .expect("create a tiny off-screen DIB surface without touching the desktop"),
+        );
+        let shape = CursorShapePayload {
+            format: CursorPixelFormat::Rgba8,
+            width: 2,
+            height: 2,
+            hotspot_x: 0,
+            hotspot_y: 0,
+            pixels: vec![255; 16],
+        };
+        let mut shape_reads = 0usize;
+        let first = gdi
+            .sample_cursor_update(true, 10, 20, 1, |_| {
+                shape_reads += 1;
+                Some(shape.clone())
+            })
+            .expect("a visible pointer on the streamed display emits an update");
+        assert_eq!(
+            (first.surface_id, first.x, first.y, first.visible),
+            (0, 10, 20, true)
+        );
+        assert!(first.shape.is_some());
+        assert_eq!(gdi.active_cursor_display, Some(0));
+        assert_eq!(shape_reads, 1);
+
+        let moved = gdi
+            .sample_cursor_update(true, 80, 10, 1, |_| {
+                shape_reads += 1;
+                Some(shape.clone())
+            })
+            .expect("moving onto the unstreamed display emits one hidden update to the previous owner");
+        assert_eq!((moved.surface_id, moved.visible), (0, false));
+        assert_eq!(gdi.active_cursor_display, None);
+        assert_eq!(
+            shape_reads, 1,
+            "a hidden handoff update must not read the cursor shape"
+        );
+
+        // Make the 4 Hz keepalive due on the previous owner; releasing the owner must stop it
+        // from emitting repeated hidden updates.
+        gdi.cursor_states
+            .get_mut(&0)
+            .expect("the previous owner state remains cached")
+            .last_sent_at = Some(Instant::now() - Duration::from_secs(5));
+        assert!(
+            gdi.sample_cursor_update(true, 80, 10, 1, |_| {
+                shape_reads += 1;
+                None
+            })
+            .is_none(),
+            "a released owner must not keep sending keepalive hidden updates"
+        );
+        assert_eq!(gdi.active_cursor_display, None);
+
+        let back = gdi
+            .sample_cursor_update(true, 20, 30, 1, |_| {
+                shape_reads += 1;
+                Some(shape.clone())
+            })
+            .expect("re-entering the streamed display emits a visible update");
+        assert_eq!(
+            (back.surface_id, back.x, back.y, back.visible),
+            (0, 20, 30, true)
+        );
+        assert_eq!(gdi.active_cursor_display, Some(0));
+
+        gdi.remove_surface(0);
+        assert!(
+            gdi.sample_cursor_update(true, 30, 30, 1, |_| {
+                shape_reads += 1;
+                None
+            })
+            .is_none(),
+            "a closed track releases the owner and emits nothing"
+        );
+        assert_eq!(gdi.active_cursor_display, None);
     }
 
     #[test]

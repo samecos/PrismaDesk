@@ -677,6 +677,14 @@ pub enum CaptureResult {
     Output,
     /// The backend returned successfully but produced no admitted frame (empty or invalid poll).
     NoOutput,
+    /// The encoder produced a valid logical frame but the bounded send queue rejected it
+    /// (backpressure). This is neither an encode failure nor a no-output timeout: it never
+    /// clears the real failure streak and never advances the no-output overrun streak.
+    QueueRejected,
+    /// The encoder produced a valid logical frame while its replacement Configure has not been
+    /// admitted yet. The media loop re-arms the keyframe request; this consumes no failure
+    /// budget and is not a backend no-output overrun.
+    AdmissionPending,
     /// The backend deferred the bind retry; this does not consume the failure budget.
     RetryDeferred,
     /// A non-terminal capture/encode failure that consumes the per-track failure budget.
@@ -855,9 +863,13 @@ impl TrackScheduler {
                     slow_quarantine_now = Some(TrackQuarantineReason::Blocking);
                 } else {
                     match result {
-                        CaptureResult::Output => {
-                            // A producer that still delivers frames is slow, not broken: cool it
-                            // (unless it is the only active track) and reset the no-output streak.
+                        CaptureResult::Output
+                        | CaptureResult::QueueRejected
+                        | CaptureResult::AdmissionPending => {
+                            // The encoder produced a valid frame even when backpressure or a
+                            // pending Configure withheld it from the send queue. That is slow
+                            // delivery, not a no-output backend timeout: cool the track (unless
+                            // it is the sole active track) and reset the no-output streak.
                             schedule.consecutive_no_output_overruns = 0;
                             schedule.cooldown_until =
                                 if plan.single_active_track && !hard_cap_exceeded {
@@ -902,7 +914,12 @@ impl TrackScheduler {
             CaptureResult::Output => {
                 self.health.record_success(track_id, elapsed);
             }
-            CaptureResult::NoOutput => {
+            CaptureResult::NoOutput
+            | CaptureResult::QueueRejected
+            | CaptureResult::AdmissionPending => {
+                // Only an actual send-queue admission clears the real failure streak. Queue
+                // backpressure and a pending replacement Configure made no send attempt and
+                // must not count as encode success or as a backend no-output failure.
                 self.health.record_empty_poll(track_id, elapsed);
             }
             CaptureResult::RetryDeferred | CaptureResult::Terminal => {}
@@ -3105,5 +3122,87 @@ mod tests {
         assert_eq!(bursts, 5);
         delivered.extend(controls);
         assert_eq!(delivered, vec![10, 11, 12]);
+    }
+
+    #[test]
+    fn queue_rejection_and_pending_admission_preserve_real_failure_streak() {
+        let t0 = Instant::now();
+        let period = Duration::from_micros(1_000_000 / 60);
+        let mut scheduler = TrackScheduler::new(4);
+        let plan = scheduler.poll_plan(&[9], t0, period)[0];
+        let mut now = t0;
+        for attempt in 1..=2u32 {
+            now += Duration::from_millis(1);
+            let report = scheduler.record_result(
+                9,
+                now,
+                period,
+                &plan,
+                CaptureResult::Failure,
+                Duration::from_millis(1),
+            );
+            assert_eq!(report.health.consecutive_failures, attempt);
+        }
+        for result in [
+            CaptureResult::QueueRejected,
+            CaptureResult::AdmissionPending,
+            CaptureResult::QueueRejected,
+        ] {
+            now += Duration::from_millis(1);
+            let report =
+                scheduler.record_result(9, now, period, &plan, result, Duration::from_millis(1));
+            assert!(!report.overrun, "{result:?} stayed within the poll budget");
+            assert_eq!(
+                report.health.consecutive_failures, 2,
+                "{result:?} must not clear the real failure streak"
+            );
+            assert_eq!(
+                report.health.failures, 2,
+                "{result:?} must not record a real failure"
+            );
+            assert_eq!(
+                report.health.attempts, 2,
+                "{result:?} must not record a send attempt or success"
+            );
+            assert!(!report.health.quarantined);
+            assert_eq!(report.quarantined_now, None);
+        }
+    }
+
+    #[test]
+    fn queue_rejection_and_pending_admission_overruns_never_advance_no_output_isolation() {
+        let t0 = Instant::now();
+        let period = Duration::from_micros(1_000_000 / 60);
+        let mut scheduler = TrackScheduler::new(4);
+        let plan = scheduler.poll_plan(&[9], t0, period)[0];
+        let over = plan.budget + Duration::from_millis(5);
+        assert!(
+            over <= plan.hard_cap,
+            "the synthetic overrun must stay below the hard cap"
+        );
+        let mut now = t0;
+        for (cycle, result) in [
+            CaptureResult::QueueRejected,
+            CaptureResult::AdmissionPending,
+            CaptureResult::QueueRejected,
+            CaptureResult::AdmissionPending,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            now += over;
+            let report = scheduler.record_result(9, now, period, &plan, result, over);
+            assert!(report.overrun, "{result:?} overrun must be reported");
+            assert_eq!(
+                report.health.consecutive_no_output_overruns, 0,
+                "{result:?} produced a valid frame and is not a backend no-output poll"
+            );
+            assert_eq!(report.health.overruns, cycle as u64 + 1);
+            assert_eq!(report.health.attempts, 0);
+            assert_eq!(report.health.failures, 0);
+            assert!(!report.health.quarantined);
+            assert_eq!(report.quarantined_now, None);
+            assert!(!scheduler.is_quarantined(9));
+        }
     }
 }
