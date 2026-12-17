@@ -327,6 +327,11 @@ const AUTH_TRACKED_SOURCE_LIMIT: usize = 1024;
 const AUTH_MAX_FAILURES_PER_SESSION: u32 = 3;
 /// `AuthResult.reason` returned while an authentication throttle is active.
 const AUTH_LOCKED_REASON: &str = "too many failed attempts; retry later";
+/// `AuthResult.reason` / `AppLaunchFailed.reason` returned when a peer requests
+/// `SessionViewMode::SeamlessApp`: WGC window, menu-tree and process-isolated audio capture are
+/// not implemented, and falling back to a desktop display would expose the rest of the desktop.
+const SEAMLESS_APP_UNSUPPORTED_REASON: &str =
+    "application capture is not supported yet; choose full desktop mode";
 
 /// Observed network origin of an inbound session, used as the rate-limit key.
 ///
@@ -613,6 +618,9 @@ pub struct HostSessionEngine {
     client_caps: ClientCodecCaps,
     /// Current view mode selected by `Authenticate` or `SwitchViewMode`.
     view_mode: SessionViewMode,
+    /// Set when the peer requested unimplemented application capture through `SwitchViewMode`;
+    /// while set, no track is selected and audio stays muted until an explicit desktop switch.
+    application_capture_rejected: bool,
     /// A reconciled selection may deliberately be empty; legacy `None` keeps the old defaults.
     ///
     /// Set from the applied non-sandbox entries of the newest `DisplayMappingReport`; reset to
@@ -709,6 +717,7 @@ impl HostSessionEngine {
             view_mode: SessionViewMode::FullDesktop {
                 active_display_ids: initial_display_ids,
             },
+            application_capture_rejected: false,
             mapped_display_ids: None,
             tracks: BTreeMap::new(),
             d3d11_device,
@@ -762,40 +771,47 @@ impl HostSessionEngine {
     /// in the virtual-display controller topology become tracks.
     fn ensure_tracks(&mut self) -> Vec<SessionOutboundAction> {
         let mut actions = Vec::new();
-        let desired: Vec<(u32, CaptureTarget)> = match &self.view_mode {
-            SessionViewMode::FullDesktop { active_display_ids } => {
-                let ids: Vec<u32> = if let Some(allowed) = &self.mapped_display_ids {
-                    if active_display_ids.is_empty() {
-                        allowed.clone()
-                    } else {
-                        active_display_ids
+        let desired: Vec<(u32, CaptureTarget)> = if self.application_capture_rejected {
+            Vec::new()
+        } else {
+            match &self.view_mode {
+                SessionViewMode::FullDesktop { active_display_ids } => {
+                    let ids: Vec<u32> = if let Some(allowed) = &self.mapped_display_ids {
+                        if active_display_ids.is_empty() {
+                            allowed.clone()
+                        } else {
+                            active_display_ids
+                                .iter()
+                                .copied()
+                                .filter(|id| allowed.contains(id))
+                                .collect()
+                        }
+                    } else if active_display_ids.is_empty() {
+                        self.virtual_display
+                            .topology()
+                            .displays
                             .iter()
-                            .copied()
-                            .filter(|id| allowed.contains(id))
+                            .map(|d| d.display_id)
                             .collect()
-                    }
-                } else if active_display_ids.is_empty() {
-                    self.virtual_display
-                        .topology()
-                        .displays
-                        .iter()
-                        .map(|d| d.display_id)
+                    } else {
+                        active_display_ids.clone()
+                    };
+                    ids.into_iter()
+                        .filter(|id| self.virtual_display.find_display(*id).is_some())
+                        .map(|id| (id, CaptureTarget::DesktopDisplay { display_id: id }))
                         .collect()
-                } else {
-                    active_display_ids.clone()
-                };
-                ids.into_iter()
-                    .filter(|id| self.virtual_display.find_display(*id).is_some())
-                    .map(|id| (id, CaptureTarget::DesktopDisplay { display_id: id }))
-                    .collect()
-            }
-            SessionViewMode::SeamlessApp { .. } => {
-                let target = self.current_capture_target();
-                let display_id = match target {
-                    CaptureTarget::DesktopDisplay { display_id } => display_id,
-                    CaptureTarget::SeamlessWindow { .. } => 0,
-                };
-                vec![(display_id, target)]
+                }
+                SessionViewMode::SeamlessApp { .. } => self
+                    .current_capture_target()
+                    .map(|target| {
+                        let display_id = match target {
+                            CaptureTarget::DesktopDisplay { display_id } => display_id,
+                            CaptureTarget::SeamlessWindow { .. } => 0,
+                        };
+                        (display_id, target)
+                    })
+                    .into_iter()
+                    .collect(),
             }
         };
 
@@ -1034,27 +1050,20 @@ impl HostSessionEngine {
         self.audio_enabled
     }
 
-    /// Returns the capture target matching the current view mode.
+    /// Returns the capture target matching the current view mode, or `None` when the mode
+    /// cannot be captured.
     ///
-    /// Full-desktop mode targets the first active display (or display `0`). Seamless mode
-    /// targets the first tracked window with `borderless_win11`, falling back to the seamless
-    /// sandbox display or display `0` when no window is tracked yet.
-    fn current_capture_target(&self) -> CaptureTarget {
+    /// Full-desktop mode targets the first active display (or display `0`). Seamless application
+    /// capture is not implemented yet, so it never falls back to the seamless sandbox display or
+    /// display `0`: doing so would stream the rest of the desktop under an application track.
+    fn current_capture_target(&self) -> Option<CaptureTarget> {
         match &self.view_mode {
-            SessionViewMode::FullDesktop { active_display_ids } => CaptureTarget::DesktopDisplay {
-                display_id: active_display_ids.first().copied().unwrap_or(0),
-            },
-            SessionViewMode::SeamlessApp { .. } => {
-                if let Some((&hwnd, _)) = self.seamless.tracker().windows().iter().next() {
-                    CaptureTarget::SeamlessWindow {
-                        hwnd,
-                        borderless_win11: true,
-                    }
-                } else {
-                    let display_id = self.seamless.sandbox_display_id().unwrap_or(0);
-                    CaptureTarget::DesktopDisplay { display_id }
-                }
+            SessionViewMode::FullDesktop { active_display_ids } => {
+                Some(CaptureTarget::DesktopDisplay {
+                    display_id: active_display_ids.first().copied().unwrap_or(0),
+                })
             }
+            SessionViewMode::SeamlessApp { .. } => None,
         }
     }
 
@@ -1159,14 +1168,26 @@ impl HostSessionEngine {
                         false
                     }
                 };
+                // Application window capture is not implemented yet; reject the request instead
+                // of accepting the session and streaming a desktop display in its place.
+                let unsupported_mode =
+                    accepted && matches!(&requested_mode, SessionViewMode::SeamlessApp { .. });
+                let accepted = accepted && !unsupported_mode;
                 if accepted {
                     self.session_auth_failures = 0;
                     throttle.record_success(self.auth_peer_source);
                     self.view_mode = requested_mode;
+                    self.application_capture_rejected = false;
                     info!(peer = %device_id, gpu = %self.gpu_profile.adapter_name, "client authenticated");
                 }
                 drop(throttle);
-                let reason = if accepted {
+                let reason = if unsupported_mode {
+                    warn!(
+                        peer = %device_id,
+                        "client authentication rejected: seamless application capture is not implemented"
+                    );
+                    SEAMLESS_APP_UNSUPPORTED_REASON.to_string()
+                } else if accepted {
                     "authenticated".to_string()
                 } else if session_limit_reached {
                     warn!(
@@ -1215,6 +1236,12 @@ impl HostSessionEngine {
                 if accepted {
                     actions.extend(self.ensure_tracks());
                 } else {
+                    if unsupported_mode {
+                        // Close the pre-created desktop tracks before the session ends so no
+                        // frame can leave for a rejected application session.
+                        self.application_capture_rejected = true;
+                        actions.extend(self.ensure_tracks());
+                    }
                     // A rejected authentication ends the session: the runner flushes the
                     // AuthResult above and tears the transport down instead of reading more.
                     actions.push(SessionOutboundAction::CloseSession);
@@ -1342,35 +1369,31 @@ impl HostSessionEngine {
             },
             ControlMessage::SwitchViewMode(mode) => {
                 info!(?mode, "switching host session view mode");
+                if let SessionViewMode::SeamlessApp { app_id, .. } = &mode {
+                    // Application window capture (WGC window, owned popup/dialog tree and
+                    // process-isolated audio) is not implemented. Reject instead of falling back
+                    // to a desktop or sandbox display, stop existing tracks and withhold audio
+                    // until the peer explicitly asks for full desktop again.
+                    warn!(app_id = %app_id, "rejecting unsupported seamless application view mode");
+                    self.application_capture_rejected = true;
+                    // An explicit view-mode switch abandons any previous reconciliation selection.
+                    self.mapped_display_ids = None;
+                    actions.extend(self.ensure_tracks());
+                    actions.push(SessionOutboundAction::Control(
+                        ControlMessage::SeamlessEvent(SeamlessWindowEvent::AppLaunchFailed {
+                            app_id: app_id.clone(),
+                            reason: SEAMLESS_APP_UNSUPPORTED_REASON.to_string(),
+                        }),
+                    ));
+                    return Ok(actions);
+                }
                 // An explicit view-mode switch abandons any previous reconciliation selection.
+                self.application_capture_rejected = false;
                 self.mapped_display_ids = None;
-                self.view_mode = mode.clone();
-                match &mode {
-                    SessionViewMode::FullDesktop { .. } => {
-                        let _ = self
-                            .audio
-                            .reconfigure_scope(AudioCaptureScope::SystemGlobal);
-                    }
-                    SessionViewMode::SeamlessApp {
-                        isolate_process_audio,
-                        ..
-                    } => {
-                        if *isolate_process_audio {
-                            if let Some(&pid) = self.seamless.tracker().tracked_pids().iter().next()
-                            {
-                                let _ = self.audio.reconfigure_scope(
-                                    AudioCaptureScope::ProcessIsolated { root_pid: pid },
-                                );
-                            }
-                        }
-                    }
-                }
-                // Seamless mode retargets the shared capture backend to the tracked window or
-                // sandbox display; full-desktop tracks each carry their own capture target.
-                if matches!(mode, SessionViewMode::SeamlessApp { .. }) {
-                    let target = self.current_capture_target();
-                    let _ = self.capture.reconfigure_target(target);
-                }
+                self.view_mode = mode;
+                let _ = self
+                    .audio
+                    .reconfigure_scope(AudioCaptureScope::SystemGlobal);
                 actions.extend(self.ensure_tracks());
             }
             ControlMessage::VirtualDisplay(cmd) => {
@@ -1625,7 +1648,7 @@ impl HostSessionEngine {
     ///
     /// Returns an error when the audio backend fails to read packets.
     pub fn drain_audio_packets(&mut self) -> Result<Vec<AudioPacket>, HostError> {
-        if !self.audio_enabled {
+        if self.application_capture_rejected || !self.audio_enabled {
             return Ok(Vec::new());
         }
         let packets = self.audio.drain_packets()?;
@@ -2571,7 +2594,7 @@ mod tests {
     use super::*;
     use std::net::Ipv4Addr;
 
-    use prismadesk_proto::{SessionViewMode, TransportTier};
+    use prismadesk_proto::{AudioCodec, SessionViewMode, TransportTier, WindowBounds};
 
     #[test]
     fn empty_access_password_is_treated_as_passwordless_open_host() {
@@ -3262,5 +3285,282 @@ mod tests {
             auth_peer_source_from_path(None),
             AuthPeerSource::SharedOrUnknown
         );
+    }
+
+    fn seamless_app_mode() -> SessionViewMode {
+        SessionViewMode::SeamlessApp {
+            app_id: "notepad.exe".into(),
+            use_virtual_display_sandbox: true,
+            isolate_process_audio: true,
+        }
+    }
+
+    fn full_desktop_mode() -> SessionViewMode {
+        SessionViewMode::FullDesktop {
+            active_display_ids: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn seamless_app_authenticate_is_rejected_before_any_track_or_media_is_produced() {
+        let session_id = 601;
+        let mut engine = local_auth_engine("vault-pw", session_id);
+        let proof = compute_salted_password_proof_sha256("vault-pw", session_id);
+        let out = engine
+            .handle_control_message(ControlMessage::Authenticate {
+                device_id: "legacy-seamless-client".into(),
+                password_proof_sha256: proof,
+                requested_mode: seamless_app_mode(),
+            })
+            .expect("rejected auth handled");
+        assert!(!engine.is_authenticated());
+        assert!(
+            engine.track_ids().is_empty(),
+            "no desktop track may remain for a rejected application session"
+        );
+        assert!(
+            out.iter().any(|a| matches!(
+                a,
+                SessionOutboundAction::Control(ControlMessage::AuthResult {
+                    accepted: false,
+                    reason,
+                    ..
+                }) if reason == SEAMLESS_APP_UNSUPPORTED_REASON
+            )),
+            "peer must receive a clear rejection reason"
+        );
+        assert!(
+            out.iter()
+                .any(|a| matches!(a, SessionOutboundAction::CloseSession)),
+            "rejected application authentication must end the session"
+        );
+        assert!(
+            !out.iter().any(|a| matches!(
+                a,
+                SessionOutboundAction::Control(ControlMessage::ConfigureVideoTrack(_))
+            )),
+            "no track may be announced"
+        );
+        let tick = engine
+            .capture_and_encode()
+            .expect("media tick after rejection");
+        assert!(
+            tick.frames.is_empty(),
+            "rejected application session must not emit desktop frames"
+        );
+        assert!(
+            tick.audio_packets.is_empty(),
+            "rejected application session must not emit system audio"
+        );
+    }
+
+    #[test]
+    fn seamless_app_switch_rejects_and_withholds_media_until_explicit_desktop_switch() {
+        let session_id = 602;
+        let mut engine = local_auth_engine("vault-pw", session_id);
+        let proof = compute_salted_password_proof_sha256("vault-pw", session_id);
+        engine
+            .handle_control_message(ControlMessage::Authenticate {
+                device_id: "desktop-client".into(),
+                password_proof_sha256: proof,
+                requested_mode: session_mode(),
+            })
+            .expect("desktop auth accepted");
+        assert!(engine.is_authenticated());
+        assert!(!engine.track_ids().is_empty());
+        let baseline = engine.capture_and_encode().expect("baseline media tick");
+        assert!(
+            !baseline.frames.is_empty(),
+            "baseline desktop should produce video frames"
+        );
+        assert!(
+            !baseline.audio_packets.is_empty(),
+            "baseline desktop should produce synthetic audio"
+        );
+
+        let actions = engine
+            .handle_control_message(ControlMessage::SwitchViewMode(seamless_app_mode()))
+            .expect("rejected switch handled");
+        assert!(
+            engine.is_authenticated(),
+            "a rejected mode switch keeps the session alive for explicit desktop selection"
+        );
+        assert!(
+            engine.track_ids().is_empty(),
+            "old desktop tracks must be stopped"
+        );
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            SessionOutboundAction::Control(ControlMessage::RemoveVideoTrack { .. })
+        )));
+        assert!(
+            actions.iter().any(|a| matches!(
+                a,
+                SessionOutboundAction::Control(ControlMessage::SeamlessEvent(
+                    SeamlessWindowEvent::AppLaunchFailed { app_id, reason }
+                )) if app_id == "notepad.exe" && reason == SEAMLESS_APP_UNSUPPORTED_REASON
+            )),
+            "peer must receive a clear rejection reason"
+        );
+        assert!(!actions.iter().any(|a| matches!(
+            a,
+            SessionOutboundAction::Control(ControlMessage::ConfigureVideoTrack(_))
+        )));
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, SessionOutboundAction::CloseSession)),
+            "the session stays open so the peer can explicitly select desktop mode"
+        );
+        let after = engine
+            .capture_and_encode()
+            .expect("media tick after rejection");
+        assert!(
+            after.frames.is_empty(),
+            "no desktop fallback frames after rejecting application capture"
+        );
+        assert!(
+            after.audio_packets.is_empty(),
+            "no system audio after rejecting application capture"
+        );
+        assert!(after.audio.is_none());
+        assert!(
+            engine
+                .drain_audio_packets()
+                .expect("audio drain")
+                .is_empty()
+        );
+
+        // Wait past one audio packet period: rejection must keep audio gated, not merely
+        // race the capturer clock.
+        std::thread::sleep(Duration::from_millis(25));
+        let after_wait = engine.capture_and_encode().expect("tick while rejected");
+        assert!(after_wait.frames.is_empty());
+        assert!(
+            after_wait.audio_packets.is_empty(),
+            "audio must stay gated while application capture is rejected"
+        );
+
+        // Other control traffic while rejected must not recreate tracks or re-enable audio.
+        let caps = engine
+            .handle_control_message(ControlMessage::VideoFeedback(
+                VideoFeedback::ClientCodecCapabilities {
+                    supports_hevc_444_hw: false,
+                    supports_av1_444_hw: false,
+                    supports_dual_nv12_shader: false,
+                    supports_hdr10: false,
+                    max_refresh_hz: 160,
+                },
+            ))
+            .expect("caps handled");
+        assert!(engine.track_ids().is_empty());
+        assert!(!caps.iter().any(|a| matches!(
+            a,
+            SessionOutboundAction::Control(ControlMessage::ConfigureVideoTrack(_))
+        )));
+        engine
+            .handle_control_message(ControlMessage::AudioConfig {
+                enabled: true,
+                codec: AudioCodec::PcmI16Lossless,
+                sample_rate_hz: 48_000,
+                channels: 2,
+            })
+            .expect("audio config while rejected");
+        let still = engine.capture_and_encode().expect("tick while rejected");
+        assert!(still.frames.is_empty() && still.audio_packets.is_empty());
+
+        // Explicitly selecting full desktop restores desktop tracks, video and audio.
+        let restored = engine
+            .handle_control_message(ControlMessage::SwitchViewMode(full_desktop_mode()))
+            .expect("explicit desktop switch");
+        assert!(!engine.track_ids().is_empty());
+        assert!(restored.iter().any(|a| matches!(
+            a,
+            SessionOutboundAction::Control(ControlMessage::ConfigureVideoTrack(_))
+        )));
+        let restored_tick = engine.capture_and_encode().expect("restored media tick");
+        assert!(
+            !restored_tick.frames.is_empty(),
+            "explicit desktop selection must restore video"
+        );
+        assert!(
+            !restored_tick.audio_packets.is_empty(),
+            "explicit desktop selection must restore audio after the gated period"
+        );
+    }
+
+    #[test]
+    fn seamless_app_switch_rejects_with_tracked_and_destroyed_window() {
+        use crate::seamless_app::WindowSnapshot;
+
+        let session_id = 603;
+        let mut engine = local_auth_engine("vault-pw", session_id);
+        let proof = compute_salted_password_proof_sha256("vault-pw", session_id);
+        engine
+            .handle_control_message(ControlMessage::Authenticate {
+                device_id: "desktop-client".into(),
+                password_proof_sha256: proof,
+                requested_mode: full_desktop_mode(),
+            })
+            .expect("desktop auth accepted");
+        assert!(!engine.track_ids().is_empty());
+
+        // An app window is tracked: application capture is still rejected, not captured as
+        // the desktop or as an unverified window track.
+        let snapshot = WindowSnapshot {
+            hwnd: 0x1001,
+            owner_hwnd: 0,
+            process_id: 4242,
+            class_name: "Notepad".into(),
+            title: "Test App".into(),
+            bounds: WindowBounds {
+                x: 10,
+                y: 10,
+                width: 800,
+                height: 600,
+            },
+            dpi_scale_percent: 100,
+            is_resizable: true,
+            is_focused: true,
+            z_order: 0,
+            is_tool_window: false,
+            has_caption: true,
+        };
+        engine.seamless.tracker_mut().track_pid(snapshot.process_id);
+        engine
+            .seamless
+            .tracker_mut()
+            .reconcile_snapshot(std::slice::from_ref(&snapshot));
+        assert_eq!(engine.seamless().tracker().windows().len(), 1);
+        let with_window = engine
+            .handle_control_message(ControlMessage::SwitchViewMode(seamless_app_mode()))
+            .expect("switch with tracked window handled");
+        assert!(engine.track_ids().is_empty());
+        assert!(with_window.iter().any(|a| matches!(
+            a,
+            SessionOutboundAction::Control(ControlMessage::SeamlessEvent(
+                SeamlessWindowEvent::AppLaunchFailed { reason, .. }
+            )) if reason == SEAMLESS_APP_UNSUPPORTED_REASON
+        )));
+        let tick = engine.capture_and_encode().expect("tick after rejection");
+        assert!(tick.frames.is_empty() && tick.audio_packets.is_empty());
+
+        // The window is destroyed (no window at all): the retry is rejected the same way.
+        engine.seamless.tracker_mut().reconcile_snapshot(&[]);
+        assert!(engine.seamless().tracker().windows().is_empty());
+        let without_window = engine
+            .handle_control_message(ControlMessage::SwitchViewMode(seamless_app_mode()))
+            .expect("switch without window handled");
+        assert!(engine.track_ids().is_empty());
+        assert!(without_window.iter().any(|a| matches!(
+            a,
+            SessionOutboundAction::Control(ControlMessage::SeamlessEvent(
+                SeamlessWindowEvent::AppLaunchFailed { reason, .. }
+            )) if reason == SEAMLESS_APP_UNSUPPORTED_REASON
+        )));
+        let tick = engine
+            .capture_and_encode()
+            .expect("tick after destroyed window");
+        assert!(tick.frames.is_empty() && tick.audio_packets.is_empty());
     }
 }
