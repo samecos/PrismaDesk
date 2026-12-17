@@ -519,6 +519,22 @@ pub trait FrameCaptureBackend: Send {
         self.enumerate_displays()
     }
 
+    /// Refreshes the real OS topology after IDD arrival/removal and reports whether the
+    /// snapshot is complete.
+    ///
+    /// `complete == false` means at least one enumerated output could not be resolved to a
+    /// stable identity; callers must not use such a snapshot as OS disappearance evidence.
+    /// Backends without private identity state default to a complete snapshot.
+    fn refresh_display_topology_with_idd_identities_complete(
+        &mut self,
+        identities: &[IddOsIdentity],
+    ) -> Result<PhysicalTopologyRefresh, CaptureError> {
+        Ok(PhysicalTopologyRefresh {
+            topology: self.refresh_display_topology_with_idd_identities(identities)?,
+            complete: true,
+        })
+    }
+
     /// Waits up to `timeout_ms` milliseconds for the next frame of `target`.
     ///
     /// Returns `Ok(None)` when no new desktop image arrived within the timeout or when a
@@ -2831,14 +2847,25 @@ pub mod windows_dxgi {
         /// Re-enumerates QDC, monitor ContainerIds and DXGI outputs, dropping duplications whose
         /// stable identity disappeared or changed. Call this after every IDD hotplug/resize.
         pub fn refresh_display_topology(&mut self) -> Result<DisplayTopology, CaptureError> {
+            Ok(self.refresh_display_topology_complete()?.topology)
+        }
+
+        /// Same refresh as [`Self::refresh_display_topology`] while preserving whether every
+        /// enumerated output resolved to a stable identity. An incomplete snapshot can still be
+        /// returned for capture fallback, but callers must not treat it as OS removal evidence.
+        fn refresh_display_topology_complete(
+            &mut self,
+        ) -> Result<PhysicalTopologyRefresh, CaptureError> {
             let snapshot = self.collect_display_topology_snapshot()?;
+            let complete = snapshot.complete;
             retain_current_display_bindings(
                 &mut self.outputs,
                 |output| &output.identity,
                 &mut self.pending_cursors,
                 &snapshot.identities,
             );
-            Ok(self.install_display_topology_snapshot(snapshot))
+            let topology = self.install_display_topology_snapshot(snapshot);
+            Ok(PhysicalTopologyRefresh { topology, complete })
         }
 
         /// Refreshes physical hotplug topology without touching IDD hints or bind backoff state.
@@ -2879,9 +2906,20 @@ pub mod windows_dxgi {
             &mut self,
             identities: &[IddOsIdentity],
         ) -> Result<DisplayTopology, CaptureError> {
+            Ok(self
+                .refresh_display_topology_with_idd_identities_complete(identities)?
+                .topology)
+        }
+
+        /// Same IDD-hinted refresh as [`Self::refresh_display_topology_with_idd_identities`]
+        /// while preserving whether every enumerated output resolved to a stable identity.
+        pub fn refresh_display_topology_with_idd_identities_complete(
+            &mut self,
+            identities: &[IddOsIdentity],
+        ) -> Result<PhysicalTopologyRefresh, CaptureError> {
             self.idd_os_identities = identities.to_vec();
             self.bind_failures.clear();
-            self.refresh_display_topology()
+            self.refresh_display_topology_complete()
         }
 
         /// Creates an `IDXGIOutputDuplication` for `display_id` and stores it in `outputs`.
@@ -3582,6 +3620,16 @@ pub mod windows_dxgi {
             identities: &[IddOsIdentity],
         ) -> Result<DisplayTopology, CaptureError> {
             DxgiWgcCaptureBackend::refresh_display_topology_with_idd_identities(self, identities)
+        }
+
+        /// Forwards the completeness-preserving IDD refresh used for tombstone evidence.
+        fn refresh_display_topology_with_idd_identities_complete(
+            &mut self,
+            identities: &[IddOsIdentity],
+        ) -> Result<PhysicalTopologyRefresh, CaptureError> {
+            DxgiWgcCaptureBackend::refresh_display_topology_with_idd_identities_complete(
+                self, identities,
+            )
         }
 
         fn last_captured_frame(&self, target: CaptureTarget) -> Option<CapturedFrame> {

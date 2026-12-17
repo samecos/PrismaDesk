@@ -59,11 +59,9 @@ use tracing::{debug, info, warn};
 use crate::audio_wasapi::{
     AudioCaptureBackend, AudioCaptureConfig, VirtualSilentAudioCapturer, create_best_audio_capturer,
 };
-#[cfg(test)]
-use crate::capture_dxgi_wgc::PhysicalTopologyRefresh;
 use crate::capture_dxgi_wgc::{
     CaptureError, CaptureTarget, FrameCaptureBackend, IddOsIdentity, PhysicalTopologyObservation,
-    SyntheticTestCaptureBackend,
+    PhysicalTopologyRefresh, SyntheticTestCaptureBackend,
 };
 use crate::clipboard_win::{ClipboardError, WinClipboardManager};
 use crate::control_banner::{ControlBannerGuard, show_control_banner};
@@ -761,7 +759,13 @@ pub struct HostSessionEngine {
     /// IDs whose creation was initiated by this session, excluding pre-existing IDD outputs.
     owned_virtual_display_ids: BTreeSet<u32>,
     /// Real IDD commands deferred without touching controller state while enumeration owns capture.
+    /// Bounded by MAX_DEFERRED_IDD_COMMANDS; overflow fails closed.
     deferred_idd_commands: VecDeque<ControlMessage>,
+    /// Order-sensitive non-IDD control messages (Authenticate, AudioConfig, ConfigureVideoTrack,
+    /// SwitchViewMode and codec feedback) queued behind deferred IDD commands. This FIFO is
+    /// deliberately unbounded: the bounded IDD refresh budget limits how long it can grow, and a
+    /// burst of ordinary control traffic must never fail-close the session.
+    deferred_ordered_control: VecDeque<DeferredControlMessage>,
     /// Last visible physical polling degradation warning, rate limited to one per five seconds.
     last_physical_degradation_warning: Option<Instant>,
     /// Shared with the media pipeline so shards are recorded without the engine lock.
@@ -1070,11 +1074,27 @@ const PHYSICAL_TOPOLOGY_POLL_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Maximum time the control path waits for one off-lock IDD topology refresh attempt.
 ///
-/// A hung driver or COM deadlock is treated as one failed refresh attempt; the existing ten
-/// attempts and ownership-failure path still run, so applied commands are never lost or
-/// replayed. The normal-path worst-case pause is approximately
-/// 10 * IDD_REFRESH_ATTEMPT_TIMEOUT + 9 * 50 ms + 49 * 5 ms (about 10 * timeout + 450 ms + 250 ms).
-const IDD_REFRESH_ATTEMPT_TIMEOUT: Duration = Duration::from_millis(500);
+/// A hung driver or COM deadlock is treated as one failed refresh attempt; the bounded retry
+/// budget and ownership-failure path still run, so applied commands are never lost or replayed.
+/// Residual risk: an abandoned timed-out refresh task may keep holding the capture guard for as
+/// long as the driver call blocks, stalling video while the control loop stays alive. This is
+/// the same class of residual as a timed-out physical enumeration holding its in-flight guard;
+/// the capture lock architecture is intentionally unchanged in this round.
+///
+/// Worst-case control-loop pause: 5 * 400 ms attempt timeouts + 4 * 50 ms retry sleeps +
+/// 49 * 5 ms validation-lock sleeps = 2.445 s.
+const IDD_REFRESH_ATTEMPT_TIMEOUT: Duration = Duration::from_millis(400);
+/// Maximum off-lock OS topology refresh attempts for one IDD command.
+const IDD_REFRESH_MAX_ATTEMPTS: u32 = 5;
+/// Delay between failed IDD topology refresh attempts.
+const IDD_REFRESH_RETRY_SLEEP: Duration = Duration::from_millis(50);
+/// Maximum non-blocking capture-lock validation attempts for one refreshed IDD topology.
+const IDD_VALIDATION_MAX_ATTEMPTS: u32 = 50;
+/// Delay between non-blocking capture-lock validation attempts.
+const IDD_VALIDATION_RETRY_SLEEP: Duration = Duration::from_millis(5);
+/// Worst-case control-loop pause for one IDD command; keep in sync with the comment above.
+#[cfg(test)]
+const IDD_REFRESH_WORST_CASE: Duration = Duration::from_millis(2445);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ClientCodecNegotiationState {
@@ -1271,15 +1291,48 @@ fn sanitize_display_mapping_report(
     }
 }
 
+/// Positive controller/OS evidence for IDD ownership transitions after one command.
+///
+/// `virtual_display.topology()` is the advertised, capture-validated view and is never enough
+/// by itself to prove controller removal. An owned output is tombstoned only on positive
+/// evidence:
+/// 1. the command explicitly requested `RemoveMonitor` for it and the controller reports the
+///    output absent;
+/// 2. the command created it and it disappeared from the controller topology during
+///    revalidation (reclaimed by `remove_unusable_created_display`);
+/// 3. it was present in the controller topology before the command and is absent from both the
+///    controller topology after the command and a complete (`complete == true`) OS snapshot.
+///
+/// Every other disappearance from the validated view (temporary capture binding failure,
+/// incomplete OS snapshot, failed refresh) keeps ownership and only withholds the output from
+/// advertising; it may be bound and advertised again later.
+#[derive(Clone, Default)]
+struct IddRemovalEvidence {
+    /// Controller virtual IDs after the command and revalidation, snapshotted before the
+    /// advertised validated view replaces controller state.
+    controller_virtual_ids_after: BTreeSet<u32>,
+    /// Display IDs present in a complete OS observation snapshot (`complete == true`);
+    /// `None` when the snapshot was incomplete, failed or not taken.
+    complete_observed_display_ids: Option<BTreeSet<u32>>,
+}
+
+/// One deferred order-sensitive control message paired with its observed peer source.
+#[derive(Clone)]
+struct DeferredControlMessage {
+    message: ControlMessage,
+    auth_peer_source: AuthPeerSource,
+}
+
 /// Applies session IDD ownership and ghost-tombstone transitions after one controller command.
 ///
-/// A tombstone requires both session ownership and controller-confirmed absence, so a
-/// pre-existing IDD output or an OS-enumerated ghost can never be excluded merely because it is
-/// missing from a mapping request. A controller-confirmed creation of an ID is legitimate
-/// reappearance: it records ownership and clears any stale tombstone for that ID.
+/// A tombstone requires both session ownership and positive controller/OS removal evidence, so
+/// a pre-existing IDD output or an OS-enumerated ghost can never be excluded merely because it
+/// is missing from a mapping request or from the capture-filtered validated topology. A
+/// controller-confirmed creation of an ID is legitimate reappearance: it records ownership and
+/// clears any stale tombstone for that ID.
 fn apply_idd_ownership_transitions(
     virtual_ids_before: &BTreeSet<u32>,
-    controller_virtual_ids_after: &BTreeSet<u32>,
+    evidence: &IddRemovalEvidence,
     controller_created_ids: &[u32],
     requested_removal: Option<u32>,
     owned_virtual_display_ids: &mut BTreeSet<u32>,
@@ -1289,24 +1342,34 @@ fn apply_idd_ownership_transitions(
         owned_virtual_display_ids.insert(*display_id);
         excluded_display_ids.remove(display_id);
     }
-    // A controller-confirmed creation that revalidation reclaimed is absent from the
-    // post-revalidation snapshot even though it was not present before the command; check
-    // both sets so a reclaimed create still becomes an owned tombstone.
-    for display_id in virtual_ids_before
-        .iter()
-        .chain(controller_created_ids.iter())
-    {
+    // Evidence 2: a controller-confirmed create reclaimed by revalidation is absent from the
+    // controller topology even though it was never present before the command.
+    for display_id in controller_created_ids {
         if owned_virtual_display_ids.contains(display_id)
-            && !controller_virtual_ids_after.contains(display_id)
+            && !evidence.controller_virtual_ids_after.contains(display_id)
         {
             excluded_display_ids.insert(*display_id);
         }
     }
+    // Evidence 1: an explicit RemoveMonitor whose controller command succeeded and left the
+    // output absent from the controller topology.
     if let Some(display_id) = requested_removal.filter(|display_id| {
         owned_virtual_display_ids.contains(display_id)
-            && !controller_virtual_ids_after.contains(display_id)
+            && !evidence.controller_virtual_ids_after.contains(display_id)
     }) {
         excluded_display_ids.insert(display_id);
+    }
+    // Evidence 3: present in the controller topology before the command, absent from the
+    // controller topology after it, and confirmed absent by a complete OS observation snapshot.
+    if let Some(complete_display_ids) = &evidence.complete_observed_display_ids {
+        for display_id in virtual_ids_before {
+            if owned_virtual_display_ids.contains(display_id)
+                && !evidence.controller_virtual_ids_after.contains(display_id)
+                && !complete_display_ids.contains(display_id)
+            {
+                excluded_display_ids.insert(*display_id);
+            }
+        }
     }
 }
 
@@ -1455,7 +1518,10 @@ async fn refresh_physical_topology_off_lock(
     }
 }
 
-/// Maximum deferred order-sensitive IDD/control messages kept while capture enumeration is busy.
+/// Maximum deferred IDD controller commands kept while capture enumeration is busy.
+///
+/// Only the IDD command FIFO is bounded and fails closed on overflow; ordinary order-sensitive
+/// control traffic uses the separate unbounded ordered FIFO.
 const MAX_DEFERRED_IDD_COMMANDS: usize = 8;
 
 /// Returns whether a control message must stay ordered behind deferred IDD commands.
@@ -1480,6 +1546,16 @@ fn is_order_sensitive_control_message(message: &ControlMessage) -> bool {
                 VideoFeedback::ClientCodecCapabilities { .. }
                     | VideoFeedback::ClientCodecCapabilitiesV2 { .. }
             )
+    )
+}
+
+/// Returns whether an order-sensitive message is an IDD controller command that needs the
+/// capture guard and belongs in the bounded IDD FIFO. Ordinary order-sensitive messages keep
+/// relative order in the separate unbounded FIFO and never fail-close the session on bursts.
+fn is_idd_control_message(message: &ControlMessage) -> bool {
+    matches!(
+        message,
+        ControlMessage::VirtualDisplay(_) | ControlMessage::SeamlessCommand(_)
     )
 }
 
@@ -1537,12 +1613,6 @@ impl IddControllerIds {
         }
     }
 
-    /// Replaces the controller virtual-ID snapshot from the current controller topology after
-    /// validation may have reclaimed created outputs. The controller-confirmed creation list is
-    /// kept so a reclaimed create still transitions into an owned tombstone.
-    fn refresh_from_topology(&mut self, topology: &DisplayTopology) {
-        self.controller_virtual_ids = idd_virtual_ids(topology);
-    }
 }
 
 /// How an IDD-producing command completes after controller state has been captured.
@@ -1625,10 +1695,22 @@ enum ControlStep {
     PendingIdd(PendingIddCommand),
 }
 
+/// Successful synchronous OS refresh plus its controller removal evidence.
+struct RefreshedIddTopology {
+    updated: DisplayTopology,
+    evidence: IddRemovalEvidence,
+}
+
 /// Why the synchronous IDD refresh/validation path could not commit a topology.
 enum IddRefreshError {
-    RefreshFailed(String),
-    ValidationFailed(crate::virtual_display::VirtualDisplayError),
+    RefreshFailed {
+        detail: String,
+        evidence: IddRemovalEvidence,
+    },
+    ValidationFailed {
+        error: crate::virtual_display::VirtualDisplayError,
+        evidence: IddRemovalEvidence,
+    },
 }
 
 /// Outcome of applying one IDD-touching virtual-display command synchronously.
@@ -1636,6 +1718,7 @@ struct IddPreparedUpdate {
     /// Final topology after optional OS re-enumeration and capture validation.
     updated: DisplayTopology,
     controller: IddControllerIds,
+    evidence: IddRemovalEvidence,
 }
 
 /// Why an IDD command could not produce a committed topology.
@@ -1646,11 +1729,13 @@ enum IddPrepareError {
     RefreshFailed {
         detail: String,
         controller: IddControllerIds,
+        evidence: IddRemovalEvidence,
     },
     /// Capture target or mapping validation failed after controller state changed.
     ValidationFailed {
         error: crate::virtual_display::VirtualDisplayError,
         controller: IddControllerIds,
+        evidence: IddRemovalEvidence,
     },
 }
 
@@ -1672,13 +1757,28 @@ fn apply_idd_controller_command(
     })
 }
 
+/// One refresh/revalidation pass plus the controller removal evidence captured before the
+/// advertised validated view replaces controller state.
+struct RefreshedIddUpdate {
+    /// Advertised validated topology on success, or the validation error.
+    result: Result<DisplayTopology, crate::virtual_display::VirtualDisplayError>,
+    /// Positive controller/OS evidence for tombstone transitions.
+    evidence: IddRemovalEvidence,
+}
+
 /// Carries forward non-OS flags and validates capture targets for one refreshed topology.
+///
+/// The controller topology is snapshotted after revalidation and before
+/// `commit_display_topology_with_observed` replaces it with the advertised validated view; that
+/// snapshot is controller removal evidence, while the capture-filtered validated view is only
+/// used for advertising, tracks and reports.
 fn complete_refreshed_idd_update(
     virtual_display: &mut VirtualDisplayController,
     capture: &mut dyn FrameCaptureBackend,
     provisional: &DisplayTopology,
     mut actual: DisplayTopology,
-) -> Result<DisplayTopology, crate::virtual_display::VirtualDisplayError> {
+    os_complete: bool,
+) -> RefreshedIddUpdate {
     // Carry forward flags the OS enumeration cannot report: privacy blanking and which
     // virtual outputs are Seamless sandbox displays.
     actual.privacy_blank_screen = provisional.privacy_blank_screen;
@@ -1689,16 +1789,36 @@ fn complete_refreshed_idd_update(
             display.is_seamless_sandbox = true;
         }
     }
+    let complete_observed_display_ids = os_complete.then(|| {
+        actual
+            .displays
+            .iter()
+            .map(|display| display.display_id)
+            .collect::<BTreeSet<u32>>()
+    });
     // Replace provisional descriptors in the pending report with the actual OS generation
     // before committing it for input and tracks. Reuse the same guard for target validation.
-    let validated = virtual_display
+    let validation = virtual_display
         .try_revalidate_pending_display_mapping_with_capture(&actual, |display_id| {
             capture
                 .reconfigure_target(CaptureTarget::DesktopDisplay { display_id })
                 .map_err(|err| err.to_string())
-        })?;
-    virtual_display.commit_display_topology_with_observed(&actual, validated.clone());
-    Ok(validated)
+        });
+    // Snapshot the controller topology after revalidation (reclaimed created outputs are
+    // already gone) and before the commit overwrites it with the advertised validated view.
+    let controller_virtual_ids_after = idd_virtual_ids(virtual_display.topology());
+    let evidence = IddRemovalEvidence {
+        controller_virtual_ids_after,
+        complete_observed_display_ids,
+    };
+    let result = match validation {
+        Ok(validated) => {
+            virtual_display.commit_display_topology_with_observed(&actual, validated.clone());
+            Ok(validated)
+        }
+        Err(error) => Err(error),
+    };
+    RefreshedIddUpdate { result, evidence }
 }
 
 /// Synchronously refreshes the OS topology and validates capture targets, used by direct engine
@@ -1708,19 +1828,19 @@ fn refresh_provisional_idd_topology(
     capture: &mut dyn FrameCaptureBackend,
     provisional: DisplayTopology,
     identities: &[IddOsIdentity],
-    reconcile_requested: bool,
-) -> Result<DisplayTopology, IddRefreshError> {
+) -> Result<RefreshedIddTopology, IddRefreshError> {
     let mut refreshed = None;
     let mut last_error = String::new();
     // IDD arrival and mode changes are asynchronous in the OS: retry briefly until the
-    // topology stabilizes.
-    for attempt in 0..10 {
-        match capture.refresh_display_topology_with_idd_identities(identities) {
-            Ok(actual) => {
+    // topology stabilizes, within the same bounded retry budget as the asynchronous path.
+    for attempt in 0..IDD_REFRESH_MAX_ATTEMPTS {
+        match capture.refresh_display_topology_with_idd_identities_complete(identities) {
+            Ok(refresh) => {
+                let actual = refresh.topology;
                 let outputs_present = virtual_display
                     .pending_display_mapping_outputs_present(&actual)
                     && virtual_display.idd_output_ids_match_actual(&actual);
-                refreshed = Some(actual);
+                refreshed = Some((actual, refresh.complete));
                 if outputs_present {
                     break;
                 }
@@ -1728,37 +1848,56 @@ fn refresh_provisional_idd_topology(
                 // only missing screens degrade.
                 last_error =
                     "one or more requested outputs have not appeared in the OS topology".to_string();
-                if attempt < 9 {
-                    std::thread::sleep(std::time::Duration::from_millis(50));
+                if attempt + 1 < IDD_REFRESH_MAX_ATTEMPTS {
+                    std::thread::sleep(IDD_REFRESH_RETRY_SLEEP);
                 }
             }
             Err(err) => {
                 last_error = err.to_string();
-                if attempt < 9 {
-                    std::thread::sleep(std::time::Duration::from_millis(50));
+                if attempt + 1 < IDD_REFRESH_MAX_ATTEMPTS {
+                    std::thread::sleep(IDD_REFRESH_RETRY_SLEEP);
                 }
             }
         }
     }
-    let Some(actual) = refreshed else {
+    let Some((actual, os_complete)) = refreshed else {
         let _ = virtual_display.take_display_mapping_report();
-        if !reconcile_requested {
-            // A total refresh failure provides no capturable output. Run the same
-            // standalone/legacy failure path so a confirmed create is reclaimed now.
-            virtual_display
-                .try_revalidate_pending_display_mapping_with_capture(
-                    &DisplayTopology {
-                        displays: Vec::new(),
-                        privacy_blank_screen: false,
-                    },
-                    |_| Ok(()),
-                )
-                .map_err(IddRefreshError::ValidationFailed)?;
-        }
-        return Err(IddRefreshError::RefreshFailed(last_error));
+        // Any IDD command entering a failure finish first attempts one no-output
+        // revalidation/reclaim, including reconciliation requests. Unreported created outputs
+        // are reclaimed immediately; reconciliation-created outputs stay in the controller
+        // topology, remain owned and are never tombstoned without positive removal evidence.
+        let revalidation = virtual_display
+            .try_revalidate_pending_display_mapping_with_capture(
+                &DisplayTopology {
+                    displays: Vec::new(),
+                    privacy_blank_screen: false,
+                },
+                |_| Ok(()),
+            );
+        let evidence = IddRemovalEvidence {
+            controller_virtual_ids_after: idd_virtual_ids(virtual_display.topology()),
+            complete_observed_display_ids: None,
+        };
+        return match revalidation {
+            Ok(_) => Err(IddRefreshError::RefreshFailed {
+                detail: last_error,
+                evidence,
+            }),
+            Err(error) => Err(IddRefreshError::ValidationFailed { error, evidence }),
+        };
     };
-    complete_refreshed_idd_update(virtual_display, capture, &provisional, actual)
-        .map_err(IddRefreshError::ValidationFailed)
+    let refreshed =
+        complete_refreshed_idd_update(virtual_display, capture, &provisional, actual, os_complete);
+    match refreshed.result {
+        Ok(updated) => Ok(RefreshedIddTopology {
+            updated,
+            evidence: refreshed.evidence,
+        }),
+        Err(error) => Err(IddRefreshError::ValidationFailed {
+            error,
+            evidence: refreshed.evidence,
+        }),
+    }
 }
 
 /// Applies one virtual-display command and, when a real capture guard is supplied, performs the
@@ -1778,32 +1917,44 @@ fn prepare_idd_update(
     // backend has no OS outputs to refresh and keeps the descriptors from apply_command.
     if let Some(capture) = capture.as_deref_mut() {
         let identities = virtual_display.idd_os_identity_snapshot();
-        match refresh_provisional_idd_topology(
+        let refreshed = match refresh_provisional_idd_topology(
             virtual_display,
             capture,
             update.updated,
             &identities,
-            context.reconcile_request.is_some(),
         ) {
-            Ok(updated) => Ok(IddPreparedUpdate {
-                updated,
-                controller: update.controller,
-            }),
-            Err(IddRefreshError::RefreshFailed(detail)) => Err(IddPrepareError::RefreshFailed {
-                detail,
-                controller: update.controller,
-            }),
-            Err(IddRefreshError::ValidationFailed(error)) => {
-                Err(IddPrepareError::ValidationFailed {
+            Ok(refreshed) => refreshed,
+            Err(IddRefreshError::RefreshFailed { detail, evidence }) => {
+                return Err(IddPrepareError::RefreshFailed {
+                    detail,
+                    controller: update.controller,
+                    evidence,
+                });
+            }
+            Err(IddRefreshError::ValidationFailed { error, evidence }) => {
+                return Err(IddPrepareError::ValidationFailed {
                     error,
                     controller: update.controller,
-                })
+                    evidence,
+                });
             }
-        }
+        };
+        Ok(IddPreparedUpdate {
+            updated: refreshed.updated,
+            controller: update.controller,
+            evidence: refreshed.evidence,
+        })
     } else {
+        // Synthetic/no-capture path: controller topology from apply_command is the only
+        // topology evidence; no OS observation was taken.
+        let evidence = IddRemovalEvidence {
+            controller_virtual_ids_after: update.controller.controller_virtual_ids.clone(),
+            complete_observed_display_ids: None,
+        };
         Ok(IddPreparedUpdate {
             updated: update.updated,
             controller: update.controller,
+            evidence,
         })
     }
 }
@@ -1813,14 +1964,14 @@ fn prepare_idd_update(
 async fn refresh_idd_topology_attempt_off_lock(
     capture_handle: &Arc<Mutex<Box<dyn FrameCaptureBackend>>>,
     identities: &[IddOsIdentity],
-) -> Result<DisplayTopology, CaptureError> {
+) -> Result<PhysicalTopologyRefresh, CaptureError> {
     let capture_handle = Arc::clone(capture_handle);
     let identities = identities.to_vec();
     match tokio::task::spawn_blocking(move || {
         let mut capture = capture_handle.try_lock().ok_or_else(|| {
             CaptureError::Platform("capture is busy during IDD topology refresh".into())
         })?;
-        capture.refresh_display_topology_with_idd_identities(&identities)
+        capture.refresh_display_topology_with_idd_identities_complete(&identities)
     })
     .await
     {
@@ -1846,9 +1997,9 @@ async fn finish_pending_idd_command_off_lock(
         prelude_actions,
     } = pending;
     let mut prelude_actions = Some(prelude_actions);
-    let mut refreshed: Option<DisplayTopology> = None;
+    let mut refreshed: Option<(DisplayTopology, bool)> = None;
     let mut last_error = String::new();
-    for attempt in 0..10 {
+    for attempt in 0..IDD_REFRESH_MAX_ATTEMPTS {
         // Bound one refresh attempt only. The command context and controller state stay owned by
         // this task, so a timeout is just one failed attempt and the existing retry/failure
         // path below still completes cleanup exactly once.
@@ -1858,7 +2009,9 @@ async fn finish_pending_idd_command_off_lock(
         )
         .await;
         match refresh_result {
-            Ok(Ok(actual)) => {
+            Ok(Ok(refresh)) => {
+                let actual = refresh.topology;
+                let os_complete = refresh.complete;
                 let outputs_present = {
                     let guard = engine.lock();
                     guard
@@ -1866,20 +2019,20 @@ async fn finish_pending_idd_command_off_lock(
                         .pending_display_mapping_outputs_present(&actual)
                         && guard.virtual_display.idd_output_ids_match_actual(&actual)
                 };
-                refreshed = Some(actual);
+                refreshed = Some((actual, os_complete));
                 if outputs_present {
                     break;
                 }
                 last_error =
                     "one or more requested outputs have not appeared in the OS topology".to_string();
-                if attempt < 9 {
-                    tokio::time::sleep(Duration::from_millis(50)).await;
+                if attempt + 1 < IDD_REFRESH_MAX_ATTEMPTS {
+                    tokio::time::sleep(IDD_REFRESH_RETRY_SLEEP).await;
                 }
             }
             Ok(Err(err)) => {
                 last_error = err.to_string();
-                if attempt < 9 {
-                    tokio::time::sleep(Duration::from_millis(50)).await;
+                if attempt + 1 < IDD_REFRESH_MAX_ATTEMPTS {
+                    tokio::time::sleep(IDD_REFRESH_RETRY_SLEEP).await;
                 }
             }
             Err(_) => {
@@ -1887,38 +2040,19 @@ async fn finish_pending_idd_command_off_lock(
                     "IDD topology refresh attempt timed out after {} ms",
                     IDD_REFRESH_ATTEMPT_TIMEOUT.as_millis()
                 );
-                if attempt < 9 {
-                    tokio::time::sleep(Duration::from_millis(50)).await;
+                if attempt + 1 < IDD_REFRESH_MAX_ATTEMPTS {
+                    tokio::time::sleep(IDD_REFRESH_RETRY_SLEEP).await;
                 }
             }
         }
     }
-    let Some(actual) = refreshed else {
+    let Some((actual, os_complete)) = refreshed else {
         let finish = {
             let mut guard = engine.lock();
-            let _ = guard.virtual_display.take_display_mapping_report();
-            if context.reconcile_request.is_none() {
-                match guard
-                    .virtual_display
-                    .try_revalidate_pending_display_mapping_with_capture(
-                        &DisplayTopology {
-                            displays: Vec::new(),
-                            privacy_blank_screen: false,
-                        },
-                        |_| Ok(()),
-                    ) {
-                    Ok(_) => Ok(guard.finish_idd_refresh_failure(
-                        &context,
-                        &controller,
-                        last_error,
-                    )),
-                    Err(error) => {
-                        guard.finish_idd_validation_failure(&context, &controller, error)
-                    }
-                }
-            } else {
-                Ok(guard.finish_idd_refresh_failure(&context, &controller, last_error))
-            }
+            // Capture is not held by this task when the refresh phase fails; still run one
+            // empty-topology revalidation/reclaim for every command (including reconciliation)
+            // so unreported created outputs are reclaimed while owned outputs stay tombstone-free.
+            guard.finish_idd_failure_without_outputs(&context, &controller, last_error, true)
         };
         let mut actions = prelude_actions.take().unwrap_or_default();
         actions.append(&mut finish?);
@@ -1927,7 +2061,34 @@ async fn finish_pending_idd_command_off_lock(
             .sanitize_seamless_sandbox_launch_actions(&mut actions, false);
         return Ok(actions);
     };
-    for attempt in 0..50 {
+    finish_pending_idd_refreshed_off_lock(
+        engine,
+        &context,
+        &controller,
+        &provisional,
+        actual,
+        os_complete,
+        prelude_actions.take().unwrap_or_default(),
+    )
+    .await
+}
+
+/// Validates and commits one refreshed IDD topology off-lock, retrying briefly while capture is
+/// busy. When capture stays busy for the whole validation budget, revalidation is skipped and no
+/// removal evidence is fabricated: unverified outputs keep ownership in the controller topology
+/// (the advertised track view is withheld and launch events drop the sandbox ID) and later track
+/// failures are isolated by the media failure budget rather than permanently tombstoning an output.
+async fn finish_pending_idd_refreshed_off_lock(
+    engine: &Arc<Mutex<HostSessionEngine>>,
+    context: &IddCommandContext,
+    controller: &IddControllerIds,
+    provisional: &DisplayTopology,
+    actual: DisplayTopology,
+    os_complete: bool,
+    prelude_actions: Vec<SessionOutboundAction>,
+) -> Result<Vec<SessionOutboundAction>, HostError> {
+    let mut prelude_actions = Some(prelude_actions);
+    for attempt in 0..IDD_VALIDATION_MAX_ATTEMPTS {
         let finish = {
             let mut guard = engine.lock();
             let completion = {
@@ -1940,18 +2101,25 @@ async fn finish_pending_idd_command_off_lock(
                     complete_refreshed_idd_update(
                         virtual_display,
                         &mut **capture_guard,
-                        &provisional,
+                        provisional,
                         actual.clone(),
+                        os_complete,
                     )
                 })
             };
             match completion {
-                Some(Ok(updated)) => Some((
-                    Ok(guard.finish_idd_success(&context, &controller, updated)),
+                Some(RefreshedIddUpdate {
+                    result: Ok(validated),
+                    evidence,
+                }) => Some((
+                    Ok(guard.finish_idd_success(context, controller, &evidence, validated)),
                     true,
                 )),
-                Some(Err(error)) => Some((
-                    guard.finish_idd_validation_failure(&context, &controller, error),
+                Some(RefreshedIddUpdate {
+                    result: Err(error),
+                    evidence,
+                }) => Some((
+                    guard.finish_idd_validation_failure(context, controller, &evidence, error),
                     false,
                 )),
                 None => None,
@@ -1969,21 +2137,24 @@ async fn finish_pending_idd_command_off_lock(
             actions.append(&mut result);
             return Ok(actions);
         }
-        if attempt < 49 {
-            tokio::time::sleep(Duration::from_millis(5)).await;
+        if attempt + 1 < IDD_VALIDATION_MAX_ATTEMPTS {
+            tokio::time::sleep(IDD_VALIDATION_RETRY_SLEEP).await;
         }
     }
-    let mut actions = prelude_actions.unwrap_or_default();
-    let mut finish = {
+    let mut actions = prelude_actions.take().unwrap_or_default();
+    let finish = {
         let mut guard = engine.lock();
-        let _ = guard.virtual_display.take_display_mapping_report();
-        guard.finish_idd_refresh_failure(
-            &context,
-            &controller,
+        // The capture guard stayed busy through the whole validation budget. Skip the
+        // empty-topology revalidation so no removal evidence is fabricated from a busy camera.
+        let capture_available = guard.capture.try_lock().is_some();
+        guard.finish_idd_failure_without_outputs(
+            context,
+            controller,
             "capture remained busy during IDD target validation".into(),
+            capture_available,
         )
     };
-    actions.append(&mut finish);
+    actions.append(&mut finish?);
     engine
         .lock()
         .sanitize_seamless_sandbox_launch_actions(&mut actions, false);
@@ -2010,8 +2181,10 @@ async fn complete_control_step(
     Ok(actions)
 }
 
-/// Drains the deferred order-sensitive FIFO as far as capture allows without holding the engine
-/// lock across OS refresh retries or validation.
+/// Drains the deferred order-sensitive queues as far as capture allows without holding the
+/// engine lock across OS refresh retries or validation. IDD commands drain first; ordinary
+/// order-sensitive messages run only after them and each restores the peer source captured when
+/// it arrived.
 async fn retry_deferred_idd_command_off_lock(
     engine: &Arc<Mutex<HostSessionEngine>>,
     capture_handle: &Arc<Mutex<Box<dyn FrameCaptureBackend>>>,
@@ -2043,8 +2216,31 @@ async fn retry_deferred_idd_command_off_lock(
                 .await?;
         actions.append(&mut step_actions);
         if requeued {
-            break;
+            return Ok(actions);
         }
+        if actions
+            .iter()
+            .any(|action| matches!(action, SessionOutboundAction::CloseSession))
+        {
+            return Ok(actions);
+        }
+    }
+    loop {
+        let (step, transitions, audio) = {
+            let mut guard = engine.lock();
+            let Some(deferred) = guard.deferred_ordered_control.pop_front() else {
+                break;
+            };
+            guard.set_auth_peer_source(deferred.auth_peer_source);
+            let step = guard.apply_control_message_step(deferred.message, Instant::now());
+            let transitions = guard.take_pending_audio_transitions();
+            let audio = guard.audio_handle();
+            (step, transitions, audio)
+        };
+        let mut step_actions =
+            complete_control_step(engine, capture_handle, lifecycle, step, transitions, audio)
+                .await?;
+        actions.append(&mut step_actions);
         if actions
             .iter()
             .any(|action| matches!(action, SessionOutboundAction::CloseSession))
@@ -2072,15 +2268,19 @@ async fn process_inbound_control_off_lock(
     {
         return Ok(actions);
     }
+    let is_auth = matches!(&msg, ControlMessage::Authenticate { .. });
     let (step, transitions, audio) = {
         let mut guard = engine.lock();
-        // Record the source before any deferral so a queued Authenticate keeps the peer source
-        // from the message that submitted it.
-        guard.set_auth_peer_source(auth_peer);
-        if !guard.deferred_idd_commands.is_empty() && is_order_sensitive_control_message(&msg) {
-            let mut defer_actions = guard.defer_idd_command(msg);
+        if guard.has_deferred_control() && is_order_sensitive_control_message(&msg) {
+            let mut defer_actions = guard.defer_order_sensitive_control(msg, auth_peer);
             actions.append(&mut defer_actions);
             return Ok(actions);
+        }
+        // Only an immediately executed Authenticate records the observed peer source. Ping,
+        // NACK and other traffic must not overwrite the source captured by a deferred
+        // Authenticate.
+        if is_auth {
+            guard.set_auth_peer_source(auth_peer);
         }
         let step = guard.apply_control_message_step(msg, Instant::now());
         let transitions = guard.take_pending_audio_transitions();
@@ -2173,6 +2373,7 @@ impl HostSessionEngine {
             excluded_display_ids: BTreeSet::new(),
             owned_virtual_display_ids: BTreeSet::new(),
             deferred_idd_commands: VecDeque::new(),
+            deferred_ordered_control: VecDeque::new(),
             last_physical_degradation_warning: None,
             retransmit_cache,
             virtual_display,
@@ -2262,8 +2463,35 @@ impl HostSessionEngine {
         }
     }
 
+    /// Returns whether any order-sensitive control message is waiting behind capture enumeration.
+    fn has_deferred_control(&self) -> bool {
+        !self.deferred_idd_commands.is_empty() || !self.deferred_ordered_control.is_empty()
+    }
+
+    /// Queues an order-sensitive control message behind earlier deferred commands: IDD commands
+    /// keep their bounded FIFO, ordinary commands keep FIFO order in the separate unbounded
+    /// queue together with the peer source observed when they arrived.
+    fn defer_order_sensitive_control(
+        &mut self,
+        message: ControlMessage,
+        auth_peer_source: AuthPeerSource,
+    ) -> Vec<SessionOutboundAction> {
+        if is_idd_control_message(&message) {
+            return self.defer_idd_command(message);
+        }
+        self.deferred_ordered_control
+            .push_back(DeferredControlMessage {
+                message,
+                auth_peer_source,
+            });
+        debug!("deferring order-sensitive control message behind pending IDD command");
+        Vec::new()
+    }
+
     /// Retries deferred order-sensitive commands FIFO without ever waiting for capture under the
-    /// engine lock. Stops at the first command that is still blocked by capture enumeration.
+    /// engine lock. IDD commands run first and stop at the first one still blocked by capture
+    /// enumeration, leaving ordinary deferred messages queued behind them; ordinary messages then
+    /// run in arrival order with the peer source captured when each was deferred.
     fn retry_deferred_idd_command(&mut self) -> Result<Vec<SessionOutboundAction>, HostError> {
         let mut actions = Vec::new();
         loop {
@@ -2282,23 +2510,38 @@ impl HostSessionEngine {
                         if let Some(requeued_command) = self.deferred_idd_commands.pop_back() {
                             self.deferred_idd_commands.push_front(requeued_command);
                         }
-                        break;
+                        return Ok(actions);
                     }
                     if actions
                         .iter()
                         .any(|action| matches!(action, SessionOutboundAction::CloseSession))
                     {
-                        break;
+                        return Ok(actions);
                     }
                 }
                 Err(err) => return Err(err),
             }
         }
+        loop {
+            let Some(deferred) = self.deferred_ordered_control.pop_front() else {
+                break;
+            };
+            self.set_auth_peer_source(deferred.auth_peer_source);
+            let mut command_actions =
+                self.handle_control_message_inner(deferred.message, Instant::now())?;
+            actions.append(&mut command_actions);
+            if actions
+                .iter()
+                .any(|action| matches!(action, SessionOutboundAction::CloseSession))
+            {
+                break;
+            }
+        }
         Ok(actions)
     }
 
-    /// Queues an order-sensitive command behind capture enumeration or fails closed when the
-    /// bounded deferred FIFO is full.
+    /// Queues an IDD command behind capture enumeration or fails closed when the bounded IDD
+    /// FIFO is full. Ordinary order-sensitive messages never enter this bounded queue.
     fn defer_idd_command(&mut self, message: ControlMessage) -> Vec<SessionOutboundAction> {
         if self.deferred_idd_commands.len() >= MAX_DEFERRED_IDD_COMMANDS {
             return Self::track_backend_failure(
@@ -2317,12 +2560,13 @@ impl HostSessionEngine {
         &mut self,
         context: &IddCommandContext,
         controller: &IddControllerIds,
+        evidence: &IddRemovalEvidence,
         updated: &mut DisplayTopology,
     ) {
         if context.changes_idd_outputs {
             apply_idd_ownership_transitions(
                 &context.virtual_ids_before,
-                &controller.controller_virtual_ids,
+                evidence,
                 &controller.controller_created_ids,
                 context.requested_removal,
                 &mut self.owned_virtual_display_ids,
@@ -2335,11 +2579,30 @@ impl HostSessionEngine {
     }
 
     /// Handles a controller-level command failure before any controller state changed.
+    ///
+    /// `RemoveMonitor` is idempotent: a target that is already absent, is not a virtual display
+    /// or is not owned by this session is ignored without side effects. Other controller errors
+    /// (including invalid `ReconcileClientDisplays` geometry) still fail as before.
     fn finish_idd_controller_failure(
         &mut self,
         context: &IddCommandContext,
         error: crate::virtual_display::VirtualDisplayError,
     ) -> Result<Vec<SessionOutboundAction>, HostError> {
+        if context.requested_removal.is_some()
+            && matches!(
+                &error,
+                crate::virtual_display::VirtualDisplayError::DisplayNotFound(_)
+                    | crate::virtual_display::VirtualDisplayError::NotVirtualDisplay(_)
+                    | crate::virtual_display::VirtualDisplayError::NotOwnedVirtualDisplay(_)
+            )
+        {
+            warn!(
+                ?error,
+                display_id = ?context.requested_removal,
+                "ignoring RemoveMonitor for unknown, non-virtual or unowned display"
+            );
+            return Ok(Vec::new());
+        }
         if let Some((request_id, displays)) = &context.reconcile_request {
             let detail = error.to_string();
             self.mapped_display_ids = Some(Vec::new());
@@ -2360,18 +2623,6 @@ impl HostSessionEngine {
         if self.seamless.sandbox_display_id().is_some() {
             self.input.mapper_mut().update_from_topology(updated);
         }
-    }
-
-    /// Re-snapshots controller virtual IDs from the current controller topology after validation
-    /// may have reclaimed created outputs. Controller-confirmed created IDs stay recorded so a
-    /// reclaimed create can still become an owned tombstone.
-    fn controller_ids_after_revalidation(
-        &self,
-        controller: &IddControllerIds,
-    ) -> IddControllerIds {
-        let mut controller = controller.clone();
-        controller.refresh_from_topology(self.virtual_display.topology());
-        controller
     }
 
     /// Clears sandbox display IDs from seamless launch events when the sandbox creation did not
@@ -2412,10 +2663,10 @@ impl HostSessionEngine {
         &mut self,
         context: &IddCommandContext,
         controller: &IddControllerIds,
+        evidence: &IddRemovalEvidence,
         mut updated: DisplayTopology,
     ) -> Vec<SessionOutboundAction> {
-        let controller = self.controller_ids_after_revalidation(controller);
-        self.apply_idd_ownership_and_filter(context, &controller, &mut updated);
+        self.apply_idd_ownership_and_filter(context, controller, evidence, &mut updated);
         let mut actions = Vec::new();
         match context.completion {
             IddCompletion::VirtualDisplay => {
@@ -2471,13 +2722,13 @@ impl HostSessionEngine {
         &mut self,
         context: &IddCommandContext,
         controller: &IddControllerIds,
+        evidence: &IddRemovalEvidence,
         detail: String,
     ) -> Vec<SessionOutboundAction> {
-        let controller = self.controller_ids_after_revalidation(controller);
         if context.changes_idd_outputs {
             apply_idd_ownership_transitions(
                 &context.virtual_ids_before,
-                &controller.controller_virtual_ids,
+                evidence,
                 &controller.controller_created_ids,
                 context.requested_removal,
                 &mut self.owned_virtual_display_ids,
@@ -2517,13 +2768,13 @@ impl HostSessionEngine {
         &mut self,
         context: &IddCommandContext,
         controller: &IddControllerIds,
+        evidence: &IddRemovalEvidence,
         error: crate::virtual_display::VirtualDisplayError,
     ) -> Result<Vec<SessionOutboundAction>, HostError> {
-        let controller = self.controller_ids_after_revalidation(controller);
         if context.changes_idd_outputs {
             apply_idd_ownership_transitions(
                 &context.virtual_ids_before,
-                &controller.controller_virtual_ids,
+                evidence,
                 &controller.controller_created_ids,
                 context.requested_removal,
                 &mut self.owned_virtual_display_ids,
@@ -2568,16 +2819,68 @@ impl HostSessionEngine {
             Ok(prepared) => Ok(self.finish_idd_success(
                 context,
                 &prepared.controller,
+                &prepared.evidence,
                 prepared.updated,
             )),
             Err(IddPrepareError::Virtual(error)) => {
                 self.finish_idd_controller_failure(context, error)
             }
-            Err(IddPrepareError::RefreshFailed { detail, controller }) => {
-                Ok(self.finish_idd_refresh_failure(context, &controller, detail))
+            Err(IddPrepareError::RefreshFailed {
+                detail,
+                controller,
+                evidence,
+            }) => Ok(self.finish_idd_refresh_failure(
+                context,
+                &controller,
+                &evidence,
+                detail,
+            )),
+            Err(IddPrepareError::ValidationFailed {
+                error,
+                controller,
+                evidence,
+            }) => self.finish_idd_validation_failure(context, &controller, &evidence, error),
+        }
+    }
+
+    /// Finalizes an IDD command that has no committed validated topology.
+    ///
+    /// When `capture_available` is true (refresh failed or timed out with the capture guard
+    /// free), one empty-topology revalidation runs so unreported created outputs are reclaimed;
+    /// a reconciliation-created output stays in the controller topology and no tombstone is
+    /// fabricated without positive removal evidence. When `capture_available` is false (capture
+    /// stayed busy through validation), revalidation is skipped and unverified outputs keep
+    /// ownership in the controller topology; only the advertised/sandbox view is withheld, and
+    /// later capture failures are isolated by the media failure budget instead of permanently
+    /// hiding the output.
+    fn finish_idd_failure_without_outputs(
+        &mut self,
+        context: &IddCommandContext,
+        controller: &IddControllerIds,
+        detail: String,
+        capture_available: bool,
+    ) -> Result<Vec<SessionOutboundAction>, HostError> {
+        let _ = self.virtual_display.take_display_mapping_report();
+        let revalidation = capture_available.then(|| {
+            self.virtual_display
+                .try_revalidate_pending_display_mapping_with_capture(
+                    &DisplayTopology {
+                        displays: Vec::new(),
+                        privacy_blank_screen: false,
+                    },
+                    |_| Ok(()),
+                )
+        });
+        let evidence = IddRemovalEvidence {
+            controller_virtual_ids_after: idd_virtual_ids(self.virtual_display.topology()),
+            complete_observed_display_ids: None,
+        };
+        match revalidation {
+            Some(Err(error)) => {
+                self.finish_idd_validation_failure(context, controller, &evidence, error)
             }
-            Err(IddPrepareError::ValidationFailed { error, controller }) => {
-                self.finish_idd_validation_failure(context, &controller, error)
+            Some(Ok(_)) | None => {
+                Ok(self.finish_idd_refresh_failure(context, controller, &evidence, detail))
             }
         }
     }
@@ -2723,8 +3026,12 @@ impl HostSessionEngine {
                 context.changes_idd_outputs,
             );
             if controller.controller_created_ids.is_empty() {
+                let evidence = IddRemovalEvidence {
+                    controller_virtual_ids_after: controller.controller_virtual_ids.clone(),
+                    complete_observed_display_ids: None,
+                };
                 let mut actions = prelude_actions;
-                actions.extend(self.finish_idd_success(&context, &controller, topology));
+                actions.extend(self.finish_idd_success(&context, &controller, &evidence, topology));
                 self.sanitize_seamless_sandbox_launch_actions(&mut actions, true);
                 return Ok(ControlStep::Done(actions));
             }
@@ -2757,7 +3064,6 @@ impl HostSessionEngine {
                     &mut **capture_guard,
                     topology.clone(),
                     &identities,
-                    false,
                 ))
             } else {
                 None
@@ -2765,28 +3071,44 @@ impl HostSessionEngine {
             drop(capture_guard);
             let mut actions = self.process_seamless_events(events, isolate_audio_requested);
             let sandbox_creation_confirmed = match refresh_result {
-                Some(Ok(updated)) => {
-                    actions.extend(self.finish_idd_success(&context, &controller, updated));
+                Some(Ok(refreshed)) => {
+                    actions.extend(self.finish_idd_success(
+                        &context,
+                        &controller,
+                        &refreshed.evidence,
+                        refreshed.updated,
+                    ));
                     true
                 }
-                Some(Err(IddRefreshError::RefreshFailed(detail))) => {
+                Some(Err(IddRefreshError::RefreshFailed { detail, evidence })) => {
                     actions.extend(self.finish_idd_refresh_failure(
                         &context,
                         &controller,
+                        &evidence,
                         detail,
                     ));
                     false
                 }
-                Some(Err(IddRefreshError::ValidationFailed(error))) => {
+                Some(Err(IddRefreshError::ValidationFailed { error, evidence })) => {
                     actions.extend(self.finish_idd_validation_failure(
                         &context,
                         &controller,
+                        &evidence,
                         error,
                     )?);
                     false
                 }
                 None => {
-                    actions.extend(self.finish_idd_success(&context, &controller, topology));
+                    let evidence = IddRemovalEvidence {
+                        controller_virtual_ids_after: controller.controller_virtual_ids.clone(),
+                        complete_observed_display_ids: None,
+                    };
+                    actions.extend(self.finish_idd_success(
+                        &context,
+                        &controller,
+                        &evidence,
+                        topology,
+                    ));
                     true
                 }
             };
@@ -2805,7 +3127,11 @@ impl HostSessionEngine {
             context.changes_idd_outputs,
         );
         let mut actions = self.process_seamless_events(events, isolate_audio_requested);
-        actions.extend(self.finish_idd_success(&context, &controller, topology));
+        let evidence = IddRemovalEvidence {
+            controller_virtual_ids_after: controller.controller_virtual_ids.clone(),
+            complete_observed_display_ids: None,
+        };
+        actions.extend(self.finish_idd_success(&context, &controller, &evidence, topology));
         self.sanitize_seamless_sandbox_launch_actions(&mut actions, true);
         Ok(ControlStep::Done(actions))
     }
@@ -3869,17 +4195,25 @@ impl HostSessionEngine {
     /// Same as [`Self::handle_control_message`] with an explicit clock for the authentication
     /// throttle, so tests can advance time without sleeping.
     ///
-    /// Ordering rule: before handling any new control message, retry the deferred IDD FIFO. If it
-    /// is still blocked by capture enumeration and the new message is order-sensitive, enqueue it
-    /// behind the earlier commands instead of letting it overtake them.
+    /// Ordering rule: before handling any new control message, retry the deferred order-sensitive
+    /// queues. If earlier commands are still blocked and the new message is order-sensitive, enqueue
+    /// it behind them (IDD commands in the bounded IDD FIFO, ordinary commands in the unbounded
+    /// FIFO) instead of letting it overtake them.
     pub(crate) fn handle_control_message_at(
         &mut self,
         msg: ControlMessage,
         now: Instant,
     ) -> Result<Vec<SessionOutboundAction>, HostError> {
         let mut actions = self.retry_deferred_idd_command()?;
-        if !self.deferred_idd_commands.is_empty() && is_order_sensitive_control_message(&msg) {
-            actions.extend(self.defer_idd_command(msg));
+        if actions
+            .iter()
+            .any(|action| matches!(action, SessionOutboundAction::CloseSession))
+        {
+            return Ok(actions);
+        }
+        if self.has_deferred_control() && is_order_sensitive_control_message(&msg) {
+            let auth_peer_source = self.auth_peer_source;
+            actions.extend(self.defer_order_sensitive_control(msg, auth_peer_source));
             return Ok(actions);
         }
         actions.extend(self.handle_control_message_inner(msg, now)?);
@@ -6919,9 +7253,12 @@ mod tests {
 
     struct ControlledRefreshState {
         topology: DisplayTopology,
+        complete: bool,
         fail: bool,
         refresh_calls: usize,
         block_first: bool,
+        reconfigure_fail_ids: BTreeSet<u32>,
+        capture_error_display: Option<u32>,
     }
 
     struct ControlledRefreshCapture {
@@ -6930,15 +7267,11 @@ mod tests {
         release: Option<std::sync::mpsc::Receiver<()>>,
     }
 
-    impl FrameCaptureBackend for ControlledRefreshCapture {
-        fn enumerate_displays(&self) -> Result<DisplayTopology, CaptureError> {
-            Ok(self.state.lock().topology.clone())
-        }
-
-        fn refresh_display_topology_with_idd_identities(
+    impl ControlledRefreshCapture {
+        fn refresh_impl(
             &mut self,
             _identities: &[IddOsIdentity],
-        ) -> Result<DisplayTopology, CaptureError> {
+        ) -> Result<PhysicalTopologyRefresh, CaptureError> {
             let should_block = {
                 let mut state = self.state.lock();
                 state.refresh_calls += 1;
@@ -6958,19 +7291,60 @@ mod tests {
                     "injected IDD topology refresh failure".into(),
                 ))
             } else {
-                Ok(state.topology.clone())
+                Ok(PhysicalTopologyRefresh {
+                    topology: state.topology.clone(),
+                    complete: state.complete,
+                })
             }
+        }
+    }
+
+    impl FrameCaptureBackend for ControlledRefreshCapture {
+        fn enumerate_displays(&self) -> Result<DisplayTopology, CaptureError> {
+            Ok(self.state.lock().topology.clone())
+        }
+
+        fn refresh_display_topology_with_idd_identities(
+            &mut self,
+            identities: &[IddOsIdentity],
+        ) -> Result<DisplayTopology, CaptureError> {
+            self.refresh_impl(identities).map(|refresh| refresh.topology)
+        }
+
+        fn refresh_display_topology_with_idd_identities_complete(
+            &mut self,
+            identities: &[IddOsIdentity],
+        ) -> Result<PhysicalTopologyRefresh, CaptureError> {
+            self.refresh_impl(identities)
         }
 
         fn capture_next_frame(
             &mut self,
-            _target: CaptureTarget,
+            target: CaptureTarget,
             _timeout_ms: u32,
         ) -> Result<Option<CapturedFrame>, CaptureError> {
+            let state = self.state.lock();
+            if let (CaptureTarget::DesktopDisplay { display_id }, Some(fail_id)) =
+                (target, state.capture_error_display)
+            {
+                if display_id == fail_id {
+                    return Err(CaptureError::Platform(format!(
+                        "injected capture failure for display {display_id}"
+                    )));
+                }
+            }
             Ok(None)
         }
 
-        fn reconfigure_target(&mut self, _target: CaptureTarget) -> Result<(), CaptureError> {
+        fn reconfigure_target(&mut self, target: CaptureTarget) -> Result<(), CaptureError> {
+            let state = self.state.lock();
+            if let CaptureTarget::DesktopDisplay { display_id } = target {
+                if state.reconfigure_fail_ids.contains(&display_id) {
+                    return Err(CaptureError::Platform(format!(
+                        "injected target reconfigure failure for display {display_id}"
+                    )));
+                }
+            }
             Ok(())
         }
     }
@@ -6988,9 +7362,12 @@ mod tests {
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         let state = Arc::new(Mutex::new(ControlledRefreshState {
             topology: initial,
+            complete: true,
             fail: false,
             refresh_calls: 0,
             block_first: false,
+            reconfigure_fail_ids: BTreeSet::new(),
+            capture_error_display: None,
         }));
         let capture = Box::new(ControlledRefreshCapture {
             state: Arc::clone(&state),
@@ -16195,8 +16572,8 @@ mod tests {
             .expect("remove command");
         assert_eq!(
             refresh_state.lock().refresh_calls,
-            10,
-            "remove must retry the OS refresh exactly ten times"
+            IDD_REFRESH_MAX_ATTEMPTS as usize,
+            "remove must retry the OS refresh exactly the bounded maximum"
         );
         {
             let guard = engine.lock();
@@ -16313,7 +16690,7 @@ mod tests {
         assert!(engine.lock().excluded_display_ids.contains(&100));
         assert_eq!(
             refresh_state.lock().refresh_calls,
-            11,
+            IDD_REFRESH_MAX_ATTEMPTS as usize + 1,
             "reconcile must refresh once after the tombstone is established"
         );
         lifecycle.abort();
@@ -16321,11 +16698,16 @@ mod tests {
 
     #[test]
     fn idd_ownership_transitions_tombstone_only_owned_removed_outputs_and_clear_on_create() {
+        // Evidence 3: present before, owned, absent from the controller topology after the
+        // command, and confirmed absent by a complete OS observation snapshot.
         let mut owned = BTreeSet::from([100_u32]);
         let mut excluded = BTreeSet::new();
         apply_idd_ownership_transitions(
             &BTreeSet::from([5, 100, 101]),
-            &BTreeSet::from([5]),
+            &IddRemovalEvidence {
+                controller_virtual_ids_after: BTreeSet::from([5]),
+                complete_observed_display_ids: Some(BTreeSet::from([0, 5])),
+            },
             &[],
             None,
             &mut owned,
@@ -16334,11 +16716,54 @@ mod tests {
         assert_eq!(excluded, BTreeSet::from([100]));
         assert_eq!(owned, BTreeSet::from([100]));
 
+        // Evidence 3 needs a complete OS snapshot, and an output still visible in that snapshot
+        // is not tombstoned.
+        for complete in [None, Some(BTreeSet::from([0, 5, 100]))] {
+            let mut owned = BTreeSet::from([100_u32]);
+            let mut excluded = BTreeSet::new();
+            apply_idd_ownership_transitions(
+                &BTreeSet::from([5, 100]),
+                &IddRemovalEvidence {
+                    controller_virtual_ids_after: BTreeSet::from([5]),
+                    complete_observed_display_ids: complete,
+                },
+                &[],
+                None,
+                &mut owned,
+                &mut excluded,
+            );
+            assert!(
+                excluded.is_empty(),
+                "incomplete or still-present OS observation must not tombstone: {excluded:?}"
+            );
+            assert_eq!(owned, BTreeSet::from([100]));
+        }
+
+        // Evidence 1: explicit removal of an owned output absent from the controller topology.
+        let mut owned = BTreeSet::from([100_u32]);
+        let mut excluded = BTreeSet::new();
+        apply_idd_ownership_transitions(
+            &BTreeSet::from([100]),
+            &IddRemovalEvidence {
+                controller_virtual_ids_after: BTreeSet::new(),
+                complete_observed_display_ids: None,
+            },
+            &[],
+            Some(100),
+            &mut owned,
+            &mut excluded,
+        );
+        assert_eq!(excluded, BTreeSet::from([100]));
+
+        // Explicit removal never tombstones a non-owned pre-existing output.
         let mut owned = BTreeSet::new();
         let mut excluded = BTreeSet::new();
         apply_idd_ownership_transitions(
             &BTreeSet::from([5]),
-            &BTreeSet::new(),
+            &IddRemovalEvidence {
+                controller_virtual_ids_after: BTreeSet::new(),
+                complete_observed_display_ids: None,
+            },
             &[],
             Some(5),
             &mut owned,
@@ -16349,12 +16774,33 @@ mod tests {
             "an explicitly removed non-owned output must not be tombstoned"
         );
 
+        // Evidence 2: controller-confirmed create reclaimed by revalidation (absent from the
+        // controller topology after the command).
+        let mut owned = BTreeSet::new();
+        let mut excluded = BTreeSet::new();
+        apply_idd_ownership_transitions(
+            &BTreeSet::from([0]),
+            &IddRemovalEvidence {
+                controller_virtual_ids_after: BTreeSet::new(),
+                complete_observed_display_ids: Some(BTreeSet::from([0])),
+            },
+            &[100],
+            None,
+            &mut owned,
+            &mut excluded,
+        );
+        assert_eq!(owned, BTreeSet::from([100]));
+        assert_eq!(excluded, BTreeSet::from([100]));
+
         // Controller-confirmed creation of the same ID clears the stale tombstone.
         let mut owned = BTreeSet::from([100]);
         let mut excluded = BTreeSet::from([100, 200]);
         apply_idd_ownership_transitions(
             &BTreeSet::new(),
-            &BTreeSet::from([100]),
+            &IddRemovalEvidence {
+                controller_virtual_ids_after: BTreeSet::from([100]),
+                complete_observed_display_ids: None,
+            },
             &[100],
             None,
             &mut owned,
@@ -18191,8 +18637,12 @@ mod tests {
             .await
             .expect("blocked IDD refresh must start")
             .expect("refresh entered");
+        assert!(
+            IDD_REFRESH_WORST_CASE <= Duration::from_millis(2500),
+            "the documented worst-case IDD budget must stay within 2.5 seconds"
+        );
         let result = tokio::time::timeout(
-            IDD_REFRESH_ATTEMPT_TIMEOUT + Duration::from_secs(2),
+            IDD_REFRESH_WORST_CASE + Duration::from_secs(2),
             create_task,
         )
         .await
@@ -18203,9 +18653,13 @@ mod tests {
             "timed-out refresh must finish through the IDD failure path: {result:?}"
         );
         assert!(
+            started.elapsed() >= IDD_REFRESH_ATTEMPT_TIMEOUT,
+            "the command must spend at least one attempt timeout before failing"
+        );
+        assert!(
+            started.elapsed() < IDD_REFRESH_WORST_CASE + Duration::from_secs(1),
+            "the total refresh/validation budget must stay bounded: {:?}",
             started.elapsed()
-                >= IDD_REFRESH_ATTEMPT_TIMEOUT + Duration::from_millis(350),
-            "the command must time out one attempt and still run the remaining retry sleeps"
         );
         assert!(
             capture_handle.try_lock().is_none(),
@@ -18332,12 +18786,18 @@ mod tests {
         {
             let guard = engine.lock();
             let deferred: Vec<_> = guard.deferred_idd_commands.iter().cloned().collect();
-            assert_eq!(deferred.len(), 2);
+            assert_eq!(deferred.len(), 1);
             assert!(matches!(
                 deferred[0],
                 ControlMessage::VirtualDisplay(VirtualDisplayCommand::CreateMonitor { .. })
             ));
-            assert!(matches!(deferred[1], ControlMessage::Authenticate { .. }));
+            let ordered: Vec<_> = guard
+                .deferred_ordered_control
+                .iter()
+                .map(|deferred| deferred.message.clone())
+                .collect();
+            assert_eq!(ordered.len(), 1);
+            assert!(matches!(ordered[0], ControlMessage::Authenticate { .. }));
             assert!(
                 guard.virtual_display.find_display(100).is_none(),
                 "the deferred create must not have executed yet"
@@ -18409,6 +18869,7 @@ mod tests {
         {
             let guard = engine.lock();
             assert!(guard.deferred_idd_commands.is_empty());
+            assert!(guard.deferred_ordered_control.is_empty());
             assert!(guard.virtual_display.find_display(100).is_some());
         }
         assert_eq!(
@@ -18416,6 +18877,1299 @@ mod tests {
             1,
             "the deferred create must refresh once and re-authentication must not refresh"
         );
+        lifecycle.abort();
+    }
+
+    #[tokio::test]
+    async fn e06_owned_idd_capture_bind_failure_on_reconcile_is_not_tombstoned_and_rebinds() {
+        let initial = DisplayTopology {
+            displays: vec![hotplug_descriptor(0, 0, 0, 640, 480)],
+            privacy_blank_screen: false,
+        };
+        let (mut engine, refresh_state, _entered_rx, _release_tx) =
+            controlled_refresh_engine(initial);
+        authenticate_passwordless_engine(&mut engine, 0xE081, vec![0]);
+        let created = engine
+            .handle_control_message(ControlMessage::VirtualDisplay(
+                VirtualDisplayCommand::CreateMonitor {
+                    width: 1280,
+                    height: 720,
+                    refresh_hz: 60,
+                    dpi_scale_percent: 100,
+                    hdr: false,
+                    for_seamless_sandbox: false,
+                },
+            ))
+            .expect("synthetic owned monitor");
+        assert!(engine.owned_virtual_display_ids.contains(&100));
+        assert!(created.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::Control(ControlMessage::DisplayTopologyChanged(topology))
+                if topology.displays.iter().any(|display| display.display_id == 100)
+        )));
+
+        let mut virtual_100 = hotplug_virtual_descriptor(100, 640, 0, 1280, 720);
+        virtual_100.refresh_hz = 60;
+        virtual_100.dpi_scale_percent = 100;
+        {
+            let mut state = refresh_state.lock();
+            state.topology = DisplayTopology {
+                displays: vec![
+                    hotplug_descriptor(0, 0, 0, 640, 480),
+                    virtual_100,
+                ],
+                privacy_blank_screen: false,
+            };
+            state.complete = true;
+            state.reconfigure_fail_ids = BTreeSet::from([100]);
+        }
+        engine.d3d11_device = Some(std::ptr::null_mut());
+        let capture_handle = engine.capture_handle();
+        let media = Arc::clone(&engine.media);
+        let lifecycle = AudioLifecycle::spawn(Arc::clone(&media));
+        engine.set_audio_lifecycle(lifecycle.clone());
+        let engine = Arc::new(Mutex::new(engine));
+        let peer = AuthPeerSource::SharedOrUnknown;
+
+        let reconcile_specs = || {
+            vec![
+                prismadesk_proto::ClientMonitorSpec {
+                    display_index: 0,
+                    desktop_x: 0,
+                    desktop_y: 0,
+                    width: 640,
+                    height: 480,
+                    refresh_hz: 120,
+                    dpi_scale_percent: 150,
+                    is_primary: true,
+                },
+                prismadesk_proto::ClientMonitorSpec {
+                    display_index: 1,
+                    desktop_x: 640,
+                    desktop_y: 0,
+                    width: 1280,
+                    height: 720,
+                    refresh_hz: 60,
+                    dpi_scale_percent: 100,
+                    is_primary: false,
+                },
+            ]
+        };
+
+        let actions = process_inbound_control_off_lock(
+            &engine,
+            &capture_handle,
+            &lifecycle,
+            peer,
+            ControlMessage::VirtualDisplay(VirtualDisplayCommand::ReconcileClientDisplays {
+                request_id: 810,
+                displays: reconcile_specs(),
+                restore_on_disconnect: true,
+            }),
+        )
+        .await
+        .expect("reconcile with capture binding failure");
+        let report = actions
+            .iter()
+            .find_map(|action| match action {
+                SessionOutboundAction::Control(ControlMessage::DisplayMappingReport(report)) => {
+                    Some(report.clone())
+                }
+                _ => None,
+            })
+            .expect("mapping report");
+        assert_eq!(report.entries.len(), 2);
+        assert_eq!(report.entries[0].status, DisplayMappingStatus::Exact);
+        assert_eq!(report.entries[1].status, DisplayMappingStatus::Failed);
+        assert!(
+            report.entries[1].detail.contains("capture binding failed"),
+            "{}",
+            report.entries[1].detail
+        );
+        let topology = actions
+            .iter()
+            .find_map(|action| match action {
+                SessionOutboundAction::Control(ControlMessage::DisplayTopologyChanged(topology)) => {
+                    Some(topology)
+                }
+                _ => None,
+            })
+            .expect("topology broadcast");
+        assert!(
+            topology
+                .displays
+                .iter()
+                .all(|display| display.display_id != 100)
+        );
+        {
+            let guard = engine.lock();
+            assert!(guard.owned_virtual_display_ids.contains(&100));
+            assert!(
+                !guard.excluded_display_ids.contains(&100),
+                "a capture binding failure is not removal evidence"
+            );
+        }
+
+        // Clear the binding failure and shrink the legacy match to the physical display: the
+        // refreshed topology still contains owned 100 and must re-advertise it without tombstone.
+        refresh_state.lock().reconfigure_fail_ids.clear();
+        let match_actions = process_inbound_control_off_lock(
+            &engine,
+            &capture_handle,
+            &lifecycle,
+            peer,
+            ControlMessage::VirtualDisplay(VirtualDisplayCommand::MatchClientDisplays {
+                specs: vec![prismadesk_proto::ClientDisplaySpec {
+                    display_index: 0,
+                    width: 640,
+                    height: 480,
+                    refresh_hz: 120,
+                    dpi_scale_percent: 150,
+                }],
+                restore_on_disconnect: true,
+            }),
+        )
+        .await
+        .expect("legacy match rebinds owned output");
+        let rebound = match_actions
+            .iter()
+            .find_map(|action| match action {
+                SessionOutboundAction::Control(ControlMessage::DisplayTopologyChanged(topology)) => {
+                    Some(topology)
+                }
+                _ => None,
+            })
+            .expect("rebound topology");
+        assert!(
+            rebound
+                .displays
+                .iter()
+                .any(|display| display.display_id == 100),
+            "owned output must be re-advertised after binding recovers: {rebound:?}"
+        );
+        {
+            let guard = engine.lock();
+            assert!(guard.owned_virtual_display_ids.contains(&100));
+            assert!(!guard.excluded_display_ids.contains(&100));
+            assert!(guard.virtual_display.find_display(100).is_some());
+        }
+
+        // A later reconcile now succeeds for entry 1 and applies owned 100.
+        let final_actions = process_inbound_control_off_lock(
+            &engine,
+            &capture_handle,
+            &lifecycle,
+            peer,
+            ControlMessage::VirtualDisplay(VirtualDisplayCommand::ReconcileClientDisplays {
+                request_id: 811,
+                displays: reconcile_specs(),
+                restore_on_disconnect: true,
+            }),
+        )
+        .await
+        .expect("reconcile after rebinding");
+        let final_report = final_actions
+            .iter()
+            .find_map(|action| match action {
+                SessionOutboundAction::Control(ControlMessage::DisplayMappingReport(report)) => {
+                    Some(report.clone())
+                }
+                _ => None,
+            })
+            .expect("final mapping report");
+        assert_eq!(final_report.entries.len(), 2);
+        assert_ne!(final_report.entries[1].status, DisplayMappingStatus::Failed);
+        assert_eq!(
+            final_report.entries[1]
+                .applied
+                .as_ref()
+                .map(|display| display.display_id),
+            Some(100)
+        );
+        {
+            let guard = engine.lock();
+            assert!(guard.owned_virtual_display_ids.contains(&100));
+            assert!(!guard.excluded_display_ids.contains(&100));
+            assert!(guard.virtual_display.find_display(100).is_some());
+        }
+        lifecycle.abort();
+    }
+
+    #[tokio::test]
+    async fn e06_complete_os_snapshot_disappearance_tombstones_owned_idd() {
+        let initial = DisplayTopology {
+            displays: vec![hotplug_descriptor(0, 0, 0, 640, 480)],
+            privacy_blank_screen: false,
+        };
+        let (mut engine, refresh_state, _entered_rx, _release_tx) =
+            controlled_refresh_engine(initial);
+        authenticate_passwordless_engine(&mut engine, 0xE082, vec![0]);
+        engine
+            .handle_control_message(ControlMessage::VirtualDisplay(
+                VirtualDisplayCommand::CreateMonitor {
+                    width: 1280,
+                    height: 720,
+                    refresh_hz: 60,
+                    dpi_scale_percent: 100,
+                    hdr: false,
+                    for_seamless_sandbox: false,
+                },
+            ))
+            .expect("synthetic owned monitor");
+        assert!(engine.owned_virtual_display_ids.contains(&100));
+        {
+            let mut state = refresh_state.lock();
+            state.topology = DisplayTopology {
+                displays: vec![hotplug_descriptor(0, 0, 0, 640, 480)],
+                privacy_blank_screen: false,
+            };
+            state.complete = true;
+        }
+        engine.d3d11_device = Some(std::ptr::null_mut());
+        let capture_handle = engine.capture_handle();
+        let media = Arc::clone(&engine.media);
+        let lifecycle = AudioLifecycle::spawn(Arc::clone(&media));
+        engine.set_audio_lifecycle(lifecycle.clone());
+        let engine = Arc::new(Mutex::new(engine));
+
+        let actions = process_inbound_control_off_lock(
+            &engine,
+            &capture_handle,
+            &lifecycle,
+            AuthPeerSource::SharedOrUnknown,
+            ControlMessage::VirtualDisplay(VirtualDisplayCommand::MatchClientDisplays {
+                specs: vec![prismadesk_proto::ClientDisplaySpec {
+                    display_index: 0,
+                    width: 640,
+                    height: 480,
+                    refresh_hz: 120,
+                    dpi_scale_percent: 150,
+                }],
+                restore_on_disconnect: true,
+            }),
+        )
+        .await
+        .expect("match shrinks owned output with complete OS absence");
+        let topology = actions
+            .iter()
+            .find_map(|action| match action {
+                SessionOutboundAction::Control(ControlMessage::DisplayTopologyChanged(topology)) => {
+                    Some(topology)
+                }
+                _ => None,
+            })
+            .expect("topology broadcast");
+        assert!(
+            topology
+                .displays
+                .iter()
+                .all(|display| display.display_id != 100)
+        );
+        {
+            let guard = engine.lock();
+            assert!(
+                guard.excluded_display_ids.contains(&100),
+                "a complete OS snapshot without the owned output is removal evidence"
+            );
+            assert!(guard.owned_virtual_display_ids.contains(&100));
+            assert!(guard.virtual_display.find_display(100).is_none());
+        }
+        lifecycle.abort();
+    }
+
+    #[tokio::test]
+    async fn e06_incomplete_os_snapshot_absence_does_not_tombstone_owned_idd() {
+        let initial = DisplayTopology {
+            displays: vec![hotplug_descriptor(0, 0, 0, 640, 480)],
+            privacy_blank_screen: false,
+        };
+        let (mut engine, refresh_state, _entered_rx, _release_tx) =
+            controlled_refresh_engine(initial);
+        authenticate_passwordless_engine(&mut engine, 0xE083, vec![0]);
+        engine
+            .handle_control_message(ControlMessage::VirtualDisplay(
+                VirtualDisplayCommand::CreateMonitor {
+                    width: 1280,
+                    height: 720,
+                    refresh_hz: 60,
+                    dpi_scale_percent: 100,
+                    hdr: false,
+                    for_seamless_sandbox: false,
+                },
+            ))
+            .expect("synthetic owned monitor");
+        assert!(engine.owned_virtual_display_ids.contains(&100));
+        {
+            let mut state = refresh_state.lock();
+            state.topology = DisplayTopology {
+                displays: vec![hotplug_descriptor(0, 0, 0, 640, 480)],
+                privacy_blank_screen: false,
+            };
+            state.complete = false;
+        }
+        engine.d3d11_device = Some(std::ptr::null_mut());
+        let capture_handle = engine.capture_handle();
+        let media = Arc::clone(&engine.media);
+        let lifecycle = AudioLifecycle::spawn(Arc::clone(&media));
+        engine.set_audio_lifecycle(lifecycle.clone());
+        let engine = Arc::new(Mutex::new(engine));
+
+        let actions = process_inbound_control_off_lock(
+            &engine,
+            &capture_handle,
+            &lifecycle,
+            AuthPeerSource::SharedOrUnknown,
+            ControlMessage::VirtualDisplay(VirtualDisplayCommand::MatchClientDisplays {
+                specs: vec![prismadesk_proto::ClientDisplaySpec {
+                    display_index: 0,
+                    width: 640,
+                    height: 480,
+                    refresh_hz: 120,
+                    dpi_scale_percent: 150,
+                }],
+                restore_on_disconnect: true,
+            }),
+        )
+        .await
+        .expect("match shrinks owned output with incomplete OS absence");
+        assert!(actions.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::Control(ControlMessage::DisplayTopologyChanged(topology))
+                if topology
+                    .displays
+                    .iter()
+                    .all(|display| display.display_id != 100)
+        )));
+        {
+            let guard = engine.lock();
+            assert!(
+                !guard.excluded_display_ids.contains(&100),
+                "an incomplete OS snapshot must not tombstone an owned output"
+            );
+            assert!(guard.owned_virtual_display_ids.contains(&100));
+        }
+        lifecycle.abort();
+    }
+
+    #[test]
+    fn e06_remove_monitor_unknown_non_owned_physical_and_reclaimed_ids_are_idempotent() {
+        let initial = DisplayTopology {
+            displays: vec![
+                hotplug_descriptor(0, 0, 0, 640, 480),
+                hotplug_virtual_descriptor(5, 640, 0, 640, 480),
+            ],
+            privacy_blank_screen: false,
+        };
+        let (mut engine, refresh_state, _entered_rx, _release_tx) =
+            controlled_refresh_engine(initial);
+        authenticate_passwordless_engine(&mut engine, 0xE084, vec![0]);
+        engine.d3d11_device = Some(std::ptr::null_mut());
+
+        for target in [999_u32, 0, 5] {
+            let actions = engine
+                .handle_control_message(ControlMessage::VirtualDisplay(
+                    VirtualDisplayCommand::RemoveMonitor {
+                        display_id: target,
+                    },
+                ))
+                .unwrap_or_else(|err| {
+                    panic!("RemoveMonitor({target}) must be idempotent: {err:?}")
+                });
+            assert!(
+                actions.is_empty(),
+                "RemoveMonitor({target}) must have no side effects: {actions:?}"
+            );
+        }
+        let ping = engine
+            .handle_control_message(ControlMessage::Ping {
+                client_send_us: 0xE084,
+            })
+            .expect("ping after idempotent removes");
+        assert!(ping.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::Control(ControlMessage::Pong {
+                client_send_us: 0xE084,
+                ..
+            })
+        )));
+        assert!(
+            !ping
+                .iter()
+                .any(|action| matches!(action, SessionOutboundAction::CloseSession))
+        );
+        assert!(engine.excluded_display_ids.is_empty());
+        assert!(engine.owned_virtual_display_ids.is_empty());
+        assert!(engine.virtual_display.find_display(0).is_some());
+        assert!(engine.virtual_display.find_display(5).is_some());
+
+        // A create reclaimed by validation is tombstoned; removing that absent ID is still a
+        // no-op that preserves the tombstone.
+        refresh_state.lock().complete = true;
+        let reclaim = engine.handle_control_message(ControlMessage::VirtualDisplay(
+            VirtualDisplayCommand::CreateMonitor {
+                width: 1280,
+                height: 720,
+                refresh_hz: 60,
+                dpi_scale_percent: 100,
+                hdr: false,
+                for_seamless_sandbox: false,
+            },
+        ));
+        assert!(
+            reclaim.is_err(),
+            "created output absent from the OS must be reclaimed: {reclaim:?}"
+        );
+        assert!(engine.owned_virtual_display_ids.contains(&100));
+        assert!(engine.excluded_display_ids.contains(&100));
+        assert!(engine.virtual_display.find_display(100).is_none());
+        let remove_reclaimed = engine
+            .handle_control_message(ControlMessage::VirtualDisplay(
+                VirtualDisplayCommand::RemoveMonitor { display_id: 100 },
+            ))
+            .expect("RemoveMonitor of a reclaimed output must be idempotent");
+        assert!(remove_reclaimed.is_empty());
+        assert!(engine.excluded_display_ids.contains(&100));
+
+        // Invalid reconciliation geometry still fails its report instead of being swallowed.
+        let reconcile = engine
+            .handle_control_message(ControlMessage::VirtualDisplay(
+                VirtualDisplayCommand::ReconcileClientDisplays {
+                    request_id: 830,
+                    displays: vec![prismadesk_proto::ClientMonitorSpec {
+                        display_index: 0,
+                        desktop_x: 0,
+                        desktop_y: 0,
+                        width: 0,
+                        height: 0,
+                        refresh_hz: 60,
+                        dpi_scale_percent: 100,
+                        is_primary: true,
+                    }],
+                    restore_on_disconnect: true,
+                },
+            ))
+            .expect("invalid reconcile returns a failed report instead of aborting");
+        let report = reconcile
+            .iter()
+            .find_map(|action| match action {
+                SessionOutboundAction::Control(ControlMessage::DisplayMappingReport(report)) => {
+                    Some(report)
+                }
+                _ => None,
+            })
+            .expect("failed mapping report");
+        assert_eq!(report.request_id, 830);
+        assert_eq!(report.entries.len(), 1);
+        assert_eq!(report.entries[0].status, DisplayMappingStatus::Failed);
+        assert!(
+            !reconcile
+                .iter()
+                .any(|action| matches!(action, SessionOutboundAction::CloseSession))
+        );
+    }
+
+    #[tokio::test]
+    async fn e06_deferred_remove_monitor_unknown_id_does_not_close_session() {
+        let initial = DisplayTopology {
+            displays: vec![hotplug_descriptor(0, 0, 0, 640, 480)],
+            privacy_blank_screen: false,
+        };
+        let (mut engine, _refresh_state, _entered_rx, _release_tx) =
+            controlled_refresh_engine(initial);
+        authenticate_passwordless_engine(&mut engine, 0xE085, vec![0]);
+        engine.d3d11_device = Some(std::ptr::null_mut());
+        let capture_handle = engine.capture_handle();
+        let media = Arc::clone(&engine.media);
+        let lifecycle = AudioLifecycle::spawn(Arc::clone(&media));
+        engine.set_audio_lifecycle(lifecycle.clone());
+        let engine = Arc::new(Mutex::new(engine));
+        let peer = AuthPeerSource::SharedOrUnknown;
+        let held = capture_handle.lock();
+        let deferred = process_inbound_control_off_lock(
+            &engine,
+            &capture_handle,
+            &lifecycle,
+            peer,
+            ControlMessage::VirtualDisplay(VirtualDisplayCommand::RemoveMonitor {
+                display_id: 999,
+            }),
+        )
+        .await
+        .expect("defer remove while capture is held");
+        assert!(deferred.is_empty(), "{deferred:?}");
+        {
+            let guard = engine.lock();
+            assert_eq!(guard.deferred_idd_commands.len(), 1);
+            assert!(guard.deferred_ordered_control.is_empty());
+        }
+        drop(held);
+        let actions = process_inbound_control_off_lock(
+            &engine,
+            &capture_handle,
+            &lifecycle,
+            peer,
+            ControlMessage::Ping {
+                client_send_us: 0xE085,
+            },
+        )
+        .await
+        .expect("drain idempotent remove and answer ping");
+        assert!(actions.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::Control(ControlMessage::Pong {
+                client_send_us: 0xE085,
+                ..
+            })
+        )));
+        assert!(
+            !actions
+                .iter()
+                .any(|action| matches!(action, SessionOutboundAction::CloseSession))
+        );
+        assert!(!actions.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::Control(ControlMessage::AuthResult {
+                accepted: false,
+                ..
+            })
+        )));
+        {
+            let guard = engine.lock();
+            assert!(guard.deferred_idd_commands.is_empty());
+            assert!(guard.deferred_ordered_control.is_empty());
+            assert!(guard.is_authenticated());
+        }
+        lifecycle.abort();
+    }
+
+    #[tokio::test]
+    async fn e06_deferred_ordered_control_burst_does_not_fail_close() {
+        let initial = DisplayTopology {
+            displays: vec![hotplug_descriptor(0, 0, 0, 640, 480)],
+            privacy_blank_screen: false,
+        };
+        let (mut engine, _refresh_state, _entered_rx, _release_tx) =
+            controlled_refresh_engine(initial);
+        authenticate_passwordless_engine(&mut engine, 0xE086, vec![0]);
+        let track_cfg = {
+            let track_id = *engine.tracks.keys().next().expect("initial track");
+            let track = &engine.tracks[&track_id];
+            let config = track.encoder.config().clone();
+            VideoTrackConfig {
+                track_id,
+                target_id: track.display_id as u64,
+                codec: config.codec,
+                chroma: config.chroma,
+                bit_depth: config.bit_depth,
+                quality_mode: config.quality_mode,
+                width: config.width,
+                height: config.height,
+                target_fps: config.target_fps,
+                max_bitrate_kbps: config.max_bitrate_kbps,
+                intra_refresh: config.intra_refresh,
+            }
+        };
+        engine.d3d11_device = Some(std::ptr::null_mut());
+        let capture_handle = engine.capture_handle();
+        let media = Arc::clone(&engine.media);
+        let lifecycle = AudioLifecycle::spawn(Arc::clone(&media));
+        engine.set_audio_lifecycle(lifecycle.clone());
+        let engine = Arc::new(Mutex::new(engine));
+        let peer = AuthPeerSource::SharedOrUnknown;
+        let held = capture_handle.lock();
+        let deferred_idd = process_inbound_control_off_lock(
+            &engine,
+            &capture_handle,
+            &lifecycle,
+            peer,
+            ControlMessage::VirtualDisplay(VirtualDisplayCommand::CreateMonitor {
+                width: 1280,
+                height: 720,
+                refresh_hz: 60,
+                dpi_scale_percent: 100,
+                hdr: false,
+                for_seamless_sandbox: false,
+            }),
+        )
+        .await
+        .expect("defer IDD create");
+        assert!(deferred_idd.is_empty());
+        for index in 0..20_u32 {
+            let message = match index % 3 {
+                0 => ControlMessage::AudioConfig {
+                    enabled: index % 6 == 0,
+                    codec: AudioCodec::PcmI16Lossless,
+                    sample_rate_hz: 48_000,
+                    channels: 2,
+                },
+                1 => auth_message("burst-client", [index as u8; 32]),
+                _ => ControlMessage::ConfigureVideoTrack(track_cfg.clone()),
+            };
+            let actions = process_inbound_control_off_lock(
+                &engine,
+                &capture_handle,
+                &lifecycle,
+                peer,
+                message,
+            )
+            .await
+            .expect("ordinary control message must queue without failing closed");
+            assert!(
+                actions.is_empty(),
+                "message {index} must be queued, got {actions:?}"
+            );
+            assert!(
+                !actions
+                    .iter()
+                    .any(|action| matches!(action, SessionOutboundAction::CloseSession))
+            );
+        }
+        {
+            let guard = engine.lock();
+            assert_eq!(guard.deferred_idd_commands.len(), 1);
+            assert_eq!(guard.deferred_ordered_control.len(), 20);
+            assert_eq!(
+                guard
+                    .deferred_ordered_control
+                    .iter()
+                    .filter(|deferred| matches!(
+                        deferred.message,
+                        ControlMessage::ConfigureVideoTrack(_)
+                    ))
+                    .count(),
+                6,
+                "burst must include ConfigureVideoTrack messages"
+            );
+            assert!(
+                guard
+                    .deferred_ordered_control
+                    .iter()
+                    .all(|deferred| deferred.auth_peer_source == peer),
+                "ordinary deferred entries keep the peer source observed at arrival"
+            );
+        }
+        drop(held);
+        lifecycle.abort();
+    }
+
+    #[tokio::test]
+    async fn e06_deferred_idd_queue_cap_still_fails_closed_at_eight() {
+        let initial = DisplayTopology {
+            displays: vec![hotplug_descriptor(0, 0, 0, 640, 480)],
+            privacy_blank_screen: false,
+        };
+        let (mut engine, _refresh_state, _entered_rx, _release_tx) =
+            controlled_refresh_engine(initial);
+        authenticate_passwordless_engine(&mut engine, 0xE087, vec![0]);
+        engine.d3d11_device = Some(std::ptr::null_mut());
+        let capture_handle = engine.capture_handle();
+        let media = Arc::clone(&engine.media);
+        let lifecycle = AudioLifecycle::spawn(Arc::clone(&media));
+        engine.set_audio_lifecycle(lifecycle.clone());
+        let engine = Arc::new(Mutex::new(engine));
+        let peer = AuthPeerSource::SharedOrUnknown;
+        let held = capture_handle.lock();
+        let create = || {
+            ControlMessage::VirtualDisplay(VirtualDisplayCommand::CreateMonitor {
+                width: 1280,
+                height: 720,
+                refresh_hz: 60,
+                dpi_scale_percent: 100,
+                hdr: false,
+                for_seamless_sandbox: false,
+            })
+        };
+        let first = process_inbound_control_off_lock(
+            &engine,
+            &capture_handle,
+            &lifecycle,
+            peer,
+            create(),
+        )
+        .await
+        .expect("first IDD command deferred");
+        assert!(first.is_empty());
+        // Ordinary order-sensitive traffic occupies the unbounded queue and must not consume
+        // the bounded IDD queue budget.
+        for _ in 0..3 {
+            let actions = process_inbound_control_off_lock(
+                &engine,
+                &capture_handle,
+                &lifecycle,
+                peer,
+                ControlMessage::AudioConfig {
+                    enabled: false,
+                    codec: AudioCodec::PcmI16Lossless,
+                    sample_rate_hz: 48_000,
+                    channels: 2,
+                },
+            )
+            .await
+            .expect("ordinary deferred");
+            assert!(actions.is_empty());
+        }
+        for index in 1..8 {
+            let actions = process_inbound_control_off_lock(
+                &engine,
+                &capture_handle,
+                &lifecycle,
+                peer,
+                create(),
+            )
+            .await
+            .expect("IDD command within bounded queue");
+            assert!(
+                actions.is_empty(),
+                "IDD command {index} must queue without closing: {actions:?}"
+            );
+        }
+        {
+            let guard = engine.lock();
+            assert_eq!(guard.deferred_idd_commands.len(), MAX_DEFERRED_IDD_COMMANDS);
+            assert_eq!(guard.deferred_ordered_control.len(), 3);
+        }
+        let overflow = process_inbound_control_off_lock(
+            &engine,
+            &capture_handle,
+            &lifecycle,
+            peer,
+            create(),
+        )
+        .await
+        .expect("overflow still returns actions");
+        assert!(
+            overflow.iter().any(|action| matches!(
+                action,
+                SessionOutboundAction::Control(ControlMessage::AuthResult {
+                    accepted: false,
+                    reason,
+                    ..
+                }) if reason.contains("too many IDD commands deferred")
+            )),
+            "9th IDD command must fail closed: {overflow:?}"
+        );
+        assert!(overflow.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::CloseSession
+        )));
+        {
+            let guard = engine.lock();
+            assert_eq!(guard.deferred_idd_commands.len(), MAX_DEFERRED_IDD_COMMANDS);
+            assert_eq!(
+                guard.deferred_ordered_control.len(),
+                3,
+                "ordinary queue stays intact when the IDD queue overflows"
+            );
+        }
+        drop(held);
+        lifecycle.abort();
+    }
+
+    #[tokio::test]
+    async fn e06_idd_validation_busy_keeps_owned_output_and_capture_failure_quarantines_track() {
+        let initial = DisplayTopology {
+            displays: vec![hotplug_descriptor(0, 0, 0, 640, 480)],
+            privacy_blank_screen: false,
+        };
+        let (mut engine, refresh_state, _entered_rx, _release_tx) =
+            controlled_refresh_engine(initial);
+        authenticate_passwordless_engine(&mut engine, 0xE088, vec![0]);
+        engine.d3d11_device = Some(std::ptr::null_mut());
+        engine.seamless = SeamlessAppController::new().with_dry_run(true);
+        let capture_handle = engine.capture_handle();
+        let media = Arc::clone(&engine.media);
+        let lifecycle = AudioLifecycle::spawn(Arc::clone(&media));
+        engine.set_audio_lifecycle(lifecycle.clone());
+        let engine = Arc::new(Mutex::new(engine));
+
+        let pending = {
+            let mut guard = engine.lock();
+            match guard
+                .apply_control_message_step(
+                    ControlMessage::SeamlessCommand(SeamlessClientCommand::LaunchApp {
+                        app_id: "validation-busy-sandbox".into(),
+                        override_path: Some("C:/prismadesk-nonexistent/missing-app.exe".into()),
+                        args: Vec::new(),
+                        initial_viewport: None,
+                        use_virtual_display_sandbox: true,
+                        isolate_process_audio: false,
+                    }),
+                    Instant::now(),
+                )
+                .expect("prepare pending sandbox launch")
+            {
+                ControlStep::PendingIdd(pending) => pending,
+                ControlStep::Done(actions) => {
+                    panic!("expected pending IDD sandbox launch, got {actions:?}")
+                }
+            }
+        };
+        let sandbox_display = pending
+            .provisional
+            .displays
+            .iter()
+            .find(|display| display.display_id == 100)
+            .cloned()
+            .expect("provisional sandbox display");
+        assert!(sandbox_display.is_virtual_idd && sandbox_display.is_seamless_sandbox);
+        let actual = DisplayTopology {
+            displays: vec![
+                hotplug_descriptor(0, 0, 0, 640, 480),
+                sandbox_display,
+            ],
+            privacy_blank_screen: false,
+        };
+        {
+            let mut state = refresh_state.lock();
+            state.topology = actual.clone();
+            state.complete = true;
+        }
+
+        let held = capture_handle.lock();
+        let started = Instant::now();
+        let actions = finish_pending_idd_refreshed_off_lock(
+            &engine,
+            &pending.context,
+            &pending.controller,
+            &pending.provisional,
+            actual,
+            true,
+            pending.prelude_actions,
+        )
+        .await
+        .expect("validation busy finishes without error");
+        assert!(
+            started.elapsed()
+                >= IDD_VALIDATION_RETRY_SLEEP * (IDD_VALIDATION_MAX_ATTEMPTS - 1),
+            "validation must exhaust the bounded busy-capture retries: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            started.elapsed() < IDD_REFRESH_WORST_CASE + Duration::from_secs(1),
+            "validation failure path must stay bounded: {:?}",
+            started.elapsed()
+        );
+        drop(held);
+        assert!(
+            actions.iter().any(|action| matches!(
+                action,
+                SessionOutboundAction::Control(ControlMessage::SeamlessEvent(
+                    SeamlessWindowEvent::AppLaunchSucceeded {
+                        app_id,
+                        sandbox_display_id: None,
+                        ..
+                    }
+                )) if app_id == "validation-busy-sandbox"
+            )),
+            "client must not receive the unconfirmed sandbox ID: {actions:?}"
+        );
+        {
+            let guard = engine.lock();
+            assert!(guard.owned_virtual_display_ids.contains(&100));
+            assert!(
+                !guard.excluded_display_ids.contains(&100),
+                "busy validation must not fabricate removal evidence"
+            );
+            assert!(guard.virtual_display.find_display(100).is_some());
+        }
+
+        // Track creation is allowed in synthetic mode so the retained output is visible to
+        // media; its capture failures are isolated by the per-track failure budget.
+        engine.lock().d3d11_device = None;
+        refresh_state.lock().capture_error_display = Some(100);
+        let switch_actions = engine
+            .lock()
+            .handle_control_message(ControlMessage::SwitchViewMode(
+                SessionViewMode::FullDesktop {
+                    active_display_ids: vec![0, 100],
+                },
+            ))
+            .expect("switch to retained sandbox display");
+        assert!(
+            switch_actions.iter().any(|action| matches!(
+                action,
+                SessionOutboundAction::Control(ControlMessage::ConfigureVideoTrack(config))
+                    if config.target_id == 100
+            )),
+            "retained output must be announced as a track: {switch_actions:?}"
+        );
+        let track_100 = {
+            let guard = engine.lock();
+            guard
+                .tracks
+                .iter()
+                .find_map(|(id, track)| (track.display_id == 100).then_some(*id))
+                .expect("track for retained display 100")
+        };
+        for _ in 0..MAX_MEDIA_FAILURES {
+            engine
+                .lock()
+                .capture_and_encode_video_only()
+                .expect("healthy display 0 keeps the media tick alive");
+        }
+        {
+            let mut guard = engine.lock();
+            let track = &guard.tracks[&track_100];
+            assert!(track.health.quarantined);
+            assert!(!track.health.terminal);
+            assert!(!guard.excluded_display_ids.contains(&100));
+            assert!(guard.owned_virtual_display_ids.contains(&100));
+            assert!(guard.virtual_display.find_display(100).is_some());
+            let pending_configs = guard.take_pending_track_configs();
+            assert!(
+                pending_configs.iter().any(|message| matches!(
+                    message,
+                    ControlMessage::RemoveVideoTrack { track_id } if *track_id == track_100
+                )),
+                "quarantined track must be removed from the client layout: {pending_configs:?}"
+            );
+        }
+        lifecycle.abort();
+    }
+
+    #[tokio::test]
+    async fn e06_idd_refresh_failure_keeps_owned_reconcile_output_and_capture_failure_quarantines_track() {
+        let initial = DisplayTopology {
+            displays: vec![hotplug_descriptor(0, 0, 0, 640, 480)],
+            privacy_blank_screen: false,
+        };
+        let (mut engine, refresh_state, _entered_rx, _release_tx) =
+            controlled_refresh_engine(initial);
+        authenticate_passwordless_engine(&mut engine, 0xE089, vec![0]);
+        engine.d3d11_device = Some(std::ptr::null_mut());
+        refresh_state.lock().fail = true;
+        let capture_handle = engine.capture_handle();
+        let media = Arc::clone(&engine.media);
+        let lifecycle = AudioLifecycle::spawn(Arc::clone(&media));
+        engine.set_audio_lifecycle(lifecycle.clone());
+        let engine = Arc::new(Mutex::new(engine));
+        let started = Instant::now();
+        let actions = process_inbound_control_off_lock(
+            &engine,
+            &capture_handle,
+            &lifecycle,
+            AuthPeerSource::SharedOrUnknown,
+            ControlMessage::VirtualDisplay(VirtualDisplayCommand::ReconcileClientDisplays {
+                request_id: 880,
+                displays: vec![
+                    prismadesk_proto::ClientMonitorSpec {
+                        display_index: 0,
+                        desktop_x: 0,
+                        desktop_y: 0,
+                        width: 640,
+                        height: 480,
+                        refresh_hz: 120,
+                        dpi_scale_percent: 150,
+                        is_primary: true,
+                    },
+                    prismadesk_proto::ClientMonitorSpec {
+                        display_index: 1,
+                        desktop_x: 640,
+                        desktop_y: 0,
+                        width: 1280,
+                        height: 720,
+                        refresh_hz: 120,
+                        dpi_scale_percent: 150,
+                        is_primary: false,
+                    },
+                ],
+                restore_on_disconnect: true,
+            }),
+        )
+        .await
+        .expect("reconcile failure returns a report instead of aborting");
+        assert!(
+            started.elapsed() >= IDD_REFRESH_RETRY_SLEEP * (IDD_REFRESH_MAX_ATTEMPTS - 1),
+            "all bounded refresh retries must run: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            started.elapsed() < IDD_REFRESH_WORST_CASE + Duration::from_secs(2),
+            "refresh failure path must stay bounded: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            refresh_state.lock().refresh_calls,
+            IDD_REFRESH_MAX_ATTEMPTS as usize,
+            "reconcile must retry the failed refresh exactly the bounded count"
+        );
+        let report = actions
+            .iter()
+            .find_map(|action| match action {
+                SessionOutboundAction::Control(ControlMessage::DisplayMappingReport(report)) => {
+                    Some(report.clone())
+                }
+                _ => None,
+            })
+            .expect("failed mapping report");
+        assert_eq!(report.request_id, 880);
+        assert_eq!(report.entries.len(), 2);
+        assert!(report
+            .entries
+            .iter()
+            .all(|entry| entry.status == DisplayMappingStatus::Failed));
+        {
+            let guard = engine.lock();
+            assert!(guard.owned_virtual_display_ids.contains(&100));
+            assert!(
+                !guard.excluded_display_ids.contains(&100),
+                "a failed refresh must not tombstone an owned reconciliation output"
+            );
+            assert!(guard.virtual_display.find_display(100).is_some());
+        }
+
+        // Let the retained output back a synthetic track; its capture failures are isolated by
+        // the per-track budget instead of tombstoning the display.
+        {
+            let mut guard = engine.lock();
+            guard.d3d11_device = None;
+            guard.mapped_display_ids = None;
+        }
+        refresh_state.lock().capture_error_display = Some(100);
+        let switch_actions = engine
+            .lock()
+            .handle_control_message(ControlMessage::SwitchViewMode(
+                SessionViewMode::FullDesktop {
+                    active_display_ids: vec![0, 100],
+                },
+            ))
+            .expect("switch to retained reconcile output");
+        assert!(
+            switch_actions.iter().any(|action| matches!(
+                action,
+                SessionOutboundAction::Control(ControlMessage::ConfigureVideoTrack(config))
+                    if config.target_id == 100
+            )),
+            "retained reconciliation output must be announced as a track: {switch_actions:?}"
+        );
+        let track_100 = {
+            let guard = engine.lock();
+            guard
+                .tracks
+                .iter()
+                .find_map(|(id, track)| (track.display_id == 100).then_some(*id))
+                .expect("track for retained reconcile display 100")
+        };
+        for _ in 0..MAX_MEDIA_FAILURES {
+            engine
+                .lock()
+                .capture_and_encode_video_only()
+                .expect("healthy display 0 keeps the media tick alive");
+        }
+        {
+            let mut guard = engine.lock();
+            let track = &guard.tracks[&track_100];
+            assert!(track.health.quarantined);
+            assert!(!track.health.terminal);
+            assert!(!guard.excluded_display_ids.contains(&100));
+            assert!(guard.owned_virtual_display_ids.contains(&100));
+            assert!(guard.virtual_display.find_display(100).is_some());
+            let pending_configs = guard.take_pending_track_configs();
+            assert!(
+                pending_configs.iter().any(|message| matches!(
+                    message,
+                    ControlMessage::RemoveVideoTrack { track_id } if *track_id == track_100
+                )),
+                "quarantined track must be removed from the client layout: {pending_configs:?}"
+            );
+        }
+        lifecycle.abort();
+    }
+
+    #[tokio::test]
+    async fn e06_deferred_authenticate_preserves_peer_source_across_intervening_traffic() {
+        let initial = DisplayTopology {
+            displays: vec![hotplug_descriptor(0, 0, 0, 640, 480)],
+            privacy_blank_screen: false,
+        };
+        let (mut engine, refresh_state, _entered_rx, _release_tx) =
+            controlled_refresh_engine(initial);
+        let session_id = 0xE08A;
+        let throttle = Arc::new(Mutex::new(AuthThrottle::new()));
+        engine.config.access_password = Some("vault-pw".into());
+        engine.password_verified = false;
+        engine.initial_mode_accepted = false;
+        engine.session_auth_failures = 0;
+        engine.auth_throttle = Arc::clone(&throttle);
+        engine.set_session_id(session_id);
+        engine.set_auth_peer_source(direct_ip(5));
+        let proof = compute_salted_password_proof_sha256("vault-pw", session_id);
+        let auth = engine
+            .handle_control_message_at(auth_message("source-client", proof), Instant::now())
+            .expect("initial authentication");
+        assert!(auth.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::Control(ControlMessage::AuthResult { accepted: true, .. })
+        )));
+        // Lock the second peer source in the shared throttle so a replayed Authenticate from it
+        // must be rejected with AUTH_LOCKED_REASON.
+        {
+            let mut throttle = throttle.lock();
+            let now = Instant::now();
+            for _ in 0..AUTH_FAILURE_THRESHOLD {
+                throttle.record_failure(direct_ip(9), now);
+            }
+            assert!(throttle.gate_remaining(direct_ip(9), now).is_some());
+            assert!(
+                throttle.gate_remaining(direct_ip(42), now).is_none(),
+                "other direct sources must stay outside the source backoff"
+            );
+        }
+        engine.d3d11_device = Some(std::ptr::null_mut());
+        let capture_handle = engine.capture_handle();
+        let media = Arc::clone(&engine.media);
+        let lifecycle = AudioLifecycle::spawn(Arc::clone(&media));
+        engine.set_audio_lifecycle(lifecycle.clone());
+        let engine = Arc::new(Mutex::new(engine));
+        let held = capture_handle.lock();
+
+        let deferred_create = process_inbound_control_off_lock(
+            &engine,
+            &capture_handle,
+            &lifecycle,
+            AuthPeerSource::SharedOrUnknown,
+            ControlMessage::VirtualDisplay(VirtualDisplayCommand::CreateMonitor {
+                width: 1280,
+                height: 720,
+                refresh_hz: 60,
+                dpi_scale_percent: 100,
+                hdr: false,
+                for_seamless_sandbox: false,
+            }),
+        )
+        .await
+        .expect("defer create");
+        assert!(deferred_create.is_empty());
+
+        let queued_auth = process_inbound_control_off_lock(
+            &engine,
+            &capture_handle,
+            &lifecycle,
+            direct_ip(9),
+            ControlMessage::Authenticate {
+                device_id: "source-reauth".into(),
+                password_proof_sha256: proof,
+                requested_mode: SessionViewMode::FullDesktop {
+                    active_display_ids: vec![0],
+                },
+            },
+        )
+        .await
+        .expect("defer authenticate with its peer source");
+        assert!(queued_auth.is_empty());
+        {
+            let guard = engine.lock();
+            assert_eq!(guard.deferred_idd_commands.len(), 1);
+            assert_eq!(guard.deferred_ordered_control.len(), 1);
+            assert_eq!(
+                guard
+                    .deferred_ordered_control
+                    .front()
+                    .expect("queued auth")
+                    .auth_peer_source,
+                direct_ip(9)
+            );
+        }
+
+        // Intervening non-auth traffic from other sources must not overwrite the engine's
+        // current source or the queued Authenticate's captured source.
+        for (peer, send_us) in [
+            (direct_ip(42), 0xE08A_01_u64),
+            (AuthPeerSource::SharedOrUnknown, 0xE08A_02_u64),
+        ] {
+            let ping = process_inbound_control_off_lock(
+                &engine,
+                &capture_handle,
+                &lifecycle,
+                peer,
+                ControlMessage::Ping {
+                    client_send_us: send_us,
+                },
+            )
+            .await
+            .expect("ping while capture is busy");
+            assert!(ping.iter().any(|action| matches!(
+                action,
+                SessionOutboundAction::Control(ControlMessage::Pong { client_send_us, .. })
+                    if *client_send_us == send_us
+            )));
+            assert!(
+                !ping
+                    .iter()
+                    .any(|action| matches!(action, SessionOutboundAction::CloseSession))
+            );
+            assert_eq!(engine.lock().auth_peer_source, direct_ip(5));
+        }
+
+        let mut virtual_100 = hotplug_virtual_descriptor(100, 640, 0, 1280, 720);
+        virtual_100.refresh_hz = 60;
+        virtual_100.dpi_scale_percent = 100;
+        {
+            let mut state = refresh_state.lock();
+            state.topology = DisplayTopology {
+                displays: vec![
+                    hotplug_descriptor(0, 0, 0, 640, 480),
+                    virtual_100,
+                ],
+                privacy_blank_screen: false,
+            };
+            state.complete = true;
+        }
+        drop(held);
+        let drain_actions = process_inbound_control_off_lock(
+            &engine,
+            &capture_handle,
+            &lifecycle,
+            direct_ip(88),
+            ControlMessage::Ping {
+                client_send_us: 0xE08A_03,
+            },
+        )
+        .await
+        .expect("drain queued create and deferred authenticate");
+        let topology_index = drain_actions
+            .iter()
+            .position(|action| {
+                matches!(
+                    action,
+                    SessionOutboundAction::Control(ControlMessage::DisplayTopologyChanged(topology))
+                        if topology
+                            .displays
+                            .iter()
+                            .any(|display| display.display_id == 100)
+                )
+            })
+            .expect("deferred create must advertise topology first");
+        let auth_reject_index = drain_actions
+            .iter()
+            .position(|action| {
+                matches!(
+                    action,
+                    SessionOutboundAction::Control(ControlMessage::AuthResult {
+                        accepted: false,
+                        reason,
+                        ..
+                    }) if *reason == AUTH_LOCKED_REASON
+                )
+            })
+            .expect("deferred authenticate must use its captured throttled source");
+        assert!(
+            topology_index < auth_reject_index,
+            "IDD command must complete before the deferred authenticate: {drain_actions:?}"
+        );
+        assert!(drain_actions
+            .iter()
+            .any(|action| matches!(action, SessionOutboundAction::CloseSession)));
+        {
+            let guard = engine.lock();
+            assert_eq!(
+                guard.auth_peer_source,
+                direct_ip(9),
+                "drained authenticate must execute with the source captured at arrival"
+            );
+            assert!(guard.deferred_idd_commands.is_empty());
+            assert!(guard.deferred_ordered_control.is_empty());
+        }
         lifecycle.abort();
     }
 }
