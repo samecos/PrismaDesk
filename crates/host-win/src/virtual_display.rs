@@ -234,8 +234,8 @@ pub struct VirtualDisplayController {
     mode_restore_guard: DisplayModeRestoreGuard,
     /// Newest reconciliation report until the caller takes and revalidates it.
     pending_display_mapping_report: Option<DisplayMappingReport>,
-    /// Request ID of the reconciliation currently running through `DisplayReconcileOps`.
-    active_display_mapping_request_id: Option<u64>,
+    /// Next non-zero request ID for one IDD control-pipe command.
+    next_idd_command_request_id: u64,
     /// Latest driver-acknowledged OS identities, keyed by PrismaDesk display ID.
     idd_identities: BTreeMap<u32, IddControlResponse>,
     /// Display IDs of IDD virtual monitors created by this controller during the session and not
@@ -274,7 +274,7 @@ impl VirtualDisplayController {
             last_privacy_report: None,
             mode_restore_guard: DisplayModeRestoreGuard::new(dry_run),
             pending_display_mapping_report: None,
-            active_display_mapping_request_id: None,
+            next_idd_command_request_id: 1,
             idd_identities: BTreeMap::new(),
             session_mounted_virtual_ids: BTreeSet::new(),
             #[cfg(test)]
@@ -332,15 +332,60 @@ impl VirtualDisplayController {
     /// Commits the same actual generation used by capture, input, and subsequent reconciliation.
     ///
     /// Replaces `topology` with the re-enumerated OS snapshot; failed and pending report entries
-    /// are not recalculated here (call `revalidate_pending_display_mapping` first).
+    /// are not recalculated here (call `revalidate_pending_display_mapping` first). Driver identities
+    /// whose IDD output is absent are dropped so a later refresh cannot bind a stale target.
     pub fn commit_display_topology(&mut self, topology: DisplayTopology) {
+        let present_virtual_ids: BTreeSet<u32> = topology
+            .displays
+            .iter()
+            .filter(|display| display.is_virtual_idd)
+            .map(|display| display.display_id)
+            .collect();
+        self.idd_identities
+            .retain(|display_id, _| present_virtual_ids.contains(display_id));
         self.topology = topology;
+    }
+
+    /// Returns whether one provisional output has the same verified identity in the OS snapshot.
+    /// Virtual outputs require both the logical ID and IDD type to match; physical outputs retain
+    /// the legacy ID/name fallback used by enumeration backends.
+    fn output_identity_matches(
+        provisional: &DisplayDescriptor,
+        actual: &DisplayDescriptor,
+    ) -> bool {
+        if provisional.is_virtual_idd || actual.is_virtual_idd {
+            return provisional.is_virtual_idd
+                && actual.is_virtual_idd
+                && provisional.display_id == actual.display_id;
+        }
+        provisional.display_id == actual.display_id
+            || (!provisional.name.is_empty() && provisional.name == actual.name)
+    }
+
+    /// Returns true when every applied report entry has a matching output in `actual`.
+    ///
+    /// A missing report or entries already failed without an output do not delay completion. An
+    /// incomplete snapshot returns false so the host can retry while IDD arrival is asynchronous.
+    pub fn pending_display_mapping_outputs_present(&self, actual: &DisplayTopology) -> bool {
+        let Some(report) = self.pending_display_mapping_report.as_ref() else {
+            return true;
+        };
+        report
+            .entries
+            .iter()
+            .filter_map(|entry| entry.applied.as_ref())
+            .all(|provisional| {
+                actual
+                    .displays
+                    .iter()
+                    .any(|display| Self::output_identity_matches(provisional, display))
+            })
     }
 
     /// Replaces provisional descriptors with the actual OS generation and recomputes each result.
     ///
-    /// An entry's provisional descriptor is matched in `actual` by display ID, or for physical
-    /// descriptors by device name when no virtual display is involved. Matches recompute `Exact`
+    /// An entry's provisional descriptor is matched in `actual` by display ID and virtual/physical
+    /// type, or for physical descriptors by device name. Matches recompute `Exact`
     /// only when every requested mode and layout field matches, otherwise `Degraded`. Entries
     /// whose output disappeared become `Failed`; entries without an applied descriptor are left
     /// untouched.
@@ -355,12 +400,7 @@ impl VirtualDisplayController {
             let Some(current) = actual
                 .displays
                 .iter()
-                .find(|display| {
-                    display.display_id == provisional.display_id
-                        || (!provisional.is_virtual_idd
-                            && !display.is_virtual_idd
-                            && display.name == provisional.name)
-                })
+                .find(|display| Self::output_identity_matches(&provisional, display))
                 .cloned()
             else {
                 entry.status = DisplayMappingStatus::Failed;
@@ -778,7 +818,9 @@ impl VirtualDisplayController {
                         .iter()
                         .filter_map(|&idx| {
                             let d = &self.topology.displays[idx];
-                            d.is_virtual_idd.then_some(d.display_id)
+                            (d.is_virtual_idd
+                                && self.session_mounted_virtual_ids.contains(&d.display_id))
+                            .then_some(d.display_id)
                         })
                         .collect();
                     for vid in excess_virtual_ids {
@@ -816,9 +858,7 @@ impl VirtualDisplayController {
                 self.mode_restore_guard
                     .set_restore_on_drop(restore_on_disconnect);
                 let initial_displays = self.topology.displays.clone();
-                self.active_display_mapping_request_id = Some(request_id);
                 let report = reconcile_displays(&initial_displays, request_id, &displays, self);
-                self.active_display_mapping_request_id = None;
                 self.pending_display_mapping_report = Some(report);
             }
         }
@@ -1047,6 +1087,42 @@ impl VirtualDisplayController {
         Ok(())
     }
 
+    /// Allocates a process-local non-zero ID for exactly one control-pipe command.
+    fn allocate_idd_command_request_id(&mut self) -> u64 {
+        let request_id = self.next_idd_command_request_id;
+        self.next_idd_command_request_id = self.next_idd_command_request_id.wrapping_add(1);
+        if self.next_idd_command_request_id == 0 {
+            self.next_idd_command_request_id = 1;
+        }
+        request_id
+    }
+
+    /// Records a successful driver response or an explicitly unverified legacy write.
+    fn record_idd_command_outcome(
+        &mut self,
+        op: &str,
+        display_id: u32,
+        outcome: IddCommandOutcome,
+    ) -> bool {
+        match outcome {
+            IddCommandOutcome::Applied(response) => {
+                if op == "remove" {
+                    self.idd_identities.remove(&display_id);
+                } else if response.has_os_identity {
+                    self.idd_identities.insert(display_id, response);
+                } else {
+                    self.idd_identities.remove(&display_id);
+                }
+                true
+            }
+            IddCommandOutcome::AcceptedUnverified => {
+                // A write-only driver cannot confirm IddCx arrival or provide a fresh identity.
+                self.idd_identities.remove(&display_id);
+                true
+            }
+        }
+    }
+
     /// Sends one JSON command to the IDD control pipe and records the driver's answer.
     ///
     /// Returns `true` immediately in dry-run mode. The command is confirmed only when
@@ -1071,13 +1147,9 @@ impl VirtualDisplayController {
         if self.dry_run {
             return true;
         }
-        // A request ID embedded in the payload wins; otherwise commands issued during a
-        // reconciliation inherit its request ID and standalone commands use `0`.
-        let request_id = payload
-            .get("request_id")
-            .and_then(serde_json::Value::as_u64)
-            .or(self.active_display_mapping_request_id)
-            .unwrap_or(0);
+        // Client reconciliation IDs and standalone commands are not pipe correlation IDs: every
+        // driver command gets its own non-zero ID so stale replies cannot be accepted.
+        let request_id = self.allocate_idd_command_request_id();
         let display_id = payload
             .get("display_id")
             .and_then(serde_json::Value::as_u64)
@@ -1087,21 +1159,7 @@ impl VirtualDisplayController {
             .and_then(serde_json::Value::as_str)
             .unwrap_or_default();
         match send_command(&self.idd_pipe_path, request_id, payload) {
-            // Only a result matching the request with `ok = true` reaches this arm.
-            Ok(IddCommandOutcome::Applied(response)) => {
-                if op == "remove" {
-                    self.idd_identities.remove(&display_id);
-                } else if response.has_os_identity {
-                    self.idd_identities.insert(display_id, response);
-                }
-                true
-            }
-            Ok(IddCommandOutcome::AcceptedUnverified) => {
-                // Legacy write-only drivers offer no arrival result. Keep the command working,
-                // but discard any identity that might now be stale after a mode replacement.
-                self.idd_identities.remove(&display_id);
-                true
-            }
+            Ok(outcome) => self.record_idd_command_outcome(op, display_id, outcome),
             Err(err) => {
                 warn!(
                     pipe = %self.idd_pipe_path,
@@ -1244,10 +1302,13 @@ impl DisplayReconcileOps for VirtualDisplayController {
 
     /// Removes an unused non-sandbox virtual display from the topology and the IDD driver.
     ///
-    /// Does nothing when the display is absent or is not a non-sandbox virtual output. A failed
+    /// Does nothing for pre-existing displays, absent IDs, or non-virtual/sandbox outputs. A failed
     /// driver remove command is warned about but does not restore the descriptor. No reflow is
     /// performed after a full-topology reconciliation.
     fn remove_virtual(&mut self, display_id: u32) {
+        if !self.session_mounted_virtual_ids.contains(&display_id) {
+            return;
+        }
         let Some(index) = self.topology.displays.iter().position(|display| {
             display.display_id == display_id
                 && display.is_virtual_idd
@@ -1891,6 +1952,236 @@ mod tests {
             .apply_command(create_command())
             .expect("retry succeeds on a new id");
         assert_eq!(created.displays.last().map(|d| d.display_id), Some(101));
+    }
+
+    #[test]
+    fn legacy_shrink_preserves_preexisting_virtual_displays() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let initial = topology(vec![
+            physical_display(0),
+            preexisting_virtual_display(5, false),
+        ]);
+        let mut controller = VirtualDisplayController::new(initial).with_dry_run(true);
+        controller.command_log = Some(log.clone());
+
+        controller
+            .apply_command(VirtualDisplayCommand::MatchClientDisplays {
+                specs: vec![prismadesk_proto::ClientDisplaySpec {
+                    display_index: 0,
+                    width: 1920,
+                    height: 1080,
+                    refresh_hz: 60,
+                    dpi_scale_percent: 100,
+                }],
+                restore_on_disconnect: true,
+            })
+            .unwrap();
+
+        assert_eq!(topology_display_ids(&controller), vec![0, 5]);
+        assert!(!command_ids(&log, "remove").contains(&5));
+    }
+
+    #[test]
+    fn reconciled_shrink_preserves_preexisting_virtual_displays() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let initial = topology(vec![
+            physical_display(0),
+            preexisting_virtual_display(5, false),
+        ]);
+        let mut controller = VirtualDisplayController::new(initial).with_dry_run(true);
+        controller.command_log = Some(log.clone());
+
+        controller
+            .apply_command(VirtualDisplayCommand::ReconcileClientDisplays {
+                request_id: 77,
+                displays: vec![prismadesk_proto::ClientMonitorSpec {
+                    display_index: 0,
+                    desktop_x: 0,
+                    desktop_y: 0,
+                    width: 1920,
+                    height: 1080,
+                    refresh_hz: 60,
+                    dpi_scale_percent: 100,
+                    is_primary: true,
+                }],
+                restore_on_disconnect: true,
+            })
+            .unwrap();
+
+        assert_eq!(topology_display_ids(&controller), vec![0, 5]);
+        assert!(!command_ids(&log, "remove").contains(&5));
+    }
+
+    #[test]
+    fn revalidation_fails_only_the_virtual_entry_without_a_verified_output() {
+        let initial = topology(vec![physical_display(0)]);
+        let mut controller = VirtualDisplayController::new(initial).with_dry_run(true);
+        let requested = vec![
+            prismadesk_proto::ClientMonitorSpec {
+                display_index: 0,
+                desktop_x: 0,
+                desktop_y: 0,
+                width: 1920,
+                height: 1080,
+                refresh_hz: 60,
+                dpi_scale_percent: 100,
+                is_primary: true,
+            },
+            prismadesk_proto::ClientMonitorSpec {
+                display_index: 1,
+                desktop_x: 1920,
+                desktop_y: 0,
+                width: 1920,
+                height: 1080,
+                refresh_hz: 60,
+                dpi_scale_percent: 100,
+                is_primary: false,
+            },
+        ];
+        controller
+            .apply_command(VirtualDisplayCommand::ReconcileClientDisplays {
+                request_id: 78,
+                displays: requested,
+                restore_on_disconnect: true,
+            })
+            .unwrap();
+
+        // GDI uses ordinal ids and cannot prove that ordinal 100 is the requested IDD output.
+        let mut gdi_alias = physical_display(100);
+        gdi_alias.is_primary = false;
+        gdi_alias.desktop_x = 1920;
+        let actual = topology(vec![physical_display(0), gdi_alias]);
+        controller.idd_identities.insert(
+            100,
+            IddControlResponse {
+                display_id: 100,
+                has_os_identity: true,
+                ..Default::default()
+            },
+        );
+        controller.revalidate_pending_display_mapping(&actual);
+        let report = controller.take_display_mapping_report().unwrap();
+
+        assert_eq!(report.entries[0].status, DisplayMappingStatus::Exact);
+        assert_eq!(report.entries[1].status, DisplayMappingStatus::Failed);
+        assert!(report.entries[1].applied.is_none());
+        controller.commit_display_topology(actual);
+        assert!(controller.idd_os_identity(100).is_none());
+    }
+
+    #[test]
+    fn idd_command_request_ids_are_nonzero_unique_and_skip_zero_on_wrap() {
+        let mut controller = VirtualDisplayController::new(topology(Vec::new())).with_dry_run(true);
+        assert_eq!(controller.allocate_idd_command_request_id(), 1);
+        assert_eq!(controller.allocate_idd_command_request_id(), 2);
+
+        controller.next_idd_command_request_id = u64::MAX;
+        assert_eq!(controller.allocate_idd_command_request_id(), u64::MAX);
+        assert_eq!(controller.allocate_idd_command_request_id(), 1);
+    }
+
+    #[test]
+    fn applied_response_without_os_identity_clears_stale_identity() {
+        let mut controller = VirtualDisplayController::new(topology(Vec::new())).with_dry_run(true);
+        controller.idd_identities.insert(
+            100,
+            IddControlResponse {
+                display_id: 100,
+                has_os_identity: true,
+                ..Default::default()
+            },
+        );
+
+        assert!(controller.record_idd_command_outcome(
+            "resize",
+            100,
+            IddCommandOutcome::Applied(IddControlResponse {
+                request_id: 2,
+                op: "resize".into(),
+                display_id: 100,
+                ok: true,
+                has_os_identity: false,
+                ..Default::default()
+            }),
+        ));
+        assert!(controller.idd_os_identity(100).is_none());
+    }
+
+    #[test]
+    fn legacy_write_only_outcome_clears_driver_confirmation() {
+        let mut controller = VirtualDisplayController::new(topology(Vec::new())).with_dry_run(true);
+        let response = IddControlResponse {
+            request_id: 1,
+            op: "create".into(),
+            display_id: 100,
+            ok: true,
+            has_os_identity: true,
+            os_target_id: 7,
+            ..Default::default()
+        };
+        assert!(controller.record_idd_command_outcome(
+            "create",
+            100,
+            IddCommandOutcome::Applied(response),
+        ));
+        assert!(controller.idd_os_identity(100).is_some());
+
+        assert!(controller.record_idd_command_outcome(
+            "create",
+            100,
+            IddCommandOutcome::AcceptedUnverified,
+        ));
+        assert!(controller.idd_os_identity(100).is_none());
+        assert!(controller.idd_os_identity_snapshot().is_empty());
+    }
+
+    #[test]
+    fn delayed_os_arrival_is_pending_until_the_same_virtual_output_is_enumerated() {
+        let mut controller =
+            VirtualDisplayController::new(topology(vec![physical_display(0)])).with_dry_run(true);
+        let requested = vec![
+            prismadesk_proto::ClientMonitorSpec {
+                display_index: 0,
+                desktop_x: 0,
+                desktop_y: 0,
+                width: 1920,
+                height: 1080,
+                refresh_hz: 60,
+                dpi_scale_percent: 100,
+                is_primary: true,
+            },
+            prismadesk_proto::ClientMonitorSpec {
+                display_index: 1,
+                desktop_x: 1920,
+                desktop_y: 0,
+                width: 1920,
+                height: 1080,
+                refresh_hz: 60,
+                dpi_scale_percent: 100,
+                is_primary: false,
+            },
+        ];
+        controller
+            .apply_command(VirtualDisplayCommand::ReconcileClientDisplays {
+                request_id: 79,
+                displays: requested,
+                restore_on_disconnect: true,
+            })
+            .unwrap();
+
+        let delayed = topology(vec![physical_display(0)]);
+        assert!(!controller.pending_display_mapping_outputs_present(&delayed));
+        let arrived = controller.topology().clone();
+        assert!(controller.pending_display_mapping_outputs_present(&arrived));
+
+        controller.revalidate_pending_display_mapping(&arrived);
+        let report = controller.take_display_mapping_report().unwrap();
+        assert!(
+            report
+                .entries
+                .iter()
+                .all(|entry| entry.status == DisplayMappingStatus::Exact)
+        );
     }
 
     #[test]
