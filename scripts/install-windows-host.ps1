@@ -40,11 +40,11 @@
     .\install-windows-host.ps1 -SignalingServer "your-vps.example.com:21116" -DeviceId "win-rtx5070ti" -EnableWol
 
 .NOTES
-    已知问题：-RegisterService 拼出的服务参数是 `--signaling <地址>`，而独立宿主
-    prismadesk-host 实际接受的是 `--server <地址>`（见 crates/host-win/src/main.rs），
-    用该开关注册的服务要先修正参数才能连上信令服务器。
-    本脚本注册的 PrismaDeskHost 与桌面端 `--install-service` 管理的 PrismaDeskService
-    是两个不同的服务。
+    prismadesk-host.exe 是控制台程序，不是 Windows SCM 服务（直接注册为服务启动会报 Error 1053）。
+    -RegisterService 改为创建开机启动的计划任务 PrismaDeskHost（以 SYSTEM 运行于 Session 0），
+    并通过 ACL 仅允许 SYSTEM/Administrators 读取的 host.json 传递 cluster_key，避免把密钥写入
+    所有用户可读的服务注册表 ImagePath。若需要桌面服务级托管（含交互会话切换），请使用
+    桌面端 `prismadesk-desktop.exe --install-service` 管理的 PrismaDeskService。
 #>
 
 param(
@@ -103,7 +103,8 @@ New-NetFirewallRule -DisplayName "PrismaDesk Host UDP/P2P" `
     -Direction Inbound -Action Allow -Protocol UDP -LocalPort 21120-21130 `
     -Profile Private,Domain,Public | Out-Null
 
-# 4. 可选注册 Session 0 系统服务（开机锁屏界面即可远程连接输入密码与控制电源）
+# 4. 可选注册开机启动的 Session 0 计划任务（开机锁屏界面即可远程连接输入密码与控制电源）
+#    prismadesk-host.exe 不是 SCM 服务，不能使用 New-Service；这里使用 SYSTEM 计划任务。
 if ($RegisterService) {
     if (-not (Test-Path $exePath)) {
         Write-Host "[Build] Building prismadesk-host.exe (--release)..." -ForegroundColor Cyan
@@ -112,23 +113,63 @@ if ($RegisterService) {
         Pop-Location
     }
 
-    # 注意：这里拼的是 --signaling，与 prismadesk-host 实际接受的 --server 不符（见文件头 .NOTES）。
-    $svcArgs = "--signaling $SignalingServer --stun-primary $StunPrimary --stun-secondary $StunSecondary --device-id $DeviceId --quality $DefaultQuality"
-    if ($ClusterKey -ne "") {
-        $svcArgs += " --cluster-key $ClusterKey"
-    }
+    $configDir = Join-Path $env:ProgramData "PrismaDesk"
+    $configPath = Join-Path $configDir "host.json"
+    New-Item -ItemType Directory -Force -Path $configDir | Out-Null
 
-    Write-Host "[Service] Registering PrismaDeskHost Windows Service..." -ForegroundColor Cyan
-    # 先停掉并删除同名旧服务，再按当前参数重新注册。
+    # 目录与配置文件仅允许 SYSTEM 和 Administrators 访问（cluster_key 不再进入全局可读注册表）。
+    $sidSystem = New-Object System.Security.Principal.SecurityIdentifier([System.Security.Principal.WellKnownSidType]::LocalSystemSid, $null)
+    $sidAdmins = New-Object System.Security.Principal.SecurityIdentifier([System.Security.Principal.WellKnownSidType]::BuiltinAdministratorsSid, $null)
+    $dirAcl = New-Object System.Security.AccessControl.DirectorySecurity
+    $dirAcl.SetAccessRuleProtection($true, $false)
+    $inherit = [System.Security.AccessControl.InheritanceFlags]"ContainerInherit,ObjectInherit"
+    $prop = [System.Security.AccessControl.PropagationFlags]::None
+    $dirAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sidSystem, "FullControl", $inherit, $prop, "Allow")))
+    $dirAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sidAdmins, "FullControl", $inherit, $prop, "Allow")))
+    Set-Acl -Path $configDir -AclObject $dirAcl
+
+    $qualityWire = switch ($DefaultQuality) {
+        "lossless" { "HardwareLossless" }
+        "adaptive" { "AdaptiveWan" }
+        default { "VisualLossless444" }
+    }
+    $hostConfig = [ordered]@{
+        server_addr = $SignalingServer
+        stun_primary = $StunPrimary
+        stun_secondary = $StunSecondary
+        device_id = $DeviceId
+        device_name = $DeviceId
+        cluster_key = if ($ClusterKey -ne "") { $ClusterKey } else { $null }
+        access_password = $null
+        default_quality = $qualityWire
+        target_fps = 120
+        max_bitrate_kbps = 150000
+        fec_overhead_percent = 20
+        retransmit_cache_size = 2048
+        service_mode = $true
+        dry_run_power = $false
+        require_hardware_encoder = $false
+    }
+    Set-Content -Path $configPath -Value ($hostConfig | ConvertTo-Json -Depth 4) -Encoding UTF8
+
+    # 清理旧版脚本错误注册的 SCM 服务与同名计划任务。
     sc.exe stop PrismaDeskHost 2>$null | Out-Null
     sc.exe delete PrismaDeskHost 2>$null | Out-Null
-    New-Service -Name "PrismaDeskHost" `
-        -BinaryPathName "`"$exePath`" $svcArgs" `
-        -DisplayName "PrismaDesk Zero-Copy GPU Remote Host" `
-        -Description "Zero-copy 4:4:4/Lossless GPU streaming, P2P hole-punching, and Seamless RemoteApp service" `
-        -StartupType Automatic | Out-Null
-    Start-Service -Name "PrismaDeskHost"
-    Write-Host "[Service] PrismaDeskHost started!" -ForegroundColor Green
+    Stop-ScheduledTask -TaskName "PrismaDeskHost" -ErrorAction SilentlyContinue
+    Unregister-ScheduledTask -TaskName "PrismaDeskHost" -Confirm:$false -ErrorAction SilentlyContinue
+
+    # CLI 的非可选参数会覆盖 JSON 中的同名值，因此命令行显式传同样内容；密钥只留在受 ACL 保护的 JSON 中。
+    $taskArgs = "--config-json `"$configPath`" --server `"$SignalingServer`" --stun-primary `"$StunPrimary`" --stun-secondary `"$StunSecondary`" --device-id `"$DeviceId`" --quality $DefaultQuality --service-mode"
+    Write-Host "[Service] Registering PrismaDeskHost startup scheduled task..." -ForegroundColor Cyan
+    $action = New-ScheduledTaskAction -Execute $exePath -Argument $taskArgs
+    $trigger = New-ScheduledTaskTrigger -AtStartup
+    $principal = New-ScheduledTaskPrincipal -UserId "SYSTEM" -LogonType ServiceAccount -RunLevel Highest
+    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+        -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit ([TimeSpan]::Zero)
+    Register-ScheduledTask -TaskName "PrismaDeskHost" -Action $action -Trigger $trigger `
+        -Principal $principal -Settings $settings -Force | Out-Null
+    Start-ScheduledTask -TaskName "PrismaDeskHost"
+    Write-Host "[Service] PrismaDeskHost scheduled task started!" -ForegroundColor Green
 }
 
 Write-Host "`nSetup complete! Remember to enable 'Restore on AC Power Loss' in BIOS if using Smart-Plug cold boot." -ForegroundColor Cyan

@@ -20,3 +20,11 @@ Thumbs.db
 *.swp
 *.log
 *.env
+!deploy/serverd.example.env
+!deploy/wake-buddy.example.env
+
+# Local client configs contain secrets (access password, identity_secret, cluster_key)
+*client*.json
+
+# Per-crate build/test artifacts (e.g. crates/desktop-client/target/smoke)
+crates/*/target/

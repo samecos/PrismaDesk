@@ -168,8 +168,8 @@ pub enum SatelliteInputEvent {
     /// Mouse move / button / wheel / scancode tagged with `surface_id` (`display_id as u64`).
     /// `surface_id` duplicates the target surface stored inside `event` for quick routing.
     Input { surface_id: u64, event: InputEvent },
-    /// User toggled borderless fullscreen (`F11`) on a satellite window; `display_id` is the
-    /// window's display and `fullscreen` is the new state.
+    /// User toggled borderless fullscreen (`Ctrl+Alt+Shift+F`) on a satellite window;
+    /// `display_id` is the window's display and `fullscreen` is the new state.
     FullscreenToggled { display_id: u32, fullscreen: bool },
     /// User closed a satellite window (`WM_CLOSE`); the window thread then exits and the
     /// manager should drop the worker via `close_window(display_id)`.
@@ -253,6 +253,27 @@ pub fn normalize_viewport_point(
     Some((nx, ny))
 }
 
+/// Converts the byte length returned by `ImmGetCompositionStringW(GCS_RESULTSTR, None, 0)`
+/// into the number of UTF-16 code units needed for the follow-up read.
+///
+/// Negative values are IMM error returns and yield `None`. An odd byte count is rounded up so
+/// the trailing byte still has a slot; the decoder clamps to the bytes actually copied.
+pub fn ime_utf16_buffer_units(byte_len: i32) -> Option<usize> {
+    let byte_len = usize::try_from(byte_len).ok()?;
+    Some(byte_len.div_ceil(2))
+}
+
+/// Decodes the UTF-16 code units read from `ImmGetCompositionStringW(GCS_RESULTSTR)`.
+///
+/// `copied_bytes` is the byte count returned by the second call. It is clamped to the number of
+/// available units and rounded down to whole UTF-16 units, so an inconsistent IME can never
+/// index past `units`. Unpaired surrogates are replaced with U+FFFD by `from_utf16_lossy`.
+pub fn decode_ime_result_utf16(units: &[u16], copied_bytes: i32) -> String {
+    let copied_bytes = usize::try_from(copied_bytes).unwrap_or(0);
+    let count = (copied_bytes / 2).min(units.len());
+    String::from_utf16_lossy(&units[..count])
+}
+
 #[cfg(windows)]
 /// Windows implementation of the native satellite window manager.
 ///
@@ -272,7 +293,9 @@ mod imp {
     use parking_lot::Mutex;
     use prismadesk_proto::MouseButton;
     use tracing::warn;
-    use windows::Win32::Foundation::{HINSTANCE, HMODULE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+    use windows::Win32::Foundation::{
+        HINSTANCE, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+    };
     use windows::core::BOOL;
     use windows::Win32::Graphics::Direct3D::Fxc::{D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCompile};
     use windows::Win32::Graphics::Direct3D::{
@@ -300,16 +323,22 @@ mod imp {
         IDXGISwapChain1,
     };
     use windows::Win32::Graphics::Gdi::{
-        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS,
-        DeleteObject, EnumDisplayMonitors, GetMonitorInfoW, HDC, HGDIOBJ, HMONITOR,
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, ClientToScreen, CreateBitmap, CreateDIBSection,
+        DIB_RGB_COLORS, DeleteObject, EnumDisplayMonitors, GetMonitorInfoW, HDC, HGDIOBJ, HMONITOR,
         MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::HiDpi::{
         DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
     };
+    use windows::Win32::UI::Input::Ime::{
+        CANDIDATEFORM, CFS_CANDIDATEPOS, CFS_POINT, COMPOSITIONFORM, GCS_COMPSTR, GCS_RESULTSTR,
+        HIMC, ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext, ImmSetCandidateWindow,
+        ImmSetCompositionWindow,
+    };
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_F11, VK_MENU, VK_SHIFT,
+        GetAsyncKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_F, VK_MENU, VK_PROCESSKEY,
+        VK_SHIFT,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         AdjustWindowRectEx, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CreateIconIndirect,
@@ -319,12 +348,12 @@ mod imp {
         PostMessageW, RegisterClassExW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED,
         SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER, SetCursor, SetWindowLongPtrW,
         SetWindowPlacement, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage,
-        WINDOWPLACEMENT, WM_APP, WM_CLOSE, WM_DESTROY,
-        WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
-        WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE,
-        WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SIZE, WM_SYSKEYDOWN,
-        WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WS_EX_APPWINDOW,
-        WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
+        WINDOWPLACEMENT, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_IME_CHAR,
+        WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP,
+        WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL,
+        WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
+        WM_SETFOCUS, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP,
+        WNDCLASSEXW, WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
     };
     use windows::core::{Interface, PCSTR, PCWSTR};
 
@@ -678,7 +707,8 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
         viewport: (f32, f32, f32, f32),
         /// Set by `WM_SIZE` and consumed by the message loop to resize the SwapChain.
         resized_dirty: bool,
-        /// Set by `F11` or `WindowCmd::ToggleFullscreen` and consumed by the message loop.
+        /// Set by `Ctrl+Alt+Shift+F` or `WindowCmd::ToggleFullscreen` and consumed by the
+        /// message loop.
         toggle_fullscreen_req: bool,
         /// Set by `WM_CLOSE`; the message loop uses it to break and tear down.
         close_req: bool,
@@ -686,6 +716,12 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
         fullscreen: bool,
         /// Window placement saved when entering borderless fullscreen, restored on exit.
         saved_placement: WINDOWPLACEMENT,
+        /// Set while Ctrl+Alt+Shift+F is held so its F release is swallowed even when the
+        /// modifiers are released first.
+        fullscreen_hotkey_down: bool,
+        /// Most recent pointer position in client pixels, used to anchor the local IME
+        /// composition and candidate windows near where the user is typing.
+        ime_caret_client: POINT,
         /// Bitmask of pressed mouse buttons that currently hold `SetCapture`.
         buttons_mask: u8,
         /// Whether the OS cursor should be shown over the client area.
@@ -771,7 +807,8 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
         ///
         /// Tries the hardware driver first and falls back to the WARP software rasterizer when
         /// hardware device creation fails. Tearing is enabled only if `IDXGIFactory5` reports
-        /// support; Alt+Enter handling is suppressed so fullscreen is controlled solely by `F11`.
+        /// support; Alt+Enter handling is suppressed so fullscreen is controlled solely by
+        /// `Ctrl+Alt+Shift+F`.
         fn new(hwnd: HWND, init_w: u32, init_h: u32) -> Result<Self, String> {
             let width = init_w.max(1);
             let height = init_h.max(1);
@@ -1296,6 +1333,11 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
                 length: mem::size_of::<WINDOWPLACEMENT>() as u32,
                 ..Default::default()
             },
+            fullscreen_hotkey_down: false,
+            ime_caret_client: POINT {
+                x: (init_cw / 2) as i32,
+                y: (init_ch / 2) as i32,
+            },
             buttons_mask: 0,
             cursor_visible: true,
             current_cursor: default_arrow,
@@ -1704,14 +1746,90 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
         }
     }
 
+    /// Reads the committed IME result string (`GCS_RESULTSTR`) from `himc` as UTF-16 text.
+    ///
+    /// Queries the byte length first, allocates a buffer of whole UTF-16 units, then reads the
+    /// string with the wide IMM32 API. Returns `None` for empty results or IMM error codes.
+    ///
+    /// # Safety
+    ///
+    /// `himc` must be a valid input context returned by `ImmGetContext` for the current thread.
+    unsafe fn read_ime_result_string(himc: HIMC) -> Option<String> {
+        // Defensive cap: a commit fits comfortably in 1 Mi UTF-16 units, while an IME reporting
+        // a runaway length must not trigger a multi-gigabyte allocation.
+        const MAX_IME_RESULT_UNITS: usize = 1 << 20;
+        // SAFETY: `himc` is a valid HIMC owned by the caller, and a null buffer with length 0
+        // only queries the required byte length.
+        let byte_len = unsafe { ImmGetCompositionStringW(himc, GCS_RESULTSTR, None, 0) };
+        let units = ime_utf16_buffer_units(byte_len)?;
+        if units == 0 || units > MAX_IME_RESULT_UNITS {
+            return None;
+        }
+        let mut buf = vec![0u16; units];
+        // SAFETY: `buf` is writable for `buf.len() * 2` bytes and lives for the duration of the
+        // call; IMM32 writes at most that many bytes of UTF-16 code units into it.
+        let copied = unsafe {
+            ImmGetCompositionStringW(
+                himc,
+                GCS_RESULTSTR,
+                Some(buf.as_mut_ptr().cast::<c_void>()),
+                (buf.len() * 2) as u32,
+            )
+        };
+        let text = decode_ime_result_utf16(&buf, copied);
+        (!text.is_empty()).then_some(text)
+    }
+
+    /// Positions the IME composition and candidate windows near the last pointer position.
+    ///
+    /// `COMPOSITIONFORM` with `CFS_POINT` takes client coordinates, while `CANDIDATEFORM` with
+    /// `CFS_CANDIDATEPOS` takes screen coordinates, so the caret point is converted with
+    /// `ClientToScreen` for the candidate window. Failures are ignored and the input context is
+    /// always released.
+    fn position_ime_windows(hwnd: HWND, state: &WndProcState) {
+        let max_x = state.client_w.saturating_sub(1) as i32;
+        let max_y = state.client_h.saturating_sub(1) as i32;
+        let caret = POINT {
+            x: state.ime_caret_client.x.clamp(0, max_x),
+            y: state.ime_caret_client.y.clamp(0, max_y),
+        };
+        // SAFETY: `hwnd` is live on this thread and every input context obtained below is
+        // released before returning.
+        unsafe {
+            let himc = ImmGetContext(hwnd);
+            if himc.is_invalid() {
+                return;
+            }
+            let comp = COMPOSITIONFORM {
+                dwStyle: CFS_POINT,
+                ptCurrentPos: caret,
+                rcArea: RECT::default(),
+            };
+            let _ = ImmSetCompositionWindow(himc, &comp);
+            let mut screen = caret;
+            if ClientToScreen(hwnd, &mut screen).as_bool() {
+                let cand = CANDIDATEFORM {
+                    dwIndex: 0,
+                    dwStyle: CFS_CANDIDATEPOS,
+                    ptCurrentPos: screen,
+                    rcArea: RECT::default(),
+                };
+                let _ = ImmSetCandidateWindow(himc, &cand);
+            }
+            let _ = ImmReleaseContext(hwnd, himc);
+        }
+    }
+
     /// Window procedure for all satellite windows.
     ///
     /// Stores the `WndProcState` pointer passed via `CREATESTRUCTW::lpCreateParams` in
     /// `GWLP_USERDATA` during `WM_NCCREATE`, then forwards input to `input_tx` as
     /// [`SatelliteInputEvent`] values and records window-state requests on `WndProcState` for the
     /// message loop to consume. Pointer positions are normalized against the letterboxed viewport
-    /// and tagged with the window's `surface_id`. Unmodified `F11` is intercepted as a
-    /// fullscreen toggle instead of being forwarded to the remote host.
+    /// and tagged with the window's `surface_id`. Committed IME composition strings are
+    /// forwarded once as [`InputEvent::UnicodeText`]; `WM_CHAR`/`WM_IME_CHAR` are consumed so
+    /// ordinary keystrokes are not injected twice. Only Ctrl+Alt+Shift+F toggles borderless
+    /// fullscreen locally; bare F11 and all other keys are forwarded to the remote host.
     ///
     /// # Safety
     ///
@@ -1777,6 +1895,7 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
             }
             WM_KILLFOCUS => {
                 st.buttons_mask = 0;
+                st.fullscreen_hotkey_down = false;
                 let _ = st.input_tx.send(SatelliteInputEvent::FocusChanged {
                     display_id: st.display_id,
                     focused: false,
@@ -1785,6 +1904,7 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
             }
             WM_MOUSEMOVE => {
                 let (x, y) = unpack_point(lparam);
+                st.ime_caret_client = POINT { x, y };
                 if let Some((norm_x, norm_y)) =
                     normalize_viewport_point(x, y, st.viewport, st.buttons_mask != 0)
                 {
@@ -1836,6 +1956,7 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
                     }
                 }
                 let (x, y) = unpack_point(lparam);
+                st.ime_caret_client = POINT { x, y };
                 if let Some((norm_x, norm_y)) = normalize_viewport_point(x, y, st.viewport, true) {
                     let _ = st.input_tx.send(SatelliteInputEvent::Input {
                         surface_id: st.surface_id,
@@ -1876,6 +1997,43 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
                 });
                 LRESULT(0)
             }
+            WM_IME_STARTCOMPOSITION => {
+                // Anchor the local composition window near the pointer; committed text is read
+                // in WM_IME_COMPOSITION below.
+                position_ime_windows(hwnd, st);
+                LRESULT(0)
+            }
+            WM_IME_COMPOSITION => {
+                let flags = lparam.0 as u32;
+                if (flags & GCS_RESULTSTR.0) != 0 {
+                    // SAFETY: `hwnd` is live on this thread; the input context is released on
+                    // every path after it is obtained.
+                    unsafe {
+                        let himc = ImmGetContext(hwnd);
+                        if !himc.is_invalid() {
+                            if let Some(text) = read_ime_result_string(himc) {
+                                let _ = st.input_tx.send(SatelliteInputEvent::Input {
+                                    surface_id: st.surface_id,
+                                    event: InputEvent::UnicodeText { text },
+                                });
+                            }
+                            let _ = ImmReleaseContext(hwnd, himc);
+                        }
+                    }
+                } else if (flags & GCS_COMPSTR.0) != 0 {
+                    // Intermediate preedit updates stay local to the IME UI; only move its
+                    // composition/candidate windows so they follow the pointer.
+                    position_ime_windows(hwnd, st);
+                }
+                // Returning 0 without DefWindowProc stops Windows from translating the commit
+                // into additional WM_IME_CHAR/WM_CHAR messages (which would double-insert).
+                LRESULT(0)
+            }
+            WM_IME_ENDCOMPOSITION => LRESULT(0),
+            // Character messages are intentionally consumed: ordinary keys are already
+            // forwarded by scancode via WM_KEYDOWN and IME commits via `UnicodeText` above, so
+            // forwarding WM_CHAR/WM_IME_CHAR would duplicate every ASCII keystroke.
+            WM_CHAR | WM_IME_CHAR => LRESULT(0),
             WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP => {
                 let pressed = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
                 // Bit 30 of `lParam` is the previous key state; requiring `pressed && !was_down`
@@ -1885,14 +2043,35 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
                 let scancode = ((lparam.0 >> 16) & 0xFF) as u16;
                 let is_extended = ((lparam.0 >> 24) & 1) != 0;
 
-                // Unmodified F11 toggles borderless 1:1 fullscreen on this satellite screen.
-                if vk_code == VK_F11.0 {
+                // `VK_PROCESSKEY` means the local IME consumed this keystroke; forwarding its
+                // scancode would leak preedit letters to the remote host as stray input.
+                if vk_code == VK_PROCESSKEY.0 {
+                    return LRESULT(0);
+                }
+
+                // Only Ctrl+Alt+Shift+F toggles borderless 1:1 fullscreen on this satellite
+                // screen; bare F11 (and any other key) is forwarded so remote browsers, editors
+                // and debuggers receive F11 normally. A flag swallows the matching F release
+                // even if the modifiers are released first.
+                if vk_code == VK_F.0 {
+                    // Once the chord's initial F press was swallowed, swallow every repeat and
+                    // the matching release too even if modifiers are released first; otherwise a
+                    // repeated F could reach the remote host without a matching key-up.
+                    if st.fullscreen_hotkey_down {
+                        if !pressed {
+                            st.fullscreen_hotkey_down = false;
+                        }
+                        return LRESULT(0);
+                    }
                     let ctrl = (GetAsyncKeyState(i32::from(VK_CONTROL.0)) as u16 & 0x8000) != 0;
                     let alt = (GetAsyncKeyState(i32::from(VK_MENU.0)) as u16 & 0x8000) != 0;
                     let shift = (GetAsyncKeyState(i32::from(VK_SHIFT.0)) as u16 & 0x8000) != 0;
-                    if !ctrl && !alt && !shift {
-                        if pressed && !was_down {
-                            st.toggle_fullscreen_req = true;
+                    if ctrl && alt && shift {
+                        if pressed {
+                            st.fullscreen_hotkey_down = true;
+                            if !was_down {
+                                st.toggle_fullscreen_req = true;
+                            }
                         }
                         return LRESULT(0);
                     }
@@ -2332,7 +2511,7 @@ impl SatelliteWindowManager {
         let _ = cursor;
     }
 
-    /// Toggles borderless fullscreen (`F11`) on `display_id`.
+    /// Toggles borderless fullscreen (`Ctrl+Alt+Shift+F`) on `display_id`.
     ///
     /// The change is applied asynchronously on the window thread and echoed back through
     /// [`SatelliteInputEvent::FullscreenToggled`]; ignored if `display_id` is not open or on
@@ -2424,6 +2603,29 @@ mod tests {
         // Center of active 16:9 image -> (0.5, 0.5)
         let (nx, ny) = normalize_viewport_point(960, 600, vp, false).unwrap();
         assert!((nx - 0.5).abs() < 1e-4 && (ny - 0.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn ime_utf16_buffer_units_handles_query_lengths() {
+        assert_eq!(ime_utf16_buffer_units(-1), None);
+        assert_eq!(ime_utf16_buffer_units(0), Some(0));
+        assert_eq!(ime_utf16_buffer_units(6), Some(3));
+        // Odd byte counts are defensive: round up so the last byte still has a slot.
+        assert_eq!(ime_utf16_buffer_units(5), Some(3));
+    }
+
+    #[test]
+    fn ime_result_decoder_honors_copied_bytes_and_handles_surrogates() {
+        let units = [0x4F60u16, 0x597D, 0xD83D, 0xDE00, 0x0041];
+        assert_eq!(decode_ime_result_utf16(&units, 4), "你好");
+        assert_eq!(decode_ime_result_utf16(&units, 8), "你好😀");
+        // Negative, odd and oversized byte counts never panic or read past the buffer.
+        assert_eq!(decode_ime_result_utf16(&units, -4), "");
+        assert_eq!(decode_ime_result_utf16(&units, 5), "你好");
+        assert_eq!(decode_ime_result_utf16(&units, 99), "你好😀A");
+        assert_eq!(decode_ime_result_utf16(&[], 8), "");
+        // Unpaired surrogates decode to U+FFFD instead of failing.
+        assert_eq!(decode_ime_result_utf16(&[0xD83D], 2), "\u{FFFD}");
     }
 
     #[cfg(windows)]

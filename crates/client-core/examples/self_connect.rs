@@ -233,6 +233,7 @@ async fn main() -> Result<()> {
             capabilities,
             // Keep a relay bound as a standby path while punching so the session can fall back.
             prefer_relay_standby: true,
+            expected_host_pubkey: None,
         },
         Arc::clone(&store),
         callbacks,

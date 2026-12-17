@@ -72,6 +72,10 @@ pub enum OperatorHotkeyAction {
     /// `Ctrl + Alt + Shift + W` — toggle native Win32 1:1 Flip-Model multi-screen satellite
     /// windows for the active session.
     ToggleNativeSatelliteWindows,
+    /// `Ctrl + Alt + Shift + F` — toggle true borderless fullscreen for the main operator window.
+    ///
+    /// Bare `F11` is never intercepted so it continues to reach the remote host.
+    ToggleFullscreen,
     /// `Ctrl + Alt + Shift + Delete` or `Ctrl + Alt + Shift + End` — send SAS `Ctrl+Alt+Del`
     /// to the target host.
     SendCtrlAltDel,
@@ -136,6 +140,8 @@ const VK_9_U16: u16 = 0x39;
 const VK_B_U16: u16 = 0x42;
 /// Win32 `VK_C` (`0x43`).
 const VK_C_U16: u16 = 0x43;
+/// Win32 `VK_F` (`0x46`), the operator trigger for main-window fullscreen.
+const VK_F_U16: u16 = 0x46;
 /// Win32 `VK_M` (`0x4D`).
 const VK_M_U16: u16 = 0x4D;
 /// Win32 `VK_P` (`0x50`).
@@ -262,6 +268,7 @@ impl ChordDetector {
             VK_P_U16 => Some(OperatorHotkeyAction::TogglePrivacyMode),
             VK_C_U16 => Some(OperatorHotkeyAction::PullRemoteClipboard),
             VK_V_U16 => Some(OperatorHotkeyAction::PushLocalClipboard),
+            VK_F_U16 => Some(OperatorHotkeyAction::ToggleFullscreen),
             VK_M_U16 => Some(OperatorHotkeyAction::ToggleAudioMute),
             VK_W_U16 => Some(OperatorHotkeyAction::ToggleNativeSatelliteWindows),
             VK_DELETE_U16 | VK_END_U16 => Some(OperatorHotkeyAction::SendCtrlAltDel),
@@ -910,6 +917,7 @@ mod tests {
                 false,
                 OperatorHotkeyAction::ToggleNativeSatelliteWindows,
             ),
+            (0x21, VK_F_U16, false, OperatorHotkeyAction::ToggleFullscreen),
             (0x53, VK_DELETE_U16, true, OperatorHotkeyAction::SendCtrlAltDel),
             (0x4F, VK_END_U16, true, OperatorHotkeyAction::SendCtrlAltDel),
             (0x0B, VK_0_U16, false, OperatorHotkeyAction::SelectDisplay(0)),
@@ -990,6 +998,26 @@ mod tests {
             );
             assert!(!det.ctrl_down() && !det.alt_down() && !det.shift_down());
         }
+    }
+
+    #[test]
+    fn bare_f11_is_forwarded_to_remote_and_never_hijacked_for_local_fullscreen() {
+        let mut det = ChordDetector::new();
+        let mut out = Vec::new();
+
+        // VK_F11 (0x7A), Set-1 scancode 0x57: without Ctrl+Alt+Shift it must pass straight
+        // through to the remote host instead of toggling local fullscreen.
+        assert_eq!(
+            det.on_key(0x57, 0x7A, true, false, &mut out),
+            HookDisposition::PassThrough
+        );
+        assert!(out.is_empty(), "bare F11 must not be swallowed/queued: {out:?}");
+        assert_eq!(
+            det.on_key(0x57, 0x7A, false, false, &mut out),
+            HookDisposition::PassThrough
+        );
+        assert!(out.is_empty());
+        assert!(!det.swallowed_operator_vks.contains(&0x7A));
     }
 
     #[test]

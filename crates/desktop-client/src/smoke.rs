@@ -220,6 +220,7 @@ pub fn connect(
             route,
             password: cfg.password.clone(),
             label: target.to_string(),
+            pinned_host_pubkey: None,
         },
         ViewerSinks {
             tracks: Arc::clone(&tracks),

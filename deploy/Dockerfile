@@ -8,9 +8,8 @@
 # Both runtime images are Debian-slim based, run as a non-root user and contain a single
 # stripped static-ish Rust binary.
 
-# NOTE: the 1.90 default is older than Cargo.lock requires (the pinned egui 0.38 and
-# parking_lot 0.13 need Rust 1.95+). Build with `--build-arg RUST_VERSION=1.95` or newer.
-ARG RUST_VERSION=1.90
+# Cargo.lock requires Rust 1.95+ (pinned egui 0.38 and parking_lot 0.13).
+ARG RUST_VERSION=1.95
 ARG DEBIAN_RELEASE=bookworm
 
 # ---------------------------------------------------------------------------------------------
@@ -49,22 +48,23 @@ RUN apt-get update \
 
 COPY --from=builder /src/target/release/prismadesk-serverd /usr/local/bin/prismadesk-serverd
 
-# Allow the non-root user to bind the TCP-443 disguised fallback relay port.
-# Port 443 is only a disguise here: the TCP fallback carries the same end-to-end encrypted
-# payloads over plain TCP and does not provide TLS.
+# The TCP fallback relay listens on 8443 inside the container (mapped 1:1 by Compose) so the
+# port advertised in relay tickets matches the published port. The capability is kept so an
+# operator overriding PRISMA_RELAY_TCP_BIND to :443 still works as the non-root user.
+# The TCP fallback is not TLS: it carries the same end-to-end encrypted payloads over plain TCP.
 RUN setcap 'cap_net_bind_service=+ep' /usr/local/bin/prismadesk-serverd
 
 USER prismadesk
 WORKDIR /var/lib/prismadesk
 
-# 21116/tcp signaling · 21117+21118/udp dual-port STUN · 21119/udp relay · 443/tcp fallback relay
-EXPOSE 21116/tcp 21117/udp 21118/udp 21119/udp 443/tcp
+# 21116/tcp signaling · 21117+21118/udp dual-port STUN · 21119/udp relay · 8443/tcp fallback relay
+EXPOSE 21116/tcp 21117/udp 21118/udp 21119/udp 8443/tcp
 
 ENV PRISMA_SIGNALING_BIND=0.0.0.0:21116 \
     PRISMA_STUN_PRIMARY_BIND=0.0.0.0:21117 \
     PRISMA_STUN_SECONDARY_BIND=0.0.0.0:21118 \
     PRISMA_RELAY_UDP_BIND=0.0.0.0:21119 \
-    PRISMA_RELAY_TCP_BIND=0.0.0.0:443 \
+    PRISMA_RELAY_TCP_BIND=0.0.0.0:8443 \
     PRISMA_STATUS_FILE=/var/lib/prismadesk/status.json \
     PRISMA_STATUS_INTERVAL_SECS=10 \
     RUST_LOG=info

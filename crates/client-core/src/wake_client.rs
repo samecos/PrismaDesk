@@ -6,10 +6,19 @@
 //! nodes and server-side WAN WoL. Progress is reported as [`WakeProgressEvent`] values both
 //! through an optional unbounded channel and as the returned vector.
 //!
-//! Smart-plug bearer tokens stay on the client: `WakeMethod::SmartPlugWebhook` entries are
-//! executed locally and stripped before any `WakeHostRequest` is sent to the signaling server.
-//! Webhook requests use plain HTTP/1.1 and reject `https://` URLs. The module keeps no global
-//! state and all public entry points are async and require a Tokio runtime.
+//! Smart-plug webhooks are always attempted locally first, so a same-LAN controller never sends
+//! the bearer token anywhere. Only when the local attempt fails and `cluster` has both a
+//! non-empty `signaling_endpoint` and a non-empty `cluster_access_key` (after trimming;
+//! whitespace-only counts as absent) is that `WakeMethod::SmartPlugWebhook` (including any
+//! bearer token) appended to the `WakeHostRequest`. The credentials then travel only over the
+//! cluster-key-encrypted signaling connection for `prismadesk-serverd` to forward to an online
+//! LAN wake-buddy, and are never written to disk or persisted by serverd. Without a cluster key
+//! the webhook is never delegated: its local failure is reported as `WakeStage::Failed` and the
+//! credential stays on the client. Webhooks that succeed locally are stripped so the same plug
+//! is never toggled twice. `GenericJsonPost` uses `{"target":...,"power":"on"|"off"}`
+//! both locally and after delegation. Webhook requests use plain HTTP/1.1 and reject `https://`
+//! URLs. The module keeps no global state and all public entry points are async and require a
+//! Tokio runtime.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
@@ -51,8 +60,9 @@ pub struct WakeProgressEvent {
 pub struct WakeHostPlan {
     /// Device id of the host to wake.
     pub target_device_id: String,
-    /// Wake methods to execute; local methods run in order and server-capable methods are
-    /// forwarded to the signaling server in the same order.
+    /// Wake methods to execute; local methods run first in order, and server-capable methods
+    /// (plus any `SmartPlugWebhook` whose local attempt failed) are forwarded to the signaling
+    /// server in the same order.
     pub methods: Vec<WakeMethod>,
     /// Maximum seconds to wait for `WakeProgressReport` updates from `prismadesk-serverd` /
     /// `LanWakeBuddy`. Defaults to 6 when omitted from JSON and is clamped to `1..=30` when
@@ -73,18 +83,27 @@ fn default_server_listen_secs() -> u64 {
 /// 2. Fires direct client-side `send_wol_magic_packet` for `WanDirectWol` and an opportunistic
 ///    LAN broadcast for `LanWakeBuddy`.
 /// 3. Executes local `SmartPlugWebhook` requests (HomeAssistant / MQTT HTTP bridge / Generic
-///    JSON POST) when configured on the client LAN.
+///    JSON POST) when configured on the client LAN, delegating only locally-failed webhooks to
+///    an online LAN wake-buddy through the signaling server.
 pub struct WakeClient;
 
 impl WakeClient {
     /// Executes a wake plan and returns every progress event it emitted.
     ///
     /// Local methods (`WanDirectWol`, `LanWakeBuddy`, `SmartPlugWebhook`) run first, one by one,
-    /// with each failure reported as a `WakeStage::Failed` event without stopping later methods.
-    /// When `cluster` is `Some` with a non-empty `signaling_endpoint`, the non-local methods are
-    /// then registered and dispatched through the signaling server, and server progress is
-    /// appended until the host service comes online, a failure is reported, or the listen
-    /// deadline expires. `requester_id` is used to build the signaling device id
+    /// with each WoL failure reported as a `WakeStage::Failed` event without stopping later
+    /// methods. A locally successful `SmartPlugWebhook` emits `WakeStage::WebhookTriggered` and is
+    /// never forwarded. A locally failed `SmartPlugWebhook` is queued for delegation only when
+    /// `cluster` is `Some` with a non-empty `signaling_endpoint` AND a non-empty
+    /// `cluster_access_key` (whitespace-only counts as absent); in that case it emits no local
+    /// `Failed` event (the signaling server's report is authoritative: `WebhookTriggered` once an
+    /// online wake-buddy accepts it, otherwise `Failed`). Without a signaling endpoint or without
+    /// a cluster access key the local failure is reported as `WakeStage::Failed` and the webhook
+    /// (including its bearer token) is never sent to the signaling server. The non-local methods
+    /// plus only the locally-failed
+    /// webhooks are then registered and dispatched through the signaling server, and server
+    /// progress is appended until the host service comes online, a failure is reported, or the
+    /// listen deadline expires. `requester_id` is used to build the signaling device id
     /// (`{requester_id}-wake`).
     ///
     /// Every event is also sent to `progress_tx` when provided (best-effort on an unbounded
@@ -104,6 +123,16 @@ impl WakeClient {
             }
             events.push(ev);
         };
+
+        // A smart-plug webhook is attempted locally first; only failures may be delegated to an
+        // online LAN wake-buddy through the signaling server, and only when signaling is
+        // configured with both an endpoint and a non-empty cluster access key so the frame
+        // carrying the bearer token is actually encrypted. Without a key the local failure stays
+        // local and is reported as `WakeStage::Failed`.
+        let can_delegate = cluster.is_some_and(|cfg| {
+            !cfg.signaling_endpoint.trim().is_empty() && has_cluster_access_key(cfg)
+        });
+        let mut delegated_webhooks: Vec<WakeMethod> = Vec::new();
 
         // 1. Local / Direct client-side WoL and SmartPlug Webhook execution
         for method in &plan.methods {
@@ -230,16 +259,24 @@ impl WakeClient {
                                 source: "client_webhook".to_string(),
                             },
                         ),
-                        Err(err) => emit(
-                            &mut events,
-                            WakeProgressEvent {
-                                request_id,
-                                target_device_id: plan.target_device_id.clone(),
-                                stage: WakeStage::Failed,
-                                detail: format!("SmartPlug webhook failed: {err}"),
-                                source: "client_webhook".to_string(),
-                            },
-                        ),
+                        Err(err) => {
+                            if can_delegate {
+                                // Defer to serverd -> LAN wake-buddy; no local Failed event is
+                                // emitted because the signaling report is authoritative.
+                                delegated_webhooks.push(method.clone());
+                            } else {
+                                emit(
+                                    &mut events,
+                                    WakeProgressEvent {
+                                        request_id,
+                                        target_device_id: plan.target_device_id.clone(),
+                                        stage: WakeStage::Failed,
+                                        detail: format!("SmartPlug webhook failed: {err}"),
+                                        source: "client_webhook".to_string(),
+                                    },
+                                );
+                            }
+                        }
                     }
                 }
             }
@@ -252,6 +289,7 @@ impl WakeClient {
                     cfg,
                     requester_id,
                     plan,
+                    &delegated_webhooks,
                     &mut events,
                     progress_tx.as_ref(),
                 )
@@ -283,10 +321,17 @@ impl WakeClient {
     ///
     /// Connects to `cluster.signaling_endpoint` over TCP (3 s connect timeout), generates an
     /// ephemeral X25519 identity, and registers with role `ControllerClient` and device id
-    /// `{requester_id}-wake`. Signaling frames are encrypted when `cluster_access_key` is set.
-    /// The server must answer with `RegisterAck { ok: true }` within 3 s. `SmartPlugWebhook`
-    /// entries are filtered out so bearer tokens never leave the client; if nothing remains, the
-    /// connection is dropped and `Ok(())` is returned after registration. Otherwise a
+    /// `{requester_id}-wake`. Signaling frames are encrypted when `cluster_access_key` is set
+    /// (an empty key is treated as absent). The server must answer with
+    /// `RegisterAck { ok: true }` within 3 s. Smart-plug webhooks are excluded from
+    /// `plan.methods` unless listed in `delegated_webhooks` (their local attempt failed), so
+    /// locally-succeeded webhooks never travel to the server. Delegated entries are accepted only
+    /// when a non-empty cluster access key is configured; without one this function refuses to
+    /// proceed before any frame is written, so bearer tokens are never sent in cleartext. When
+    /// allowed, delegated entries carry their bearer token only over the cluster-key-encrypted
+    /// signaling connection for serverd to forward to an online LAN wake-buddy (never persisted).
+    /// If nothing remains, the connection
+    /// is dropped and `Ok(())` is returned after registration. Otherwise a
     /// `WakeHostRequest` is sent and `WakeProgressReport` messages are appended to `events` (and
     /// forwarded to `progress_tx`) with source `signaling_wake_buddy` until
     /// `WakeStage::HostServiceOnline`, `WakeStage::Failed`, a read error, or the deadline
@@ -300,9 +345,16 @@ impl WakeClient {
         cluster: &ServerClusterConfig,
         requester_id: &str,
         plan: &WakeHostPlan,
+        delegated_webhooks: &[WakeMethod],
         events: &mut Vec<WakeProgressEvent>,
         progress_tx: Option<&mpsc::UnboundedSender<WakeProgressEvent>>,
     ) -> AnyhowResult<()> {
+        // Defense in depth: never let sensitive smart-plug credentials leave the client unless
+        // signaling is protected by a real (non-empty after trimming) cluster access key.
+        if !delegated_webhooks.is_empty() && !has_cluster_access_key(cluster) {
+            bail!("refusing to delegate a smart-plug webhook without a cluster access key");
+        }
+
         let mut stream = timeout(
             Duration::from_secs(3),
             TcpStream::connect(&cluster.signaling_endpoint),
@@ -337,14 +389,11 @@ impl WakeClient {
             other => bail!("unexpected register response: {other:?}"),
         }
 
-        // Filter out local-only SmartPlugWebhook so bearer tokens never leave the client device
-        // and serverd only orchestrates LanWakeBuddy + WanDirectWol.
-        let server_methods: Vec<WakeMethod> = plan
-            .methods
-            .iter()
-            .filter(|m| !matches!(m, WakeMethod::SmartPlugWebhook { .. }))
-            .cloned()
-            .collect();
+        // Strip every SmartPlugWebhook unless its local attempt failed and it was queued for
+        // delegation. Locally-succeeded webhooks never leave the client, and each delegated
+        // webhook is sent once so a smart plug is never toggled twice.
+        let server_methods: Vec<WakeMethod> =
+            server_dispatch_methods(&plan.methods, delegated_webhooks);
         if server_methods.is_empty() {
             return Ok(());
         }
@@ -397,6 +446,41 @@ impl WakeClient {
     }
 }
 
+/// Returns `true` when `cluster` carries a non-empty cluster access key (after trimming).
+///
+/// A `None` or whitespace-only key cannot protect signaling frames, so sensitive
+/// `SmartPlugWebhook` credentials must never be delegated in that case.
+fn has_cluster_access_key(cluster: &ServerClusterConfig) -> bool {
+    cluster
+        .cluster_access_key
+        .as_deref()
+        .is_some_and(|key| !key.trim().is_empty())
+}
+
+/// Builds the method list carried by a `WakeHostRequest`.
+///
+/// All non-webhook methods from `plan_methods` are forwarded in order, followed by the
+/// `SmartPlugWebhook` entries whose local execution failed (`delegated_webhooks`). Webhooks that
+/// succeeded locally are never included, so a smart plug is neither double-toggled nor are
+/// credentials sent to the signaling server for a webhook already handled on the LAN.
+fn server_dispatch_methods(
+    plan_methods: &[WakeMethod],
+    delegated_webhooks: &[WakeMethod],
+) -> Vec<WakeMethod> {
+    let mut methods: Vec<WakeMethod> = plan_methods
+        .iter()
+        .filter(|m| !matches!(m, WakeMethod::SmartPlugWebhook { .. }))
+        .cloned()
+        .collect();
+    methods.extend(
+        delegated_webhooks
+            .iter()
+            .filter(|m| matches!(m, WakeMethod::SmartPlugWebhook { .. }))
+            .cloned(),
+    );
+    methods
+}
+
 /// Minimal parsed HTTP URL for LAN SmartPlug / HomeAssistant / MQTT bridge webhooks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ParsedHttpUrl {
@@ -411,11 +495,14 @@ struct ParsedHttpUrl {
 /// Parses an `http://` webhook URL into a `ParsedHttpUrl`.
 ///
 /// The URL is trimmed and split at the first `/` into authority and path (a missing path becomes
-/// `/`). Only plain `http://` is accepted; a missing port is filled with `80`.
+/// `/`). Only plain `http://` is accepted; a missing port is filled with `80`. Bracketed IPv6
+/// literals must parse as IPv6 and may only be followed by the end of the authority or `:port`;
+/// unbracketed authorities containing more than one colon are rejected.
 ///
 /// # Errors
 ///
-/// Returns an error for `https://` URLs, any other scheme, or an empty authority.
+/// Returns an error for `https://` URLs, any other scheme, an empty authority, malformed or
+/// unbracketed IPv6 hosts (for example `http://[::1]evil/x` or `http://::1`), or an invalid port.
 fn parse_http_url(url: &str) -> AnyhowResult<ParsedHttpUrl> {
     let trimmed = url.trim();
     let rest = if let Some(s) = trimmed.strip_prefix("http://") {
@@ -436,10 +523,45 @@ fn parse_http_url(url: &str) -> AnyhowResult<ParsedHttpUrl> {
         bail!("empty host in webhook URL");
     }
 
-    let connect_target = if authority.contains(':') {
-        authority.to_string()
+    // Validate the authority strictly. Bracketed IPv6 literals must parse as IPv6 and may only
+    // be followed by the end of the authority or `:port`; unbracketed authorities with more than
+    // one colon (for example `http://::1`) are rejected instead of mis-parsed as host:port.
+    let connect_target = if let Some(stripped) = authority.strip_prefix('[') {
+        let end = stripped
+            .find(']')
+            .ok_or_else(|| anyhow!("unterminated IPv6 literal in webhook URL"))?;
+        let host = &stripped[..end];
+        if host.parse::<std::net::Ipv6Addr>().is_err() {
+            bail!("invalid IPv6 host in webhook URL: {authority}");
+        }
+        let remainder = &stripped[end + 1..];
+        let port = if remainder.is_empty() {
+            80
+        } else if let Some(port) = remainder.strip_prefix(':') {
+            port.parse::<u16>()
+                .map_err(|_| anyhow!("invalid port in webhook URL: {authority}"))?
+        } else {
+            bail!("invalid authority after IPv6 literal in webhook URL: {authority}");
+        };
+        format!("[{host}]:{port}")
     } else {
-        format!("{authority}:80")
+        if authority.contains('[') || authority.contains(']') {
+            bail!("invalid host brackets in webhook URL: {authority}");
+        }
+        let colon_count = authority.matches(':').count();
+        if colon_count > 1 {
+            bail!("IPv6 webhook host must be wrapped in brackets: {authority}");
+        }
+        if let Some((host, port)) = authority.split_once(':') {
+            if host.is_empty() {
+                bail!("empty host in webhook URL");
+            }
+            port.parse::<u16>()
+                .map_err(|_| anyhow!("invalid port in webhook URL: {authority}"))?;
+            authority.to_string()
+        } else {
+            format!("{authority}:80")
+        }
     };
 
     Ok(ParsedHttpUrl {
@@ -549,17 +671,15 @@ pub async fn execute_smart_plug_webhook(
 
 /// Builds the provider-specific JSON body for a webhook request.
 ///
-/// `HomeAssistantRest` sends `{"entity_id": ..., "state": state}`; `MqttBrokerHttpBridge` sends
+/// `HomeAssistantRest` sends `{"entity_id": ...}` (the `/api/services/switch/turn_on|turn_off`
+/// endpoint rejects the extra `state` field with HTTP 400); `MqttBrokerHttpBridge` sends
 /// `{"topic": ..., "payload": state.to_uppercase()}`; `GenericJsonPost` sends
 /// `{"target": ..., "power": state}`.
 fn build_webhook_payload(provider: WebhookProvider, entity_or_topic: &str, state: &str) -> String {
     match provider {
         WebhookProvider::HomeAssistantRest => {
-            serde_json::json!({
-                "entity_id": entity_or_topic,
-                "state": state
-            })
-            .to_string()
+            let _ = state;
+            serde_json::json!({"entity_id": entity_or_topic}).to_string()
         }
         WebhookProvider::MqttBrokerHttpBridge => {
             serde_json::json!({
@@ -574,6 +694,502 @@ fn build_webhook_payload(provider: WebhookProvider, entity_or_topic: &str, state
                 "power": state
             })
             .to_string()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn home_assistant_payload_omits_invalid_state_field() {
+        let body = build_webhook_payload(
+            WebhookProvider::HomeAssistantRest,
+            "switch.prismadesk_pc",
+            "on",
+        );
+        assert_eq!(body, r#"{"entity_id":"switch.prismadesk_pc"}"#);
+        assert!(!body.contains("\"state\""));
+    }
+
+    #[test]
+    fn mqtt_bridge_and_generic_payloads_unchanged() {
+        let mqtt: serde_json::Value = serde_json::from_str(&build_webhook_payload(
+            WebhookProvider::MqttBrokerHttpBridge,
+            "home/pc/power",
+            "off",
+        ))
+        .expect("mqtt json");
+        assert_eq!(mqtt["topic"], "home/pc/power");
+        assert_eq!(mqtt["payload"], "OFF");
+
+        let generic: serde_json::Value = serde_json::from_str(&build_webhook_payload(
+            WebhookProvider::GenericJsonPost,
+            "plug-1",
+            "on",
+        ))
+        .expect("generic json");
+        assert_eq!(generic["target"], "plug-1");
+        assert_eq!(generic["power"], "on");
+    }
+
+    #[test]
+    fn server_dispatch_methods_strips_local_success_and_keeps_delegated_webhooks() {
+        let webhook = WakeMethod::SmartPlugWebhook {
+            provider: WebhookProvider::HomeAssistantRest,
+            endpoint_url: "http://ha.local:8123".to_string(),
+            bearer_token: Some("secret-token".to_string()),
+            entity_or_topic: "switch.pc".to_string(),
+            power_cycle_if_needed: true,
+        };
+        let plan_methods = vec![
+            WakeMethod::WanDirectWol {
+                ddns_host: "ddns.example.com".to_string(),
+                port: 9,
+                target_mac: [0xAA; 6],
+            },
+            webhook.clone(),
+        ];
+
+        // Local success (nothing delegated): the webhook and its bearer token never leave the
+        // client; only the non-webhook methods are forwarded.
+        let stripped = server_dispatch_methods(&plan_methods, &[]);
+        assert_eq!(stripped.len(), 1);
+        assert!(matches!(stripped[0], WakeMethod::WanDirectWol { .. }));
+        assert!(
+            !stripped
+                .iter()
+                .any(|m| matches!(m, WakeMethod::SmartPlugWebhook { .. }))
+        );
+
+        // Local failure: the failed webhook is appended after the other methods unchanged.
+        let forwarded = server_dispatch_methods(&plan_methods, std::slice::from_ref(&webhook));
+        assert_eq!(forwarded.len(), 2);
+        assert!(matches!(forwarded[0], WakeMethod::WanDirectWol { .. }));
+        assert_eq!(forwarded[1], webhook);
+    }
+
+    #[tokio::test]
+    async fn failed_local_webhook_is_delegated_through_signaling() {
+        use tokio::net::TcpListener;
+
+        const CLUSTER_KEY: &str = "wake-test-cluster-key";
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let signaling_addr = listener.local_addr().unwrap();
+        let (methods_tx, mut methods_rx) = mpsc::channel(1);
+
+        let server = tokio::spawn(async move {
+            let (mut stream, peer_addr) = listener.accept().await.unwrap();
+            let key = Some(CLUSTER_KEY);
+            match read_maybe_encrypted_signaling_frame(&mut stream, key)
+                .await
+                .unwrap()
+            {
+                SignalingMessage::Register { role, .. } => {
+                    assert_eq!(role, DeviceRole::ControllerClient)
+                }
+                other => panic!("expected Register, got {other:?}"),
+            }
+            write_signaling_frame_auto(
+                &mut stream,
+                &SignalingMessage::RegisterAck {
+                    ok: true,
+                    observed_ip: peer_addr,
+                    message: "registered".to_string(),
+                },
+                key,
+            )
+            .await
+            .unwrap();
+            match read_maybe_encrypted_signaling_frame(&mut stream, key)
+                .await
+                .unwrap()
+            {
+                SignalingMessage::WakeHostRequest {
+                    requester_id,
+                    target_device_id,
+                    methods,
+                } => {
+                    assert_eq!(requester_id, "requester-wake");
+                    assert_eq!(target_device_id, "host-rtx5070ti");
+                    let _ = methods_tx.send(methods).await;
+                    write_signaling_frame_auto(
+                        &mut stream,
+                        &SignalingMessage::WakeProgressReport {
+                            request_id: 1,
+                            target_device_id: "host-rtx5070ti".to_string(),
+                            stage: WakeStage::HostServiceOnline,
+                            detail: "host registered".to_string(),
+                        },
+                        key,
+                    )
+                    .await
+                    .unwrap();
+                }
+                other => panic!("expected WakeHostRequest, got {other:?}"),
+            }
+            // Wait for the client to close the connection after HostServiceOnline.
+            let _ = read_maybe_encrypted_signaling_frame(&mut stream, key).await;
+        });
+
+        // Reserve a loopback port, then drop the listener so the local webhook attempt fails
+        // immediately with connection refused instead of waiting for a timeout.
+        let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = closed_listener.local_addr().unwrap();
+        drop(closed_listener);
+
+        let cluster = ServerClusterConfig {
+            signaling_endpoint: signaling_addr.to_string(),
+            stun_primary: "127.0.0.1:21117".to_string(),
+            stun_secondary: "127.0.0.1:21118".to_string(),
+            relay_nodes: vec![],
+            cluster_access_key: Some(CLUSTER_KEY.to_string()),
+        };
+        let plan = WakeHostPlan {
+            target_device_id: "host-rtx5070ti".to_string(),
+            methods: vec![WakeMethod::SmartPlugWebhook {
+                provider: WebhookProvider::GenericJsonPost,
+                endpoint_url: format!("http://{closed_addr}/plug"),
+                bearer_token: Some("ha-secret-token".to_string()),
+                entity_or_topic: "plug-1".to_string(),
+                power_cycle_if_needed: false,
+            }],
+            server_listen_secs: 1,
+        };
+
+        let events = WakeClient::execute_wake_plan(Some(&cluster), "requester", &plan, None).await;
+        let methods = tokio::time::timeout(Duration::from_secs(5), methods_rx.recv())
+            .await
+            .expect("WakeHostRequest within timeout")
+            .expect("methods");
+        assert_eq!(
+            methods, plan.methods,
+            "failed local webhook must be delegated unchanged"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|e| e.source == "client_webhook" && e.stage == WakeStage::Failed),
+            "delegated webhook must not pre-report a terminal local failure: {events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| e.source == "signaling_wake_buddy"
+                    && e.stage == WakeStage::HostServiceOnline),
+            "expected server progress event, got {events:?}"
+        );
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("mock signaling server finished")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn locally_succeeded_webhook_is_not_sent_to_signaling_server() {
+        use tokio::net::{TcpListener, UdpSocket};
+
+        const CLUSTER_KEY: &str = "wake-test-cluster-key";
+        // Loopback UDP listener so the opportunistic LAN WoL send succeeds without a network.
+        let wol_listener = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let wol_port = wol_listener.local_addr().unwrap().port();
+
+        // Local mock webhook endpoint that answers 200 OK.
+        let webhook_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let webhook_addr = webhook_listener.local_addr().unwrap();
+        let webhook_task = tokio::spawn(async move {
+            let (mut sock, _) = webhook_listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await.unwrap();
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK")
+                .await;
+        });
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let signaling_addr = listener.local_addr().unwrap();
+        let (methods_tx, mut methods_rx) = mpsc::channel(1);
+        let server = tokio::spawn(async move {
+            let (mut stream, peer_addr) = listener.accept().await.unwrap();
+            let key = Some(CLUSTER_KEY);
+            let reg = read_maybe_encrypted_signaling_frame(&mut stream, key)
+                .await
+                .unwrap();
+            assert!(matches!(reg, SignalingMessage::Register { .. }));
+            write_signaling_frame_auto(
+                &mut stream,
+                &SignalingMessage::RegisterAck {
+                    ok: true,
+                    observed_ip: peer_addr,
+                    message: "registered".to_string(),
+                },
+                key,
+            )
+            .await
+            .unwrap();
+            let methods = match read_maybe_encrypted_signaling_frame(&mut stream, key)
+                .await
+                .unwrap()
+            {
+                SignalingMessage::WakeHostRequest { methods, .. } => methods,
+                other => panic!("expected WakeHostRequest, got {other:?}"),
+            };
+            let _ = methods_tx.send(methods).await;
+            write_signaling_frame_auto(
+                &mut stream,
+                &SignalingMessage::WakeProgressReport {
+                    request_id: 1,
+                    target_device_id: "host-rtx5070ti".to_string(),
+                    stage: WakeStage::HostServiceOnline,
+                    detail: "host registered".to_string(),
+                },
+                key,
+            )
+            .await
+            .unwrap();
+            let _ = read_maybe_encrypted_signaling_frame(&mut stream, key).await;
+        });
+
+        let cluster = ServerClusterConfig {
+            signaling_endpoint: signaling_addr.to_string(),
+            stun_primary: "127.0.0.1:21117".to_string(),
+            stun_secondary: "127.0.0.1:21118".to_string(),
+            relay_nodes: vec![],
+            cluster_access_key: Some(CLUSTER_KEY.to_string()),
+        };
+        let plan = WakeHostPlan {
+            target_device_id: "host-rtx5070ti".to_string(),
+            methods: vec![
+                WakeMethod::LanWakeBuddy {
+                    buddy_device_id: "openwrt-buddy".to_string(),
+                    target_mac: [0xAA, 0xBB, 0xCC, 0x11, 0x22, 0x33],
+                    broadcast_ip: "127.0.0.1".to_string(),
+                    wol_port,
+                },
+                WakeMethod::SmartPlugWebhook {
+                    provider: WebhookProvider::HomeAssistantRest,
+                    endpoint_url: format!("http://{webhook_addr}"),
+                    bearer_token: Some("local-only-token".to_string()),
+                    entity_or_topic: "switch.pc".to_string(),
+                    power_cycle_if_needed: false,
+                },
+            ],
+            server_listen_secs: 1,
+        };
+
+        let events = WakeClient::execute_wake_plan(Some(&cluster), "requester", &plan, None).await;
+        let methods = tokio::time::timeout(Duration::from_secs(5), methods_rx.recv())
+            .await
+            .expect("WakeHostRequest within timeout")
+            .expect("methods");
+        assert_eq!(
+            methods.len(),
+            1,
+            "only the non-webhook method is forwarded: {methods:?}"
+        );
+        assert!(matches!(methods[0], WakeMethod::LanWakeBuddy { .. }));
+        assert!(
+            !methods
+                .iter()
+                .any(|m| matches!(m, WakeMethod::SmartPlugWebhook { .. })),
+            "locally succeeded webhook must not be forwarded: {methods:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| e.source == "client_webhook" && e.stage == WakeStage::WebhookTriggered),
+            "expected local WebhookTriggered event, got {events:?}"
+        );
+
+        webhook_task.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("mock signaling server finished")
+            .unwrap();
+    }
+
+    #[test]
+    fn parse_http_url_rejects_malformed_ipv6_and_keeps_bracketed_literals() {
+        for bad in [
+            "http://[::1]evil/x",
+            "http://[::1]:8080evil/x",
+            "http://[::1]x",
+            "http://::1",
+            "http://::1/x",
+            "http://2001:db8::1/x",
+            "http://[::1",
+            "http://[]:8080",
+            "http://[not-ipv6]:80/",
+            "http://[::1]:/x",
+            "http://[::1]:99999/x",
+            "http://:8080/x",
+        ] {
+            assert!(parse_http_url(bad).is_err(), "{bad} must be rejected");
+        }
+
+        let parsed = parse_http_url("http://[::1]:8080/hook?x=1").expect("parse");
+        assert_eq!(parsed.host_header, "[::1]:8080");
+        assert_eq!(parsed.connect_target, "[::1]:8080");
+        assert_eq!(parsed.path, "/hook?x=1");
+
+        let parsed = parse_http_url("http://[2001:db8::1]/hook").expect("parse");
+        assert_eq!(parsed.host_header, "[2001:db8::1]");
+        assert_eq!(parsed.connect_target, "[2001:db8::1]:80");
+
+        let parsed = parse_http_url("http://192.168.1.10:8123/api").expect("parse");
+        assert_eq!(parsed.host_header, "192.168.1.10:8123");
+        assert_eq!(parsed.connect_target, "192.168.1.10:8123");
+
+        let parsed = parse_http_url("http://ha.local/").expect("parse");
+        assert_eq!(parsed.host_header, "ha.local");
+        assert_eq!(parsed.connect_target, "ha.local:80");
+    }
+
+    #[test]
+    fn generic_json_post_uses_target_power_payload() {
+        for state in ["on", "off"] {
+            let body = build_webhook_payload(WebhookProvider::GenericJsonPost, "plug-1", state);
+            let value: serde_json::Value = serde_json::from_str(&body).expect("generic json");
+            assert_eq!(value["target"], "plug-1");
+            assert_eq!(value["power"], state);
+            assert!(
+                value.get("entity_id").is_none(),
+                "legacy field leaked: {body}"
+            );
+            assert!(value.get("action").is_none(), "legacy field leaked: {body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_local_webhook_without_cluster_key_stays_local_and_is_not_sent() {
+        use tokio::net::{TcpListener, UdpSocket};
+
+        for (label, cluster_key) in [("none", None), ("blank", Some("   ".to_string()))] {
+            let wol_listener = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let wol_port = wol_listener.local_addr().unwrap().port();
+
+            // Reserve a loopback port, then drop the listener so the local webhook attempt fails
+            // immediately with connection refused.
+            let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let closed_addr = closed_listener.local_addr().unwrap();
+            drop(closed_listener);
+
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let signaling_addr = listener.local_addr().unwrap();
+            let (methods_tx, mut methods_rx) = mpsc::channel(1);
+            let server_key = cluster_key.clone();
+            let server = tokio::spawn(async move {
+                let (mut stream, peer_addr) = listener.accept().await.unwrap();
+                match read_maybe_encrypted_signaling_frame(&mut stream, server_key.as_deref())
+                    .await
+                    .unwrap()
+                {
+                    SignalingMessage::Register { .. } => {}
+                    other => panic!("expected Register, got {other:?}"),
+                }
+                write_signaling_frame_auto(
+                    &mut stream,
+                    &SignalingMessage::RegisterAck {
+                        ok: true,
+                        observed_ip: peer_addr,
+                        message: "registered".to_string(),
+                    },
+                    server_key.as_deref(),
+                )
+                .await
+                .unwrap();
+                match read_maybe_encrypted_signaling_frame(&mut stream, server_key.as_deref())
+                    .await
+                    .unwrap()
+                {
+                    SignalingMessage::WakeHostRequest { methods, .. } => {
+                        let _ = methods_tx.send(methods).await;
+                        write_signaling_frame_auto(
+                            &mut stream,
+                            &SignalingMessage::WakeProgressReport {
+                                request_id: 1,
+                                target_device_id: "host-rtx5070ti".to_string(),
+                                stage: WakeStage::HostServiceOnline,
+                                detail: "host registered".to_string(),
+                            },
+                            server_key.as_deref(),
+                        )
+                        .await
+                        .unwrap();
+                    }
+                    other => panic!("expected WakeHostRequest, got {other:?}"),
+                }
+                let _ =
+                    read_maybe_encrypted_signaling_frame(&mut stream, server_key.as_deref()).await;
+            });
+
+            let cluster = ServerClusterConfig {
+                signaling_endpoint: signaling_addr.to_string(),
+                stun_primary: "127.0.0.1:21117".to_string(),
+                stun_secondary: "127.0.0.1:21118".to_string(),
+                relay_nodes: vec![],
+                cluster_access_key: cluster_key,
+            };
+            let plan = WakeHostPlan {
+                target_device_id: "host-rtx5070ti".to_string(),
+                methods: vec![
+                    WakeMethod::LanWakeBuddy {
+                        buddy_device_id: "openwrt-buddy".to_string(),
+                        target_mac: [0xAA, 0xBB, 0xCC, 0x11, 0x22, 0x33],
+                        broadcast_ip: "127.0.0.1".to_string(),
+                        wol_port,
+                    },
+                    WakeMethod::SmartPlugWebhook {
+                        provider: WebhookProvider::GenericJsonPost,
+                        endpoint_url: format!("http://{closed_addr}/plug"),
+                        bearer_token: Some("secret-must-not-leak".to_string()),
+                        entity_or_topic: "plug-1".to_string(),
+                        power_cycle_if_needed: false,
+                    },
+                ],
+                server_listen_secs: 1,
+            };
+
+            let events =
+                WakeClient::execute_wake_plan(Some(&cluster), "requester", &plan, None).await;
+            let methods = tokio::time::timeout(Duration::from_secs(5), methods_rx.recv())
+                .await
+                .expect("WakeHostRequest within timeout")
+                .expect("methods");
+            assert_eq!(
+                methods.len(),
+                1,
+                "[{label}] only LanWakeBuddy may be forwarded: {methods:?}"
+            );
+            assert!(matches!(methods[0], WakeMethod::LanWakeBuddy { .. }));
+            assert!(
+                !methods
+                    .iter()
+                    .any(|m| matches!(m, WakeMethod::SmartPlugWebhook { .. })),
+                "[{label}] failed webhook without a cluster key must never be delegated: {methods:?}"
+            );
+            assert!(
+                events
+                    .iter()
+                    .any(|e| e.source == "client_webhook" && e.stage == WakeStage::Failed),
+                "[{label}] expected local client_webhook Failed event, got {events:?}"
+            );
+            assert!(
+                !events.iter().any(|e| e.source == "client_webhook"
+                    && e.stage == WakeStage::WebhookTriggered),
+                "[{label}] webhook must not be reported triggered: {events:?}"
+            );
+            assert!(
+                events.iter().any(|e| e.source == "signaling_wake_buddy"
+                    && e.stage == WakeStage::HostServiceOnline),
+                "[{label}] expected server progress event, got {events:?}"
+            );
+            tokio::time::timeout(Duration::from_secs(5), server)
+                .await
+                .expect("mock signaling server finished")
+                .unwrap();
+            drop(wol_listener);
         }
     }
 }

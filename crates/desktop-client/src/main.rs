@@ -20,6 +20,8 @@
 // The macOS backend is one FFI layer whose unsafe functions call other unsafe functions
 // throughout; each of them documents its own preconditions.
 #![allow(unsafe_op_in_unsafe_fn)]
+// Release builds are GUI executables: hide the console window on Explorer launches.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 /// Annex-B / AVCC NAL unit conversions shared by the decoders and the macOS encoder.
 mod annexb;
@@ -202,6 +204,26 @@ impl Args {
     }
 }
 
+/// Attaches to the launching terminal's console in release (`windows` subsystem) builds.
+///
+/// Launching from Explorer has no parent console, so failure is expected and ignored; running
+/// `--smoke-*`, `--service` or `--help` from a terminal keeps stdout/stderr visible.
+#[cfg(windows)]
+fn attach_parent_console() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn AttachConsole(process_id: u32) -> i32;
+    }
+    // SAFETY: best-effort Win32 call with no pointers; `ATTACH_PARENT_PROCESS` is 0xFFFFFFFF.
+    unsafe {
+        let _ = AttachConsole(0xFFFF_FFFF);
+    }
+}
+
+/// No-op on non-Windows targets (subsystem attribute only affects Windows GUI builds).
+#[cfg(not(windows))]
+fn attach_parent_console() {}
+
 /// Runs the desktop client.
 ///
 /// Initializes logging (`RUST_LOG`, defaulting to `info`), parses the CLI, loads and updates
@@ -215,6 +237,7 @@ impl Args {
 /// `eframe::run_native` fails. Missing or unreadable configuration is handled by falling back to
 /// defaults rather than failing.
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    attach_parent_console();
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),

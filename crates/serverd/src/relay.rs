@@ -20,8 +20,13 @@
 //!
 //! * A ticket ([`prismadesk_proto::RelayAllocation`]) carries a random 16-byte auth token;
 //!   `BindSession` must present the matching token or the bind is rejected.
-//! * Each allocation has two peer slots. Rebinding the same peer source is idempotent, a third
-//!   distinct peer gets [`RelayError::SessionFull`], and UDP and TCP peers may be paired freely.
+//! * Each allocation has two peer slots, each owned by a logical client `device_id`. Rebinding
+//!   the same `device_id` — from a new UDP source after NAT rebinding, or across the UDP/TCP-443
+//!   fallback — updates that slot's peer source in place instead of consuming the other slot, so
+//!   one client can never pair with itself or exhaust the session. A third distinct `device_id`
+//!   gets [`RelayError::SessionFull`], and UDP and TCP peers may be paired freely.
+//! * Forwarding resolves the opposite slot from the sender's current source, so after a peer
+//!   updates its address the counterpart immediately forwards to the newest source.
 //! * Forwarding refreshes the allocation TTL, and expired allocations are removed lazily on
 //!   bind/forward plus periodically by [`crate::relay::run_reaper`].
 //! * TCP peers get a bounded outbound queue so a slow TCP link cannot stall the shared UDP loop;
@@ -41,10 +46,11 @@ use bytes::{Bytes, BytesMut};
 use dashmap::DashMap;
 use parking_lot::RwLock;
 use rand::RngExt;
-use socket2::{Domain, Protocol, Socket, Type};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use socket2::{Domain, Protocol, SockRef, Socket, TcpKeepalive, Type};
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::tcp::OwnedReadHalf;
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{debug, info, warn};
 
 use prismadesk_proto::{
@@ -67,6 +73,23 @@ const TCP_FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(10);
 ///
 /// A peer that stays silent for this long is considered dead and disconnected.
 const TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Maximum time one outbound write/flush may block before the writer task gives up and closes
+/// the connection. Bounds cleanup when a half-open TCP peer stops reading and its socket buffer
+/// stays full.
+const TCP_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long connection cleanup waits for the writer task to finish before aborting it.
+const TCP_WRITER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Idle time before the kernel starts TCP keepalive probes on a relay socket.
+const TCP_KEEPALIVE_TIME: Duration = Duration::from_secs(30);
+
+/// Interval between TCP keepalive probes on a relay socket.
+const TCP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Failed TCP keepalive probes tolerated before the kernel drops a relay socket.
+const TCP_KEEPALIVE_RETRIES: u32 = 3;
 
 /// Outbound queue depth for a TCP relay peer (datagrams, ~2.7 MB at 1360-byte MTU).
 const TCP_PEER_QUEUE: usize = 2048;
@@ -165,17 +188,27 @@ pub struct BindOutcome {
     pub slot: usize,
 }
 
+/// A bound peer slot: the logical `device_id` that owns the slot plus its latest transport source.
+#[derive(Clone)]
+struct BoundPeer {
+    device_id: String,
+    peer: RelayPeer,
+}
+
 /// One relay allocation: a `session_id` + `auth_token` pair with up to two bound peers.
 ///
-/// Slot access is serialized by a `parking_lot::RwLock`; forwarding counters are relaxed
-/// atomics because they are diagnostics/billing hints rather than linearizable state.
+/// Slots are keyed by the logical `device_id` presented in `BindSession`; the stored
+/// [`RelayPeer`] holds the latest UDP source or TCP connection for that device. Slot access is
+/// serialized by a `parking_lot::RwLock`; forwarding counters are relaxed atomics because they
+/// are diagnostics/billing hints rather than linearizable state.
 pub struct RelaySession {
     /// Session identifier shared with peers via the signaling ticket.
     pub session_id: u64,
     // Secret ticket token; compared in constant time by `matches_token`.
     auth_token: [u8; 16],
-    // Two peer slots; slot 0 is A and slot 1 is B. A slot is freed on TCP disconnect.
-    peers: RwLock<[Option<RelayPeer>; 2]>,
+    // Two peer slots; slot 0 is A and slot 1 is B. Each slot is owned by one device_id, and a
+    // slot is freed on TCP disconnect (or lazily when the allocation expires).
+    peers: RwLock<[Option<BoundPeer>; 2]>,
     /// Instant the allocation was created.
     pub created_at: Instant,
     // Refreshable expiry deadline, updated on bind and on every forwarded datagram.
@@ -226,23 +259,36 @@ impl RelaySession {
         *self.expires_at.write() = Instant::now() + ttl;
     }
 
-    /// Binds `peer` into the first free slot. Re-binding an already bound peer is idempotent.
+    /// Binds `peer` under logical client `device_id`.
     ///
-    /// Peers are matched by [`RelayPeer::source`]. Re-binding an existing source returns its
-    /// current slot and reports whether the other slot is occupied. If both slots hold other
-    /// sources, returns [`RelayError::SessionFull`].
+    /// A `device_id` already bound to this session keeps its slot: the slot's peer/source is
+    /// updated in place (NAT port drift, or switching between UDP and the TCP fallback), so the
+    /// same client never consumes both slots or forwards to itself. A new `device_id` takes the
+    /// first free slot; a third distinct `device_id` gets [`RelayError::SessionFull`].
+    ///
+    /// Re-binding the same `device_id` updates the source seen by [`RelaySession::other_peer`],
+    /// so datagrams sent by the counterpart go to the newest address.
     ///
     /// # Errors
     ///
-    /// Returns [`RelayError::SessionFull`] when no free slot exists for a new source.
-    pub fn bind(&self, peer: RelayPeer) -> Result<BindOutcome, RelayError> {
-        let source = peer.source();
+    /// Returns [`RelayError::Protocol`] when `device_id` is empty and
+    /// [`RelayError::SessionFull`] when both slots are owned by other devices.
+    pub fn bind(&self, device_id: &str, peer: RelayPeer) -> Result<BindOutcome, RelayError> {
+        if device_id.is_empty() {
+            return Err(RelayError::Protocol(
+                "relay BindSession requires a non-empty device_id".to_string(),
+            ));
+        }
         let mut slots = self.peers.write();
 
         if let Some(idx) = slots
             .iter()
-            .position(|slot| slot.as_ref().is_some_and(|p| p.source() == source))
+            .position(|slot| slot.as_ref().is_some_and(|b| b.device_id == device_id))
         {
+            // Same logical client: keep the slot and refresh its current transport source.
+            if let Some(bound) = slots[idx].as_mut() {
+                bound.peer = peer;
+            }
             let peer_bound = slots[1 - idx].is_some();
             return Ok(BindOutcome {
                 peer_bound,
@@ -254,19 +300,30 @@ impl RelaySession {
             Some(idx) => idx,
             None => return Err(RelayError::SessionFull(self.session_id)),
         };
-        slots[idx] = Some(peer);
+        slots[idx] = Some(BoundPeer {
+            device_id: device_id.to_string(),
+            peer,
+        });
         let peer_bound = slots[1 - idx].is_some();
-        Ok(BindOutcome { peer_bound, slot: idx })
+        Ok(BindOutcome {
+            peer_bound,
+            slot: idx,
+        })
     }
 
-    /// Removes the slot occupied by `source` (used when a TCP connection drops).
+    /// Removes the slot currently holding `source` (used when a TCP connection drops).
     ///
     /// Unlike `bind`, a matching source is cleared rather than kept idempotently; unknown
-    /// sources are ignored.
+    /// sources are ignored. Because the slot stores the device's *latest* source, a stale TCP
+    /// connection that was already superseded by a UDP rebind or a newer TCP connection cannot
+    /// clear the newer binding.
     pub fn unbind(&self, source: &RelaySource) {
         let mut slots = self.peers.write();
         for slot in slots.iter_mut() {
-            if slot.as_ref().is_some_and(|p| p.source() == *source) {
+            if slot
+                .as_ref()
+                .is_some_and(|bound| bound.peer.source() == *source)
+            {
                 *slot = None;
             }
         }
@@ -278,10 +335,11 @@ impl RelaySession {
     /// bound (the opposite slot is empty).
     pub fn other_peer(&self, source: &RelaySource) -> Option<RelayPeer> {
         let slots = self.peers.read();
-        let my_slot = slots
-            .iter()
-            .position(|slot| slot.as_ref().is_some_and(|p| p.source() == *source))?;
-        slots[1 - my_slot].clone()
+        let my_slot = slots.iter().position(|slot| {
+            slot.as_ref()
+                .is_some_and(|bound| bound.peer.source() == *source)
+        })?;
+        slots[1 - my_slot].as_ref().map(|bound| bound.peer.clone())
     }
 
     /// `true` when both slots are occupied.
@@ -323,6 +381,10 @@ pub struct RelayManager {
     ttl: Duration,
     // Monotonic TCP connection identifier source, starting at 1.
     next_conn_id: AtomicU64,
+    // Cumulative counters across every allocation ever served by this manager. Kept on the
+    // manager (not only on allocations) so totals never regress when an allocation is reaped.
+    total_packets_forwarded: AtomicU64,
+    total_bytes_forwarded: AtomicU64,
 }
 
 impl RelayManager {
@@ -343,6 +405,8 @@ impl RelayManager {
             tcp_public_addr,
             ttl,
             next_conn_id: AtomicU64::new(1),
+            total_packets_forwarded: AtomicU64::new(0),
+            total_bytes_forwarded: AtomicU64::new(0),
         }
     }
 
@@ -378,16 +442,17 @@ impl RelayManager {
         self.sessions.get(&session_id).map(|s| Arc::clone(&s))
     }
 
-    /// Aggregate `(packets, bytes)` forwarded across every allocation currently stored.
+    /// Cumulative aggregate `(packets, bytes)` forwarded across every allocation this manager
+    /// has served.
     ///
-    /// Sums relaxed counters, so the result is a best-effort snapshot and decreases once
-    /// expired allocations are reaped.
+    /// Counters live on the manager and only ever increase, so totals do not regress when an
+    /// allocation expires and is reaped. Read with relaxed ordering, so the value is a
+    /// best-effort snapshot.
     pub fn total_forwarded(&self) -> (u64, u64) {
-        self.sessions
-            .iter()
-            .fold((0u64, 0u64), |(p, b), entry| {
-                (p + entry.value().packets(), b + entry.value().bytes())
-            })
+        (
+            self.total_packets_forwarded.load(Ordering::Relaxed),
+            self.total_bytes_forwarded.load(Ordering::Relaxed),
+        )
     }
 
     /// Ids of every currently stored allocation, sorted ascending.
@@ -430,40 +495,50 @@ impl RelayManager {
         self.next_conn_id.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// Validates the ticket and binds a UDP peer for `session_id`.
+    /// Validates the ticket and binds a UDP peer for `session_id` under `device_id`.
     ///
-    /// The peer source is the observed UDP source address `addr`.
+    /// The peer source is the observed UDP source address `addr`. Rebinding the same
+    /// `device_id` from a new address (NAT port drift) updates its slot instead of occupying a
+    /// second one.
     ///
     /// # Errors
     ///
-    /// Returns an error when the session is unknown, expired, the token is invalid, or both
-    /// slots are already taken by other peers.
+    /// Returns an error when the session is unknown, expired, the token is invalid, `device_id`
+    /// is empty, or both slots are already taken by other devices.
     pub fn bind_udp(
         &self,
         session_id: u64,
         auth_token: &[u8; 16],
+        device_id: &str,
         addr: SocketAddr,
     ) -> Result<BindOutcome, RelayError> {
-        self.bind_peer(session_id, auth_token, RelayPeer::Udp(addr))
+        self.bind_peer(session_id, auth_token, device_id, RelayPeer::Udp(addr))
     }
 
-    /// Validates the ticket and binds a TCP fallback peer for `session_id`.
+    /// Validates the ticket and binds a TCP fallback peer for `session_id` under `device_id`.
     ///
     /// The peer source is `RelaySource::Tcp(conn_id)` and forwarded datagrams are queued to
-    /// `tx`.
+    /// `tx`. Rebinding the same `device_id` over UDP or a newer TCP connection updates its
+    /// existing slot in place.
     ///
     /// # Errors
     ///
-    /// Returns an error when the session is unknown, expired, the token is invalid, or both
-    /// slots are already taken by other peers.
+    /// Returns an error when the session is unknown, expired, the token is invalid, `device_id`
+    /// is empty, or both slots are already taken by other devices.
     pub fn bind_tcp(
         &self,
         session_id: u64,
         auth_token: &[u8; 16],
+        device_id: &str,
         conn_id: u64,
         tx: mpsc::Sender<RelayOutbound>,
     ) -> Result<BindOutcome, RelayError> {
-        self.bind_peer(session_id, auth_token, RelayPeer::Tcp { conn_id, tx })
+        self.bind_peer(
+            session_id,
+            auth_token,
+            device_id,
+            RelayPeer::Tcp { conn_id, tx },
+        )
     }
 
     /// Shared bind path: checks expiry and token, then binds the peer and refreshes the TTL.
@@ -473,6 +548,7 @@ impl RelayManager {
         &self,
         session_id: u64,
         auth_token: &[u8; 16],
+        device_id: &str,
         peer: RelayPeer,
     ) -> Result<BindOutcome, RelayError> {
         let session = self
@@ -489,7 +565,7 @@ impl RelayManager {
             return Err(RelayError::InvalidToken(session_id));
         }
 
-        let outcome = session.bind(peer)?;
+        let outcome = session.bind(device_id, peer)?;
         session.touch(self.ttl);
         Ok(outcome)
     }
@@ -556,6 +632,9 @@ impl RelayManager {
         session
             .bytes_forwarded
             .fetch_add(datagram.len() as u64, Ordering::Relaxed);
+        self.total_packets_forwarded.fetch_add(1, Ordering::Relaxed);
+        self.total_bytes_forwarded
+            .fetch_add(datagram.len() as u64, Ordering::Relaxed);
         session.touch(self.ttl);
         Ok(())
     }
@@ -582,7 +661,7 @@ impl RelayManager {
                 session_id,
                 device_id,
                 auth_token,
-            } => match self.bind_udp(session_id, &auth_token, src) {
+            } => match self.bind_udp(session_id, &auth_token, &device_id, src) {
                 Ok(outcome) => {
                     debug!(
                         session_id,
@@ -809,8 +888,15 @@ pub async fn run_tcp_relay(
                 match accepted {
                     Ok((stream, peer_addr)) => {
                         let manager = Arc::clone(&manager);
+                        let connection_shutdown = shutdown.clone();
                         tokio::spawn(async move {
-                            handle_tcp_connection(stream, peer_addr, manager).await;
+                            handle_tcp_connection(
+                                stream,
+                                peer_addr,
+                                manager,
+                                connection_shutdown,
+                            )
+                            .await;
                         });
                     }
                     Err(err) => {
@@ -852,6 +938,95 @@ pub async fn run_reaper(
     }
 }
 
+/// Result of reading one framed TCP relay message from the peer.
+enum TcpReadOutcome {
+    /// A complete length-prefixed datagram of this length was read into the buffer.
+    Frame(usize),
+    /// Framing was invalid or non-PrismaDesk bytes were sent; answer with the HTTP decoy.
+    Decoy,
+    /// The peer closed, timed out, or the frame was truncated.
+    Closed,
+}
+
+/// Reads one `[u16 length][datagram]` frame from `reader` with per-read timeouts.
+///
+/// Validates the length bounds and wire magic before reading the rest of the frame so active
+/// probers get the HTTP decoy promptly instead of consuming a large bogus frame.
+async fn read_tcp_frame(
+    reader: &mut OwnedReadHalf,
+    buf: &mut [u8],
+    read_timeout: Duration,
+) -> TcpReadOutcome {
+    let len = match tokio::time::timeout(read_timeout, reader.read_u16()).await {
+        Ok(Ok(len)) => len as usize,
+        Ok(Err(_)) | Err(_) => return TcpReadOutcome::Closed,
+    };
+    if len < WireHeader::LEN || len > MAX_RELAY_DATAGRAM {
+        return TcpReadOutcome::Decoy;
+    }
+    let frame = &mut buf[..len];
+    let mut magic = [0u8; 4];
+    if tokio::time::timeout(read_timeout, reader.read_exact(&mut magic))
+        .await
+        .map(|r| r.is_err())
+        .unwrap_or(true)
+    {
+        return TcpReadOutcome::Closed;
+    }
+    if magic != PRISMA_WIRE_MAGIC.to_be_bytes() {
+        return TcpReadOutcome::Decoy;
+    }
+    frame[..4].copy_from_slice(&magic);
+    if tokio::time::timeout(read_timeout, reader.read_exact(&mut frame[4..]))
+        .await
+        .map(|r| r.is_err())
+        .unwrap_or(true)
+    {
+        return TcpReadOutcome::Closed;
+    }
+    TcpReadOutcome::Frame(len)
+}
+
+/// Writes raw bytes and flushes with `timeout`; returns `false` on error or timeout.
+async fn write_raw_with_timeout<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    bytes: &[u8],
+    timeout: Duration,
+) -> bool {
+    let write = async {
+        writer.write_all(bytes).await?;
+        writer.flush().await
+    };
+    matches!(tokio::time::timeout(timeout, write).await, Ok(Ok(())))
+}
+
+/// Writes one length-prefixed datagram and flushes under a single `timeout` budget.
+async fn write_framed_with_timeout<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    len: u16,
+    datagram: &[u8],
+    timeout: Duration,
+) -> bool {
+    let write = async {
+        writer.write_all(&len.to_be_bytes()).await?;
+        writer.write_all(datagram).await?;
+        writer.flush().await
+    };
+    matches!(tokio::time::timeout(timeout, write).await, Ok(Ok(())))
+}
+
+/// Enables OS TCP keepalive on an accepted relay socket.
+///
+/// Failures are non-fatal because [`TCP_IDLE_TIMEOUT`] and [`TCP_FIRST_FRAME_TIMEOUT`] still bound
+/// idle reads and write/flush operations are bounded by [`TCP_WRITE_TIMEOUT`].
+fn configure_tcp_keepalive(stream: &TcpStream) -> std::io::Result<()> {
+    let keepalive = TcpKeepalive::new()
+        .with_time(TCP_KEEPALIVE_TIME)
+        .with_interval(TCP_KEEPALIVE_INTERVAL)
+        .with_retries(TCP_KEEPALIVE_RETRIES);
+    SockRef::from(stream).set_tcp_keepalive(&keepalive)
+}
+
 /// Serves one TCP fallback connection: first frame must be a `BindSession`, every later frame is
 /// forwarded verbatim to the paired peer.
 ///
@@ -862,98 +1037,119 @@ pub async fn run_reaper(
 /// connection. Frames other than `RelayEnvelope` are rejected until a `BindSession` succeeds.
 ///
 /// A dedicated writer task drains the bounded outbound queue and applies the length prefix;
-/// [`RelayOutbound::Raw`] frames bypass framing for the decoy. On exit, the peer is unbound
-/// from its session and the channel sender is dropped so the writer task can finish.
+/// [`RelayOutbound::Raw`] frames bypass framing for the decoy. Every write/flush is bounded by
+/// [`TCP_WRITE_TIMEOUT`], so a peer that stops reading cannot block the writer forever. The
+/// connection task also selects on `shutdown` and on the writer task exiting; on exit the peer is
+/// unbound, the channel sender is dropped, and the writer is awaited with
+/// [`TCP_WRITER_SHUTDOWN_TIMEOUT`] before being aborted, so cleanup always completes promptly.
 async fn handle_tcp_connection(
     stream: TcpStream,
     peer_addr: SocketAddr,
     manager: Arc<RelayManager>,
+    mut shutdown: watch::Receiver<bool>,
 ) {
     // Unique id per TCP connection, used as this peer's `RelaySource::Tcp`.
     let conn_id = manager.next_conn_id();
+    let _ = stream.set_nodelay(true);
+    if let Err(err) = configure_tcp_keepalive(&stream) {
+        debug!(%peer_addr, error = %err, "failed to enable TCP keepalive on relay connection");
+    }
     let (mut reader, mut writer) = stream.into_split();
     let (tx, mut rx) = mpsc::channel::<RelayOutbound>(TCP_PEER_QUEUE);
+    let (writer_done_tx, mut writer_done_rx) = oneshot::channel::<()>();
+    let mut writer_shutdown = shutdown.clone();
 
-    let writer_task = tokio::spawn(async move {
-        while let Some(frame) = rx.recv().await {
-            let datagram = match frame {
-                RelayOutbound::Datagram(bytes) => bytes,
-                RelayOutbound::Raw(bytes) => {
-                    if writer.write_all(&bytes).await.is_err() {
-                        break;
-                    }
-                    let _ = writer.flush().await;
-                    continue;
-                }
-            };
-            // Lengths above `u16::MAX` cannot be framed; skip such frames defensively.
-            let len = match u16::try_from(datagram.len()) {
-                Ok(len) => len,
-                Err(_) => continue,
-            };
-            if writer.write_all(&len.to_be_bytes()).await.is_err() {
+    let mut writer_task = tokio::spawn(async move {
+        loop {
+            if *writer_shutdown.borrow() {
                 break;
             }
-            if writer.write_all(&datagram).await.is_err() {
+            let frame = tokio::select! {
+                changed = writer_shutdown.changed() => {
+                    if changed.is_err() || *writer_shutdown.borrow() {
+                        break;
+                    }
+                    continue;
+                }
+                frame = rx.recv() => match frame {
+                    Some(frame) => frame,
+                    None => break,
+                },
+            };
+            let ok = match frame {
+                RelayOutbound::Raw(bytes) => {
+                    write_raw_with_timeout(&mut writer, &bytes, TCP_WRITE_TIMEOUT).await
+                }
+                RelayOutbound::Datagram(datagram) => {
+                    // Lengths above `u16::MAX` cannot be framed; skip such frames defensively.
+                    match u16::try_from(datagram.len()) {
+                        Ok(len) => {
+                            write_framed_with_timeout(
+                                &mut writer,
+                                len,
+                                &datagram,
+                                TCP_WRITE_TIMEOUT,
+                            )
+                            .await
+                        }
+                        Err(_) => continue,
+                    }
+                }
+            };
+            if !ok {
+                debug!(%peer_addr, "TCP relay writer failed or timed out; closing connection");
                 break;
             }
         }
+        let _ = writer_done_tx.send(());
     });
 
-    let mut bound_session: Option<u64> = None;
+    // Session and device this TCP connection is currently bound as. Tracked together so a
+    // re-bind with another device or session releases the old slot before taking a new one.
+    let mut bound: Option<(u64, String)> = None;
     // Reused for every frame read on this connection.
     let mut buf = vec![0u8; MAX_RELAY_DATAGRAM];
     let mut first_frame = true;
 
     loop {
+        if *shutdown.borrow() {
+            debug!(%peer_addr, "TCP relay connection closing on shutdown");
+            break;
+        }
         let read_timeout = if first_frame {
             TCP_FIRST_FRAME_TIMEOUT
         } else {
             TCP_IDLE_TIMEOUT
         };
-        let len = match tokio::time::timeout(read_timeout, reader.read_u16()).await {
-            Ok(Ok(len)) => len as usize,
-            Ok(Err(_)) => break,
-            Err(_) => {
-                debug!(%peer_addr, "TCP relay connection idle timeout");
+        let outcome = tokio::select! {
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    debug!(%peer_addr, "TCP relay connection closing on shutdown");
+                    break;
+                }
+                continue;
+            }
+            _ = &mut writer_done_rx => {
+                debug!(%peer_addr, "TCP relay writer exited; closing connection");
                 break;
             }
+            outcome = read_tcp_frame(&mut reader, &mut buf, read_timeout) => outcome,
+        };
+        let len = match outcome {
+            TcpReadOutcome::Closed => {
+                debug!(%peer_addr, "TCP relay connection closed or idle");
+                break;
+            }
+            TcpReadOutcome::Decoy => {
+                debug!(%peer_addr, "TCP relay framing violation; serving decoy");
+                let _ = tx.try_send(RelayOutbound::Raw(Bytes::from_static(TCP_DECOY_RESPONSE)));
+                break;
+            }
+            TcpReadOutcome::Frame(len) => len,
         };
         first_frame = false;
 
-        if len < WireHeader::LEN || len > MAX_RELAY_DATAGRAM {
-            debug!(%peer_addr, len, "TCP relay framing violation; serving decoy");
-            let _ = tx.try_send(RelayOutbound::Raw(Bytes::from_static(TCP_DECOY_RESPONSE)));
-            break;
-        }
-
         let frame = &mut buf[..len];
-
-        // Validate the wire magic before committing to the full frame read: an active prober
-        // announcing a bogus length must be answered with the HTTP decoy immediately.
-        let mut magic = [0u8; 4];
-        if tokio::time::timeout(read_timeout, reader.read_exact(&mut magic))
-            .await
-            .map(|r| r.is_err())
-            .unwrap_or(true)
-        {
-            break;
-        }
-        if magic != PRISMA_WIRE_MAGIC.to_be_bytes() {
-            debug!(%peer_addr, "TCP relay received non-PrismaDesk bytes; serving decoy");
-            let _ = tx.try_send(RelayOutbound::Raw(Bytes::from_static(TCP_DECOY_RESPONSE)));
-            break;
-        }
-        frame[..4].copy_from_slice(&magic);
-
-        if tokio::time::timeout(read_timeout, reader.read_exact(&mut frame[4..]))
-            .await
-            .map(|r| r.is_err())
-            .unwrap_or(true)
-        {
-            break;
-        }
-
         let header = match WireHeader::decode(frame) {
             Ok(header) => header,
             Err(_) => break,
@@ -973,38 +1169,56 @@ async fn handle_tcp_connection(
                         session_id,
                         device_id,
                         auth_token,
-                    } => match manager.bind_tcp(session_id, &auth_token, conn_id, tx.clone()) {
-                        Ok(outcome) => {
-                            debug!(
-                                session_id,
-                                %peer_addr,
-                                %device_id,
-                                slot = outcome.slot,
-                                peer_bound = outcome.peer_bound,
-                                "TCP relay peer bound"
-                            );
-                            bound_session = Some(session_id);
-                            let ack = RelayOutbound::Datagram(Bytes::from(encode_bind_ack(
-                                session_id,
-                                outcome.peer_bound,
-                            )));
-                            let _ = tx.try_send(ack);
+                    } => {
+                        // Re-binding the same TCP connection under another session/device must
+                        // release the previous slot first; otherwise the old slot would keep
+                        // pointing at this connection's tx.
+                        if let Some((prev_session, prev_device)) = &bound {
+                            if *prev_session != session_id || prev_device != &device_id {
+                                manager.unbind_source(*prev_session, &RelaySource::Tcp(conn_id));
+                                bound = None;
+                            }
                         }
-                        Err(err) => {
-                            warn!(session_id, %peer_addr, error = %err, "TCP relay bind rejected");
-                            break;
+                        match manager.bind_tcp(
+                            session_id,
+                            &auth_token,
+                            &device_id,
+                            conn_id,
+                            tx.clone(),
+                        ) {
+                            Ok(outcome) => {
+                                debug!(
+                                    session_id,
+                                    %peer_addr,
+                                    %device_id,
+                                    slot = outcome.slot,
+                                    peer_bound = outcome.peer_bound,
+                                    "TCP relay peer bound"
+                                );
+                                bound = Some((session_id, device_id));
+                                let ack = RelayOutbound::Datagram(Bytes::from(encode_bind_ack(
+                                    session_id,
+                                    outcome.peer_bound,
+                                )));
+                                let _ = tx.try_send(ack);
+                            }
+                            Err(err) => {
+                                warn!(session_id, %peer_addr, error = %err, "TCP relay bind rejected");
+                                break;
+                            }
                         }
-                    },
+                    }
                     // Clients never send BindAck to the server; ignore it like the UDP path.
                     RelayControlPacket::BindAck { .. } => {}
                 }
             }
             _ => {
                 // Media/control frames are only valid after a successful BindSession.
-                let Some(session_id) = bound_session else {
+                let Some((session_id, _)) = &bound else {
                     warn!(%peer_addr, "TCP relay frame before BindSession; closing");
                     break;
                 };
+                let session_id = *session_id;
                 if let Err(err) = manager
                     .forward_from(session_id, RelaySource::Tcp(conn_id), frame)
                     .await
@@ -1015,14 +1229,24 @@ async fn handle_tcp_connection(
         }
     }
 
-    if let Some(session_id) = bound_session {
-        manager.unbind_source(session_id, &RelaySource::Tcp(conn_id));
+    if let Some((session_id, _)) = &bound {
+        // Only clears the slot if it still points at this TCP connection; a superseded slot
+        // already rebound over UDP or a newer TCP connection is left untouched.
+        manager.unbind_source(*session_id, &RelaySource::Tcp(conn_id));
         debug!(session_id, %peer_addr, "TCP relay peer unbound");
     }
-    // Dropping the last sender finishes the writer task; await it so the socket halves close
-    // deterministically.
+    // Dropping the last sender finishes the writer task once shutdown is not already set. Bound
+    // the wait so a writer stuck in a timed-out write cannot block cleanup indefinitely; abort it
+    // if it does not exit promptly.
     drop(tx);
-    let _ = writer_task.await;
+    if tokio::time::timeout(TCP_WRITER_SHUTDOWN_TIMEOUT, &mut writer_task)
+        .await
+        .is_err()
+    {
+        debug!(%peer_addr, "TCP relay writer did not exit in time; aborting");
+        writer_task.abort();
+        let _ = tokio::time::timeout(TCP_WRITER_SHUTDOWN_TIMEOUT, &mut writer_task).await;
+    }
 }
 
 /// Binds a high-throughput UDP relay socket on `127.0.0.1` for callers that only need a
@@ -1038,6 +1262,50 @@ pub fn loopback_udp(port: u16) -> std::io::Result<UdpSocket> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn tcp_writer_timeout_bounds_a_stalled_peer_write() {
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+
+        struct NeverWriter;
+        impl AsyncWrite for NeverWriter {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                _buf: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                Poll::Pending
+            }
+            fn poll_flush(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Pending
+            }
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let mut writer = NeverWriter;
+        let started = Instant::now();
+        assert!(
+            !write_raw_with_timeout(&mut writer, b"blocked", Duration::from_millis(20)).await,
+            "stalled raw write must time out"
+        );
+        assert!(
+            !write_framed_with_timeout(&mut writer, 3, b"abc", Duration::from_millis(20)).await,
+            "stalled framed write must time out"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "write timeouts must fire promptly"
+        );
+    }
 
     #[test]
     fn constant_time_token_check() {
@@ -1072,32 +1340,152 @@ mod tests {
         let session = RelaySession::new(7, [1u8; 16], Duration::from_secs(30));
         let (tx, _rx) = mpsc::channel(1);
         let a = session
-            .bind(RelayPeer::Udp("127.0.0.1:1000".parse().unwrap()))
+            .bind(
+                "device-a",
+                RelayPeer::Udp("127.0.0.1:1000".parse().unwrap()),
+            )
             .expect("slot a");
         assert_eq!(a.slot, 0);
         assert!(!a.peer_bound);
 
         let b = session
-            .bind(RelayPeer::Tcp { conn_id: 5, tx })
+            .bind("device-b", RelayPeer::Tcp { conn_id: 5, tx })
             .expect("slot b");
         assert_eq!(b.slot, 1);
         assert!(b.peer_bound);
         assert!(session.is_fully_bound());
 
-        // Idempotent re-bind
+        // Idempotent re-bind of the same logical device keeps its slot.
         let again = session
-            .bind(RelayPeer::Udp("127.0.0.1:1000".parse().unwrap()))
+            .bind(
+                "device-a",
+                RelayPeer::Udp("127.0.0.1:1000".parse().unwrap()),
+            )
             .expect("rebind");
         assert_eq!(again.slot, 0);
         assert!(again.peer_bound);
 
+        // A third distinct device_id is rejected while both slots are owned.
         let (tx2, _rx2) = mpsc::channel(1);
         let err = session
-            .bind(RelayPeer::Tcp { conn_id: 6, tx: tx2 })
+            .bind(
+                "device-c",
+                RelayPeer::Tcp {
+                    conn_id: 6,
+                    tx: tx2,
+                },
+            )
             .unwrap_err();
         assert!(matches!(err, RelayError::SessionFull(7)));
 
         session.unbind(&RelaySource::Tcp(5));
+        assert!(!session.is_fully_bound());
+    }
+
+    #[test]
+    fn same_device_id_rebind_updates_address_and_transport_in_one_slot() {
+        let session = RelaySession::new(8, [2u8; 16], Duration::from_secs(30));
+        let (tx, _rx) = mpsc::channel(4);
+
+        let first = session
+            .bind(
+                "device-a",
+                RelayPeer::Udp("127.0.0.1:1000".parse().unwrap()),
+            )
+            .expect("bind a udp");
+        assert_eq!(first.slot, 0);
+        assert!(!first.peer_bound);
+
+        // Same device_id switching to TCP fallback reuses slot 0 instead of taking slot 1.
+        let tcp = session
+            .bind("device-a", RelayPeer::Tcp { conn_id: 5, tx })
+            .expect("bind a tcp");
+        assert_eq!(tcp.slot, 0);
+        assert!(!tcp.peer_bound, "other slot must still be free");
+        assert!(session.other_peer(&RelaySource::Tcp(5)).is_none());
+
+        // Another device_id can now take the second slot, so the pair is live.
+        let b = session
+            .bind(
+                "device-b",
+                RelayPeer::Udp("127.0.0.1:2000".parse().unwrap()),
+            )
+            .expect("bind b");
+        assert_eq!(b.slot, 1);
+        assert!(b.peer_bound);
+        assert!(session.is_fully_bound());
+
+        // NAT port drift for device-a (TCP -> new UDP address) updates slot 0 in place.
+        let drifted = session
+            .bind(
+                "device-a",
+                RelayPeer::Udp("127.0.0.1:3000".parse().unwrap()),
+            )
+            .expect("rebind a udp drift");
+        assert_eq!(drifted.slot, 0);
+        assert!(drifted.peer_bound);
+        assert_eq!(
+            session
+                .other_peer(&RelaySource::Udp("127.0.0.1:2000".parse().unwrap()))
+                .map(|p| p.source()),
+            Some(RelaySource::Udp("127.0.0.1:3000".parse().unwrap())),
+            "counterpart forwarding must target the latest address"
+        );
+        assert_eq!(
+            session
+                .other_peer(&RelaySource::Udp("127.0.0.1:3000".parse().unwrap()))
+                .map(|p| p.source()),
+            Some(RelaySource::Udp("127.0.0.1:2000".parse().unwrap()))
+        );
+        assert!(
+            session
+                .other_peer(&RelaySource::Udp("127.0.0.1:1000".parse().unwrap()))
+                .is_none(),
+            "stale source must no longer resolve after drift"
+        );
+        assert!(
+            session.other_peer(&RelaySource::Tcp(5)).is_none(),
+            "superseded TCP source must no longer resolve"
+        );
+
+        // A late unbind from the superseded TCP connection must not clear the new UDP binding.
+        session.unbind(&RelaySource::Tcp(5));
+        assert!(session.is_fully_bound());
+
+        // Switching back to TCP (new connection id) again reuses slot 0 and updates forwarding.
+        let (tx2, _rx2) = mpsc::channel(4);
+        let tcp2 = session
+            .bind(
+                "device-a",
+                RelayPeer::Tcp {
+                    conn_id: 6,
+                    tx: tx2,
+                },
+            )
+            .expect("rebind a tcp2");
+        assert_eq!(tcp2.slot, 0);
+        assert!(tcp2.peer_bound);
+        assert_eq!(
+            session
+                .other_peer(&RelaySource::Udp("127.0.0.1:2000".parse().unwrap()))
+                .map(|p| p.source()),
+            Some(RelaySource::Tcp(6))
+        );
+
+        // Empty device_id is rejected by the protocol-level validation.
+        let (tx3, _rx3) = mpsc::channel(4);
+        let err = session
+            .bind(
+                "",
+                RelayPeer::Tcp {
+                    conn_id: 7,
+                    tx: tx3,
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(err, RelayError::Protocol(_)));
+
+        session.unbind(&RelaySource::Tcp(6));
         assert!(!session.is_fully_bound());
     }
 
@@ -1114,5 +1502,41 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(80)).await;
         assert_eq!(manager.reap_expired(), 1);
         assert_eq!(manager.session_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn cumulative_forwarded_totals_survive_session_reaping() {
+        let socket = loopback_udp(0).expect("bind");
+        let addr = socket.local_addr().expect("addr");
+        // Short default TTL: bind/forward touch the allocation with the manager TTL.
+        let manager = RelayManager::new(socket, addr, None, Duration::from_millis(30));
+        let ticket = manager.allocate_with_ttl(9, Duration::from_millis(30));
+
+        let peer_a = UdpSocket::bind("127.0.0.1:0").await.expect("bind a");
+        let peer_b = UdpSocket::bind("127.0.0.1:0").await.expect("bind b");
+        let addr_a = peer_a.local_addr().expect("addr a");
+        let addr_b = peer_b.local_addr().expect("addr b");
+        manager
+            .bind_udp(9, &ticket.auth_token, "peer-a", addr_a)
+            .expect("bind a");
+        manager
+            .bind_udp(9, &ticket.auth_token, "peer-b", addr_b)
+            .expect("bind b");
+
+        let datagram = b"relayed-payload";
+        manager
+            .forward_from(9, RelaySource::Udp(addr_a), datagram)
+            .await
+            .expect("forward");
+        assert_eq!(manager.total_forwarded(), (1, datagram.len() as u64));
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(manager.reap_expired(), 1);
+        assert_eq!(manager.session_count(), 0);
+        assert_eq!(
+            manager.total_forwarded(),
+            (1, datagram.len() as u64),
+            "daemon-lifetime totals must not shrink when an allocation is reaped"
+        );
     }
 }

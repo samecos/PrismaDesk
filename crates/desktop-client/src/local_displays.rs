@@ -32,8 +32,8 @@ pub struct LocalDisplay {
     pub refresh_hz: u16,
     /// UI scaling as a percentage where 100 means 96 DPI (for example 125 for 120 DPI).
     ///
-    /// macOS reports a neutral 100 because CoreGraphics does not expose a comparable per-display
-    /// scale here.
+    /// On macOS this is the display mode's pixel-to-logical ratio (for example 200 on a Retina
+    /// 2x display) so the remote host does not size the desktop to raw backing pixels at 100%.
     pub dpi_scale_percent: u16,
     /// True for the OS primary display, which sorts before every other display.
     pub is_primary: bool,
@@ -373,6 +373,23 @@ mod imp {
             ));
         }
 
+        // `pixel_width` is the backing-pixel width while `CGDisplayMode::width` (falling back to
+        // the CoreGraphics bounds, which are points) is the logical desktop width. Their ratio is
+        // the Retina/backing scale (usually 100 or 200) and must be reported so a remote Windows
+        // host does not apply a 3K/4K physical resolution at 100% scaling.
+        let mode_width = CGDisplayMode::width(Some(&mode));
+        let logical_width = if mode_width > 0 {
+            mode_width
+        } else {
+            bounds.size.width.round().max(1.0) as usize
+        };
+        let scale = (f64::from(width) * 100.0) / logical_width as f64;
+        let dpi_scale_percent = if scale.is_finite() && (50.0..=500.0).contains(&scale) {
+            scale.round() as u16
+        } else {
+            100
+        };
+
         Ok(LocalDisplay {
             display_index: 0,
             desktop_x: bounds.origin.x.round() as i32,
@@ -380,11 +397,7 @@ mod imp {
             width,
             height,
             refresh_hz,
-            // CoreGraphics does not reliably expose the user's per-display UI scale here.
-            // pixel_width / bounds.width is a backing-pixel ratio (often Retina 2x), not a
-            // Windows-style DPI percentage, so report an explicit neutral 100 instead of
-            // presenting that ratio as DPI.
-            dpi_scale_percent: 100,
+            dpi_scale_percent,
             is_primary: display_id == main_display,
         })
     }

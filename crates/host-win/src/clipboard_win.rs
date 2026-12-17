@@ -4,8 +4,9 @@
 //! `ClipboardPayload` values:
 //! - `CF_UNICODETEXT` <-> `ClipboardPayload::PlainText(String)` (UTF-16LE with a trailing NUL).
 //! - Registered `"HTML Format"` (`CF_HTML`) <-> `ClipboardPayload::Html(String)`.
-//! - Registered `"PNG"` format and `CF_DIB` <-> `ClipboardPayload::ImagePng(Vec<u8>)`, converted
-//!   by a self-contained PNG encoder/decoder using `crc32fast` and RFC 1951 DEFLATE.
+//! - Registered `"PNG"` format and `CF_DIB` <-> `ClipboardPayload::ImagePng(Vec<u8>)`. Encoding
+//!   uses the standard `png` crate (compressed DEFLATE); decoding uses a self-contained RFC 1951
+//!   DEFLATE decoder with an Adler-32 check and Win32 `CF_DIB` fallbacks.
 //! - `ClipboardPayload::FileDropOffer` is never read from or written to the OS clipboard.
 //!
 //! Invariants:
@@ -20,7 +21,6 @@
 //! - On non-Windows targets the manager operates only in `dry_run` mode backed by an in-memory
 //slot.
 
-use crc32fast::Hasher as Crc32Hasher;
 use prismadesk_proto::{ClipboardFormatKind, ClipboardPayload};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -190,7 +190,7 @@ pub fn unwrap_cf_html_fragment(raw: &[u8]) -> String {
 }
 
 // ============================================================================
-// Pure-Rust PNG <-> RGBA8 <-> Win32 `CF_DIB` Codec (Zero Extra Dependencies)
+// PNG <-> RGBA8 <-> Win32 `CF_DIB` Codec
 // ============================================================================
 
 /// Computes the zlib Adler-32 checksum of `data`.
@@ -212,27 +212,13 @@ fn adler32(data: &[u8]) -> u32 {
     (b << 16) | a
 }
 
-/// Appends one PNG chunk (big-endian length, 4-byte type, data, CRC-32 of type + data) to `out`.
-fn write_png_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]) {
-    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
-    out.extend_from_slice(chunk_type);
-    out.extend_from_slice(data);
-    let mut crc = Crc32Hasher::new();
-    crc.update(chunk_type);
-    crc.update(data);
-    out.extend_from_slice(&crc.finalize().to_be_bytes());
-}
-
-/// Encodes top-down 8-bit RGBA pixels (`width * height * 4` bytes) into a standard-compliant PNG
-/// using stored zlib/DEFLATE blocks (`CMF=0x78, FLG=0x01`), Adler-32, and `crc32fast` chunk CRCs.
-///
-/// Every scanline is written with filter type 0 (None). Stored DEFLATE blocks hold at most 65,535
-/// bytes each, and only `IHDR`, one `IDAT`, and `IEND` chunks are emitted.
+/// Encodes top-down 8-bit RGBA pixels (`width * height * 4` bytes) into a standard-compressed
+/// PNG using the `png` crate (DEFLATE compression with adaptive row filtering).
 ///
 /// # Errors
 ///
 /// Returns [`ClipboardError::InvalidImage`] when the dimensions overflow, either dimension is
-/// zero, or `rgba.len()` is not exactly `width * height * 4`.
+/// zero, `rgba.len()` is not exactly `width * height * 4`, or the PNG encoder fails.
 pub fn encode_rgba_to_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, ClipboardError> {
     let expected = (width as usize)
         .checked_mul(height as usize)
@@ -245,50 +231,25 @@ pub fn encode_rgba_to_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8
         )));
     }
 
-    let row_bytes = (width as usize) * 4;
-    let mut raw_scanlines = Vec::with_capacity((row_bytes + 1) * (height as usize));
-    for row in 0..(height as usize) {
-        raw_scanlines.push(0u8); // Filter type 0 (None)
-        let start = row * row_bytes;
-        raw_scanlines.extend_from_slice(&rgba[start..start + row_bytes]);
+    let mut encoded = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut encoded, width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        // Fast fdeflate compression with adaptive row filtering keeps 2K/4K screenshots well
+        // below the clipboard payload limit while encoding much faster than default zlib levels.
+        encoder.set_compression(png::Compression::Fast);
+        let mut writer = encoder.write_header().map_err(|err| {
+            ClipboardError::InvalidImage(format!("PNG header encode failed: {err}"))
+        })?;
+        writer.write_image_data(rgba).map_err(|err| {
+            ClipboardError::InvalidImage(format!("PNG data encode failed: {err}"))
+        })?;
+        writer
+            .finish()
+            .map_err(|err| ClipboardError::InvalidImage(format!("PNG finish failed: {err}")))?;
     }
-
-    // Zlib stream: 2-byte header (0x78, 0x01) + stored DEFLATE blocks (max 65535 bytes each) + Adler-32
-    let num_blocks = raw_scanlines.len().div_ceil(65_535).max(1);
-    let mut zlib = Vec::with_capacity(2 + raw_scanlines.len() + num_blocks * 5 + 4);
-    zlib.extend_from_slice(&[0x78, 0x01]);
-
-    if raw_scanlines.is_empty() {
-        zlib.extend_from_slice(&[0x01, 0x00, 0x00, 0xFF, 0xFF]);
-    } else {
-        let chunks: Vec<&[u8]> = raw_scanlines.chunks(65_535).collect();
-        for (idx, chunk) in chunks.iter().enumerate() {
-            let bfinal = u8::from(idx + 1 == chunks.len());
-            let len = chunk.len() as u16;
-            let nlen = !len;
-            zlib.push(bfinal); // BFINAL | (BTYPE=00 << 1)
-            zlib.extend_from_slice(&len.to_le_bytes());
-            zlib.extend_from_slice(&nlen.to_le_bytes());
-            zlib.extend_from_slice(chunk);
-        }
-    }
-    zlib.extend_from_slice(&adler32(&raw_scanlines).to_be_bytes());
-
-    let mut png = Vec::with_capacity(64 + zlib.len());
-    png.extend_from_slice(&PNG_SIGNATURE);
-
-    let mut ihdr = [0u8; 13];
-    ihdr[0..4].copy_from_slice(&width.to_be_bytes());
-    ihdr[4..8].copy_from_slice(&height.to_be_bytes());
-    ihdr[8] = 8; // bit depth = 8
-    ihdr[9] = 6; // color type = 6 (RGBA)
-    ihdr[10] = 0; // compression = deflate
-    ihdr[11] = 0; // filter = adaptive
-    ihdr[12] = 0; // interlace = none
-    write_png_chunk(&mut png, b"IHDR", &ihdr);
-    write_png_chunk(&mut png, b"IDAT", &zlib);
-    write_png_chunk(&mut png, b"IEND", &[]);
-    Ok(png)
+    Ok(encoded)
 }
 
 /// Little-endian bit reader over a raw DEFLATE stream, used by [`inflate_zlib`].
@@ -717,7 +678,9 @@ pub fn decode_png_to_rgba(png: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
 /// is four bytes wide. Returns `None` when either dimension is zero, the byte count overflows, or
 /// `rgba.len()` does not match `width * height * 4`.
 pub fn rgba_to_cf_dib(width: u32, height: u32, rgba: &[u8]) -> Option<Vec<u8>> {
-    let px_bytes = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
+    let px_bytes = (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(4)?;
     if width == 0 || height == 0 || rgba.len() != px_bytes {
         return None;
     }
@@ -1458,5 +1421,200 @@ mod win32_clip {
             return Ok(Some((formats, img)));
         }
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Builds an opaque desktop-screenshot-like RGBA image: smooth wallpaper gradient, a taskbar,
+    /// a title bar and a code-editor-like window with repeating rows, plus a few distinct colors.
+    fn realistic_desktop_rgba(width: u32, height: u32) -> Vec<u8> {
+        let w = width as usize;
+        let h = height as usize;
+        let mut rgba = vec![0u8; w * h * 4];
+        let taskbar_top = h * 92 / 100;
+        let window_left = w / 8;
+        let window_right = w * 7 / 8;
+        let window_top = h / 10;
+        let window_bottom = h * 7 / 10;
+        let title_bar_bottom = window_top + h / 24;
+
+        for y in 0..h {
+            let gy = ((y * 200) / h) as u8;
+            let row = &mut rgba[y * w * 4..(y + 1) * w * 4];
+            for x in 0..w {
+                let gx = ((x * 180) / w) as u8;
+                let (r, g, b) = if y >= taskbar_top {
+                    let icon_slot = w / 48;
+                    let in_icon = (x % icon_slot) < (icon_slot / 2)
+                        && ((x / icon_slot).wrapping_mul(37) % 5 == 0);
+                    if in_icon {
+                        (235, 240, 250)
+                    } else if y < taskbar_top + (h / 80) {
+                        (32, 36, 46)
+                    } else {
+                        (24, 28, 38)
+                    }
+                } else if x >= window_left
+                    && x < window_right
+                    && y >= window_top
+                    && y < window_bottom
+                {
+                    if y < title_bar_bottom {
+                        (44, 52, 70)
+                    } else {
+                        let editor_row = (y - title_bar_bottom) / 24;
+                        let line_x = (x - window_left) % 256;
+                        let in_glyph = line_x < 120
+                            && (editor_row * 13 + (x - window_left) / 32) % 3 == 0
+                            && (y % 24) > 6
+                            && (y % 24) < 16;
+                        if in_glyph {
+                            (190, 210, 235)
+                        } else if (y % 24) < 2 {
+                            (32, 38, 52)
+                        } else {
+                            (28, 34, 48)
+                        }
+                    }
+                } else {
+                    // Smooth desktop wallpaper gradient with a deterministic diagonal sheen.
+                    let sheen = (((x + y) % 512) / 2) as u8 / 4;
+                    (
+                        gx.saturating_add(sheen / 2).saturating_add(20),
+                        gy.saturating_add(sheen).saturating_add(30),
+                        (gx / 2 + gy / 2).saturating_add(80),
+                    )
+                };
+                let off = x * 4;
+                row[off] = r;
+                row[off + 1] = g;
+                row[off + 2] = b;
+                row[off + 3] = 255;
+            }
+        }
+        rgba
+    }
+
+    fn sampled_pixels(width: u32, height: u32) -> Vec<(u32, u32)> {
+        vec![
+            (0, 0),
+            (width - 1, 0),
+            (0, height - 1),
+            (width - 1, height - 1),
+            (width / 2, height / 2),
+            (width / 2, height * 95 / 100),
+            (width / 8, height / 10),
+            (width - 1, height / 2),
+        ]
+    }
+
+    fn assert_sampled_pixels_equal(width: u32, height: u32, expected: &[u8], actual: &[u8]) {
+        for (x, y) in sampled_pixels(width, height) {
+            let off = ((y as usize) * (width as usize) + (x as usize)) * 4;
+            assert_eq!(
+                &actual[off..off + 4],
+                &expected[off..off + 4],
+                "pixel ({x}, {y}) mismatch"
+            );
+        }
+    }
+
+    #[test]
+    fn encode_rgba_to_png_compresses_2k_screenshot_and_roundtrips_through_decoder() {
+        let (width, height) = (2048u32, 2048u32);
+        let rgba = realistic_desktop_rgba(width, height);
+        let png = encode_rgba_to_png(width, height, &rgba).expect("encode 2K PNG");
+        println!("2K PNG encoded to {} bytes", png.len());
+        assert_eq!(&png[..8], &PNG_SIGNATURE);
+        assert!(png.len() < 8 * 1024 * 1024, "2K PNG is {} bytes", png.len());
+        assert!(
+            png.len() < MAX_CLIPBOARD_SYNC_BYTES / 2,
+            "2K PNG {} bytes should be far below the clipboard sync limit",
+            png.len()
+        );
+
+        let (decoded_w, decoded_h, decoded) =
+            decode_png_to_rgba(&png).expect("decode compressed PNG");
+        assert_eq!((decoded_w, decoded_h), (width, height));
+        assert_eq!(decoded.len(), rgba.len());
+        assert_sampled_pixels_equal(width, height, &rgba, &decoded);
+        assert_eq!(decoded, rgba);
+    }
+
+    #[test]
+    fn encode_rgba_to_png_compresses_4k_screenshot_and_roundtrips_sampled_pixels() {
+        let (width, height) = (3840u32, 2160u32);
+        let rgba = realistic_desktop_rgba(width, height);
+        let png = encode_rgba_to_png(width, height, &rgba).expect("encode 4K PNG");
+        println!("4K PNG encoded to {} bytes", png.len());
+        assert_eq!(&png[..8], &PNG_SIGNATURE);
+        assert!(
+            png.len() < 8 * 1024 * 1024,
+            "4K PNG is {} bytes, above the 8 MiB client payload cap",
+            png.len()
+        );
+        assert!(
+            png.len() < 4 * 1024 * 1024,
+            "4K PNG {} bytes should be far below 8 MiB",
+            png.len()
+        );
+
+        let (decoded_w, decoded_h, decoded) =
+            decode_png_to_rgba(&png).expect("decode 4K compressed PNG");
+        assert_eq!((decoded_w, decoded_h), (width, height));
+        assert_eq!(decoded.len(), rgba.len());
+        assert_sampled_pixels_equal(width, height, &rgba, &decoded);
+    }
+
+    #[test]
+    fn compressed_png_roundtrips_through_cf_dib_and_preserves_alpha() {
+        let (width, height) = (37u32, 29u32);
+        let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+        for y in 0..height {
+            for x in 0..width {
+                rgba.push((x * 7 + y * 3) as u8);
+                rgba.push((y * 9) as u8);
+                rgba.push((x * 5) as u8);
+                rgba.push(if (x + y) % 7 == 0 { 128 } else { 255 });
+            }
+        }
+
+        let png = encode_rgba_to_png(width, height, &rgba).expect("encode small PNG");
+        let (dw, dh, decoded) = decode_png_to_rgba(&png).expect("decode small PNG");
+        assert_eq!((dw, dh), (width, height));
+        assert_eq!(decoded, rgba);
+
+        let dib = rgba_to_cf_dib(width, height, &decoded).expect("encode CF_DIB");
+        let (cw, ch, from_dib) = cf_dib_to_rgba(&dib).expect("decode CF_DIB");
+        assert_eq!((cw, ch), (width, height));
+        assert_eq!(from_dib, rgba);
+
+        let png_from_dib = encode_rgba_to_png(cw, ch, &from_dib).expect("re-encode CF_DIB pixels");
+        let (rw, rh, roundtrip) = decode_png_to_rgba(&png_from_dib).expect("decode re-encoded PNG");
+        assert_eq!((rw, rh), (width, height));
+        assert_eq!(roundtrip, rgba);
+    }
+
+    #[test]
+    fn encode_rgba_to_png_rejects_invalid_dimensions_and_buffers() {
+        assert!(matches!(
+            encode_rgba_to_png(0, 1, &[]),
+            Err(ClipboardError::InvalidImage(_))
+        ));
+        assert!(matches!(
+            encode_rgba_to_png(1, 0, &[]),
+            Err(ClipboardError::InvalidImage(_))
+        ));
+        assert!(matches!(
+            encode_rgba_to_png(2, 2, &[0u8; 15]),
+            Err(ClipboardError::InvalidImage(_))
+        ));
+        assert!(matches!(
+            encode_rgba_to_png(u32::MAX, u32::MAX, &[]),
+            Err(ClipboardError::InvalidImage(_))
+        ));
     }
 }

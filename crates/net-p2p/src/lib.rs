@@ -6,7 +6,7 @@
 //! with a [`SessionCipher`] (X25519 + HKDF-SHA256 + ChaCha20-Poly1305, with the header as AAD).
 //! Modules and their responsibilities:
 //!
-//! * [`crypto`] — session ciphers and their 4096-packet anti-replay window, ephemeral X25519
+//! * [`crypto`] — session ciphers and their 65536-packet anti-replay window, ephemeral X25519
 //!   handshake helpers, MAC-authenticated hole-punch probes, and dual-stack socket address
 //!   helpers.
 //! * [`fec`] — GF(2^8) Cauchy Reed-Solomon video packetization, frame reassembly, and an
@@ -84,12 +84,16 @@ pub enum NetError {
 mod tests {
     use std::net::SocketAddr;
     use std::sync::Arc;
-    use std::time::Duration;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
 
+    use bytes::BytesMut;
     use prismadesk_proto::{
-        ChannelKind, ControlMessage, EndpointCandidate, NatType, RelayAllocation, TransportTier,
-        WireHeader,
+        ChannelKind, ClipboardPayload, ControlAckPacket, ControlMessage, EndpointCandidate,
+        InputEvent, NatType, RelayAllocation, RelayControlPacket, TransportTier, VideoFeedback,
+        WireHeader, decode_bincode, encode_bincode,
     };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
 
@@ -324,11 +328,7 @@ mod tests {
             1,
         ));
         let host_tx = Arc::new(HybridSessionTransport::new(
-            host_sock,
-            session_id,
-            "host",
-            h_cipher,
-            1,
+            host_sock, session_id, "host", h_cipher, 1,
         ));
         client_tx.set_direct_peer(host_addr, TransportTier::LanDirect);
         (client_tx, host_tx)
@@ -415,7 +415,9 @@ mod tests {
     fn multi_block_fec_reassembles_a_frame_larger_than_one_gf256_block() {
         let packetizer = FecVideoPacketizer::new(20);
         // ~700 KB -> more than 500 data shards -> three independent GF(256) FEC blocks.
-        let frame: Vec<u8> = (0..700_000).map(|i| ((i * 31 + (i >> 7)) & 0xFF) as u8).collect();
+        let frame: Vec<u8> = (0..700_000)
+            .map(|i| ((i * 31 + (i >> 7)) & 0xFF) as u8)
+            .collect();
         let shards = packetizer
             .packetize_frame(1, 0, 7, true, false, 900, 0x00, &frame)
             .expect("packetize");
@@ -424,13 +426,20 @@ mod tests {
             data_total > MAX_FEC_BLOCK_DATA_SHARDS * 2,
             "frame must span at least three blocks, got {data_total} data shards"
         );
-        assert!(shards.iter().all(|s| s.header.fec_block_count == 3
-            && s.header.frame_data_shards as usize == data_total));
+        assert!(
+            shards.iter().all(|s| s.header.fec_block_count == 3
+                && s.header.frame_data_shards as usize == data_total)
+        );
 
         // Missing-shard reporting uses frame-wide indices.
         let mut probe = FecFrameAssembler::new(8);
         for shard in shards.iter().filter(|s| !s.header.is_parity()).take(3) {
-            assert!(probe.push_shard(shard.header, shard.payload.clone()).unwrap().is_none());
+            assert!(
+                probe
+                    .push_shard(shard.header, shard.payload.clone())
+                    .unwrap()
+                    .is_none()
+            );
         }
         let missing = probe.missing_data_shards(1, 0, 7);
         assert_eq!(missing.len(), data_total - 3);
@@ -459,7 +468,8 @@ mod tests {
     }
 
     #[test]
-    fn replay_window_4096_accepts_500_shard_out_of_order_4k_burst_and_rejects_replays() {
+    fn replay_window_65536_accepts_500_shard_out_of_order_burst_and_rejects_old_and_replayed_packets()
+     {
         let client_id = DeviceIdentity::generate();
         let host_id = DeviceIdentity::generate();
         let session_id = 0xCAFE_BABE_1234_5678;
@@ -488,7 +498,7 @@ mod tests {
         for (expected_seq, ct) in &datagrams {
             let (hdr, plain) = rx_cipher
                 .open_datagram(ct)
-                .expect("4096-packet window must never drop legitimate 500-shard OOO burst");
+                .expect("65536-packet window must never drop legitimate 500-shard OOO burst");
             assert_eq!(hdr.packet_seq, *expected_seq);
             assert_eq!(&plain[..], &expected_seq.to_be_bytes());
         }
@@ -501,34 +511,41 @@ mod tests {
             ));
         }
 
-        // Advance sequence to 4097: seq 2 (diff = 4095) was already received -> rejected;
-        // fresh seq 4096 (diff = 1) was never received -> accepted; seq 1 (diff = 4096) -> too old -> rejected.
-        let pkt_4097 = tx_cipher
+        // Advance to seq 1 + REPLAY_WINDOW_SIZE (65537): seq 1 now has diff == REPLAY_WINDOW_SIZE
+        // -> too old -> rejected; fresh seq 65536 (diff = 1) was never received -> accepted;
+        // unseen seq 501 (diff = 65036 < 65536) -> still accepted inside the enlarged window.
+        let far_seq = 1 + REPLAY_WINDOW_SIZE;
+        let near_seq = REPLAY_WINDOW_SIZE;
+        let pkt_far = tx_cipher
             .seal_datagram(
-                WireHeader::new(ChannelKind::VideoShard, 0, session_id, 4097, 4097),
-                b"4097",
+                WireHeader::new(ChannelKind::VideoShard, 0, session_id, far_seq, 0),
+                b"far",
             )
             .unwrap();
-        let pkt_4096 = tx_cipher
+        let pkt_near = tx_cipher
             .seal_datagram(
-                WireHeader::new(ChannelKind::VideoShard, 0, session_id, 4096, 4096),
-                b"4096",
+                WireHeader::new(ChannelKind::VideoShard, 0, session_id, near_seq, 0),
+                b"near",
             )
             .unwrap();
         let pkt_501 = tx_cipher
             .seal_datagram(
-                WireHeader::new(ChannelKind::VideoShard, 0, session_id, 501, 501),
+                WireHeader::new(ChannelKind::VideoShard, 0, session_id, 501, 0),
                 b"501",
             )
             .unwrap();
 
-        rx_cipher.open_datagram(&pkt_4097).expect("accept 4097");
-        rx_cipher.open_datagram(&pkt_4096).expect("accept OOO 4096");
+        rx_cipher
+            .open_datagram(&pkt_far)
+            .expect("accept fresh far_seq");
+        rx_cipher
+            .open_datagram(&pkt_near)
+            .expect("accept OOO near_seq (diff=1)");
         rx_cipher
             .open_datagram(&pkt_501)
-            .expect("accept OOO 501 (diff=3596 < 4096)");
+            .expect("accept OOO 501 (diff=65036 < 65536)");
 
-        // Replay of 501 and expired packet 1 (4097 - 1 == 4096 >= REPLAY_WINDOW_SIZE) must fail
+        // Replay of 501 and expired packet 1 (far_seq - 1 == REPLAY_WINDOW_SIZE) must fail.
         assert!(matches!(
             rx_cipher.open_datagram(&pkt_501),
             Err(NetError::ReplayRejected(501))
@@ -572,12 +589,12 @@ mod tests {
             )
             .unwrap();
             assert!(matches!(
-                respond_host_ephemeral_handshake_datagram(&fake_hello, &id, Some("")),
+                respond_host_ephemeral_handshake_datagram(&fake_hello, &id),
                 Err(NetError::Crypto(msg)) if msg.contains("non-contributory")
             ));
         }
 
-        // Full async UDP ephemeral handshake with EMPTY password produces working forward-secret keys
+        // Full async UDP ephemeral handshake (password-independent key schedule) works end-to-end
         let host_identity = DeviceIdentity::generate();
         let client_sock = HybridSessionTransport::bind_dual_stack_any().unwrap();
         let host_sock = HybridSessionTransport::bind_dual_stack_any().unwrap();
@@ -587,17 +604,12 @@ mod tests {
 
         let host_id_clone = host_identity.clone();
         let expected_host_pk = host_identity.public_bytes();
-        let host_fut = respond_host_ephemeral_handshake(
-            &host_sock,
-            &host_id_clone,
-            Some(""),
-            Duration::from_secs(2),
-        );
+        let host_fut =
+            respond_host_ephemeral_handshake(&host_sock, &host_id_clone, Duration::from_secs(2));
         let client_fut = perform_client_ephemeral_handshake(
             &client_sock,
             host_addr,
             0x4455_6677,
-            Some(""),
             Some(&expected_host_pk),
             Duration::from_secs(2),
         );
@@ -617,21 +629,15 @@ mod tests {
         let (_, plain_1) = host_cipher_1.open_datagram(&sealed_1).unwrap();
         assert_eq!(&plain_1[..], b"lan-forward-secret");
 
-        // A second handshake with the exact same session_id and empty password MUST derive completely
-        // different forward-secret keys (cannot decrypt handshake #1's ciphertext!).
+        // A second handshake with the exact same session_id MUST derive completely different
+        // forward-secret keys (cannot decrypt handshake #1's ciphertext!).
         let host_id_clone2 = host_identity.clone();
         let (host_res2, client_res2) = tokio::join!(
-            respond_host_ephemeral_handshake(
-                &host_sock,
-                &host_id_clone2,
-                None,
-                Duration::from_secs(2)
-            ),
+            respond_host_ephemeral_handshake(&host_sock, &host_id_clone2, Duration::from_secs(2)),
             perform_client_ephemeral_handshake(
                 &client_sock,
                 host_addr,
                 0x4455_6677,
-                None,
                 None,
                 Duration::from_secs(2)
             )
@@ -640,7 +646,40 @@ mod tests {
         let (_client_cipher_2, _) = client_res2.expect("client ephemeral handshake 2");
         assert!(
             host_cipher_2.open_datagram(&sealed_1).is_err(),
-            "forward-secret ephemeral keys must differ across sessions even with identical session_id and empty password"
+            "forward-secret ephemeral keys must differ across sessions even with identical session_id"
+        );
+    }
+
+    #[tokio::test]
+    async fn ephemeral_handshake_rejects_mismatched_expected_host_pubkey() {
+        let host_identity = DeviceIdentity::generate();
+        let wrong_expected = DeviceIdentity::generate().public_bytes();
+        let client_sock = HybridSessionTransport::bind_dual_stack_any().unwrap();
+        let host_sock = HybridSessionTransport::bind_dual_stack_any().unwrap();
+        let host_addr: SocketAddr = format!("127.0.0.1:{}", host_sock.local_addr().unwrap().port())
+            .parse()
+            .unwrap();
+
+        let host_id_clone = host_identity.clone();
+        let host_fut =
+            respond_host_ephemeral_handshake(&host_sock, &host_id_clone, Duration::from_secs(2));
+        let client_fut = perform_client_ephemeral_handshake(
+            &client_sock,
+            host_addr,
+            0x8899_AABB,
+            Some(&wrong_expected),
+            Duration::from_secs(2),
+        );
+
+        let (host_res, client_res) = tokio::join!(host_fut, client_fut);
+        host_res.expect("host sends HostHello before client verifies the pin");
+        let err = match client_res {
+            Err(err) => err,
+            Ok(_) => panic!("pinned host key mismatch must abort the handshake"),
+        };
+        assert!(
+            matches!(&err, NetError::Crypto(msg) if msg.contains("host identity public key mismatch")),
+            "unexpected mismatch error: {err:?}"
         );
     }
 
@@ -651,13 +690,16 @@ mod tests {
         let session_id = 5150;
         let punch_token = 0x9988_7766;
 
-        let c_cipher =
-            Arc::new(SessionCipher::from_ecdh(&c_key, &h_key.public_bytes(), session_id, true).unwrap());
-        let h_cipher =
-            Arc::new(SessionCipher::from_ecdh(&h_key, &c_key.public_bytes(), session_id, false).unwrap());
+        let c_cipher = Arc::new(
+            SessionCipher::from_ecdh(&c_key, &h_key.public_bytes(), session_id, true).unwrap(),
+        );
+        let h_cipher = Arc::new(
+            SessionCipher::from_ecdh(&h_key, &c_key.public_bytes(), session_id, false).unwrap(),
+        );
 
         let host_sock = Arc::new(HybridSessionTransport::bind_dual_stack_any().unwrap());
-        let host_tx = HybridSessionTransport::new(host_sock, session_id, "host", h_cipher, punch_token);
+        let host_tx =
+            HybridSessionTransport::new(host_sock, session_id, "host", h_cipher, punch_token);
 
         let relay_addr: SocketAddr = "127.0.0.1:29999".parse().unwrap();
         host_tx.set_relay_ticket(RelayAllocation {
@@ -670,19 +712,23 @@ mod tests {
 
         // Spoofer knows exact `punch_token` and `session_id`, but lacks the ECDH session key -> invalid MAC!
         let attacker_addr: SocketAddr = "198.51.100.66:44444".parse().unwrap();
-        let forged_ping = encode_stun_datagram(&prismadesk_proto::StunProbeMessage::PeerPunchPingAuth {
-            punch_token,
-            sender_device_id: "client".into(),
-            tier: TransportTier::Ipv4HolePunch,
-            send_ts_us: 12345,
-            auth_mac: [0xAA; 16],
-        })
-        .unwrap();
+        let forged_ping =
+            encode_stun_datagram(&prismadesk_proto::StunProbeMessage::PeerPunchPingAuth {
+                punch_token,
+                sender_device_id: "client".into(),
+                tier: TransportTier::Ipv4HolePunch,
+                send_ts_us: 12345,
+                auth_mac: [0xAA; 16],
+            })
+            .unwrap();
         let res = host_tx
             .handle_raw_datagram(&forged_ping, attacker_addr)
             .await
             .unwrap();
-        assert!(res.is_none(), "forged PeerPunchPingAuth must never promote active_path");
+        assert!(
+            res.is_none(),
+            "forged PeerPunchPingAuth must never promote active_path"
+        );
         assert!(host_tx.active_path().is_none());
 
         // Authentic MAC computed from client's SessionCipher promotes immediately
@@ -694,19 +740,22 @@ mod tests {
             TransportTier::Ipv4HolePunch,
             12345,
         );
-        let valid_ping = encode_stun_datagram(&prismadesk_proto::StunProbeMessage::PeerPunchPingAuth {
-            punch_token,
-            sender_device_id: "client".into(),
-            tier: TransportTier::Ipv4HolePunch,
-            send_ts_us: 12345,
-            auth_mac: valid_mac,
-        })
-        .unwrap();
+        let valid_ping =
+            encode_stun_datagram(&prismadesk_proto::StunProbeMessage::PeerPunchPingAuth {
+                punch_token,
+                sender_device_id: "client".into(),
+                tier: TransportTier::Ipv4HolePunch,
+                send_ts_us: 12345,
+                auth_mac: valid_mac,
+            })
+            .unwrap();
         let res = host_tx
             .handle_raw_datagram(&valid_ping, legit_addr)
             .await
             .unwrap();
-        assert!(matches!(res, Some(InboundMediaEvent::PathPromoted(p)) if p.remote_addr == legit_addr));
+        assert!(
+            matches!(res, Some(InboundMediaEvent::PathPromoted(p)) if p.remote_addr == legit_addr)
+        );
     }
 
     #[tokio::test]
@@ -717,8 +766,8 @@ mod tests {
 
         let client_sock = Arc::new(HybridSessionTransport::bind_dual_stack_any().unwrap());
         let host_sock = Arc::new(HybridSessionTransport::bind_dual_stack_any().unwrap());
-        let both_v6 =
-            client_sock.local_addr().unwrap().is_ipv6() && host_sock.local_addr().unwrap().is_ipv6();
+        let both_v6 = client_sock.local_addr().unwrap().is_ipv6()
+            && host_sock.local_addr().unwrap().is_ipv6();
 
         // Target via IPv6 loopback `[::1]` when dual-stack v6 is active, and test IPv4 `127.0.0.1` on the SAME socket!
         let host_port = host_sock.local_addr().unwrap().port();
@@ -741,11 +790,7 @@ mod tests {
             7,
         ));
         let host_tx = Arc::new(HybridSessionTransport::new(
-            host_sock,
-            session_id,
-            "host",
-            h_cipher,
-            7,
+            host_sock, session_id, "host", h_cipher, 7,
         ));
 
         // 1. Send >2KB (7680 bytes = 20ms 48kHz 8-ch 16-bit lossless PCM) over IPv4 mapped on dual-stack socket
@@ -854,14 +899,13 @@ mod tests {
                 transaction_id, ..
             }) = decode_stun_datagram(&buf[..n])
             {
-                let reply = encode_stun_datagram(
-                    &prismadesk_proto::StunProbeMessage::BindingResponse {
+                let reply =
+                    encode_stun_datagram(&prismadesk_proto::StunProbeMessage::BindingResponse {
                         transaction_id,
                         mapped_addr: "203.0.113.55:41000".parse().unwrap(),
                         server_port: s1_addr.port(),
-                    },
-                )
-                .unwrap();
+                    })
+                    .unwrap();
                 stun1.send_to(&reply, src).await.unwrap();
             }
         });
@@ -872,14 +916,13 @@ mod tests {
                 transaction_id, ..
             }) = decode_stun_datagram(&buf[..n])
             {
-                let reply = encode_stun_datagram(
-                    &prismadesk_proto::StunProbeMessage::BindingResponse {
+                let reply =
+                    encode_stun_datagram(&prismadesk_proto::StunProbeMessage::BindingResponse {
                         transaction_id,
                         mapped_addr: "203.0.113.55:41008".parse().unwrap(),
                         server_port: s2_addr.port(),
-                    },
-                )
-                .unwrap();
+                    })
+                    .unwrap();
                 stun2.send_to(&reply, src).await.unwrap();
             }
         });
@@ -965,11 +1008,7 @@ mod tests {
             1,
         ));
         let host_tx = Arc::new(HybridSessionTransport::new(
-            host_sock,
-            session_id,
-            "host",
-            h_cipher,
-            1,
+            host_sock, session_id, "host", h_cipher, 1,
         ));
         client_tx.set_direct_peer(proxy_addr, TransportTier::LanDirect);
         host_tx.set_direct_peer(proxy_addr, TransportTier::LanDirect);
@@ -995,18 +1034,12 @@ mod tests {
             }
         });
 
-        client_tx
-            .send_control(&ControlMessage::Ping {
-                client_send_us: 1001,
-            })
-            .await
-            .unwrap();
-        client_tx
-            .send_control(&ControlMessage::Ping {
-                client_send_us: 1002,
-            })
-            .await
-            .unwrap();
+        let state_1 =
+            ControlMessage::VideoFeedback(VideoFeedback::RequestKeyframe { track_id: 1001 });
+        let state_2 =
+            ControlMessage::VideoFeedback(VideoFeedback::RequestKeyframe { track_id: 1002 });
+        client_tx.send_control(&state_1).await.unwrap();
+        client_tx.send_control(&state_2).await.unwrap();
         assert_eq!(client_tx.pending_reliable_control_count(), 2);
 
         // Let client pump maintenance / receive selective ACK so seq 1 is fast-retransmitted
@@ -1026,15 +1059,11 @@ mod tests {
 
         assert!(matches!(
             ev1,
-            InboundMediaEvent::Control(ControlMessage::Ping {
-                client_send_us: 1001
-            })
+            InboundMediaEvent::Control(ref msg) if *msg == state_1
         ));
         assert!(matches!(
             ev2,
-            InboundMediaEvent::Control(ControlMessage::Ping {
-                client_send_us: 1002
-            })
+            InboundMediaEvent::Control(ref msg) if *msg == state_2
         ));
 
         let _ = pump_task.await;
@@ -1044,5 +1073,1219 @@ mod tests {
             "all reliable control frames must clear from retransmission queue once ACKed"
         );
         proxy_task.abort();
+    }
+
+    fn make_bind_ack(session_id: u64, peer_bound: bool) -> bytes::Bytes {
+        let body = encode_bincode(&RelayControlPacket::BindAck {
+            session_id,
+            peer_bound,
+        })
+        .unwrap();
+        let hdr = WireHeader::new(
+            ChannelKind::RelayEnvelope,
+            WireHeader::FLAG_RELAYED,
+            session_id,
+            0,
+            0,
+        );
+        let mut raw = BytesMut::with_capacity(WireHeader::LEN + body.len());
+        hdr.encode(&mut raw);
+        raw.extend_from_slice(&body);
+        raw.freeze()
+    }
+
+    #[tokio::test]
+    async fn reliable_control_never_skips_missing_seq_after_timeout_or_ooo_overflow() {
+        let client_key = DeviceIdentity::generate();
+        let host_key = DeviceIdentity::generate();
+        let session_id = 0x5151_7171;
+
+        let client_sock = Arc::new(HybridSessionTransport::bind_any_ipv4(0).unwrap());
+        let proxy_sock = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let host_sock = Arc::new(HybridSessionTransport::bind_any_ipv4(0).unwrap());
+
+        let client_addr: SocketAddr =
+            format!("127.0.0.1:{}", client_sock.local_addr().unwrap().port())
+                .parse()
+                .unwrap();
+        let proxy_addr = proxy_sock.local_addr().unwrap();
+        let host_addr: SocketAddr = format!("127.0.0.1:{}", host_sock.local_addr().unwrap().port())
+            .parse()
+            .unwrap();
+
+        let c_cipher = Arc::new(
+            SessionCipher::from_ecdh(&client_key, &host_key.public_bytes(), session_id, true)
+                .unwrap(),
+        );
+        let h_cipher = Arc::new(
+            SessionCipher::from_ecdh(&host_key, &client_key.public_bytes(), session_id, false)
+                .unwrap(),
+        );
+        let client_tx = Arc::new(HybridSessionTransport::new(
+            client_sock,
+            session_id,
+            "client",
+            c_cipher,
+            1,
+        ));
+        let host_tx = Arc::new(HybridSessionTransport::new(
+            host_sock, session_id, "host", h_cipher, 1,
+        ));
+        client_tx.set_direct_peer(proxy_addr, TransportTier::LanDirect);
+        host_tx.set_direct_peer(proxy_addr, TransportTier::LanDirect);
+
+        const TOTAL: u64 = 70;
+        let release_c2h = Arc::new(AtomicBool::new(false));
+        let release_proxy = Arc::clone(&release_c2h);
+        let proxy_task = tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            loop {
+                let Ok((n, src)) = proxy_sock.recv_from(&mut buf).await else {
+                    break;
+                };
+                if src == client_addr {
+                    let pkt_seq = WireHeader::decode(&buf[..n])
+                        .map(|h| h.packet_seq)
+                        .unwrap_or(u64::MAX);
+                    // Drop packet_seq 1 (the initial reliable seq 1 frame) and freeze c2h traffic
+                    // after the initial 70-frame burst until recovery is released.
+                    let forward = if pkt_seq == 1 {
+                        false
+                    } else if pkt_seq <= TOTAL {
+                        true
+                    } else {
+                        release_proxy.load(Ordering::Acquire)
+                    };
+                    if forward {
+                        let _ = proxy_sock.send_to(&buf[..n], host_addr).await;
+                    }
+                } else {
+                    let _ = proxy_sock.send_to(&buf[..n], client_addr).await;
+                }
+            }
+        });
+
+        // Send 70 reliable state messages while seq 1 is dropped; only seq 2..=70 reach the host.
+        for i in 1..=TOTAL {
+            client_tx
+                .send_control(&ControlMessage::VideoFeedback(
+                    VideoFeedback::RequestKeyframe { track_id: i as u16 },
+                ))
+                .await
+                .unwrap();
+        }
+        assert_eq!(client_tx.pending_reliable_control_count(), TOTAL as usize);
+
+        // Keep both endpoints pumped so ACKs and maintenance ticks are processed.
+        let host_pump = Arc::clone(&host_tx);
+        let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel::<ControlMessage>();
+        let host_task = tokio::spawn(async move {
+            loop {
+                match host_pump.recv_event().await {
+                    Ok(InboundMediaEvent::Control(msg)) => {
+                        if event_tx.send(msg).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+            }
+        });
+        let client_pump = Arc::clone(&client_tx);
+        let client_task = tokio::spawn(async move {
+            loop {
+                let _ = client_pump.recv_event().await;
+            }
+        });
+
+        // Wait well past the old 300 ms force-flush timeout while 64 out-of-order messages fill
+        // the receive buffer and 5 more overflow it.
+        tokio::time::sleep(Duration::from_millis(550)).await;
+        assert!(
+            event_rx.try_recv().is_err(),
+            "receiver must not skip missing seq 1 or deliver overflowed seqs after 300ms/64 packets"
+        );
+        assert!(
+            client_tx.pending_reliable_control_count() > 0,
+            "missing seq 1 must remain unacknowledged (no forged cumulative ACK)"
+        );
+
+        // Release retransmissions: seq 1 arrives, the buffered successors drain in order, and the
+        // overflowed tail is retransmitted and delivered in order as well.
+        release_c2h.store(true, Ordering::Release);
+        let mut received = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+        while received.len() < TOTAL as usize {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let msg = tokio::time::timeout(remaining, event_rx.recv())
+                .await
+                .expect("all reliable state messages must be delivered after retransmission")
+                .expect("event channel closed");
+            match msg {
+                ControlMessage::VideoFeedback(VideoFeedback::RequestKeyframe { track_id }) => {
+                    received.push(track_id as u64)
+                }
+                other => panic!("unexpected control message: {other:?}"),
+            }
+        }
+        assert_eq!(received, (1..=TOTAL).collect::<Vec<_>>());
+
+        let drain_deadline = Instant::now() + Duration::from_secs(2);
+        while client_tx.pending_reliable_control_count() != 0 && Instant::now() < drain_deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            client_tx.pending_reliable_control_count(),
+            0,
+            "all retransmitted messages must clear once acknowledged"
+        );
+        host_task.abort();
+        client_task.abort();
+        proxy_task.abort();
+    }
+
+    #[tokio::test]
+    async fn pure_pointer_move_batches_bypass_reliable_queue_and_sequence() {
+        let client_key = DeviceIdentity::generate();
+        let host_key = DeviceIdentity::generate();
+        let session_id = 0x600D_F00D;
+
+        let client_sock = Arc::new(HybridSessionTransport::bind_any_ipv4(0).unwrap());
+        let proxy_sock = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let host_sock = Arc::new(HybridSessionTransport::bind_any_ipv4(0).unwrap());
+
+        let client_addr: SocketAddr =
+            format!("127.0.0.1:{}", client_sock.local_addr().unwrap().port())
+                .parse()
+                .unwrap();
+        let proxy_addr = proxy_sock.local_addr().unwrap();
+        let host_addr: SocketAddr = format!("127.0.0.1:{}", host_sock.local_addr().unwrap().port())
+            .parse()
+            .unwrap();
+
+        let c_cipher = Arc::new(
+            SessionCipher::from_ecdh(&client_key, &host_key.public_bytes(), session_id, true)
+                .unwrap(),
+        );
+        let h_cipher = Arc::new(
+            SessionCipher::from_ecdh(&host_key, &client_key.public_bytes(), session_id, false)
+                .unwrap(),
+        );
+        let client_tx = Arc::new(HybridSessionTransport::new(
+            client_sock,
+            session_id,
+            "client",
+            c_cipher,
+            1,
+        ));
+        let host_tx = Arc::new(HybridSessionTransport::new(
+            host_sock, session_id, "host", h_cipher, 1,
+        ));
+        client_tx.set_direct_peer(proxy_addr, TransportTier::LanDirect);
+        host_tx.set_direct_peer(proxy_addr, TransportTier::LanDirect);
+
+        // Proxy drops the first c2h datagram (the initial reliable state message, reliable seq
+        // 1) and forwards everything after it.
+        let proxy_task = tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            let mut dropped_first_c2h = false;
+            loop {
+                let Ok((n, src)) = proxy_sock.recv_from(&mut buf).await else {
+                    break;
+                };
+                if src == client_addr {
+                    if !dropped_first_c2h {
+                        dropped_first_c2h = true;
+                        continue;
+                    }
+                    let _ = proxy_sock.send_to(&buf[..n], host_addr).await;
+                } else {
+                    let _ = proxy_sock.send_to(&buf[..n], client_addr).await;
+                }
+            }
+        });
+
+        // A reliable state message takes seq 1 and is dropped; it remains queued.
+        let first_state =
+            ControlMessage::VideoFeedback(VideoFeedback::RequestKeyframe { track_id: 7 });
+        client_tx.send_control(&first_state).await.unwrap();
+        assert_eq!(client_tx.pending_reliable_control_count(), 1);
+        assert_eq!(client_tx.next_reliable_control_seq_for_test(), 2);
+
+        let host_pump = Arc::clone(&host_tx);
+        let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel::<ControlMessage>();
+        let host_task = tokio::spawn(async move {
+            loop {
+                match host_pump.recv_event().await {
+                    Ok(InboundMediaEvent::Control(msg)) => {
+                        if event_tx.send(msg).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+            }
+        });
+
+        // 50 pure pointer-move batches must bypass the reliable stream entirely.
+        for i in 0..50u32 {
+            client_tx
+                .send_control(&ControlMessage::InputBatch(vec![
+                    InputEvent::MouseMoveAbsolute {
+                        surface_id: 0,
+                        norm_x: i as f32 / 100.0,
+                        norm_y: 0.25,
+                    },
+                    InputEvent::MouseMoveRelative {
+                        dx: i as i32,
+                        dy: -1,
+                    },
+                ]))
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            client_tx.pending_reliable_control_count(),
+            1,
+            "pure pointer moves must not enter the reliable queue"
+        );
+        assert_eq!(
+            client_tx.next_reliable_control_seq_for_test(),
+            2,
+            "pure pointer moves must not consume reliable sequence numbers"
+        );
+
+        // The host receives all 50 pointer batches promptly even though reliable seq 1 is missing.
+        let mut moves = 0usize;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while moves < 50 {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let msg = tokio::time::timeout(remaining, event_rx.recv())
+                .await
+                .expect("pointer moves must arrive while reliable seq 1 is still missing")
+                .expect("event channel closed");
+            match msg {
+                ControlMessage::InputBatch(events) => {
+                    assert!(events.iter().all(|event| matches!(
+                        event,
+                        InputEvent::MouseMoveAbsolute { .. } | InputEvent::MouseMoveRelative { .. }
+                    )));
+                    moves += 1;
+                }
+                other => panic!("unexpected event before reliable recovery: {other:?}"),
+            }
+        }
+
+        // A non-empty relative-only batch is also latest-state-wins and stays off the reliable queue.
+        let pure_relative =
+            ControlMessage::InputBatch(vec![InputEvent::MouseMoveRelative { dx: 3, dy: 4 }]);
+        client_tx.send_control(&pure_relative).await.unwrap();
+        assert_eq!(client_tx.pending_reliable_control_count(), 1);
+        assert_eq!(client_tx.next_reliable_control_seq_for_test(), 2);
+        let got_relative = tokio::time::timeout(Duration::from_secs(2), event_rx.recv())
+            .await
+            .expect("relative-only pointer move must arrive promptly")
+            .expect("event channel closed");
+        assert_eq!(got_relative, pure_relative);
+
+        // Mixed batches and empty batches stay strictly reliable.
+        let mixed = ControlMessage::InputBatch(vec![
+            InputEvent::MouseMoveAbsolute {
+                surface_id: 0,
+                norm_x: 0.5,
+                norm_y: 0.5,
+            },
+            InputEvent::KeyboardKey {
+                scancode: 0x1e,
+                vk_code: 0x41,
+                pressed: true,
+                is_extended: false,
+            },
+        ]);
+        let empty = ControlMessage::InputBatch(Vec::new());
+        client_tx.send_control(&mixed).await.unwrap();
+        client_tx.send_control(&empty).await.unwrap();
+        assert_eq!(client_tx.pending_reliable_control_count(), 3);
+        assert_eq!(
+            client_tx.next_reliable_control_seq_for_test(),
+            4,
+            "mixed and empty batches consume reliable sequence numbers"
+        );
+
+        // Pumping the client retransmits seq 1; the host drains seq 1..=3 in order.
+        let client_pump = Arc::clone(&client_tx);
+        let client_task = tokio::spawn(async move {
+            loop {
+                let _ = client_pump.recv_event().await;
+            }
+        });
+        let mut reliable_events = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        while reliable_events.len() < 3 {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let msg = tokio::time::timeout(remaining, event_rx.recv())
+                .await
+                .expect("reliable messages must arrive after seq 1 retransmission")
+                .expect("event channel closed");
+            reliable_events.push(msg);
+        }
+        assert_eq!(reliable_events[0], first_state);
+        assert_eq!(reliable_events[1], mixed);
+        assert_eq!(reliable_events[2], empty);
+
+        let drain_deadline = Instant::now() + Duration::from_secs(2);
+        while client_tx.pending_reliable_control_count() != 0 && Instant::now() < drain_deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(client_tx.pending_reliable_control_count(), 0);
+        host_task.abort();
+        client_task.abort();
+        proxy_task.abort();
+    }
+
+    #[tokio::test]
+    async fn relay_ticket_refreshes_on_bind_ack_and_keepalive_but_expired_ticket_is_not_revived() {
+        let client_key = DeviceIdentity::generate();
+        let host_key = DeviceIdentity::generate();
+        let session_id = 0x2020_1200;
+        let sock = Arc::new(HybridSessionTransport::bind_any_ipv4(0).unwrap());
+        let cipher = Arc::new(
+            SessionCipher::from_ecdh(&client_key, &host_key.public_bytes(), session_id, true)
+                .unwrap(),
+        );
+        let relay_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let relay_addr = relay_sock.local_addr().unwrap();
+        let tx = HybridSessionTransport::new(sock, session_id, "client", cipher, 1);
+        let ticket = RelayAllocation {
+            session_id,
+            relay_udp_addr: relay_addr,
+            relay_tls_addr: None,
+            auth_token: [0x5A; 16],
+            expires_in_secs: 5,
+        };
+        tx.set_relay_ticket(ticket.clone());
+        assert!(tx.relay_ticket_is_valid_for_test());
+
+        // A matching UDP BindAck refreshes the stored ticket timestamp.
+        tx.backdate_relay_ticket_for_test(Duration::from_secs(4));
+        assert!(tx.relay_ticket_refreshed_elapsed_for_test().unwrap() >= Duration::from_secs(3));
+        let bind_ack = make_bind_ack(session_id, true);
+        let ev = tx.handle_raw_datagram(&bind_ack, relay_addr).await.unwrap();
+        assert!(ev.is_none());
+        assert!(tx.relay_bound_ack());
+        assert!(tx.relay_peer_bound());
+        assert!(
+            tx.relay_ticket_refreshed_elapsed_for_test().unwrap() < Duration::from_secs(1),
+            "matching BindAck must refresh relay ticket timestamp"
+        );
+        assert!(tx.relay_ticket_is_valid_for_test());
+
+        // A BindAck for another session must not refresh or touch the stored ticket.
+        tx.backdate_relay_ticket_for_test(Duration::from_secs(4));
+        let wrong_ack = make_bind_ack(session_id.wrapping_add(1), false);
+        assert!(
+            tx.handle_raw_datagram(&wrong_ack, relay_addr)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(tx.relay_ticket_refreshed_elapsed_for_test().unwrap() >= Duration::from_secs(3));
+
+        // An already-expired ticket must not be revived by a late BindAck.
+        tx.backdate_relay_ticket_for_test(Duration::from_secs(10));
+        assert!(!tx.relay_ticket_is_valid_for_test());
+        assert!(
+            tx.handle_raw_datagram(&bind_ack, relay_addr)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            !tx.relay_ticket_is_valid_for_test(),
+            "expired relay ticket must not be revived by a late BindAck"
+        );
+        assert!(tx.relay_ticket_refreshed_elapsed_for_test().unwrap() >= Duration::from_secs(9));
+
+        // A successfully sent periodic BindSession keepalive refreshes a still-valid ticket.
+        tx.set_relay_ticket(ticket.clone());
+        tx.backdate_relay_ticket_for_test(Duration::from_secs(4));
+        tx.backdate_relay_keepalive_for_test(Duration::from_secs(30));
+        assert!(tx.poll_maintenance().await.unwrap().is_none());
+        assert!(
+            tx.relay_ticket_refreshed_elapsed_for_test().unwrap() < Duration::from_secs(1),
+            "successfully sent keepalive must refresh relay ticket timestamp"
+        );
+        assert!(tx.relay_ticket_is_valid_for_test());
+
+        let mut buf = [0u8; 512];
+        let (n, _) = tokio::time::timeout(Duration::from_secs(1), relay_sock.recv_from(&mut buf))
+            .await
+            .expect("keepalive datagram must reach the relay")
+            .unwrap();
+        let hdr = WireHeader::decode(&buf[..n]).unwrap();
+        assert_eq!(hdr.channel, ChannelKind::RelayEnvelope);
+        match decode_bincode::<RelayControlPacket>(&buf[WireHeader::LEN..n]).unwrap() {
+            RelayControlPacket::BindSession {
+                session_id: sid,
+                auth_token,
+                ..
+            } => {
+                assert_eq!(sid, session_id);
+                assert_eq!(auth_token, ticket.auth_token);
+            }
+            other => panic!("expected BindSession, got {other:?}"),
+        }
+
+        // An expired ticket causes poll_maintenance to return early without sending a keepalive.
+        tx.backdate_relay_ticket_for_test(Duration::from_secs(10));
+        tx.backdate_relay_keepalive_for_test(Duration::from_secs(30));
+        assert!(tx.poll_maintenance().await.unwrap().is_none());
+        assert!(!tx.relay_ticket_is_valid_for_test());
+        assert!(tx.relay_ticket_refreshed_elapsed_for_test().unwrap() >= Duration::from_secs(9));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), relay_sock.recv_from(&mut buf))
+                .await
+                .is_err(),
+            "expired ticket must not trigger keepalives"
+        );
+    }
+
+    #[tokio::test]
+    async fn tcp_relay_bind_ack_refreshes_stored_ticket() {
+        let client_key = DeviceIdentity::generate();
+        let host_key = DeviceIdentity::generate();
+        let session_id = 0x7878_4433;
+        let sock = Arc::new(HybridSessionTransport::bind_any_ipv4(0).unwrap());
+        let cipher = Arc::new(
+            SessionCipher::from_ecdh(&client_key, &host_key.public_bytes(), session_id, true)
+                .unwrap(),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tls_addr = listener.local_addr().unwrap();
+        let ticket = RelayAllocation {
+            session_id,
+            relay_udp_addr: "127.0.0.1:29999".parse().unwrap(),
+            relay_tls_addr: Some(tls_addr),
+            auth_token: [0x33; 16],
+            expires_in_secs: 5,
+        };
+        let tx = Arc::new(HybridSessionTransport::new(
+            sock, session_id, "client", cipher, 1,
+        ));
+
+        let server_tx = Arc::clone(&tx);
+        let server_task = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let len = stream.read_u16().await.unwrap() as usize;
+            let mut bind = vec![0u8; len];
+            stream.read_exact(&mut bind).await.unwrap();
+            // Backdate the ticket to nearly expired just before the BindAck arrives.
+            server_tx.backdate_relay_ticket_for_test(Duration::from_millis(4500));
+            let ack = make_bind_ack(session_id, true);
+            stream.write_u16(ack.len() as u16).await.unwrap();
+            stream.write_all(&ack).await.unwrap();
+            stream.flush().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        });
+
+        let path = tx.connect_tcp_relay(&ticket).await.unwrap();
+        assert_eq!(path.tier, TransportTier::RelayTls443);
+        assert!(tx.relay_bound_ack());
+        assert!(tx.relay_peer_bound());
+        let elapsed = tx
+            .relay_ticket_refreshed_elapsed_for_test()
+            .expect("ticket stored");
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "TCP BindAck must refresh relay ticket timestamp (elapsed={elapsed:?})"
+        );
+        assert!(tx.relay_ticket_is_valid_for_test());
+        server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn large_paced_control_message_is_fragmented_and_reassembled() {
+        let (client_tx, host_tx) = direct_pair(5151);
+
+        // ~280 KiB plain text -> ~244 fragments, crossing multiple 32-fragment pacing batches.
+        let text = "PrismaDesk paced clipboard payload ".repeat(8000);
+        let msg = ControlMessage::Clipboard(prismadesk_proto::ClipboardPayload::PlainText(text));
+        let expected = msg.clone();
+        let encoded_len = prismadesk_proto::encode_bincode(&msg).unwrap().len();
+        assert!(
+            encoded_len > 200_000,
+            "test payload must span many fragments, got {encoded_len}"
+        );
+
+        let sender = Arc::clone(&client_tx);
+        let send_task = tokio::spawn(async move { sender.send_control(&msg).await.unwrap() });
+
+        let ev = tokio::time::timeout(Duration::from_secs(10), host_tx.recv_event())
+            .await
+            .expect("paced fragmented control message must reassemble within 10s")
+            .expect("recv_event");
+        send_task.await.unwrap();
+        match ev {
+            InboundMediaEvent::Control(decoded) => assert_eq!(decoded, expected),
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    /// Builds a `ControlMessage::Clipboard(PlainText)` whose bincode encoding is exactly
+    /// `target_len` bytes, adjusting the string length for the bincode length prefix.
+    fn clipboard_message_with_encoded_len(target_len: usize) -> ControlMessage {
+        let empty = ControlMessage::Clipboard(ClipboardPayload::PlainText(String::new()));
+        let base = encode_bincode(&empty).unwrap().len();
+        let mut text_len = target_len.saturating_sub(base);
+        for _ in 0..8 {
+            let msg = ControlMessage::Clipboard(ClipboardPayload::PlainText("a".repeat(text_len)));
+            let len = encode_bincode(&msg).unwrap().len();
+            if len == target_len {
+                return msg;
+            }
+            if len < target_len {
+                text_len += target_len - len;
+            } else {
+                text_len -= len - target_len;
+            }
+        }
+        panic!("could not construct a clipboard message with encoded length {target_len}");
+    }
+
+    #[tokio::test]
+    async fn oversized_reliable_control_is_rejected_without_sequence_gap_and_next_state_delivered()
+    {
+        let (client_tx, host_tx) = direct_pair(0x1111_2222);
+
+        // Raw 8 MiB text already exceeds MAX_FRAGMENTED_MESSAGE_BYTES once the bincode envelope
+        // and reliable header are added.
+        let oversized = ControlMessage::Clipboard(ClipboardPayload::PlainText(
+            "x".repeat(MAX_FRAGMENTED_MESSAGE_BYTES),
+        ));
+        let err = client_tx
+            .send_control(&oversized)
+            .await
+            .expect_err("oversized reliable control must be rejected");
+        assert!(
+            matches!(err, NetError::Protocol(_)),
+            "unexpected error: {err:?}"
+        );
+        assert_eq!(
+            client_tx.pending_reliable_control_count(),
+            0,
+            "rejected message must not enter the reliable queue"
+        );
+        assert_eq!(
+            client_tx.next_reliable_control_seq_for_test(),
+            1,
+            "rejected message must not consume a reliable sequence number"
+        );
+
+        // Keep the sender pumped so ACKs are processed, then send two normal state messages:
+        // they must arrive in order as seq 1 and seq 2 with no permanent hole.
+        let client_pump = Arc::clone(&client_tx);
+        let client_task = tokio::spawn(async move {
+            loop {
+                let _ = client_pump.recv_event().await;
+            }
+        });
+
+        let first = ControlMessage::VideoFeedback(VideoFeedback::RequestKeyframe { track_id: 1 });
+        let second = ControlMessage::AudioConfig {
+            enabled: true,
+            codec: prismadesk_proto::AudioCodec::PcmI16Lossless,
+            sample_rate_hz: 48_000,
+            channels: 2,
+        };
+        client_tx.send_control(&first).await.unwrap();
+        let ev1 = tokio::time::timeout(Duration::from_secs(2), host_tx.recv_event())
+            .await
+            .expect("first state message after rejected oversized message must arrive")
+            .unwrap();
+        match ev1 {
+            InboundMediaEvent::Control(msg) => assert_eq!(msg, first),
+            other => panic!("unexpected event: {other:?}"),
+        }
+        client_tx.send_control(&second).await.unwrap();
+        let ev2 = tokio::time::timeout(Duration::from_secs(2), host_tx.recv_event())
+            .await
+            .expect("second state message must arrive in order")
+            .unwrap();
+        match ev2 {
+            InboundMediaEvent::Control(msg) => assert_eq!(msg, second),
+            other => panic!("unexpected event: {other:?}"),
+        }
+        let drain_deadline = Instant::now() + Duration::from_secs(2);
+        while client_tx.pending_reliable_control_count() != 0 && Instant::now() < drain_deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(client_tx.pending_reliable_control_count(), 0);
+        assert_eq!(client_tx.next_reliable_control_seq_for_test(), 3);
+        client_task.abort();
+    }
+
+    #[tokio::test]
+    async fn reliable_control_size_boundary_rejects_without_sequence_gap() {
+        // The worst-case header bound really covers bincode's maximum u32 varints.
+        let worst_header = encode_bincode(&prismadesk_proto::ReliableControlHeader {
+            reliable_seq: u32::MAX,
+            cumulative_ack: u32::MAX,
+        })
+        .unwrap();
+        assert!(worst_header.len() <= RELIABLE_CONTROL_HEADER_MAX_LEN);
+
+        let make_transport = |session_id: u64| {
+            let client_key = DeviceIdentity::generate();
+            let host_key = DeviceIdentity::generate();
+            let sock = Arc::new(HybridSessionTransport::bind_any_ipv4(0).unwrap());
+            let cipher = Arc::new(
+                SessionCipher::from_ecdh(&client_key, &host_key.public_bytes(), session_id, true)
+                    .unwrap(),
+            );
+            HybridSessionTransport::new(sock, session_id, "client", cipher, 1)
+        };
+
+        // Exact upper boundary accepted: encoded payload + worst-case header == 8 MiB.
+        let tx = make_transport(0x1001);
+        let at_limit = clipboard_message_with_encoded_len(
+            MAX_FRAGMENTED_MESSAGE_BYTES - RELIABLE_CONTROL_HEADER_MAX_LEN,
+        );
+        let err = tx.send_control(&at_limit).await.unwrap_err();
+        assert!(
+            matches!(err, NetError::NoActiveTransportPath),
+            "boundary-sized message must pass validation and fail only on the missing path: {err:?}"
+        );
+        assert_eq!(tx.pending_reliable_control_count(), 1);
+        assert_eq!(tx.next_reliable_control_seq_for_test(), 2);
+
+        // One byte over the boundary is rejected before allocating a sequence number.
+        let tx = make_transport(0x1002);
+        let over_limit = clipboard_message_with_encoded_len(
+            MAX_FRAGMENTED_MESSAGE_BYTES - RELIABLE_CONTROL_HEADER_MAX_LEN + 1,
+        );
+        let err = tx.send_control(&over_limit).await.unwrap_err();
+        assert!(matches!(err, NetError::Protocol(ref m) if m.contains("too large")));
+        assert_eq!(tx.pending_reliable_control_count(), 0);
+        assert_eq!(tx.next_reliable_control_seq_for_test(), 1);
+        // A following normal message still takes seq 1 (the rejection created no gap).
+        let normal = ControlMessage::VideoFeedback(VideoFeedback::RequestKeyframe { track_id: 3 });
+        assert!(matches!(
+            tx.send_control(&normal).await.unwrap_err(),
+            NetError::NoActiveTransportPath
+        ));
+        assert_eq!(tx.pending_reliable_control_count(), 1);
+        assert_eq!(tx.next_reliable_control_seq_for_test(), 2);
+    }
+
+    #[tokio::test]
+    async fn reliable_control_queue_count_limit_rejects_without_gap_and_recovers_after_ack() {
+        let (client_tx, host_tx) = direct_pair(0x2001);
+        let mut sent = Vec::new();
+        for i in 0..MAX_PENDING_RELIABLE_CONTROL_MESSAGES {
+            let msg = ControlMessage::VideoFeedback(VideoFeedback::RequestKeyframe {
+                track_id: i as u16,
+            });
+            client_tx.send_control(&msg).await.unwrap();
+            sent.push(msg);
+        }
+        assert_eq!(
+            client_tx.pending_reliable_control_count(),
+            MAX_PENDING_RELIABLE_CONTROL_MESSAGES
+        );
+        assert_eq!(
+            client_tx.next_reliable_control_seq_for_test(),
+            MAX_PENDING_RELIABLE_CONTROL_MESSAGES as u32 + 1
+        );
+
+        let extra =
+            ControlMessage::VideoFeedback(VideoFeedback::RequestKeyframe { track_id: 9999 });
+        let err = client_tx
+            .send_control(&extra)
+            .await
+            .expect_err("full reliable queue must reject new messages");
+        assert!(
+            matches!(err, NetError::Protocol(ref m) if m.contains("reliable control queue full")),
+            "unexpected error: {err:?}"
+        );
+        assert_eq!(
+            client_tx.pending_reliable_control_count(),
+            MAX_PENDING_RELIABLE_CONTROL_MESSAGES,
+            "rejected message must not enter the queue"
+        );
+        assert_eq!(
+            client_tx.next_reliable_control_seq_for_test(),
+            MAX_PENDING_RELIABLE_CONTROL_MESSAGES as u32 + 1,
+            "rejected message must not consume a reliable sequence number"
+        );
+
+        // Pump both ends so the host receives and ACKs the 256 queued messages in order.
+        let host_pump = Arc::clone(&host_tx);
+        let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel::<ControlMessage>();
+        let host_task = tokio::spawn(async move {
+            loop {
+                match host_pump.recv_event().await {
+                    Ok(InboundMediaEvent::Control(msg)) => {
+                        if event_tx.send(msg).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+            }
+        });
+        let client_pump = Arc::clone(&client_tx);
+        let client_task = tokio::spawn(async move {
+            loop {
+                let _ = client_pump.recv_event().await;
+            }
+        });
+        for (expected_idx, expected) in sent.iter().enumerate() {
+            let msg = tokio::time::timeout(Duration::from_secs(3), event_rx.recv())
+                .await
+                .unwrap_or_else(|_| panic!("message {expected_idx} was not delivered"))
+                .expect("event channel closed");
+            assert_eq!(&msg, expected);
+        }
+        let drain_deadline = Instant::now() + Duration::from_secs(3);
+        while client_tx.pending_reliable_control_count() != 0 && Instant::now() < drain_deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(client_tx.pending_reliable_control_count(), 0);
+
+        // After ACKs free the queue, a new message is accepted and delivered as the next seq.
+        let after =
+            ControlMessage::VideoFeedback(VideoFeedback::RequestKeyframe { track_id: 4242 });
+        client_tx.send_control(&after).await.unwrap();
+        let msg = tokio::time::timeout(Duration::from_secs(2), event_rx.recv())
+            .await
+            .expect("post-ACK message must be delivered")
+            .expect("event channel closed");
+        assert_eq!(msg, after);
+        assert_eq!(
+            client_tx.next_reliable_control_seq_for_test(),
+            MAX_PENDING_RELIABLE_CONTROL_MESSAGES as u32 + 2
+        );
+        host_task.abort();
+        client_task.abort();
+    }
+
+    #[tokio::test]
+    async fn reliable_control_queue_byte_limit_rejects_without_gap_and_ack_frees_space() {
+        let client_key = DeviceIdentity::generate();
+        let host_key = DeviceIdentity::generate();
+        let session_id = 0x2002;
+        let sock = Arc::new(HybridSessionTransport::bind_any_ipv4(0).unwrap());
+        let c_cipher = Arc::new(
+            SessionCipher::from_ecdh(&client_key, &host_key.public_bytes(), session_id, true)
+                .unwrap(),
+        );
+        let h_cipher =
+            SessionCipher::from_ecdh(&host_key, &client_key.public_bytes(), session_id, false)
+                .unwrap();
+        let tx = HybridSessionTransport::new(sock, session_id, "client", c_cipher, 1);
+
+        // ~6 MiB encoded each: two fit in the 16 MiB queue byte budget, a third does not.
+        let big_msg =
+            ControlMessage::Clipboard(ClipboardPayload::PlainText("b".repeat(6 * 1024 * 1024)));
+        for _ in 0..2 {
+            assert!(matches!(
+                tx.send_control(&big_msg).await.unwrap_err(),
+                NetError::NoActiveTransportPath
+            ));
+        }
+        assert_eq!(tx.pending_reliable_control_count(), 2);
+        assert_eq!(tx.next_reliable_control_seq_for_test(), 3);
+
+        let err = tx
+            .send_control(&big_msg)
+            .await
+            .expect_err("byte budget overflow must reject the message");
+        assert!(
+            matches!(err, NetError::Protocol(ref m) if m.contains("reliable control queue full")),
+            "unexpected error: {err:?}"
+        );
+        assert_eq!(tx.pending_reliable_control_count(), 2);
+        assert_eq!(tx.next_reliable_control_seq_for_test(), 3);
+
+        // Acknowledge seq 1 with a valid host-sealed ControlAckPacket: space is freed without
+        // touching the sequence counter, and a new normal message takes seq 3.
+        let ack = ControlAckPacket {
+            ack_seq: 1,
+            selective_bitmap: 0,
+        };
+        let ack_body = encode_bincode(&ack).unwrap();
+        let ack_hdr = WireHeader::new(
+            ChannelKind::Control,
+            WireHeader::FLAG_ENCRYPTED | WireHeader::FLAG_CONTROL_ACK,
+            session_id,
+            1,
+            0,
+        );
+        let sealed = h_cipher.seal_datagram(ack_hdr, &ack_body).unwrap();
+        tx.handle_raw_datagram(&sealed, "127.0.0.1:20000".parse().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(tx.pending_reliable_control_count(), 1);
+        assert_eq!(tx.next_reliable_control_seq_for_test(), 3);
+
+        let small = ControlMessage::VideoFeedback(VideoFeedback::RequestKeyframe { track_id: 55 });
+        assert!(matches!(
+            tx.send_control(&small).await.unwrap_err(),
+            NetError::NoActiveTransportPath
+        ));
+        assert_eq!(tx.pending_reliable_control_count(), 2);
+        assert_eq!(tx.next_reliable_control_seq_for_test(), 4);
+    }
+
+    #[tokio::test]
+    async fn ping_pong_stay_immediate_while_large_reliable_message_is_pending() {
+        let client_key = DeviceIdentity::generate();
+        let host_key = DeviceIdentity::generate();
+        let session_id = 0x3001;
+
+        let client_sock = Arc::new(HybridSessionTransport::bind_any_ipv4(0).unwrap());
+        let proxy_sock = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let host_sock = Arc::new(HybridSessionTransport::bind_any_ipv4(0).unwrap());
+        let client_addr: SocketAddr =
+            format!("127.0.0.1:{}", client_sock.local_addr().unwrap().port())
+                .parse()
+                .unwrap();
+        let proxy_addr = proxy_sock.local_addr().unwrap();
+        let host_addr: SocketAddr = format!("127.0.0.1:{}", host_sock.local_addr().unwrap().port())
+            .parse()
+            .unwrap();
+
+        let c_cipher = Arc::new(
+            SessionCipher::from_ecdh(&client_key, &host_key.public_bytes(), session_id, true)
+                .unwrap(),
+        );
+        let h_cipher = Arc::new(
+            SessionCipher::from_ecdh(&host_key, &client_key.public_bytes(), session_id, false)
+                .unwrap(),
+        );
+        let client_tx = Arc::new(HybridSessionTransport::new(
+            client_sock,
+            session_id,
+            "client",
+            c_cipher,
+            1,
+        ));
+        let host_tx = Arc::new(HybridSessionTransport::new(
+            host_sock, session_id, "host", h_cipher, 1,
+        ));
+        client_tx.set_direct_peer(proxy_addr, TransportTier::LanDirect);
+        host_tx.set_direct_peer(proxy_addr, TransportTier::LanDirect);
+
+        // The proxy drops fragmented (large) datagrams while `drop_large` is set, forwarding
+        // only small datagrams such as Ping/Pong.
+        let drop_large = Arc::new(AtomicBool::new(true));
+        let proxy_drop = Arc::clone(&drop_large);
+        let proxy_task = tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            loop {
+                let Ok((n, src)) = proxy_sock.recv_from(&mut buf).await else {
+                    break;
+                };
+                let dst = if src == client_addr {
+                    host_addr
+                } else {
+                    client_addr
+                };
+                if n > 800 && proxy_drop.load(Ordering::Acquire) {
+                    continue;
+                }
+                let _ = proxy_sock.send_to(&buf[..n], dst).await;
+            }
+        });
+
+        // Queue a large reliable clipboard message (~200 KiB -> ~180 fragments); every fragment
+        // is dropped, so it stays pending and keeps retransmitting.
+        let text = "PrismaDesk large pending clipboard payload ".repeat(5000);
+        let expected_text = text.clone();
+        let large_msg = ControlMessage::Clipboard(ClipboardPayload::PlainText(text));
+        client_tx.send_control(&large_msg).await.unwrap();
+        assert_eq!(client_tx.pending_reliable_control_count(), 1);
+        assert_eq!(client_tx.next_reliable_control_seq_for_test(), 2);
+
+        // Pump both peer receive loops and collect decoded Control events.
+        let host_pump = Arc::clone(&host_tx);
+        let (host_event_tx, mut host_event_rx) =
+            tokio::sync::mpsc::unbounded_channel::<ControlMessage>();
+        let host_task = tokio::spawn(async move {
+            loop {
+                match host_pump.recv_event().await {
+                    Ok(InboundMediaEvent::Control(msg)) => {
+                        if host_event_tx.send(msg).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+            }
+        });
+        let client_pump = Arc::clone(&client_tx);
+        let (client_event_tx, mut client_event_rx) =
+            tokio::sync::mpsc::unbounded_channel::<ControlMessage>();
+        let client_task = tokio::spawn(async move {
+            loop {
+                match client_pump.recv_event().await {
+                    Ok(InboundMediaEvent::Control(msg)) => {
+                        if client_event_tx.send(msg).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+            }
+        });
+
+        // Ping must reach the host immediately despite the pending large reliable message.
+        let ping = ControlMessage::Ping {
+            client_send_us: 123_456,
+        };
+        let ping_started = Instant::now();
+        client_tx.send_control(&ping).await.unwrap();
+        let got_ping = tokio::time::timeout(Duration::from_millis(500), host_event_rx.recv())
+            .await
+            .expect("Ping must not be blocked by the pending large reliable message")
+            .expect("host event channel closed");
+        assert_eq!(got_ping, ping);
+        assert!(ping_started.elapsed() < Duration::from_millis(500));
+
+        // The Pong reply must come back immediately and consume no reliable sequence number.
+        let pong = ControlMessage::Pong {
+            client_send_us: 123_456,
+            host_recv_us: 999,
+        };
+        host_tx.send_control(&pong).await.unwrap();
+        let got_pong = tokio::time::timeout(Duration::from_millis(500), client_event_rx.recv())
+            .await
+            .expect("Pong must not be blocked by the pending large reliable message")
+            .expect("client event channel closed");
+        assert_eq!(got_pong, pong);
+        assert_eq!(client_tx.pending_reliable_control_count(), 1);
+        assert_eq!(
+            client_tx.next_reliable_control_seq_for_test(),
+            2,
+            "Ping/Pong must bypass the reliable queue and sequence space"
+        );
+
+        // Let the large message through: the next whole-message retransmission must reassemble
+        // and be acknowledged.
+        drop_large.store(false, Ordering::Release);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut got_large = None;
+        while got_large.is_none() && tokio::time::Instant::now() < deadline {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            match tokio::time::timeout(remaining, host_event_rx.recv()).await {
+                Ok(Some(ControlMessage::Clipboard(ClipboardPayload::PlainText(got_text)))) => {
+                    got_large = Some(got_text)
+                }
+                Ok(Some(other)) => {
+                    panic!("unexpected control message while waiting for clipboard: {other:?}")
+                }
+                Ok(None) | Err(_) => break,
+            }
+        }
+        assert_eq!(
+            got_large.expect("large clipboard must deliver once fragments flow"),
+            expected_text
+        );
+        let drain_deadline = Instant::now() + Duration::from_secs(3);
+        while client_tx.pending_reliable_control_count() != 0 && Instant::now() < drain_deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(client_tx.pending_reliable_control_count(), 0);
+        assert_eq!(client_tx.next_reliable_control_seq_for_test(), 2);
+        host_task.abort();
+        client_task.abort();
+        proxy_task.abort();
+    }
+
+    #[tokio::test]
+    async fn fragmented_reassembly_refreshes_and_scales_timeout_before_expiry() {
+        let client_key = DeviceIdentity::generate();
+        let host_key = DeviceIdentity::generate();
+        let sock = Arc::new(HybridSessionTransport::bind_any_ipv4(0).unwrap());
+        let cipher = Arc::new(
+            SessionCipher::from_ecdh(&client_key, &host_key.public_bytes(), 0x4001, true).unwrap(),
+        );
+        let tx = HybridSessionTransport::new(sock, 0x4001, "client", cipher, 1);
+        let fragment = |message_id: u32, index: u16, count: u16, fill: u8, len: usize| {
+            let mut v = Vec::with_capacity(8 + len);
+            v.extend_from_slice(&message_id.to_be_bytes());
+            v.extend_from_slice(&index.to_be_bytes());
+            v.extend_from_slice(&count.to_be_bytes());
+            v.extend(std::iter::repeat_n(fill, len));
+            v
+        };
+        tx.set_reassembly_timeout_base_for_test(Duration::from_millis(50));
+
+        // (a) Refresh: a 3-fragment message times out after 50 ms + 6 ms = 56 ms. Fragments
+        // arrive 35 ms apart, so the ~70 ms span exceeds the timeout unless each one refreshes
+        // the message's last-update time.
+        let f10 = fragment(1, 0, 3, b'a', 8);
+        let f11 = fragment(1, 1, 3, b'b', 8);
+        let f12 = fragment(1, 2, 3, b'c', 8);
+        assert!(
+            tx.accept_fragment_for_test(ChannelKind::Control, &f10)
+                .is_none()
+        );
+        tokio::time::sleep(Duration::from_millis(35)).await;
+        assert!(
+            tx.accept_fragment_for_test(ChannelKind::Control, &f11)
+                .is_none()
+        );
+        tokio::time::sleep(Duration::from_millis(35)).await;
+        let body = tx
+            .accept_fragment_for_test(ChannelKind::Control, &f12)
+            .expect(
+                "refreshing per fragment must keep slow reassembly alive past the base timeout",
+            );
+        let mut expected = vec![b'a'; 8];
+        expected.extend_from_slice(&[b'b'; 8]);
+        expected.extend_from_slice(&[b'c'; 8]);
+        assert_eq!(&body[..], &expected[..]);
+
+        // (b) Size scaling: a 200-fragment message gets 50 ms + 400 ms = 450 ms. A 120 ms gap
+        // exceeds the base timeout but stays within the scaled one.
+        let count: u16 = 200;
+        assert!(
+            tx.accept_fragment_for_test(ChannelKind::Control, &fragment(2, 0, count, 0x5A, 4))
+                .is_none()
+        );
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let mut completed = None;
+        for idx in 1..count {
+            completed = tx
+                .accept_fragment_for_test(ChannelKind::Control, &fragment(2, idx, count, 0x5A, 4));
+            if idx + 1 < count {
+                assert!(completed.is_none());
+            }
+        }
+        let body = completed.expect("size-scaled timeout must keep a large reassembly alive");
+        assert_eq!(body.len(), count as usize * 4);
+
+        // (c) Truly abandoned partial messages still expire and release their buffers.
+        tx.set_reassembly_timeout_base_for_test(Duration::from_millis(30));
+        assert!(
+            tx.accept_fragment_for_test(ChannelKind::Control, &fragment(3, 0, 2, 1, 4))
+                .is_none()
+        );
+        assert_eq!(tx.pending_reassembly_count_for_test(), 1);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        // Feeding the remaining fragment triggers the purge: the stale first fragment is gone,
+        // so the new arrival starts a fresh incomplete reassembly instead of completing.
+        assert!(
+            tx.accept_fragment_for_test(ChannelKind::Control, &fragment(3, 1, 2, 1, 4))
+                .is_none()
+        );
+        assert_eq!(tx.pending_reassembly_count_for_test(), 1);
+
+        // Default timeout scales for an 8 MiB (~7282-fragment) message well past the 5 s base.
+        let scaled = HybridSessionTransport::reassembly_timeout_for_test(
+            MAX_FRAGMENTED_MESSAGE_BYTES.div_ceil(1152),
+        );
+        assert!(scaled > Duration::from_secs(15), "scaled={scaled:?}");
+        assert!(scaled <= Duration::from_secs(30));
+    }
+
+    #[tokio::test]
+    async fn dead_tcp_relay_fails_back_to_udp_relay_and_keeps_sending() {
+        let client_key = DeviceIdentity::generate();
+        let host_key = DeviceIdentity::generate();
+        let session_id = 0x7007_4433;
+        let sock = Arc::new(HybridSessionTransport::bind_any_ipv4(0).unwrap());
+        let cipher = Arc::new(
+            SessionCipher::from_ecdh(&client_key, &host_key.public_bytes(), session_id, true)
+                .unwrap(),
+        );
+        let relay_udp_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let relay_udp_addr = relay_udp_sock.local_addr().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tls_addr = listener.local_addr().unwrap();
+        let ticket = RelayAllocation {
+            session_id,
+            relay_udp_addr,
+            relay_tls_addr: Some(tls_addr),
+            auth_token: [0x66; 16],
+            expires_in_secs: 30,
+        };
+        let tx = Arc::new(HybridSessionTransport::new(
+            sock, session_id, "client", cipher, 1,
+        ));
+
+        let server_task = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let len = stream.read_u16().await.unwrap() as usize;
+            let mut bind = vec![0u8; len];
+            stream.read_exact(&mut bind).await.unwrap();
+            let ack = make_bind_ack(session_id, true);
+            stream.write_u16(ack.len() as u16).await.unwrap();
+            stream.write_all(&ack).await.unwrap();
+            stream.flush().await.unwrap();
+            // Simulate the relay server closing the TCP connection (EOF / write failure).
+            drop(stream);
+        });
+
+        let path = tx.connect_tcp_relay(&ticket).await.unwrap();
+        assert_eq!(path.tier, TransportTier::RelayTls443);
+        server_task.await.unwrap();
+
+        // recv_event observes the closed TCP reader channel / maintenance detects the dead
+        // connection and returns the promoted UDP relay fallback.
+        let ev = tokio::time::timeout(Duration::from_secs(2), tx.recv_event())
+            .await
+            .expect("dead TCP relay must produce a failback event")
+            .unwrap();
+        let new_path = match ev {
+            InboundMediaEvent::PathPromoted(path) => path,
+            other => panic!("expected PathPromoted, got {other:?}"),
+        };
+        assert_eq!(new_path.tier, TransportTier::RelayUdp);
+        assert!(new_path.is_relayed);
+        assert_eq!(new_path.remote_addr, relay_udp_addr);
+        assert_eq!(tx.active_path().unwrap().tier, TransportTier::RelayUdp);
+        assert!(!tx.tcp_relay_alive_for_test());
+        assert!(!tx.has_tcp_inbound_receiver_for_test());
+
+        // The fallback must have sent a UDP BindSession to relay_udp_addr.
+        let mut buf = [0u8; 512];
+        let (n, _) =
+            tokio::time::timeout(Duration::from_secs(1), relay_udp_sock.recv_from(&mut buf))
+                .await
+                .expect("UDP relay fallback must send BindSession")
+                .unwrap();
+        let hdr = WireHeader::decode(&buf[..n]).unwrap();
+        assert_eq!(hdr.channel, ChannelKind::RelayEnvelope);
+        match decode_bincode::<RelayControlPacket>(&buf[WireHeader::LEN..n]).unwrap() {
+            RelayControlPacket::BindSession {
+                session_id: sid,
+                auth_token,
+                ..
+            } => {
+                assert_eq!(sid, session_id);
+                assert_eq!(auth_token, ticket.auth_token);
+            }
+            other => panic!("expected BindSession, got {other:?}"),
+        }
+
+        // Subsequent sends now use the UDP relay path.
+        let state = ControlMessage::VideoFeedback(VideoFeedback::RequestKeyframe { track_id: 5 });
+        tx.send_control(&state).await.unwrap();
+        let (n, _) =
+            tokio::time::timeout(Duration::from_secs(1), relay_udp_sock.recv_from(&mut buf))
+                .await
+                .expect("outbound control must use the UDP relay after fallback")
+                .unwrap();
+        let hdr = WireHeader::decode(&buf[..n]).unwrap();
+        assert_eq!(hdr.channel, ChannelKind::Control);
+        assert_ne!(hdr.flags & WireHeader::FLAG_RELIABLE_CONTROL, 0);
+        assert_ne!(hdr.flags & WireHeader::FLAG_ENCRYPTED, 0);
     }
 }

@@ -20,24 +20,29 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLACKNESS, BeginPaint, DIB_RGB_COLORS, EndPaint,
-    HALFTONE, HBRUSH, InvalidateRect, PAINTSTRUCT, PatBlt, RGBQUAD, SRCCOPY, SetBrushOrgEx,
-    SetStretchBltMode, StretchDIBits, UpdateWindow,
+    GetMonitorInfoW, HALFTONE, HBRUSH, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+    MonitorFromWindow, PAINTSTRUCT, PatBlt, RGBQUAD, SRCCOPY, SetBrushOrgEx, SetStretchBltMode,
+    StretchDIBits, UpdateWindow,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, SetFocus};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, ReleaseCapture, SetCapture, SetFocus,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW,
-    DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetClientRect, GetSystemMetrics,
-    GetWindowLongPtrW, GetWindowRect, HICON, IDC_ARROW, LoadCursorW, MSG, PM_REMOVE, PeekMessageW,
-    PostQuitMessage, RegisterClassExW, SM_CXSCREEN, SM_CYSCREEN, SW_SHOW, SetWindowLongPtrW,
-    ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WM_CAPTURECHANGED, WM_DESTROY, WM_KEYDOWN,
-    WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
-    WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_PAINT, WM_QUIT, WM_RBUTTONDOWN,
-    WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW,
-    WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    DestroyWindow, DispatchMessageW, GWL_STYLE, GWLP_USERDATA, GetClientRect, GetSystemMetrics,
+    GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, HICON, IDC_ARROW, LoadCursorW, MSG,
+    PM_REMOVE, PeekMessageW, PostQuitMessage, RegisterClassExW, SM_CXSCREEN, SM_CYSCREEN, SW_SHOW,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
+    SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, ShowWindow, TranslateMessage,
+    WINDOW_EX_STYLE, WINDOWPLACEMENT, WM_CAPTURECHANGED, WM_DESTROY, WM_KEYDOWN, WM_KEYUP,
+    WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_PAINT, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW,
+    WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
 
@@ -45,6 +50,10 @@ use crate::decoder::DecodedFrame;
 
 /// Virtual-key code for `Q`, used with Ctrl and Shift to quit locally.
 const VK_Q: u16 = 0x51;
+/// Virtual-key code for `F`, used with Ctrl, Alt and Shift to toggle local fullscreen.
+const VK_F: u16 = 0x46;
+/// Virtual-key code for the generic Alt key.
+const VK_MENU: u16 = 0x12;
 /// Virtual-key code for the generic Shift key.
 const VK_SHIFT: u16 = 0x10;
 /// Virtual-key code for the generic Control key.
@@ -230,6 +239,67 @@ fn released_buttons(surface_id: u64, mask: u8) -> Vec<InputEvent> {
         .collect()
 }
 
+/// Decision for an `F` key event evaluated against the Ctrl+Alt+Shift+F fullscreen hotkey.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FullscreenHotkeyAction {
+    /// Let the key go through the normal tracker and remote-forwarding path.
+    Forward,
+    /// Swallow the key and toggle local borderless fullscreen.
+    Toggle,
+    /// Swallow the key without toggling (auto-repeat or matching release).
+    Swallow,
+}
+
+/// Decides how an `F` key event interacts with the local fullscreen hotkey.
+///
+/// Only `F` with Ctrl+Alt+Shift held becomes a local toggle; every other key (including bare
+/// `F11`) returns [`FullscreenHotkeyAction::Forward`] so the remote host receives it. Once a
+/// toggle press is swallowed, `hotkey_down` keeps the matching release swallowed even if the
+/// modifiers are released first.
+fn fullscreen_hotkey_action(
+    key: KeyId,
+    pressed: bool,
+    is_repeat: bool,
+    modifiers_down: bool,
+    hotkey_down: &mut bool,
+) -> FullscreenHotkeyAction {
+    if key.vk != VK_F {
+        return FullscreenHotkeyAction::Forward;
+    }
+    // While the chord's initial press is still held, swallow every repeat and the matching
+    // release even if modifiers were released first, so the remote never sees an orphan F down.
+    if *hotkey_down {
+        if !pressed {
+            *hotkey_down = false;
+        }
+        return FullscreenHotkeyAction::Swallow;
+    }
+    if !pressed {
+        return FullscreenHotkeyAction::Forward;
+    }
+    if !modifiers_down {
+        return FullscreenHotkeyAction::Forward;
+    }
+    *hotkey_down = true;
+    if is_repeat {
+        FullscreenHotkeyAction::Swallow
+    } else {
+        FullscreenHotkeyAction::Toggle
+    }
+}
+
+/// Returns `true` when Ctrl, Alt and Shift are all held right now.
+///
+/// Reads modifier state with `GetAsyncKeyState` instead of relying on modifier messages seen so
+/// far, so the chord works even if a modifier was pressed before the viewer had focus.
+fn fullscreen_modifiers_down() -> bool {
+    // SAFETY: `GetAsyncKeyState` takes a virtual-key code and has no pointer preconditions.
+    unsafe {
+        let down = |vk: u16| (GetAsyncKeyState(i32::from(vk)) as u16 & 0x8000) != 0;
+        down(VK_CONTROL) && down(VK_MENU) && down(VK_SHIFT)
+    }
+}
+
 /// Letterboxed rectangle `(x, y, width, height)` that shows a `src_width` x `src_height`
 /// picture inside a `client_width` x `client_height` area without distortion. Painting and
 /// pointer mapping both use it, so a click lands where the picture shows it.
@@ -289,6 +359,14 @@ struct WindowState {
     ctrl_down: bool,
     /// Whether Shift is currently held locally.
     shift_down: bool,
+    /// Whether the window is currently in borderless fullscreen.
+    fullscreen: bool,
+    /// Window placement saved when entering fullscreen, restored when leaving.
+    saved_placement: WINDOWPLACEMENT,
+    /// Original `GWL_STYLE` saved when entering fullscreen, restored when leaving.
+    saved_style: isize,
+    /// Set while the Ctrl+Alt+Shift+F chord is held so its F release is swallowed too.
+    fullscreen_hotkey_down: bool,
     /// Presses and releases that came back from the host's own injection and were dropped.
     echoes_dropped: u64,
 }
@@ -400,6 +478,26 @@ impl WindowState {
             VK_CONTROL | VK_LCONTROL | VK_RCONTROL => self.ctrl_down = pressed,
             _ => {}
         }
+        // Ctrl+Alt+Shift+F toggles local borderless fullscreen. Both the press and its matching
+        // release are consumed so the remote host never sees the F key; bare F11 and every other
+        // key keep going through the normal scancode path below.
+        if key.vk == VK_F {
+            let modifiers = pressed && fullscreen_modifiers_down();
+            match fullscreen_hotkey_action(
+                key,
+                pressed,
+                is_repeat,
+                modifiers,
+                &mut self.fullscreen_hotkey_down,
+            ) {
+                FullscreenHotkeyAction::Forward => {}
+                FullscreenHotkeyAction::Toggle => {
+                    toggle_fullscreen(hwnd, self);
+                    return;
+                }
+                FullscreenHotkeyAction::Swallow => return,
+            }
+        }
         if pressed && key.vk == VK_Q && self.ctrl_down && self.shift_down {
             // Local quit. WM_DESTROY releases Ctrl and Shift on the host.
             // SAFETY: `hwnd` is the live viewer window and this runs on its owning thread.
@@ -449,6 +547,72 @@ impl WindowState {
         self.send(events);
         self.ctrl_down = false;
         self.shift_down = false;
+        self.fullscreen_hotkey_down = false;
+    }
+}
+
+/// Toggles borderless fullscreen covering the monitor the window is currently on.
+///
+/// Entering fullscreen saves the placement and `GWL_STYLE`, swaps `WS_OVERLAPPEDWINDOW` for
+/// `WS_POPUP | WS_VISIBLE` and stretches the window over the monitor's `rcMonitor` rectangle;
+/// leaving restores the saved style and placement and forces a frame recalculation.
+fn toggle_fullscreen(hwnd: HWND, state: &mut WindowState) {
+    // SAFETY: all calls operate on this thread's live `hwnd` and stack structs whose
+    // `length`/`cbSize` fields are initialized before use; coordinates are virtual-screen pixels.
+    unsafe {
+        if !state.fullscreen {
+            state.saved_placement.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
+            if GetWindowPlacement(hwnd, &mut state.saved_placement).is_err() {
+                return;
+            }
+            let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            let mut monitor = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(hmon, &mut monitor).as_bool() {
+                let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+                state.saved_style = style;
+                let fullscreen_style =
+                    ((style as u32) & !WS_OVERLAPPEDWINDOW.0) | WS_POPUP.0 | WS_VISIBLE.0;
+                SetWindowLongPtrW(hwnd, GWL_STYLE, fullscreen_style as isize);
+                // Cover the monitor's full `rcMonitor` rectangle; `SWP_FRAMECHANGED` makes
+                // Windows recalculate the client area for the new borderless style.
+                let rect = monitor.rcMonitor;
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    rect.left,
+                    rect.top,
+                    rect.right - rect.left,
+                    rect.bottom - rect.top,
+                    SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE,
+                );
+                state.fullscreen = true;
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+        } else {
+            SetWindowLongPtrW(hwnd, GWL_STYLE, state.saved_style);
+            let _ = SetWindowPlacement(hwnd, &state.saved_placement);
+            // `SetWindowPlacement` restores position/size for the restored style; this pass
+            // forces the non-client frame to recalculate without moving or resizing again.
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE
+                    | SWP_NOSIZE
+                    | SWP_NOZORDER
+                    | SWP_NOOWNERZORDER
+                    | SWP_FRAMECHANGED
+                    | SWP_NOACTIVATE,
+            );
+            state.fullscreen = false;
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
     }
 }
 
@@ -526,6 +690,13 @@ impl ViewerWindow {
                 tracker: InputTracker::default(),
                 ctrl_down: false,
                 shift_down: false,
+                fullscreen: false,
+                saved_placement: WINDOWPLACEMENT {
+                    length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+                    ..Default::default()
+                },
+                saved_style: (WS_OVERLAPPEDWINDOW | WS_VISIBLE).0 as isize,
+                fullscreen_hotkey_down: false,
                 echoes_dropped: 0,
             });
             let state_ptr: *mut WindowState = &mut *state;
@@ -572,6 +743,17 @@ impl ViewerWindow {
     /// Presses and releases that came back from the host's own injection and were dropped.
     pub fn echoes_dropped(&self) -> u64 {
         self.state.echoes_dropped
+    }
+
+    /// Toggles borderless fullscreen over the monitor the window currently occupies.
+    ///
+    /// Entering saves the placement and style, switches the window to `WS_POPUP | WS_VISIBLE`
+    /// and covers the monitor rectangle; leaving restores both. The same toggle is bound to
+    /// Ctrl+Alt+Shift+F inside the window procedure.
+    pub fn toggle_fullscreen(&mut self) {
+        if !self.hwnd.0.is_null() {
+            toggle_fullscreen(self.hwnd, &mut self.state);
+        }
     }
 
     /// Stores the frame as the picture to paint and repaints the window.
@@ -660,6 +842,12 @@ unsafe extern "system" fn wnd_proc(
         }
         let state = &mut *state;
         match msg {
+            WM_SIZE => {
+                // Painting and pointer mapping re-read `GetClientRect`, so a repaint is all
+                // that is needed after a resize or fullscreen toggle.
+                let _ = InvalidateRect(Some(hwnd), None, false);
+                LRESULT(0)
+            }
             WM_PAINT => {
                 paint(hwnd, state);
                 LRESULT(0)
@@ -942,6 +1130,49 @@ mod tests {
         assert!(button_from_message(WM_MOUSEMOVE, WPARAM(0)).is_none());
         assert!(is_button_down(WM_MBUTTONDOWN));
         assert!(!is_button_down(WM_MBUTTONUP));
+    }
+
+    #[test]
+    fn fullscreen_hotkey_only_toggles_for_ctrl_alt_shift_f() {
+        let f = key_id(0x21, VK_F, false);
+        let f11 = key_id(0x57, 0x7A, false);
+        let mut held = false;
+        // Bare F (and F11 even with modifiers) forwards to the remote host.
+        assert_eq!(
+            fullscreen_hotkey_action(f, true, false, false, &mut held),
+            FullscreenHotkeyAction::Forward
+        );
+        assert_eq!(
+            fullscreen_hotkey_action(f11, true, false, true, &mut held),
+            FullscreenHotkeyAction::Forward
+        );
+        // Full chord toggles once on the initial press; auto-repeat is swallowed.
+        assert_eq!(
+            fullscreen_hotkey_action(f, true, false, true, &mut held),
+            FullscreenHotkeyAction::Toggle
+        );
+        assert!(held);
+        assert_eq!(
+            fullscreen_hotkey_action(f, true, true, true, &mut held),
+            FullscreenHotkeyAction::Swallow
+        );
+        // An auto-repeat after the modifiers are released must also stay swallowed rather than
+        // leaking an F key-down without a matching key-up to the remote host.
+        assert_eq!(
+            fullscreen_hotkey_action(f, true, true, false, &mut held),
+            FullscreenHotkeyAction::Swallow
+        );
+        // The matching release stays swallowed even if modifiers were released first.
+        assert_eq!(
+            fullscreen_hotkey_action(f, false, false, false, &mut held),
+            FullscreenHotkeyAction::Swallow
+        );
+        assert!(!held);
+        // A release whose press was forwarded still goes through.
+        assert_eq!(
+            fullscreen_hotkey_action(f, false, false, false, &mut held),
+            FullscreenHotkeyAction::Forward
+        );
     }
 
     #[test]

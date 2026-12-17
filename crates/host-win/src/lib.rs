@@ -23,6 +23,9 @@
 //! - [`input_power`]: Win32 `SendInput` input injection and Session 0 power commands.
 //! - [`clipboard_win`]: Win32 clipboard synchronization for text, HTML and PNG/CF_DIB with echo
 //!   suppression.
+//! - [`control_banner`]: topmost click-through "remote control in progress" banner shown on the
+//!   controlled desktop only while an authenticated session is active.
+//! - [`net_info`]: local network-interface MAC enumeration reported in signaling `Register`.
 //! - [`privacy_curtain`]: local blackout curtain windows and low-level physical input lockout.
 //! - [`display_reconciler`]: platform-independent client display topology reconciliation with a
 //!   mockable side-effect backend.
@@ -43,6 +46,9 @@ pub mod capture_dxgi_wgc;
 /// Win32 clipboard synchronization with PlainText, HTML and PNG/CF_DIB codecs and echo
 /// suppression.
 pub mod clipboard_win;
+/// Topmost click-through "remote control in progress" banner shown on the controlled desktop
+/// only while at least one authenticated remote-control session is active.
+pub mod control_banner;
 /// Platform-independent client display topology reconciliation with a mockable side-effect
 /// backend.
 pub mod display_reconciler;
@@ -56,6 +62,8 @@ pub mod gpu_shader;
 pub mod idd_client;
 /// Win32 `SendInput` input injection and Session 0 power commands.
 pub mod input_power;
+/// Local network-interface MAC enumeration for signaling `Register` Wake-on-LAN hints.
+pub mod net_info;
 /// NVENC SDK ABI definitions pinned to the SDK header layout.
 mod nvenc_api;
 /// Local privacy curtain windows (`WDA_EXCLUDEFROMCAPTURE`) and low-level physical input
@@ -71,10 +79,12 @@ pub mod virtual_display;
 pub use audio_wasapi::*;
 pub use capture_dxgi_wgc::*;
 pub use clipboard_win::*;
+pub use control_banner::*;
 pub use display_reconciler::*;
 pub use encode_nvenc::*;
 pub use gpu_shader::*;
 pub use input_power::*;
+pub use net_info::*;
 pub use nvenc_api::*;
 pub use privacy_curtain::*;
 pub use seamless_app::*;

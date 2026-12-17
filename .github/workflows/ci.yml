@@ -1,0 +1,87 @@
+# PrismaDesk CI: compile checks plus the safe offline test suites.
+#
+# Deliberately does NOT run `cargo test --workspace`: the workspace contains unignored
+# live-desktop tests (screen capture, audio, clipboard, input injection) that require an
+# interactive desktop session and must stay opt-in on real hardware.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  core-protocol:
+    name: Protocol & transport tests (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run protocol and transport unit tests
+        run: cargo test --locked -p prismadesk-proto -p prismadesk-net --lib
+
+  serverd-wake:
+    name: Serverd & wake-buddy tests (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run serverd local-network integration tests
+        run: >
+          cargo test --locked -p prismadesk-serverd
+          --lib
+          --test signaling_flow
+          --test relay_forward
+          --test stun_probe
+          --test wake_flow
+      - name: Run wake-buddy tests
+        run: cargo test --locked -p prismadesk-wake-buddy
+
+  client-core:
+    name: Client core tests (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run client-core unit tests
+        run: cargo test --locked -p prismadesk-client-core --lib
+      - name: Run loopback session integration tests
+        run: cargo test --locked -p prismadesk-client-core --test asymmetric_and_relay_roads
+
+  windows-workspace:
+    name: Workspace compile & config tests (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Check every workspace target
+        run: cargo check --locked --workspace --all-targets
+      - name: Run desktop config tests
+        run: cargo test --locked -p prismadesk-desktop --bin prismadesk-desktop -- config::tests::
+      - name: Run desktop CLI role tests
+        run: cargo test --locked -p prismadesk-desktop --bin prismadesk-desktop -- cli_flags_enforce_controller_only_and_enable_host_cleanly
+
+  macos-client:
+    name: Desktop client compile (macOS)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Check macOS desktop client
+        run: cargo check --locked -p prismadesk-desktop --bin prismadesk-desktop

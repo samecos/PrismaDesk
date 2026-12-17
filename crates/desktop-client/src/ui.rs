@@ -67,6 +67,133 @@ enum Page {
     Remote,
 }
 
+/// Vertical thickness (logical points) of the top-center hot zone that reveals the immersive
+/// pin bar while fullscreen.
+const PIN_BAR_HOT_ZONE_HEIGHT: f32 = 6.0;
+/// Half-width fraction of the viewport around the horizontal center covered by the hot zone
+/// (the centered 40%–60% band on a typical wide window).
+const PIN_BAR_HOT_ZONE_HALF_WIDTH_FRACTION: f32 = 0.10;
+/// How long the pointer must continuously touch the top-center hot zone before the pin bar
+/// appears.
+const PIN_BAR_SHOW_DELAY: Duration = Duration::from_millis(180);
+/// Grace period after the pointer leaves both the hot zone and the revealed pin bar before an
+/// unpinned bar auto-hides.
+const PIN_BAR_HIDE_LINGER: Duration = Duration::from_millis(600);
+
+/// Returns whether `pos` touches the top-center edge hot zone of `screen`.
+///
+/// The zone spans the full top `PIN_BAR_HOT_ZONE_HEIGHT` points inside `screen` and the
+/// centered ±10% horizontal band (40%–60% of the width).
+fn point_in_pin_hot_zone(screen: egui::Rect, pos: egui::Pos2) -> bool {
+    if screen.width() <= 0.0 || screen.height() <= 0.0 {
+        return false;
+    }
+    let dx = pos.x - screen.center().x;
+    let half_band = screen.width() * PIN_BAR_HOT_ZONE_HALF_WIDTH_FRACTION;
+    let dy = pos.y - screen.top();
+    dx >= -half_band && dx <= half_band && dy >= 0.0 && dy <= PIN_BAR_HOT_ZONE_HEIGHT
+}
+
+/// Returns whether the cockpit should use the chrome-less immersive remote layout.
+fn immersive_layout_active(fullscreen: bool, page: Page, session_count: usize) -> bool {
+    fullscreen && page == Page::Remote && session_count > 0
+}
+
+/// Pure auto-hide state machine for the immersive top-center pin bar.
+///
+/// The gate is driven once per frame with the pointer classification:
+/// - `in_hot_zone`: pointer touches the top-center reveal edge;
+/// - `in_bar`: pointer is over the revealed capsule.
+///
+/// An unpinned bar stays hidden until the pointer has remained in the hot zone continuously
+/// for `PIN_BAR_SHOW_DELAY` (180 ms). Once revealed, leaving both regions starts the
+/// `PIN_BAR_HIDE_LINGER` grace period before auto-hiding. Pinning keeps the bar visible
+/// regardless of pointer position until unpinned.
+#[derive(Debug, Default)]
+struct EdgeHoverGate {
+    /// First timestamp of the current continuous top-zone hover while hidden.
+    hover_since: Option<Instant>,
+    /// First timestamp after the pointer left both the hot zone and bar while visible.
+    linger_since: Option<Instant>,
+    /// Whether the capsule is currently revealed (unpinned visibility state).
+    visible: bool,
+    /// Whether the operator pinned the capsule open.
+    pinned: bool,
+}
+
+impl EdgeHoverGate {
+    /// Advances the gate to `now` and returns whether the capsule should be visible.
+    fn update(&mut self, now: Instant, in_hot_zone: bool, in_bar: bool) -> bool {
+        let active = in_hot_zone || in_bar;
+        if self.pinned {
+            self.visible = true;
+            self.hover_since = None;
+            self.linger_since = None;
+            return true;
+        }
+        if self.visible {
+            if active {
+                self.linger_since = None;
+            } else {
+                let since = *self.linger_since.get_or_insert(now);
+                if now.saturating_duration_since(since) >= PIN_BAR_HIDE_LINGER {
+                    self.visible = false;
+                    self.linger_since = None;
+                    self.hover_since = None;
+                }
+            }
+            return self.visible;
+        }
+        self.linger_since = None;
+        if in_hot_zone {
+            match self.hover_since {
+                Some(since) if now.saturating_duration_since(since) >= PIN_BAR_SHOW_DELAY => {
+                    self.visible = true;
+                    self.hover_since = None;
+                }
+                Some(_) => {}
+                None => self.hover_since = Some(now),
+            }
+        } else {
+            self.hover_since = None;
+        }
+        self.visible
+    }
+
+    /// Toggles pinning. Pinning reveals the bar immediately; unpinning starts the hide grace.
+    fn toggle_pin(&mut self, now: Instant) {
+        self.pinned = !self.pinned;
+        if self.pinned {
+            self.visible = true;
+            self.hover_since = None;
+            self.linger_since = None;
+        } else {
+            self.hover_since = None;
+            self.linger_since = self.visible.then_some(now);
+        }
+    }
+
+    /// Resets visibility, hover timers and pin state (on leaving immersive/fullscreen).
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Whether the capsule should be painted right now.
+    fn is_visible(&self) -> bool {
+        self.pinned || self.visible
+    }
+
+    /// Whether the operator pinned the capsule open.
+    fn is_pinned(&self) -> bool {
+        self.pinned
+    }
+
+    /// Whether the gate needs a fast repaint tick (≤16 ms) to evaluate its timers promptly.
+    fn needs_fast_tick(&self) -> bool {
+        self.hover_since.is_some() || (self.is_visible() && !self.pinned)
+    }
+}
+
 /// How a remote screen image is sized inside its tile or panel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScaleMode {
@@ -225,6 +352,8 @@ struct Viewer {
     satellites_rx: std_mpsc::Receiver<SatelliteInputEvent>,
     /// Whether native satellite windows are currently open for this session.
     satellites_open: bool,
+    /// Display id of the satellite window that currently holds OS focus, if any.
+    satellite_focused_display: Option<u32>,
     /// Last cursor tuple `(surface_id, x, y, shape_hash, visible)` forwarded to satellite windows.
     last_cursor_seq_sent: (u64, i32, i32, u64, bool),
     /// Display `surface_id` most recently targeted by the pointer.
@@ -245,6 +374,18 @@ struct Viewer {
     last_clipboard_chars: Option<usize>,
     /// Local timestamp of the last decoded frame, shown as frame staleness in tile badges.
     last_frame_at: Option<Instant>,
+    /// Last time each track's decoder was locally reset after an error (rate-limits retries).
+    track_error_reset_at: BTreeMap<u16, Instant>,
+}
+
+/// Identifies the configured manual peer whose first-use TOFU pin is awaiting capture after a
+/// successful connection.
+#[derive(Debug, Clone)]
+struct ManualPinTarget {
+    /// Target host device id from the manual peer entry.
+    device_id: String,
+    /// Signaling override stored on the peer (empty = locally configured server).
+    signaling: String,
 }
 
 /// Result sent by the background connection task to the UI thread.
@@ -295,6 +436,9 @@ pub struct DesktopApp {
     broadcast_input: bool,
     /// Label of the in-flight connection attempt, shown while the worker connects.
     connecting: Option<String>,
+    /// Manual peer metadata captured when a manual connection is queued; consumed on success to
+    /// persist the first-use host public key pin, or cleared on failure.
+    pending_manual_pin: Option<ManualPinTarget>,
     /// Most recent status or error banner.
     notice: Option<Notice>,
     /// Currently selected top-level page.
@@ -305,10 +449,21 @@ pub struct DesktopApp {
     evt_rx: std_mpsc::Receiver<WorkerEvent>,
     /// Input fields for adding a manual cross-network peer on the devices page.
     new_peer: ManualPeer,
-    /// Password used for outgoing connections; empty = this machine's own password.
+    /// Password used for outgoing connections; empty sends an empty password (never this
+    /// machine's own access password).
     connect_password: String,
     /// Last text copied/pasted locally (fallback when OS clipboard read is unavailable).
     last_local_clipboard: String,
+    /// True while the main eframe window is in native borderless fullscreen.
+    fullscreen: bool,
+    /// Auto-hide state machine for the immersive top-center pin bar.
+    pin_bar: EdgeHoverGate,
+    /// Last painted pin-bar rectangle in screen coordinates; pointer events inside it are left
+    /// for egui widgets instead of being translated to the remote host.
+    pin_bar_rect: Option<egui::Rect>,
+    /// Latest pointer position observed in raw input, updated even when events are consumed by
+    /// remote capture, used to drive the top-edge reveal gate.
+    raw_pointer_pos: Option<egui::Pos2>,
     /// Low-level `WH_KEYBOARD_LL` system chord grabber (`Alt+Tab`, `Win+*`, operator chords).
     chord_grabber: Option<SystemChordGrabber>,
     /// Native Windows clipboard manager used for image/HTML clipboard formats and change polling.
@@ -405,6 +560,7 @@ impl DesktopApp {
             active_session_idx: 0,
             broadcast_input: false,
             connecting: None,
+            pending_manual_pin: None,
             notice: None,
             page: Page::Devices,
             cmd_tx,
@@ -413,9 +569,14 @@ impl DesktopApp {
                 device_id: String::new(),
                 name: String::new(),
                 signaling: String::new(),
+                pinned_host_pubkey: String::new(),
             },
             connect_password: String::new(),
             last_local_clipboard: String::new(),
+            fullscreen: false,
+            pin_bar: EdgeHoverGate::default(),
+            pin_bar_rect: None,
+            raw_pointer_pos: None,
             chord_grabber: SystemChordGrabber::start().ok(),
             #[cfg(windows)]
             os_clipboard: prismadesk_host::clipboard_win::WinClipboardManager::new(),
@@ -440,6 +601,7 @@ impl DesktopApp {
                     route,
                     password,
                     label: target.to_string(),
+                    pinned_host_pubkey: None,
                 });
             }
             Err(err) => self.notify(err, true),
@@ -587,17 +749,28 @@ impl DesktopApp {
             route,
             password,
             label: peer.beacon.device_name.clone(),
+            pinned_host_pubkey: None,
         });
     }
 
     /// Connects to a saved cross-network peer at `index` in `cfg.manual_peers`.
     ///
     /// Manual peers always use the signaling cluster route; a non-empty peer signaling endpoint
-    /// overrides this machine's configured server address. Missing peers are ignored, and an
-    /// error notice is shown when no cluster can be resolved.
+    /// overrides this machine's configured server address. A non-empty `pinned_host_pubkey` must
+    /// be a valid 64-character hex X25519 key and is enforced before the handshake; a malformed
+    /// pin aborts with an error notice. An empty pin trusts the first connection and is persisted
+    /// from the negotiated host key on success. Missing peers are ignored, and an error notice is
+    /// shown when no cluster can be resolved.
     fn connect_to_manual_peer(&mut self, index: usize) {
         let Some(peer) = self.cfg.manual_peers.get(index).cloned() else {
             return;
+        };
+        let pinned_host_pubkey = match peer.pinned_host_pubkey_bytes() {
+            Ok(pin) => pin,
+            Err(err) => {
+                self.notify(format!("无法连接：{err}"), true);
+                return;
+            }
         };
         let signaling = (!peer.signaling.trim().is_empty()).then(|| peer.signaling.as_str());
         let Some(cluster) = self.cluster_for(signaling) else {
@@ -607,48 +780,96 @@ impl DesktopApp {
             );
             return;
         };
-        self.start_connect(ConnectRequest {
+        let label = if peer.name.trim().is_empty() {
+            peer.device_id.clone()
+        } else {
+            peer.name.clone()
+        };
+        let pin_target = ManualPinTarget {
+            device_id: peer.device_id.clone(),
+            signaling: peer.signaling.clone(),
+        };
+        if self.start_connect(ConnectRequest {
             route: Route::Cluster {
                 cluster,
-                device_id: peer.device_id.clone(),
+                device_id: peer.device_id,
             },
             password: self.outgoing_password(),
-            label: if peer.name.trim().is_empty() {
-                peer.device_id.clone()
-            } else {
-                peer.name.clone()
-            },
-        });
+            label,
+            pinned_host_pubkey,
+        }) {
+            self.pending_manual_pin = Some(pin_target);
+        }
+    }
+
+    /// Records the first negotiated host public key for the manual peer that just connected.
+    ///
+    /// Runs only when the connection was queued by [`Self::connect_to_manual_peer`], the
+    /// matching configured peer still has an empty pin, and the session exposed a host key.
+    /// Existing pins are never overwritten; save failures surface as an error notice without
+    /// affecting the established session.
+    fn pin_manual_peer_if_first_connect(&mut self, remote: &ViewerSession) {
+        let Some(target) = self.pending_manual_pin.take() else {
+            return;
+        };
+        let Some(index) = self.cfg.manual_peers.iter().position(|peer| {
+            peer.device_id == target.device_id && peer.signaling.trim() == target.signaling.trim()
+        }) else {
+            return;
+        };
+        if self.cfg.manual_peers[index].has_pinned_host_pubkey() {
+            return;
+        }
+        let Some(host_pubkey) = remote.session.host_pubkey_x25519() else {
+            self.notify("已连接，但未获取到对方主机公钥，未能记录钉扎指纹", true);
+            return;
+        };
+        let peer = &mut self.cfg.manual_peers[index];
+        peer.set_pinned_host_pubkey(host_pubkey);
+        let display = if peer.name.trim().is_empty() {
+            peer.device_id.clone()
+        } else {
+            peer.name.clone()
+        };
+        let saved = config::save(&self.cfg, &self.cfg_path);
+        self.draft = self.cfg.clone();
+        match saved {
+            Ok(()) => self.notify(
+                format!("已首次记录并钉扎「{display}」的主机公钥指纹，后续连接将校验该公钥"),
+                false,
+            ),
+            Err(err) => self.notify(format!("已连接，但保存主机公钥钉扎失败：{err}"), true),
+        }
     }
 
     /// Returns the password used for outgoing connections.
     ///
-    /// Uses the trimmed operator-entered password when present, otherwise falls back to this
-    /// machine's own configured access password (an empty password stays empty).
+    /// Only the trimmed operator-entered password is used; leaving it empty sends an empty
+    /// password and never reuses this machine's own configured access password (which must not
+    /// leak to a remote host).
     fn outgoing_password(&self) -> String {
-        let entered = self.connect_password.trim();
-        if entered.is_empty() {
-            self.cfg.password.clone()
-        } else {
-            entered.to_string()
-        }
+        self.connect_password.trim().to_string()
     }
 
-    /// Queues a connection request for the background worker.
+    /// Queues a connection request for the background worker, returning whether it was queued.
     ///
-    /// Ignores the request while another attempt is in flight. Before queuing it releases any
-    /// captured modifiers so they cannot stick on an existing remote host, then records the
-    /// request label for the progress indicator. A closed worker channel becomes an error notice.
-    fn start_connect(&mut self, request: ConnectRequest) {
+    /// Ignores the request while another attempt is in flight. Before queuing it clears any
+    /// previous manual-peer pin target, releases any captured modifiers so they cannot stick on
+    /// an existing remote host, then records the request label for the progress indicator. A
+    /// closed worker channel becomes an error notice.
+    fn start_connect(&mut self, request: ConnectRequest) -> bool {
         if self.connecting.is_some() {
-            return;
+            return false;
         }
+        self.pending_manual_pin = None;
         self.release_captured_modifiers();
         self.connecting = Some(request.label.clone());
         if self.cmd_tx.send((request, self.cfg.clone())).is_err() {
             self.connecting = None;
             self.notify("连接线程不可用", true);
+            return false;
         }
+        true
     }
 
     /// Releases held inputs and modifiers on every session and uncaptures them.
@@ -675,6 +896,72 @@ impl DesktopApp {
         }
     }
 
+    /// Whether the fullscreen immersive remote layout (no persistent chrome) is active.
+    fn immersive_active(&self) -> bool {
+        immersive_layout_active(self.fullscreen, self.page, self.sessions.len())
+    }
+
+    /// Switches the main eframe viewport into or out of native borderless fullscreen.
+    ///
+    /// Sends `ViewportCommand::Fullscreen` only when the state actually changes and resets the
+    /// pin-bar gate so every entry starts with a hidden capsule.
+    fn set_fullscreen(&mut self, fullscreen: bool) {
+        if self.fullscreen == fullscreen {
+            return;
+        }
+        self.fullscreen = fullscreen;
+        self.pin_bar.reset();
+        self.pin_bar_rect = None;
+        self.ctx
+            .send_viewport_cmd(egui::ViewportCommand::Fullscreen(fullscreen));
+    }
+
+    /// Toggles immersive fullscreen for the remote cockpit.
+    ///
+    /// Entering requires an active remote session; exiting is always allowed so the operator
+    /// can never get trapped in fullscreen.
+    fn toggle_fullscreen(&mut self) {
+        if self.fullscreen {
+            self.set_fullscreen(false);
+        } else if self.page == Page::Remote && !self.sessions.is_empty() {
+            self.set_fullscreen(true);
+        } else {
+            self.notify("请先连接并进入远程桌面会话，再开启全屏", true);
+        }
+    }
+
+    /// Toggles audio output for the active session and sends the updated `AudioConfig`.
+    fn toggle_active_audio_mute(&mut self) {
+        if let Some(v) = self.sessions.get_mut(self.active_session_idx) {
+            v.audio_enabled = !v.audio_enabled;
+            v.audio_player.set_muted(!v.audio_enabled);
+            let _ = v.remote.session.send_control(ControlMessage::AudioConfig {
+                enabled: v.audio_enabled,
+                codec: AudioCodec::PcmI16Lossless,
+                sample_rate_hz: 48_000,
+                channels: 2,
+            });
+        }
+    }
+
+    /// Toggles host privacy mode for the active session.
+    fn toggle_active_privacy_mode(&mut self) {
+        if let Some(v) = self.sessions.get_mut(self.active_session_idx) {
+            let next = !v.privacy_mode_active;
+            v.privacy_mode_active = next;
+            let _ = v.remote.session.send_virtual_display(
+                VirtualDisplayCommand::SetPrivacyMode {
+                    blank_physical_monitors: next,
+                    block_physical_input: next,
+                    mute_local_speakers: false,
+                },
+            );
+            let _ = v.remote.session.send_virtual_display(
+                VirtualDisplayCommand::SetPrivacyBlankPhysicalMonitors { enabled: next },
+            );
+        }
+    }
+
     /// Disconnects and removes the session at `idx`.
     ///
     /// Releases modifiers if the session was captured, drops the viewer (which stops its audio
@@ -697,6 +984,8 @@ impl DesktopApp {
             if self.page == Page::Remote {
                 self.page = Page::Devices;
             }
+            // Never leave the operator inside a chrome-less fullscreen with no session.
+            self.set_fullscreen(false);
         } else if self.active_session_idx >= self.sessions.len() {
             self.active_session_idx = self.sessions.len() - 1;
         }
@@ -712,6 +1001,7 @@ impl DesktopApp {
         if self.page == Page::Remote {
             self.page = Page::Devices;
         }
+        self.set_fullscreen(false);
     }
 
     /// Sends a control message to the active session, or broadcasts across ALL connected sessions
@@ -804,6 +1094,16 @@ impl DesktopApp {
     /// track slot's RGBA sink to the matching window. Closing clears the RGBA sinks and closes
     /// all windows, returning rendering to the embedded Multi-Screen Wall.
     fn toggle_active_satellite_windows(&mut self) {
+        #[cfg(not(windows))]
+        {
+            self.notify(
+                "原生 D3D11 卫星多屏窗口仅支持 Windows；当前平台请在主窗口内使用多屏平铺视图",
+                true,
+            );
+            return;
+        }
+        #[cfg(windows)]
+        {
         let Some(viewer) = self.sessions.get_mut(self.active_session_idx) else {
             return;
         };
@@ -813,6 +1113,7 @@ impl DesktopApp {
             }
             viewer.satellites.close_all();
             viewer.satellites_open = false;
+            viewer.satellite_focused_display = None;
             self.notify("已关闭原生多屏独立窗口，恢复主控舱内嵌同显", false);
         } else {
             let Some(topo) = viewer.remote.session.topology() else {
@@ -839,7 +1140,7 @@ impl DesktopApp {
                         })
                         .map_or(did as u16, |(tid, _, _)| *tid)
                 },
-                false,
+                true,
             ) {
                 self.notify(format!("开启原生 D3D11 多屏窗口失败：{err}"), true);
                 return;
@@ -853,11 +1154,12 @@ impl DesktopApp {
             viewer.satellites_open = true;
             self.notify(
                 format!(
-                    "已弹出 {} 个原生 D3D11 Flip-Model (ALLOW_TEARING) 独立显示器窗口（F11 切换无边框 1:1 全屏）",
+                    "已弹出 {} 个原生 D3D11 Flip-Model (ALLOW_TEARING) 独立显示器窗口（Ctrl+Alt+Shift+F 切换无边框 1:1 全屏；裸 F11 转发给远端）",
                     displays.len()
                 ),
                 false,
             );
+        }
         }
     }
 
@@ -919,6 +1221,9 @@ impl DesktopApp {
                     label,
                     route,
                 } => {
+                    // TOFU: persist the first negotiated host key for this manual peer before
+                    // the session is moved into the viewer list (failure only shows a notice).
+                    self.pin_manual_peer_if_first_connect(&remote);
                     let initial_layout = if self.cfg.multi_screen_all_at_once {
                         MonitorLayoutMode::AllScreensWall
                     } else {
@@ -974,6 +1279,7 @@ impl DesktopApp {
                         satellites,
                         satellites_rx: sat_rx,
                         satellites_open: false,
+                        satellite_focused_display: None,
                         last_cursor_seq_sent: (u64::MAX, 0, 0, 0, false),
                         surface_id: primary_surface,
                         last_topology_display_count: initial_disp_count,
@@ -984,11 +1290,15 @@ impl DesktopApp {
                         allow_next_clipboard_pull: false,
                         last_clipboard_chars: None,
                         last_frame_at: None,
+                        track_error_reset_at: BTreeMap::new(),
                     });
                     self.active_session_idx = self.sessions.len() - 1;
                     self.page = Page::Remote;
                 }
-                WorkerEvent::Failed(err) => self.notify(err, true),
+                WorkerEvent::Failed(err) => {
+                    self.pending_manual_pin = None;
+                    self.notify(err, true);
+                }
             }
         }
 
@@ -1093,17 +1403,7 @@ impl DesktopApp {
                         self.broadcast_input = !self.broadcast_input;
                     }
                     OperatorHotkeyAction::TogglePrivacyMode => {
-                        if let Some(v) = self.sessions.get_mut(self.active_session_idx) {
-                            let next = !v.privacy_mode_active;
-                            v.privacy_mode_active = next;
-                            let _ = v.remote.session.send_virtual_display(
-                                VirtualDisplayCommand::SetPrivacyMode {
-                                    blank_physical_monitors: next,
-                                    block_physical_input: next,
-                                    mute_local_speakers: false,
-                                },
-                            );
-                        }
+                        self.toggle_active_privacy_mode();
                     }
                     OperatorHotkeyAction::PullRemoteClipboard => {
                         if let Some(v) = self.sessions.get_mut(self.active_session_idx)
@@ -1120,19 +1420,30 @@ impl DesktopApp {
                         self.push_local_clipboard_to_targets();
                     }
                     OperatorHotkeyAction::ToggleAudioMute => {
-                        if let Some(v) = self.sessions.get_mut(self.active_session_idx) {
-                            v.audio_enabled = !v.audio_enabled;
-                            v.audio_player.set_muted(!v.audio_enabled);
-                            let _ = v.remote.session.send_control(ControlMessage::AudioConfig {
-                                enabled: v.audio_enabled,
-                                codec: AudioCodec::PcmI16Lossless,
-                                sample_rate_hz: 48_000,
-                                channels: 2,
-                            });
-                        }
+                        self.toggle_active_audio_mute();
                     }
                     OperatorHotkeyAction::ToggleNativeSatelliteWindows => {
                         self.toggle_active_satellite_windows();
+                    }
+                    OperatorHotkeyAction::ToggleFullscreen => {
+                        // The global low-level hook swallows Ctrl+Alt+Shift+F even while a native
+                        // satellite window has focus, so route it to that satellite when one is
+                        // focused; otherwise toggle the main cockpit window.
+                        let focused_satellite = self
+                            .sessions
+                            .get(self.active_session_idx)
+                            .and_then(|v| {
+                                v.satellites_open
+                                    .then_some(v.satellite_focused_display)
+                                    .flatten()
+                            });
+                        if let Some(display_id) = focused_satellite {
+                            if let Some(viewer) = self.sessions.get(self.active_session_idx) {
+                                viewer.satellites.toggle_fullscreen(display_id);
+                            }
+                        } else {
+                            self.toggle_fullscreen();
+                        }
                     }
                     OperatorHotkeyAction::SendCtrlAltDel => {
                         self.send_target_control(ControlMessage::Power(
@@ -1232,12 +1543,22 @@ impl DesktopApp {
                         }
                         SatelliteInputEvent::WindowClosed { display_id } => {
                             viewer.satellites.close_window(display_id);
+                            if viewer.satellite_focused_display == Some(display_id) {
+                                viewer.satellite_focused_display = None;
+                            }
                             if viewer.satellites.active_display_ids().is_empty() {
                                 viewer.satellites_open = false;
+                                viewer.satellite_focused_display = None;
                             }
                         }
-                        SatelliteInputEvent::FullscreenToggled { .. }
-                        | SatelliteInputEvent::FocusChanged { .. } => {}
+                        SatelliteInputEvent::FocusChanged { display_id, focused } => {
+                            if focused {
+                                viewer.satellite_focused_display = Some(display_id);
+                            } else if viewer.satellite_focused_display == Some(display_id) {
+                                viewer.satellite_focused_display = None;
+                            }
+                        }
+                        SatelliteInputEvent::FullscreenToggled { .. } => {}
                     }
                 }
                 if !sat_direct_events.is_empty() {
@@ -1332,9 +1653,12 @@ impl DesktopApp {
             viewer
                 .track_rects
                 .retain(|track_id, _| live_track_ids.contains(track_id));
+            viewer
+                .track_error_reset_at
+                .retain(|track_id, _| live_track_ids.contains(track_id));
 
             // Upload newly decoded frames for ALL active tracks simultaneously (mipmap_mode = None)!
-            let mut track_error = None;
+            let mut track_errors: Vec<(u16, String)> = Vec::new();
             for (track_id, _meta, slot) in viewer.remote.tracks.track_snapshots() {
                 if viewer.satellites_open {
                     let did = viewer
@@ -1372,36 +1696,51 @@ impl DesktopApp {
                     }
                     viewer.last_frame_at = Some(Instant::now());
                 }
-                if track_error.is_none() {
-                    track_error = slot.error();
+                if let Some(error) = slot.error() {
+                    track_errors.push((track_id, error));
                 }
             }
 
-            if let Some(error) = track_error {
-                dropped_sessions.push((idx, format!("{} 解码失败：{error}", viewer.label)));
-            } else {
-                match viewer.remote.session.stats().state {
-                    SessionConnectionState::Disconnected | SessionConnectionState::Failed => {
-                        let detail = viewer
-                            .remote
-                            .events
-                            .lock()
-                            .iter()
-                            .rev()
-                            .find_map(|event| match event {
-                                UiEvent::ConnectionStateChanged { detail, .. } => {
-                                    Some(detail.clone())
-                                }
-                                _ => None,
-                            })
-                            .unwrap_or_else(|| "连接已断开".into());
-                        dropped_sessions.push((
-                            idx,
-                            format!("{}：{}", viewer.label, humanize_disconnect_reason(&detail)),
-                        ));
-                    }
-                    _ => {}
+            // A single display's decoder failure must not tear down the whole session: reset just
+            // that track's decoder (rate-limited) and request a fresh keyframe for it.
+            for (track_id, error) in track_errors {
+                let retry_due = viewer
+                    .track_error_reset_at
+                    .get(&track_id)
+                    .is_none_or(|at| at.elapsed() >= Duration::from_secs(2));
+                if retry_due {
+                    viewer.track_error_reset_at.insert(track_id, Instant::now());
+                    viewer.track_textures.remove(&track_id);
+                    let _ = viewer.remote.tracks.reset_track(track_id);
+                    mapping_notices.push((
+                        format!(
+                            "{} 的一个显示器解码异常，已局部重置该屏解码器（其余屏幕继续）：{error}",
+                            viewer.label
+                        ),
+                        true,
+                    ));
                 }
+            }
+
+            match viewer.remote.session.stats().state {
+                SessionConnectionState::Disconnected | SessionConnectionState::Failed => {
+                    let detail = viewer
+                        .remote
+                        .events
+                        .lock()
+                        .iter()
+                        .rev()
+                        .find_map(|event| match event {
+                            UiEvent::ConnectionStateChanged { detail, .. } => Some(detail.clone()),
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| "连接已断开".into());
+                    dropped_sessions.push((
+                        idx,
+                        format!("{}：{}", viewer.label, humanize_disconnect_reason(&detail)),
+                    ));
+                }
+                _ => {}
             }
         }
 
@@ -1559,7 +1898,7 @@ impl DesktopApp {
                         .password(true)
                         .hint_text("对方设备页显示的访问密码"),
                 );
-                ui.label("（留空 = 用本机访问密码）");
+                ui.label("（留空 = 以空密码连接；不会使用本机访问密码）");
             });
             cols[0].add_space(6.0);
             if self.peers.is_empty() {
@@ -1643,6 +1982,7 @@ impl DesktopApp {
                         device_id: String::new(),
                         name: String::new(),
                         signaling: String::new(),
+                        pinned_host_pubkey: String::new(),
                     };
                     self.save_config();
                 }
@@ -1675,6 +2015,32 @@ impl DesktopApp {
                             self.save_config();
                         }
                     });
+                    if peer.has_pinned_host_pubkey() {
+                        ui.horizontal(|ui| {
+                            if peer.pinned_host_pubkey_bytes().is_err() {
+                                ui.colored_label(
+                                    egui::Color32::from_rgb(245, 195, 100),
+                                    "⚠ 已钉扎（指纹格式无效）",
+                                );
+                            } else {
+                                ui.colored_label(
+                                    egui::Color32::from_rgb(110, 205, 255),
+                                    "🔒 已钉扎（下次连接校验主机公钥）",
+                                );
+                            }
+                            if ui
+                                .add_enabled(!busy, egui::Button::new("重置钉扎"))
+                                .clicked()
+                            {
+                                self.cfg.manual_peers[index].pinned_host_pubkey.clear();
+                                self.save_config();
+                                self.notify(
+                                    "已重置钉扎：下次连接将重新信任首次协商的主机公钥",
+                                    false,
+                                );
+                            }
+                        });
+                    }
                 });
             }
 
@@ -1817,6 +2183,7 @@ impl DesktopApp {
             cols[1].label("2. 受控机可在「设置」或通过 --enable-host 开启受控模式。");
             cols[1].label("3. 显示器数量、分辨率、刷新率与 DPI 按本机真实拓扑逐屏协商；鼠标按实际屏幕精确映射。");
             cols[1].label("4. 开启「⚡ Simultaneous Broadcast」(Ctrl+Alt+Shift+B) 可同时向多台主机同步广播输入；按 Ctrl+Alt+Shift+Esc 安全释放全部修饰键并退出捕获。");
+            cols[1].label("5. 远程会话中点击「⛶ 全屏」或按 Ctrl+Alt+Shift+F 切换真·全屏（裸 F11 继续转发给远端）；全屏沉浸时顶部固定栏全部隐藏，将鼠标移至屏幕顶部中央边缘悬停约 180ms 可唤出半透明悬浮胶囊栏（支持图钉固定、静音、隐私模式、Ctrl+Alt+Del、断开与退出全屏）。");
         });
         if copied_password {
             self.notify("已复制访问密码到剪贴板", false);
@@ -2048,6 +2415,158 @@ impl DesktopApp {
         self.draft = self.cfg.clone();
     }
 
+    /// Advances the immersive pin-bar auto-hide gate from the latest raw pointer position.
+    ///
+    /// Returns whether the bar needs a fast repaint tick (hover delay pending, or visible while
+    /// unpinned so the linger timeout is evaluated promptly).
+    fn update_pin_bar_gate(&mut self, screen_rect: egui::Rect) -> bool {
+        let pointer = self.raw_pointer_pos;
+        let in_hot_zone = pointer.is_some_and(|pos| point_in_pin_hot_zone(screen_rect, pos));
+        let in_bar = self.pin_bar.is_visible()
+            && pointer.is_some_and(|pos| {
+                self.pin_bar_rect
+                    .is_some_and(|rect| rect.expand(6.0).contains(pos))
+            });
+        if !self.pin_bar.update(Instant::now(), in_hot_zone, in_bar) {
+            self.pin_bar_rect = None;
+        }
+        self.pin_bar.needs_fast_tick()
+    }
+
+    /// Draws the foreground semi-transparent immersive pin bar and applies its collected actions.
+    ///
+    /// Widget clicks are gathered into local flags inside the `egui::Area` closure and applied
+    /// afterwards so no mutable `self` borrow crosses the UI closure. The painted rectangle is
+    /// cached in `pin_bar_rect` so `raw_input_hook` can route pointer events over the capsule to
+    /// egui instead of the remote host.
+    fn draw_pin_bar(&mut self, ctx: &egui::Context) {
+        let Some(viewer) = self.sessions.get(self.active_session_idx) else {
+            return;
+        };
+        let stats = viewer.remote.session.stats();
+        let label = viewer.label.clone();
+        let status = format!(
+            "{} fps · RTT {:.0}ms · {} 屏",
+            stats.fps,
+            stats.rtt_ms,
+            viewer.remote.tracks.track_ids().len().max(1)
+        );
+        let audio_enabled = viewer.audio_enabled;
+        let privacy_active = viewer.privacy_mode_active;
+        let pinned = self.pin_bar.is_pinned();
+        let mut exit_fullscreen = false;
+        let mut toggle_pin = false;
+        let mut toggle_audio = false;
+        let mut toggle_privacy = false;
+        let mut send_ctrl_alt_del = false;
+        let mut disconnect = false;
+
+        let area = egui::Area::new(egui::Id::unique("immersive_pin_bar"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 8.0))
+            .movable(false)
+            .interactable(true)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(egui::Color32::from_rgba_unmultiplied(15, 19, 27, 214))
+                    .stroke(egui::Stroke::new(
+                        1.0,
+                        egui::Color32::from_rgba_unmultiplied(88, 190, 255, 130),
+                    ))
+                    .corner_radius(egui::CornerRadius::same(18))
+                    .inner_margin(egui::Margin::symmetric(14, 8))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new(&label).strong());
+                            ui.label(
+                                egui::RichText::new(&status)
+                                    .color(egui::Color32::from_rgb(175, 190, 205)),
+                            );
+                            ui.separator();
+                            if ui
+                                .button("🗗 退出全屏")
+                                .on_hover_text(
+                                    "退出真·全屏并恢复顶部控制栏（快捷键 Ctrl+Alt+Shift+F）",
+                                )
+                                .clicked()
+                            {
+                                exit_fullscreen = true;
+                            }
+                            let pin_label = if pinned { "📌 已固定" } else { "📌 固定" };
+                            if ui
+                                .selectable_label(pinned, pin_label)
+                                .on_hover_text(
+                                    "固定悬浮胶囊栏：鼠标离开后仍保持显示；再次点击取消固定并恢复自动隐藏",
+                                )
+                                .clicked()
+                            {
+                                toggle_pin = true;
+                            }
+                            let audio_label = if audio_enabled {
+                                "🔊 音频开"
+                            } else {
+                                "🔇 已静音"
+                            };
+                            if ui
+                                .selectable_label(audio_enabled, audio_label)
+                                .on_hover_text("切换远端音频输出静音/恢复（快捷键 Ctrl+Alt+Shift+M）")
+                                .clicked()
+                            {
+                                toggle_audio = true;
+                            }
+                            let privacy_label = if privacy_active {
+                                "🕶 隐私模式：开"
+                            } else {
+                                "🕶 隐私模式"
+                            };
+                            if ui
+                                .selectable_label(privacy_active, privacy_label)
+                                .on_hover_text(
+                                    "切换受控端隐私黑屏幕布并锁定受控机物理键鼠（快捷键 Ctrl+Alt+Shift+P）",
+                                )
+                                .clicked()
+                            {
+                                toggle_privacy = true;
+                            }
+                            if ui
+                                .button("Ctrl+Alt+Del")
+                                .on_hover_text("向受控端发送安全注意序列 Ctrl+Alt+Del")
+                                .clicked()
+                            {
+                                send_ctrl_alt_del = true;
+                            }
+                            if ui
+                                .button("断开当前会话")
+                                .on_hover_text("断开当前正在查看的远端会话")
+                                .clicked()
+                            {
+                                disconnect = true;
+                            }
+                        });
+                    });
+            });
+        self.pin_bar_rect = Some(area.response.rect);
+
+        if toggle_pin {
+            self.pin_bar.toggle_pin(Instant::now());
+        }
+        if toggle_audio {
+            self.toggle_active_audio_mute();
+        }
+        if toggle_privacy {
+            self.toggle_active_privacy_mode();
+        }
+        if send_ctrl_alt_del {
+            self.send_target_control(ControlMessage::Power(HostPowerCommand::SendCtrlAltDel));
+        }
+        if exit_fullscreen {
+            self.set_fullscreen(false);
+        }
+        if disconnect {
+            self.disconnect_session(self.active_session_idx);
+        }
+    }
+
     /// Draws the remote-control page for the active session.
     ///
     /// Rows 1–3 hold session tabs and broadcast toggle, telemetry and layout/scale controls, and
@@ -2062,6 +2581,13 @@ impl DesktopApp {
         }
         if self.active_session_idx >= self.sessions.len() {
             self.active_session_idx = self.sessions.len() - 1;
+        }
+
+        // Fullscreen immersive mode: skip all three fixed control rows (and the global top bar,
+        // hidden by `ui`) so the Multi-Screen Wall canvas owns 100% of the window pixels.
+        if self.immersive_active() {
+            self.remote_canvas(ui);
+            return;
         }
 
         // Row 1: Multi-Session Cockpit Tabs + Simultaneous Broadcast Toggle + Asymmetric Security Badge
@@ -2144,7 +2670,9 @@ impl DesktopApp {
         let mut toggle_satellites = false;
         let mut fire_chord: Option<SystemChord> = None;
         let mut fire_power: Option<HostPowerCommand> = None;
+        let mut toggle_fullscreen_requested = false;
         let operator_only = !self.cfg.is_hosting_enabled();
+        let fullscreen_now = self.fullscreen;
 
         {
             let viewer = &mut self.sessions[self.active_session_idx];
@@ -2192,6 +2720,18 @@ impl DesktopApp {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("断开连接").clicked() {
                         disconnect_active = true;
+                    }
+                    let fs_label = if fullscreen_now {
+                        "🗗 退出全屏"
+                    } else {
+                        "⛶ 全屏"
+                    };
+                    if ui
+                        .button(fs_label)
+                        .on_hover_text("快捷键 Ctrl+Alt+Shift+F：切换主窗口真·全屏并收起全部固定控制栏；全屏下将鼠标移至屏幕顶部中央边缘悬停约 180ms 可唤出自动隐藏悬浮胶囊栏（支持图钉固定）。裸 F11 继续转发给远端")
+                        .clicked()
+                    {
+                        toggle_fullscreen_requested = true;
                     }
                     if viewer.captured {
                         if ui.button("释放键鼠 (Ctrl+Alt+Shift+Esc)").clicked() {
@@ -2334,17 +2874,20 @@ impl DesktopApp {
                     request_match_res = true;
                 }
 
-                let sat_label = if viewer.satellites_open {
-                    "🪟 Native 4K Windows: OPEN"
-                } else {
-                    "🪟 Pop-Out All Native Screens"
-                };
-                if ui
-                    .selectable_label(viewer.satellites_open, sat_label)
-                    .on_hover_text("快捷键 Ctrl+Alt+Shift+W：为远端每块显示器弹出独立原生 D3D11 Flip-Model (ALLOW_TEARING) 1:1 高刷窗口（按 F11 切换全屏）")
-                    .clicked()
+                #[cfg(windows)]
                 {
-                    toggle_satellites = true;
+                    let sat_label = if viewer.satellites_open {
+                        "🪟 Native 4K Windows: OPEN"
+                    } else {
+                        "🪟 Pop-Out All Native Screens"
+                    };
+                    if ui
+                        .selectable_label(viewer.satellites_open, sat_label)
+                        .on_hover_text("快捷键 Ctrl+Alt+Shift+W：为远端每块显示器在对应本机显示器弹出无边框全屏的原生 D3D11 Flip-Model (ALLOW_TEARING) 1:1 高刷窗口（卫星窗聚焦时 Ctrl+Alt+Shift+F 切换该窗全屏；裸 F11 转发给远端）")
+                        .clicked()
+                    {
+                        toggle_satellites = true;
+                    }
                 }
 
                 // Audio Mute / WASAPI AvSyncClock Status
@@ -2464,13 +3007,28 @@ impl DesktopApp {
         if let Some(power_cmd) = fire_power {
             self.send_target_control(ControlMessage::Power(power_cmd));
         }
+        if toggle_fullscreen_requested {
+            self.toggle_fullscreen();
+        }
         if disconnect_active {
             self.disconnect_session(self.active_session_idx);
             return;
         }
 
         ui.separator();
+        self.remote_canvas(ui);
+    }
 
+    /// Draws the remote Multi-Screen Wall canvas: computes tile placements, updates
+    /// `track_rects` for pointer hit-testing and paints each decoded track texture, the remote
+    /// cursor and the per-screen status badge.
+    fn remote_canvas(&mut self, ui: &mut egui::Ui) {
+        let pin_bar_covers_pointer = self.immersive_active()
+            && self.pin_bar.is_visible()
+            && self.raw_pointer_pos.is_some_and(|pos| {
+                self.pin_bar_rect
+                    .is_some_and(|rect| rect.expand(6.0).contains(pos))
+            });
         // Multi-Screen Canvas: render All Screens Simultaneously (or focused Single Display)
         let avail = ui.available_size();
         let (response, painter) = ui.allocate_painter(avail, egui::Sense::click());
@@ -2654,7 +3212,7 @@ impl DesktopApp {
                 }
             }
 
-            if cursor_drawn && viewer.captured && response.hovered() {
+            if cursor_drawn && viewer.captured && response.hovered() && !pin_bar_covers_pointer {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::None);
             }
         }
@@ -2662,28 +3220,71 @@ impl DesktopApp {
 }
 
 impl eframe::App for DesktopApp {
-    /// Polls worker/discovery state, draws the top bar and selected page, and schedules the next
-    /// repaint in 250 ms so status and telemetry keep updating without user input.
+    /// Polls worker/discovery state, draws either the immersive fullscreen remote canvas or the
+    /// normal top bar plus selected page, paints the auto-hiding foreground pin bar when
+    /// revealed, and schedules the next repaint (16 ms while the pin-bar gate animates, otherwise
+    /// 250 ms so status and telemetry keep updating without user input).
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll();
-        egui::CentralPanel::default().show(ui, |ui| {
-            self.top_bar(ui);
-            match self.page {
-                Page::Devices => self.devices_page(ui),
-                Page::Settings => self.settings_page(ui),
-                Page::Remote => self.remote_page(ui),
+        // Auto-exit fullscreen whenever the remote session or remote page is gone so the
+        // operator can never be stranded in a chrome-less window.
+        if self.fullscreen && (self.page != Page::Remote || self.sessions.is_empty()) {
+            self.set_fullscreen(false);
+        }
+        let now_immersive = self.immersive_active();
+        let mut pin_bar_needs_tick = false;
+        if now_immersive {
+            pin_bar_needs_tick = self.update_pin_bar_gate(ui.ctx().content_rect());
+            egui::CentralPanel::no_frame().show(ui, |ui| {
+                self.remote_page(ui);
+            });
+            if self.immersive_active() && self.pin_bar.is_visible() {
+                self.draw_pin_bar(ui.ctx());
             }
-        });
-        // Peers, status and stats change without input; keep the window ticking.
-        self.ctx.request_repaint_after(Duration::from_millis(250));
+        } else {
+            self.pin_bar.reset();
+            self.pin_bar_rect = None;
+            egui::CentralPanel::default().show(ui, |ui| {
+                self.top_bar(ui);
+                match self.page {
+                    Page::Devices => self.devices_page(ui),
+                    Page::Settings => self.settings_page(ui),
+                    Page::Remote => self.remote_page(ui),
+                }
+            });
+        }
+        // Peers, status and stats change without input; keep the window ticking, and poll the
+        // pin-bar hover/linger timers at ~60 Hz while they are pending.
+        let repaint_after = if pin_bar_needs_tick || self.pin_bar.needs_fast_tick() {
+            Duration::from_millis(16)
+        } else {
+            Duration::from_millis(250)
+        };
+        self.ctx.request_repaint_after(repaint_after);
     }
 
     /// Intercepts raw input before egui processes it to capture the remote keyboard and pointer.
     ///
-    /// Handles OS focus loss, the global `Ctrl+Alt+Shift+B` broadcast toggle and
-    /// `Ctrl+Alt+Shift+Escape` uncapture hotkeys, first-click capture inside a screen tile,
-    /// per-tile pointer translation, keyboard/IME forwarding and OS paste synthesis.
+    /// Handles OS focus loss, the global `Ctrl+Alt+Shift+B` broadcast toggle,
+    /// `Ctrl+Alt+Shift+F` fullscreen toggle and `Ctrl+Alt+Shift+Escape` uncapture hotkeys,
+    /// first-click capture inside a screen tile, per-tile pointer translation, keyboard/IME
+    /// forwarding and OS paste synthesis. Pointer events over the revealed immersive pin bar are
+    /// left for egui widgets instead of being translated to the remote host.
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        // Track the physical pointer even while captured so the immersive top-edge reveal gate
+        // still observes motion up to the screen edge.
+        for event in &raw_input.events {
+            match event {
+                egui::Event::PointerMoved(pos) | egui::Event::PointerButton { pos, .. } => {
+                    self.raw_pointer_pos = Some(*pos);
+                }
+                egui::Event::PointerGone => {
+                    self.raw_pointer_pos = None;
+                }
+                _ => {}
+            }
+        }
+
         // 1. If the window loses OS focus while captured, immediately release all modifiers on
         //    all sessions BEFORE uncapturing so no modifier can get stuck on any remote host!
         let lost_focus = raw_input
@@ -2727,6 +3328,41 @@ impl eframe::App for DesktopApp {
             });
         }
 
+        // 2b. Global cockpit hotkey `Ctrl+Alt+Shift+F`: toggle true main-window fullscreen!
+        //     Bare F11 is intentionally NOT bound here so it keeps flowing to the remote host.
+        let toggle_fullscreen = raw_input.events.iter().any(|event| {
+            matches!(
+                event,
+                egui::Event::Key {
+                    key: egui::Key::F,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if modifiers.ctrl && modifiers.alt && modifiers.shift
+            )
+        });
+        if toggle_fullscreen {
+            self.toggle_fullscreen();
+            raw_input.events.retain(|event| {
+                !matches!(
+                    event,
+                    egui::Event::Key {
+                        key: egui::Key::F,
+                        ..
+                    }
+                )
+            });
+        }
+
+        // Pointer events inside the revealed immersive pin bar belong to its egui buttons, not
+        // the remote desktop underneath.
+        let pin_bar_click_rect = if self.immersive_active() && self.pin_bar.is_visible() {
+            self.pin_bar_rect.map(|rect| rect.expand(4.0))
+        } else {
+            None
+        };
+        let raw_pointer_pos = self.raw_pointer_pos;
+
         // 3. Global uncapture hotkey `Ctrl+Alt+Shift+Escape`: emit all 8 modifier key-ups +
         //    `InputEvent::ReleaseAllKeys` BEFORE setting `captured = false`!
         let release_capture = raw_input.events.iter().any(|event| {
@@ -2766,7 +3402,13 @@ impl eframe::App for DesktopApp {
             let clicked_tile = raw_input.events.iter().find_map(|event| match event {
                 egui::Event::PointerButton {
                     pos, pressed: true, ..
-                } => map_pointer_to_tile(&track_rects, *pos),
+                } => {
+                    if pin_bar_click_rect.is_some_and(|rect| rect.contains(*pos)) {
+                        None
+                    } else {
+                        map_pointer_to_tile(&track_rects, *pos)
+                    }
+                }
                 _ => None,
             });
             if let Some((_, surface_id, _, _, _)) = clicked_tile {
@@ -2791,7 +3433,9 @@ impl eframe::App for DesktopApp {
 
             raw_input.events.retain(|event| match event {
                 egui::Event::PointerMoved(pos) | egui::Event::PointerButton { pos, .. } => {
-                    if let Some((_tid, surface_id, tile_rect, _nx, _ny)) =
+                    if pin_bar_click_rect.is_some_and(|rect| rect.contains(*pos)) {
+                        true
+                    } else if let Some((_tid, surface_id, tile_rect, _nx, _ny)) =
                         map_pointer_to_tile(&track_rects, *pos)
                     {
                         active_surface = surface_id;
@@ -2808,7 +3452,12 @@ impl eframe::App for DesktopApp {
                     }
                 }
                 egui::Event::MouseWheel { .. } => {
-                    if let Some(last_pos) = pointer.last_position()
+                    let over_pin_bar = pin_bar_click_rect.is_some_and(|rect| {
+                        raw_pointer_pos.is_some_and(|pos| rect.contains(pos))
+                    });
+                    if over_pin_bar {
+                        true
+                    } else if let Some(last_pos) = pointer.last_position()
                         && let Some((_tid, surface_id, tile_rect, _nx, _ny)) =
                             map_pointer_to_tile(&track_rects, last_pos)
                     {
@@ -3672,6 +4321,79 @@ mod tests {
             );
         }
         assert_eq!(released_events[8], InputEvent::ReleaseAllKeys);
+    }
+
+    #[test]
+    fn immersive_layout_only_activates_in_fullscreen_remote_page_with_sessions() {
+        assert!(immersive_layout_active(true, Page::Remote, 1));
+        assert!(!immersive_layout_active(false, Page::Remote, 1));
+        assert!(!immersive_layout_active(true, Page::Devices, 1));
+        assert!(!immersive_layout_active(true, Page::Settings, 1));
+        assert!(!immersive_layout_active(true, Page::Remote, 0));
+    }
+
+    #[test]
+    fn pin_bar_hot_zone_is_centered_top_six_pixels_only() {
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1920.0, 1080.0));
+        assert!(point_in_pin_hot_zone(screen, egui::pos2(960.0, 0.0)));
+        assert!(point_in_pin_hot_zone(screen, egui::pos2(960.0, 6.0)));
+        assert!(point_in_pin_hot_zone(screen, egui::pos2(768.0, 3.0)));
+        assert!(point_in_pin_hot_zone(screen, egui::pos2(1152.0, 3.0)));
+        assert!(!point_in_pin_hot_zone(screen, egui::pos2(960.0, 7.0)));
+        assert!(!point_in_pin_hot_zone(screen, egui::pos2(767.0, 3.0)));
+        assert!(!point_in_pin_hot_zone(screen, egui::pos2(1153.0, 3.0)));
+        assert!(!point_in_pin_hot_zone(screen, egui::pos2(960.0, -1.0)));
+    }
+
+    #[test]
+    fn pin_bar_gate_waits_180ms_before_showing_and_hides_after_linger() {
+        let t0 = Instant::now();
+        let mut gate = EdgeHoverGate::default();
+        assert!(!gate.update(t0, true, false));
+        assert!(!gate.update(t0 + Duration::from_millis(179), true, false));
+        assert!(!gate.is_visible());
+        assert!(gate.needs_fast_tick());
+        assert!(gate.update(t0 + Duration::from_millis(180), true, false));
+        assert!(gate.is_visible());
+
+        // Pointer leaves the hot zone and is not over the capsule: still visible during linger.
+        let t_left = t0 + Duration::from_millis(200);
+        assert!(gate.update(t_left, false, false));
+        assert!(gate.update(t_left + Duration::from_millis(599), false, false));
+        assert!(gate.is_visible());
+        assert!(!gate.update(t_left + Duration::from_millis(600), false, false));
+        assert!(!gate.is_visible());
+        assert!(!gate.needs_fast_tick());
+    }
+
+    #[test]
+    fn pin_bar_gate_resets_hover_if_pointer_leaves_before_delay_and_keeps_pinned_visible() {
+        let t0 = Instant::now();
+        let mut gate = EdgeHoverGate::default();
+        assert!(!gate.update(t0, true, false));
+        assert!(!gate.update(t0 + Duration::from_millis(100), false, false));
+        assert!(!gate.update(t0 + Duration::from_millis(150), true, false));
+        assert!(!gate.update(t0 + Duration::from_millis(329), true, false));
+        assert!(gate.update(t0 + Duration::from_millis(330), true, false));
+
+        // Moving onto the capsule keeps it open even after the hot zone is left.
+        let t_on_bar = t0 + Duration::from_millis(400);
+        assert!(gate.update(t_on_bar, false, true));
+
+        // Pinning holds it visible indefinitely even with no pointer activity.
+        gate.toggle_pin(t_on_bar);
+        assert!(gate.is_pinned());
+        let t_far = t_on_bar + Duration::from_secs(3600);
+        assert!(gate.update(t_far, false, false));
+        assert!(gate.is_visible());
+        assert!(!gate.needs_fast_tick());
+
+        // Unpinning starts the linger grace, then hides once it elapses without activity.
+        gate.toggle_pin(t_far);
+        assert!(!gate.is_pinned());
+        assert!(gate.update(t_far + Duration::from_millis(599), false, false));
+        assert!(!gate.update(t_far + Duration::from_millis(600), false, false));
+        assert!(!gate.is_visible());
     }
 
     #[test]

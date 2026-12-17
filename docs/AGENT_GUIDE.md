@@ -104,7 +104,7 @@ cargo run --locked --release -p prismadesk-wake-buddy -- daemon --server 主机:
 
 ### 建连与传输
 
-`ui.rs` 组装 `ConnectRequest` 后交给 `viewer::connect`，按路由调用 `ClientSession::connect_direct_lan`（局域网直连）或 `connect_via_cluster`（信令 + 打洞）。`net-p2p/src/punch_transport.rs` 的 `HybridSessionTransport` 并行尝试局域网、IPv6、UPnP/NAT-PMP、UDP 打洞和自建中继；P2P 一旦打通就从 Relay 原子热切，不断流。媒体载荷用 X25519 + HKDF-SHA256 + ChaCha20-Poly1305 端到端加密，`WireHeader` 作为 AAD；FEC 是 GF(2^8) Cauchy Reed-Solomon，带 4096 包抗重放窗口。
+`ui.rs` 组装 `ConnectRequest` 后交给 `viewer::connect`，按路由调用 `ClientSession::connect_direct_lan`（局域网直连）或 `connect_via_cluster`（信令 + 打洞）。`net-p2p/src/punch_transport.rs` 的 `HybridSessionTransport` 并行尝试局域网、IPv6、UPnP/NAT-PMP、UDP 打洞和自建中继；P2P 一旦打通就从 Relay 原子热切，不断流。媒体载荷用 X25519 + HKDF-SHA256 + ChaCha20-Poly1305 端到端加密，`WireHeader` 作为 AAD；FEC 是 GF(2^8) Cauchy Reed-Solomon，带 65536 包抗重放窗口。
 
 ### 会话与视频管线
 
@@ -126,7 +126,7 @@ cargo run --locked --release -p prismadesk-wake-buddy -- daemon --server 主机:
 
 - **`cargo test --workspace` 不是安全默认值。** 它会运行真机测试，见「测试」一节的警告。
 - **安装脚本会改系统设置。** `scripts/install-windows-host.ps1` 的 `-EnableWol` 默认为 `$true`，会修改网卡唤醒、快速启动和防火墙；`-RegisterService` 传入的 `--signaling` 与独立宿主实际接受的 `--server` 不符。区分脚本注册的 `PrismaDeskHost` 与桌面端 `--install-service` 管理的 `PrismaDeskService`，不要把安装服务、电源操作或真实设备唤醒当常规检查。
-- **部署镜像的 Rust 版本要覆盖。** `deploy/Dockerfile` 默认 `RUST_VERSION=1.90`，低于锁文件要求；构建时用 `--build-arg RUST_VERSION=1.95`（或更高）。`deploy/serverd.env` 需要自己创建，仓库里的示例文件并不存在；Compose 映射 `8443:443`，而 `serverd` 按容器内监听端口 `443` 通告 TCP 中继，使用 TCP 回退前要对齐外部端口。
+- **部署镜像的 Rust 版本与端口要对齐。** `deploy/Dockerfile` 默认 `RUST_VERSION=1.95`（Compose 也显式传 1.95），请勿改回低于锁文件要求的版本。`deploy/serverd.example.env` 与 `deploy/wake-buddy.example.env` 是模板，复制为 `deploy/serverd.env` 后填写真实密钥。容器内外 TCP 回退统一监听/映射 `8443`（`8443:8443`），`serverd` 按监听端口在票据中通告 TCP 中继；若要改回 443 需同时对齐 Compose 端口映射与客户端 `tls443_endpoint`。
 - **README 里有几处和代码不一致。** `wake-buddy` 的实际参数是 `--server` 和 `--device-id`，不是 `--signaling` 和 `--buddy-id`；README 的 `cargo test --workspace` 会触发真机测试。以 `wake-buddy/src/main.rs` 和本文件为准。
 - **虚拟副屏依赖 IDD 驱动。** `drivers/prismadesk-idd` 是独立的驱动源码，不在 Cargo 工作区里；未安装 PrismaDesk IDD 驱动时宿主端会拒绝创建无法采集的“假显示器”，拓扑只包含真正能串流的屏幕。新版控制管道为双工 JSON，必须收到匹配 `request_id` 且 `ok=true` 的结果才能确认 IddCx arrival；驱动声明的每适配器资源预算为 64（不是性能保证或 Windows 硬上限），超出及 GPU/采集失败都要逐屏降级或失败，不能再写死 4×4K。
 - **Flutter 界面不等于桌面端。** 仓库没有跟踪 Flutter 平台 Runner，`client-flutter` 需要自备平台工程；显示 `Engine Preview Mode` 时是模拟数据，不要据此判断流媒体链路。

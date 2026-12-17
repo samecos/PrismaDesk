@@ -398,6 +398,31 @@ impl MultiTrackSink {
         self.removed_tracks.lock().insert(track_id);
         self.tracks.lock().remove(&track_id);
     }
+
+    /// Tears down one track's decoder so the next arriving frame spawns a fresh one, without
+    /// affecting any other track or the underlying session.
+    ///
+    /// Used to recover a single display whose decoder reported an error (for example after a
+    /// rotation or hot-plug) instead of disconnecting the whole session. When a decoder handle
+    /// was removed, the session keyframe callback is invoked to request an IDR for the track.
+    pub fn reset_track(&self, track_id: u16) -> bool {
+        let removed = {
+            // Clear any tombstone so the next frame may recreate the decoder, keeping the
+            // documented lock order (`removed_tracks` before `tracks`).
+            let mut removed_tracks = self.removed_tracks.lock();
+            removed_tracks.remove(&track_id);
+            let mut tracks = self.tracks.lock();
+            tracks.remove(&track_id)
+        };
+        let had_track = removed.is_some();
+        drop(removed);
+        if had_track {
+            if let Some(cb) = self.keyframe_cb.lock().clone() {
+                cb(track_id, 0);
+            }
+        }
+        had_track
+    }
 }
 
 /// Decoded RGBA8888 cursor bitmap cached by `shape_hash`.
@@ -673,6 +698,14 @@ pub struct ConnectRequest {
     pub password: String,
     /// Name shown in the window title / cockpit tab while connected.
     pub label: String,
+    /// Optional TOFU-pinned 32-byte X25519 host public key for cluster connections.
+    ///
+    /// When `Some`, [`connect`] passes it as `ConnectOptions::expected_host_pubkey` so a
+    /// signaling-supplied key mismatch fails with `HostKeyMismatch` before any cipher,
+    /// transport, or authentication traffic. `None` trusts the first-use key; callers then
+    /// record [`ClientSession::host_pubkey_x25519`] for subsequent connections. Direct-LAN
+    /// routes keep verifying the beacon key through `Route::Lan::host_pubkey_x25519`.
+    pub pinned_host_pubkey: Option<[u8; 32]>,
 }
 
 /// Sinks supplied when establishing a [`ViewerSession`].
@@ -854,7 +887,9 @@ pub fn capabilities(max_fps: u16, has_ffmpeg: bool) -> ClientCodecCapabilitiesSp
 /// configures audio, and activates simultaneous multi-screen streaming when `multi_screen_all_at_once` is set.
 ///
 /// The request's route selects `ClientSession::connect_direct_lan` or `connect_via_cluster`;
-/// both start with an empty full-desktop view mode because the active display set is chosen after
+/// cluster routes enforce `ConnectRequest::pinned_host_pubkey` as the TOFU expected host key
+/// before the handshake, while direct-LAN routes keep using `Route::Lan::host_pubkey_x25519`.
+/// Both start with an empty full-desktop view mode because the active display set is chosen after
 /// the topology is known. The function polls the session state every 50ms for up to 10 seconds
 /// until it is `Connected`; `Failed`/`Disconnected` or a timeout disconnects and returns a
 /// user-facing error. On success it attaches the keyframe requester, applies
@@ -939,6 +974,9 @@ pub async fn connect(
                     view_mode,
                     capabilities,
                     prefer_relay_standby: true,
+                    // TOFU: verify the signaling-supplied host key against the persisted pin
+                    // before deriving a cipher, installing a transport, or sending `Authenticate`.
+                    expected_host_pubkey: request.pinned_host_pubkey,
                 },
                 seamless,
                 callbacks,
@@ -1105,6 +1143,11 @@ fn describe_error(raw: &str) -> String {
     } else if raw.contains("handshake transcript authentication failed") {
         "连接失败：访问密码不一致。请在「连接密码」填入对方设备页显示的访问密码（可直接复制）。"
             .to_string()
+    } else if raw.contains("pinned fingerprint") {
+        format!(
+            "连接失败：主机公钥指纹不匹配（{raw}）。对方设备密钥可能已变更，或存在中间人风险；\
+             若确认是对方重装/更换了密钥，请在设备页该对等体上点击「重置钉扎」后重新连接。"
+        )
     } else if raw.contains("host identity public key mismatch") {
         "连接失败：对方设备身份校验失败（对方可能刚重启或发现信息已过期，请稍后重试）。".to_string()
     } else if raw.contains("handshake timed out")
@@ -1401,5 +1444,14 @@ mod tests {
         assert_eq!(shape.height, 2);
         assert_eq!(&shape.rgba[0..4], &[255, 255, 255, 255]);
         assert_eq!(&shape.rgba[4..8], &[0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn pinned_host_key_mismatch_error_is_explained_with_reset_guidance() {
+        let raw = "host identity public key does not match the pinned fingerprint";
+        let rendered = describe_error(raw);
+        assert!(rendered.contains("主机公钥指纹不匹配"));
+        assert!(rendered.contains("重置钉扎"));
+        assert!(rendered.contains(raw));
     }
 }

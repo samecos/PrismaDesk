@@ -21,11 +21,17 @@
 //! also forwards Privacy Mode commands to the privacy curtain controller and mirrors the
 //! resulting `privacy_blank_screen` flag into the topology.
 //!
+//! `VirtualDisplayController` tracks the IDD virtual monitors it creates during the session and
+//! unloads them on `Drop` (or an explicit [`VirtualDisplayController::shutdown`]) through
+//! per-display `remove` commands. Virtual displays that were already present in the initial
+//! topology are never tracked or removed. The controller's `DisplayModeRestoreGuard` field is
+//! still dropped normally after `Drop::drop`, restoring physical display modes.
+//!
 //! Platform support: all Win32/GDI and IDD pipe side effects are Windows-only; on non-Windows
 //! targets the controller is permanently in dry-run mode and only updates its in-memory
 //! topology.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use prismadesk_proto::{
     ClientMonitorSpec, DisplayDescriptor, DisplayMappingReport, DisplayMappingStatus,
@@ -226,6 +232,16 @@ pub struct VirtualDisplayController {
     active_display_mapping_request_id: Option<u64>,
     /// Latest driver-acknowledged OS identities, keyed by PrismaDesk display ID.
     idd_identities: BTreeMap<u32, IddControlResponse>,
+    /// Display IDs of IDD virtual monitors created by this controller during the session and not
+    /// yet confirmed removed. Pre-existing virtual displays from the initial topology are never
+    /// inserted, so teardown can never unload monitors this controller did not mount.
+    session_mounted_virtual_ids: BTreeSet<u32>,
+    /// Test-only recorder of IDD control payloads (including dry-run commands).
+    #[cfg(test)]
+    command_log: Option<std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>>,
+    /// Test-only switch making the next IDD command report an unconfirmed failure.
+    #[cfg(test)]
+    fail_next_idd_command: bool,
 }
 
 impl VirtualDisplayController {
@@ -252,6 +268,11 @@ impl VirtualDisplayController {
             pending_display_mapping_report: None,
             active_display_mapping_request_id: None,
             idd_identities: BTreeMap::new(),
+            session_mounted_virtual_ids: BTreeSet::new(),
+            #[cfg(test)]
+            command_log: None,
+            #[cfg(test)]
+            fail_next_idd_command: false,
         }
     }
 
@@ -510,6 +531,8 @@ impl VirtualDisplayController {
                     }));
                     if !applied {
                         // The driver is gone: drop the monitor instead of advertising a stale entry.
+                        // Keep it in `session_mounted_virtual_ids` so teardown still attempts to
+                        // unload it if the driver returns before this controller drops.
                         warn!(
                             display_id,
                             "IDD driver unavailable; removing virtual monitor instead of resizing it"
@@ -551,10 +574,17 @@ impl VirtualDisplayController {
                 }
                 self.topology.displays.remove(idx);
 
-                self.notify_idd_driver(&serde_json::json!({
+                if self.notify_idd_driver(&serde_json::json!({
                     "op": "remove",
                     "display_id": display_id,
-                }));
+                })) {
+                    self.session_mounted_virtual_ids.remove(&display_id);
+                } else {
+                    warn!(
+                        display_id,
+                        "IDD remove command was not confirmed; keeping display tracked for teardown retry"
+                    );
+                }
                 self.reflow_non_sandbox_virtual_displays();
                 info!(display_id, "removed IDD virtual display");
             }
@@ -690,10 +720,17 @@ impl VirtualDisplayController {
                             .position(|d| d.display_id == vid)
                         {
                             self.topology.displays.remove(pos);
-                            self.notify_idd_driver(&serde_json::json!({
+                            if self.notify_idd_driver(&serde_json::json!({
                                 "op": "remove",
                                 "display_id": vid,
-                            }));
+                            })) {
+                                self.session_mounted_virtual_ids.remove(&vid);
+                            } else {
+                                warn!(
+                                    display_id = vid,
+                                    "IDD remove command was not confirmed while shrinking the legacy display match; keeping display tracked for teardown retry"
+                                );
+                            }
                         }
                     }
                 }
@@ -788,14 +825,21 @@ impl VirtualDisplayController {
             "hdr": hdr,
             "sandbox": for_seamless_sandbox,
         })) {
+            // The create command may already have reached the driver even though no matching
+            // confirmation arrived (for example a response timeout or a closed pipe). Remember
+            // this display id for teardown and never reuse it for a retry, so a monitor that
+            // did materialize can still be removed and is not leaked as a ghost output.
+            self.session_mounted_virtual_ids.insert(display_id);
+            self.next_virtual_id += 1;
             warn!(
+                display_id,
                 width,
                 height,
                 refresh_hz,
-                "refusing to create an unbacked IDD virtual display (install the PrismaDesk IDD driver first)"
+                "refusing to advertise an unconfirmed IDD virtual display; teardown will try to remove it"
             );
             return Err(VirtualDisplayError::DriverIo(format!(
-                "IDD driver did not accept create command for display {display_id}"
+                "IDD driver did not confirm create command for display {display_id}"
             )));
         }
 
@@ -809,6 +853,7 @@ impl VirtualDisplayController {
         );
         self.next_virtual_id += 1;
         self.topology.displays.push(descriptor.clone());
+        self.session_mounted_virtual_ids.insert(display_id);
         Ok(descriptor)
     }
 
@@ -943,6 +988,17 @@ impl VirtualDisplayController {
     /// compatibility is preserved. Any transport, timeout or rejection error logs a warning and
     /// returns `false`.
     fn notify_idd_driver(&mut self, payload: &serde_json::Value) -> bool {
+        #[cfg(test)]
+        if let Some(log) = &self.command_log
+            && let Ok(mut entries) = log.lock()
+        {
+            entries.push(payload.clone());
+        }
+        #[cfg(test)]
+        if self.fail_next_idd_command {
+            self.fail_next_idd_command = false;
+            return false;
+        }
         if self.dry_run {
             return true;
         }
@@ -1131,16 +1187,67 @@ impl DisplayReconcileOps for VirtualDisplayController {
             return;
         };
         self.topology.displays.remove(index);
-        if !self.notify_idd_driver(&serde_json::json!({
+        if self.notify_idd_driver(&serde_json::json!({
             "op": "remove",
             "display_id": display_id,
         })) {
+            self.session_mounted_virtual_ids.remove(&display_id);
+        } else {
             warn!(
                 display_id,
-                "IDD remove command failed after shrinking the requested topology"
+                "IDD remove command failed after shrinking the requested topology; keeping display tracked for teardown retry"
             );
         }
         // Deliberately no legacy reflow after a full-topology reconciliation.
+    }
+}
+
+impl VirtualDisplayController {
+    /// Unloads every IDD virtual display created by this controller during the current session.
+    ///
+    /// Each tracked display is removed from the in-memory topology and OS-identity map, then the
+    /// IDD control pipe is asked to `remove` it (waiting for driver confirmation in production).
+    /// Only display IDs successfully created by this controller are tracked, so virtual displays
+    /// that were already present in the initial topology are never touched. A failed remove
+    /// command is logged (never panics) and the display stays tracked so a later call or `Drop`
+    /// can retry. In dry-run mode only the in-memory state changes and no pipe I/O is performed.
+    /// Calling this repeatedly is safe: confirmed removals are not sent again.
+    pub fn shutdown(&mut self) {
+        if self.session_mounted_virtual_ids.is_empty() {
+            return;
+        }
+        let display_ids: Vec<u32> = self.session_mounted_virtual_ids.iter().copied().collect();
+        for display_id in display_ids.into_iter().rev() {
+            self.topology
+                .displays
+                .retain(|display| !(display.display_id == display_id && display.is_virtual_idd));
+            self.idd_identities.remove(&display_id);
+            if self.notify_idd_driver(&serde_json::json!({
+                "op": "remove",
+                "display_id": display_id,
+            })) {
+                self.session_mounted_virtual_ids.remove(&display_id);
+                info!(
+                    display_id,
+                    "unloaded session IDD virtual display on controller teardown"
+                );
+            } else {
+                warn!(
+                    display_id,
+                    "IDD remove command was not confirmed during controller teardown; display remains tracked"
+                );
+            }
+        }
+    }
+}
+
+impl Drop for VirtualDisplayController {
+    /// Unloads all IDD virtual displays still mounted by this session.
+    ///
+    /// After this returns, Rust drops the fields (including `mode_restore_guard`, whose own
+    /// `Drop` restores physical display modes).
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 
@@ -1405,5 +1512,315 @@ pub mod win32_modes {
         }
 
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use serde_json::Value;
+
+    use super::*;
+
+    fn physical_display(display_id: u32) -> DisplayDescriptor {
+        DisplayDescriptor {
+            display_id,
+            name: format!("\\\\.\\DISPLAY{display_id}"),
+            gpu_adapter_name: "dry-run physical adapter".into(),
+            is_primary: display_id == 0,
+            is_virtual_idd: false,
+            is_seamless_sandbox: false,
+            desktop_x: 0,
+            desktop_y: 0,
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60,
+            dpi_scale_percent: 100,
+            hdr_enabled: false,
+        }
+    }
+
+    fn preexisting_virtual_display(display_id: u32, sandbox: bool) -> DisplayDescriptor {
+        DisplayDescriptor {
+            display_id,
+            name: format!("\\\\.\\PRISMA_EXTERNAL_{display_id}"),
+            gpu_adapter_name: "PrismaDesk Indirect Display Driver (IDD)".into(),
+            is_primary: false,
+            is_virtual_idd: true,
+            is_seamless_sandbox: sandbox,
+            desktop_x: if sandbox {
+                SEAMLESS_SANDBOX_BASE_X
+            } else {
+                1920
+            },
+            desktop_y: 0,
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60,
+            dpi_scale_percent: 100,
+            hdr_enabled: false,
+        }
+    }
+
+    fn topology(displays: Vec<DisplayDescriptor>) -> DisplayTopology {
+        DisplayTopology {
+            displays,
+            privacy_blank_screen: false,
+        }
+    }
+
+    fn create_command() -> VirtualDisplayCommand {
+        VirtualDisplayCommand::CreateMonitor {
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60,
+            dpi_scale_percent: 100,
+            hdr: false,
+            for_seamless_sandbox: false,
+        }
+    }
+
+    fn command_ids(log: &Arc<Mutex<Vec<Value>>>, op: &str) -> Vec<u32> {
+        log.lock()
+            .expect("command log lock")
+            .iter()
+            .filter(|payload| payload.get("op").and_then(Value::as_str) == Some(op))
+            .filter_map(|payload| {
+                payload
+                    .get("display_id")
+                    .and_then(Value::as_u64)
+                    .map(|id| id as u32)
+            })
+            .collect()
+    }
+
+    fn topology_display_ids(controller: &VirtualDisplayController) -> Vec<u32> {
+        controller
+            .topology()
+            .displays
+            .iter()
+            .map(|display| display.display_id)
+            .collect()
+    }
+
+    #[test]
+    fn shutdown_unloads_only_session_created_virtual_displays_and_is_idempotent() {
+        let initial = topology(vec![
+            physical_display(0),
+            preexisting_virtual_display(5, false),
+        ]);
+        let mut controller = VirtualDisplayController::new(initial).with_dry_run(true);
+        let log = Arc::new(Mutex::new(Vec::new()));
+        controller.command_log = Some(log.clone());
+
+        let created = controller.apply_command(create_command()).unwrap();
+        assert_eq!(
+            controller
+                .session_mounted_virtual_ids
+                .iter()
+                .copied()
+                .collect::<Vec<_>>(),
+            vec![100]
+        );
+        assert_eq!(
+            created
+                .displays
+                .iter()
+                .map(|d| d.display_id)
+                .collect::<Vec<_>>(),
+            vec![0, 5, 100]
+        );
+
+        let sandbox = controller
+            .ensure_seamless_sandbox(1920, 1080, 120, 100)
+            .unwrap();
+        assert_eq!(sandbox.display_id, 101);
+
+        controller.apply_command(create_command()).unwrap();
+        assert_eq!(controller.session_mounted_virtual_ids.len(), 3);
+
+        // Explicit removal of a session-created monitor is confirmed in dry-run, so teardown must
+        // not send a duplicate remove request for it.
+        controller
+            .apply_command(VirtualDisplayCommand::RemoveMonitor { display_id: 102 })
+            .unwrap();
+        assert_eq!(
+            controller
+                .session_mounted_virtual_ids
+                .iter()
+                .copied()
+                .collect::<Vec<_>>(),
+            vec![100, 101]
+        );
+
+        // Resize the physical display so the restore guard holds a snapshot; shutdown must leave
+        // the guard intact for its own Drop-based restore path.
+        controller
+            .apply_command(VirtualDisplayCommand::ResizeMonitor {
+                display_id: 0,
+                width: 1280,
+                height: 720,
+                refresh_hz: 60,
+                dpi_scale_percent: 100,
+            })
+            .unwrap();
+        assert_eq!(controller.mode_restore_guard.saved_device_count(), 1);
+        assert!(controller.mode_restore_guard.restore_on_drop());
+
+        controller.idd_identities.insert(
+            100,
+            IddControlResponse {
+                display_id: 100,
+                ..Default::default()
+            },
+        );
+        controller.idd_identities.insert(
+            5,
+            IddControlResponse {
+                display_id: 5,
+                ..Default::default()
+            },
+        );
+
+        controller.shutdown();
+
+        // Physical 0 and pre-existing virtual 5 survive; session-created 100/101 are gone.
+        assert_eq!(topology_display_ids(&controller), vec![0, 5]);
+        assert!(controller.session_mounted_virtual_ids.is_empty());
+        assert!(!controller.idd_identities.contains_key(&100));
+        assert!(controller.idd_identities.contains_key(&5));
+        assert_eq!(controller.mode_restore_guard.saved_device_count(), 1);
+        assert!(controller.mode_restore_guard.restore_on_drop());
+        assert_eq!(command_ids(&log, "remove"), vec![102, 101, 100]);
+        assert!(!command_ids(&log, "remove").contains(&5));
+        assert!(!command_ids(&log, "remove").contains(&0));
+
+        let logged_before_second_shutdown = log.lock().unwrap().len();
+        controller.shutdown();
+        assert_eq!(log.lock().unwrap().len(), logged_before_second_shutdown);
+        assert_eq!(topology_display_ids(&controller), vec![0, 5]);
+    }
+
+    #[test]
+    fn drop_unloads_session_created_monitors_and_spares_preexisting_virtual_and_sandbox_displays() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        {
+            let initial = topology(vec![
+                physical_display(0),
+                preexisting_virtual_display(5, false),
+            ]);
+            let mut controller = VirtualDisplayController::new(initial).with_dry_run(true);
+            controller.command_log = Some(log.clone());
+            controller.apply_command(create_command()).unwrap();
+            let sandbox = controller
+                .ensure_seamless_sandbox(1920, 1080, 120, 100)
+                .unwrap();
+            assert_eq!(sandbox.display_id, 101);
+            assert_eq!(
+                controller
+                    .session_mounted_virtual_ids
+                    .iter()
+                    .copied()
+                    .collect::<Vec<_>>(),
+                vec![100, 101]
+            );
+        }
+        assert_eq!(command_ids(&log, "remove"), vec![101, 100]);
+        assert!(!command_ids(&log, "remove").contains(&5));
+        assert!(!command_ids(&log, "remove").contains(&0));
+
+        // A pre-existing sandbox display is reused without being tracked or unloaded on drop.
+        let reuse_log = Arc::new(Mutex::new(Vec::new()));
+        {
+            let initial = topology(vec![
+                physical_display(0),
+                preexisting_virtual_display(5, false),
+                preexisting_virtual_display(6, true),
+            ]);
+            let mut controller = VirtualDisplayController::new(initial).with_dry_run(true);
+            controller.command_log = Some(reuse_log.clone());
+            let reused = controller
+                .ensure_seamless_sandbox(2560, 1440, 120, 150)
+                .unwrap();
+            assert_eq!(reused.display_id, 6);
+            assert!(controller.session_mounted_virtual_ids.is_empty());
+        }
+        assert!(command_ids(&reuse_log, "create").is_empty());
+        assert!(command_ids(&reuse_log, "remove").is_empty());
+    }
+
+    #[test]
+    fn legacy_match_client_displays_tracks_only_newly_created_virtual_monitors() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        {
+            let initial = topology(vec![
+                physical_display(0),
+                preexisting_virtual_display(5, false),
+            ]);
+            let mut controller = VirtualDisplayController::new(initial).with_dry_run(true);
+            controller.command_log = Some(log.clone());
+            let specs: Vec<_> = (0..3)
+                .map(|idx| prismadesk_proto::ClientDisplaySpec {
+                    display_index: idx,
+                    width: 1920,
+                    height: 1080,
+                    refresh_hz: 60,
+                    dpi_scale_percent: 100,
+                })
+                .collect();
+            controller
+                .apply_command(VirtualDisplayCommand::MatchClientDisplays {
+                    specs,
+                    restore_on_disconnect: true,
+                })
+                .unwrap();
+            assert_eq!(
+                controller
+                    .session_mounted_virtual_ids
+                    .iter()
+                    .copied()
+                    .collect::<Vec<_>>(),
+                vec![100]
+            );
+            assert_eq!(topology_display_ids(&controller), vec![0, 5, 100]);
+        }
+        assert_eq!(command_ids(&log, "remove"), vec![100]);
+        assert!(command_ids(&log, "resize").contains(&5));
+    }
+
+    #[test]
+    fn unconfirmed_create_is_tracked_for_teardown_and_retry_uses_a_new_id() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let initial = topology(vec![physical_display(0)]);
+        let mut controller = VirtualDisplayController::new(initial).with_dry_run(true);
+        controller.command_log = Some(log.clone());
+        controller.fail_next_idd_command = true;
+
+        let err = controller
+            .apply_command(create_command())
+            .expect_err("unconfirmed create must fail");
+        assert!(matches!(err, VirtualDisplayError::DriverIo(_)));
+        // The driver may have created monitor 100 despite the missing reply: it is not advertised
+        // in the topology, but teardown must still try to remove it and retry must use a fresh id.
+        assert_eq!(topology_display_ids(&controller), vec![0]);
+        assert_eq!(
+            controller
+                .session_mounted_virtual_ids
+                .iter()
+                .copied()
+                .collect::<Vec<_>>(),
+            vec![100]
+        );
+        assert_eq!(controller.next_virtual_id, 101);
+
+        controller.shutdown();
+        assert_eq!(command_ids(&log, "remove"), vec![100]);
+        assert!(controller.session_mounted_virtual_ids.is_empty());
+
+        let created = controller
+            .apply_command(create_command())
+            .expect("retry succeeds on a new id");
+        assert_eq!(created.displays.last().map(|d| d.display_id), Some(101));
     }
 }

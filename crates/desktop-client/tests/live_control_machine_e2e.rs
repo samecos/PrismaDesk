@@ -643,6 +643,7 @@ async fn live_multiscreen_native_resolution_audio_pts_clipboard_privacy_and_simu
             },
             capabilities: caps_160hz,
             prefer_relay_standby: true,
+            expected_host_pubkey: None,
         },
         Arc::new(SeamlessStateStore::new()),
         callbacks_alpha,
@@ -663,6 +664,7 @@ async fn live_multiscreen_native_resolution_audio_pts_clipboard_privacy_and_simu
             },
             capabilities: caps_160hz,
             prefer_relay_standby: true,
+            expected_host_pubkey: None,
         },
         Arc::new(SeamlessStateStore::new()),
         callbacks_beta,
@@ -931,7 +933,6 @@ async fn live_malicious_host_reverse_control_is_rejected_by_asymmetric_firewall(
                 prismadesk_net::respond_host_ephemeral_handshake(
                     &host_socket,
                     &host_identity,
-                    Some(&password),
                     Duration::from_secs(5),
                 )
                 .await

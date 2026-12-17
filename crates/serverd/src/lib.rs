@@ -22,9 +22,15 @@
 //! * Registration is gated by the optional cluster key (`ServerConfig::cluster_key`): when set,
 //!   `Register` must present it and cleartext signaling frames are rejected.
 //! * A device identity key (`public_key_x25519`) may not be replaced by a different key while the
-//!   device is still online with an open signaling connection.
-//! * Each relay allocation admits at most two peers and is freed by the TTL reaper or lazily on
-//!   access after expiry.
+//!   device is still online, nor while an unexpired in-memory offline record pins the device ID
+//!   to its last registered key (default 30 days, bounded to 4096 records; there is no on-disk
+//!   device database, so restarting the daemon clears pins).
+//! * Signaling connections have OS TCP keepalive plus a per-frame idle read timeout; peers
+//!   demoted by heartbeat pruning or replaced by a re-registration are signalled to close so
+//!   half-open sockets do not leak tasks and file descriptors.
+//! * Each relay allocation admits at most two logical devices, keyed by `device_id`, and is
+//!   freed by the TTL reaper or lazily on access after expiry. Rebinding the same `device_id`
+//!   updates its slot in place. Relay forwarded totals are cumulative for the daemon lifetime.
 //! * Platform support: pure Tokio/networking code; no platform-specific branches. Default ports
 //!   come from `prismadesk_proto` (signaling TCP `21116`, STUN UDP `21117`/`21118`, relay UDP
 //!   `21119`; the optional TCP fallback defaults to disabled and is typically deployed on `:443`).
@@ -56,7 +62,8 @@ pub use relay::{
     BindOutcome, RelayError, RelayManager, RelayOutbound, RelayPeer, RelaySession, RelaySource,
 };
 pub use signaling::{
-    OfflineRecord, PeerRegistry, PeerSnapshot, PendingWake, RegisteredPeer, SignalingError,
+    DEFAULT_SIGNALING_IDLE_TIMEOUT, OFFLINE_RECORD_TTL, OFFLINE_TABLE_CAPACITY, OfflineRecord,
+    PeerRegistry, PeerSnapshot, PendingWake, RegisteredPeer, SignalingError, is_public_unicast_ip,
     requires_relay_standby,
 };
 
@@ -104,12 +111,29 @@ pub struct ServerConfig {
     pub heartbeat_timeout: Duration,
     /// Interval of the heartbeat staleness reaper.
     pub heartbeat_reap_interval: Duration,
+    /// Per-frame read idle timeout for signaling connections (default 90 s).
+    ///
+    /// Clients heartbeat every 15–20 s; a silent connection is closed after this long so a
+    /// powered-off or network-dropped peer cannot leak a task and socket FD forever.
+    pub signaling_idle_timeout: Duration,
+    /// In-memory retention for offline device metadata and pinned identity keys (default 30 days).
+    ///
+    /// `serverd` has no persistent device database: each offline record, including the pinned
+    /// X25519 public key used to reject device-ID takeover, lives only in memory for this TTL.
+    pub offline_record_ttl: Duration,
+    /// Maximum number of device identities (online registrations plus offline pinned records)
+    /// kept in memory (default 4096; 0 disables offline retention and identity-key pinning).
+    ///
+    /// Expired offline records are pruned first; when still full, registration of a new unknown
+    /// device ID is rejected fail-closed instead of evicting unexpired identity pins.
+    pub offline_table_capacity: usize,
 }
 
 impl Default for ServerConfig {
     /// Production defaults: all listeners on `0.0.0.0` at their well-known ports, TCP fallback
     /// disabled, relay public address defaulting to the bound address, registration open, 120 s
-    /// relay TTL with a 5 s reaper, and a 90 s heartbeat timeout with a 15 s reaper.
+    /// relay TTL with a 5 s reaper, a 90 s heartbeat timeout with a 15 s reaper, a 90 s
+    /// signaling idle read timeout, and 30-day offline retention capped at 4096 records.
     fn default() -> Self {
         let any = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
         Self {
@@ -124,6 +148,9 @@ impl Default for ServerConfig {
             relay_reap_interval: Duration::from_secs(5),
             heartbeat_timeout: Duration::from_secs(90),
             heartbeat_reap_interval: Duration::from_secs(15),
+            signaling_idle_timeout: signaling::DEFAULT_SIGNALING_IDLE_TIMEOUT,
+            offline_record_ttl: signaling::OFFLINE_RECORD_TTL,
+            offline_table_capacity: signaling::OFFLINE_TABLE_CAPACITY,
         }
     }
 }
@@ -133,7 +160,8 @@ impl ServerConfig {
     ///
     /// Also enables the TCP fallback listener on loopback and uses shorter timers (60 s relay
     /// TTL, 200 ms relay reaper, 30 s heartbeat timeout, 500 ms heartbeat reaper) so integration
-    /// tests run quickly without affecting external interfaces.
+    /// tests run quickly without affecting external interfaces. Signaling idle timeout and
+    /// offline retention/capacity keep their production defaults unless a test overrides them.
     pub fn loopback_ephemeral() -> Self {
         let lo = IpAddr::V4(Ipv4Addr::LOCALHOST);
         Self {
@@ -148,6 +176,9 @@ impl ServerConfig {
             relay_reap_interval: Duration::from_millis(200),
             heartbeat_timeout: Duration::from_secs(30),
             heartbeat_reap_interval: Duration::from_millis(500),
+            signaling_idle_timeout: signaling::DEFAULT_SIGNALING_IDLE_TIMEOUT,
+            offline_record_ttl: signaling::OFFLINE_RECORD_TTL,
+            offline_table_capacity: signaling::OFFLINE_TABLE_CAPACITY,
         }
     }
 }
@@ -201,14 +232,14 @@ pub struct ServerStatus {
     pub online_wake_buddies: Vec<String>,
     /// Number of live relay allocations.
     pub relay_sessions: usize,
-    /// Datagrams forwarded across all live relay allocations.
+    /// Cumulative datagrams forwarded across all relay allocations since daemon start.
     ///
-    /// Counters live on allocations, so expired allocations removed by the reaper stop being
-    /// counted and this value can decrease.
+    /// Totals live on the relay manager and only increase; reaping an expired allocation does
+    /// not decrease them.
     pub relay_packets_forwarded: u64,
-    /// Bytes forwarded across all live relay allocations.
+    /// Cumulative bytes forwarded across all relay allocations since daemon start.
     ///
-    /// Like `relay_packets_forwarded`, the value reflects only allocations that are still alive.
+    /// Like `relay_packets_forwarded`, this never decreases when allocations expire.
     pub relay_bytes_forwarded: u64,
     /// Number of cold-boot wake requests still awaiting completion.
     pub pending_wakes: usize,
@@ -279,7 +310,12 @@ impl ServerDaemon {
             relay_public_tcp,
             config.relay_session_ttl,
         ));
-        let registry = Arc::new(PeerRegistry::new(config.cluster_key.clone()));
+        let registry = Arc::new(PeerRegistry::with_policy(
+            config.cluster_key.clone(),
+            config.signaling_idle_timeout,
+            config.offline_record_ttl,
+            config.offline_table_capacity,
+        ));
 
         // Every task receives its own shutdown receiver; `shutdown` awaits all of them in
         // `self.tasks`.
@@ -393,7 +429,8 @@ impl ServerDaemon {
         self.relay.public_tcp_addr()
     }
 
-    /// Live device registry (online peers, offline metadata, pending wake requests).
+    /// Live device registry (online peers, offline metadata with identity-key pins, pending
+    /// wake requests).
     ///
     /// Shared with every signaling connection task.
     pub fn registry(&self) -> &Arc<PeerRegistry> {
@@ -425,9 +462,9 @@ impl ServerDaemon {
 
     /// Current runtime statistics.
     ///
-    /// The relay totals are summed over live allocations only, so they decrease when allocations
-    /// expire and are reaped. Counters are read with relaxed atomic ordering and represent a
-    /// best-effort snapshot.
+    /// Relay packet/byte totals are cumulative daemon-lifetime counters and do not decrease when
+    /// allocations expire and are reaped. Counters are read with relaxed atomic ordering and
+    /// represent a best-effort snapshot.
     pub fn status(&self) -> ServerStatus {
         let (packets, bytes) = self.relay.total_forwarded();
         ServerStatus {
@@ -534,7 +571,10 @@ mod tests {
         assert_ne!(daemon.signaling_addr().port(), 0);
         assert_ne!(daemon.stun_primary_addr().port(), 0);
         assert_ne!(daemon.stun_secondary_addr().port(), 0);
-        assert_ne!(daemon.stun_primary_addr().port(), daemon.stun_secondary_addr().port());
+        assert_ne!(
+            daemon.stun_primary_addr().port(),
+            daemon.stun_secondary_addr().port()
+        );
         assert_ne!(daemon.relay_udp_addr().port(), 0);
         assert!(daemon.relay_tcp_addr().is_some());
         assert_eq!(daemon.relay_public_udp_addr(), daemon.relay_udp_addr());

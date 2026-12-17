@@ -648,7 +648,8 @@ impl HostBackend for WinBackend {
     /// Takes the newest fast-path cursor update for `display_id`, if any.
     ///
     /// A cursor update buffered with a captured frame wins over the DXGI backend's own queue.
-    /// The GDI path has no cursor capture and always returns `None`.
+    /// The GDI path composites the cursor directly into each captured frame, so it has no
+    /// separate fast-path update and returns `None` here.
     fn take_cursor(&mut self, display_id: u32) -> Option<CursorFastUpdate> {
         if let Some(cur) = self.latest_cursor.remove(&display_id) {
             return Some(cur);
@@ -965,6 +966,30 @@ const DIB_RGB_COLORS: u32 = 0;
 const MONITORINFOF_PRIMARY_FLAG: u32 = 1;
 /// `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2`: capture and inject in physical pixels.
 const DPI_AWARENESS_PER_MONITOR_V2: isize = -4;
+/// `CURSORINFO::flags` bit 0: the cursor is showing.
+const CURSOR_SHOWING_BIT: u32 = 0x0001;
+/// `DrawIconEx` flag: draw the icon/cursor with its mask and colour image (normal compositing).
+const DI_NORMAL: u32 = 0x0003;
+
+/// Mirrors the Win32 `CURSORINFO` layout for the GDI fallback cursor overlay.
+#[repr(C)]
+struct CursorInfoRaw {
+    cb_size: u32,
+    flags: u32,
+    hcursor: *mut c_void,
+    pt_screen_x: i32,
+    pt_screen_y: i32,
+}
+
+/// Mirrors the Win32 `ICONINFO` layout returned by `GetIconInfo`.
+#[repr(C)]
+struct IconInfoRaw {
+    f_icon: i32,
+    x_hotspot: u32,
+    y_hotspot: u32,
+    hbm_mask: *mut c_void,
+    hbm_color: *mut c_void,
+}
 
 // Win32 functions imported directly here so the GDI fallback does not depend on extra wrapper
 // modules; handles and desktop names are passed as raw pointer-sized values.
@@ -977,6 +1002,19 @@ unsafe extern "system" {
     fn OpenInputDesktop(flags: u32, inherit: i32, desired_access: u32) -> *mut c_void;
     fn SetThreadDesktop(desktop: *mut c_void) -> i32;
     fn CloseDesktop(desktop: *mut c_void) -> i32;
+    fn GetCursorInfo(info: *mut CursorInfoRaw) -> i32;
+    fn GetIconInfo(cursor: *mut c_void, info: *mut IconInfoRaw) -> i32;
+    fn DrawIconEx(
+        hdc: *mut c_void,
+        x_left: i32,
+        y_top: i32,
+        hicon: *mut c_void,
+        cx_width: i32,
+        cy_width: i32,
+        istep: u32,
+        hbr_flicker_free: *mut c_void,
+        di_flags: u32,
+    ) -> i32;
 }
 
 #[link(name = "gdi32")]
@@ -1533,10 +1571,88 @@ impl GdiCapture {
         if ok == 0 {
             return Err("BitBlt 失败：当前 Windows 会话无活动桌面（若刚关闭了微软远程桌面 RDP，会话会进入 Disc 状态卸载显示表面；请执行 scripts\\disconnect-rdp-to-console.bat 切回物理控制台）".into());
         }
+        // BitBlt does not include the hardware cursor layer; composite it into the DIB so the
+        // remote client sees a pointer on the GDI fallback path (no CursorFastPath there).
+        // SAFETY: `mem_dc` is the live memory DC of this monitor surface and the cursor GDI
+        // handles returned by `GetIconInfo` are deleted before returning.
+        unsafe {
+            overlay_gdi_cursor(mem_dc, origin_x, origin_y, width, height);
+        }
         let surface = self.surfaces.get(&display_id).expect("surface exists");
         let len = surface.width as usize * surface.height as usize * 4;
         // SAFETY: the DIB section owns `len` bytes that stay mapped until the bitmap is deleted.
         Ok(unsafe { std::slice::from_raw_parts(surface.bits, len) })
+    }
+}
+
+/// Composites the current hardware cursor into the monitor DIB using `DrawIconEx` (DI_NORMAL).
+///
+/// The cursor is drawn at the monitor-relative top-left computed from the screen position minus
+/// the cursor hotspot; hidden cursors, cursors outside this monitor, and API failures are
+/// silently skipped. Must run after the monitor's `BitBlt` because each capture overwrites the
+/// DIB.
+///
+/// # Safety
+///
+/// `mem_dc` must be a live memory DC whose selected bitmap covers at least `width x height`
+/// pixels. The function only calls Win32 APIs with stack locals and cursor handles obtained in
+/// the same call.
+unsafe fn overlay_gdi_cursor(
+    mem_dc: *mut c_void,
+    origin_x: i32,
+    origin_y: i32,
+    width: i32,
+    height: i32,
+) {
+    unsafe {
+        let mut info = CursorInfoRaw {
+            cb_size: std::mem::size_of::<CursorInfoRaw>() as u32,
+            flags: 0,
+            hcursor: ptr::null_mut(),
+            pt_screen_x: 0,
+            pt_screen_y: 0,
+        };
+        if GetCursorInfo(&mut info) == 0
+            || (info.flags & CURSOR_SHOWING_BIT) == 0
+            || info.hcursor.is_null()
+        {
+            return;
+        }
+        let px = info.pt_screen_x;
+        let py = info.pt_screen_y;
+        if px < origin_x || py < origin_y || px >= origin_x + width || py >= origin_y + height {
+            return;
+        }
+        let mut icon = IconInfoRaw {
+            f_icon: 0,
+            x_hotspot: 0,
+            y_hotspot: 0,
+            hbm_mask: ptr::null_mut(),
+            hbm_color: ptr::null_mut(),
+        };
+        if GetIconInfo(info.hcursor, &mut icon) == 0 {
+            return;
+        }
+        let left = px - origin_x - icon.x_hotspot as i32;
+        let top = py - origin_y - icon.y_hotspot as i32;
+        let _ = DrawIconEx(
+            mem_dc,
+            left,
+            top,
+            info.hcursor,
+            0,
+            0,
+            0,
+            ptr::null_mut(),
+            DI_NORMAL,
+        );
+        // GetIconInfo hands ownership of both bitmaps to the caller.
+        if !icon.hbm_mask.is_null() {
+            DeleteObject(icon.hbm_mask);
+        }
+        if !icon.hbm_color.is_null() {
+            DeleteObject(icon.hbm_color);
+        }
     }
 }
 

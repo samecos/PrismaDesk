@@ -4,12 +4,16 @@
 //! `WireHeader` is authenticated as AEAD additional data (AAD) and the nonce is derived from
 //! the header's `session_id` and `packet_seq`. Keys are derived with HKDF-SHA256 from either a
 //! static X25519 ECDH shared secret ([`SessionCipher::from_ecdh`]) or the ephemeral handshake
-//! ([`perform_client_ephemeral_handshake`] / [`respond_host_ephemeral_handshake`]), which also
-//! mixes in the optional access password.
+//! ([`perform_client_ephemeral_handshake`] / [`respond_host_ephemeral_handshake`]). The
+//! ephemeral handshake key schedule depends only on the ephemeral X25519 ECDH shared secret and
+//! the handshake transcript, never on the access password: `HostHello` carries no
+//! password-derived output, so an anonymous peer cannot test password guesses offline. Password
+//! authentication happens only after the handshake, inside the encrypted channel, through
+//! `ControlMessage::Authenticate`.
 //!
 //! Traffic is split by direction: both peers expand a client-to-host and a host-to-client key
 //! from the same shared secret, and `is_initiator` selects which becomes TX and which becomes RX.
-//! The receiver keeps a 4096-packet sliding anti-replay bitmap (`ReplayWindow`).
+//! The receiver keeps a 65536-packet sliding anti-replay bitmap (`ReplayWindow`).
 //!
 //! This module also contains helpers for dual-stack UDP sockets (IPv4 and IPv4-mapped IPv6
 //! addresses) shared by the transport and NAT traversal code.
@@ -34,9 +38,10 @@ use prismadesk_proto::{
 
 use crate::NetError;
 
-/// Number of 64-bit words in the anti-replay bitmap (`64 * 64 = 4096` packets).
-pub const REPLAY_WINDOW_WORDS: usize = 64;
-/// Sliding anti-replay window capacity in packets (sized for 4K 160Hz multi-block bursts & P2P promotion).
+/// Number of 64-bit words in the anti-replay bitmap (`1024 * 64 = 65536` packets).
+pub const REPLAY_WINDOW_WORDS: usize = 1024;
+/// Sliding anti-replay window capacity in packets (sized for multi-megabyte fragmented control
+/// messages with 5000+ datagrams, 4K 160Hz multi-block bursts, and P2P path promotion).
 pub const REPLAY_WINDOW_SIZE: u64 = (REPLAY_WINDOW_WORDS * 64) as u64;
 
 /// Compares two byte slices without data-dependent early exit.
@@ -48,7 +53,7 @@ pub const REPLAY_WINDOW_SIZE: u64 = (REPLAY_WINDOW_WORDS * 64) as u64;
 /// comparison. Running time therefore depends on the length of `a` but not on where (or whether)
 /// the contents differ.
 #[inline]
-pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     let len_diff = a.len() ^ b.len();
     let mut byte_diff = 0u8;
     for i in 0..a.len() {
@@ -206,8 +211,9 @@ impl DeviceIdentity {
     }
 }
 
-/// Sliding 4096-packet (`[u64; 64]`) anti-replay window for high-bitrate 4K 160Hz UDP bursts
-/// and seamless Relay -> Direct P2P path promotion.
+/// Sliding 65536-packet (`[u64; 1024]`, 8 KiB) anti-replay window for high-bitrate 4K 160Hz UDP
+/// bursts, multi-megabyte fragmented control messages, and seamless Relay -> Direct P2P path
+/// promotion.
 #[derive(Debug)]
 struct ReplayWindow {
     /// Highest sequence number accepted so far; only meaningful when `initialized` is `true`.
@@ -478,7 +484,11 @@ impl SessionCipher {
     /// # Errors
     ///
     /// Returns [`NetError::Crypto`] if AEAD sealing fails.
-    pub fn seal_datagram(&self, mut header: WireHeader, plaintext: &[u8]) -> Result<Bytes, NetError> {
+    pub fn seal_datagram(
+        &self,
+        mut header: WireHeader,
+        plaintext: &[u8],
+    ) -> Result<Bytes, NetError> {
         // Bind the session and encrypted-flag bits into the authenticated header before AAD
         // hashing.
         header.session_id = self.session_id;
@@ -511,7 +521,7 @@ impl SessionCipher {
     /// Returns [`NetError::Proto`] if the wire header cannot be decoded, [`NetError::Crypto`] for a
     /// truncated datagram, session mismatch, missing encryption flag, or failed tag, and
     /// [`NetError::ReplayRejected`] with the sequence number for duplicates or packets outside the
-    /// 4096-packet window.
+    /// 65536-packet window.
     pub fn open_datagram(&self, datagram: &[u8]) -> Result<(WireHeader, Bytes), NetError> {
         if datagram.len() < WireHeader::LEN + Self::TAG_LEN {
             return Err(NetError::Crypto(
@@ -523,7 +533,9 @@ impl SessionCipher {
             return Err(NetError::Crypto("session_id mismatch".into()));
         }
         if !header.is_encrypted() {
-            return Err(NetError::Crypto("expected encrypted flag on datagram".into()));
+            return Err(NetError::Crypto(
+                "expected encrypted flag on datagram".into(),
+            ));
         }
 
         let aad = &datagram[..WireHeader::LEN];
@@ -591,13 +603,17 @@ pub fn decode_handshake_datagram(raw: &[u8]) -> Result<(WireHeader, HandshakeMes
 /// Builds a transcript of the ASCII label `prismadesk-v1-ephemeral-handshake`, the big-endian
 /// `session_id`, the client ephemeral public key, the host ephemeral public key, the host
 /// identity public key, the client nonce and the host nonce. The HKDF input key material is the
-/// 32-byte ECDH shared secret concatenated with
-/// `SHA-256(password)` (the hash of the empty string when no password is configured), salted
-/// with `SHA-256(transcript)`. HKDF-SHA256 expands two 32-byte values:
+/// ASCII domain-separation label `prismadesk-v1-ephemeral-handshake-ikm` concatenated with the
+/// 32-byte ephemeral X25519 ECDH shared secret, salted with `SHA-256(transcript)`.
+///
+/// The access password is deliberately **not** an input to this derivation: `HostHello` is sent
+/// before any authentication, so any password-dependent value in it would let an anonymous peer
+/// test password guesses offline. Password authentication is performed afterwards inside the
+/// encrypted channel by `ControlMessage::Authenticate`. HKDF-SHA256 expands two 32-byte values:
 ///
 /// * `prismadesk-v1-hs-transcript-key`, used to compute `transcript_tag =
-///   HMAC-SHA256(transcript_key, transcript)`, which proves both peers saw the same handshake
-///   transcript.
+///   HMAC-SHA256(transcript_key, transcript)`, which proves both peers holding the same
+///   ephemeral ECDH secret saw the same handshake transcript.
 /// * `prismadesk-v1-hs-session-secret`, passed to [`SessionCipher::from_shared_secret`] with the
 ///   same `session_id` and `is_initiator`.
 ///
@@ -614,7 +630,6 @@ fn derive_ephemeral_handshake_keys(
     host_identity_pubkey: &[u8; 32],
     client_nonce: &[u8; 16],
     host_nonce: &[u8; 16],
-    password: Option<&str>,
     is_initiator: bool,
 ) -> Result<(SessionCipher, [u8; 32]), NetError> {
     let mut transcript = Vec::with_capacity(180);
@@ -626,14 +641,14 @@ fn derive_ephemeral_handshake_keys(
     transcript.extend_from_slice(client_nonce);
     transcript.extend_from_slice(host_nonce);
 
-    // A missing password hashes as SHA-256("") so passwordless sessions still bind a
-    // deterministic IKM.
-    let pw_bytes = password.unwrap_or("").as_bytes();
-    let pw_hash: [u8; 32] = Sha256::digest(pw_bytes).into();
-
-    let mut ikm = [0u8; 64];
-    ikm[..32].copy_from_slice(ecdh_shared);
-    ikm[32..].copy_from_slice(&pw_hash);
+    // Password-independent key schedule: the IKM is the ephemeral X25519 ECDH shared secret
+    // under a fixed domain-separation label. Mixing the access password in here would turn the
+    // cleartext `HostHello` transcript tag into an offline GPU password oracle, so password
+    // verification is left exclusively to `ControlMessage::Authenticate` inside the encrypted
+    // channel.
+    let mut ikm = Vec::with_capacity(37 + ecdh_shared.len());
+    ikm.extend_from_slice(b"prismadesk-v1-ephemeral-handshake-ikm");
+    ikm.extend_from_slice(ecdh_shared);
 
     let salt: [u8; 32] = Sha256::digest(&transcript).into();
     let hk = Hkdf::<Sha256>::new(Some(&salt), &ikm);
@@ -657,6 +672,11 @@ fn derive_ephemeral_handshake_keys(
 /// is an encoded `HandshakeMessage::HostHello` carrying a random 16-byte host nonce, the host's
 /// ephemeral and identity public keys, and the transcript tag.
 ///
+/// The handshake is password-independent: none of the returned values depends on the access
+/// password, so an arbitrary anonymous `ClientHello` yields no offline password-verification
+/// oracle. The caller must authenticate the peer through `ControlMessage::Authenticate` over the
+/// established encrypted channel before executing protected commands.
+///
 /// # Errors
 ///
 /// Returns [`NetError::Protocol`] if the datagram is not a `ClientHello` or has a zero session ID,
@@ -665,7 +685,6 @@ fn derive_ephemeral_handshake_keys(
 pub fn respond_host_ephemeral_handshake_datagram(
     raw_client_hello: &[u8],
     host_identity: &DeviceIdentity,
-    password: Option<&str>,
 ) -> Result<(SessionCipher, u64, Bytes), NetError> {
     let (_hdr, msg) = decode_handshake_datagram(raw_client_hello)?;
     let HandshakeMessage::ClientHello {
@@ -700,7 +719,6 @@ pub fn respond_host_ephemeral_handshake_datagram(
         &host_id_pub,
         &client_nonce,
         &host_nonce,
-        password,
         false,
     )?;
 
@@ -717,7 +735,9 @@ pub fn respond_host_ephemeral_handshake_datagram(
 
 /// Performs an ephemeral X25519 forward-secret client handshake over UDP (`ChannelKind::Handshake`),
 /// returning `(SessionCipher, host_identity_pubkey)`.
-/// Protects Direct-LAN and P2P sessions against passive sniffing even when `password` is empty.
+/// Protects Direct-LAN and P2P sessions against passive sniffing; the handshake itself is
+/// independent of the access password, which is authenticated afterwards by
+/// `ControlMessage::Authenticate` over the established encrypted channel.
 ///
 /// Sends `ClientHello` and waits for a matching `HostHello`, retrying within
 /// `handshake_timeout` (raised to at least 50 ms) at a retry step of `budget / 3` clamped to
@@ -737,7 +757,6 @@ pub async fn perform_client_ephemeral_handshake(
     socket: &UdpSocket,
     host_addr: SocketAddr,
     session_id: u64,
-    password: Option<&str>,
     expected_host_pubkey: Option<&[u8; 32]>,
     handshake_timeout: Duration,
 ) -> Result<(SessionCipher, [u8; 32]), NetError> {
@@ -760,7 +779,8 @@ pub async fn perform_client_ephemeral_handshake(
     let hello_pkt = encode_handshake_datagram(session_id, &hello)?;
 
     let total_budget = handshake_timeout.max(Duration::from_millis(50));
-    let retry_step = (total_budget / 3).clamp(Duration::from_millis(40), Duration::from_millis(250));
+    let retry_step =
+        (total_budget / 3).clamp(Duration::from_millis(40), Duration::from_millis(250));
     let deadline = tokio::time::Instant::now() + total_budget;
     let mut buf = [0u8; 2048];
 
@@ -807,7 +827,6 @@ pub async fn perform_client_ephemeral_handshake(
                         &host_identity_pubkey,
                         &client_nonce,
                         &host_nonce,
-                        password,
                         true,
                     )?;
                     if !constant_time_eq(&expected_tag, &transcript_tag) {
@@ -836,6 +855,10 @@ pub async fn perform_client_ephemeral_handshake(
 /// client key) aborts immediately. The source address is normalized before it is returned and
 /// used as the reply destination, so IPv4-mapped IPv6 peers are reported as IPv4.
 ///
+/// The handshake is password-independent (see [`respond_host_ephemeral_handshake_datagram`]);
+/// the caller must still verify the peer through `ControlMessage::Authenticate` inside the
+/// encrypted channel before honoring protected commands.
+///
 /// # Errors
 ///
 /// Returns [`NetError::Crypto`] on handshake cryptographic failure, [`NetError::Protocol`] if the
@@ -843,7 +866,6 @@ pub async fn perform_client_ephemeral_handshake(
 pub async fn respond_host_ephemeral_handshake(
     socket: &UdpSocket,
     host_identity: &DeviceIdentity,
-    password: Option<&str>,
     handshake_timeout: Duration,
 ) -> Result<(SessionCipher, u64, SocketAddr), NetError> {
     let deadline = tokio::time::Instant::now() + handshake_timeout.max(Duration::from_millis(50));
@@ -854,7 +876,7 @@ pub async fn respond_host_ephemeral_handshake(
         match tokio::time::timeout(rem, socket.recv_from(&mut buf)).await {
             Ok(Ok((n, raw_src))) => {
                 let src = normalize_socket_addr(raw_src);
-                match respond_host_ephemeral_handshake_datagram(&buf[..n], host_identity, password) {
+                match respond_host_ephemeral_handshake_datagram(&buf[..n], host_identity) {
                     Ok((cipher, session_id, reply_pkt)) => {
                         send_udp_dual_stack(socket, &reply_pkt, src).await?;
                         return Ok((cipher, session_id, src));
@@ -876,3 +898,259 @@ pub async fn respond_host_ephemeral_handshake(
 /// Unused type alias kept so the `Payload` import stays referenced under `#[allow(dead_code)]`.
 #[allow(dead_code)]
 type _PayloadRef<'a> = Payload<'a, 'a>;
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use super::*;
+
+    #[test]
+    fn replay_window_constants_cover_65536_packets() {
+        assert_eq!(REPLAY_WINDOW_WORDS, 1024);
+        assert_eq!(REPLAY_WINDOW_SIZE, 65_536);
+        assert!(
+            std::mem::size_of::<ReplayWindow>() <= 16 * 1024,
+            "replay window memory footprint must stay reasonable"
+        );
+    }
+
+    #[test]
+    fn replay_window_boundary_rejects_seq_at_exact_window_distance() {
+        let mut replay = ReplayWindow::default();
+        assert!(replay.check_and_accept(1));
+        let top = 1 + REPLAY_WINDOW_SIZE;
+        assert!(replay.check_and_accept(top));
+        assert!(
+            !replay.check_and_accept(1),
+            "seq at diff == REPLAY_WINDOW_SIZE must be too old"
+        );
+        let inside = top - 1;
+        assert!(
+            replay.check_and_accept(inside),
+            "seq at diff == REPLAY_WINDOW_SIZE - 1 is still inside the window"
+        );
+        assert!(
+            !replay.check_and_accept(inside),
+            "duplicate inside the window must be rejected"
+        );
+    }
+
+    #[test]
+    fn replay_window_matches_reference_sliding_set_across_64k_word_boundaries() {
+        let window = REPLAY_WINDOW_SIZE;
+        let mut replay = ReplayWindow::default();
+        let mut seen = HashSet::new();
+        let mut highest = 0u64;
+        let mut initialized = false;
+        let mut next_fresh = 1u64;
+        let mut state = 0x1234_5678_9abc_def0u64;
+        let mut next_rand = || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as u64
+        };
+
+        for iteration in 0..3000 {
+            let seq = if !initialized || next_rand() % 3 != 0 {
+                // Fresh sequence, usually advancing a little and occasionally jumping far so
+                // shifts cross 64-bit word boundaries and hit the whole-window clear path.
+                let jump = match next_rand() % 8 {
+                    0 => 1,
+                    1 => 63 + (next_rand() % 3),
+                    2 => 64 * (1 + next_rand() % 4),
+                    3 => 2_000 + next_rand() % 5_000,
+                    4 => 40_000 + next_rand() % 20_000,
+                    5 => window + 100 + next_rand() % 500,
+                    _ => 1 + next_rand() % 1_000,
+                };
+                let s = next_fresh;
+                next_fresh += jump.max(1);
+                s
+            } else {
+                let span = 1 + next_rand() % (window + 128);
+                highest.saturating_sub(span).max(1)
+            };
+
+            let expected = if !initialized || seq > highest {
+                true
+            } else {
+                let diff = highest - seq;
+                diff < window && !seen.contains(&seq)
+            };
+            assert_eq!(
+                replay.check_and_accept(seq),
+                expected,
+                "iteration {iteration}: seq={seq}, highest={highest}, initialized={initialized}"
+            );
+            if expected {
+                initialized = true;
+                if seq > highest {
+                    highest = seq;
+                }
+                seen.insert(seq);
+                let cutoff = highest.saturating_sub(window - 1);
+                seen.retain(|&s| s >= cutoff);
+            }
+        }
+    }
+
+    #[test]
+    fn ephemeral_handshake_key_schedule_depends_only_on_ecdh_and_transcript() {
+        let client_eph = DeviceIdentity::generate();
+        let host_eph = DeviceIdentity::generate();
+        let host_identity = DeviceIdentity::generate();
+        let session_id = 0x1122_3344_5566_7788u64;
+        let client_nonce = [0x11u8; 16];
+        let host_nonce = [0x22u8; 16];
+        let client_pub = client_eph.public_bytes();
+        let host_eph_pub = host_eph.public_bytes();
+        let host_id_pub = host_identity.public_bytes();
+
+        let client_shared = client_eph
+            .try_diffie_hellman(&host_eph_pub)
+            .expect("client shared secret");
+        let host_shared = host_eph
+            .try_diffie_hellman(&client_pub)
+            .expect("host shared secret");
+        assert_eq!(client_shared, host_shared);
+
+        let (client_cipher, client_tag) = derive_ephemeral_handshake_keys(
+            &client_shared,
+            session_id,
+            &client_pub,
+            &host_eph_pub,
+            &host_id_pub,
+            &client_nonce,
+            &host_nonce,
+            true,
+        )
+        .expect("client handshake keys");
+        let (host_cipher, host_tag) = derive_ephemeral_handshake_keys(
+            &host_shared,
+            session_id,
+            &client_pub,
+            &host_eph_pub,
+            &host_id_pub,
+            &client_nonce,
+            &host_nonce,
+            false,
+        )
+        .expect("host handshake keys");
+        assert_eq!(client_tag, host_tag);
+
+        // Recompute the transcript tag independently from the documented inputs. There is no
+        // password (or any secret beyond the ephemeral ECDH shared secret) in the input key
+        // material, so HostHello cannot serve as an offline password-verification oracle.
+        let mut transcript = Vec::new();
+        transcript.extend_from_slice(b"prismadesk-v1-ephemeral-handshake");
+        transcript.extend_from_slice(&session_id.to_be_bytes());
+        transcript.extend_from_slice(&client_pub);
+        transcript.extend_from_slice(&host_eph_pub);
+        transcript.extend_from_slice(&host_id_pub);
+        transcript.extend_from_slice(&client_nonce);
+        transcript.extend_from_slice(&host_nonce);
+        let salt: [u8; 32] = Sha256::digest(&transcript).into();
+        let mut ikm = Vec::new();
+        ikm.extend_from_slice(b"prismadesk-v1-ephemeral-handshake-ikm");
+        ikm.extend_from_slice(&client_shared);
+        let hk = Hkdf::<Sha256>::new(Some(&salt), &ikm);
+        let mut transcript_key = [0u8; 32];
+        hk.expand(b"prismadesk-v1-hs-transcript-key", &mut transcript_key)
+            .expect("transcript key");
+        let expected_tag = hmac_sha256(&transcript_key, &transcript);
+        assert_eq!(client_tag, expected_tag);
+
+        // Sealing with one side opens on the other, proving the directional session keys agree.
+        let hdr = WireHeader::new(ChannelKind::Control, 0, session_id, 1, 0);
+        let sealed = client_cipher
+            .seal_datagram(hdr, b"password-independent-handshake")
+            .expect("seal");
+        let (_, plain) = host_cipher.open_datagram(&sealed).expect("open");
+        assert_eq!(&plain[..], b"password-independent-handshake");
+
+        // A different ECDH shared secret produces a different transcript tag, so the tag
+        // authenticates the ephemeral key agreement without revealing any password information.
+        let other = DeviceIdentity::generate();
+        let other_shared = other
+            .try_diffie_hellman(&host_eph_pub)
+            .expect("other shared");
+        let (_, other_tag) = derive_ephemeral_handshake_keys(
+            &other_shared,
+            session_id,
+            &other.public_bytes(),
+            &host_eph_pub,
+            &host_id_pub,
+            &client_nonce,
+            &host_nonce,
+            true,
+        )
+        .expect("other handshake keys");
+        assert_ne!(client_tag, other_tag);
+    }
+
+    #[test]
+    fn host_hello_transcript_tag_matches_ephemeral_ecdh_without_password() {
+        let host_identity = DeviceIdentity::generate();
+        let client_eph = DeviceIdentity::generate();
+        let session_id = 0x9988_7766_5544_3322u64;
+        let client_nonce = [0x5Au8; 16];
+        let hello = encode_handshake_datagram(
+            session_id,
+            &HandshakeMessage::ClientHello {
+                session_id,
+                client_ephemeral_pubkey: client_eph.public_bytes(),
+                client_nonce,
+            },
+        )
+        .expect("encode ClientHello");
+
+        // Repeating the same ClientHello must yield fresh host ephemeral material each time (no
+        // deterministic password-testable output) while still authenticating the transcript.
+        for _ in 0..2 {
+            let (host_cipher, sid, reply) =
+                respond_host_ephemeral_handshake_datagram(&hello, &host_identity)
+                    .expect("respond to ClientHello");
+            assert_eq!(sid, session_id);
+            let (_, msg) = decode_handshake_datagram(&reply).expect("decode HostHello");
+            let HandshakeMessage::HostHello {
+                session_id: resp_sid,
+                host_ephemeral_pubkey,
+                host_identity_pubkey,
+                host_nonce,
+                transcript_tag,
+            } = msg
+            else {
+                panic!("expected HostHello");
+            };
+            assert_eq!(resp_sid, session_id);
+            assert_eq!(host_identity_pubkey, host_identity.public_bytes());
+            let shared = client_eph
+                .try_diffie_hellman(&host_ephemeral_pubkey)
+                .expect("client derives shared secret");
+            let (client_cipher, expected_tag) = derive_ephemeral_handshake_keys(
+                &shared,
+                session_id,
+                &client_eph.public_bytes(),
+                &host_ephemeral_pubkey,
+                &host_identity_pubkey,
+                &client_nonce,
+                &host_nonce,
+                true,
+            )
+            .expect("client keys");
+            assert_eq!(
+                transcript_tag, expected_tag,
+                "HostHello tag proves only ephemeral ECDH transcript agreement"
+            );
+
+            let hdr = WireHeader::new(ChannelKind::Control, 0, session_id, 1, 0);
+            let sealed = client_cipher
+                .seal_datagram(hdr, b"host-hello-ok")
+                .expect("seal");
+            let (_, plain) = host_cipher.open_datagram(&sealed).expect("open");
+            assert_eq!(&plain[..], b"host-hello-ok");
+        }
+    }
+}

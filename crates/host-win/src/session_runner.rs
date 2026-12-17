@@ -29,13 +29,13 @@
 
 use std::collections::BTreeMap;
 use std::ffi::c_void;
-use std::net::SocketAddr;
-use std::sync::Arc;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use parking_lot::Mutex;
 use prismadesk_net::{
-    DeviceIdentity, EncodedVideoShard, FecVideoPacketizer, HybridSessionTransport,
+    ActivePathState, DeviceIdentity, EncodedVideoShard, FecVideoPacketizer, HybridSessionTransport,
     InboundMediaEvent, OutboundShardRetransmitCache, SessionCipher,
     probe_nat_and_reflexive_candidates, read_maybe_encrypted_signaling_frame,
     write_signaling_frame_auto,
@@ -58,11 +58,13 @@ use crate::audio_wasapi::{
 };
 use crate::capture_dxgi_wgc::{CaptureTarget, FrameCaptureBackend, SyntheticTestCaptureBackend};
 use crate::clipboard_win::{ClipboardError, WinClipboardManager};
+use crate::control_banner::{ControlBannerGuard, show_control_banner};
 use crate::encode_nvenc::{
     ClientCodecCaps, EncodedFrameOutput, EncoderError, GpuCapabilityProfile, NvencSessionConfig,
     VideoEncoderBackend, create_best_encoder, probe_nvenc_driver_caps,
 };
 use crate::input_power::{PowerManager, Win32InputInjector};
+use crate::net_info::local_mac_addresses;
 use crate::seamless_app::SeamlessAppController;
 use crate::virtual_display::VirtualDisplayController;
 
@@ -187,6 +189,9 @@ pub enum SessionOutboundAction {
     Control(ControlMessage),
     /// Cached video shard to resend in response to a selective NACK.
     RetransmitShard(EncodedVideoShard),
+    /// Close the session once earlier replies are flushed (for example after a rejected
+    /// `Authenticate`). The session loop stops reading and releases the transport.
+    CloseSession,
 }
 
 /// Output produced by one streaming media tick.
@@ -300,6 +305,279 @@ struct TrackState {
     encoder: Box<dyn VideoEncoderBackend>,
 }
 
+/// Failed authentications tolerated per observed direct peer IP inside [`AUTH_FAILURE_WINDOW`]
+/// before that source is temporarily throttled.
+const AUTH_FAILURE_THRESHOLD: u32 = 5;
+/// Window in which failed authentications accumulate toward the source/global thresholds.
+const AUTH_FAILURE_WINDOW: Duration = Duration::from_secs(5 * 60);
+/// Backoff applied to a directly observed peer IP the first time it crosses the source threshold.
+const AUTH_SOURCE_BACKOFF_INITIAL: Duration = Duration::from_secs(15);
+/// Upper bound of the per-source exponential backoff.
+const AUTH_SOURCE_BACKOFF_MAX: Duration = Duration::from_secs(5 * 60);
+/// Failed authentications tolerated process-wide inside [`AUTH_FAILURE_WINDOW`] before the
+/// global backoff engages. Catches device-id rotation and distributed source rotation.
+const AUTH_GLOBAL_FAILURE_THRESHOLD: u32 = 20;
+/// Short process-wide backoff applied after the global failure budget is exhausted.
+const AUTH_GLOBAL_BACKOFF_INITIAL: Duration = Duration::from_secs(2);
+/// Upper bound of the global exponential backoff; short enough that legitimate peers recover.
+const AUTH_GLOBAL_BACKOFF_MAX: Duration = Duration::from_secs(60);
+/// Maximum distinct direct peer IPs tracked by [`AuthThrottle`] to bound memory use.
+const AUTH_TRACKED_SOURCE_LIMIT: usize = 1024;
+/// Consecutive rejected `Authenticate` messages allowed within one host session.
+const AUTH_MAX_FAILURES_PER_SESSION: u32 = 3;
+/// `AuthResult.reason` returned while an authentication throttle is active.
+const AUTH_LOCKED_REASON: &str = "too many failed attempts; retry later";
+
+/// Observed network origin of an inbound session, used as the rate-limit key.
+///
+/// `Authenticate.device_id` is self-reported and unauthenticated, so it is intentionally *not*
+/// part of the throttle key: keying on it lets an attacker lock out a victim's device id or
+/// evict penalized entries by rotating ids. Only the observed direct peer IP is keyed; under a
+/// shared relay the remote address is the relay server, so those sessions rely on the global
+/// failure budget instead of letting one relay client lock out every other relay client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AuthPeerSource {
+    /// Directly observed peer IP from a non-relayed transport path.
+    Direct(IpAddr),
+    /// Relay-shared or not-yet-known source: only the global bucket applies.
+    SharedOrUnknown,
+}
+
+/// Maps an active transport path to the authentication rate-limit key.
+///
+/// Direct tiers expose the peer's own address; relay tiers expose the shared relay address,
+/// which must not be used as a per-client bucket.
+fn auth_peer_source_from_path(path: Option<ActivePathState>) -> AuthPeerSource {
+    match path {
+        Some(path) if !path.is_relayed => AuthPeerSource::Direct(path.remote_addr.ip()),
+        _ => AuthPeerSource::SharedOrUnknown,
+    }
+}
+
+/// Failure bookkeeping for one authentication rate-limit bucket.
+#[derive(Debug)]
+struct AuthAttemptState {
+    /// Failures accumulated in the current window.
+    failures: u32,
+    /// Start of the current failure-counting window.
+    window_start: Instant,
+    /// If set, this bucket rejects attempts until this instant.
+    backoff_until: Option<Instant>,
+    /// Number of backoffs triggered so far; drives the exponential delay.
+    backoff_level: u32,
+    /// Most recent failure time, used for expiry cleanup and eviction.
+    last_failure: Instant,
+}
+
+impl AuthAttemptState {
+    /// Creates an empty bucket starting at `now`.
+    fn new(now: Instant) -> Self {
+        Self {
+            failures: 0,
+            window_start: now,
+            backoff_until: None,
+            backoff_level: 0,
+            last_failure: now,
+        }
+    }
+
+    /// Returns the remaining backoff, clearing an expired backoff and starting a fresh window.
+    fn backoff_remaining(&mut self, now: Instant) -> Option<Duration> {
+        if let Some(until) = self.backoff_until {
+            if now < until {
+                return Some(until.saturating_duration_since(now));
+            }
+            self.backoff_until = None;
+            self.failures = 0;
+            self.window_start = now;
+            if now.saturating_duration_since(self.last_failure) > AUTH_FAILURE_WINDOW {
+                self.backoff_level = 0;
+            }
+            return None;
+        }
+        if now.saturating_duration_since(self.last_failure) > AUTH_FAILURE_WINDOW {
+            self.backoff_level = 0;
+        }
+        if now.saturating_duration_since(self.window_start) > AUTH_FAILURE_WINDOW {
+            self.failures = 0;
+            self.window_start = now;
+        }
+        None
+    }
+
+    /// Records one failure and returns `true` when this failure crossed `threshold` and started
+    /// a new backoff. Attempts arriving while a backoff is already active never extend it.
+    fn record_failure(
+        &mut self,
+        now: Instant,
+        threshold: u32,
+        initial: Duration,
+        max: Duration,
+    ) -> bool {
+        if let Some(until) = self.backoff_until {
+            if now < until {
+                return false;
+            }
+            self.backoff_until = None;
+            self.failures = 0;
+            self.window_start = now;
+            if now.saturating_duration_since(self.last_failure) > AUTH_FAILURE_WINDOW {
+                self.backoff_level = 0;
+            }
+        } else if now.saturating_duration_since(self.window_start) > AUTH_FAILURE_WINDOW {
+            if now.saturating_duration_since(self.last_failure) > AUTH_FAILURE_WINDOW {
+                self.backoff_level = 0;
+            }
+            self.failures = 0;
+            self.window_start = now;
+        }
+        self.failures = self.failures.saturating_add(1);
+        self.last_failure = now;
+        if self.failures < threshold {
+            return false;
+        }
+        let exponent = self.backoff_level.min(16);
+        let backoff = initial.saturating_mul(1u32 << exponent).min(max);
+        self.backoff_until = Some(now + backoff);
+        self.backoff_level = self.backoff_level.saturating_add(1);
+        self.failures = 0;
+        self.window_start = now;
+        true
+    }
+}
+
+/// Outcome of recording one failed authentication attempt.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct AuthFailureOutcome {
+    /// The observed direct source IP crossed its threshold and is now throttled.
+    source_locked: bool,
+    /// The process-wide failure budget was exhausted and global backoff started.
+    global_locked: bool,
+}
+
+/// Process-wide authentication throttle keyed by observed direct peer IP plus a global budget.
+///
+/// Every host session in this process shares one table. The unauthenticated, client-supplied
+/// `Authenticate.device_id` is never used as a throttle key. Gate checks happen *before*
+/// credential verification and failures are only recorded after a wrong proof, so attempts
+/// rejected by an active backoff never extend it (an attacker cannot hold the host throttled
+/// forever by hammering). A successful authentication clears the source entry and the global
+/// failure state. All methods take an explicit `now` so tests can drive time without sleeping.
+#[derive(Debug, Default)]
+struct AuthThrottle {
+    global: Option<AuthAttemptState>,
+    sources: BTreeMap<IpAddr, AuthAttemptState>,
+}
+
+impl AuthThrottle {
+    /// Creates an empty throttle table.
+    fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns the remaining throttle for `source` (or the global bucket), or `None` when an
+    /// authentication attempt may proceed to credential verification.
+    fn gate_remaining(&mut self, source: AuthPeerSource, now: Instant) -> Option<Duration> {
+        let mut remaining = None;
+        if let AuthPeerSource::Direct(ip) = source {
+            if let Some(entry) = self.sources.get_mut(&ip) {
+                if let Some(left) = entry.backoff_remaining(now) {
+                    remaining = Some(left);
+                }
+            }
+        }
+        if let Some(global) = self.global.as_mut() {
+            if let Some(left) = global.backoff_remaining(now) {
+                remaining = Some(remaining.map_or(left, |current: Duration| current.max(left)));
+            }
+        }
+        remaining
+    }
+
+    /// Records one failed authentication attempt for `source` and the global bucket.
+    fn record_failure(&mut self, source: AuthPeerSource, now: Instant) -> AuthFailureOutcome {
+        self.prune_sources(now);
+        let mut source_locked = false;
+        if let AuthPeerSource::Direct(ip) = source {
+            if !self.sources.contains_key(&ip) {
+                while self.sources.len() >= AUTH_TRACKED_SOURCE_LIMIT {
+                    // Never evict a source that is currently serving a backoff: an attacker
+                    // rotating addresses must not push penalized entries out of the table.
+                    if !self.evict_unlocked_source(now) {
+                        break;
+                    }
+                }
+            }
+            if self.sources.len() < AUTH_TRACKED_SOURCE_LIMIT || self.sources.contains_key(&ip) {
+                let entry = self
+                    .sources
+                    .entry(ip)
+                    .or_insert_with(|| AuthAttemptState::new(now));
+                source_locked = entry.record_failure(
+                    now,
+                    AUTH_FAILURE_THRESHOLD,
+                    AUTH_SOURCE_BACKOFF_INITIAL,
+                    AUTH_SOURCE_BACKOFF_MAX,
+                );
+            }
+        }
+        let global = self
+            .global
+            .get_or_insert_with(|| AuthAttemptState::new(now));
+        let global_locked = global.record_failure(
+            now,
+            AUTH_GLOBAL_FAILURE_THRESHOLD,
+            AUTH_GLOBAL_BACKOFF_INITIAL,
+            AUTH_GLOBAL_BACKOFF_MAX,
+        );
+        AuthFailureOutcome {
+            source_locked,
+            global_locked,
+        }
+    }
+
+    /// Clears the source bucket for `source` and resets the global bucket after a successful
+    /// authentication.
+    fn record_success(&mut self, source: AuthPeerSource) {
+        if let AuthPeerSource::Direct(ip) = source {
+            self.sources.remove(&ip);
+        }
+        self.global = None;
+    }
+
+    /// Drops source entries that are neither actively throttled nor recently failed.
+    fn prune_sources(&mut self, now: Instant) {
+        self.sources.retain(|_, entry| {
+            let locked = entry.backoff_until.is_some_and(|until| now < until);
+            let recent = now.saturating_duration_since(entry.last_failure) <= AUTH_FAILURE_WINDOW;
+            locked || recent
+        });
+    }
+
+    /// Evicts the oldest source that is not currently in backoff. Returns `false` when every
+    /// tracked source is actively throttled, in which case a new source is simply not keyed
+    /// per-IP (the global bucket still records its failures).
+    fn evict_unlocked_source(&mut self, now: Instant) -> bool {
+        let victim = self
+            .sources
+            .iter()
+            .filter(|(_, entry)| !entry.backoff_until.is_some_and(|until| now < until))
+            .min_by_key(|(_, entry)| entry.last_failure)
+            .map(|(ip, _)| *ip);
+        match victim {
+            Some(ip) => {
+                self.sources.remove(&ip);
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+/// Process-wide throttle shared by every host session in this process.
+static PROCESS_AUTH_THROTTLE: LazyLock<Arc<Mutex<AuthThrottle>>> =
+    LazyLock::new(|| Arc::new(Mutex::new(AuthThrottle::new())));
+
 /// Self-contained per-session Host media & control engine.
 ///
 /// Decoupled from socket I/O so every feedback loop (NACK, RFI, Virtual Display, Seamless App,
@@ -317,6 +595,12 @@ pub struct HostSessionEngine {
     authenticated: bool,
     /// Whether legacy unsalted proofs are accepted while a non-zero `session_id` is bound.
     allow_unsalted_auth: bool,
+    /// Consecutive failed `Authenticate` attempts observed in this session.
+    session_auth_failures: u32,
+    /// Process-wide authentication failure throttle shared across sessions.
+    auth_throttle: Arc<Mutex<AuthThrottle>>,
+    /// Observed network source of this session used for authentication rate limiting.
+    auth_peer_source: AuthPeerSource,
     /// Origin of the shared monotonic presentation clock for video and audio PTS.
     session_origin: Instant,
     /// Whether audio draining is enabled (updated by `ControlMessage::AudioConfig`).
@@ -414,6 +698,9 @@ impl HostSessionEngine {
             session_id: 0,
             authenticated,
             allow_unsalted_auth: false,
+            session_auth_failures: 0,
+            auth_throttle: Arc::clone(&PROCESS_AUTH_THROTTLE),
+            auth_peer_source: AuthPeerSource::SharedOrUnknown,
             session_origin,
             audio_enabled: true,
             last_audio_seq: 0,
@@ -662,6 +949,11 @@ impl HostSessionEngine {
         self.session_id
     }
 
+    /// Updates the observed peer source used for authentication rate limiting.
+    fn set_auth_peer_source(&mut self, source: AuthPeerSource) {
+        self.auth_peer_source = source;
+    }
+
     /// Explicitly opts into accepting legacy unsalted `SHA256(password)` proofs even when a non-zero
     /// `session_id` is bound (disabled by default to defeat cross-session proof replay).
     pub fn set_allow_unsalted_auth(&mut self, allow: bool) {
@@ -788,6 +1080,16 @@ impl HostSessionEngine {
         &mut self,
         msg: ControlMessage,
     ) -> Result<Vec<SessionOutboundAction>, HostError> {
+        self.handle_control_message_at(msg, Instant::now())
+    }
+
+    /// Same as [`Self::handle_control_message`] with an explicit clock for the authentication
+    /// throttle, so tests can advance time without sleeping.
+    pub(crate) fn handle_control_message_at(
+        &mut self,
+        msg: ControlMessage,
+        now: Instant,
+    ) -> Result<Vec<SessionOutboundAction>, HostError> {
         // Commands that mutate host state are never executed before authentication.
         if msg.requires_authenticated_session() && !self.authenticated {
             warn!(?msg, "rejecting unauthenticated control command");
@@ -810,38 +1112,97 @@ impl HostSessionEngine {
                 password_proof_sha256,
                 requested_mode,
             } => {
-                // Salted proofs bind the password to this session ID; the legacy unsalted proof
-                // is accepted only while the session is unbound or explicitly opted in.
-                let accepted = match self.config.effective_access_password() {
-                    None => true,
-                    Some(expected_pw) => {
-                        let salted =
-                            compute_salted_password_proof_sha256(expected_pw, self.session_id);
-                        let unsalted = compute_password_proof_sha256(expected_pw);
-                        let match_salted = constant_time_eq_32(&password_proof_sha256, &salted);
-                        let match_unsalted = constant_time_eq_32(&password_proof_sha256, &unsalted);
-                        if self.session_id == 0 || self.allow_unsalted_auth {
-                            match_salted | match_unsalted
-                        } else {
-                            match_salted
-                        }
+                // Keep the per-session retry budget, but never gate on the self-reported
+                // `device_id`: only the observed direct source IP and the process-wide global
+                // bucket can throttle attempts. A correct password is accepted unless this
+                // session itself exhausted its retry budget or a source/global backoff is
+                // active, and a successful auth clears the source + global accounting.
+                let session_limit_reached =
+                    self.session_auth_failures >= AUTH_MAX_FAILURES_PER_SESSION;
+                let passwordless = self.config.effective_access_password().is_none();
+                let mut rate_limited: Option<Duration> = None;
+                let mut failure_outcome = AuthFailureOutcome::default();
+
+                // Hold the throttle lock across gate-check, proof verification and accounting so
+                // concurrent session tasks cannot race past the same failure budget.
+                let throttle = Arc::clone(&self.auth_throttle);
+                let mut throttle = throttle.lock();
+                let accepted = if passwordless {
+                    true
+                } else if session_limit_reached {
+                    false
+                } else if let Some(remaining) = throttle.gate_remaining(self.auth_peer_source, now)
+                {
+                    rate_limited = Some(remaining);
+                    false
+                } else {
+                    // Salted proofs bind the password to this session ID; the legacy unsalted
+                    // proof is accepted only while the session is unbound or explicitly opted in.
+                    let expected_pw = self
+                        .config
+                        .effective_access_password()
+                        .expect("passwordless hosts are handled above");
+                    let salted = compute_salted_password_proof_sha256(expected_pw, self.session_id);
+                    let unsalted = compute_password_proof_sha256(expected_pw);
+                    let match_salted = constant_time_eq_32(&password_proof_sha256, &salted);
+                    let match_unsalted = constant_time_eq_32(&password_proof_sha256, &unsalted);
+                    let matches = if self.session_id == 0 || self.allow_unsalted_auth {
+                        match_salted | match_unsalted
+                    } else {
+                        match_salted
+                    };
+                    if matches {
+                        true
+                    } else {
+                        failure_outcome = throttle.record_failure(self.auth_peer_source, now);
+                        self.session_auth_failures = self.session_auth_failures.saturating_add(1);
+                        false
+                    }
+                };
+                if accepted {
+                    self.session_auth_failures = 0;
+                    throttle.record_success(self.auth_peer_source);
+                    self.view_mode = requested_mode;
+                    info!(peer = %device_id, gpu = %self.gpu_profile.adapter_name, "client authenticated");
+                }
+                drop(throttle);
+                let reason = if accepted {
+                    "authenticated".to_string()
+                } else if session_limit_reached {
+                    warn!(
+                        peer = %device_id,
+                        failures = self.session_auth_failures,
+                        "client authentication rejected: per-session retry limit reached"
+                    );
+                    AUTH_LOCKED_REASON.to_string()
+                } else if let Some(remaining) = rate_limited {
+                    warn!(
+                        peer = %device_id,
+                        peer_source = ?self.auth_peer_source,
+                        retry_after_secs = remaining.as_secs().max(1),
+                        "client authentication rejected: throttled by source/global auth bucket"
+                    );
+                    AUTH_LOCKED_REASON.to_string()
+                } else {
+                    warn!(
+                        peer = %device_id,
+                        peer_source = ?self.auth_peer_source,
+                        failures = self.session_auth_failures,
+                        source_locked = failure_outcome.source_locked,
+                        global_locked = failure_outcome.global_locked,
+                        "client authentication rejected: invalid password proof"
+                    );
+                    if self.session_auth_failures >= AUTH_MAX_FAILURES_PER_SESSION {
+                        AUTH_LOCKED_REASON.to_string()
+                    } else {
+                        "invalid access password".to_string()
                     }
                 };
                 self.authenticated = accepted;
-                if accepted {
-                    self.view_mode = requested_mode;
-                    info!(peer = %device_id, gpu = %self.gpu_profile.adapter_name, "client authenticated");
-                } else {
-                    warn!(peer = %device_id, "client authentication rejected: invalid password proof");
-                }
                 // Advertise the DisplayReconcileV1 capability in the GPU name field.
                 actions.push(SessionOutboundAction::Control(ControlMessage::AuthResult {
                     accepted,
-                    reason: if accepted {
-                        "authenticated".into()
-                    } else {
-                        "invalid access password".into()
-                    },
+                    reason,
                     host_gpu_name: prismadesk_proto::with_display_reconcile_capability(
                         &self.gpu_profile.adapter_name,
                     ),
@@ -853,6 +1214,10 @@ impl HostSessionEngine {
                 }));
                 if accepted {
                     actions.extend(self.ensure_tracks());
+                } else {
+                    // A rejected authentication ends the session: the runner flushes the
+                    // AuthResult above and tears the transport down instead of reading more.
+                    actions.push(SessionOutboundAction::CloseSession);
                 }
             }
             ControlMessage::ConfigureVideoTrack(track_cfg) => {
@@ -1568,7 +1933,7 @@ impl HostRuntime {
             public_key_x25519: self.identity.public_bytes(),
             nat_type,
             candidates: candidates.clone(),
-            host_mac_addrs: Vec::new(),
+            host_mac_addrs: local_mac_addresses(),
         };
         let sig_key = self.config.cluster_key.as_deref();
         write_signaling_frame_auto(&mut tcp, &register_msg, sig_key).await?;
@@ -1650,6 +2015,7 @@ impl HostRuntime {
                                 if let Err(err) = run_peer_session(
                                     cfg,
                                     session_id,
+                                    peer_device_id,
                                     transport,
                                     peer_nat,
                                     peer_candidates,
@@ -1843,6 +2209,7 @@ impl PeerLiveness {
 async fn run_peer_session(
     config: HostConfig,
     session_id: u64,
+    peer_device_id: String,
     transport: Arc<HybridSessionTransport>,
     peer_nat: prismadesk_proto::NatType,
     peer_candidates: Vec<prismadesk_proto::EndpointCandidate>,
@@ -1899,6 +2266,8 @@ async fn run_peer_session(
         Control(ControlMessage),
         /// Batch of video shards sent as one frame burst.
         Shards(Vec<EncodedVideoShard>),
+        /// Barrier that acknowledges once every earlier queued control reply was sent.
+        Flush(tokio::sync::oneshot::Sender<()>),
     }
     let (control_tx, mut control_rx) = tokio::sync::mpsc::unbounded_channel::<EgressItem>();
     let (retransmit_tx, mut retransmit_rx) = tokio::sync::mpsc::channel::<EgressItem>(8);
@@ -1929,6 +2298,9 @@ async fn run_peer_session(
                                 tokio::task::yield_now().await;
                             }
                         }
+                    }
+                    EgressItem::Flush(ack) => {
+                        let _ = ack.send(());
                     }
                 }
             }
@@ -2052,6 +2424,9 @@ async fn run_peer_session(
 
     // The loop below is the only place that notices the peer is gone; see `PeerLiveness`.
     let mut liveness = PeerLiveness::new(Instant::now());
+    // Anti-silent-control banner guard, created once this session passes authentication and
+    // dropped (hiding the banner entry) when the session loop ends or this future is dropped.
+    let mut banner_guard: Option<ControlBannerGuard> = None;
     let control_result: Result<(), HostError> = async {
         loop {
             if preempted.load(std::sync::atomic::Ordering::Acquire) {
@@ -2075,16 +2450,28 @@ async fn run_peer_session(
                             "control ping reached the host"
                         );
                     }
-                    let actions = {
+                    // Resolve the observed peer source before taking the engine lock. Relay paths
+                    // report the shared relay address, so they are bucketed globally only.
+                    let auth_peer = auth_peer_source_from_path(transport.active_path());
+                    let (actions, authenticated_now) = {
                         let mut guard = engine.lock();
+                        guard.set_auth_peer_source(auth_peer);
                         let actions = guard.handle_control_message(ctrl_msg)?;
+                        let mut authenticated_now = false;
                         if !ownership_claimed && guard.is_authenticated() {
                             ownership_claimed = true;
                             claim_host_display_ownership(&host_device_id, session_id);
+                            authenticated_now = true;
                         }
-                        actions
+                        (actions, authenticated_now)
                     };
+                    // Show the anti-silent-control banner only after authentication succeeded;
+                    // unauthenticated or rejected connections never reach this branch.
+                    if authenticated_now && banner_guard.is_none() {
+                        banner_guard = Some(show_control_banner(session_id, &peer_device_id));
+                    }
                     let mut retransmit = Vec::new();
+                    let mut close_session = false;
                     for action in actions {
                         match action {
                             SessionOutboundAction::Control(reply) => {
@@ -2092,6 +2479,9 @@ async fn run_peer_session(
                             }
                             SessionOutboundAction::RetransmitShard(shard) => {
                                 retransmit.push(shard);
+                            }
+                            SessionOutboundAction::CloseSession => {
+                                close_session = true;
                             }
                         }
                     }
@@ -2105,6 +2495,18 @@ async fn run_peer_session(
                         debug!(
                             "retransmit queue full; dropping batch (the client will NACK again)"
                         );
+                    }
+                    if close_session {
+                        // Authentication was rejected: let the queued AuthResult leave (bounded
+                        // by a short timeout), then stop reading so no further control message is
+                        // processed and the transport is released when the tasks exit.
+                        let (flush_tx, flush_rx) = tokio::sync::oneshot::channel();
+                        if control_tx.send(EgressItem::Flush(flush_tx)).is_ok() {
+                            let _ =
+                                tokio::time::timeout(Duration::from_millis(300), flush_rx).await;
+                        }
+                        info!(session_id, "closing session after rejected authentication");
+                        break;
                     }
                 }
                 Ok(Ok(InboundMediaEvent::PathPromoted(new_path))) => {
@@ -2149,6 +2551,9 @@ async fn run_peer_session(
         Ok(())
     }
     .await;
+    // Lower this session's banner entry as soon as the control loop ends, before the media and
+    // egress tasks are torn down.
+    drop(banner_guard);
     media_task.abort();
     audio_aux_task.abort();
     egress_task.abort();
@@ -2164,7 +2569,9 @@ async fn run_peer_session(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use prismadesk_proto::SessionViewMode;
+    use std::net::Ipv4Addr;
+
+    use prismadesk_proto::{SessionViewMode, TransportTier};
 
     #[test]
     fn empty_access_password_is_treated_as_passwordless_open_host() {
@@ -2195,5 +2602,665 @@ mod tests {
             a,
             SessionOutboundAction::Control(ControlMessage::AuthResult { accepted: true, .. })
         )));
+    }
+
+    fn session_mode() -> SessionViewMode {
+        SessionViewMode::FullDesktop {
+            active_display_ids: vec![0],
+        }
+    }
+
+    fn local_auth_engine(password: &str, session_id: u64) -> HostSessionEngine {
+        local_auth_engine_with(
+            password,
+            session_id,
+            Arc::new(Mutex::new(AuthThrottle::new())),
+            AuthPeerSource::SharedOrUnknown,
+        )
+    }
+
+    fn local_auth_engine_with(
+        password: &str,
+        session_id: u64,
+        throttle: Arc<Mutex<AuthThrottle>>,
+        peer_source: AuthPeerSource,
+    ) -> HostSessionEngine {
+        let cfg = HostConfig {
+            access_password: Some(password.into()),
+            dry_run_power: true,
+            ..HostConfig::default()
+        };
+        let mut engine = HostSessionEngine::new_synthetic_rtx5070ti(cfg, 640, 360)
+            .expect("synthetic host engine");
+        engine.set_session_id(session_id);
+        engine.auth_throttle = throttle;
+        engine.set_auth_peer_source(peer_source);
+        engine
+    }
+
+    fn direct_ip(last: u8) -> AuthPeerSource {
+        AuthPeerSource::Direct(IpAddr::V4(Ipv4Addr::new(10, 0, 0, last)))
+    }
+
+    fn auth_message(device_id: &str, proof: [u8; 32]) -> ControlMessage {
+        ControlMessage::Authenticate {
+            device_id: device_id.to_owned(),
+            password_proof_sha256: proof,
+            requested_mode: session_mode(),
+        }
+    }
+
+    #[test]
+    fn auth_throttle_locks_after_threshold_with_exponential_backoff_and_expiry() {
+        let mut throttle = AuthThrottle::new();
+        let t0 = Instant::now();
+        let source = AuthPeerSource::Direct(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 7)));
+
+        // Four failures stay below the source threshold and do not throttle the peer IP.
+        for _ in 0..AUTH_FAILURE_THRESHOLD - 1 {
+            let outcome = throttle.record_failure(source, t0);
+            assert!(!outcome.source_locked);
+            assert!(throttle.gate_remaining(source, t0).is_none());
+        }
+        // The fifth failure inside the window triggers the initial 15 s source backoff.
+        let outcome = throttle.record_failure(source, t0);
+        assert!(outcome.source_locked);
+        assert!(!outcome.global_locked);
+        assert_eq!(
+            throttle.gate_remaining(source, t0 + Duration::from_secs(14)),
+            Some(Duration::from_secs(1))
+        );
+        assert_eq!(
+            throttle.gate_remaining(source, t0 + Duration::from_secs(15)),
+            None,
+            "source backoff must expire so the peer can retry"
+        );
+
+        // Repeated threshold crossings double the source backoff until the 5 minute cap; once
+        // a full failure window passes without failures the level resets to the initial delay.
+        // Clear the global bucket between cycles so this test observes only the source bucket.
+        let mut now = t0 + Duration::from_secs(16);
+        for expected_secs in [30u64, 60, 120, 240, 300, 15] {
+            for _ in 0..AUTH_FAILURE_THRESHOLD - 1 {
+                assert!(!throttle.record_failure(source, now).source_locked);
+            }
+            assert!(
+                throttle.record_failure(source, now).source_locked,
+                "threshold failure must re-throttle the source"
+            );
+            throttle.global = None;
+            assert_eq!(
+                throttle.gate_remaining(source, now + Duration::from_secs(expected_secs - 1)),
+                Some(Duration::from_secs(1)),
+                "source backoff should last {expected_secs}s"
+            );
+            assert!(
+                throttle
+                    .gate_remaining(source, now + Duration::from_secs(expected_secs))
+                    .is_none(),
+                "source backoff should end after {expected_secs}s"
+            );
+            now += Duration::from_secs(expected_secs + 1);
+        }
+    }
+
+    #[test]
+    fn auth_throttle_success_clears_failures_and_restarts_backoff() {
+        let mut throttle = AuthThrottle::new();
+        let t0 = Instant::now();
+        let source = AuthPeerSource::Direct(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 8)));
+        for _ in 0..AUTH_FAILURE_THRESHOLD {
+            throttle.record_failure(source, t0);
+        }
+        assert!(throttle.gate_remaining(source, t0).is_some());
+        assert!(throttle.global.is_some());
+
+        // A successful authentication clears the source bucket and the global failure state.
+        throttle.record_success(source);
+        assert!(throttle.sources.is_empty());
+        assert!(throttle.global.is_none());
+        assert!(throttle.gate_remaining(source, t0).is_none());
+
+        let later = t0 + Duration::from_secs(1);
+        for _ in 0..AUTH_FAILURE_THRESHOLD - 1 {
+            assert!(!throttle.record_failure(source, later).source_locked);
+        }
+        assert!(throttle.record_failure(source, later).source_locked);
+        assert_eq!(
+            throttle.gate_remaining(source, later + Duration::from_secs(14)),
+            Some(Duration::from_secs(1)),
+            "after a successful auth the backoff must restart at 15 s"
+        );
+    }
+
+    #[test]
+    fn auth_throttle_prunes_expired_entries_and_caps_table_size() {
+        let mut throttle = AuthThrottle::new();
+        let t0 = Instant::now();
+        let stale_ip = IpAddr::V4(Ipv4Addr::new(10, 1, 0, 1));
+        let fresh_ip = IpAddr::V4(Ipv4Addr::new(10, 1, 0, 2));
+        throttle.record_failure(AuthPeerSource::Direct(stale_ip), t0);
+        throttle.record_failure(
+            AuthPeerSource::Direct(fresh_ip),
+            t0 + AUTH_FAILURE_WINDOW + Duration::from_secs(1),
+        );
+        assert!(
+            !throttle.sources.contains_key(&stale_ip),
+            "sources outside the failure window must be pruned"
+        );
+        assert!(throttle.sources.contains_key(&fresh_ip));
+
+        // Capacity pressure from new source IPs must not evict a source that is actively
+        // serving a backoff; unlocked/oldest entries are evicted first.
+        let mut throttle = AuthThrottle::new();
+        let locked_ip = IpAddr::V4(Ipv4Addr::new(10, 9, 9, 9));
+        let locked_source = AuthPeerSource::Direct(locked_ip);
+        for _ in 0..AUTH_FAILURE_THRESHOLD {
+            throttle.record_failure(locked_source, t0);
+        }
+        assert!(
+            throttle
+                .sources
+                .get(&locked_ip)
+                .is_some_and(|entry| entry.backoff_until.is_some_and(|until| until > t0))
+        );
+        let total = AUTH_TRACKED_SOURCE_LIMIT + 128;
+        let first_new_ip = IpAddr::V4(Ipv4Addr::from(0x0A01_0001u32));
+        for index in 0..total as u32 {
+            let ip = IpAddr::V4(Ipv4Addr::from(0x0A01_0001u32 + index));
+            throttle.record_failure(AuthPeerSource::Direct(ip), t0);
+        }
+        assert_eq!(
+            throttle.sources.len(),
+            AUTH_TRACKED_SOURCE_LIMIT,
+            "tracked source IPs must stay capped"
+        );
+        assert!(
+            throttle.sources.contains_key(&locked_ip),
+            "a throttled source must survive eviction pressure from new sources"
+        );
+        assert!(!throttle.sources.contains_key(&first_new_ip));
+    }
+
+    #[test]
+    fn engine_rejected_auth_emits_close_session_and_keeps_commands_gated() {
+        let mut engine = local_auth_engine("vault-pw", 77);
+        let wrong = compute_salted_password_proof_sha256("wrong", 77);
+        let auth = |proof: [u8; 32]| ControlMessage::Authenticate {
+            device_id: "attacker".into(),
+            password_proof_sha256: proof,
+            requested_mode: session_mode(),
+        };
+
+        let actions = engine
+            .handle_control_message(auth(wrong))
+            .expect("rejected auth handled");
+        assert!(!engine.is_authenticated());
+        let auth_index = actions
+            .iter()
+            .position(|a| {
+                matches!(
+                    a,
+                    SessionOutboundAction::Control(ControlMessage::AuthResult {
+                        accepted: false,
+                        reason,
+                        ..
+                    }) if reason == "invalid access password"
+                )
+            })
+            .expect("rejected AuthResult queued");
+        let close_index = actions
+            .iter()
+            .position(|a| matches!(a, SessionOutboundAction::CloseSession))
+            .expect("CloseSession queued after a rejected authentication");
+        assert!(
+            auth_index < close_index,
+            "AuthResult must be queued before CloseSession so the runner can flush it"
+        );
+
+        // Commands gated by requires_authenticated_session stay blocked before auth.
+        let gated = engine
+            .handle_control_message(ControlMessage::SwitchViewMode(session_mode()))
+            .expect("gated command");
+        assert!(gated.is_empty());
+
+        // The second failure keeps the session below its retry budget; the third reaches it.
+        let second = engine
+            .handle_control_message(auth(wrong))
+            .expect("second failure");
+        assert!(second.iter().any(|a| matches!(
+            a,
+            SessionOutboundAction::Control(ControlMessage::AuthResult {
+                accepted: false,
+                reason,
+                ..
+            }) if reason == "invalid access password"
+        )));
+        let third = engine
+            .handle_control_message(auth(wrong))
+            .expect("third failure");
+        assert!(third.iter().any(|a| matches!(
+            a,
+            SessionOutboundAction::Control(ControlMessage::AuthResult {
+                accepted: false,
+                reason,
+                ..
+            }) if reason == AUTH_LOCKED_REASON
+        )));
+        assert!(
+            third
+                .iter()
+                .any(|a| matches!(a, SessionOutboundAction::CloseSession))
+        );
+        assert_eq!(engine.session_auth_failures, AUTH_MAX_FAILURES_PER_SESSION);
+
+        // Even the correct password is rejected once the per-session limit is reached.
+        let expected = compute_salted_password_proof_sha256("vault-pw", 77);
+        let blocked = engine
+            .handle_control_message(auth(expected))
+            .expect("blocked auth handled");
+        assert!(!engine.is_authenticated());
+        assert!(blocked.iter().any(|a| matches!(
+            a,
+            SessionOutboundAction::Control(ControlMessage::AuthResult {
+                accepted: false,
+                reason,
+                ..
+            }) if reason == AUTH_LOCKED_REASON
+        )));
+        assert!(
+            blocked
+                .iter()
+                .any(|a| matches!(a, SessionOutboundAction::CloseSession))
+        );
+    }
+
+    #[test]
+    fn engine_valid_auth_clears_failures_and_global_lockout_expires_with_injected_clock() {
+        let t0 = Instant::now();
+        let throttle = Arc::new(Mutex::new(AuthThrottle::new()));
+        let victim_device = "peer-b";
+        let attacker_source = direct_ip(1);
+        let victim_source = direct_ip(2);
+
+        // An attacker on source IP .1 submits repeated wrong passwords claiming the victim's
+        // device_id. Failures are charged to the observed source IP, never to the device_id, so
+        // the victim on another source with the same device_id still authenticates.
+        for attempt in 0..AUTH_FAILURE_THRESHOLD {
+            let session_id = 100 + attempt as u64;
+            let mut attacker = local_auth_engine_with(
+                "vault-pw",
+                session_id,
+                Arc::clone(&throttle),
+                attacker_source,
+            );
+            let wrong = compute_salted_password_proof_sha256("bad", session_id);
+            let out = attacker
+                .handle_control_message_at(auth_message(victim_device, wrong), t0)
+                .expect("attacker failure handled");
+            assert!(!attacker.is_authenticated());
+            assert!(out.iter().any(|a| matches!(
+                a,
+                SessionOutboundAction::Control(ControlMessage::AuthResult {
+                    accepted: false,
+                    ..
+                })
+            )));
+        }
+        assert!(
+            throttle
+                .lock()
+                .gate_remaining(attacker_source, t0 + Duration::from_secs(1))
+                .is_some(),
+            "the attacker's observed source IP must be throttled"
+        );
+
+        let victim_session = 150;
+        let right = compute_salted_password_proof_sha256("vault-pw", victim_session);
+        let mut victim = local_auth_engine_with(
+            "vault-pw",
+            victim_session,
+            Arc::clone(&throttle),
+            victim_source,
+        );
+        let ok = victim
+            .handle_control_message_at(
+                auth_message(victim_device, right),
+                t0 + Duration::from_secs(1),
+            )
+            .expect("victim auth handled");
+        assert!(
+            victim.is_authenticated(),
+            "spoofed device_id failures must not lock out the victim's correct password"
+        );
+        assert!(ok.iter().any(|a| matches!(
+            a,
+            SessionOutboundAction::Control(ControlMessage::AuthResult { accepted: true, .. })
+        )));
+        assert!(
+            !ok.iter()
+                .any(|a| matches!(a, SessionOutboundAction::CloseSession))
+        );
+        assert_eq!(victim.session_auth_failures, 0);
+        {
+            let mut guard = throttle.lock();
+            assert!(
+                guard.global.is_none(),
+                "successful auth must clear the global failure counter"
+            );
+            assert!(
+                !guard
+                    .sources
+                    .contains_key(&IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)))
+            );
+            assert!(
+                guard
+                    .gate_remaining(attacker_source, t0 + Duration::from_secs(1))
+                    .is_some(),
+                "another client's success must not clear the attacker's source backoff"
+            );
+        }
+
+        // Failures across distinct source IPs exhaust the device-id-independent global budget;
+        // new attempts get retry-later until the short global backoff expires.
+        let global_throttle = Arc::new(Mutex::new(AuthThrottle::new()));
+        for index in 0..AUTH_GLOBAL_FAILURE_THRESHOLD {
+            let ip = IpAddr::V4(Ipv4Addr::new(
+                10,
+                2,
+                (index / 250) as u8,
+                (index % 250) as u8 + 1,
+            ));
+            global_throttle
+                .lock()
+                .record_failure(AuthPeerSource::Direct(ip), t0);
+        }
+        assert!(
+            global_throttle
+                .lock()
+                .gate_remaining(direct_ip(99), t0)
+                .is_some()
+        );
+
+        let blocked_session = 200;
+        let blocked_right = compute_salted_password_proof_sha256("vault-pw", blocked_session);
+        let mut blocked_engine = local_auth_engine_with(
+            "vault-pw",
+            blocked_session,
+            Arc::clone(&global_throttle),
+            direct_ip(99),
+        );
+        let blocked = blocked_engine
+            .handle_control_message_at(
+                auth_message("peer-c", blocked_right),
+                t0 + Duration::from_secs(1),
+            )
+            .expect("throttled auth handled");
+        assert!(!blocked_engine.is_authenticated());
+        assert_eq!(
+            blocked_engine.session_auth_failures, 0,
+            "attempts rejected by the throttle gate must not count as password failures"
+        );
+        assert!(blocked.iter().any(|a| matches!(
+            a,
+            SessionOutboundAction::Control(ControlMessage::AuthResult {
+                accepted: false,
+                reason,
+                ..
+            }) if reason == AUTH_LOCKED_REASON
+        )));
+        assert!(
+            blocked
+                .iter()
+                .any(|a| matches!(a, SessionOutboundAction::CloseSession))
+        );
+        assert!(
+            global_throttle
+                .lock()
+                .gate_remaining(direct_ip(99), t0 + Duration::from_secs(1))
+                .is_some(),
+            "a rejected gate probe must not extend or clear the global backoff"
+        );
+
+        let retried = blocked_engine
+            .handle_control_message_at(
+                auth_message("peer-c", blocked_right),
+                t0 + AUTH_GLOBAL_BACKOFF_INITIAL,
+            )
+            .expect("retry after global backoff");
+        assert!(blocked_engine.is_authenticated());
+        assert!(retried.iter().any(|a| matches!(
+            a,
+            SessionOutboundAction::Control(ControlMessage::AuthResult { accepted: true, .. })
+        )));
+        assert!(global_throttle.lock().global.is_none());
+    }
+
+    #[test]
+    fn rotating_device_ids_are_throttled_by_observed_source_ip() {
+        let t0 = Instant::now();
+        let throttle = Arc::new(Mutex::new(AuthThrottle::new()));
+        let attacker_source = direct_ip(10);
+        for attempt in 0..AUTH_FAILURE_THRESHOLD {
+            let session_id = 300 + attempt as u64;
+            let mut engine = local_auth_engine_with(
+                "vault-pw",
+                session_id,
+                Arc::clone(&throttle),
+                attacker_source,
+            );
+            let wrong = compute_salted_password_proof_sha256("guess", session_id);
+            let out = engine
+                .handle_control_message_at(
+                    auth_message(&format!("rotated-device-{attempt}"), wrong),
+                    t0,
+                )
+                .expect("failure handled");
+            assert!(!engine.is_authenticated());
+            assert!(out.iter().any(|a| matches!(
+                a,
+                SessionOutboundAction::Control(ControlMessage::AuthResult {
+                    accepted: false,
+                    ..
+                })
+            )));
+        }
+        // A fresh random device id from the same source is throttled even with a correct proof:
+        // it only learns "retry later", closing the one-guess-per-connection rotation bypass.
+        let throttled_session = 400;
+        let mut throttled = local_auth_engine_with(
+            "vault-pw",
+            throttled_session,
+            Arc::clone(&throttle),
+            attacker_source,
+        );
+        let right = compute_salted_password_proof_sha256("vault-pw", throttled_session);
+        let rejected = throttled
+            .handle_control_message_at(
+                auth_message("rotated-device-final", right),
+                t0 + Duration::from_secs(1),
+            )
+            .expect("throttled auth handled");
+        assert!(!throttled.is_authenticated());
+        assert!(rejected.iter().any(|a| matches!(
+            a,
+            SessionOutboundAction::Control(ControlMessage::AuthResult {
+                accepted: false,
+                reason,
+                ..
+            }) if reason == AUTH_LOCKED_REASON
+        )));
+        assert!(
+            rejected
+                .iter()
+                .any(|a| matches!(a, SessionOutboundAction::CloseSession))
+        );
+
+        // A different observed source IP is unaffected by the attacker's source bucket.
+        let victim_session = 401;
+        let mut other = local_auth_engine_with(
+            "vault-pw",
+            victim_session,
+            Arc::clone(&throttle),
+            direct_ip(11),
+        );
+        let other_right = compute_salted_password_proof_sha256("vault-pw", victim_session);
+        let accepted = other
+            .handle_control_message_at(
+                auth_message("other-client", other_right),
+                t0 + Duration::from_secs(1),
+            )
+            .expect("other source auth handled");
+        assert!(other.is_authenticated());
+        assert!(accepted.iter().any(|a| matches!(
+            a,
+            SessionOutboundAction::Control(ControlMessage::AuthResult { accepted: true, .. })
+        )));
+
+        // Once the source backoff expires the throttled source can authenticate again, and its
+        // success clears the source bucket entry.
+        let retried = throttled
+            .handle_control_message_at(
+                auth_message("rotated-device-final", right),
+                t0 + AUTH_SOURCE_BACKOFF_INITIAL,
+            )
+            .expect("retry handled");
+        assert!(throttled.is_authenticated());
+        assert!(retried.iter().any(|a| matches!(
+            a,
+            SessionOutboundAction::Control(ControlMessage::AuthResult { accepted: true, .. })
+        )));
+        assert!(
+            !throttle
+                .lock()
+                .sources
+                .contains_key(&IpAddr::V4(Ipv4Addr::new(10, 0, 0, 10)))
+        );
+    }
+
+    #[test]
+    fn relay_shared_source_uses_global_budget_not_per_ip_lockout() {
+        let t0 = Instant::now();
+        let mut throttle = AuthThrottle::new();
+        // Failures from relayed sessions (shared relay address) never populate the per-IP table,
+        // so one relay client cannot lock out every other client sharing that relay address.
+        for _ in 0..AUTH_FAILURE_THRESHOLD {
+            throttle.record_failure(AuthPeerSource::SharedOrUnknown, t0);
+        }
+        assert!(throttle.sources.is_empty());
+        assert!(
+            throttle
+                .gate_remaining(AuthPeerSource::SharedOrUnknown, t0)
+                .is_none()
+        );
+
+        // Another relay client authenticates normally while only a few failures accumulated;
+        // its success clears the global failure state.
+        let throttle = Arc::new(Mutex::new(throttle));
+        let session_id = 500;
+        let mut engine = local_auth_engine_with(
+            "vault-pw",
+            session_id,
+            Arc::clone(&throttle),
+            AuthPeerSource::SharedOrUnknown,
+        );
+        let right = compute_salted_password_proof_sha256("vault-pw", session_id);
+        let out = engine
+            .handle_control_message_at(
+                auth_message("relay-client", right),
+                t0 + Duration::from_secs(1),
+            )
+            .expect("relay auth handled");
+        assert!(engine.is_authenticated());
+        assert!(out.iter().any(|a| matches!(
+            a,
+            SessionOutboundAction::Control(ControlMessage::AuthResult { accepted: true, .. })
+        )));
+        assert!(throttle.lock().global.is_none());
+
+        // Rotating device ids over the relay still hits the process-wide failure budget, which
+        // applies short backoff to every source and recovers automatically.
+        {
+            let mut guard = throttle.lock();
+            for _ in 0..AUTH_GLOBAL_FAILURE_THRESHOLD {
+                guard.record_failure(AuthPeerSource::SharedOrUnknown, t0);
+            }
+            assert!(guard.sources.is_empty());
+            assert_eq!(
+                guard.gate_remaining(AuthPeerSource::SharedOrUnknown, t0),
+                Some(AUTH_GLOBAL_BACKOFF_INITIAL)
+            );
+            assert_eq!(
+                guard.gate_remaining(direct_ip(12), t0),
+                Some(AUTH_GLOBAL_BACKOFF_INITIAL),
+                "global backoff protects every source, including direct peers"
+            );
+        }
+        let blocked_session = 501;
+        let correct_proof = compute_salted_password_proof_sha256("vault-pw", blocked_session);
+        let mut blocked = local_auth_engine_with(
+            "vault-pw",
+            blocked_session,
+            Arc::clone(&throttle),
+            AuthPeerSource::SharedOrUnknown,
+        );
+        let rejected = blocked
+            .handle_control_message_at(
+                auth_message("rotating-relay-device", correct_proof),
+                t0 + Duration::from_secs(1),
+            )
+            .expect("globally throttled auth handled");
+        assert!(!blocked.is_authenticated());
+        assert!(rejected.iter().any(|a| matches!(
+            a,
+            SessionOutboundAction::Control(ControlMessage::AuthResult {
+                accepted: false,
+                reason,
+                ..
+            }) if reason == AUTH_LOCKED_REASON
+        )));
+        let retried = blocked
+            .handle_control_message_at(
+                auth_message("rotating-relay-device", correct_proof),
+                t0 + AUTH_GLOBAL_BACKOFF_INITIAL,
+            )
+            .expect("retry after global backoff");
+        assert!(blocked.is_authenticated());
+        assert!(retried.iter().any(|a| matches!(
+            a,
+            SessionOutboundAction::Control(ControlMessage::AuthResult { accepted: true, .. })
+        )));
+        assert!(throttle.lock().global.is_none());
+    }
+
+    #[test]
+    fn auth_peer_source_uses_direct_peer_ip_and_skips_shared_relay_address() {
+        let direct_addr: SocketAddr = "203.0.113.10:41234".parse().expect("direct addr");
+        let direct = ActivePathState {
+            tier: TransportTier::LanDirect,
+            remote_addr: direct_addr,
+            is_relayed: false,
+            rtt_us: 0,
+        };
+        assert_eq!(
+            auth_peer_source_from_path(Some(direct)),
+            AuthPeerSource::Direct(direct_addr.ip())
+        );
+        let relay_addr: SocketAddr = "198.51.100.2:21119".parse().expect("relay addr");
+        let relay = ActivePathState {
+            tier: TransportTier::RelayUdp,
+            remote_addr: relay_addr,
+            is_relayed: true,
+            rtt_us: 0,
+        };
+        assert_eq!(
+            auth_peer_source_from_path(Some(relay)),
+            AuthPeerSource::SharedOrUnknown,
+            "the relay server address must never become a per-client bucket"
+        );
+        assert_eq!(
+            auth_peer_source_from_path(None),
+            AuthPeerSource::SharedOrUnknown
+        );
     }
 }

@@ -23,6 +23,8 @@
 // This helper binary is only an entry-point wrapper; allow items that are only reached
 // through `main` (which test builds and some IDE analyses do not treat as a live root).
 #![allow(dead_code)]
+// Release builds are GUI executables: hide the extra console window when double-clicked.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 /// FFmpeg subprocess decoder and decoded-frame handoff used by the viewer.
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -45,6 +47,20 @@ use win_app::main;
 /// window message loop.
 #[cfg(windows)]
 mod win_app {
+    /// Attaches to the launching terminal's console in release (`windows` subsystem) builds.
+    ///
+    /// Explorer launches have no parent console; the failed call is harmless.
+    fn attach_parent_console() {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn AttachConsole(process_id: u32) -> i32;
+        }
+        // SAFETY: best-effort Win32 call with no pointers; `ATTACH_PARENT_PROCESS` is 0xFFFFFFFF.
+        unsafe {
+            let _ = AttachConsole(0xFFFF_FFFF);
+        }
+    }
+
     use super::{decoder, window};
     use std::path::PathBuf;
     use std::sync::Arc;
@@ -211,6 +227,8 @@ async fn connect(
             },
             capabilities,
             prefer_relay_standby: true,
+            // TOFU host-key pinning is not persisted by this minimal viewer yet.
+            expected_host_pubkey: None,
         },
         Arc::new(SeamlessStateStore::new()),
         callbacks,
@@ -296,6 +314,7 @@ fn spawn_stats(
 /// On shutdown it stops the stats thread, disconnects the session, drops the window, joins
 /// the decoder thread and shuts the tokio runtime down with a 2 s timeout.
 pub(super) fn main() -> Result<()> {
+    attach_parent_console();
     let args = Args::parse();
     tracing_subscriber::fmt()
         .with_env_filter(

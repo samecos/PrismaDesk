@@ -200,7 +200,7 @@ async fn power_cycle_turns_off_then_on() {
 }
 
 /// Verifies that the MQTT HTTP bridge posts `{"topic":...,"payload":"ON"}` to its endpoint
-/// unchanged and that the generic provider posts `{"entity_id":...,"action":"turn_on"}`.
+/// unchanged and that the generic provider posts `{"target":...,"power":"on"}`.
 ///
 /// Both requests target a mock replying `202 Accepted`, so any 2xx status is accepted and surfaced
 /// in the call list. A failure means one provider's URL or JSON schema regressed.
@@ -236,7 +236,7 @@ async fn mqtt_bridge_and_generic_providers_post_expected_json() {
     assert_eq!(calls[0].status, 202);
     let request = server.next_request().await;
     assert!(request.starts_with("POST /plug HTTP/1.1"));
-    assert!(request.contains(r#"{"entity_id":"plug-1","action":"turn_on"}"#));
+    assert!(request.contains(r#"{"target":"plug-1","power":"on"}"#));
 
     server.handle.abort();
 }

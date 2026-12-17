@@ -30,7 +30,9 @@ async fn dual_port_stun_probe_against_live_daemon() {
         .await
         .expect("start serverd");
 
-    let socket = UdpSocket::bind("127.0.0.1:0").await.expect("bind probe socket");
+    let socket = UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("bind probe socket");
     let local = socket.local_addr().expect("local addr");
 
     let (nat_type, candidates) = probe_nat_and_reflexive_candidates(
@@ -44,7 +46,11 @@ async fn dual_port_stun_probe_against_live_daemon() {
     .expect("STUN probe");
 
     // Both STUN ports must answer, otherwise the probe reports `UdpBlocked`.
-    assert_ne!(nat_type, NatType::UdpBlocked, "both STUN ports must respond");
+    assert_ne!(
+        nat_type,
+        NatType::UdpBlocked,
+        "both STUN ports must respond"
+    );
 
     // A single socket talking to two different server ports keeps the same mapped port on
     // loopback, which the analyzer classifies as a port-restricted cone.
@@ -58,7 +64,10 @@ async fn dual_port_stun_probe_against_live_daemon() {
         .iter()
         .find(|c| c.tier == TransportTier::Ipv4HolePunch)
         .expect("reflexive candidate must be discovered");
-    assert_eq!(reflexive.addr, local, "mapped address must equal the probe socket");
+    assert_eq!(
+        reflexive.addr, local,
+        "mapped address must equal the probe socket"
+    );
     assert!(reflexive.priority >= 700);
 
     daemon.shutdown().await;
@@ -76,7 +85,10 @@ async fn each_stun_port_reports_its_own_server_port() {
         .expect("start serverd");
 
     for (target, expected_port) in [
-        (daemon.stun_primary_addr(), daemon.stun_primary_addr().port()),
+        (
+            daemon.stun_primary_addr(),
+            daemon.stun_primary_addr().port(),
+        ),
         (
             daemon.stun_secondary_addr(),
             daemon.stun_secondary_addr().port(),
@@ -89,7 +101,10 @@ async fn each_stun_port_reports_its_own_server_port() {
             device_id: "raw-probe".to_string(),
         })
         .expect("encode request");
-        socket.send_to(&request, target).await.expect("send request");
+        socket
+            .send_to(&request, target)
+            .await
+            .expect("send request");
 
         let mut buf = [0u8; 1500];
         let (len, from) = tokio::time::timeout(Duration::from_secs(2), socket.recv_from(&mut buf))
@@ -131,7 +146,10 @@ async fn non_stun_datagrams_are_ignored() {
 
     let socket = UdpSocket::bind("127.0.0.1:0").await.expect("bind client");
     let target: SocketAddr = daemon.stun_primary_addr();
-    socket.send_to(b"not-a-prismadesk-datagram", target).await.expect("send junk");
+    socket
+        .send_to(b"not-a-prismadesk-datagram", target)
+        .await
+        .expect("send junk");
 
     let mut buf = [0u8; 512];
     let result = tokio::time::timeout(Duration::from_millis(300), socket.recv_from(&mut buf)).await;
@@ -143,14 +161,20 @@ async fn non_stun_datagrams_are_ignored() {
         device_id: "after-junk".to_string(),
     })
     .expect("encode");
-    socket.send_to(&request, target).await.expect("send request");
+    socket
+        .send_to(&request, target)
+        .await
+        .expect("send request");
     let (len, _) = tokio::time::timeout(Duration::from_secs(2), socket.recv_from(&mut buf))
         .await
         .expect("reply after junk")
         .expect("recv");
     assert!(matches!(
         decode_stun_datagram(&buf[..len]).expect("decode"),
-        StunProbeMessage::BindingResponse { transaction_id: 99, .. }
+        StunProbeMessage::BindingResponse {
+            transaction_id: 99,
+            ..
+        }
     ));
 
     daemon.shutdown().await;

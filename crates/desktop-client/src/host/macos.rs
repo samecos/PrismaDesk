@@ -20,7 +20,7 @@
 // Objective-C selectors keep their original names in the protocol implementations below.
 #![allow(non_snake_case)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{c_char, c_int, c_void};
 use std::ptr::{self, NonNull};
 use std::sync::mpsc as std_mpsc;
@@ -168,6 +168,18 @@ pub struct MacBackend {
     last_point: CGPoint,
     /// Tracked modifier-key state applied as event flags.
     modifiers: Modifiers,
+    /// Left mouse button held down; mouse moves become `LeftMouseDragged`.
+    left_button_down: bool,
+    /// Right mouse button held down; mouse moves become `RightMouseDragged`.
+    right_button_down: bool,
+    /// Middle button held down; contributes to `OtherMouseDragged`.
+    middle_button_down: bool,
+    /// Back navigation button held down; contributes to `OtherMouseDragged`.
+    back_button_down: bool,
+    /// Forward navigation button held down; contributes to `OtherMouseDragged`.
+    forward_button_down: bool,
+    /// Windows virtual keys currently held down, released by `ReleaseAllKeys`.
+    pressed_keys: BTreeSet<u16>,
 }
 
 // SAFETY: every method runs on the one media thread that owns the backend. The capture streams
@@ -765,6 +777,12 @@ impl MacBackend {
             injected: 0,
             last_point,
             modifiers: Modifiers::default(),
+            left_button_down: false,
+            right_button_down: false,
+            middle_button_down: false,
+            back_button_down: false,
+            forward_button_down: false,
+            pressed_keys: BTreeSet::new(),
         })
     }
 
@@ -789,6 +807,63 @@ impl MacBackend {
         )
     }
 
+    /// Chooses the macOS mouse-move event type for the current button state: `LeftMouseDragged`,
+    /// `RightMouseDragged` or `OtherMouseDragged` while a button is held so dragging windows,
+    /// selections and files works, otherwise `MouseMoved`.
+    fn any_other_button_down(&self) -> bool {
+        self.middle_button_down || self.back_button_down || self.forward_button_down
+    }
+
+    fn drag_or_move_event(&self) -> CGEventType {
+        if self.left_button_down {
+            CGEventType::LeftMouseDragged
+        } else if self.right_button_down {
+            CGEventType::RightMouseDragged
+        } else if self.any_other_button_down() {
+            CGEventType::OtherMouseDragged
+        } else {
+            CGEventType::MouseMoved
+        }
+    }
+
+    /// Button to attach to the move/drag event selected by [`Self::drag_or_move_event`].
+    ///
+    /// Uses the same Left -> Right -> Other priority as [`Self::drag_or_move_event`] so the event
+    /// type and button argument stay consistent when several buttons are held at once.
+    fn drag_or_move_button(&self) -> CGMouseButton {
+        if self.left_button_down {
+            CGMouseButton::Left
+        } else if self.right_button_down {
+            CGMouseButton::Right
+        } else if self.any_other_button_down() {
+            CGMouseButton::Center
+        } else {
+            CGMouseButton::Left
+        }
+    }
+
+    /// Releases any held mouse buttons with matching up events and clears their state.
+    fn release_all_mouse_buttons(&mut self) {
+        if self.left_button_down {
+            self.left_button_down = false;
+            self.post_mouse(CGEventType::LeftMouseUp, CGMouseButton::Left);
+        }
+        if self.right_button_down {
+            self.right_button_down = false;
+            self.post_mouse(CGEventType::RightMouseUp, CGMouseButton::Right);
+        }
+        for which in 0..3 {
+            let held = match which {
+                0 => std::mem::take(&mut self.middle_button_down),
+                1 => std::mem::take(&mut self.back_button_down),
+                _ => std::mem::take(&mut self.forward_button_down),
+            };
+            if held {
+                self.post_mouse(CGEventType::OtherMouseUp, CGMouseButton::Center);
+            }
+        }
+    }
+
     /// Posts a mouse event of `event_type` with `button` at the current `last_point`.
     fn post_mouse(&self, event_type: CGEventType, button: CGMouseButton) {
         if let Some(event) = CGEvent::new_mouse_event(None, event_type, self.last_point, button) {
@@ -803,6 +878,11 @@ impl MacBackend {
         let Some((keycode, modifier)) = mac_keycode(vk_code) else {
             return;
         };
+        if pressed {
+            self.pressed_keys.insert(vk_code);
+        } else {
+            self.pressed_keys.remove(&vk_code);
+        }
         match modifier {
             ModifierKey::Shift => self.modifiers.shift = pressed,
             ModifierKey::Control => self.modifiers.control = pressed,
@@ -816,14 +896,40 @@ impl MacBackend {
         }
     }
 
-    /// Injects `text` as a single key-down / key-up pair carrying the UTF-16 string; empty text
-    /// is ignored.
-    fn type_text(&self, text: &str) {
-        // One key-down / key-up pair carrying the whole text as its Unicode string.
-        let utf16: Vec<u16> = text.encode_utf16().collect();
-        if utf16.is_empty() {
-            return;
+    /// Releases every tracked key and clears modifier flags so disconnects or view switches never
+    /// leave Cmd/Shift/Ctrl stuck down on the remote Mac.
+    fn release_all_keys(&mut self) {
+        let held: Vec<u16> = self.pressed_keys.iter().copied().rev().collect();
+        for vk_code in held {
+            self.key(vk_code, false);
         }
+        self.pressed_keys.clear();
+        self.modifiers = Modifiers::default();
+        self.release_all_mouse_buttons();
+    }
+
+    /// Injects `text` as key-down / key-up pairs carrying UTF-16 chunks of at most 20 code units
+    /// (macOS truncates longer `CGEventKeyboardSetUnicodeString` strings). Character boundaries
+    /// are preserved so surrogate pairs are never split across events; empty text is ignored.
+    fn type_text(&self, text: &str) {
+        const MAX_UNITS: usize = 20;
+        let mut chunk: Vec<u16> = Vec::with_capacity(MAX_UNITS);
+        for ch in text.chars() {
+            let mut buf = [0u16; 2];
+            let units = ch.encode_utf16(&mut buf);
+            if !chunk.is_empty() && chunk.len() + units.len() > MAX_UNITS {
+                self.post_unicode_chunk(&chunk);
+                chunk.clear();
+            }
+            chunk.extend_from_slice(units);
+        }
+        if !chunk.is_empty() {
+            self.post_unicode_chunk(&chunk);
+        }
+    }
+
+    /// Posts one key-down / key-up pair carrying a UTF-16 chunk of at most 20 code units.
+    fn post_unicode_chunk(&self, utf16: &[u16]) {
         for key_down in [true, false] {
             if let Some(event) = CGEvent::new_keyboard_event(None, 0, key_down) {
                 // SAFETY: `event` is a live keyboard event and `utf16` is a valid slice of exactly
@@ -1037,16 +1143,28 @@ impl HostBackend for MacBackend {
                     norm_y,
                 } => {
                     self.last_point = self.point_for(*surface_id, *norm_x, *norm_y);
-                    self.post_mouse(CGEventType::MouseMoved, CGMouseButton::Left);
+                    self.post_mouse(self.drag_or_move_event(), self.drag_or_move_button());
                 }
                 InputEvent::MouseMoveRelative { dx, dy } => {
                     self.last_point = CGPoint::new(
                         self.last_point.x + f64::from(*dx),
                         self.last_point.y + f64::from(*dy),
                     );
-                    self.post_mouse(CGEventType::MouseMoved, CGMouseButton::Left);
+                    self.post_mouse(self.drag_or_move_event(), self.drag_or_move_button());
                 }
                 InputEvent::MouseButton { button, pressed, .. } => {
+                    match (button, *pressed) {
+                        (MouseButton::Left, true) => self.left_button_down = true,
+                        (MouseButton::Left, false) => self.left_button_down = false,
+                        (MouseButton::Right, true) => self.right_button_down = true,
+                        (MouseButton::Right, false) => self.right_button_down = false,
+                        (MouseButton::Middle, true) => self.middle_button_down = true,
+                        (MouseButton::Middle, false) => self.middle_button_down = false,
+                        (MouseButton::Back, true) => self.back_button_down = true,
+                        (MouseButton::Back, false) => self.back_button_down = false,
+                        (MouseButton::Forward, true) => self.forward_button_down = true,
+                        (MouseButton::Forward, false) => self.forward_button_down = false,
+                    }
                     let (event_type, cg_button) = match (button, pressed) {
                         (MouseButton::Left, true) => (CGEventType::LeftMouseDown, CGMouseButton::Left),
                         (MouseButton::Left, false) => (CGEventType::LeftMouseUp, CGMouseButton::Left),
@@ -1086,7 +1204,7 @@ impl HostBackend for MacBackend {
                 InputEvent::TouchPoint { .. } | InputEvent::StylusPen { .. } => {
                     warn!("touch and stylus events are not injected on macOS");
                 }
-                InputEvent::ReleaseAllKeys => {}
+                InputEvent::ReleaseAllKeys => self.release_all_keys(),
             }
         }
         self.injected += events.len() as u64;
@@ -1167,8 +1285,21 @@ fn mac_keycode(vk: u16) -> Option<(CGKeyCode, ModifierKey)> {
         0xA3 => (62, Control),
         0xA4 => (58, Alternate),
         0xA5 => (61, Alternate),
+        0x10 => (56, Shift),     // generic VK_SHIFT
+        0x11 => (59, Control),   // generic VK_CONTROL
+        0x12 => (58, Alternate), // generic VK_MENU (Alt)
         0x5B => (55, Command),
         0x5C => (54, Command),
+        0x60..=0x69 => {
+            const NUMPAD_DIGITS: [u16; 10] = [82, 83, 84, 85, 86, 87, 88, 89, 91, 92];
+            (NUMPAD_DIGITS[(vk - 0x60) as usize], Plain)
+        }
+        0x6A => (67, Plain), // keypad *
+        0x6B => (69, Plain), // keypad +
+        0x6D => (78, Plain), // keypad -
+        0x6E => (65, Plain), // keypad .
+        0x6F => (75, Plain), // keypad /
+        0x90 => (71, Plain), // Num Lock
         _ => return None,
     };
     Some((code, modifier))

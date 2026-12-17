@@ -8,17 +8,29 @@
 //! * **Simultaneous hole-punch coordination** — a `ConnectRequest` makes the server push
 //!   `PunchCoordinate` to *both* peers at the same instant (plus an optional pre-allocated relay
 //!   ticket) so their UDP punch bursts cross the NATs within the same millisecond.
-//! * **Cold-boot wake orchestration** — dispatches `BuddyExecuteWol` to an always-on LAN
-//!   `prismadesk-wake-buddy`, blasts WAN-direct WoL itself, and relays `WakeProgressReport`s back
-//!   to the waiting client (emitting `HostServiceOnline` automatically once the host registers).
+//! * **Cold-boot wake orchestration** — dispatches `BuddyExecuteWol` and `BuddyExecuteWebhook`
+//!   to an always-on LAN `prismadesk-wake-buddy`, blasts WAN-direct WoL itself, and relays
+//!   `WakeProgressReport`s back to the waiting client (emitting `HostServiceOnline` automatically
+//!   once the host registers). Webhook credentials (`bearer_token`) ride only in the forwarded
+//!   `BuddyExecuteWebhook` frame over the signaling connection and are never persisted or logged;
+//!   serverd owns no HTTP client and never performs webhook requests itself.
 //!
 //! # Connection and security model
 //!
 //! Each accepted TCP connection is framed as length-prefixed bincode `SignalingMessage`s using
 //! the helpers in `prismadesk_net::signaling_framing`. The connection starts with no device
 //! identity; a successful `Register` binds it to one `device_id`, and later messages must name
-//! that registered ID. A device ID that is currently online with an open channel cannot be taken
-//! over by a different X25519 identity key.
+//! that registered ID. A device ID is pinned to its X25519 identity key both while online and
+//! while its in-memory offline record is retained (30 days by default). The registry tracks at
+//! most 4096 distinct device identities (online plus offline pins) by default and fails closed
+//! for new unknown device IDs at capacity rather than evicting unexpired pins, so a different
+//! key cannot take over a device ID that recently disconnected or churn disposable IDs to
+//! displace an existing pin.
+//!
+//! Accepted sockets enable OS TCP keepalive, and every frame read is bounded by the configured
+//! signaling idle timeout. Connections demoted by the heartbeat reaper or replaced by a
+//! re-registration receive an explicit close signal, so half-open sockets, tasks and FDs are
+//! reclaimed instead of leaking forever.
 //!
 //! When a cluster key is configured, every inbound frame must be encrypted with the key (derived
 //! into a ChaCha20-Poly1305 key by the framing layer); cleartext frames close the connection.
@@ -26,19 +38,22 @@
 //! otherwise sent in cleartext (only possible on unkeyed deployments).
 //!
 //! Server-originated messages (`RegisterAck`, `HeartbeatAck`, `PunchCoordinate`,
-//! `PeerOffline`, `BuddyExecuteWol`) are rejected if a client sends them. The server never sees
+//! `PeerOffline`, `BuddyExecuteWol`, `BuddyExecuteWebhook`) are rejected if a client sends them.
+//! The server never sees
 //! media: payload confidentiality is provided end-to-end by the peers' session encryption; the
 //! server only exchanges public keys, candidates and relay tickets.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use dashmap::DashMap;
+use parking_lot::Mutex;
 use rand::RngExt;
+use socket2::{SockRef, TcpKeepalive};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{debug, info, warn};
 
 use prismadesk_net::{
@@ -63,6 +78,44 @@ const PUSH_TIMEOUT: Duration = Duration::from_secs(5);
 /// Applied by [`PeerRegistry::add_pending_wake`] and the heartbeat reaper's call to
 /// [`PeerRegistry::prune_stale`].
 pub const PENDING_WAKE_TTL: Duration = Duration::from_secs(120);
+
+/// Default idle/read timeout applied to every signaling connection frame read.
+///
+/// Clients send `Heartbeat` every 15–20 s, so 90 s tolerates several missed beats while
+/// ensuring a powered-off or network-dropped peer cannot leave its connection task and FD
+/// blocked in `read` forever. Overridable through `ServerConfig::signaling_idle_timeout`.
+pub const DEFAULT_SIGNALING_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// Maximum time one outbound signaling frame write may block before the writer task closes the
+/// connection (bounds cleanup when a half-open peer stops reading).
+const SIGNALING_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Idle time before the kernel starts TCP keepalive probes on a signaling socket.
+const SIGNALING_KEEPALIVE_TIME: Duration = Duration::from_secs(30);
+
+/// Interval between TCP keepalive probes on a signaling socket.
+const SIGNALING_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Failed TCP keepalive probes tolerated before the kernel drops a signaling socket.
+const SIGNALING_KEEPALIVE_RETRIES: u32 = 3;
+
+/// Default in-memory retention for offline device metadata and pinned identity keys.
+///
+/// `serverd` has no on-disk device database, so offline metadata and key pins live only in
+/// memory for this TTL (30 days). Expired pins are pruned and a device may register again with
+/// a new key; restarting the daemon also clears all pins. Unexpired pins are never evicted by
+/// capacity pressure. Extend or shorten via `ServerConfig::offline_record_ttl`.
+pub const OFFLINE_RECORD_TTL: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+
+/// Default maximum number of device identities (online registrations plus offline pinned
+/// records) retained in memory.
+///
+/// Before admitting a new unknown device ID the registry prunes expired offline records; if
+/// the table is still at capacity, new unknown registrations are rejected fail-closed instead
+/// of evicting unexpired identity pins, bounding memory use under device-ID churn. Existing
+/// devices can still reconnect and send heartbeats. Configurable via
+/// `ServerConfig::offline_table_capacity`; 0 disables offline retention and pinning.
+pub const OFFLINE_TABLE_CAPACITY: usize = 4096;
 
 /// Compares two byte strings without short-circuiting on the first mismatch.
 ///
@@ -177,9 +230,11 @@ pub struct PeerSnapshot {
 
 /// Last-seen metadata retained for a device that is currently offline.
 ///
-/// Created by [`PeerRegistry::unregister`] and removed when the device registers again. The
-/// stored last-seen time answers `PeerOffline`; the remaining fields are exposed through
-/// [`PeerRegistry::offline_record`].
+/// Created by [`PeerRegistry::unregister`] and removed when the device registers again or when
+/// it expires past the configured offline TTL (unexpired records are never evicted at capacity).
+/// The stored last-seen time answers `PeerOffline`; the remaining fields are exposed through
+/// [`PeerRegistry::offline_record`]. The recorded X25519 public key pins the `device_id` while
+/// the record is retained so a different key cannot take over the ID.
 #[derive(Debug, Clone)]
 pub struct OfflineRecord {
     /// Device identifier.
@@ -188,6 +243,8 @@ pub struct OfflineRecord {
     pub device_name: String,
     /// Device role.
     pub role: DeviceRole,
+    /// Long-term X25519 public key last registered by this device; pinned while retained.
+    pub public_key_x25519: [u8; 32],
     /// Last known NAT type.
     pub nat_type: NatType,
     /// Last known candidate endpoints.
@@ -196,6 +253,8 @@ pub struct OfflineRecord {
     pub host_mac_addrs: Vec<[u8; 6]>,
     /// Wall-clock seconds since the Unix epoch when the device disconnected.
     pub last_seen_unix_secs: u64,
+    /// Monotonic instant when the device went offline, used for offline TTL and eviction.
+    pub retired_at: Instant,
 }
 
 /// A cold-boot wake request awaiting progress reports.
@@ -216,31 +275,151 @@ pub struct PendingWake {
 
 /// Central device registry shared by every signaling connection.
 ///
-/// All maps are concurrent `DashMap`s keyed by `device_id` (online/offline) or `request_id`
-/// (pending wakes). Methods take no async locks and never hold a map guard across an await; the
-/// only await is [`PeerRegistry::push`], which clones the sender first.
+/// Device identity state lives in one `DashMap` keyed by `device_id`: each [`DeviceSlot`] is
+/// either online (`online: Some(..)`) or offline with its retained metadata and identity pin
+/// (`offline: Some(..)`). Every transition (register, unregister, prune/expiry) runs under a
+/// short synchronous transition lock and updates one slot in place, so removing an online
+/// binding and writing its offline pin record is atomic for a given device ID. No async lock or
+/// map guard is held across an await; the only await is [`PeerRegistry::push`], which clones
+/// the sender first.
 pub struct PeerRegistry {
-    // Currently connected devices, keyed by device_id.
-    online: DashMap<String, RegisteredPeer>,
-    // Last-seen metadata for disconnected devices, keyed by device_id.
-    offline: DashMap<String, OfflineRecord>,
+    // Unified per-device state keyed by device_id. Invariant: each slot has exactly one of
+    // `online` or `offline` populated.
+    devices: DashMap<String, DeviceSlot>,
+    // Serializes registry transitions so identity-pin checks, the online-to-offline conversion
+    // and the shared capacity bound are atomic across shards. Held only for brief synchronous
+    // critical sections; no guard is held across an await.
+    state_lock: Mutex<()>,
     // Wake requests tracking progress reports, keyed by request_id.
     pending_wakes: DashMap<u64, PendingWake>,
+    // Per-connection close signals, keyed by conn_id. Signalling (or removing) the oneshot wakes
+    // the connection task so it closes its socket instead of leaking a half-open task/FD.
+    connections: DashMap<u64, oneshot::Sender<()>>,
     // Optional deployment access key; `None` disables both Register gating and frame encryption.
     cluster_key: Option<String>,
     // Monotonic connection identifier source, starting at 1.
     next_conn_id: AtomicU64,
+    // Per-frame read idle timeout applied to signaling connections.
+    signaling_idle_timeout: Duration,
+    // In-memory retention for offline records (including pinned identity keys).
+    offline_ttl: Duration,
+    // Maximum number of offline records kept in memory.
+    offline_capacity: usize,
+}
+
+/// Unified per-device registry slot: either an active connection or its offline pinned record.
+struct DeviceSlot {
+    online: Option<RegisteredPeer>,
+    offline: Option<OfflineRecord>,
+}
+
+impl DeviceSlot {
+    /// `true` when this slot is an offline record whose retention TTL has elapsed.
+    fn is_expired_offline(&self, ttl: Duration) -> bool {
+        self.online.is_none()
+            && self
+                .offline
+                .as_ref()
+                .is_some_and(|record| record.retired_at.elapsed() > ttl)
+    }
 }
 
 impl PeerRegistry {
     /// Creates an empty registry, optionally enforcing `cluster_key` on registration.
+    ///
+    /// Uses [`DEFAULT_SIGNALING_IDLE_TIMEOUT`], [`OFFLINE_RECORD_TTL`] and
+    /// [`OFFLINE_TABLE_CAPACITY`]; use [`PeerRegistry::with_policy`] to override them.
     pub fn new(cluster_key: Option<String>) -> Self {
+        Self::with_policy(
+            cluster_key,
+            DEFAULT_SIGNALING_IDLE_TIMEOUT,
+            OFFLINE_RECORD_TTL,
+            OFFLINE_TABLE_CAPACITY,
+        )
+    }
+
+    /// Creates an empty registry with explicit timeout and offline-table policy.
+    ///
+    /// `signaling_idle_timeout` bounds each signaling frame read (clamped to at least 10 ms).
+    /// Offline records (metadata plus the pinned X25519 public key) are retained for
+    /// `offline_ttl`. While `offline_capacity` is non-zero, at most `offline_capacity` distinct
+    /// device identities may be tracked (online registrations plus offline pinned records); new
+    /// unknown device IDs beyond that bound are rejected fail-closed and unexpired pins are
+    /// never evicted. `offline_capacity == 0` disables offline retention and pinning.
+    pub fn with_policy(
+        cluster_key: Option<String>,
+        signaling_idle_timeout: Duration,
+        offline_ttl: Duration,
+        offline_capacity: usize,
+    ) -> Self {
         Self {
-            online: DashMap::new(),
-            offline: DashMap::new(),
+            devices: DashMap::new(),
+            state_lock: Mutex::new(()),
             pending_wakes: DashMap::new(),
+            connections: DashMap::new(),
             cluster_key,
             next_conn_id: AtomicU64::new(1),
+            signaling_idle_timeout: signaling_idle_timeout.max(Duration::from_millis(10)),
+            offline_ttl,
+            offline_capacity,
+        }
+    }
+
+    /// Per-frame read idle timeout applied to signaling connections.
+    pub fn signaling_idle_timeout(&self) -> Duration {
+        self.signaling_idle_timeout
+    }
+
+    /// Number of offline device records currently retained (after pruning expired entries).
+    pub fn offline_record_count(&self) -> usize {
+        let _guard = self.state_lock.lock();
+        let _ = self.prune_expired_offline_locked();
+        self.devices
+            .iter()
+            .filter(|entry| entry.value().offline.is_some())
+            .count()
+    }
+
+    /// Removes offline records older than the configured offline TTL; returns how many were
+    /// removed. Called by [`PeerRegistry::prune_stale`] and before admitting new registrations.
+    /// Unexpired pin records are never evicted by capacity pressure.
+    pub fn prune_expired_offline(&self) -> usize {
+        let _guard = self.state_lock.lock();
+        self.prune_expired_offline_locked()
+    }
+
+    // Prunes expired offline slots. Caller must hold `state_lock`.
+    fn prune_expired_offline_locked(&self) -> usize {
+        let ttl = self.offline_ttl;
+        let before = self
+            .devices
+            .iter()
+            .filter(|entry| entry.value().offline.is_some())
+            .count();
+        self.devices.retain(|_, slot| !slot.is_expired_offline(ttl));
+        let after = self
+            .devices
+            .iter()
+            .filter(|entry| entry.value().offline.is_some())
+            .count();
+        before.saturating_sub(after)
+    }
+
+    // Registers a per-connection close signal before the task enters its read loop.
+    fn attach_connection(&self, conn_id: u64, closer: oneshot::Sender<()>) {
+        self.connections.insert(conn_id, closer);
+    }
+
+    // Removes a connection's close signal when the task exits normally.
+    fn detach_connection(&self, conn_id: u64) {
+        self.connections.remove(&conn_id);
+    }
+
+    // Signals the connection task owning `conn_id` to close its socket and exit; used when the
+    // peer is demoted by prune_stale or replaced by another connection's registration.
+    fn close_connection(&self, conn_id: u64) {
+        if let Some((_, closer)) = self.connections.remove(&conn_id) {
+            let _ = closer.send(());
         }
     }
 
@@ -271,122 +450,277 @@ impl PeerRegistry {
         self.next_conn_id.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// Atomically registers an online peer while defending against Device ID hijacking:
-    /// rejects an imposter `Register` if `device_id` is currently online with a different
-    /// `public_key_x25519` and an open signaling channel (`!existing.tx.is_closed()`),
-    /// while allowing the *same* `public_key_x25519` to reconnect and replace its stale socket.
+    /// Atomically registers an online peer while pinning `device_id` to its X25519 identity key.
     ///
-    /// The occupied check is atomic per `device_id` via the `DashMap` entry API, so two
-    /// concurrent registrations cannot both pass the identity check. A previous offline record
-    /// for the device is removed on success.
+    /// A different `public_key_x25519` is rejected both while the device is online and while an
+    /// unexpired offline record pins the device ID to the previously registered key (retained in
+    /// memory for the registry's offline TTL, 30 days by default). The same key may reconnect,
+    /// replacing the old registration; when the previous registration belonged to another TCP
+    /// connection that connection is signalled to close. Offline records that expired past the
+    /// TTL no longer pin the device ID.
+    ///
+    /// Registration and disconnection transitions run under a short synchronous transition lock
+    /// and update one device slot in place, so `unregister` is atomic with respect to a competing
+    /// `try_register` for the same ID: there is no window where a different key can slip in
+    /// between the online binding being removed and the offline pin record being written.
+    ///
+    /// While `offline_table_capacity` is non-zero, online registrations and offline pin records
+    /// share that capacity bound. Expired offline records are pruned before a new device ID is
+    /// admitted; if the registry is still full, registration of a new unknown `device_id` fails
+    /// closed instead of evicting an unexpired pin. Known device IDs (same key while online, or
+    /// reconnecting to its own offline pin) are always allowed. Capacity 0 disables offline
+    /// retention and pinning.
     ///
     /// # Errors
     ///
-    /// Returns a static reason string when a different identity key owns the device ID on a live
-    /// signaling channel.
+    /// Returns a static reason string when a different identity key owns or pinned the device ID,
+    /// or when the registry is at capacity for a new unknown device ID.
     pub fn try_register(&self, peer: RegisteredPeer) -> Result<(), &'static str> {
         let device_id = peer.device_id.clone();
-        // Hold the shard lock across check-and-insert so the identity decision is atomic.
-        match self.online.entry(device_id.clone()) {
-            dashmap::mapref::entry::Entry::Occupied(mut occ) => {
-                let existing = occ.get();
-                // Reconnects with the same key are allowed; a closed old channel is treated as
-                // stale and also allows replacement by a different key.
-                let same_identity = constant_time_bytes_eq(
-                    &existing.public_key_x25519,
-                    &peer.public_key_x25519,
-                );
-                if !same_identity && !existing.tx.is_closed() {
-                    return Err("device_id already registered by another identity key");
+        let new_conn_id = peer.conn_id;
+        let mut stale_conn: Option<u64> = None;
+        {
+            let _guard = self.state_lock.lock();
+            let _ = self.prune_expired_offline_locked();
+            // Compute capacity before taking the entry guard so `DashMap::len` never acquires a
+            // shard lock nested under the same entry lock.
+            let at_capacity =
+                self.offline_capacity > 0 && self.devices.len() >= self.offline_capacity;
+            match self.devices.entry(device_id.clone()) {
+                dashmap::mapref::entry::Entry::Occupied(mut occ) => {
+                    let slot = occ.get();
+                    if let Some(existing) = slot.online.as_ref() {
+                        let same_identity = constant_time_bytes_eq(
+                            &existing.public_key_x25519,
+                            &peer.public_key_x25519,
+                        );
+                        if !same_identity {
+                            return Err("device_id already registered by another identity key");
+                        }
+                        if existing.conn_id != new_conn_id {
+                            stale_conn = Some(existing.conn_id);
+                        }
+                        info!(
+                            device_id = %peer.device_id,
+                            device_name = %peer.device_name,
+                            role = ?peer.role,
+                            observed = %peer.observed_addr,
+                            candidates = peer.candidates.len(),
+                            "device re-registered (replaced previous connection)"
+                        );
+                    } else if let Some(record) = slot.offline.as_ref() {
+                        if record.retired_at.elapsed() <= self.offline_ttl
+                            && !constant_time_bytes_eq(
+                                &record.public_key_x25519,
+                                &peer.public_key_x25519,
+                            )
+                        {
+                            warn!(
+                                device_id = %peer.device_id,
+                                observed = %peer.observed_addr,
+                                "rejected Register: device_id is pinned to a different identity key"
+                            );
+                            return Err("device_id already registered by another identity key");
+                        }
+                        info!(
+                            device_id = %peer.device_id,
+                            device_name = %peer.device_name,
+                            role = ?peer.role,
+                            observed = %peer.observed_addr,
+                            candidates = peer.candidates.len(),
+                            "device registered"
+                        );
+                    } else {
+                        info!(
+                            device_id = %peer.device_id,
+                            device_name = %peer.device_name,
+                            role = ?peer.role,
+                            observed = %peer.observed_addr,
+                            candidates = peer.candidates.len(),
+                            "device registered"
+                        );
+                    }
+                    occ.insert(DeviceSlot {
+                        online: Some(peer),
+                        offline: None,
+                    });
                 }
-                info!(
-                    device_id = %peer.device_id,
-                    device_name = %peer.device_name,
-                    role = ?peer.role,
-                    observed = %peer.observed_addr,
-                    candidates = peer.candidates.len(),
-                    "device re-registered (replaced previous connection)"
-                );
-                occ.insert(peer);
-            }
-            dashmap::mapref::entry::Entry::Vacant(vac) => {
-                info!(
-                    device_id = %peer.device_id,
-                    device_name = %peer.device_name,
-                    role = ?peer.role,
-                    observed = %peer.observed_addr,
-                    candidates = peer.candidates.len(),
-                    "device registered"
-                );
-                vac.insert(peer);
+                dashmap::mapref::entry::Entry::Vacant(vac) => {
+                    if at_capacity {
+                        warn!(
+                            device_id = %peer.device_id,
+                            observed = %peer.observed_addr,
+                            capacity = self.offline_capacity,
+                            "rejected Register: device registry is at capacity"
+                        );
+                        return Err("server device registry is at capacity");
+                    }
+                    info!(
+                        device_id = %peer.device_id,
+                        device_name = %peer.device_name,
+                        role = ?peer.role,
+                        observed = %peer.observed_addr,
+                        candidates = peer.candidates.len(),
+                        "device registered"
+                    );
+                    vac.insert(DeviceSlot {
+                        online: Some(peer),
+                        offline: None,
+                    });
+                }
             }
         }
-        self.offline.remove(&device_id);
+        if let Some(old_conn_id) = stale_conn {
+            self.close_connection(old_conn_id);
+        }
         Ok(())
     }
 
-    /// Inserts (or replaces) an online peer.
+    /// Inserts (or replaces) an online peer without identity-key checking.
     ///
-    /// Unlike [`PeerRegistry::try_register`], this performs no identity-key check and silently
-    /// overwrites any existing registration for `peer.device_id`. It also clears any offline
-    /// record for the device.
+    /// Unlike [`PeerRegistry::try_register`], this performs no identity-key check and overwrites
+    /// any existing registration for `peer.device_id`. It still honors the shared capacity bound
+    /// for a new unknown device ID (logging and returning without inserting when full), clears
+    /// any offline record for the device, and signals a replaced connection to close.
     pub fn register(&self, peer: RegisteredPeer) {
-        info!(
-            device_id = %peer.device_id,
-            device_name = %peer.device_name,
-            role = ?peer.role,
-            observed = %peer.observed_addr,
-            candidates = peer.candidates.len(),
-            "device registered"
-        );
-        self.offline.remove(&peer.device_id);
-        self.online.insert(peer.device_id.clone(), peer);
+        let device_id = peer.device_id.clone();
+        let new_conn_id = peer.conn_id;
+        let mut stale_conn: Option<u64> = None;
+        {
+            let _guard = self.state_lock.lock();
+            let _ = self.prune_expired_offline_locked();
+            let at_capacity =
+                self.offline_capacity > 0 && self.devices.len() >= self.offline_capacity;
+            match self.devices.entry(device_id) {
+                dashmap::mapref::entry::Entry::Occupied(mut occ) => {
+                    if let Some(previous) = occ.get().online.as_ref() {
+                        if previous.conn_id != new_conn_id {
+                            stale_conn = Some(previous.conn_id);
+                        }
+                    }
+                    info!(
+                        device_id = %peer.device_id,
+                        device_name = %peer.device_name,
+                        role = ?peer.role,
+                        observed = %peer.observed_addr,
+                        candidates = peer.candidates.len(),
+                        "device registered"
+                    );
+                    occ.insert(DeviceSlot {
+                        online: Some(peer),
+                        offline: None,
+                    });
+                }
+                dashmap::mapref::entry::Entry::Vacant(vac) => {
+                    if at_capacity {
+                        warn!(
+                            device_id = %peer.device_id,
+                            observed = %peer.observed_addr,
+                            capacity = self.offline_capacity,
+                            "rejected Register: device registry is at capacity"
+                        );
+                        return;
+                    }
+                    info!(
+                        device_id = %peer.device_id,
+                        device_name = %peer.device_name,
+                        role = ?peer.role,
+                        observed = %peer.observed_addr,
+                        candidates = peer.candidates.len(),
+                        "device registered"
+                    );
+                    vac.insert(DeviceSlot {
+                        online: Some(peer),
+                        offline: None,
+                    });
+                }
+            }
+        }
+        if let Some(old_conn_id) = stale_conn {
+            self.close_connection(old_conn_id);
+        }
     }
 
     /// Removes a peer if (and only if) it is still owned by `conn_id`, remembering its metadata.
     ///
-    /// The connection-ownership check prevents a stale connection's cleanup from deleting a
-    /// newer registration that replaced it. On removal, the peer's metadata is moved into the
-    /// offline table with the current wall-clock time; if the device re-registered between the
-    /// check and the removal, the newer entry is removed instead (last writer wins).
+    /// The ownership check, removal from the online slot and transition into the offline pinned
+    /// record happen atomically under the registry transition lock and the same device entry, so
+    /// a concurrent registration for the same `device_id` can never observe a gap between the
+    /// online binding disappearing and the offline pin being written. A stale connection's cleanup
+    /// can never delete a newer registration that replaced it.
+    ///
+    /// When `offline_capacity` is non-zero the peer's metadata and X25519 public key move into
+    /// the offline slot in place with the current wall-clock time (no capacity is consumed and no
+    /// unexpired pin is evicted). With `offline_capacity == 0` the slot is removed and no offline
+    /// record or pin is retained.
     pub fn unregister(&self, device_id: &str, conn_id: u64) {
-        let removed = match self.online.get(device_id) {
-            Some(entry) if entry.conn_id == conn_id => true,
-            _ => false,
-        };
-        if !removed {
-            return;
+        let mut removed_peer: Option<RegisteredPeer> = None;
+        {
+            let _guard = self.state_lock.lock();
+            match self.devices.entry(device_id.to_string()) {
+                dashmap::mapref::entry::Entry::Occupied(mut occ) => {
+                    let owns = occ
+                        .get()
+                        .online
+                        .as_ref()
+                        .is_some_and(|peer| peer.conn_id == conn_id);
+                    if !owns {
+                        return;
+                    }
+                    if self.offline_capacity == 0 {
+                        if let Some(slot) = occ.remove().online {
+                            removed_peer = Some(slot);
+                        }
+                    } else {
+                        let slot = occ.get_mut();
+                        let Some(removed) = slot.online.take() else {
+                            return;
+                        };
+                        slot.offline = Some(OfflineRecord {
+                            device_id: removed.device_id.clone(),
+                            device_name: removed.device_name.clone(),
+                            role: removed.role,
+                            public_key_x25519: removed.public_key_x25519,
+                            nat_type: removed.nat_type,
+                            candidates: removed.candidates.clone(),
+                            host_mac_addrs: removed.host_mac_addrs.clone(),
+                            last_seen_unix_secs: unix_now_secs(),
+                            retired_at: Instant::now(),
+                        });
+                        removed_peer = Some(removed);
+                    }
+                }
+                dashmap::mapref::entry::Entry::Vacant(_) => return,
+            }
         }
-        if let Some((_, peer)) = self.online.remove(device_id) {
-            info!(device_id = %peer.device_id, "device disconnected");
-            self.offline.insert(
-                peer.device_id.clone(),
-                OfflineRecord {
-                    device_id: peer.device_id,
-                    device_name: peer.device_name,
-                    role: peer.role,
-                    nat_type: peer.nat_type,
-                    candidates: peer.candidates,
-                    host_mac_addrs: peer.host_mac_addrs,
-                    last_seen_unix_secs: unix_now_secs(),
-                },
-            );
+        if let Some(removed) = removed_peer {
+            // Wake the connection task: when called from prune_stale this closes the half-open
+            // socket/FD instead of leaving the task blocked in read forever.
+            self.close_connection(conn_id);
+            info!(device_id = %removed.device_id, "device disconnected");
         }
     }
 
     /// Snapshot of an online peer, or `None` when the device is offline or unknown.
     pub fn snapshot(&self, device_id: &str) -> Option<PeerSnapshot> {
-        self.online.get(device_id).map(|peer| peer.snapshot())
+        self.devices
+            .get(device_id)
+            .and_then(|slot| slot.online.as_ref().map(|peer| peer.snapshot()))
     }
 
     /// `true` when the device currently has a live signaling connection.
     pub fn is_online(&self, device_id: &str) -> bool {
-        self.online.contains_key(device_id)
+        self.devices
+            .get(device_id)
+            .is_some_and(|slot| slot.online.is_some())
     }
 
     /// Number of currently online devices (all roles).
     pub fn online_count(&self) -> usize {
-        self.online.len()
+        self.devices
+            .iter()
+            .filter(|entry| entry.value().online.is_some())
+            .count()
     }
 
     /// Device IDs of every online `LanWakeBuddy`, sorted lexicographically.
@@ -394,9 +728,15 @@ impl PeerRegistry {
     /// Also attached to `PeerOffline` responses for offline targets.
     pub fn online_wake_buddies(&self) -> Vec<String> {
         let mut ids: Vec<String> = self
-            .online
+            .devices
             .iter()
-            .filter(|entry| entry.value().role == DeviceRole::LanWakeBuddy)
+            .filter(|entry| {
+                entry
+                    .value()
+                    .online
+                    .as_ref()
+                    .is_some_and(|peer| peer.role == DeviceRole::LanWakeBuddy)
+            })
             .map(|entry| entry.key().clone())
             .collect();
         ids.sort();
@@ -406,14 +746,33 @@ impl PeerRegistry {
     /// Last-seen unix timestamp (seconds) for a device that is currently offline.
     ///
     /// Returns `None` when the device has no offline record (for example, a device that was
-    /// never seen or is currently online).
+    /// never seen, is currently online, or whose record expired past the offline TTL).
     pub fn last_seen_unix_secs(&self, device_id: &str) -> Option<u64> {
-        self.offline.get(device_id).map(|r| r.last_seen_unix_secs)
+        self.offline_record(device_id)
+            .map(|record| record.last_seen_unix_secs)
     }
 
     /// Last-seen metadata for an offline device.
+    ///
+    /// Records older than the configured offline TTL are removed lazily and reported as `None`.
     pub fn offline_record(&self, device_id: &str) -> Option<OfflineRecord> {
-        self.offline.get(device_id).map(|r| r.clone())
+        let record = self
+            .devices
+            .get(device_id)
+            .and_then(|slot| slot.offline.clone())?;
+        if record.retired_at.elapsed() > self.offline_ttl {
+            let _guard = self.state_lock.lock();
+            if let dashmap::mapref::entry::Entry::Occupied(occ) =
+                self.devices.entry(device_id.to_string())
+            {
+                if occ.get().is_expired_offline(self.offline_ttl) {
+                    occ.remove();
+                }
+            }
+            None
+        } else {
+            Some(record)
+        }
     }
 
     /// Refreshes heartbeat timestamp / NAT / candidates. Returns `false` when unknown.
@@ -427,14 +786,17 @@ impl PeerRegistry {
         nat_type: NatType,
         candidates: Vec<EndpointCandidate>,
     ) -> bool {
-        match self.online.get_mut(device_id) {
-            Some(mut peer) => {
-                peer.nat_type = nat_type;
-                peer.candidates = candidates;
-                peer.last_heartbeat = Instant::now();
-                peer.last_heartbeat_unix_ms = unix_now_millis();
-                true
-            }
+        match self.devices.get_mut(device_id) {
+            Some(mut slot) => match slot.online.as_mut() {
+                Some(peer) => {
+                    peer.nat_type = nat_type;
+                    peer.candidates = candidates;
+                    peer.last_heartbeat = Instant::now();
+                    peer.last_heartbeat_unix_ms = unix_now_millis();
+                    true
+                }
+                None => false,
+            },
             None => false,
         }
     }
@@ -446,8 +808,12 @@ impl PeerRegistry {
     /// is dropped and `false` is returned. The sender is cloned out of the map before awaiting
     /// so no `DashMap` guard is held across the await.
     pub async fn push(&self, device_id: &str, msg: SignalingMessage) -> bool {
-        let tx = match self.online.get(device_id) {
-            Some(peer) => peer.tx.clone(),
+        let tx = match self
+            .devices
+            .get(device_id)
+            .and_then(|slot| slot.online.as_ref().map(|peer| peer.tx.clone()))
+        {
+            Some(tx) => tx,
             None => {
                 debug!(device_id, "push target offline");
                 return false;
@@ -514,26 +880,42 @@ impl PeerRegistry {
         self.pending_wakes.len()
     }
 
-    /// Demotes peers that stopped sending heartbeats and expires old pending wakes; returns the demoted device ids.
+    /// Demotes peers that stopped sending heartbeats, expires stale records and closes timed-out
+    /// connections; returns the demoted device ids.
     ///
     /// Online peers whose `last_heartbeat` is older than `timeout` are unregistered through
-    /// [`PeerRegistry::unregister`], which moves them into the offline table. Pending wakes are
-    /// pruned with [`PENDING_WAKE_TTL`] regardless of `timeout`. The returned list is the
-    /// snapshot of stale device IDs before demotion.
+    /// [`PeerRegistry::unregister`], which moves them into the offline table (keeping their
+    /// public-key pin) and signals their connection task to close its socket and release its FD.
+    /// Pending wakes are pruned with [`PENDING_WAKE_TTL`] and offline records with the configured
+    /// offline TTL regardless of `timeout`. The returned list is the snapshot of stale device IDs
+    /// before demotion; peers that refreshed in the meantime are skipped.
     pub fn prune_stale(&self, timeout: Duration) -> Vec<String> {
         let _ = self.prune_expired_wakes(PENDING_WAKE_TTL);
+        let _ = self.prune_expired_offline();
         let stale: Vec<String> = self
-            .online
+            .devices
             .iter()
-            .filter(|entry| entry.value().last_heartbeat.elapsed() > timeout)
+            .filter(|entry| {
+                entry
+                    .value()
+                    .online
+                    .as_ref()
+                    .is_some_and(|peer| peer.last_heartbeat.elapsed() > timeout)
+            })
             .map(|entry| entry.key().clone())
             .collect();
 
         for device_id in &stale {
-            // Look up the connection that timed out so only that owner is demoted.
-            let conn_id = match self.online.get(device_id) {
-                Some(peer) => peer.conn_id,
-                None => continue,
+            // Re-check the heartbeat and look up the connection that timed out so only that
+            // owner is demoted and a freshly refreshed peer is left alone.
+            let timed_out = self.devices.get(device_id).and_then(|slot| {
+                slot.online
+                    .as_ref()
+                    .filter(|peer| peer.last_heartbeat.elapsed() > timeout)
+                    .map(|peer| peer.conn_id)
+            });
+            let Some(conn_id) = timed_out else {
+                continue;
             };
             warn!(device_id, "heartbeat timeout; demoting to offline");
             self.unregister(device_id, conn_id);
@@ -570,22 +952,18 @@ pub fn requires_relay_standby(requester: NatType, host: NatType, prefer_relay: b
     {
         return true;
     }
-    let hostile = |nat: NatType| {
-        matches!(
-            nat,
-            NatType::UdpBlocked | NatType::Symmetric { .. }
-        )
-    };
+    let hostile = |nat: NatType| matches!(nat, NatType::UdpBlocked | NatType::Symmetric { .. });
     hostile(requester) && hostile(host)
 }
 
 /// Accept loop for the signaling listener.
 ///
 /// Each accepted connection disables Nagle's algorithm (`TCP_NODELAY`) because signaling frames
-/// are latency-sensitive, then runs `handle_connection` in its own task. Accept errors are
-/// logged and retried after a 50 ms pause. The task returns when the shutdown watch flips to
-/// `true` or its sender is dropped; existing connections observe the same shutdown watch and
-/// terminate on their own.
+/// are latency-sensitive and gets OS TCP keepalive enabled (best effort; the application-level
+/// idle read timeout still applies), then runs `handle_connection` in its own task. Accept
+/// errors are logged and retried after a 50 ms pause. The task returns when the shutdown watch
+/// flips to `true` or its sender is dropped; existing connections observe the same shutdown watch
+/// and terminate on their own.
 pub async fn run_signaling_server(
     listener: TcpListener,
     registry: Arc<PeerRegistry>,
@@ -674,14 +1052,22 @@ enum ConnAction {
 
 /// Reads and dispatches signaling frames for one TCP connection until it closes or shuts down.
 ///
-/// The socket is split into a reader loop and a writer task connected by a bounded
-/// [`PUSH_QUEUE_DEPTH`] frame queue. Inbound frames are decoded with
-/// `read_maybe_encrypted_signaling_frame_with_flag`; on a keyed cluster, any cleartext frame
-/// terminates the connection. Once an encrypted inbound frame has been seen, the shared
-/// `conn_encrypted` flag is latched so the writer task encrypts outbound frames too.
+/// OS TCP keepalive is enabled on the accepted socket, and every frame read is wrapped in the
+/// registry's signaling idle timeout so a powered-off or network-dropped peer cannot leave this
+/// task blocked in `read` forever. The connection also selects on a per-connection oneshot close
+/// signal: [`PeerRegistry::prune_stale`] and same-key re-registration from another connection
+/// fire it, which closes the socket halves and releases the task/FD promptly.
 ///
-/// On exit, a registered device ID is unregistered (moving it to the offline table) and the
-/// queue sender is dropped so the writer task finishes before this function returns.
+/// The socket is split into a reader loop and a writer task connected by a bounded
+/// [`PUSH_QUEUE_DEPTH`] frame queue; each outbound frame write is bounded by
+/// [`SIGNALING_WRITE_TIMEOUT`] so cleanup cannot hang on a half-open writer either. Inbound
+/// frames are decoded with `read_maybe_encrypted_signaling_frame_with_flag`; on a keyed cluster,
+/// any cleartext frame terminates the connection. Once an encrypted inbound frame has been seen,
+/// the shared `conn_encrypted` flag is latched so the writer task encrypts outbound frames too.
+///
+/// On exit, a registered device ID is unregistered (moving it to the offline table with its
+/// public-key pin), the close signal is detached, and the queue sender is dropped so the writer
+/// task finishes before this function returns.
 async fn handle_connection(
     stream: TcpStream,
     peer_addr: SocketAddr,
@@ -690,6 +1076,11 @@ async fn handle_connection(
     mut shutdown: watch::Receiver<bool>,
 ) {
     let conn_id = registry.next_conn_id();
+    let (close_tx, mut close_rx) = oneshot::channel::<()>();
+    registry.attach_connection(conn_id, close_tx);
+    if let Err(err) = configure_signaling_keepalive(&stream) {
+        debug!(%peer_addr, error = %err, "failed to enable TCP keepalive on signaling socket");
+    }
     let (mut reader, mut writer) = stream.into_split();
     let (tx, mut rx) = mpsc::channel::<SignalingMessage>(PUSH_QUEUE_DEPTH);
     // Latched to `true` once an encrypted inbound frame is seen; shared with the writer task.
@@ -700,20 +1091,30 @@ async fn handle_connection(
 
     let writer_task = tokio::spawn(async move {
         while let Some(msg) = rx.recv().await {
-            let res = if writer_encrypted.load(Ordering::Acquire) {
-                if let Some(psk) = writer_psk.as_deref() {
-                    write_encrypted_signaling_frame(&mut writer, &msg, psk).await
+            let res = tokio::time::timeout(SIGNALING_WRITE_TIMEOUT, async {
+                if writer_encrypted.load(Ordering::Acquire) {
+                    if let Some(psk) = writer_psk.as_deref() {
+                        write_encrypted_signaling_frame(&mut writer, &msg, psk).await
+                    } else {
+                        // No key configured: the cluster never sends encrypted frames in this
+                        // mode, so fall back to plaintext framing.
+                        write_signaling_frame(&mut writer, &msg).await
+                    }
                 } else {
-                    // No key configured: the cluster never sends encrypted frames in this mode,
-                    // so fall back to plaintext framing.
                     write_signaling_frame(&mut writer, &msg).await
                 }
-            } else {
-                write_signaling_frame(&mut writer, &msg).await
-            };
-            if let Err(err) = res {
-                debug!(error = %err, "signaling write failed");
-                break;
+            })
+            .await;
+            match res {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    debug!(error = %err, "signaling write failed");
+                    break;
+                }
+                Err(_) => {
+                    debug!("signaling write timed out; closing connection");
+                    break;
+                }
             }
         }
     });
@@ -725,6 +1126,7 @@ async fn handle_connection(
         tx: tx.clone(),
     };
 
+    let idle_timeout = registry.signaling_idle_timeout();
     loop {
         let frame = tokio::select! {
             changed = shutdown.changed() => {
@@ -733,7 +1135,20 @@ async fn handle_connection(
                 }
                 continue;
             }
-            frame = read_maybe_encrypted_signaling_frame_with_flag(&mut reader, registry.cluster_key()) => frame,
+            _ = &mut close_rx => {
+                debug!(%peer_addr, "signaling connection closed by registry");
+                break;
+            }
+            timed = tokio::time::timeout(
+                idle_timeout,
+                read_maybe_encrypted_signaling_frame_with_flag(&mut reader, registry.cluster_key()),
+            ) => match timed {
+                Ok(frame) => frame,
+                Err(_) => {
+                    debug!(%peer_addr, ?idle_timeout, "signaling connection idle timeout");
+                    break;
+                }
+            },
         };
 
         let (msg, was_encrypted) = match frame {
@@ -768,11 +1183,26 @@ async fn handle_connection(
     if let Some(device_id) = state.device_id.clone() {
         registry.unregister(&device_id, conn_id);
     }
+    registry.detach_connection(conn_id);
     // Release the state's sender clone and the local sender so the writer task sees the channel
     // close and exits; await it so the write half is fully dropped before returning.
     drop(state);
     drop(tx);
     let _ = writer_task.await;
+}
+
+/// Enables OS TCP keepalive on an accepted signaling socket.
+///
+/// The kernel probes an idle connection after [`SIGNALING_KEEPALIVE_TIME`], repeats every
+/// [`SIGNALING_KEEPALIVE_INTERVAL`], and drops it after [`SIGNALING_KEEPALIVE_RETRIES`] failed
+/// probes. Failures to set the option are non-fatal because [`handle_connection`] also enforces
+/// an application-level idle read timeout.
+fn configure_signaling_keepalive(stream: &TcpStream) -> std::io::Result<()> {
+    let keepalive = TcpKeepalive::new()
+        .with_time(SIGNALING_KEEPALIVE_TIME)
+        .with_interval(SIGNALING_KEEPALIVE_INTERVAL)
+        .with_retries(SIGNALING_KEEPALIVE_RETRIES);
+    SockRef::from(stream).set_tcp_keepalive(&keepalive)
 }
 
 /// Handles one client-originated signaling message and updates connection/registry state.
@@ -891,9 +1321,10 @@ async fn handle_message(
         } => {
             // Heartbeats must come from the device ID this connection registered as; the
             // message cannot refresh another device's liveness or candidates.
-            let registered = state.device_id.clone().ok_or(SignalingError::NotRegistered(
-                "Heartbeat",
-            ))?;
+            let registered = state
+                .device_id
+                .clone()
+                .ok_or(SignalingError::NotRegistered("Heartbeat"))?;
             if device_id != registered {
                 return Err(SignalingError::Protocol(format!(
                     "heartbeat device_id {device_id} does not match registered {registered}"
@@ -920,9 +1351,10 @@ async fn handle_message(
         } => {
             // Only the connection's own registered ID may issue connect requests, so a client
             // cannot make the server push coordinates to peers on another device's behalf.
-            let registered = state.device_id.clone().ok_or(SignalingError::NotRegistered(
-                "ConnectRequest",
-            ))?;
+            let registered = state
+                .device_id
+                .clone()
+                .ok_or(SignalingError::NotRegistered("ConnectRequest"))?;
             if requester_id != registered {
                 return Err(SignalingError::Protocol(format!(
                     "requester_id {requester_id} does not match registered {registered}"
@@ -1018,7 +1450,9 @@ async fn handle_message(
             if !pushed_requester || !pushed_host {
                 warn!(
                     session_id,
-                    pushed_requester, pushed_host, "failed to deliver PunchCoordinate to both peers"
+                    pushed_requester,
+                    pushed_host,
+                    "failed to deliver PunchCoordinate to both peers"
                 );
             }
 
@@ -1155,22 +1589,79 @@ async fn handle_message(
                         }
                     }
 
-                    WakeMethod::SmartPlugWebhook { entity_or_topic, .. } => {
+                    WakeMethod::SmartPlugWebhook {
+                        provider,
+                        endpoint_url,
+                        bearer_token,
+                        entity_or_topic,
+                        power_cycle_if_needed,
+                    } => {
                         // The signaling server deliberately owns no HTTP client: smart-plug
-                        // webhooks are executed by a LAN `prismadesk-wake-buddy`
-                        // (`prismadesk-wake-buddy webhook ...`) so credentials never leave the LAN.
-                        report(
-                            registry,
-                            &registered,
-                            request_id,
-                            &target_device_id,
-                            WakeStage::Failed,
-                            format!(
-                                "smart-plug webhook ({entity_or_topic}) must be executed by a LAN \
-                                 wake-buddy; server-side dispatch is intentionally unsupported"
-                            ),
-                        )
-                        .await;
+                        // webhooks are delegated to an online LAN `prismadesk-wake-buddy`, which
+                        // sends the provider-specific payload on the host's LAN. Credentials ride
+                        // only in the pushed `BuddyExecuteWebhook` frame over the
+                        // (cluster-key-protected) signaling connection and are never persisted or
+                        // logged by serverd.
+                        let Some(buddy_device_id) =
+                            registry.online_wake_buddies().into_iter().next()
+                        else {
+                            report(
+                                registry,
+                                &registered,
+                                request_id,
+                                &target_device_id,
+                                WakeStage::Failed,
+                                format!(
+                                    "smart-plug webhook ({entity_or_topic}) failed: no online LAN \
+                                     wake-buddy available to execute it"
+                                ),
+                            )
+                            .await;
+                            continue;
+                        };
+
+                        let delivered = registry
+                            .push(
+                                &buddy_device_id,
+                                SignalingMessage::BuddyExecuteWebhook {
+                                    request_id,
+                                    target_device_id: target_device_id.clone(),
+                                    provider,
+                                    endpoint_url: endpoint_url.clone(),
+                                    bearer_token,
+                                    entity_or_topic: entity_or_topic.clone(),
+                                    power_cycle_if_needed,
+                                },
+                            )
+                            .await;
+
+                        if delivered {
+                            report(
+                                registry,
+                                &registered,
+                                request_id,
+                                &target_device_id,
+                                WakeStage::WebhookTriggered,
+                                format!(
+                                    "dispatched smart-plug webhook ({entity_or_topic}) to LAN \
+                                     wake-buddy {buddy_device_id}"
+                                ),
+                            )
+                            .await;
+                        } else {
+                            report(
+                                registry,
+                                &registered,
+                                request_id,
+                                &target_device_id,
+                                WakeStage::Failed,
+                                format!(
+                                    "failed to reach LAN wake-buddy {buddy_device_id} for \
+                                     smart-plug webhook ({entity_or_topic})"
+                                ),
+                            )
+                            .await;
+                        }
                     }
                 }
             }
@@ -1219,7 +1710,8 @@ async fn handle_message(
         | SignalingMessage::HeartbeatAck { .. }
         | SignalingMessage::PunchCoordinate { .. }
         | SignalingMessage::PeerOffline { .. }
-        | SignalingMessage::BuddyExecuteWol { .. } => Err(SignalingError::Protocol(
+        | SignalingMessage::BuddyExecuteWol { .. }
+        | SignalingMessage::BuddyExecuteWebhook { .. } => Err(SignalingError::Protocol(
             "message is server-originated only".to_string(),
         )),
     }
@@ -1276,28 +1768,153 @@ async fn notify_woken_host_online(device_id: &str, registry: &Arc<PeerRegistry>)
     }
 }
 
-/// Resolves `ddns_host:port` and blasts a 102-byte Magic Packet from the server itself
-/// (Strategy 2: WAN-direct WoL through a router port-forward + static ARP binding).
+/// Returns `true` only for globally routable unicast IP addresses accepted as WAN-direct WoL
+/// targets.
 ///
-/// Only the first address returned by DNS resolution is used; the server does not retry other
-/// A/AAAA records or resend the packet.
+/// Rejects loopback, private / unique-local, link-local, carrier-grade NAT (`100.64.0.0/10`),
+/// multicast, unspecified, broadcast/reserved, documentation, benchmarking and other
+/// special-purpose ranges. IPv4-mapped, IPv4-compatible, NAT64 well-known-prefix and 6to4 IPv6
+/// forms are unwrapped and checked against the IPv4 rules so they cannot smuggle an internal
+/// destination past the filter.
+pub fn is_public_unicast_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_public_ipv4(v4),
+        IpAddr::V6(v6) => is_public_ipv6(v6),
+    }
+}
+
+/// IPv4 portion of [`is_public_unicast_ip`].
+fn is_public_ipv4(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    // 0.0.0.0/8 ("this network"), 10/8 (private), 100.64/10 (CGNAT), 127/8 (loopback),
+    // 169.254/16 (link-local), 172.16/12 (private), 192.0.0/24 (IETF protocol assignments),
+    // 192.0.2/24 / 198.51.100/24 / 203.0.113/24 (documentation), 192.88.99/24 (6to4 relay),
+    // 192.168/16 (private), 198.18/15 (benchmarking), 224/4 (multicast), 240/4 (reserved,
+    // including 255.255.255.255 broadcast).
+    !(o[0] == 0
+        || o[0] == 10
+        || o[0] == 127
+        || (o[0] == 100 && (o[1] & 0xC0) == 64)
+        || (o[0] == 169 && o[1] == 254)
+        || (o[0] == 172 && (o[1] & 0xF0) == 16)
+        || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+        || (o[0] == 192 && o[1] == 0 && o[2] == 2)
+        || (o[0] == 192 && o[1] == 88 && o[2] == 99)
+        || (o[0] == 192 && o[1] == 168)
+        || (o[0] == 198 && (o[1] & 0xFE) == 18)
+        || (o[0] == 198 && o[1] == 51 && o[2] == 100)
+        || (o[0] == 203 && o[1] == 0 && o[2] == 113)
+        || o[0] >= 224)
+}
+
+/// IPv6 portion of [`is_public_unicast_ip`].
+fn is_public_ipv6(ip: Ipv6Addr) -> bool {
+    if ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() {
+        return false;
+    }
+    // IPv4-mapped (::ffff:0:0/96) and IPv4-compatible (::/96) addresses follow IPv4 rules.
+    if let Some(v4) = ip.to_ipv4() {
+        return is_public_ipv4(v4);
+    }
+    let s = ip.segments();
+    // IPv4-translatable prefix `::ffff:0:0:0/96` (groups 0,0,0,0,0xffff,0,...) is
+    // special-purpose and is rejected explicitly instead of relying on `to_ipv4()`, which only
+    // unwraps the IPv4-mapped `::ffff:0:0/96` prefix. Both are non-public: mapped addresses are
+    // checked against the IPv4 rules above, and the translatable range is refused outright.
+    if s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0xffff && s[5] == 0 {
+        return false;
+    }
+    // fc00::/7 unique local, fe80::/10 link-local, fec0::/10 deprecated site-local.
+    if (s[0] & 0xFE00) == 0xFC00 || (s[0] & 0xFFC0) == 0xFE80 || (s[0] & 0xFFC0) == 0xFEC0 {
+        return false;
+    }
+    // 2001::/32 Teredo, 2001:2::/48 benchmarking, 2001:10::/28 and 2001:20::/28 ORCHID,
+    // 2001:db8::/32 documentation, 3fff::/20 documentation, 100::/64 discard-only,
+    // 64:ff9b:1::/48 local-use NAT64.
+    if (s[0] == 0x2001
+        && (s[1] == 0
+            || (s[1] == 0x0002 && s[2] == 0)
+            || (s[1] & 0xFFF0) == 0x0010
+            || (s[1] & 0xFFF0) == 0x0020
+            || s[1] == 0x0db8))
+        || (s[0] & 0xFFF0) == 0x3FF0
+        || (s[0] == 0x0100 && s[1] == 0 && s[2] == 0 && s[3] == 0)
+        || (s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0x0001)
+    {
+        return false;
+    }
+    // 6to4 2002::/16 embeds an IPv4 address in segments 1..=2.
+    if s[0] == 0x2002 {
+        let v4 = Ipv4Addr::new((s[1] >> 8) as u8, s[1] as u8, (s[2] >> 8) as u8, s[2] as u8);
+        return is_public_ipv4(v4);
+    }
+    // Well-known NAT64 prefix 64:ff9b::/96 embeds an IPv4 address in the low 32 bits.
+    if s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0 {
+        let v4 = Ipv4Addr::new((s[6] >> 8) as u8, s[6] as u8, (s[7] >> 8) as u8, s[7] as u8);
+        return is_public_ipv4(v4);
+    }
+    true
+}
+
+/// Resolves `ddns_host:port`, validates every resolved address, and blasts a 102-byte Magic
+/// Packet from the server itself (Strategy 2: WAN-direct WoL through a router port-forward +
+/// static ARP binding).
+///
+/// Every address returned by DNS resolution is checked with [`is_public_unicast_ip`]. If the
+/// resolution is empty or contains even one non-public address (loopback, private, link-local,
+/// multicast, special-purpose, IPv4-translatable, etc.) the entire request is rejected before
+/// any UDP packet is sent, preventing the wake path from being abused as a UDP SSRF primitive
+/// and refusing hosts that mix public and private DNS records. When all addresses are public
+/// the Magic Packet is sent to each validated resolved `SocketAddr` in resolution order (no
+/// second DNS lookup), and the first validated address is returned.
 ///
 /// # Errors
 ///
 /// Returns [`SignalingError::Io`] if DNS resolution fails, [`SignalingError::Protocol`] if the
-/// host resolves to no addresses, and [`SignalingError::Net`] if sending the Magic Packet fails.
+/// host resolves to no addresses or to any non-public address, and [`SignalingError::Net`] if
+/// sending the Magic Packet fails.
 pub async fn resolve_and_blast_wol(
     ddns_host: &str,
     port: u16,
     target_mac: &[u8; 6],
 ) -> Result<SocketAddr, SignalingError> {
-    let target = format!("{ddns_host}:{port}");
-    let mut addrs = tokio::net::lookup_host(&target).await?;
-    let addr = addrs
-        .next()
-        .ok_or_else(|| SignalingError::Protocol(format!("{target} resolved to no addresses")))?;
-    send_wol_magic_packet(target_mac, addr).await?;
-    Ok(addr)
+    let resolved = match ddns_host.parse::<IpAddr>() {
+        // Literal IPv4/IPv6 (including "::1" without brackets) needs no DNS lookup.
+        Ok(ip) => vec![SocketAddr::new(ip, port)],
+        Err(_) => {
+            let target = format!("{ddns_host}:{port}");
+            let addrs = tokio::net::lookup_host(&target).await?;
+            addrs.collect::<Vec<_>>()
+        }
+    };
+    let targets = validate_public_wol_targets(&format!("{ddns_host}:{port}"), resolved)?;
+    let first = targets[0];
+    for addr in &targets {
+        send_wol_magic_packet(target_mac, *addr).await?;
+    }
+    Ok(first)
+}
+
+/// Validates every address resolved for a WAN-direct WoL target.
+///
+/// Rejects an empty resolution and any resolution containing at least one non-public address so
+/// a mixed public/private DNS answer cannot bypass [`is_public_unicast_ip`]. Returns all
+/// validated addresses in their original order when every entry is public unicast.
+fn validate_public_wol_targets(
+    target: &str,
+    addrs: Vec<SocketAddr>,
+) -> Result<Vec<SocketAddr>, SignalingError> {
+    if addrs.is_empty() {
+        return Err(SignalingError::Protocol(format!(
+            "{target} resolved to no addresses"
+        )));
+    }
+    if let Some(bad) = addrs.iter().find(|addr| !is_public_unicast_ip(addr.ip())) {
+        return Err(SignalingError::Protocol(format!(
+            "refusing WAN-direct WoL: {target} resolved to non-public address {bad}"
+        )));
+    }
+    Ok(addrs)
 }
 
 #[cfg(test)]
@@ -1343,5 +1960,343 @@ mod tests {
         assert!(!locked.verify_cluster_key(None));
         assert!(!locked.verify_cluster_key(Some("wrong")));
         assert!(locked.verify_cluster_key(Some("s3cret")));
+    }
+
+    fn test_peer(
+        device_id: &str,
+        public_key_x25519: [u8; 32],
+        conn_id: u64,
+    ) -> (RegisteredPeer, mpsc::Receiver<SignalingMessage>) {
+        let (tx, rx) = mpsc::channel(8);
+        (
+            RegisteredPeer {
+                conn_id,
+                device_id: device_id.to_string(),
+                device_name: format!("{device_id}-name"),
+                role: DeviceRole::WindowsHost,
+                public_key_x25519,
+                observed_addr: "127.0.0.1:40000".parse().expect("addr"),
+                nat_type: NatType::OpenInternet,
+                candidates: vec![],
+                host_mac_addrs: vec![],
+                last_heartbeat: Instant::now(),
+                last_heartbeat_unix_ms: unix_now_millis(),
+                tx,
+            },
+            rx,
+        )
+    }
+
+    #[test]
+    fn offline_record_pins_device_key_and_rejects_different_key() {
+        let registry = PeerRegistry::new(None);
+        let (peer, _rx) = test_peer("device-1", [1u8; 32], 10);
+        registry.try_register(peer).expect("register");
+        registry.unregister("device-1", 10);
+        assert!(!registry.is_online("device-1"));
+        let record = registry.offline_record("device-1").expect("offline record");
+        assert_eq!(record.public_key_x25519, [1u8; 32]);
+
+        // A different key cannot take over the offline device_id while the pin is retained.
+        let (imposter, _rx2) = test_peer("device-1", [2u8; 32], 11);
+        let reason = match registry.try_register(imposter) {
+            Ok(()) => panic!("different key must be rejected while offline"),
+            Err(reason) => reason,
+        };
+        assert_eq!(
+            reason,
+            "device_id already registered by another identity key"
+        );
+        assert!(!registry.is_online("device-1"));
+        assert_eq!(
+            registry
+                .offline_record("device-1")
+                .expect("record retained")
+                .public_key_x25519,
+            [1u8; 32]
+        );
+
+        // The same key may re-register and clears the offline record.
+        let (legit, _rx3) = test_peer("device-1", [1u8; 32], 12);
+        registry.try_register(legit).expect("same key reconnect");
+        assert!(registry.is_online("device-1"));
+        assert!(registry.offline_record("device-1").is_none());
+    }
+
+    #[test]
+    fn offline_table_enforces_capacity_and_ttl() {
+        let registry =
+            PeerRegistry::with_policy(None, Duration::from_secs(5), Duration::from_millis(40), 2);
+        for (idx, device_id) in ["d1", "d2"].into_iter().enumerate() {
+            let conn_id = idx as u64 + 1;
+            let (peer, _rx) = test_peer(device_id, [idx as u8 + 1; 32], conn_id);
+            registry.try_register(peer).expect("register");
+            registry.unregister(device_id, conn_id);
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        assert_eq!(registry.offline_record_count(), 2);
+        assert!(registry.offline_record("d1").is_some());
+        assert!(registry.offline_record("d2").is_some());
+
+        // At capacity, a new unknown device ID is rejected fail-closed instead of evicting an
+        // unexpired pin record.
+        let (d3, _rx3) = test_peer("d3", [3u8; 32], 3);
+        let reason = match registry.try_register(d3) {
+            Ok(()) => panic!("new device must be rejected while pin table is full"),
+            Err(reason) => reason,
+        };
+        assert_eq!(reason, "server device registry is at capacity");
+        assert!(!registry.is_online("d3"));
+        assert_eq!(registry.offline_record_count(), 2);
+        assert!(registry.offline_record("d1").is_some());
+        assert!(
+            registry.offline_record("d2").is_some(),
+            "unexpired pin must not be evicted at capacity"
+        );
+
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(registry.prune_expired_offline(), 2);
+        assert_eq!(registry.offline_record_count(), 0);
+        assert!(registry.offline_record("d2").is_none());
+
+        // Once expired, the pins are gone and a different key may register.
+        let (new_key, _rx) = test_peer("d2", [9u8; 32], 20);
+        registry
+            .try_register(new_key)
+            .expect("expired pin must not block a new key");
+    }
+
+    #[test]
+    fn capacity_full_rejects_churn_without_evicting_target_pin() {
+        let registry =
+            PeerRegistry::with_policy(None, Duration::from_secs(5), Duration::from_secs(60), 2);
+        // Victim pins its device ID, then disconnects.
+        let (target, _rx_target) = test_peer("target-pc", [1u8; 32], 1);
+        registry.try_register(target).expect("target registers");
+        registry.unregister("target-pc", 1);
+        // Attacker can fill only the remaining slot with a disposable ID...
+        let (disposable, _rx_d1) = test_peer("attacker-1", [2u8; 32], 2);
+        registry.try_register(disposable).expect("first disposable");
+        registry.unregister("attacker-1", 2);
+        // ...but cannot evict the victim's pin to free a slot for more churn.
+        let (disposable2, _rx_d2) = test_peer("attacker-2", [3u8; 32], 3);
+        assert_eq!(
+            registry.try_register(disposable2).unwrap_err(),
+            "server device registry is at capacity"
+        );
+        // Nor can a new key claim the victim's pinned ID.
+        let (imposter, _rx_bad) = test_peer("target-pc", [4u8; 32], 4);
+        assert_eq!(
+            registry.try_register(imposter).unwrap_err(),
+            "device_id already registered by another identity key"
+        );
+        let record = registry.offline_record("target-pc").expect("pin retained");
+        assert_eq!(record.public_key_x25519, [1u8; 32]);
+        assert!(!registry.is_online("target-pc"));
+        // The legitimate key can still reconnect at capacity.
+        let (legit, _rx_legit) = test_peer("target-pc", [1u8; 32], 5);
+        registry
+            .try_register(legit)
+            .expect("pinned device reconnect");
+        assert!(registry.is_online("target-pc"));
+        assert!(registry.offline_record("target-pc").is_none());
+    }
+
+    #[test]
+    fn capacity_full_still_allows_known_device_heartbeat() {
+        let registry =
+            PeerRegistry::with_policy(None, Duration::from_secs(5), Duration::from_secs(60), 1);
+        let (peer, _rx) = test_peer("known", [5u8; 32], 1);
+        registry.try_register(peer).expect("known registers");
+        let (stranger, _rx2) = test_peer("stranger", [6u8; 32], 2);
+        assert_eq!(
+            registry.try_register(stranger).unwrap_err(),
+            "server device registry is at capacity"
+        );
+        assert!(registry.update_heartbeat("known", NatType::OpenInternet, Vec::new()));
+        let (same, _rx3) = test_peer("known", [5u8; 32], 3);
+        registry
+            .try_register(same)
+            .expect("same-key re-register at capacity");
+        assert!(registry.is_online("known"));
+    }
+
+    #[test]
+    fn concurrent_unregister_and_imposter_register_cannot_take_over_device_id() {
+        use std::sync::{Arc, Barrier};
+
+        let registry = Arc::new(PeerRegistry::with_policy(
+            None,
+            Duration::from_secs(5),
+            Duration::from_secs(60),
+            8,
+        ));
+        for round in 0..100u64 {
+            let conn_id = 1000 + round;
+            let (legit, _rx) = test_peer("racetarget", [1u8; 32], conn_id);
+            registry.try_register(legit).expect("legit register");
+            let barrier = Arc::new(Barrier::new(3));
+            std::thread::scope(|scope| {
+                let unreg_registry = Arc::clone(&registry);
+                let reg_registry = Arc::clone(&registry);
+                let unreg_barrier = Arc::clone(&barrier);
+                let reg_barrier = Arc::clone(&barrier);
+                scope.spawn(move || {
+                    unreg_barrier.wait();
+                    unreg_registry.unregister("racetarget", conn_id);
+                });
+                scope.spawn(move || {
+                    reg_barrier.wait();
+                    let (imposter, _rx) = test_peer("racetarget", [2u8; 32], 5000 + round);
+                    let result = reg_registry.try_register(imposter);
+                    assert_eq!(
+                        result.unwrap_err(),
+                        "device_id already registered by another identity key",
+                        "different key must never register during unregister race"
+                    );
+                });
+                barrier.wait();
+            });
+            assert!(!registry.is_online("racetarget"));
+            assert_eq!(
+                registry
+                    .offline_record("racetarget")
+                    .expect("pin must survive atomic unregister")
+                    .public_key_x25519,
+                [1u8; 32],
+                "round {round}: offline pin must stay bound to the legitimate key"
+            );
+            let (imposter, _rx) = test_peer("racetarget", [2u8; 32], 7000 + round);
+            assert!(registry.try_register(imposter).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn prune_stale_closes_connection_signal_and_keeps_pin() {
+        let registry = PeerRegistry::new(None);
+        let (mut peer, _rx) = test_peer("stale-host", [7u8; 32], 33);
+        peer.last_heartbeat = Instant::now() - Duration::from_secs(10);
+        registry.try_register(peer).expect("register");
+        let (closer_tx, closer_rx) = oneshot::channel::<()>();
+        registry.attach_connection(33, closer_tx);
+
+        let demoted = registry.prune_stale(Duration::from_secs(1));
+        assert_eq!(demoted, vec!["stale-host".to_string()]);
+        assert!(!registry.is_online("stale-host"));
+        assert!(
+            closer_rx.await.is_ok(),
+            "prune_stale must signal the connection task to close its socket"
+        );
+        let record = registry
+            .offline_record("stale-host")
+            .expect("demoted peer moved offline");
+        assert_eq!(record.public_key_x25519, [7u8; 32]);
+
+        let (imposter, _rx2) = test_peer("stale-host", [8u8; 32], 34);
+        assert!(registry.try_register(imposter).is_err());
+    }
+
+    #[test]
+    fn wan_direct_wol_rejects_non_public_addresses() {
+        for ip in [
+            "127.0.0.1",
+            "10.0.0.1",
+            "172.16.0.1",
+            "172.31.255.255",
+            "192.168.1.10",
+            "169.254.169.254",
+            "100.64.0.1",
+            "0.0.0.0",
+            "224.0.0.1",
+            "239.255.255.250",
+            "255.255.255.255",
+            "192.0.2.1",
+            "198.51.100.1",
+            "203.0.113.1",
+            "198.18.0.1",
+        ] {
+            let parsed: IpAddr = ip.parse().expect("ipv4");
+            assert!(!is_public_unicast_ip(parsed), "{ip} must be rejected");
+        }
+        for ip in [
+            "::1",
+            "::",
+            "fe80::1",
+            "fc00::1",
+            "fd12:3456::1",
+            "ff02::1",
+            "2001:db8::1",
+            "::ffff:127.0.0.1",
+            "::ffff:192.168.0.1",
+            "::ffff:0:0:0",
+            "::ffff:0:0:1",
+            "::ffff:0:8.8.8.8",
+            "2002:7f00:1::",
+            "64:ff9b::a00:1",
+        ] {
+            let parsed: IpAddr = ip.parse().expect("ipv6");
+            assert!(!is_public_unicast_ip(parsed), "{ip} must be rejected");
+        }
+        for ip in [
+            "1.1.1.1",
+            "8.8.8.8",
+            "93.184.216.34",
+            "2606:4700:4700::1111",
+            "2001:4860:4860::8888",
+            "::ffff:8.8.8.8",
+        ] {
+            let parsed: IpAddr = ip.parse().expect("public");
+            assert!(is_public_unicast_ip(parsed), "{ip} must be accepted");
+        }
+    }
+
+    #[test]
+    fn wol_resolution_validation_rejects_mixed_public_and_private_answers() {
+        let public_a: SocketAddr = "1.1.1.1:9".parse().unwrap();
+        let public_b: SocketAddr = "8.8.8.8:9".parse().unwrap();
+        let private: SocketAddr = "192.168.1.10:9".parse().unwrap();
+        // Empty resolution is rejected.
+        assert!(matches!(
+            validate_public_wol_targets("empty.example:9", vec![]),
+            Err(SignalingError::Protocol(_))
+        ));
+        // All-public resolutions keep every address in order.
+        let validated = validate_public_wol_targets("public.example:9", vec![public_a, public_b])
+            .expect("all-public resolution");
+        assert_eq!(validated, vec![public_a, public_b]);
+        // One private record rejects the whole resolution, even with a public first address.
+        for order in [[public_a, private], [private, public_a]] {
+            let err = validate_public_wol_targets("mixed.example:9", order.to_vec())
+                .expect_err("mixed resolution must be rejected");
+            assert!(matches!(err, SignalingError::Protocol(_)));
+        }
+        // IPv4-translatable IPv6 addresses are rejected wherever they appear in the answer.
+        let translatable: SocketAddr = "[::ffff:0:0:1]:9".parse().unwrap();
+        assert!(matches!(
+            validate_public_wol_targets("v6.example:9", vec![public_a, translatable]),
+            Err(SignalingError::Protocol(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn resolve_and_blast_wol_rejects_non_public_targets() {
+        let mac = [0xAA; 6];
+        for host in [
+            "127.0.0.1",
+            "10.0.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "::1",
+            "localhost",
+        ] {
+            let result = resolve_and_blast_wol(host, 9, &mac).await;
+            assert!(result.is_err(), "{host} must be rejected before sending");
+            if host != "localhost" {
+                assert!(
+                    matches!(result, Err(SignalingError::Protocol(_))),
+                    "{host} must fail with a protocol rejection"
+                );
+            }
+        }
     }
 }

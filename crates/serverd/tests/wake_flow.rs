@@ -1,12 +1,15 @@
 //! Integration tests for the server half of the cold-boot wake contract.
 //!
 //! Every test starts `ServerDaemon` with `ServerConfig::loopback_ephemeral()` and connects minimal
-//! cleartext TCP signaling peers; WAN-direct tests add a loopback UDP listener. The suite covers
-//! `PeerOffline` responses (including registered wake buddies and missing last-seen metadata),
-//! LAN wake-buddy dispatch and progress forwarding, server-blasted WAN-direct Magic Packets,
-//! failure reports for an offline buddy and server-unsupported smart-plug webhooks, automatic
-//! `HostServiceOnline` completion when the woken host registers, and retention of offline last-seen
-//! metadata.
+//! cleartext TCP signaling peers; the WAN-direct SSRF test adds a loopback UDP listener. The suite
+//! covers `PeerOffline` responses (including registered wake buddies and missing last-seen
+//! metadata), LAN wake-buddy dispatch and progress forwarding, smart-plug webhook delegation to
+//! an online wake buddy (`BuddyExecuteWebhook` field fidelity and `WebhookTriggered` reports),
+//! failure when no wake buddy is online to execute a webhook, rejection of client-forged
+//! server-originated `BuddyExecuteWebhook` frames, rejection of WAN-direct WoL requests whose
+//! target resolves to loopback/private addresses, failure reports for an offline buddy, automatic
+//! `HostServiceOnline` completion when the woken host registers, and retention of offline
+//! last-seen metadata.
 //!
 //! The wake-buddy half of the same contract lives in
 //! `crates/wake-buddy/tests/buddy_wol.rs` (which links a real `WakeBuddy` against a mock
@@ -14,7 +17,7 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use prismadesk_net::{build_wol_magic_packet, read_signaling_frame, write_signaling_frame};
+use prismadesk_net::{read_signaling_frame, write_signaling_frame};
 use prismadesk_proto::{
     DeviceRole, NatType, SignalingMessage, WakeMethod, WakeStage, WebhookProvider,
 };
@@ -111,7 +114,9 @@ async fn offline_host_reports_peer_offline_and_lists_online_wake_buddies() {
         .expect("start serverd");
 
     let mut buddy = TestPeer::connect(daemon.signaling_addr()).await;
-    buddy.register("openwrt-buddy", DeviceRole::LanWakeBuddy).await;
+    buddy
+        .register("openwrt-buddy", DeviceRole::LanWakeBuddy)
+        .await;
     let mut client = TestPeer::connect(daemon.signaling_addr()).await;
     client
         .register("client", DeviceRole::ControllerClient)
@@ -135,7 +140,10 @@ async fn offline_host_reports_peer_offline_and_lists_online_wake_buddies() {
             registered_wake_buddies,
         } => {
             assert_eq!(target_device_id, "powered-off-host");
-            assert!(last_seen_unix_secs.is_none(), "never-seen host has no timestamp");
+            assert!(
+                last_seen_unix_secs.is_none(),
+                "never-seen host has no timestamp"
+            );
             assert_eq!(registered_wake_buddies, vec!["openwrt-buddy".to_string()]);
         }
         other => panic!("expected PeerOffline, got {other:?}"),
@@ -157,7 +165,9 @@ async fn wake_request_dispatches_to_buddy_and_host_online_completes_it() {
         .expect("start serverd");
 
     let mut buddy = TestPeer::connect(daemon.signaling_addr()).await;
-    buddy.register("openwrt-buddy", DeviceRole::LanWakeBuddy).await;
+    buddy
+        .register("openwrt-buddy", DeviceRole::LanWakeBuddy)
+        .await;
     let mut client = TestPeer::connect(daemon.signaling_addr()).await;
     client
         .register("client", DeviceRole::ControllerClient)
@@ -238,7 +248,8 @@ async fn wake_request_dispatches_to_buddy_and_host_online_completes_it() {
 
     // 4. When the woken Windows Host registers, `HostServiceOnline` is emitted automatically.
     let mut host = TestPeer::connect(daemon.signaling_addr()).await;
-    host.register("host-rtx5070ti", DeviceRole::WindowsHost).await;
+    host.register("host-rtx5070ti", DeviceRole::WindowsHost)
+        .await;
 
     match client.recv().await {
         SignalingMessage::WakeProgressReport {
@@ -258,19 +269,22 @@ async fn wake_request_dispatches_to_buddy_and_host_online_completes_it() {
     daemon.shutdown().await;
 }
 
-/// Verifies that a `WakeMethod::WanDirectWol` request makes the server send a 102-byte Magic
-/// Packet directly to the supplied DDNS host and port and report `MagicPacketSent`.
+/// Verifies that `WakeMethod::WanDirectWol` rejects loopback and private target addresses
+/// before sending any UDP packet, so the wake path cannot be abused as a UDP SSRF primitive.
 ///
-/// A local UDP listener stands in for a port-forwarded router endpoint. A failure means WAN-direct
-/// wake does not reach the target or reports the wrong progress detail.
+/// A local UDP listener on loopback stands in for an internal service: the request must report
+/// `WakeStage::Failed` for every non-public target and the listener must never receive a Magic
+/// Packet. A failure means WAN-direct wake can still be pointed at loopback/private hosts.
 #[tokio::test]
-async fn wan_direct_wol_is_blasted_by_the_server_itself() {
+async fn wan_direct_wol_rejects_non_public_targets_without_sending() {
     let daemon = ServerDaemon::start(ServerConfig::loopback_ephemeral())
         .await
         .expect("start serverd");
 
-    // Local UDP listener standing in for the router's port-forwarded WoL endpoint.
-    let wol_listener = UdpSocket::bind("127.0.0.1:0").await.expect("bind wol listener");
+    // Local UDP listener standing in for an internal service that must not be reachable.
+    let wol_listener = UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("bind wol listener");
     let wol_port = wol_listener.local_addr().expect("addr").port();
 
     let mut client = TestPeer::connect(daemon.signaling_addr()).await;
@@ -278,46 +292,66 @@ async fn wan_direct_wol_is_blasted_by_the_server_itself() {
         .register("client", DeviceRole::ControllerClient)
         .await;
 
+    let targets = [
+        ("127.0.0.1", wol_port),
+        ("10.0.0.1", wol_port),
+        ("192.168.1.1", wol_port),
+        ("169.254.169.254", wol_port),
+    ];
     client
         .send(&SignalingMessage::WakeHostRequest {
             requester_id: "client".to_string(),
             target_device_id: "host".to_string(),
-            methods: vec![WakeMethod::WanDirectWol {
-                ddns_host: "127.0.0.1".to_string(),
-                port: wol_port,
-                target_mac: HOST_MAC,
-            }],
+            methods: targets
+                .iter()
+                .map(|(host, port)| WakeMethod::WanDirectWol {
+                    ddns_host: (*host).to_string(),
+                    port: *port,
+                    target_mac: HOST_MAC,
+                })
+                .collect(),
         })
         .await;
 
-    let mut buf = vec![0u8; 2048];
-    let (len, _src) = tokio::time::timeout(IO_TIMEOUT, wol_listener.recv_from(&mut buf))
-        .await
-        .expect("magic packet within timeout")
-        .expect("recv");
-    assert_eq!(len, 102, "Wake-on-LAN Magic Packet must be exactly 102 bytes");
-    assert_eq!(&buf[..len], &build_wol_magic_packet(&HOST_MAC)[..]);
-
-    match client.recv().await {
-        SignalingMessage::WakeProgressReport { stage, detail, .. } => {
-            assert_eq!(stage, WakeStage::MagicPacketSent);
-            assert!(detail.contains("WAN-direct"), "detail: {detail}");
+    for (host, _) in targets {
+        match client.recv().await {
+            SignalingMessage::WakeProgressReport { stage, detail, .. } => {
+                assert_eq!(
+                    stage,
+                    WakeStage::Failed,
+                    "WAN-direct WoL to non-public {host} must fail: {detail}"
+                );
+                assert!(detail.contains("WAN-direct"), "detail: {detail}");
+                assert!(
+                    detail.contains("non-public"),
+                    "failure must name the SSRF rejection: {detail}"
+                );
+            }
+            other => panic!("expected WakeProgressReport, got {other:?}"),
         }
-        other => panic!("expected WakeProgressReport, got {other:?}"),
     }
+
+    let mut buf = vec![0u8; 2048];
+    let received =
+        tokio::time::timeout(Duration::from_millis(400), wol_listener.recv_from(&mut buf)).await;
+    assert!(
+        received.is_err(),
+        "no Magic Packet may reach a loopback/private target"
+    );
 
     daemon.shutdown().await;
 }
 
-/// Verifies that an offline wake buddy and a server-unsupported smart-plug webhook method both
-/// produce terminal `WakeStage::Failed` reports for the requester instead of stalling it.
+/// Verifies that an offline wake buddy named in the request and a smart-plug webhook with no
+/// online LAN wake-buddy both produce terminal `WakeStage::Failed` reports for the requester
+/// instead of stalling it.
 ///
-/// `serverd` deliberately owns no HTTP client, so `SmartPlugWebhook` fails with a detail naming
-/// the entity or topic. The test collects two failure reports and checks that one names the
-/// missing buddy and the other names the smart-plug entity. A failure means wake methods that
-/// cannot run leave the client waiting or report the wrong cause.
+/// `serverd` deliberately owns no HTTP client, so a `SmartPlugWebhook` can only be delegated to an
+/// online `LanWakeBuddy`; with no buddy registered it fails with a detail naming the webhook
+/// entity and the missing online buddy. A failure means wake methods that cannot run leave the
+/// client waiting or report the wrong cause.
 #[tokio::test]
-async fn offline_buddy_and_smart_plug_report_failures_without_stalling() {
+async fn offline_buddy_and_smart_plug_without_online_buddy_report_failures_without_stalling() {
     let daemon = ServerDaemon::start(ServerConfig::loopback_ephemeral())
         .await
         .expect("start serverd");
@@ -362,6 +396,167 @@ async fn offline_buddy_and_smart_plug_report_failures_without_stalling() {
     }
     assert!(stages[0].contains("missing-buddy"), "{}", stages[0]);
     assert!(stages[1].contains("switch.pc"), "{}", stages[1]);
+    assert!(
+        stages[1].contains("no online LAN wake-buddy"),
+        "webhook failure must explain the missing buddy: {}",
+        stages[1]
+    );
+
+    daemon.shutdown().await;
+}
+
+/// Verifies that `WakeMethod::SmartPlugWebhook` is delegated to an online `LanWakeBuddy` as a
+/// `BuddyExecuteWebhook` carrying every field verbatim (including the bearer token), and that the
+/// requester receives a `WakeStage::WebhookTriggered` report naming the entity and the selected
+/// buddy. It also checks that the buddy's own progress report for the same request is forwarded
+/// back to the requester.
+///
+/// A failure means remote smart-plug delegation or the dispatch-side progress report regressed.
+#[tokio::test]
+async fn smart_plug_webhook_dispatches_to_online_buddy_and_reports_webhook_triggered() {
+    let daemon = ServerDaemon::start(ServerConfig::loopback_ephemeral())
+        .await
+        .expect("start serverd");
+
+    let mut buddy = TestPeer::connect(daemon.signaling_addr()).await;
+    buddy
+        .register("openwrt-buddy", DeviceRole::LanWakeBuddy)
+        .await;
+    let mut client = TestPeer::connect(daemon.signaling_addr()).await;
+    client
+        .register("client", DeviceRole::ControllerClient)
+        .await;
+
+    client
+        .send(&SignalingMessage::WakeHostRequest {
+            requester_id: "client".to_string(),
+            target_device_id: "host-rtx5070ti".to_string(),
+            methods: vec![WakeMethod::SmartPlugWebhook {
+                provider: WebhookProvider::HomeAssistantRest,
+                endpoint_url: "http://ha.local:8123".to_string(),
+                bearer_token: Some("ha-secret-token".to_string()),
+                entity_or_topic: "switch.pc".to_string(),
+                power_cycle_if_needed: true,
+            }],
+        })
+        .await;
+
+    // 1. The online LAN buddy receives the exact webhook delegation command.
+    let request_id = match buddy.recv().await {
+        SignalingMessage::BuddyExecuteWebhook {
+            request_id,
+            target_device_id,
+            provider,
+            endpoint_url,
+            bearer_token,
+            entity_or_topic,
+            power_cycle_if_needed,
+        } => {
+            assert_eq!(target_device_id, "host-rtx5070ti");
+            assert_eq!(provider, WebhookProvider::HomeAssistantRest);
+            assert_eq!(endpoint_url, "http://ha.local:8123");
+            assert_eq!(bearer_token.as_deref(), Some("ha-secret-token"));
+            assert_eq!(entity_or_topic, "switch.pc");
+            assert!(power_cycle_if_needed);
+            request_id
+        }
+        other => panic!("expected BuddyExecuteWebhook, got {other:?}"),
+    };
+
+    // 2. The requester is told the webhook was handed to the buddy, naming entity and buddy id.
+    match client.recv().await {
+        SignalingMessage::WakeProgressReport {
+            request_id: report_id,
+            target_device_id,
+            stage,
+            detail,
+        } => {
+            assert_eq!(report_id, request_id);
+            assert_eq!(target_device_id, "host-rtx5070ti");
+            assert_eq!(stage, WakeStage::WebhookTriggered);
+            assert!(detail.contains("switch.pc"), "detail: {detail}");
+            assert!(detail.contains("openwrt-buddy"), "detail: {detail}");
+        }
+        other => panic!("expected WakeProgressReport, got {other:?}"),
+    }
+
+    assert_eq!(daemon.registry().pending_wake_count(), 1);
+
+    // 3. The buddy's own execution report for the same request is forwarded to the requester.
+    buddy
+        .send(&SignalingMessage::WakeProgressReport {
+            request_id,
+            target_device_id: "host-rtx5070ti".to_string(),
+            stage: WakeStage::WebhookTriggered,
+            detail: "smart-plug webhook triggered via 1 HTTP call".to_string(),
+        })
+        .await;
+    match client.recv().await {
+        SignalingMessage::WakeProgressReport {
+            request_id: report_id,
+            stage,
+            detail,
+            ..
+        } => {
+            assert_eq!(report_id, request_id);
+            assert_eq!(stage, WakeStage::WebhookTriggered);
+            assert_eq!(detail, "smart-plug webhook triggered via 1 HTTP call");
+        }
+        other => panic!("expected forwarded WakeProgressReport, got {other:?}"),
+    }
+
+    daemon.shutdown().await;
+}
+
+/// Verifies that a client cannot forge a server-originated `BuddyExecuteWebhook` frame: the
+/// server rejects the protocol violation, closes the connection without replying, and unregisters
+/// the offending peer.
+///
+/// A failure means a controller could push webhook credentials or trigger LAN webhooks directly
+/// through the signaling server or keep a rejected connection open.
+#[tokio::test]
+async fn client_forged_buddy_execute_webhook_is_rejected() {
+    let daemon = ServerDaemon::start(ServerConfig::loopback_ephemeral())
+        .await
+        .expect("start serverd");
+
+    let mut client = TestPeer::connect(daemon.signaling_addr()).await;
+    client
+        .register("client", DeviceRole::ControllerClient)
+        .await;
+
+    client
+        .send(&SignalingMessage::BuddyExecuteWebhook {
+            request_id: 0xDEAD,
+            target_device_id: "host".to_string(),
+            provider: WebhookProvider::GenericJsonPost,
+            endpoint_url: "http://127.0.0.1:9/plug".to_string(),
+            bearer_token: Some("forged-token".to_string()),
+            entity_or_topic: "plug-1".to_string(),
+            power_cycle_if_needed: false,
+        })
+        .await;
+
+    // The server closes the connection without replying to a server-originated-only frame.
+    let reply = tokio::time::timeout(
+        Duration::from_secs(2),
+        read_signaling_frame(&mut client.reader),
+    )
+    .await
+    .expect("server must close the connection promptly");
+    assert!(
+        reply.is_err(),
+        "forged BuddyExecuteWebhook must be rejected without a reply"
+    );
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while daemon.registry().is_online("client") {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "rejected client must be unregistered"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 
     daemon.shutdown().await;
 }
@@ -385,7 +580,10 @@ async fn last_seen_metadata_is_retained_for_disconnected_hosts() {
     // Wait for the server to observe the EOF.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while daemon.registry().is_online("host") {
-        assert!(tokio::time::Instant::now() < deadline, "host must be unregistered");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "host must be unregistered"
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 

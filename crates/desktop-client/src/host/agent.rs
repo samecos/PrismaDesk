@@ -292,6 +292,23 @@ async fn cluster_loop(
     status.lock().registered = false;
 }
 
+/// Collects the MAC addresses advertised in signaling `Register` so controllers can send
+/// Wake-on-LAN magic packets to this host later.
+///
+/// Windows forwards the standalone host's adapter enumeration (`prismadesk-host` is linked on
+/// Windows targets only); other platforms report no MAC addresses. Failures degrade to an empty
+/// list.
+fn register_mac_addresses() -> Vec<[u8; 6]> {
+    #[cfg(windows)]
+    {
+        prismadesk_host::local_mac_addresses()
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
 /// Runs one signaling connection lifetime and returns when `stop` is set or the connection
 /// fails.
 ///
@@ -341,7 +358,7 @@ async fn cluster_once(
             public_key_x25519: identity.public_bytes(),
             nat_type: nat,
             candidates: candidates.clone(),
-            host_mac_addrs: Vec::new(),
+            host_mac_addrs: register_mac_addresses(),
         },
         sig_key,
     )
@@ -501,6 +518,9 @@ fn spawn_cluster_session(
 ///
 /// - Forward-secret handshakes (`ChannelKind::Handshake`, unencrypted) are answered with a
 ///   `HostHello` datagram; the cached reply is re-sent if the same `ClientHello` arrives again.
+///   The handshake is password-independent and `HostHello` carries no password-derived output;
+///   the spawned session verifies the password afterwards via `ControlMessage::Authenticate`
+///   inside the encrypted channel.
 /// - Legacy PSK sessions start on an encrypted `Control` datagram whose `session_id` is unknown;
 ///   the key is derived from the host password and that session id via [`direct_lan_psk`].
 /// - Datagrams for known sessions are forwarded to the session task through the session's
@@ -569,12 +589,12 @@ async fn direct_loop(
                     if sessions.len() >= MAX_DIRECT_SESSIONS {
                         continue;
                     }
+                    // Password-independent handshake: `HostHello` carries no password-derived
+                    // output, so an anonymous ClientHello cannot be used as an offline password
+                    // oracle. The spawned session authenticates the peer via
+                    // `ControlMessage::Authenticate` inside the encrypted channel.
                     if let Ok((cipher, session_id, host_hello)) =
-                        respond_host_ephemeral_handshake_datagram(
-                            &buf[..n],
-                            &identity,
-                            settings.password.as_deref().filter(|pw| !pw.is_empty()),
-                        )
+                        respond_host_ephemeral_handshake_datagram(&buf[..n], &identity)
                     {
                         let _ = socket.send_to(&host_hello, src).await;
                         let cipher = Arc::new(cipher);
@@ -783,5 +803,20 @@ mod tests {
         assert_eq!(st.direct_port, 0);
         assert!(agent.tasks.lock().is_empty());
         agent.stop();
+    }
+
+    #[test]
+    fn register_mac_addresses_returns_only_unicast_non_placeholder_macs() {
+        // Never asserts specific NICs: the list may legitimately be empty (for example on a
+        // machine without physical adapters or on non-Windows targets).
+        for mac in register_mac_addresses() {
+            assert_ne!(mac, [0u8; 6], "placeholder MACs must be filtered out");
+            assert_ne!(mac, [0xFFu8; 6], "broadcast MACs must be filtered out");
+            assert_eq!(
+                mac[0] & 0x01,
+                0,
+                "multicast/group MACs must be filtered out"
+            );
+        }
     }
 }

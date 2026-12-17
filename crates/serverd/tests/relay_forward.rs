@@ -105,7 +105,10 @@ async fn udp_relay_binds_two_peers_and_acks_peer_bound_state() {
         .expect("send bind b");
     match expect_bind_ack(&peer_b, session_id).await {
         RelayControlPacket::BindAck { peer_bound, .. } => {
-            assert!(peer_bound, "second peer must be told its counterpart is bound");
+            assert!(
+                peer_bound,
+                "second peer must be told its counterpart is bound"
+            );
         }
         other => panic!("expected BindAck, got {other:?}"),
     }
@@ -167,7 +170,8 @@ async fn udp_relay_rejects_invalid_token_and_unknown_session() {
         .expect("send");
 
     let mut buf = vec![0u8; 1500];
-    let silent = tokio::time::timeout(Duration::from_millis(400), attacker.recv_from(&mut buf)).await;
+    let silent =
+        tokio::time::timeout(Duration::from_millis(400), attacker.recv_from(&mut buf)).await;
     assert!(silent.is_err(), "invalid token must never be acknowledged");
 
     // Unknown session id is dropped as well.
@@ -178,8 +182,12 @@ async fn udp_relay_rejects_invalid_token_and_unknown_session() {
         )
         .await
         .expect("send");
-    let silent = tokio::time::timeout(Duration::from_millis(400), attacker.recv_from(&mut buf)).await;
-    assert!(silent.is_err(), "unknown session must never be acknowledged");
+    let silent =
+        tokio::time::timeout(Duration::from_millis(400), attacker.recv_from(&mut buf)).await;
+    assert!(
+        silent.is_err(),
+        "unknown session must never be acknowledged"
+    );
 
     // Packets from an unbound source are never forwarded.
     let bystander = UdpSocket::bind("127.0.0.1:0").await.expect("bind");
@@ -450,4 +458,274 @@ async fn tcp_fallback_relay_bridges_with_udp_peer() {
     );
 
     daemon.shutdown().await;
+}
+
+/// Verifies that a UDP peer whose NAT mapping drifts can re-bind the same logical device_id
+/// from its new source without consuming a second slot, and that forwarding from the counterpart
+/// follows the newest address while the stale source is no longer accepted.
+///
+/// A failure means NAT port drift can lock the session with SessionFull, keep black-holing
+/// traffic to the old port, or let a stale source keep injecting datagrams.
+#[tokio::test]
+async fn udp_nat_port_drift_same_device_updates_forwarding_target() {
+    let daemon = ServerDaemon::start(ServerConfig::loopback_ephemeral())
+        .await
+        .expect("start serverd");
+    let session_id = 0x2233_4455_6677_8899;
+    let ticket = daemon.relay().allocate(session_id);
+
+    let peer_a_old = UdpSocket::bind("127.0.0.1:0").await.expect("bind a old");
+    let peer_a_new = UdpSocket::bind("127.0.0.1:0").await.expect("bind a new");
+    let peer_b = UdpSocket::bind("127.0.0.1:0").await.expect("bind b");
+
+    peer_a_old
+        .send_to(
+            &encode_bind_session(session_id, "controller-x", ticket.auth_token),
+            ticket.relay_udp_addr,
+        )
+        .await
+        .expect("send bind a old");
+    match expect_bind_ack(&peer_a_old, session_id).await {
+        RelayControlPacket::BindAck { peer_bound, .. } => assert!(!peer_bound),
+        other => panic!("expected BindAck, got {other:?}"),
+    }
+
+    peer_b
+        .send_to(
+            &encode_bind_session(session_id, "host-y", ticket.auth_token),
+            ticket.relay_udp_addr,
+        )
+        .await
+        .expect("send bind b");
+    match expect_bind_ack(&peer_b, session_id).await {
+        RelayControlPacket::BindAck { peer_bound, .. } => assert!(peer_bound),
+        other => panic!("expected BindAck, got {other:?}"),
+    }
+
+    // The same device_id re-binds from a new NAT-mapped port: still one slot, still paired.
+    peer_a_new
+        .send_to(
+            &encode_bind_session(session_id, "controller-x", ticket.auth_token),
+            ticket.relay_udp_addr,
+        )
+        .await
+        .expect("send bind a new");
+    match expect_bind_ack(&peer_a_new, session_id).await {
+        RelayControlPacket::BindAck { peer_bound, .. } => {
+            assert!(peer_bound, "counterpart must still be paired after drift");
+        }
+        other => panic!("expected BindAck, got {other:?}"),
+    }
+    let session = daemon.relay().session(session_id).expect("session");
+    assert!(session.is_fully_bound());
+
+    // Counterpart -> drifted peer must arrive at the newest address only.
+    let from_b = fake_session_datagram(session_id, 21, b"to-new-address");
+    peer_b
+        .send_to(&from_b, ticket.relay_udp_addr)
+        .await
+        .expect("send b");
+    let mut buf = vec![0u8; 1500];
+    let (len, _) = tokio::time::timeout(IO_TIMEOUT, peer_a_new.recv_from(&mut buf))
+        .await
+        .expect("forward to new address within timeout")
+        .expect("recv new");
+    assert_eq!(&buf[..len], &from_b[..]);
+
+    let stale =
+        tokio::time::timeout(Duration::from_millis(300), peer_a_old.recv_from(&mut buf)).await;
+    assert!(stale.is_err(), "old NAT address must not receive forwards");
+
+    // Drifted peer -> counterpart works, and its old source can no longer inject traffic.
+    let from_a = fake_session_datagram(session_id, 22, b"from-new-address");
+    peer_a_new
+        .send_to(&from_a, ticket.relay_udp_addr)
+        .await
+        .expect("send a new");
+    let (len, _) = tokio::time::timeout(IO_TIMEOUT, peer_b.recv_from(&mut buf))
+        .await
+        .expect("forward to counterpart within timeout")
+        .expect("recv b");
+    assert_eq!(&buf[..len], &from_a[..]);
+
+    peer_a_old
+        .send_to(
+            &fake_session_datagram(session_id, 23, b"stale-source"),
+            ticket.relay_udp_addr,
+        )
+        .await
+        .expect("send stale");
+    let stale = tokio::time::timeout(Duration::from_millis(300), peer_b.recv_from(&mut buf)).await;
+    assert!(stale.is_err(), "stale source must not be forwarded");
+
+    daemon.shutdown().await;
+}
+
+/// Verifies that one logical device_id using both UDP and the TCP-443 fallback shares a single
+/// relay slot: the TCP bind is acknowledged instead of rejected as SessionFull, traffic follows
+/// the latest transport, and a stale TCP close cannot clear a newer UDP binding.
+///
+/// A failure means a client racing UDP with TCP fallback can fill both slots, loop traffic back
+/// to itself, or lose its binding when the old transport closes.
+#[tokio::test]
+async fn same_device_udp_and_tcp_fallback_share_one_relay_slot() {
+    let daemon = ServerDaemon::start(ServerConfig::loopback_ephemeral())
+        .await
+        .expect("start serverd");
+    let relay_tcp = daemon.relay_tcp_addr().expect("TCP fallback enabled");
+    let session_id = 0x3344_5566_7788_99AA;
+    let ticket = daemon.relay().allocate(session_id);
+
+    let udp_a = UdpSocket::bind("127.0.0.1:0").await.expect("bind a");
+    let udp_a_next = UdpSocket::bind("127.0.0.1:0").await.expect("bind a next");
+    let udp_b = UdpSocket::bind("127.0.0.1:0").await.expect("bind b");
+
+    udp_a
+        .send_to(
+            &encode_bind_session(session_id, "client-z", ticket.auth_token),
+            ticket.relay_udp_addr,
+        )
+        .await
+        .expect("send bind a");
+    let _ = expect_bind_ack(&udp_a, session_id).await;
+
+    udp_b
+        .send_to(
+            &encode_bind_session(session_id, "host-z", ticket.auth_token),
+            ticket.relay_udp_addr,
+        )
+        .await
+        .expect("send bind b");
+    match expect_bind_ack(&udp_b, session_id).await {
+        RelayControlPacket::BindAck { peer_bound, .. } => assert!(peer_bound),
+        other => panic!("expected BindAck, got {other:?}"),
+    }
+
+    // Same logical client races a TCP-443 fallback bind while its UDP bind is still present.
+    let mut tcp_a = TcpStream::connect(relay_tcp).await.expect("connect tcp");
+    tcp_a.set_nodelay(true).expect("nodelay");
+    let bind = encode_bind_session(session_id, "client-z", ticket.auth_token);
+    tcp_a
+        .write_all(&(bind.len() as u16).to_be_bytes())
+        .await
+        .expect("write len");
+    tcp_a.write_all(&bind).await.expect("write bind");
+
+    let ack_len = tokio::time::timeout(IO_TIMEOUT, tcp_a.read_u16())
+        .await
+        .expect("tcp ack len")
+        .expect("read ack len") as usize;
+    let mut ack = vec![0u8; ack_len];
+    tcp_a.read_exact(&mut ack).await.expect("read ack body");
+    match decode_bincode::<RelayControlPacket>(&ack[WireHeader::LEN..]).expect("decode ack") {
+        RelayControlPacket::BindAck { peer_bound, .. } => {
+            assert!(
+                peer_bound,
+                "TCP fallback bind for the same device must pair with the other device, not SessionFull"
+            );
+        }
+        other => panic!("expected BindAck, got {other:?}"),
+    }
+    let session = daemon.relay().session(session_id).expect("session");
+    assert!(session.is_fully_bound());
+
+    // UDP counterpart -> TCP fallback now that the same device's latest transport is TCP.
+    let from_b = fake_session_datagram(session_id, 31, b"udp-to-tcp-same-device");
+    udp_b
+        .send_to(&from_b, ticket.relay_udp_addr)
+        .await
+        .expect("send b");
+    let len = tokio::time::timeout(IO_TIMEOUT, tcp_a.read_u16())
+        .await
+        .expect("bridged len")
+        .expect("read len") as usize;
+    let mut bridged = vec![0u8; len];
+    tcp_a.read_exact(&mut bridged).await.expect("read body");
+    assert_eq!(bridged, from_b);
+
+    // TCP fallback -> UDP counterpart.
+    let from_tcp = fake_session_datagram(session_id, 32, b"tcp-to-udp-same-device");
+    tcp_a
+        .write_all(&(from_tcp.len() as u16).to_be_bytes())
+        .await
+        .expect("write len");
+    tcp_a.write_all(&from_tcp).await.expect("write body");
+    let mut buf = vec![0u8; 1500];
+    let (len, _) = tokio::time::timeout(IO_TIMEOUT, udp_b.recv_from(&mut buf))
+        .await
+        .expect("bridged udp")
+        .expect("recv");
+    assert_eq!(&buf[..len], &from_tcp[..]);
+
+    // Switching the same device back to a fresh UDP port updates the slot in place again.
+    udp_a_next
+        .send_to(
+            &encode_bind_session(session_id, "client-z", ticket.auth_token),
+            ticket.relay_udp_addr,
+        )
+        .await
+        .expect("send bind a udp again");
+    match expect_bind_ack(&udp_a_next, session_id).await {
+        RelayControlPacket::BindAck { peer_bound, .. } => assert!(peer_bound),
+        other => panic!("expected BindAck, got {other:?}"),
+    }
+    assert!(session.is_fully_bound());
+
+    let to_latest = fake_session_datagram(session_id, 33, b"after-udp-switch");
+    udp_b
+        .send_to(&to_latest, ticket.relay_udp_addr)
+        .await
+        .expect("send b after switch");
+    let (len, _) = tokio::time::timeout(IO_TIMEOUT, udp_a_next.recv_from(&mut buf))
+        .await
+        .expect("forward to latest udp")
+        .expect("recv latest");
+    assert_eq!(&buf[..len], &to_latest[..]);
+
+    // Closing the old TCP fallback must not unbind the newer UDP binding for the same device.
+    drop(tcp_a);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(session.is_fully_bound());
+
+    let after_close = fake_session_datagram(session_id, 34, b"after-tcp-close");
+    udp_b
+        .send_to(&after_close, ticket.relay_udp_addr)
+        .await
+        .expect("send b after close");
+    let (len, _) = tokio::time::timeout(IO_TIMEOUT, udp_a_next.recv_from(&mut buf))
+        .await
+        .expect("forward after stale tcp close")
+        .expect("recv after close");
+    assert_eq!(&buf[..len], &after_close[..]);
+
+    daemon.shutdown().await;
+}
+
+/// Verifies that a TCP fallback connection still waiting for its first frame is closed promptly
+/// when the daemon shuts down, instead of keeping the connection task and socket alive for the
+/// full first-frame timeout.
+#[tokio::test]
+async fn tcp_relay_idle_connection_closes_on_shutdown() {
+    let daemon = ServerDaemon::start(ServerConfig::loopback_ephemeral())
+        .await
+        .expect("start serverd");
+    let relay_tcp = daemon.relay_tcp_addr().expect("TCP fallback enabled");
+    let mut idle = TcpStream::connect(relay_tcp)
+        .await
+        .expect("connect idle tcp");
+    // Let the accept loop hand the socket to handle_tcp_connection, then stay silent so it is
+    // blocked in the first-frame read select.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    daemon.shutdown().await;
+
+    let mut buf = [0u8; 16];
+    let read = tokio::time::timeout(Duration::from_secs(2), idle.read(&mut buf))
+        .await
+        .expect("server must close idle TCP relay connection promptly on shutdown");
+    match read {
+        Ok(0) => {}
+        Ok(n) => panic!("expected EOF on shutdown, got {n} bytes"),
+        Err(err) => panic!("expected clean EOF on shutdown, got {err}"),
+    }
 }

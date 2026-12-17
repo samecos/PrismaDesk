@@ -7,8 +7,8 @@
 //! handshake and no signaling server), or [`ClientSession::from_established_transport`] when
 //! the caller already owns a connected transport. All three funnel into `finalize_session`,
 //! which sends `Authenticate` and the client codec capabilities, then spawns three background
-//! tasks: an outbound command writer, an inbound demux loop, and a timer task for NACK/RFI
-//! polling, RTT pings, and HUD statistics.
+//! tasks (an outbound command writer, an inbound demux loop, and a timer task for NACK/RFI
+//! polling, RTT pings, and HUD statistics) plus a lightweight idle-timeout watchdog.
 //!
 //! # Connection state machine
 //!
@@ -18,6 +18,15 @@
 //! `Authenticating` immediately and then follow the same `AuthResult` transition. `disconnect`
 //! sets `Disconnected`. An authentication rejection marks the session `Failed` but does not
 //! tear down the transport or the background tasks.
+//!
+//! Once authentication succeeds, the session arms an inbound idle watchdog (default
+//! [`DEFAULT_IDLE_TIMEOUT`], configurable with `set_idle_timeout` and floored at
+//! [`MIN_IDLE_TIMEOUT`]). Every successfully decoded `InboundMediaEvent` counts as liveness,
+//! including media, control messages (the host answers the controller 1 s `Ping` with `Pong`),
+//! and path promotions. If the host stays silent past the timeout, the watchdog declares the
+//! connection lost exactly once: it marks the session `Failed`, emits a single
+//! `ConnectionStateChanged` plus a final `StatsUpdated`, stops the background tasks, drops the
+//! transport (clearing unacknowledged reliable-control state), and locks out further sends.
 //!
 //! # Control-message filtering
 //!
@@ -42,15 +51,15 @@
 //! This module is platform-independent; host-specific behavior lives behind the wire protocol
 //! and in the host crates.
 use std::net::SocketAddr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use parking_lot::{Mutex, RwLock};
 use prismadesk_net::{
     ActivePathState, DeviceIdentity, HybridSessionTransport, InboundMediaEvent, NetError,
-    SessionCipher, decode_stun_datagram, discover_local_interface_candidates, encode_stun_datagram,
-    perform_client_ephemeral_handshake, probe_nat_and_reflexive_candidates,
+    SessionCipher, constant_time_eq, decode_stun_datagram, discover_local_interface_candidates,
+    encode_stun_datagram, perform_client_ephemeral_handshake, probe_nat_and_reflexive_candidates,
     read_maybe_encrypted_signaling_frame, send_udp_dual_stack, write_signaling_frame_auto,
 };
 use prismadesk_proto::{
@@ -73,14 +82,145 @@ use crate::seamless_state::{SeamlessStateStore, SeamlessUiNotification};
 use crate::video_pipeline::{AssembledVideoFrame, MultiTrackVideoDemuxer};
 use crate::wake_client::WakeProgressEvent;
 
-/// Hard maximum size for a clipboard payload accepted by the client (`8 MiB`).
+/// Headroom reserved inside the transport's `MAX_FRAGMENTED_MESSAGE_BYTES` limit for protocol
+/// framing (bincode enum/string prefixes, `ReliableControlHeader` and fragment headers).
+const CLIPBOARD_PROTOCOL_OVERHEAD_BYTES: usize = 1024;
+/// Hard maximum size for a clipboard payload accepted by the client.
+///
+/// This is the transport's fragmented-message limit (8 MiB) minus 1 KiB of protocol headroom, so
+/// a maximum-size clipboard payload still fits a single reliable `ControlMessage::Clipboard`
+/// (bincode envelope + `ReliableControlHeader`) without being rejected by `send_control`.
 ///
 /// Enforced by `sanitize_clipboard_payload` for text, HTML, and PNG payloads and for the
 /// cumulative relative-path metadata of file-drop offers; `ClipboardOffer` messages whose
 /// advertised `byte_len` exceeds this value are dropped.
-pub const MAX_CLIPBOARD_PAYLOAD_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_CLIPBOARD_PAYLOAD_BYTES: usize =
+    prismadesk_net::MAX_FRAGMENTED_MESSAGE_BYTES - CLIPBOARD_PROTOCOL_OVERHEAD_BYTES;
 /// Lifetime of the one-shot permit granted by `request_remote_clipboard` (`15 s`).
 const EXPLICIT_CLIPBOARD_PULL_TTL: Duration = Duration::from_secs(15);
+
+/// Default idle timeout before a connected session is declared lost (`10 s`).
+///
+/// Once a session reaches [`SessionConnectionState::Connected`], the controller expects at
+/// least one successfully decoded inbound event (media, control including `Pong`, or a path
+/// promotion) within this window. The host answers the controller 1 s `Ping` with `Pong`, so a
+/// healthy but otherwise static remote desktop keeps the session alive.
+pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Lower bound for [`ClientSession::set_idle_timeout`] (`2 s`).
+///
+/// Shorter values are clamped up to this floor so a brief scheduling pause or a couple of lost
+/// datagrams cannot tear down a live session.
+pub const MIN_IDLE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Clamps an idle-timeout request to at least [`MIN_IDLE_TIMEOUT`].
+fn clamp_idle_timeout(timeout: Duration) -> Duration {
+    timeout.max(MIN_IDLE_TIMEOUT)
+}
+
+/// Pure inbound-liveness tracker used by the controller idle-timeout watchdog.
+///
+/// The watch stays unarmed until the host accepts authentication (`AuthResult { accepted: true }`),
+/// then declares the connection lost exactly once when no successfully decoded inbound event has
+/// arrived for longer than the configured timeout. Callers supply `now`, so timeout behavior is
+/// deterministic and unit-testable without a tokio timer.
+#[derive(Debug, Clone)]
+struct IdleWatch {
+    /// Whether the session has reached `Connected` and is being monitored.
+    armed: bool,
+    /// Timestamp of the most recent successfully decoded inbound event (or connection time).
+    last_inbound: Instant,
+    /// Latched after the first timeout report so expiration is one-shot.
+    expired: bool,
+}
+
+impl IdleWatch {
+    /// Creates an unarmed watch anchored at `now`.
+    fn new(now: Instant) -> Self {
+        Self {
+            armed: false,
+            last_inbound: now,
+            expired: false,
+        }
+    }
+
+    /// Arms monitoring when the host accepts authentication.
+    fn mark_connected(&mut self, now: Instant) {
+        if !self.expired {
+            self.armed = true;
+            self.last_inbound = now;
+        }
+    }
+
+    /// Records a successfully decoded inbound event.
+    fn on_inbound(&mut self, now: Instant) {
+        if self.armed && !self.expired {
+            self.last_inbound = now;
+        }
+    }
+
+    /// Stops monitoring without reporting a timeout (explicit close or auth rejection).
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+
+    /// Returns `true` exactly once when the clamped `timeout` has elapsed with no inbound activity.
+    fn poll_timeout(&mut self, now: Instant, timeout: Duration) -> bool {
+        if !self.armed || self.expired {
+            return false;
+        }
+        if now.saturating_duration_since(self.last_inbound) >= clamp_idle_timeout(timeout) {
+            self.expired = true;
+            return true;
+        }
+        false
+    }
+}
+
+/// Polls the inbound idle watch and tears the session down exactly once on timeout.
+async fn watch_inbound_idle(
+    session: Weak<ClientSession>,
+    running: Arc<AtomicBool>,
+    idle_watch: Arc<Mutex<IdleWatch>>,
+    idle_timeout: Arc<RwLock<Duration>>,
+) {
+    let mut tick = interval(Duration::from_millis(50));
+    loop {
+        tick.tick().await;
+        if !running.load(Ordering::Relaxed) {
+            break;
+        }
+        let Some(session) = session.upgrade() else {
+            break;
+        };
+        let timeout = clamp_idle_timeout(*idle_timeout.read());
+        let expired = idle_watch.lock().poll_timeout(Instant::now(), timeout);
+        if expired {
+            session.handle_connection_lost(timeout);
+            break;
+        }
+        // Release the strong reference before waiting for the next tick so a dropped session
+        // can be reclaimed immediately.
+        drop(session);
+    }
+}
+
+/// Verifies an optional TOFU pin against the host key reported by signaling and returns the
+/// observed key to record on the session.
+///
+/// Returns [`ClientError::HostKeyMismatch`] in constant time when a pin is supplied and differs;
+/// the comparison never embeds either key in the error.
+fn verify_signaled_host_pubkey(
+    expected_host_pubkey: Option<&[u8; 32]>,
+    peer_pubkey: &[u8; 32],
+) -> Result<[u8; 32], ClientError> {
+    if let Some(expected) = expected_host_pubkey
+        && !constant_time_eq(expected, peer_pubkey)
+    {
+        return Err(ClientError::HostKeyMismatch);
+    }
+    Ok(*peer_pubkey)
+}
 
 /// Errors returned by session setup and outbound command calls.
 #[derive(Debug, Error)]
@@ -107,7 +247,13 @@ pub enum ClientError {
         /// Device IDs of wake-buddy nodes registered for the target.
         registered_wake_buddies: Vec<String>,
     },
-    /// The session is stopped or its outbound command channel is closed.
+    /// The signaling-supplied host public key did not match the caller's TOFU-pinned
+    /// `expected_host_pubkey`. The connection is aborted before deriving session keys or sending
+    /// `Authenticate`; the error never embeds either key.
+    #[error("host identity public key does not match the pinned fingerprint")]
+    HostKeyMismatch,
+    /// The session is stopped, its outbound command channel is closed, or its connection was
+    /// lost (for example after the inbound idle timeout expired).
     #[error("session is disconnected")]
     Disconnected,
 }
@@ -128,7 +274,8 @@ pub enum SessionConnectionState {
     Authenticating,
     /// The host accepted authentication.
     Connected,
-    /// The host rejected authentication.
+    /// The session failed: the host rejected authentication, or an established connection was
+    /// declared lost after the inbound idle timeout expired.
     Failed,
 }
 
@@ -254,8 +401,8 @@ impl ClientCodecCapabilitiesSpec {
 pub struct ConnectOptions {
     /// Device identifier of the target host to reach through signaling.
     pub target_device_id: String,
-    /// Access password used to derive the authentication proof and, for legacy direct-LAN
-    /// fallback, the pre-shared key.
+    /// Access password used to derive the `Authenticate` proof inside the encrypted channel. It
+    /// is never mixed into any handshake key schedule.
     pub password: String,
     /// Requested session view mode passed in `Authenticate`.
     pub view_mode: SessionViewMode,
@@ -266,6 +413,16 @@ pub struct ConnectOptions {
     /// succeed. `NatType::UdpBlocked` forces this on regardless of the option.
     #[serde(default = "default_true")]
     pub prefer_relay_standby: bool,
+    /// Optional TOFU-pinned 32-byte X25519 host public key for the target device (a previously
+    /// observed or out-of-band verified fingerprint).
+    ///
+    /// When `Some`, [`ClientSession::connect_via_cluster`] compares it in constant time against
+    /// the `PunchCoordinate.peer_pubkey` supplied by signaling before constructing the session
+    /// cipher, opening a transport, or sending `Authenticate`; a mismatch fails with
+    /// [`ClientError::HostKeyMismatch`]. When `None`, the signaling-supplied key is trusted
+    /// (legacy behavior) and the caller can record the observed key for future pinning.
+    #[serde(default)]
+    pub expected_host_pubkey: Option<[u8; 32]>,
 }
 
 /// Serde default for `ConnectOptions::prefer_relay_standby`, which defaults to `true`.
@@ -291,7 +448,9 @@ pub struct DirectLanConnectOptions {
     /// non-zero `u64`.
     #[serde(default = "default_lan_session_id")]
     pub session_id: u64,
-    /// Access password used for the `Authenticate` proof and legacy key derivation.
+    /// Access password used for the `Authenticate` proof inside the encrypted channel. It is
+    /// never mixed into the ephemeral handshake key derivation; only the explicitly enabled
+    /// legacy fallback without `host_pubkey_x25519` derives a pre-shared key from it.
     pub password: String,
     /// Requested session view mode passed in `Authenticate`.
     pub view_mode: SessionViewMode,
@@ -610,14 +769,18 @@ enum OutboundSessionCmd {
 /// The session is shared as an `Arc`; all interior state uses thread-safe locks or atomics.
 /// Dropping it or calling [`ClientSession::disconnect`] stops the background tasks.
 pub struct ClientSession {
-    /// Transport shared with the outbound and inbound tasks.
-    transport: Arc<HybridSessionTransport>,
+    /// Transport shared with the background tasks until the session ends; taken and dropped
+    /// when the inbound idle watchdog declares the connection lost.
+    transport: Mutex<Option<Arc<HybridSessionTransport>>>,
     /// Multi-track video demuxer guarded by a mutex shared by inbound and timer tasks.
     demuxer: Arc<Mutex<MultiTrackVideoDemuxer>>,
     /// Telemetry snapshot updated by the inbound, timer, and control paths.
     stats: Arc<RwLock<SessionStats>>,
     /// Seamless RemoteApp window-tree and app-catalog store.
     seamless: Arc<SeamlessStateStore>,
+    /// Host X25519 identity public key negotiated or verified during connection setup;
+    /// exposed read-only via [`ClientSession::host_pubkey_x25519`] for TOFU pinning.
+    host_pubkey_x25519: Option<[u8; 32]>,
     /// Most recently received host display topology.
     topology: Arc<RwLock<Option<DisplayTopology>>>,
     /// Most recently accepted display-mapping reconciliation report.
@@ -637,9 +800,15 @@ pub struct ClientSession {
     callbacks: SessionCallbacks,
     /// Queue drained by the outbound writer task.
     tx_cmd: mpsc::UnboundedSender<OutboundSessionCmd>,
-    /// Gate checked by background tasks; cleared by `disconnect` and `Drop`.
+    /// Inbound liveness tracker armed once authentication succeeds.
+    idle_watch: Arc<Mutex<IdleWatch>>,
+    /// Effective inbound idle timeout, always at least `MIN_IDLE_TIMEOUT`.
+    idle_timeout: Arc<RwLock<Duration>>,
+    /// Gate checked by background tasks; cleared by `disconnect`, `Drop`, and idle timeout.
     running: Arc<AtomicBool>,
-    /// Handles of background tasks, aborted by `disconnect` and `Drop`.
+    /// Handles of background tasks, aborted by `disconnect`, `Drop`, and idle timeout.
+    /// The idle watchdog itself is intentionally detached and never stored here so teardown
+    /// can abort every task without aborting the watchdog that requested it.
     tasks: Mutex<Vec<JoinHandle<()>>>,
 }
 
@@ -660,7 +829,8 @@ impl ClientSession {
     ///
     /// Computes `SHA-256(password || session_id_be_bytes)` with the session ID encoded
     /// big-endian. The same derivation is used as the legacy direct-LAN pre-shared key when the
-    /// forward-secret handshake fallback is explicitly enabled.
+    /// forward-secret handshake fallback is explicitly enabled; the forward-secret ephemeral
+    /// handshake itself never mixes in the password.
     pub fn hash_password_proof(password: &str, session_id: u64) -> [u8; 32] {
         let mut hasher = Sha256::new();
         hasher.update(password.as_bytes());
@@ -873,9 +1043,10 @@ impl ClientSession {
     ///    parallel with RTT ranking of `relay_nodes` when more than one is configured).
     /// 2. Open a TCP signaling connection, register as `DeviceRole::ControllerClient`, send
     ///    `ConnectRequest`, and await `PunchCoordinate` or `PeerOffline`.
-    /// 3. Derive directional session keys via X25519 ECDH and race P2P hole punching against the
-    ///    UDP/TCP-443 relay hot-standby (`6` rounds, `80 ms` apart), then start the session through
-    ///    `finalize_session`.
+    /// 3. Verify the signaling-supplied `peer_pubkey` against `opts.expected_host_pubkey` when a
+    ///    TOFU pin is set, derive directional session keys via X25519 ECDH, race P2P hole punching
+    ///    against the UDP/TCP-443 relay hot-standby (`6` rounds, `80 ms` apart), then start the
+    ///    session through `finalize_session`, recording the observed host key for later pinning.
     /// 4. When the winning path is a UDP relay, keep probing peer candidates in a background task
     ///    (up to 8 rounds, `500 ms` apart) so the transport can promote itself to direct P2P.
     ///
@@ -889,7 +1060,9 @@ impl ClientSession {
     /// Returns [`ClientError::Config`] when `signaling_endpoint` is empty,
     /// [`ClientError::Signaling`] for connect/register/coordinate failures or rejections,
     /// [`ClientError::PeerOffline`] when signaling reports the target offline (also emitting
-    /// [`UiEvent::PeerOffline`]), and [`ClientError::Net`] for transport, crypto, or path errors.
+    /// [`UiEvent::PeerOffline`]), [`ClientError::HostKeyMismatch`] when `opts.expected_host_pubkey`
+    /// is set and does not match the `peer_pubkey` supplied by signaling, and [`ClientError::Net`]
+    /// for transport, crypto, or path errors.
     pub async fn connect_via_cluster(
         cluster: &ServerClusterConfig,
         identity: &DeviceIdentity,
@@ -1117,6 +1290,14 @@ impl ClientSession {
             mut relay_ticket,
         ) = coord;
 
+        // TOFU public-key pinning: when the caller supplies a previously learned or verified
+        // host fingerprint, compare it in constant time against the key supplied by signaling
+        // before deriving any session cipher, opening a transport, or sending `Authenticate`. A
+        // mismatch aborts without embedding either key in the error. On success the observed
+        // key is recorded on the session for the caller to persist as a first-use pin.
+        let host_pubkey_x25519 =
+            verify_signaled_host_pubkey(opts.expected_host_pubkey.as_ref(), &peer_pubkey)?;
+
         // Enrich relay ticket with fastest probed RelayNodeConfig TLS-443 endpoint if omitted by signaling
         if let Some(ref mut ticket) = relay_ticket {
             if ticket.relay_tls_addr.is_none() {
@@ -1181,6 +1362,7 @@ impl ClientSession {
             opts.password,
             opts.view_mode,
             opts.capabilities,
+            Some(host_pubkey_x25519),
             seamless,
             callbacks,
         )
@@ -1191,7 +1373,9 @@ impl ClientSession {
         // `PeerPunchPongAuth` and promotes to Direct P2P with 0 dropped video/control packets!).
         if active_path.is_relayed && local_nat != NatType::UdpBlocked && !peer_candidates.is_empty()
         {
-            let bg_transport = Arc::clone(&session.transport);
+            let bg_transport = session
+                .transport()
+                .expect("transport installed before background punch task");
             let bg_running = Arc::clone(&session.running);
             let bg_candidates = peer_candidates;
             let bg_device_id = local_device_id.to_string();
@@ -1226,14 +1410,21 @@ impl ClientSession {
     ///
     /// Emits `Authenticating`, binds a dual-stack UDP socket, and first attempts the ephemeral
     /// forward-secret X25519 handshake (`ChannelKind::Handshake`, `160 ms` timeout) so direct-LAN
-    /// sessions are forward-secret even with an empty password. The handshake receives `password`
-    /// and the optional expected host public key.
+    /// sessions are forward-secret and independent of `password`. The handshake verifies the
+    /// optional expected host public key and never receives or emits password-derived output;
+    /// password authentication happens afterwards through `ControlMessage::Authenticate` inside
+    /// the encrypted channel.
     ///
     /// A crypto handshake failure is always fatal. Other handshake failures (for example a legacy
     /// pre-handshake host) are also fatal unless `PRISMADESK_ALLOW_INSECURE_LAN_FALLBACK` is set;
-    /// in that explicit opt-in case the session falls back to static ECDH with
+    /// in that explicit opt-in legacy case the session falls back to static ECDH with
     /// `host_pubkey_x25519`, or to a pre-shared key derived by `hash_password_proof` when no host
-    /// key is configured.
+    /// key is configured. That legacy PSK channel still relies on `ControlMessage::Authenticate`
+    /// inside the channel to verify the password.
+    ///
+    /// The host X25519 public key authenticated by the ephemeral handshake (or the configured
+    /// static `host_pubkey_x25519` in the legacy ECDH fallback) is recorded on the session and
+    /// exposed through [`ClientSession::host_pubkey_x25519`]; the PSK fallback exposes `None`.
     ///
     /// # Errors
     /// Returns [`ClientError::Net`] when the handshake fails or is refused, and propagates errors
@@ -1253,17 +1444,16 @@ impl ClientSession {
         let udp_socket = Arc::new(HybridSessionTransport::bind_dual_stack_any()?);
         // Try the ephemeral forward-secret handshake first; fail closed unless the legacy fallback
         // environment variable is explicitly set.
-        let cipher = match perform_client_ephemeral_handshake(
+        let (cipher, host_pubkey_x25519) = match perform_client_ephemeral_handshake(
             &udp_socket,
             opts.host_addr,
             opts.session_id,
-            Some(&opts.password),
             opts.host_pubkey_x25519.as_ref(),
             Duration::from_millis(160),
         )
         .await
         {
-            Ok((eph_cipher, _host_id_pk)) => Arc::new(eph_cipher),
+            Ok((eph_cipher, host_id_pk)) => (Arc::new(eph_cipher), Some(host_id_pk)),
             Err(NetError::Crypto(e)) => return Err(ClientError::Net(NetError::Crypto(e))),
             Err(other) => {
                 // NO SILENT CRYPTO DOWNGRADE: an on-path attacker who drops `HostHello` must not be
@@ -1280,19 +1470,29 @@ impl ClientSession {
                     "forward-secret LAN handshake failed; falling back to legacy key derivation (explicitly allowed)"
                 );
                 if let Some(host_pk) = opts.host_pubkey_x25519 {
-                    Arc::new(SessionCipher::from_ecdh(
-                        identity,
-                        &host_pk,
-                        opts.session_id,
-                        true,
-                    )?)
+                    (
+                        Arc::new(SessionCipher::from_ecdh(
+                            identity,
+                            &host_pk,
+                            opts.session_id,
+                            true,
+                        )?),
+                        Some(host_pk),
+                    )
                 } else {
+                    // Legacy pre-shared-key fallback for pre-handshake peers only (explicit
+                    // opt-in above, never silent). The password is used here solely as a
+                    // pre-shared-key input for this legacy transport; password verification
+                    // still happens via `ControlMessage::Authenticate` inside the channel.
                     let psk = Self::hash_password_proof(&opts.password, opts.session_id);
-                    Arc::new(SessionCipher::from_shared_secret(
-                        &psk,
-                        opts.session_id,
-                        true,
-                    )?)
+                    (
+                        Arc::new(SessionCipher::from_shared_secret(
+                            &psk,
+                            opts.session_id,
+                            true,
+                        )?),
+                        None,
+                    )
                 }
             }
         };
@@ -1319,6 +1519,7 @@ impl ClientSession {
             opts.password,
             opts.view_mode,
             opts.capabilities,
+            host_pubkey_x25519,
             seamless,
             callbacks,
         )
@@ -1358,6 +1559,7 @@ impl ClientSession {
             password,
             view_mode,
             capabilities,
+            None,
             seamless,
             callbacks,
         )
@@ -1381,6 +1583,10 @@ impl ClientSession {
     ///
     /// `running` gates all three tasks; `disconnect` and `Drop` clear it and abort the handles.
     ///
+    /// `host_pubkey_x25519` is the host X25519 identity key negotiated or verified during setup
+    /// (or `None` for an already-established transport); it is stored on the session and exposed
+    /// read-only via [`ClientSession::host_pubkey_x25519`] for TOFU pinning.
+    ///
     /// # Errors
     /// Returns an error if the initial `Authenticate` or capability message cannot be sent.
     #[allow(clippy::too_many_arguments)]
@@ -1394,6 +1600,7 @@ impl ClientSession {
         password: String,
         view_mode: SessionViewMode,
         capabilities: ClientCodecCapabilitiesSpec,
+        host_pubkey_x25519: Option<[u8; 32]>,
         seamless: Arc<SeamlessStateStore>,
         callbacks: SessionCallbacks,
     ) -> Result<Arc<Self>, ClientError> {
@@ -1419,6 +1626,8 @@ impl ClientSession {
         let rejected_clipboard_payloads = Arc::new(AtomicU64::new(0));
         let media_sync_clock = Arc::new(RwLock::new(None));
         let running = Arc::new(AtomicBool::new(true));
+        let idle_watch = Arc::new(Mutex::new(IdleWatch::new(Instant::now())));
+        let idle_timeout = Arc::new(RwLock::new(DEFAULT_IDLE_TIMEOUT));
         let (tx_cmd, mut rx_cmd) = mpsc::unbounded_channel::<OutboundSessionCmd>();
 
         // Authenticate and advertise hardware decoder capabilities immediately, directly on the
@@ -1474,87 +1683,101 @@ impl ClientSession {
         let rx_callbacks = callbacks.clone();
         let rx_running = Arc::clone(&running);
         let rx_tx_cmd = tx_cmd.clone();
+        let rx_idle_watch = Arc::clone(&idle_watch);
 
         let inbound_task = tokio::spawn(async move {
             let mut burst_count: u8 = 0;
             while rx_running.load(Ordering::Relaxed) {
                 match rx_transport.recv_event().await {
-                    Ok(InboundMediaEvent::VideoShard {
-                        wire,
-                        shard_header,
-                        payload,
-                    }) => {
-                        let now_us = Self::now_us() as u32;
-                        let result = {
-                            let mut guard = rx_demuxer.lock();
-                            guard.push_shard(wire.timestamp_us, now_us, shard_header, payload)
-                        };
-                        match result {
-                            Ok(output) => {
-                                for fb in output.feedback {
-                                    let _ = rx_tx_cmd.send(OutboundSessionCmd::Control(
-                                        ControlMessage::VideoFeedback(fb),
-                                    ));
-                                }
-                                if let Some(video_cb) = &rx_callbacks.on_video_frame {
-                                    for frame in &output.frames {
-                                        video_cb(frame);
+                    Ok(event) => {
+                        // Any successfully decoded inbound event (media, control including
+                        // Pong, or path promotion) proves the host is still alive.
+                        rx_idle_watch.lock().on_inbound(Instant::now());
+                        match event {
+                            InboundMediaEvent::VideoShard {
+                                wire,
+                                shard_header,
+                                payload,
+                            } => {
+                                let now_us = Self::now_us() as u32;
+                                let result = {
+                                    let mut guard = rx_demuxer.lock();
+                                    guard.push_shard(
+                                        wire.timestamp_us,
+                                        now_us,
+                                        shard_header,
+                                        payload,
+                                    )
+                                };
+                                match result {
+                                    Ok(output) => {
+                                        for fb in output.feedback {
+                                            let _ = rx_tx_cmd.send(OutboundSessionCmd::Control(
+                                                ControlMessage::VideoFeedback(fb),
+                                            ));
+                                        }
+                                        if let Some(video_cb) = &rx_callbacks.on_video_frame {
+                                            for frame in &output.frames {
+                                                video_cb(frame);
+                                            }
+                                        }
+                                    }
+                                    Err(err) => {
+                                        debug!("video shard ignored: {err}");
                                     }
                                 }
                             }
-                            Err(err) => {
-                                debug!("video shard ignored: {err}");
+                            InboundMediaEvent::Cursor(cursor) => {
+                                if let Some(cursor_cb) = &rx_callbacks.on_cursor {
+                                    cursor_cb(&cursor);
+                                }
+                            }
+                            InboundMediaEvent::Audio(audio) => {
+                                if let Some(audio_cb) = &rx_callbacks.on_audio {
+                                    audio_cb(&audio);
+                                }
+                            }
+                            InboundMediaEvent::PathPromoted(new_path) => {
+                                info!(
+                                    "Transport seamlessly updated to {:?} ({})",
+                                    new_path.tier, new_path.remote_addr
+                                );
+                                {
+                                    let mut st = rx_stats.write();
+                                    st.active_tier = Some(new_path.tier);
+                                    st.is_relayed = new_path.is_relayed;
+                                    st.remote_endpoint = new_path.remote_addr.to_string();
+                                    if new_path.rtt_us > 0 {
+                                        st.rtt_ms = new_path.rtt_us as f64 / 1000.0;
+                                    }
+                                }
+                                let _ = rx_tx_cmd.send(OutboundSessionCmd::Control(
+                                    ControlMessage::PromoteTransport {
+                                        new_tier: new_path.tier,
+                                        probe_token: 0,
+                                    },
+                                ));
+                                let snapshot = rx_stats.read().clone();
+                                rx_callbacks.emit_ui(UiEvent::StatsUpdated { stats: snapshot });
+                            }
+                            InboundMediaEvent::Control(msg) => {
+                                Self::handle_inbound_control(
+                                    msg,
+                                    &rx_demuxer,
+                                    &rx_stats,
+                                    &rx_seamless,
+                                    &rx_topology,
+                                    &rx_display_mapping,
+                                    &rx_clip_policy,
+                                    &rx_clip_pull,
+                                    &rx_rejected_rev,
+                                    &rx_rejected_clip,
+                                    &rx_sync_clock,
+                                    &rx_callbacks,
+                                    &rx_idle_watch,
+                                );
                             }
                         }
-                    }
-                    Ok(InboundMediaEvent::Cursor(cursor)) => {
-                        if let Some(cursor_cb) = &rx_callbacks.on_cursor {
-                            cursor_cb(&cursor);
-                        }
-                    }
-                    Ok(InboundMediaEvent::Audio(audio)) => {
-                        if let Some(audio_cb) = &rx_callbacks.on_audio {
-                            audio_cb(&audio);
-                        }
-                    }
-                    Ok(InboundMediaEvent::PathPromoted(new_path)) => {
-                        info!(
-                            "Transport seamlessly updated to {:?} ({})",
-                            new_path.tier, new_path.remote_addr
-                        );
-                        {
-                            let mut st = rx_stats.write();
-                            st.active_tier = Some(new_path.tier);
-                            st.is_relayed = new_path.is_relayed;
-                            st.remote_endpoint = new_path.remote_addr.to_string();
-                            if new_path.rtt_us > 0 {
-                                st.rtt_ms = new_path.rtt_us as f64 / 1000.0;
-                            }
-                        }
-                        let _ = rx_tx_cmd.send(OutboundSessionCmd::Control(
-                            ControlMessage::PromoteTransport {
-                                new_tier: new_path.tier,
-                                probe_token: 0,
-                            },
-                        ));
-                        let snapshot = rx_stats.read().clone();
-                        rx_callbacks.emit_ui(UiEvent::StatsUpdated { stats: snapshot });
-                    }
-                    Ok(InboundMediaEvent::Control(msg)) => {
-                        Self::handle_inbound_control(
-                            msg,
-                            &rx_demuxer,
-                            &rx_stats,
-                            &rx_seamless,
-                            &rx_topology,
-                            &rx_display_mapping,
-                            &rx_clip_policy,
-                            &rx_clip_pull,
-                            &rx_rejected_rev,
-                            &rx_rejected_clip,
-                            &rx_sync_clock,
-                            &rx_callbacks,
-                        );
                     }
                     Err(err) => {
                         if rx_running.load(Ordering::Relaxed) {
@@ -1578,6 +1801,7 @@ impl ClientSession {
         let tick_callbacks = callbacks.clone();
         let tick_running = Arc::clone(&running);
         let tick_tx_cmd = tx_cmd.clone();
+        let tick_transport = Arc::clone(&transport);
 
         let timer_task = tokio::spawn(async move {
             let mut nack_tick = interval(Duration::from_millis(10));
@@ -1595,11 +1819,15 @@ impl ClientSession {
                         }
                     }
                     _ = ping_tick.tick() => {
-                        let _ = tick_tx_cmd.send(OutboundSessionCmd::Control(
-                            ControlMessage::Ping {
-                                client_send_us: Self::now_us(),
-                            }
-                        ));
+                        // Liveness pings bypass the serialized outbound control queue so a large
+                        // reliable clipboard upload cannot delay them (and trigger the idle
+                        // watchdog on a slow link).
+                        let ping = ControlMessage::Ping {
+                            client_send_us: Self::now_us(),
+                        };
+                        if let Err(err) = tick_transport.send_control(&ping).await {
+                            debug!("liveness ping send error: {err}");
+                        }
                     }
                     _ = hud_tick.tick() => {
                         let vid = tick_demuxer.lock().telemetry_snapshot();
@@ -1627,11 +1855,13 @@ impl ClientSession {
             }
         });
 
+        let watchdog_running = Arc::clone(&running);
         let session = Arc::new(Self {
-            transport,
+            transport: Mutex::new(Some(transport)),
             demuxer,
             stats,
             seamless,
+            host_pubkey_x25519,
             topology,
             display_mapping,
             clipboard_policy,
@@ -1641,9 +1871,22 @@ impl ClientSession {
             media_sync_clock,
             callbacks,
             tx_cmd,
+            idle_watch: Arc::clone(&idle_watch),
+            idle_timeout: Arc::clone(&idle_timeout),
             running,
             tasks: Mutex::new(vec![outbound_task, inbound_task, timer_task]),
         });
+
+        // Detached idle watchdog: never stored in `tasks`, so teardown can abort every stored
+        // task without aborting the task that detected the timeout. It holds only a `Weak`
+        // session reference and exits on the next 50 ms tick after `running` clears or the
+        // session is dropped.
+        tokio::spawn(watch_inbound_idle(
+            Arc::downgrade(&session),
+            watchdog_running,
+            idle_watch,
+            idle_timeout,
+        ));
 
         Ok(session)
     }
@@ -1696,6 +1939,7 @@ impl ClientSession {
         rejected_clipboard_payloads: &Arc<AtomicU64>,
         media_sync_clock: &Arc<RwLock<Option<(u64, u16, u32, u32)>>>,
         callbacks: &SessionCallbacks,
+        idle_watch: &Arc<Mutex<IdleWatch>>,
     ) {
         // Strict asymmetric protocol firewall: fail-closed allow-list of Host -> Client messages.
         // A malicious or compromised host must not trigger client-side actions by sending
@@ -1725,6 +1969,8 @@ impl ClientSession {
                         st.state = SessionConnectionState::Connected;
                         st.host_gpu_name = host_gpu_name.clone();
                     }
+                    // Begin inbound liveness monitoring only once the session is established.
+                    idle_watch.lock().mark_connected(Instant::now());
                     callbacks.emit_ui(UiEvent::ConnectionStateChanged {
                         state: SessionConnectionState::Connected,
                         detail: format!("Authenticated on host GPU: {host_gpu_name}"),
@@ -1735,6 +1981,7 @@ impl ClientSession {
                     }
                 } else {
                     stats.write().state = SessionConnectionState::Failed;
+                    idle_watch.lock().disarm();
                     callbacks.emit_ui(UiEvent::ConnectionStateChanged {
                         state: SessionConnectionState::Failed,
                         detail: format!("Authentication rejected: {reason}"),
@@ -1882,9 +2129,36 @@ impl ClientSession {
         }
     }
 
-    /// Returns the underlying transport shared with the session background tasks.
-    pub fn transport(&self) -> &Arc<HybridSessionTransport> {
-        &self.transport
+    /// Returns a clone of the underlying transport while the session still owns one.
+    ///
+    /// Returns `None` once the inbound idle watchdog has declared the connection lost and
+    /// dropped the transport to release its sockets, relay tasks, and reliable-control queue.
+    pub fn transport(&self) -> Option<Arc<HybridSessionTransport>> {
+        self.transport.lock().clone()
+    }
+
+    /// Returns the host's X25519 identity public key negotiated or verified for this session.
+    ///
+    /// Cluster sessions report the `peer_pubkey` supplied by signaling after it passed the
+    /// optional `expected_host_pubkey` TOFU check; direct-LAN sessions report the host identity
+    /// key authenticated by the forward-secret ephemeral handshake (or the static
+    /// `host_pubkey_x25519` used by the explicit legacy ECDH fallback); sessions built with
+    /// [`ClientSession::from_established_transport`] report `None`.
+    pub fn host_pubkey_x25519(&self) -> Option<[u8; 32]> {
+        self.host_pubkey_x25519
+    }
+
+    /// Sets how long a connected session may go without inbound activity before it is
+    /// declared lost. Values below [`MIN_IDLE_TIMEOUT`] are clamped up to that floor.
+    ///
+    /// The change takes effect on the next watchdog tick, including for an active session.
+    pub fn set_idle_timeout(&self, timeout: Duration) {
+        *self.idle_timeout.write() = clamp_idle_timeout(timeout);
+    }
+
+    /// Returns the effective inbound idle timeout.
+    pub fn idle_timeout(&self) -> Duration {
+        *self.idle_timeout.read()
     }
 
     /// Replaces the clipboard policy.
@@ -2005,7 +2279,9 @@ impl ClientSession {
             ));
         }
         let clean = sanitize_clipboard_payload(payload).ok_or_else(|| {
-            ClientError::Config("clipboard payload exceeds 8 MiB or contains unsafe paths".into())
+            ClientError::Config(
+                "clipboard payload exceeds the maximum size or contains unsafe paths".into(),
+            )
         })?;
         self.send_control(ControlMessage::Clipboard(clean))
     }
@@ -2095,23 +2371,69 @@ impl ClientSession {
 
     /// Stops the session and notifies the UI that the connection closed.
     ///
-    /// Clears `running`, aborts every stored task handle, sets `stats.state` to `Disconnected`,
-    /// and emits `UiEvent::ConnectionStateChanged`. Task cancellation is asynchronous
+    /// Clears `running`, aborts every stored task handle, disarms the idle watchdog, drops the
+    /// session-owned transport handle, sets `stats.state` to `Disconnected`, and emits
+    /// `UiEvent::ConnectionStateChanged`. Task cancellation is asynchronous
     /// (`JoinHandle::abort`); this method does not wait for tasks to finish. Calling it more
     /// than once is harmless and re-emits the disconnected event.
     pub fn disconnect(&self) {
         self.running.store(false, Ordering::SeqCst);
+        self.idle_watch.lock().disarm();
         let mut tasks = self.tasks.lock();
         // Abort rather than wait: a wedged transport must not keep tasks alive; aborts take
         // effect at the task's next await point.
         for handle in tasks.drain(..) {
             handle.abort();
         }
+        // Release the transport and its reliable-control queue once aborted tasks unwind.
+        let _ = self.transport.lock().take();
         self.stats.write().state = SessionConnectionState::Disconnected;
         self.callbacks.emit_ui(UiEvent::ConnectionStateChanged {
             state: SessionConnectionState::Disconnected,
             detail: "Session closed".to_string(),
         });
+    }
+
+    /// Declares the connection lost after inbound silence exceeded `idle_timeout`.
+    ///
+    /// Runs on the detached idle watchdog task (never on the timer task), so aborting the
+    /// stored background tasks cannot abort the caller. Idempotent: only the first caller that
+    /// flips `running` from `true` to `false` performs teardown and emits UI notifications.
+    fn handle_connection_lost(&self, idle_timeout: Duration) {
+        if !self.running.swap(false, Ordering::SeqCst) {
+            return;
+        }
+        self.idle_watch.lock().disarm();
+        {
+            let mut tasks = self.tasks.lock();
+            for handle in tasks.drain(..) {
+                handle.abort();
+            }
+        }
+        // Drop the session-owned transport handle. Once the aborted outbound and inbound tasks
+        // unwind and drop their clones, `HybridSessionTransport::drop` aborts TCP relay tasks,
+        // the UDP socket closes, and unacknowledged reliable-control entries are freed.
+        let _ = self.transport.lock().take();
+        let snapshot = {
+            let mut st = self.stats.write();
+            st.state = SessionConnectionState::Failed;
+            st.clone()
+        };
+        let detail = format!(
+            "Connection lost: no inbound activity for {:.1}s (idle timeout)",
+            idle_timeout.as_secs_f64()
+        );
+        warn!(
+            session_id = snapshot.session_id,
+            idle_timeout_secs = idle_timeout.as_secs_f64(),
+            "controller session connection lost: inbound idle timeout expired"
+        );
+        self.callbacks.emit_ui(UiEvent::ConnectionStateChanged {
+            state: SessionConnectionState::Failed,
+            detail,
+        });
+        self.callbacks
+            .emit_ui(UiEvent::StatsUpdated { stats: snapshot });
     }
 }
 
@@ -2124,5 +2446,144 @@ impl Drop for ClientSession {
         for handle in self.tasks.get_mut().drain(..) {
             handle.abort();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn idle_watch_requires_connection_and_activity_prevents_timeout() {
+        let t0 = Instant::now();
+        let mut watch = IdleWatch::new(t0);
+        // Unarmed (not yet Connected): silence never declares the session lost.
+        assert!(!watch.poll_timeout(t0 + Duration::from_secs(60), DEFAULT_IDLE_TIMEOUT));
+
+        watch.mark_connected(t0);
+        // Inbound events inside the window keep resetting the deadline indefinitely.
+        for second in 1..=30 {
+            let now = t0 + Duration::from_secs(second);
+            watch.on_inbound(now);
+            assert!(!watch.poll_timeout(now, DEFAULT_IDLE_TIMEOUT));
+        }
+
+        let last = t0 + Duration::from_secs(30);
+        assert!(!watch.poll_timeout(last + Duration::from_millis(9_999), DEFAULT_IDLE_TIMEOUT));
+        assert!(watch.poll_timeout(last + Duration::from_secs(10), DEFAULT_IDLE_TIMEOUT));
+    }
+
+    #[test]
+    fn idle_watch_expires_only_once_and_ignores_late_events() {
+        let t0 = Instant::now();
+        let mut watch = IdleWatch::new(t0);
+        watch.mark_connected(t0);
+
+        let deadline = t0 + DEFAULT_IDLE_TIMEOUT;
+        assert!(watch.poll_timeout(deadline, DEFAULT_IDLE_TIMEOUT));
+        // Latched: repeated polls never fire again.
+        assert!(!watch.poll_timeout(deadline + Duration::from_secs(1), DEFAULT_IDLE_TIMEOUT));
+        assert!(!watch.poll_timeout(deadline + Duration::from_secs(120), DEFAULT_IDLE_TIMEOUT));
+        // Late inbound activity (or a duplicate Connected transition) cannot resurrect it.
+        watch.on_inbound(deadline + Duration::from_secs(121));
+        watch.mark_connected(deadline + Duration::from_secs(121));
+        assert!(!watch.poll_timeout(deadline + Duration::from_secs(360), DEFAULT_IDLE_TIMEOUT));
+    }
+
+    #[test]
+    fn idle_timeout_is_clamped_to_minimum() {
+        assert_eq!(DEFAULT_IDLE_TIMEOUT, Duration::from_secs(10));
+        assert_eq!(MIN_IDLE_TIMEOUT, Duration::from_secs(2));
+        assert_eq!(clamp_idle_timeout(Duration::ZERO), MIN_IDLE_TIMEOUT);
+        assert_eq!(
+            clamp_idle_timeout(Duration::from_millis(100)),
+            MIN_IDLE_TIMEOUT
+        );
+        assert_eq!(clamp_idle_timeout(MIN_IDLE_TIMEOUT), MIN_IDLE_TIMEOUT);
+        assert_eq!(
+            clamp_idle_timeout(Duration::from_secs(10)),
+            Duration::from_secs(10)
+        );
+
+        // poll_timeout enforces the same floor even when given a sub-minimum request.
+        let t0 = Instant::now();
+        let mut watch = IdleWatch::new(t0);
+        watch.mark_connected(t0);
+        assert!(!watch.poll_timeout(t0 + Duration::from_millis(1_999), Duration::from_millis(50)));
+        assert!(watch.poll_timeout(t0 + MIN_IDLE_TIMEOUT, Duration::from_millis(50)));
+    }
+
+    #[test]
+    fn idle_watch_disarm_stops_monitoring() {
+        let t0 = Instant::now();
+        let mut watch = IdleWatch::new(t0);
+        watch.mark_connected(t0);
+        watch.disarm();
+        assert!(!watch.poll_timeout(t0 + Duration::from_secs(60), DEFAULT_IDLE_TIMEOUT));
+    }
+
+    #[test]
+    fn clipboard_limit_leaves_transport_protocol_headroom() {
+        assert_eq!(
+            MAX_CLIPBOARD_PAYLOAD_BYTES,
+            prismadesk_net::MAX_FRAGMENTED_MESSAGE_BYTES - 1024
+        );
+        assert!(MAX_CLIPBOARD_PAYLOAD_BYTES < prismadesk_net::MAX_FRAGMENTED_MESSAGE_BYTES);
+
+        // A maximum accepted PlainText clipboard payload encodes to a ControlMessage whose
+        // framed size (ReliableControlHeader + bincode body) stays within the transport limit.
+        let max_text = "a".repeat(MAX_CLIPBOARD_PAYLOAD_BYTES);
+        let payload = ClipboardPayload::PlainText(max_text);
+        assert!(sanitize_clipboard_payload(payload.clone()).is_some());
+        let oversized = ClipboardPayload::PlainText("a".repeat(MAX_CLIPBOARD_PAYLOAD_BYTES + 1));
+        assert!(sanitize_clipboard_payload(oversized).is_none());
+
+        let encoded =
+            prismadesk_proto::encode_bincode(&ControlMessage::Clipboard(payload)).unwrap();
+        assert!(
+            encoded.len() + prismadesk_net::RELIABLE_CONTROL_HEADER_MAX_LEN
+                <= prismadesk_net::MAX_FRAGMENTED_MESSAGE_BYTES,
+            "encoded max clipboard {} + worst-case header must fit transport limit {}",
+            encoded.len(),
+            prismadesk_net::MAX_FRAGMENTED_MESSAGE_BYTES
+        );
+        let header = prismadesk_proto::encode_bincode(&prismadesk_proto::ReliableControlHeader {
+            reliable_seq: 1,
+            cumulative_ack: 0,
+        })
+        .unwrap();
+        assert!(header.len() + encoded.len() <= prismadesk_net::MAX_FRAGMENTED_MESSAGE_BYTES);
+    }
+
+    #[test]
+    fn host_key_mismatch_error_message_leaks_no_key_material() {
+        let rendered = ClientError::HostKeyMismatch.to_string();
+        assert_eq!(
+            rendered,
+            "host identity public key does not match the pinned fingerprint"
+        );
+        assert!(!rendered.contains("0x"));
+    }
+
+    #[test]
+    fn matching_pinned_host_pubkey_is_accepted_and_exposed_while_mismatch_is_rejected() {
+        let key = [0x5a; 32];
+        // A matching pin passes verification and yields the observed key recorded on the session.
+        assert_eq!(
+            verify_signaled_host_pubkey(Some(&key), &key).expect("matching pin accepted"),
+            key
+        );
+        // First-use trust (no pin yet) also exposes the signaling-supplied key for pinning.
+        assert_eq!(
+            verify_signaled_host_pubkey(None, &key).expect("first-use trust exposes observed key"),
+            key
+        );
+        // A different pinned key aborts before key derivation and never echoes key material.
+        let other = [0xa5; 32];
+        let err =
+            verify_signaled_host_pubkey(Some(&other), &key).expect_err("mismatched pin must fail");
+        assert!(matches!(err, ClientError::HostKeyMismatch));
+        assert!(!err.to_string().contains("5a5a"));
+        assert!(!err.to_string().contains("a5a5"));
     }
 }

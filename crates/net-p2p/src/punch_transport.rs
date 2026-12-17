@@ -17,18 +17,36 @@
 //!   queue are untouched, and media/control events already decoded during the race are queued
 //!   for [`HybridSessionTransport::recv_event`], so the stream continues across the switch.
 //!   [`HybridSessionTransport::poll_maintenance`] fails a silent direct path back to the relay
-//!   while the relay ticket is still valid.
+//!   while the relay ticket is still valid. A `RelayTls443` connection whose reader/writer tasks
+//!   exit (EOF or I/O error) is marked dead and automatically fails back to `RelayUdp` on the
+//!   next maintenance tick.
 //! * **Fragmentation.** Control, cursor and audio payloads larger than `MAX_FRAGMENT_PAYLOAD`
 //!   (1152 bytes, chosen so the sealed datagram stays under the 1360-byte safe UDP MTU) are split
 //!   into `FLAG_FRAGMENT` datagrams carrying an 8-byte `[message_id u32 | index u16 | count u16]`
 //!   header (big-endian) and reassembled by `accept_fragment`, up to
-//!   `MAX_FRAGMENTED_MESSAGE_BYTES` (8 MiB) per message. Video shards are sent whole.
-//! * **Reliable control.** [`HybridSessionTransport::send_control`] prefixes the encoded message
-//!   with a `ReliableControlHeader` (`reliable_seq`, piggybacked `cumulative_ack`) and sets
-//!   `FLAG_RELIABLE_CONTROL`; the receiver delivers messages in sequence order and answers each
-//!   with a `ControlAckPacket` (`FLAG_CONTROL_ACK`, cumulative ack plus 64-bit selective
-//!   bitmap). Unacked messages are retransmitted with capped exponential backoff until acked or
-//!   dropped after `RELIABLE_CONTROL_MAX_RETRIES` retransmissions.
+//!   `MAX_FRAGMENTED_MESSAGE_BYTES` (8 MiB) per message. Large fragmented sends are paced in
+//!   short bursts (`FRAGMENT_PACING_BATCH` fragments followed by a brief pause) so a 5000+
+//!   fragment payload cannot dump its whole packet sequence range into the socket at once.
+//!   Incomplete reassemblies expire after `CONTROL_REASSEMBLY_TIMEOUT` (5 s) scaled by the
+//!   message's fragment count and refreshed on every incoming fragment, so multi-megabyte paced
+//!   sends complete on slow links while truly abandoned partial messages are still purged.
+//!   Video shards are sent whole.
+//! * **Reliable control.** [`HybridSessionTransport::send_control`] validates the complete framed
+//!   size (`ReliableControlHeader` plus encoded message, at most
+//!   `MAX_FRAGMENTED_MESSAGE_BYTES`) and the send-queue limits (message count and total queued
+//!   bytes) *before* allocating a `reliable_seq`, so rejected messages never leave permanent
+//!   sequence gaps. Accepted messages are prefixed with a `ReliableControlHeader` (`reliable_seq`,
+//!   piggybacked `cumulative_ack`) and sent with `FLAG_RELIABLE_CONTROL`; the receiver delivers
+//!   messages in strict sequence order and answers each with a `ControlAckPacket`
+//!   (`FLAG_CONTROL_ACK`, cumulative ack plus 64-bit selective bitmap). `cumulative_ack` only
+//!   advances on a real message with the next expected sequence number; missing sequences are
+//!   never skipped or falsely ACKed. Unacked state messages are retransmitted with capped
+//!   exponential backoff until acknowledged or the session ends (no retry limit and no eviction
+//!   of unacknowledged entries; when the queue is full new messages are rejected instead).
+//!   Non-empty `InputBatch` messages containing only `MouseMoveAbsolute` / `MouseMoveRelative`
+//!   events and liveness `Ping` / `Pong` messages bypass the reliable stream and are sent as
+//!   urgent, unreliable datagrams so a large pending or slowly fragmented state message cannot
+//!   block heartbeats.
 //! * **Maintenance ticks.** [`HybridSessionTransport::recv_event`] runs a maintenance tick every
 //!   80 ms while waiting for datagrams, so retransmits, relay keepalives and failback continue as
 //!   long as the receive loop is pumped; callers without a receive loop can call
@@ -54,7 +72,7 @@ use tokio::task::JoinHandle;
 
 use prismadesk_proto::{
     AudioPacket, ChannelKind, ControlAckPacket, ControlMessage, CursorFastUpdate,
-    EndpointCandidate, NatType, ProtoError, RelayAllocation, RelayControlPacket,
+    EndpointCandidate, InputEvent, NatType, ProtoError, RelayAllocation, RelayControlPacket,
     ReliableControlHeader, StunProbeMessage, TransportTier, VideoShardHeader, WireHeader,
     decode_bincode, encode_bincode,
 };
@@ -84,7 +102,8 @@ pub struct ActivePathState {
 #[derive(Debug)]
 pub enum InboundMediaEvent {
     /// A decoded control message. Reliable control messages arrive in reliable-sequence order;
-    /// unreliable ones are delivered as they arrive.
+    /// unreliable ones (including pure pointer-move `InputBatch` messages sent via the
+    /// latest-state-wins path) are delivered as they arrive.
     Control(ControlMessage),
     /// One decrypted video FEC shard, still to be fed to the FEC frame assembler.
     VideoShard {
@@ -113,22 +132,44 @@ pub const MAX_FRAGMENTED_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
 const CONTROL_FRAGMENT_HEADER_LEN: usize = 8;
 // Concurrent incomplete reassemblies per transport; the oldest entry is evicted when full.
 const MAX_PENDING_CONTROL_MESSAGES: usize = 32;
-// Incomplete reassemblies older than this are purged the next time a fragment arrives.
+// Base timeout for an incomplete reassembly. The effective timeout is this base plus
+// `REASSEMBLY_TIMEOUT_PER_FRAGMENT_MS` per expected fragment (capped at
+// `MAX_CONTROL_REASSEMBLY_TIMEOUT`) and is refreshed on every well-formed fragment, so slow
+// multi-megabyte sends complete while abandoned partial messages are still purged.
 const CONTROL_REASSEMBLY_TIMEOUT: Duration = Duration::from_secs(5);
+// Additional reassembly lifetime granted per expected fragment (2 ms x ~7300 fragments ≈ 14.6 s
+// for an 8 MiB message).
+const REASSEMBLY_TIMEOUT_PER_FRAGMENT_MS: u64 = 2;
+// Upper bound on the scaled reassembly timeout for very large fragmented messages.
+const MAX_CONTROL_REASSEMBLY_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Maximum encoded length of a `ReliableControlHeader` (two bincode varint `u32` fields, each at
+/// most a marker byte plus four bytes). Used as a conservative pre-allocation size bound so an
+/// oversized message can be rejected before any reliable sequence number or queue entry exists.
+pub const RELIABLE_CONTROL_HEADER_MAX_LEN: usize = 10;
+/// Maximum number of unacknowledged reliable control messages kept in the send queue. When full,
+/// new messages are rejected (never evicting unacked entries, which would create a sequence gap).
+pub const MAX_PENDING_RELIABLE_CONTROL_MESSAGES: usize = 256;
+/// Maximum total encoded control bytes kept in the reliable control send queue. When adding a
+/// message would exceed this budget it is rejected without consuming a reliable sequence number.
+pub const MAX_PENDING_RELIABLE_CONTROL_BYTES: usize = 16 * 1024 * 1024;
 
 /// Reliable control retransmission parameters.
 // Base retransmission timeout; doubles per retry up to `RELIABLE_CONTROL_MAX_RTO`.
 const RELIABLE_CONTROL_INITIAL_RTO: Duration = Duration::from_millis(80);
 // Upper bound on the backed-off retransmission timeout.
 const RELIABLE_CONTROL_MAX_RTO: Duration = Duration::from_millis(400);
-// Retransmissions attempted before an unacked message is dropped from the send queue.
-const RELIABLE_CONTROL_MAX_RETRIES: u8 = 12;
-// Send-queue capacity; inserting beyond this evicts the lowest sequence number still queued.
-const MAX_INFLIGHT_RELIABLE_CONTROL: usize = 256;
-// Buffered out-of-order receive messages before the window is force-advanced.
+// Buffered out-of-order receive messages. When full, newly arriving out-of-order messages are
+// dropped without acknowledgement so the sender retransmits them later; the receive window is
+// never force-advanced across a missing sequence number.
 const MAX_OOO_RELIABLE_CONTROL: usize = 64;
-// Age of the oldest buffered out-of-order message at which the receive window is force-advanced.
-const OOO_RELIABLE_FLUSH_TIMEOUT: Duration = Duration::from_millis(300);
+
+// Fragment pacing: number of fragments sent in one burst before yielding to the executor and
+// pausing briefly. Unfragmented payloads and messages shorter than one batch are not delayed.
+const FRAGMENT_PACING_BATCH: usize = 32;
+// Short pause inserted between fragment bursts so a multi-megabyte payload (5000+ fragments)
+// does not blast thousands of datagrams / packet_seq values into the socket at once.
+const FRAGMENT_PACING_INTERVAL: Duration = Duration::from_micros(250);
 
 /// Default dead-path threshold before automatically failing back from Direct P2P to Relay hot-standby.
 pub const DEFAULT_DIRECT_FAILBACK_TIMEOUT: Duration = Duration::from_millis(2500);
@@ -153,28 +194,52 @@ struct PendingControlMessage {
     received: usize,
     /// Total bytes accumulated so far, checked against `MAX_FRAGMENTED_MESSAGE_BYTES`.
     bytes: usize,
-    /// Instant the first fragment arrived; drives expiry and oldest-first eviction.
+    /// Instant the first fragment arrived; drives oldest-first eviction.
     first_seen: Instant,
+    /// Instant the most recent well-formed fragment (including duplicates) arrived; drives the
+    /// size-scaled expiry check so slow multi-megabyte sends are not discarded mid-flight.
+    last_update: Instant,
 }
 
-/// A reliable control message kept until acknowledged or retry-exhausted.
+/// Active TCP-443 relay connection state shared with its reader/writer tasks.
+struct TcpRelayConnection {
+    /// Relay address, also used as the source tag for inbound frames from this connection.
+    addr: SocketAddr,
+    /// Outbound frame queue feeding the writer task.
+    tx: mpsc::Sender<Bytes>,
+    /// Cleared when either task exits (I/O error, EOF, abort or channel close).
+    alive: Arc<AtomicBool>,
+}
+
+/// Marks a TCP relay connection dead when its reader or writer task exits, including on abort.
+struct TcpConnectionGuard(Arc<AtomicBool>);
+
+impl Drop for TcpConnectionGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// A reliable control message kept until acknowledged (or the session ends).
 #[derive(Clone)]
 struct PendingReliableControl {
     /// Encoded `ControlMessage` without the reliable header, reframed on every transmission.
     control_bytes: Bytes,
     /// Instant of the last transmission, compared against the current RTO.
     last_sent: Instant,
-    /// Retransmission count; also selects the exponential backoff step.
-    retries: u8,
+    /// Retransmission count; selects the exponential backoff step (capped at 3) and never
+    /// causes the message to be dropped.
+    retries: u32,
 }
 
 /// Receive-side state of the in-order reliable control channel.
 #[derive(Default)]
 struct RxReliableState {
-    /// Highest reliable sequence number delivered contiguously so far.
+    /// Highest reliable sequence number delivered contiguously so far; only advances when the
+    /// next expected sequence number is actually received.
     cumulative_ack: u32,
-    /// Buffered messages above `cumulative_ack`, keyed by sequence, with their arrival instant.
-    out_of_order: BTreeMap<u32, (ControlMessage, Instant)>,
+    /// Buffered messages above `cumulative_ack`, keyed by sequence.
+    out_of_order: BTreeMap<u32, ControlMessage>,
 }
 
 /// Single-socket session transport with relay hot-standby and direct P2P promotion.
@@ -213,7 +278,8 @@ pub struct HybridSessionTransport {
     punch_token: u64,
     /// Locally detected NAT type; `UdpBlocked` makes the relay race and failback prefer TCP-443.
     local_nat: RwLock<Option<NatType>>,
-    /// Relay allocation and the instant it was stored, checked against `expires_in_secs`.
+    /// Relay allocation and the instant it was last stored or refreshed (matching `BindAck` or
+    /// successfully sent keepalive), checked against `expires_in_secs`.
     relay_ticket: RwLock<Option<(RelayAllocation, Instant)>>,
     /// Set once a `BindAck` for this session arrives over UDP or TCP-443.
     relay_bound_ack: AtomicBool,
@@ -227,14 +293,17 @@ pub struct HybridSessionTransport {
     last_relay_keepalive: Mutex<Instant>,
     /// Direct-path silence threshold after which `poll_maintenance` fails back to the relay.
     direct_failback_timeout: RwLock<Duration>,
+    /// Base lifetime of an incomplete fragmented-message reassembly (normally
+    /// `CONTROL_REASSEMBLY_TIMEOUT`); injectable in tests to exercise expiry/refresh quickly.
+    reassembly_timeout_base: RwLock<Duration>,
     // TCP-443 disguised fallback relay state
-    /// Active TCP relay connection as `(relay_addr, outbound frame sender)`; the relay address is
-    /// also reported as the source of inbound frames from that connection.
-    tcp_tx: RwLock<Option<(SocketAddr, mpsc::Sender<Bytes>)>>,
-    /// Inbound TCP relay frames forwarded by the reader task to `recv_event`.
-    tcp_inbound_tx: mpsc::Sender<(Bytes, SocketAddr)>,
-    /// Receiving half of `tcp_inbound_tx`, locked while `recv_event` waits on it.
-    tcp_inbound_rx: tokio::sync::Mutex<mpsc::Receiver<(Bytes, SocketAddr)>>,
+    /// Active TCP relay connection (relay address, outbound frame sender and liveness flag). The
+    /// relay address is also reported as the source of inbound frames from that connection.
+    tcp_tx: RwLock<Option<TcpRelayConnection>>,
+    /// Receiving half of the current connection's inbound frame channel; `None` when no TCP relay
+    /// connection is installed or after its reader task exited and the channel was closed. The
+    /// transport keeps no sender clone, so the channel actually closes when the reader exits.
+    tcp_inbound_rx: tokio::sync::Mutex<Option<mpsc::Receiver<(Bytes, SocketAddr)>>>,
     /// Reader/writer tasks of the current TCP relay connection; aborted on replacement or drop.
     tcp_tasks: Mutex<Vec<JoinHandle<()>>>,
     // Reliable sequenced control channel state
@@ -248,14 +317,17 @@ pub struct HybridSessionTransport {
     tx_reliable_queue: Mutex<BTreeMap<u32, PendingReliableControl>>,
     /// Receive sequence window for reliable control.
     rx_reliable: Mutex<RxReliableState>,
-    /// Events decoded outside `recv_event` (punch race, reliable reordering, aged-OOO flush)
-    /// waiting to be returned by the next call.
+    /// Events decoded outside `recv_event` (punch race, reliable reordering) waiting to be
+    /// returned by the next call.
     ready_events: Mutex<VecDeque<InboundMediaEvent>>,
 }
 
 /// Aborts the TCP relay reader/writer tasks so they do not outlive the transport.
 impl Drop for HybridSessionTransport {
     fn drop(&mut self) {
+        if let Some(conn) = self.tcp_tx.get_mut().take() {
+            conn.alive.store(false, Ordering::Release);
+        }
         for task in self.tcp_tasks.get_mut().drain(..) {
             task.abort();
         }
@@ -366,7 +438,6 @@ impl HybridSessionTransport {
         cipher: Arc<SessionCipher>,
         punch_token: u64,
     ) -> Self {
-        let (tcp_inbound_tx, tcp_inbound_rx) = mpsc::channel(2048);
         let now = Instant::now();
         Self {
             socket,
@@ -385,9 +456,9 @@ impl HybridSessionTransport {
             last_inbound_instant: Mutex::new(now),
             last_relay_keepalive: Mutex::new(now),
             direct_failback_timeout: RwLock::new(DEFAULT_DIRECT_FAILBACK_TIMEOUT),
+            reassembly_timeout_base: RwLock::new(CONTROL_REASSEMBLY_TIMEOUT),
             tcp_tx: RwLock::new(None),
-            tcp_inbound_tx,
-            tcp_inbound_rx: tokio::sync::Mutex::new(tcp_inbound_rx),
+            tcp_inbound_rx: tokio::sync::Mutex::new(None),
             tcp_tasks: Mutex::new(Vec::new()),
             tx_reliable_seq: AtomicU32::new(1),
             has_pending_reliable: AtomicBool::new(false),
@@ -421,6 +492,21 @@ impl HybridSessionTransport {
         *self.relay_ticket.write() = Some((ticket, Instant::now()));
     }
 
+    /// Refreshes the stored relay ticket's activity timestamp after a matching relay `BindAck`
+    /// or a successfully sent `BindSession` keepalive.
+    ///
+    /// Does nothing when no ticket is stored or when the ticket has already expired locally, so
+    /// a stale ticket cannot be revived indefinitely.
+    fn refresh_relay_ticket(&self) {
+        let mut guard = self.relay_ticket.write();
+        if let Some((ticket, last_refreshed)) = guard.as_mut() {
+            let ttl = Duration::from_secs((ticket.expires_in_secs as u64).max(5));
+            if last_refreshed.elapsed() < ttl {
+                *last_refreshed = Instant::now();
+            }
+        }
+    }
+
     /// Returns `true` once a relay `BindAck` matching this session has been received over UDP or
     /// TCP-443. [`Self::start_punch_and_relay_race`] clears the flag when it stores a ticket.
     pub fn relay_bound_ack(&self) -> bool {
@@ -436,6 +522,90 @@ impl HybridSessionTransport {
     /// Returns how many reliable control messages are still awaiting acknowledgement.
     pub fn pending_reliable_control_count(&self) -> usize {
         self.tx_reliable_queue.lock().len()
+    }
+
+    /// Test-only: elapsed time since the stored relay ticket was last stored or refreshed.
+    #[cfg(test)]
+    pub(crate) fn relay_ticket_refreshed_elapsed_for_test(&self) -> Option<Duration> {
+        self.relay_ticket
+            .read()
+            .as_ref()
+            .map(|(_, at)| at.elapsed())
+    }
+
+    /// Test-only: whether the stored relay ticket is currently valid under its local TTL.
+    #[cfg(test)]
+    pub(crate) fn relay_ticket_is_valid_for_test(&self) -> bool {
+        self.has_valid_relay_ticket().is_some()
+    }
+
+    /// Test-only: move the stored relay ticket timestamp `by` into the past.
+    #[cfg(test)]
+    pub(crate) fn backdate_relay_ticket_for_test(&self, by: Duration) {
+        if let Some((_, at)) = self.relay_ticket.write().as_mut() {
+            if let Some(earlier) = Instant::now().checked_sub(by) {
+                *at = earlier;
+            }
+        }
+    }
+
+    /// Test-only: move the keepalive pacing timestamp `by` into the past.
+    #[cfg(test)]
+    pub(crate) fn backdate_relay_keepalive_for_test(&self, by: Duration) {
+        if let Some(earlier) = Instant::now().checked_sub(by) {
+            *self.last_relay_keepalive.lock() = earlier;
+        }
+    }
+
+    /// Test-only: next reliable control sequence number that `send_control` will assign.
+    #[cfg(test)]
+    pub(crate) fn next_reliable_control_seq_for_test(&self) -> u32 {
+        self.tx_reliable_seq.load(Ordering::Relaxed)
+    }
+
+    /// Test-only: override the base fragmented-reassembly timeout so refresh/expiry tests do not
+    /// have to wait for the 5 s default.
+    #[cfg(test)]
+    pub(crate) fn set_reassembly_timeout_base_for_test(&self, timeout: Duration) {
+        *self.reassembly_timeout_base.write() = timeout;
+    }
+
+    /// Test-only: feed one raw fragment payload directly into `accept_fragment`.
+    #[cfg(test)]
+    pub(crate) fn accept_fragment_for_test(
+        &self,
+        channel: ChannelKind,
+        plain: &[u8],
+    ) -> Option<Bytes> {
+        self.accept_fragment(channel, plain)
+    }
+
+    /// Test-only: number of incomplete fragmented reassemblies currently buffered.
+    #[cfg(test)]
+    pub(crate) fn pending_reassembly_count_for_test(&self) -> usize {
+        self.rx_fragments.lock().len()
+    }
+
+    /// Test-only: reassembly timeout computed for a message with `fragment_count` fragments
+    /// under the default base timeout.
+    #[cfg(test)]
+    pub(crate) fn reassembly_timeout_for_test(fragment_count: usize) -> Duration {
+        Self::reassembly_timeout(CONTROL_REASSEMBLY_TIMEOUT, fragment_count)
+    }
+
+    /// Test-only: whether the current TCP relay connection is marked alive.
+    #[cfg(test)]
+    pub(crate) fn tcp_relay_alive_for_test(&self) -> bool {
+        self.live_tcp_relay().is_some()
+    }
+
+    /// Test-only: whether an inbound TCP relay receiver is currently installed.
+    #[cfg(test)]
+    pub(crate) fn has_tcp_inbound_receiver_for_test(&self) -> bool {
+        match self.tcp_inbound_rx.try_lock() {
+            Ok(guard) => guard.is_some(),
+            Err(_) => true,
+        }
     }
 
     /// Sets how long a direct path may receive nothing before [`Self::poll_maintenance`] fails
@@ -469,7 +639,8 @@ impl HybridSessionTransport {
     }
 
     /// Returns the stored relay allocation if its local TTL has not elapsed, where the TTL is
-    /// `max(expires_in_secs, 5)` seconds counted from [`Self::set_relay_ticket`].
+    /// `max(expires_in_secs, 5)` seconds counted from the last activity refresh
+    /// ([`Self::set_relay_ticket`], a matching relay `BindAck`, or a successfully sent keepalive).
     fn has_valid_relay_ticket(&self) -> Option<RelayAllocation> {
         let guard = self.relay_ticket.read();
         let (ticket, stored_at) = guard.as_ref()?;
@@ -516,6 +687,75 @@ impl HybridSessionTransport {
         Ok(())
     }
 
+    /// Returns the current TCP-443 relay connection when its reader/writer tasks are alive.
+    fn live_tcp_relay(&self) -> Option<(SocketAddr, mpsc::Sender<Bytes>, Arc<AtomicBool>)> {
+        let guard = self.tcp_tx.read();
+        let conn = guard.as_ref()?;
+        if conn.alive.load(Ordering::Acquire) {
+            Some((conn.addr, conn.tx.clone(), Arc::clone(&conn.alive)))
+        } else {
+            None
+        }
+    }
+
+    /// Tears down the current TCP-443 relay connection: marks it dead, drops the outbound
+    /// sender, aborts its reader/writer tasks and closes the inbound frame channel so
+    /// `recv_event` stops polling a dead connection.
+    async fn clear_tcp_relay(&self) {
+        if let Some(conn) = self.tcp_tx.write().take() {
+            conn.alive.store(false, Ordering::Release);
+        }
+        let tasks: Vec<JoinHandle<()>> = {
+            let mut tasks = self.tcp_tasks.lock();
+            tasks.drain(..).collect()
+        };
+        for task in tasks {
+            task.abort();
+        }
+        *self.tcp_inbound_rx.lock().await = None;
+    }
+
+    /// Falls back to the UDP relay for `ticket`: sends a UDP `BindSession` to
+    /// `ticket.relay_udp_addr`, refreshes the stored ticket when that send succeeds, refreshes
+    /// the keepalive timestamp, installs `RelayUdp` as the active path, resets inbound activity
+    /// and returns the new path.
+    async fn failback_to_udp_relay(&self, ticket: &RelayAllocation) -> ActivePathState {
+        if let Ok(bind_raw) = Self::encode_relay_bind_datagram(
+            self.session_id,
+            &self.local_device_id,
+            ticket.auth_token,
+        ) {
+            if self
+                .send_udp_to(&bind_raw, ticket.relay_udp_addr)
+                .await
+                .is_ok()
+            {
+                self.refresh_relay_ticket();
+            }
+        }
+        *self.last_relay_keepalive.lock() = Instant::now();
+        let next_path = ActivePathState {
+            tier: TransportTier::RelayUdp,
+            remote_addr: normalize_socket_addr(ticket.relay_udp_addr),
+            is_relayed: true,
+            rtt_us: 0,
+        };
+        *self.active_path.write() = Some(next_path);
+        *self.last_inbound_instant.lock() = Instant::now();
+        next_path
+    }
+
+    /// Computes the reassembly expiry window for a message with `fragment_count` expected
+    /// fragments: `base` plus a per-fragment allowance, capped at
+    /// `MAX_CONTROL_REASSEMBLY_TIMEOUT`.
+    fn reassembly_timeout(base: Duration, fragment_count: usize) -> Duration {
+        let extra = Duration::from_millis(
+            (fragment_count as u64).saturating_mul(REASSEMBLY_TIMEOUT_PER_FRAGMENT_MS),
+        );
+        base.saturating_add(extra)
+            .min(MAX_CONTROL_REASSEMBLY_TIMEOUT)
+    }
+
     /// Transmits one already-sealed datagram over `path`.
     ///
     /// `RelayTls443` paths queue the datagram to the TCP relay writer task (awaiting channel
@@ -523,17 +763,17 @@ impl HybridSessionTransport {
     ///
     /// # Errors
     ///
-    /// Returns [`NetError::NoActiveTransportPath`] for a TCP path when no writer task is
+    /// Returns [`NetError::NoActiveTransportPath`] for a TCP path when no live writer task is
     /// connected or its channel has closed, and propagates UDP send errors.
     async fn send_over_path(&self, path: ActivePathState, datagram: Bytes) -> Result<(), NetError> {
         if path.tier == TransportTier::RelayTls443 {
-            let tx_opt = self.tcp_tx.read().as_ref().map(|(_, tx)| tx.clone());
-            let Some(tx) = tx_opt else {
+            let Some((_, tx, alive)) = self.live_tcp_relay() else {
                 return Err(NetError::NoActiveTransportPath);
             };
-            tx.send(datagram)
-                .await
-                .map_err(|_| NetError::NoActiveTransportPath)?;
+            if tx.send(datagram).await.is_err() {
+                alive.store(false, Ordering::Release);
+                return Err(NetError::NoActiveTransportPath);
+            }
             Ok(())
         } else {
             self.send_udp_to(&datagram, path.remote_addr).await
@@ -547,11 +787,13 @@ impl HybridSessionTransport {
     /// The ticket is stored first. Connecting and reading the ack length and body each have a
     /// 3-second timeout; the bind-frame writes are not bounded by a timeout. The ack must carry
     /// `ChannelKind::RelayEnvelope`, decode as `RelayControlPacket::BindAck`, and match this
-    /// `session_id`; its `peer_bound` flag is stored. On success any previous TCP relay tasks are
-    /// aborted and replaced by a writer task (draining a 2048-frame channel, skipping frames
-    /// longer than `u16::MAX`) and a reader task (forwarding each frame into the inbound channel
-    /// tagged with the relay address). Both tasks exit silently on I/O errors or frames shorter
-    /// than `WireHeader::LEN`. Finally the active path is set to `RelayTls443` and the
+    /// `session_id`; its `peer_bound` flag is stored and the stored relay ticket timestamp is
+    /// refreshed. On success any previous TCP relay connection/tasks are torn down and replaced by
+    /// a writer task (draining a 2048-frame channel, skipping frames longer than `u16::MAX`) and
+    /// a reader task (forwarding each frame into the connection's inbound channel tagged with the
+    /// relay address). Both tasks clear the connection's liveness flag when they exit on I/O
+    /// errors, EOF, malformed frames or abort; [`Self::poll_maintenance`] then falls back to the
+    /// UDP relay automatically. Finally the active path is set to `RelayTls443` and the
     /// inbound-activity and keepalive timestamps are refreshed.
     ///
     /// # Errors
@@ -574,7 +816,10 @@ impl HybridSessionTransport {
         let stream = tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(tls_addr))
             .await
             .map_err(|_| {
-                std::io::Error::new(std::io::ErrorKind::TimedOut, "TCP-443 relay connect timeout")
+                std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "TCP-443 relay connect timeout",
+                )
             })??;
         let _ = stream.set_nodelay(true);
         let (mut reader, mut writer) = stream.into_split();
@@ -594,7 +839,10 @@ impl HybridSessionTransport {
         let ack_len = tokio::time::timeout(Duration::from_secs(3), reader.read_u16())
             .await
             .map_err(|_| {
-                std::io::Error::new(std::io::ErrorKind::TimedOut, "TCP-443 relay BindAck timeout")
+                std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "TCP-443 relay BindAck timeout",
+                )
             })?? as usize;
         if ack_len < WireHeader::LEN {
             return Err(NetError::Protocol(
@@ -622,26 +870,30 @@ impl HybridSessionTransport {
         }) = decode_bincode::<RelayControlPacket>(&ack_buf[WireHeader::LEN..])
         {
             if session_id != self.session_id {
-                return Err(NetError::Protocol("TCP-443 relay session_id mismatch".into()));
+                return Err(NetError::Protocol(
+                    "TCP-443 relay session_id mismatch".into(),
+                ));
             }
             self.relay_bound_ack.store(true, Ordering::Release);
             self.relay_peer_bound.store(peer_bound, Ordering::Release);
+            self.refresh_relay_ticket();
         } else {
             return Err(NetError::Protocol(
                 "expected RelayControlPacket::BindAck from TCP-443 relay".into(),
             ));
         }
 
-        // Replace any prior TCP relay worker tasks cleanly
-        {
-            let mut tasks = self.tcp_tasks.lock();
-            for old in tasks.drain(..) {
-                old.abort();
-            }
-        }
+        // Replace any prior TCP relay connection and worker tasks cleanly. The old inbound
+        // receiver is dropped here so its reader task sees a closed channel and exits.
+        self.clear_tcp_relay().await;
 
         let (out_tx, mut out_rx) = mpsc::channel::<Bytes>(2048);
+        let (inbound_tx, inbound_rx) = mpsc::channel::<(Bytes, SocketAddr)>(2048);
+        let alive = Arc::new(AtomicBool::new(true));
+        let writer_alive = Arc::clone(&alive);
         let writer_task = tokio::spawn(async move {
+            // Clears the connection's liveness flag on any exit path, including abort.
+            let _dead_guard = TcpConnectionGuard(writer_alive);
             while let Some(datagram) = out_rx.recv().await {
                 let Ok(len) = u16::try_from(datagram.len()) else {
                     continue;
@@ -655,8 +907,9 @@ impl HybridSessionTransport {
             }
         });
 
-        let inbound_tx = self.tcp_inbound_tx.clone();
+        let reader_alive = Arc::clone(&alive);
         let reader_task = tokio::spawn(async move {
+            let _dead_guard = TcpConnectionGuard(reader_alive);
             loop {
                 let Ok(len) = reader.read_u16().await else {
                     break;
@@ -669,13 +922,22 @@ impl HybridSessionTransport {
                 if reader.read_exact(&mut frame).await.is_err() {
                     break;
                 }
-                if inbound_tx.send((Bytes::from(frame), tls_addr)).await.is_err() {
+                if inbound_tx
+                    .send((Bytes::from(frame), tls_addr))
+                    .await
+                    .is_err()
+                {
                     break;
                 }
             }
         });
 
-        *self.tcp_tx.write() = Some((tls_addr, out_tx));
+        *self.tcp_inbound_rx.lock().await = Some(inbound_rx);
+        *self.tcp_tx.write() = Some(TcpRelayConnection {
+            addr: tls_addr,
+            tx: out_tx,
+            alive,
+        });
         {
             let mut tasks = self.tcp_tasks.lock();
             tasks.push(writer_task);
@@ -903,7 +1165,8 @@ impl HybridSessionTransport {
         plaintext: &[u8],
     ) -> Result<(), NetError> {
         let flags = if urgent { WireHeader::FLAG_URGENT } else { 0 };
-        self.send_encrypted_datagram(channel, flags, plaintext).await
+        self.send_encrypted_datagram(channel, flags, plaintext)
+            .await
     }
 
     /// Seals `plaintext` into an encrypted datagram and sends it over the active path.
@@ -992,15 +1255,57 @@ impl HybridSessionTransport {
         Ok(framed.freeze())
     }
 
-    /// Sends a control message with ordered, reliable, retransmitted delivery.
+    /// Returns `true` for a non-empty `InputBatch` consisting solely of pointer-move events
+    /// (`MouseMoveAbsolute` / `MouseMoveRelative`), which use the unreliable latest-state-wins
+    /// path instead of the reliable control stream.
+    fn is_pure_pointer_move(msg: &ControlMessage) -> bool {
+        matches!(
+            msg,
+            ControlMessage::InputBatch(events)
+                if !events.is_empty()
+                    && events.iter().all(|event| matches!(
+                        event,
+                        InputEvent::MouseMoveAbsolute { .. } | InputEvent::MouseMoveRelative { .. }
+                    ))
+        )
+    }
+
+    /// Returns `true` for idempotent liveness messages (`Ping` / `Pong`), which bypass the
+    /// reliable stream and are sent as urgent single-datagram messages so heartbeats are never
+    /// blocked behind large pending or slowly fragmented reliable traffic.
+    fn is_unreliable_liveness(msg: &ControlMessage) -> bool {
+        matches!(
+            msg,
+            ControlMessage::Ping { .. } | ControlMessage::Pong { .. }
+        )
+    }
+
+    /// Sends a control message with ordered, reliable, retransmitted delivery, except for
+    /// liveness messages and pure pointer-move batches which use the unreliable path.
     ///
-    /// First pumps `poll_reliable_retransmits` if an earlier message is still pending. The encoded
-    /// message is prefixed with a `ReliableControlHeader` carrying the next `reliable_seq` and the
-    /// current cumulative receive ack, then queued with zero retries; if the queue already holds
-    /// `MAX_INFLIGHT_RELIABLE_CONTROL` (256) entries, the lowest sequence number is evicted first.
-    /// The framed payload is sent on `ChannelKind::Control` with
-    /// `FLAG_URGENT | FLAG_RELIABLE_CONTROL` and is fragmented when it exceeds
-    /// `MAX_FRAGMENT_PAYLOAD`.
+    /// `Ping` and `Pong` are idempotent liveness messages: they are encoded and sent once on
+    /// `ChannelKind::Control` with `FLAG_URGENT` (no reliable header), consuming no reliable
+    /// sequence number and never touching or blocking the reliable queue. Likewise a non-empty
+    /// `InputBatch` whose events are all `MouseMoveAbsolute` or `MouseMoveRelative` is sent
+    /// once with `FLAG_URGENT` (fragmented if needed). Any batch containing a button, wheel,
+    /// touch, stylus, keyboard or other event — and every other `ControlMessage` — uses the
+    /// reliable path.
+    ///
+    /// On the reliable path, earlier pending messages are first pumped via
+    /// `poll_reliable_retransmits`. Before a reliable sequence number is allocated, the encoded
+    /// message is checked against `MAX_FRAGMENTED_MESSAGE_BYTES` (using the conservative
+    /// `RELIABLE_CONTROL_HEADER_MAX_LEN` bound and then the exact framed payload length) and the
+    /// send queue is checked against `MAX_PENDING_RELIABLE_CONTROL_MESSAGES` and
+    /// `MAX_PENDING_RELIABLE_CONTROL_BYTES`. Any rejection returns an error with the sequence
+    /// counter and queue completely unchanged, so no permanent sequence gap can be created. The
+    /// accepted message is prefixed with a `ReliableControlHeader` carrying the next
+    /// `reliable_seq` and the current cumulative receive ack, then queued with zero retries and
+    /// committed together with the sequence increment under the queue lock. Unacknowledged state
+    /// messages are never evicted by a retry limit or a queue-size cap: they stay queued and are
+    /// retransmitted until acknowledged or the session ends; when the queue is full new messages
+    /// are rejected rather than evicting unacked entries. The framed payload is sent on
+    /// `ChannelKind::Control` with `FLAG_URGENT | FLAG_RELIABLE_CONTROL` and is fragmented
+    /// when it exceeds `MAX_FRAGMENT_PAYLOAD`.
     ///
     /// The queue entry is inserted before sending, so a message whose initial send fails (for
     /// example because no path is active yet) stays queued for retransmission once a path exists.
@@ -1008,24 +1313,69 @@ impl HybridSessionTransport {
     /// # Errors
     ///
     /// Returns bincode encoding errors, [`NetError::Protocol`] if the framed message exceeds
-    /// `MAX_FRAGMENTED_MESSAGE_BYTES`, and send errors from the active path.
+    /// `MAX_FRAGMENTED_MESSAGE_BYTES` or the reliable send queue is full, and send errors from
+    /// the active path.
     pub async fn send_control(&self, msg: &ControlMessage) -> Result<(), NetError> {
+        if Self::is_pure_pointer_move(msg) || Self::is_unreliable_liveness(msg) {
+            let body = encode_bincode(msg)?;
+            return self
+                .send_fragmentable(ChannelKind::Control, true, &body)
+                .await;
+        }
         if self.has_pending_reliable.load(Ordering::Relaxed) {
             let _ = self.poll_reliable_retransmits().await;
         }
         let control_bytes = encode_bincode(msg)?;
-        let reliable_seq = self.tx_reliable_seq.fetch_add(1, Ordering::Relaxed);
-        let framed = self.build_reliable_control_payload(reliable_seq, &control_bytes)?;
 
+        // Conservative pre-check against the worst-case reliable header size, before touching
+        // the sequence counter or queue. The exact framed length is checked again below.
+        if control_bytes
+            .len()
+            .saturating_add(RELIABLE_CONTROL_HEADER_MAX_LEN)
+            > MAX_FRAGMENTED_MESSAGE_BYTES
         {
+            return Err(NetError::Protocol(format!(
+                "reliable control message too large: {} payload bytes plus header exceeds {} byte limit",
+                control_bytes.len(),
+                MAX_FRAGMENTED_MESSAGE_BYTES
+            )));
+        }
+
+        let framed = {
             let mut q = self.tx_reliable_queue.lock();
-            if q.len() >= MAX_INFLIGHT_RELIABLE_CONTROL {
-                if let Some(&oldest) = q.keys().next() {
-                    q.remove(&oldest);
-                }
+            if q.len() >= MAX_PENDING_RELIABLE_CONTROL_MESSAGES {
+                return Err(NetError::Protocol(format!(
+                    "reliable control queue full: {} messages awaiting acknowledgement (limit {})",
+                    q.len(),
+                    MAX_PENDING_RELIABLE_CONTROL_MESSAGES
+                )));
             }
+            let queued_bytes: usize = q.values().map(|entry| entry.control_bytes.len()).sum();
+            if queued_bytes.saturating_add(control_bytes.len()) > MAX_PENDING_RELIABLE_CONTROL_BYTES
+            {
+                return Err(NetError::Protocol(format!(
+                    "reliable control queue full: {} + {} queued bytes exceeds {} byte limit",
+                    queued_bytes,
+                    control_bytes.len(),
+                    MAX_PENDING_RELIABLE_CONTROL_BYTES
+                )));
+            }
+
+            // Validate the exact framed payload with a candidate sequence number without
+            // advancing the counter, then commit sequence + queue entry together under the lock.
+            let candidate_seq = self.tx_reliable_seq.load(Ordering::Relaxed);
+            let framed = self.build_reliable_control_payload(candidate_seq, &control_bytes)?;
+            if framed.len() > MAX_FRAGMENTED_MESSAGE_BYTES {
+                return Err(NetError::Protocol(format!(
+                    "reliable control message too large: {} framed bytes exceeds {} byte limit",
+                    framed.len(),
+                    MAX_FRAGMENTED_MESSAGE_BYTES
+                )));
+            }
+            self.tx_reliable_seq
+                .store(candidate_seq.wrapping_add(1), Ordering::Relaxed);
             q.insert(
-                reliable_seq,
+                candidate_seq,
                 PendingReliableControl {
                     control_bytes,
                     last_sent: Instant::now(),
@@ -1033,7 +1383,8 @@ impl HybridSessionTransport {
                 },
             );
             self.has_pending_reliable.store(true, Ordering::Release);
-        }
+            framed
+        };
 
         self.send_fragmentable_with_flags(
             ChannelKind::Control,
@@ -1090,9 +1441,11 @@ impl HybridSessionTransport {
     /// (app catalogs, PNG clipboards up to 8 MiB, cursor shape bitmaps, multi-channel lossless
     /// 48 kHz PCM audio) are split into `body.len().div_ceil(MAX_FRAGMENT_PAYLOAD)` chunks. Each
     /// chunk is sealed as a `FLAG_FRAGMENT` datagram whose plaintext is the 8-byte big-endian
-    /// `[message_id u32 | index u16 | count u16]` header followed by the chunk. The task yields to
-    /// the executor after every fourth fragment so the receiver can drain its socket buffer.
-    /// Reassembly is done by `accept_fragment`.
+    /// `[message_id u32 | index u16 | count u16]` header followed by the chunk. The task yields
+    /// to the executor after every `FRAGMENT_PACING_BATCH` (32) fragments and pauses for
+    /// `FRAGMENT_PACING_INTERVAL` (250 µs) before the next burst, so large messages (5000+
+    /// fragments) pace their `packet_seq` advance and do not flood the socket; small messages and
+    /// bursts shorter than one batch incur no delay. Reassembly is done by `accept_fragment`.
     ///
     /// A send error mid-way abandons the remaining fragments; the receiver discards the partial
     /// message when it expires after `CONTROL_REASSEMBLY_TIMEOUT`.
@@ -1127,15 +1480,13 @@ impl HybridSessionTransport {
             plain.put_u16(index as u16);
             plain.put_u16(fragment_count as u16);
             plain.extend_from_slice(chunk);
-            self.send_encrypted_datagram(
-                channel,
-                extra_flags | WireHeader::FLAG_FRAGMENT,
-                &plain,
-            )
-            .await?;
-            // Let the receiver drain between fragments instead of overflowing its socket buffer.
-            if index % 4 == 3 {
+            self.send_encrypted_datagram(channel, extra_flags | WireHeader::FLAG_FRAGMENT, &plain)
+                .await?;
+            // Let the receiver drain between bursts rather than dumping thousands of fragments
+            // (and advancing packet_seq that many times) in a single burst.
+            if (index + 1) % FRAGMENT_PACING_BATCH == 0 && index + 1 < fragment_count {
                 tokio::task::yield_now().await;
+                tokio::time::sleep(FRAGMENT_PACING_INTERVAL).await;
             }
         }
         Ok(())
@@ -1171,14 +1522,14 @@ impl HybridSessionTransport {
             .await
     }
 
-    /// Retransmits due reliable control messages and drops retry-exhausted ones.
+    /// Retransmits due reliable control messages until they are acknowledged.
     ///
-    /// Returns immediately when no active path is installed, leaving the queue untouched. Each
-    /// entry with `retries >= RELIABLE_CONTROL_MAX_RETRIES` (12) is removed; otherwise it is
-    /// retransmitted once the time since `last_sent` reaches the RTO
-    /// `min(80 ms * 2^min(retries, 3), 400 ms)` (80, 160, 320, then 400 ms), incrementing `retries`
-    /// and refreshing `last_sent`. At most 8 messages are retransmitted per call, in reliable
-    /// sequence order. Retransmit send failures are ignored.
+    /// Returns immediately when no active path is installed, leaving the queue untouched. Every
+    /// queued message stays in the queue until acknowledged or the session ends; there is no
+    /// retry limit and no eviction. A message is retransmitted once the time since `last_sent`
+    /// reaches the RTO `min(80 ms * 2^min(retries, 3), 400 ms)` (80, 160, 320, then 400 ms),
+    /// incrementing `retries` and refreshing `last_sent`. At most 8 messages are retransmitted per
+    /// call, in reliable sequence order. Retransmit send failures are ignored.
     ///
     /// # Errors
     ///
@@ -1191,25 +1542,17 @@ impl HybridSessionTransport {
         let mut due: Vec<(u32, Bytes)> = Vec::new();
         {
             let mut q = self.tx_reliable_queue.lock();
-            let mut expired = Vec::new();
             for (&seq, entry) in q.iter_mut() {
-                if entry.retries >= RELIABLE_CONTROL_MAX_RETRIES {
-                    expired.push(seq);
-                    continue;
-                }
                 let rto = (RELIABLE_CONTROL_INITIAL_RTO * (1u32 << entry.retries.min(3)))
                     .min(RELIABLE_CONTROL_MAX_RTO);
                 if now.saturating_duration_since(entry.last_sent) >= rto {
                     entry.last_sent = now;
-                    entry.retries += 1;
+                    entry.retries = entry.retries.saturating_add(1);
                     due.push((seq, entry.control_bytes.clone()));
                     if due.len() >= 8 {
                         break;
                     }
                 }
-            }
-            for seq in expired {
-                q.remove(&seq);
             }
             self.has_pending_reliable
                 .store(!q.is_empty(), Ordering::Release);
@@ -1229,63 +1572,31 @@ impl HybridSessionTransport {
         Ok(())
     }
 
-    /// Force-advances the reliable-control receive window when its oldest buffered out-of-order
-    /// message has waited at least `OOO_RELIABLE_FLUSH_TIMEOUT` (300 ms).
-    ///
-    /// Sets `cumulative_ack` to the lowest buffered sequence number, delivers it and every
-    /// contiguous successor by pushing them onto the ready-event queue, and abandons still-missing
-    /// lower sequences so delivery cannot stall on a lost message. Does nothing when the
-    /// out-of-order buffer is empty or still young.
-    fn flush_aged_out_of_order_control(&self) {
-        let now = Instant::now();
-        let mut flushed = Vec::new();
-        {
-            let mut rx = self.rx_reliable.lock();
-            let Some(& (_, first_ts)) = rx.out_of_order.values().next() else {
-                return;
-            };
-            if now.saturating_duration_since(first_ts) < OOO_RELIABLE_FLUSH_TIMEOUT {
-                return;
-            }
-            if let Some((&first_seq, _)) = rx.out_of_order.iter().next() {
-                rx.cumulative_ack = first_seq;
-                if let Some((msg, _)) = rx.out_of_order.remove(&first_seq) {
-                    flushed.push(msg);
-                }
-                loop {
-                    let next_seq = rx.cumulative_ack + 1;
-                    let Some((next_msg, _)) = rx.out_of_order.remove(&next_seq) else {
-                        break;
-                    };
-                    rx.cumulative_ack = next_seq;
-                    flushed.push(next_msg);
-                }
-            }
-        }
-        if !flushed.is_empty() {
-            let mut ready = self.ready_events.lock();
-            for msg in flushed {
-                ready.push_back(InboundMediaEvent::Control(msg));
-            }
-        }
-    }
-
     /// Runs periodic transport maintenance and reports a path change.
     ///
     /// In order:
+    /// 0. If a TCP-443 relay connection exists but its reader/writer task marked it dead (EOF,
+    ///    I/O error or abort), tears that connection down. When `RelayTls443` is still the
+    ///    active path, falls back to `RelayUdp`: sends a UDP `BindSession` to
+    ///    `relay_udp_addr`, refreshes the still-valid ticket/keepalive timestamps, installs
+    ///    `RelayUdp` and returns the new path.
     /// 1. Retransmits unacknowledged `FLAG_RELIABLE_CONTROL` messages when any are queued.
-    /// 2. Flushes out-of-order reliable control messages that have aged out.
-    /// 3. If a stored relay ticket is still valid, sends a `BindSession` keepalive once at least
+    /// 2. If a stored relay ticket is still valid, sends a `BindSession` keepalive once at least
     ///    `RELAY_KEEPALIVE_INTERVAL` (15 s) has passed since the last one, so NAT bindings and the
-    ///    relay allocation stay live. The keepalive goes through the TCP relay channel when one is
-    ///    connected (`try_send`, so it is dropped if the channel is full) and otherwise over UDP
-    ///    to `relay_udp_addr`. Without a valid ticket the call returns `Ok(None)` at this point.
-    /// 4. If the active path is not relayed and nothing has arrived for longer than the failback
+    ///    relay allocation stay live. The keepalive goes through the live TCP relay writer
+    ///    (`try_send`); if that send fails because the writer is gone (closed/dead) the dead TCP
+    ///    connection is cleared and, when it was the active path, fails back to `RelayUdp`; on
+    ///    channel backpressure (full) or when no TCP relay is connected the keepalive is sent over
+    ///    UDP to `relay_udp_addr`. Only a keepalive that was actually sent refreshes the stored
+    ///    relay ticket timestamp, extending its local TTL so an active session keeps relay
+    ///    hot-standby past the ticket's initial lifetime. Without a valid ticket the call returns
+    ///    `Ok(None)` at this point.
+    /// 3. If the active path is not relayed and nothing has arrived for longer than the failback
     ///    timeout (default 2.5 s, see [`Self::set_direct_failback_timeout`]), fails back to the
-    ///    relay: the connected TCP relay if present; else a new TCP-443 connection when
-    ///    `local_nat` is `UdpBlocked` and `relay_tls_addr` is present; else `RelayUdp` after
-    ///    sending a `BindSession`. The new path is installed, inbound activity is reset, and the
-    ///    path is returned.
+    ///    relay: the live TCP relay if present; else a new TCP-443 connection when `local_nat` is
+    ///    `UdpBlocked` and `relay_tls_addr` is present; else `RelayUdp` after sending a
+    ///    `BindSession`. The new path is installed, inbound activity is reset, and the path is
+    ///    returned.
     ///
     /// # Errors
     ///
@@ -1295,7 +1606,26 @@ impl HybridSessionTransport {
         if self.has_pending_reliable.load(Ordering::Relaxed) {
             let _ = self.poll_reliable_retransmits().await;
         }
-        self.flush_aged_out_of_order_control();
+
+        let active_tier = self.active_path().map(|path| path.tier);
+
+        // A dead TCP relay connection (reader/writer exited or was aborted) must not linger as
+        // the active path: tear it down, and if it was active fail back to the UDP relay now.
+        let tcp_dead = self
+            .tcp_tx
+            .read()
+            .as_ref()
+            .is_some_and(|conn| !conn.alive.load(Ordering::Acquire));
+        if tcp_dead {
+            self.clear_tcp_relay().await;
+        }
+        if active_tier == Some(TransportTier::RelayTls443) && self.live_tcp_relay().is_none() {
+            let Some(ticket) = self.has_valid_relay_ticket() else {
+                return Ok(None);
+            };
+            let next_path = self.failback_to_udp_relay(&ticket).await;
+            return Ok(Some(next_path));
+        }
 
         let Some(ticket) = self.has_valid_relay_ticket() else {
             return Ok(None);
@@ -1317,11 +1647,38 @@ impl HybridSessionTransport {
                 &self.local_device_id,
                 ticket.auth_token,
             ) {
-                let tcp_tx = self.tcp_tx.read().as_ref().map(|(_, tx)| tx.clone());
-                if let Some(tx) = tcp_tx {
-                    let _ = tx.try_send(bind_raw);
-                } else {
-                    let _ = self.send_udp_to(&bind_raw, ticket.relay_udp_addr).await;
+                let mut sent_via_tcp = false;
+                let mut tcp_failed = false;
+                if let Some((_, tx, alive)) = self.live_tcp_relay() {
+                    match tx.try_send(bind_raw.clone()) {
+                        Ok(()) => sent_via_tcp = true,
+                        // Slow TCP link / full queue: keep TCP, send the keepalive over UDP so
+                        // the relay allocation and NAT bindings remain live.
+                        Err(mpsc::error::TrySendError::Full(_)) => {}
+                        Err(mpsc::error::TrySendError::Closed(_)) => {
+                            alive.store(false, Ordering::Release);
+                            tcp_failed = true;
+                        }
+                    }
+                } else if self.tcp_tx.read().is_some() {
+                    // A connection record exists but its tasks already marked it dead.
+                    tcp_failed = true;
+                }
+                if tcp_failed {
+                    self.clear_tcp_relay().await;
+                    if active_tier == Some(TransportTier::RelayTls443) {
+                        let next_path = self.failback_to_udp_relay(&ticket).await;
+                        return Ok(Some(next_path));
+                    }
+                }
+                if sent_via_tcp {
+                    self.refresh_relay_ticket();
+                } else if self
+                    .send_udp_to(&bind_raw, ticket.relay_udp_addr)
+                    .await
+                    .is_ok()
+                {
+                    self.refresh_relay_ticket();
                 }
             }
         }
@@ -1331,7 +1688,7 @@ impl HybridSessionTransport {
         if let Some(curr) = self.active_path() {
             let silence = self.last_inbound_instant.lock().elapsed();
             if !curr.is_relayed && silence > failback_timeout {
-                let tcp_active = self.tcp_tx.read().as_ref().map(|(addr, _)| *addr);
+                let tcp_active = self.live_tcp_relay().map(|(addr, _, _)| addr);
                 let next_path = if let Some(tls_addr) = tcp_active {
                     ActivePathState {
                         tier: TransportTier::RelayTls443,
@@ -1349,7 +1706,13 @@ impl HybridSessionTransport {
                         &self.local_device_id,
                         ticket.auth_token,
                     ) {
-                        let _ = self.send_udp_to(&bind_raw, ticket.relay_udp_addr).await;
+                        if self
+                            .send_udp_to(&bind_raw, ticket.relay_udp_addr)
+                            .await
+                            .is_ok()
+                        {
+                            self.refresh_relay_ticket();
+                        }
                     }
                     ActivePathState {
                         tier: TransportTier::RelayUdp,
@@ -1369,11 +1732,14 @@ impl HybridSessionTransport {
 
     /// Waits for and processes the next inbound event.
     ///
-    /// Events already queued (from the punch race, reliable reordering, or an aged out-of-order
-    /// flush) are returned first. Otherwise performs a biased `select!` over inbound TCP relay
-    /// frames, the UDP socket, and an 80 ms timer. Each frame or datagram is passed to
-    /// [`Self::handle_raw_datagram`]; when the timer fires, [`Self::poll_maintenance`] runs and a
-    /// failback result is returned as [`InboundMediaEvent::PathPromoted`].
+    /// Events already queued (from the punch race or reliable reordering) are returned first.
+    /// Otherwise performs a biased `select!` over inbound TCP relay
+    /// frames (when a live connection installed a receiver), the UDP socket, and an 80 ms timer.
+    /// Each frame or datagram is passed to [`Self::handle_raw_datagram`]. When the reader task
+    /// exits, its sender is dropped and the inbound channel closes; `recv_event` drops the closed
+    /// receiver and runs maintenance immediately so a dead `RelayTls443` path fails back to the
+    /// UDP relay. When the timer fires, [`Self::poll_maintenance`] runs and a failback result is
+    /// returned as [`InboundMediaEvent::PathPromoted`].
     ///
     /// Should be driven by a single task at a time; concurrent callers would compete for UDP
     /// datagrams. Duplicate, unauthenticated, or unrecognized datagrams produce no event and the
@@ -1393,22 +1759,42 @@ impl HybridSessionTransport {
             enum Step {
                 Udp(Result<(usize, SocketAddr), std::io::Error>),
                 Tcp((Bytes, SocketAddr)),
+                TcpClosed,
                 Tick,
             }
 
             // Biased so queued TCP relay frames drain before UDP; the 80 ms tick bounds idle time
-            // and drives maintenance even when no datagrams arrive.
+            // and drives maintenance even when no datagrams arrive. The transport holds no sender
+            // clone for the inbound channel, so when the reader task exits (EOF/error/abort) the
+            // channel closes and `recv()` yields `None` instead of waiting forever.
             let step = {
-                let mut tcp_rx = self.tcp_inbound_rx.lock().await;
-                tokio::select! {
-                    biased;
-                    Some(item) = tcp_rx.recv() => Step::Tcp(item),
-                    res = self.socket.recv_from(&mut buf) => Step::Udp(res),
-                    _ = tokio::time::sleep(Duration::from_millis(80)) => Step::Tick,
+                let mut tcp_rx_guard = self.tcp_inbound_rx.lock().await;
+                if let Some(tcp_rx) = tcp_rx_guard.as_mut() {
+                    tokio::select! {
+                        biased;
+                        item = tcp_rx.recv() => match item {
+                            Some(item) => Step::Tcp(item),
+                            None => Step::TcpClosed,
+                        },
+                        res = self.socket.recv_from(&mut buf) => Step::Udp(res),
+                        _ = tokio::time::sleep(Duration::from_millis(80)) => Step::Tick,
+                    }
+                } else {
+                    tokio::select! {
+                        biased;
+                        res = self.socket.recv_from(&mut buf) => Step::Udp(res),
+                        _ = tokio::time::sleep(Duration::from_millis(80)) => Step::Tick,
+                    }
                 }
             };
 
             match step {
+                Step::TcpClosed => {
+                    *self.tcp_inbound_rx.lock().await = None;
+                    if let Some(next_path) = self.poll_maintenance().await? {
+                        return Ok(InboundMediaEvent::PathPromoted(next_path));
+                    }
+                }
                 Step::Udp(res) => {
                     let (n, raw_src) = res?;
                     let src = normalize_socket_addr(raw_src);
@@ -1442,7 +1828,9 @@ impl HybridSessionTransport {
     ///   is returned as [`InboundMediaEvent::PathPromoted`] only when the path actually changed.
     ///   Unparseable STUN datagrams and probes with a wrong token or MAC yield `Ok(None)`.
     /// * `RelayEnvelope` — a body that decodes as `BindAck` with the matching `session_id` sets
-    ///   `relay_bound_ack` / `relay_peer_bound` and refreshes inbound activity. No event.
+    ///   `relay_bound_ack` / `relay_peer_bound`, refreshes the stored relay ticket timestamp
+    ///   (keeping a live relay allocation valid beyond its initial TTL), and refreshes inbound
+    ///   activity. No event.
     /// * `Handshake` — ignored; no event.
     /// * `Control`, `VideoShard`, `AudioFrame`, `CursorFastPath` — decrypted and authenticated by
     ///   the session cipher (replay window and AEAD), which also refreshes inbound activity.
@@ -1545,6 +1933,7 @@ impl HybridSessionTransport {
                         if session_id == self.session_id {
                             self.relay_bound_ack.store(true, Ordering::Release);
                             self.relay_peer_bound.store(peer_bound, Ordering::Release);
+                            self.refresh_relay_ticket();
                             *self.last_inbound_instant.lock() = Instant::now();
                         }
                     }
@@ -1626,10 +2015,11 @@ impl HybridSessionTransport {
     /// Applies a `ControlAckPacket` to the reliable send queue.
     ///
     /// Removes every queued message with `seq <= ack_seq`, plus `seq = ack_seq + 1 + bit` for
-    /// each set bit in the 64-bit `selective_bitmap`. When the bitmap is non-zero, up to 4
-    /// remaining messages below the highest selectively acknowledged sequence that have not been
-    /// sent for at least 15 ms are retransmitted immediately (fast retransmit), counting as a
-    /// retry. Retransmissions are fragmented when necessary; send failures are ignored.
+    /// each set bit in the 64-bit `selective_bitmap`. Messages are only ever removed once
+    /// acknowledged this way. When the bitmap is non-zero, up to 4 remaining messages below the
+    /// highest selectively acknowledged sequence that have not been sent for at least 15 ms are
+    /// retransmitted immediately (fast retransmit), incrementing their retry count.
+    /// Retransmissions are fragmented when necessary; send failures are ignored.
     async fn handle_control_ack(&self, ack: ControlAckPacket) {
         let mut fast_retransmit: Vec<(u32, Bytes)> = Vec::new();
         let now = Instant::now();
@@ -1648,12 +2038,11 @@ impl HybridSessionTransport {
                 // Fast-retransmit gaps below `highest_selective`
                 for (&seq, entry) in q.iter_mut() {
                     if seq < highest_selective
-                        && entry.retries < RELIABLE_CONTROL_MAX_RETRIES
                         && now.saturating_duration_since(entry.last_sent)
                             >= Duration::from_millis(15)
                     {
                         entry.last_sent = now;
-                        entry.retries += 1;
+                        entry.retries = entry.retries.saturating_add(1);
                         fast_retransmit.push((seq, entry.control_bytes.clone()));
                         if fast_retransmit.len() >= 4 {
                             break;
@@ -1685,14 +2074,17 @@ impl HybridSessionTransport {
     /// up to that sequence. On the receive side, sequence 0 is delivered immediately; duplicates
     /// (`seq <= cumulative_ack` or already buffered) are dropped; the next expected sequence
     /// advances `cumulative_ack` and drains contiguous buffered successors; later sequences are
-    /// buffered up to `MAX_OOO_RELIABLE_CONTROL` (64). When the buffer is full, the new message is
-    /// still inserted and the window is force-advanced to the lowest buffered sequence, dropping
-    /// any gap so delivery cannot stall.
+    /// buffered up to `MAX_OOO_RELIABLE_CONTROL` (64). `cumulative_ack` only advances when a real
+    /// message with the next expected sequence arrives — missing sequence numbers are never
+    /// skipped and ACKs are never forged. When the out-of-order buffer is full, a newly arriving
+    /// out-of-order message is dropped without acknowledgement so the sender retransmits it; once
+    /// the missing sequence arrives the buffered successors drain in order.
     ///
     /// A `ControlAckPacket` carrying `cumulative_ack` and a 64-bit selective bitmap starting at
-    /// `cumulative_ack + 1` is sent to `src` (or over the active path) for every valid reliable
-    /// frame, including duplicates and out-of-order ones. The first message ready for delivery is
-    /// returned; any additional ones are queued for the next [`Self::recv_event`] call.
+    /// `cumulative_ack + 1` is sent to `src` (or over the active path) for every accepted,
+    /// duplicate, or in-order reliable frame. A newly arrived out-of-order frame dropped because
+    /// the buffer is full is not acknowledged. The first message ready for delivery is returned;
+    /// any additional ones are queued for the next [`Self::recv_event`] call.
     ///
     /// # Errors
     ///
@@ -1731,31 +2123,19 @@ impl HybridSessionTransport {
                 out.push(msg);
                 loop {
                     let next_seq = rx.cumulative_ack + 1;
-                    let Some((next_msg, _)) = rx.out_of_order.remove(&next_seq) else {
+                    let Some(next_msg) = rx.out_of_order.remove(&next_seq) else {
                         break;
                     };
                     rx.cumulative_ack = next_seq;
                     out.push(next_msg);
                 }
             } else if rx.out_of_order.len() < MAX_OOO_RELIABLE_CONTROL {
-                rx.out_of_order.insert(seq, (msg, Instant::now()));
+                rx.out_of_order.insert(seq, msg);
             } else {
-                // Bounded OOO buffer overflow safety valve: advance window without losing packet
-                rx.out_of_order.insert(seq, (msg, Instant::now()));
-                if let Some((&lowest, _)) = rx.out_of_order.iter().next() {
-                    rx.cumulative_ack = lowest;
-                    if let Some((m, _)) = rx.out_of_order.remove(&lowest) {
-                        out.push(m);
-                    }
-                    loop {
-                        let next_seq = rx.cumulative_ack + 1;
-                        let Some((next_msg, _)) = rx.out_of_order.remove(&next_seq) else {
-                            break;
-                        };
-                        rx.cumulative_ack = next_seq;
-                        out.push(next_msg);
-                    }
-                }
+                // Out-of-order buffer is full: drop this message without acknowledging it and
+                // without advancing the receive window. The sender retransmits the missing
+                // sequence (and later this one); no gap is skipped or falsely ACKed.
+                return Ok(None);
             }
 
             let mut selective_bitmap = 0u64;
@@ -1799,10 +2179,13 @@ impl HybridSessionTransport {
     /// declared size above `MAX_FRAGMENTED_MESSAGE_BYTES` plus one chunk, a mismatched `count` for
     /// an existing message, or a duplicate index.
     ///
-    /// Pending messages are keyed by `(channel, message_id)` and bounded: entries older than
-    /// `CONTROL_REASSEMBLY_TIMEOUT` (5 s) are purged on each call, at most
+    /// Pending messages are keyed by `(channel, message_id)` and bounded: at most
     /// `MAX_PENDING_CONTROL_MESSAGES` (32) are kept by evicting the oldest, and a message whose
-    /// accumulated bytes exceed `MAX_FRAGMENTED_MESSAGE_BYTES` is dropped.
+    /// accumulated bytes exceed `MAX_FRAGMENTED_MESSAGE_BYTES` is dropped. An incomplete message
+    /// expires when no well-formed fragment (including a duplicate from a retransmit) has arrived
+    /// for its size-scaled timeout — `reassembly_timeout_base` plus 2 ms per expected fragment,
+    /// capped at `MAX_CONTROL_REASSEMBLY_TIMEOUT` — so slow paced 8 MiB transfers complete while
+    /// truly abandoned partial messages are still purged on the next fragment arrival.
     fn accept_fragment(&self, channel: ChannelKind, plain: &[u8]) -> Option<Bytes> {
         if plain.len() < CONTROL_FRAGMENT_HEADER_LEN {
             return None;
@@ -1814,14 +2197,20 @@ impl HybridSessionTransport {
         if count == 0 || index >= count {
             return None;
         }
-        if count.saturating_mul(MAX_FRAGMENT_PAYLOAD) > MAX_FRAGMENTED_MESSAGE_BYTES + MAX_FRAGMENT_PAYLOAD {
+        if count.saturating_mul(MAX_FRAGMENT_PAYLOAD)
+            > MAX_FRAGMENTED_MESSAGE_BYTES + MAX_FRAGMENT_PAYLOAD
+        {
             return None;
         }
 
         let key = (channel, message_id);
         let now = Instant::now();
+        let base_timeout = *self.reassembly_timeout_base.read();
         let mut guard = self.rx_fragments.lock();
-        guard.retain(|_, pending| now.duration_since(pending.first_seen) <= CONTROL_REASSEMBLY_TIMEOUT);
+        guard.retain(|_, pending| {
+            let timeout = Self::reassembly_timeout(base_timeout, pending.fragments.len());
+            now.saturating_duration_since(pending.last_update) <= timeout
+        });
         if !guard.contains_key(&key) {
             if guard.len() >= MAX_PENDING_CONTROL_MESSAGES {
                 let oldest = guard
@@ -1839,12 +2228,19 @@ impl HybridSessionTransport {
                     received: 0,
                     bytes: 0,
                     first_seen: now,
+                    last_update: now,
                 },
             );
         }
 
         let pending = guard.get_mut(&key)?;
-        if pending.fragments.len() != count || pending.fragments[index].is_some() {
+        if pending.fragments.len() != count {
+            return None;
+        }
+        // Refresh on every well-formed fragment (including duplicates from a retransmission) so
+        // a slow or lossy multi-megabyte send is never discarded while it is still making progress.
+        pending.last_update = now;
+        if pending.fragments[index].is_some() {
             return None;
         }
         pending.bytes += chunk.len();

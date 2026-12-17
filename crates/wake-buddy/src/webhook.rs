@@ -27,7 +27,9 @@ pub const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_secs(8);
 #[derive(Debug, thiserror::Error)]
 pub enum WebhookError {
     /// The URL scheme is not `http`.
-    #[error("unsupported URL scheme `{0}` (only plain http:// is supported by the dependency-free client)")]
+    #[error(
+        "unsupported URL scheme `{0}` (only plain http:// is supported by the dependency-free client)"
+    )]
     UnsupportedScheme(String),
     /// The URL is missing a scheme, authority or valid port.
     #[error("invalid URL: {0}")]
@@ -63,21 +65,30 @@ pub struct ParsedUrl {
 }
 
 impl ParsedUrl {
-    /// `Host` header value (`host` or `host:port` when non-default).
+    /// `Host` header value (`host`, `host:port`, or `[ipv6]` / `[ipv6]:port`).
     pub fn host_header(&self) -> String {
-        if self.port == 80 {
-            self.host.clone()
+        let host = if self.host.contains(':') {
+            format!("[{}]", self.host)
         } else {
-            format!("{}:{}", self.host, self.port)
+            self.host.clone()
+        };
+        if self.port == 80 {
+            host
+        } else {
+            format!("{host}:{}", self.port)
         }
     }
 
-    /// Returns the `host:port` string passed to `TcpStream::connect`.
+    /// Returns the bracketed `host:port` string passed to `TcpStream::connect`.
     ///
-    /// DNS resolution happens inside `TcpStream::connect`. An IPv6 literal is returned without
-    /// brackets.
+    /// DNS resolution happens inside `TcpStream::connect`. IPv6 literals are wrapped in brackets
+    /// (`[::1]:8080`) so the port separator is unambiguous.
     pub fn connect_target(&self) -> String {
-        format!("{}:{}", self.host, self.port)
+        if self.host.contains(':') {
+            format!("[{}]:{}", self.host, self.port)
+        } else {
+            format!("{}:{}", self.host, self.port)
+        }
     }
 }
 
@@ -112,22 +123,36 @@ pub fn parse_http_url(url: &str) -> Result<ParsedUrl, WebhookError> {
         return Err(WebhookError::InvalidUrl(url.to_string()));
     }
 
-    // IPv6 literal: [::1]:8080
+    // IPv6 literal: [::1]:8080. After the closing bracket only the end of the authority or
+    // a `:port` suffix is valid, so `[::1]evil/x` cannot be smuggled through as a host.
     let (host, port) = if let Some(stripped) = authority.strip_prefix('[') {
         let end = stripped
             .find(']')
             .ok_or_else(|| WebhookError::InvalidUrl(url.to_string()))?;
         let host = &stripped[..end];
+        if host.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err(WebhookError::InvalidUrl(url.to_string()));
+        }
         let remainder = &stripped[end + 1..];
-        let port = match remainder.strip_prefix(':') {
-            Some(p) => p
-                .parse::<u16>()
-                .map_err(|_| WebhookError::InvalidUrl(url.to_string()))?,
-            None => 80,
+        let port = if remainder.is_empty() {
+            80
+        } else if let Some(p) = remainder.strip_prefix(':') {
+            p.parse::<u16>()
+                .map_err(|_| WebhookError::InvalidUrl(url.to_string()))?
+        } else {
+            return Err(WebhookError::InvalidUrl(url.to_string()));
         };
         (host.to_string(), port)
     } else {
-        match authority.rsplit_once(':') {
+        if authority.contains('[') || authority.contains(']') {
+            return Err(WebhookError::InvalidUrl(url.to_string()));
+        }
+        // An unbracketed authority with more than one colon is an unparenthesized IPv6 literal
+        // (for example `http://::1`); reject it instead of mis-parsing a host/port split.
+        if authority.matches(':').count() > 1 {
+            return Err(WebhookError::InvalidUrl(url.to_string()));
+        }
+        match authority.split_once(':') {
             Some((host, port)) => (
                 host.to_string(),
                 port.parse::<u16>()
@@ -321,12 +346,15 @@ struct MqttBridgeBody<'a> {
 }
 
 /// JSON body for a generic JSON POST webhook.
+///
+/// Matches the client-side `client-core` local webhook payload (`{"target":...,"power":"on"|"off"}`)
+/// so delegating a locally-failed webhook to serverd/wake-buddy keeps the same request semantics.
 #[derive(Serialize)]
 struct GenericBody<'a> {
-    /// Identifier of the device or entity to control.
-    entity_id: &'a str,
-    /// Action string, `turn_on` or `turn_off`.
-    action: &'a str,
+    /// Identifier of the device, entity or topic to control.
+    target: &'a str,
+    /// Power state string, `on` or `off`.
+    power: &'a str,
 }
 
 /// Executes a smart-plug webhook for a [`WebhookProvider`], optionally power-cycling first.
@@ -417,8 +445,8 @@ fn ensure_success(response: &HttpResponse) -> Result<(), WebhookError> {
 /// `WebhookProvider::HomeAssistantRest` strips trailing slashes from the base URL and targets
 /// `/api/services/switch/turn_on` or `turn_off`; `MqttBrokerHttpBridge` posts
 /// `{"topic":...,"payload":"ON"|"OFF"}` to the endpoint unchanged; and
-/// `GenericJsonPost` posts `{"entity_id":...,"action":"turn_on"|"turn_off"}` to the endpoint
-/// unchanged.
+/// `GenericJsonPost` posts `{"target":...,"power":"on"|"off"}` to the endpoint unchanged
+/// (identical to the local client-core webhook payload so delegated requests keep their meaning).
 pub fn build_request(
     provider: WebhookProvider,
     endpoint_url: &str,
@@ -447,8 +475,8 @@ pub fn build_request(
         }
         WebhookProvider::GenericJsonPost => {
             let body = serde_json::to_string(&GenericBody {
-                entity_id: entity_or_topic,
-                action: if turn_on { "turn_on" } else { "turn_off" },
+                target: entity_or_topic,
+                power: if turn_on { "on" } else { "off" },
             })
             .unwrap_or_else(|_| "{}".to_string());
             (endpoint_url.to_string(), body)
@@ -478,7 +506,13 @@ mod tests {
         let u = parse_http_url("http://[::1]:8080/x").expect("parse");
         assert_eq!(u.host, "::1");
         assert_eq!(u.port, 8080);
-        assert_eq!(u.connect_target(), "::1:8080");
+        assert_eq!(u.host_header(), "[::1]:8080");
+        assert_eq!(u.connect_target(), "[::1]:8080");
+
+        let u = parse_http_url("http://[2001:db8::1]/hook").expect("parse");
+        assert_eq!(u.port, 80);
+        assert_eq!(u.host_header(), "[2001:db8::1]");
+        assert_eq!(u.connect_target(), "[2001:db8::1]:80");
     }
 
     #[test]
@@ -489,6 +523,41 @@ mod tests {
         ));
         assert!(parse_http_url("example.com").is_err());
         assert!(parse_http_url("http://").is_err());
+    }
+
+    #[test]
+    fn rejects_malformed_ipv6_and_unbracketed_multi_colon_authorities() {
+        for bad in [
+            "http://[::1]evil/x",
+            "http://[::1]:8080evil/x",
+            "http://[::1]x",
+            "http://::1",
+            "http://::1/x",
+            "http://2001:db8::1/x",
+            "http://[::1",
+            "http://[]:8080",
+            "http://[not-ipv6]:80/",
+            "http://[::1]:/x",
+            "http://[::1]:99999/x",
+        ] {
+            assert!(
+                parse_http_url(bad).is_err(),
+                "{bad} must be rejected as malformed"
+            );
+        }
+
+        // Normal bracketed IPv6 literals still parse with the right default/explicit port.
+        let u = parse_http_url("http://[::1]:8080/x").expect("parse [::1]:8080");
+        assert_eq!(u.host, "::1");
+        assert_eq!(u.port, 8080);
+        assert_eq!(u.host_header(), "[::1]:8080");
+        assert_eq!(u.connect_target(), "[::1]:8080");
+
+        let u = parse_http_url("http://[2001:db8::1]").expect("parse [2001:db8::1]");
+        assert_eq!(u.host, "2001:db8::1");
+        assert_eq!(u.port, 80);
+        assert_eq!(u.host_header(), "[2001:db8::1]");
+        assert_eq!(u.connect_target(), "[2001:db8::1]:80");
     }
 
     #[test]
@@ -517,7 +586,15 @@ mod tests {
             "plug1",
             true,
         );
-        assert_eq!(body, r#"{"entity_id":"plug1","action":"turn_on"}"#);
+        assert_eq!(body, r#"{"target":"plug1","power":"on"}"#);
+
+        let (_url, body) = build_request(
+            WebhookProvider::GenericJsonPost,
+            "http://plug.local/off",
+            "plug1",
+            false,
+        );
+        assert_eq!(body, r#"{"target":"plug1","power":"off"}"#);
     }
 
     #[test]

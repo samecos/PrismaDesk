@@ -5,11 +5,19 @@
 //! 1. keeps a persistent signaling connection to `prismadesk-serverd` as
 //!    [`DeviceRole::LanWakeBuddy`] (auto-reconnect + periodic heartbeat);
 //! 2. executes [`SignalingMessage::BuddyExecuteWol`] by broadcasting a 102-byte IEEE 802.3 Magic
-//!    Packet and reporting [`WakeStage`] progress back to the requesting client;
+//!    Packet and [`SignalingMessage::BuddyExecuteWebhook`] by calling a smart-plug /
+//!    HomeAssistant / MQTT-bridge / generic JSON webhook on the host's LAN, reporting
+//!    [`WakeStage`] progress back to the requesting client;
 //! 3. optionally probes the target host's TCP port to confirm it actually booted;
 //! 4. exposes a dependency-free async HTTP/1.1 client ([`webhook`]) for smart-plug / HomeAssistant
 //!    / MQTT-bridge power control, including `power_cycle_if_needed` for frozen hosts whose BIOS
 //!    has "Restore on AC Power Loss" enabled.
+//!
+//! Webhook credentials (`bearer_token`) arrive only in the server-pushed `BuddyExecuteWebhook`
+//! frame over the signaling connection and are redacted from debug output; they are never
+//! persisted. After a successful webhook trigger the buddy reports [`WakeStage::WebhookTriggered`]
+//! and leaves the terminal [`WakeStage::HostServiceOnline`] report to serverd, which emits it when
+//! the woken host registers.
 //!
 //! The binary in `main.rs` wraps this library as the `daemon`, `wol`, `webhook` and `selftest`
 //! subcommands. Only tokio TCP/UDP and `socket2` are used for networking, so the crate stays
@@ -29,8 +37,8 @@ use prismadesk_net::{
     write_signaling_frame_auto,
 };
 use prismadesk_proto::{
-    DeviceRole, NatType, SignalingMessage, StunProbeMessage, WakeStage, decode_bincode,
-    encode_bincode,
+    DeviceRole, NatType, SignalingMessage, StunProbeMessage, WakeStage, WebhookProvider,
+    decode_bincode, encode_bincode,
 };
 
 /// Dependency-free async HTTP/1.1 client for smart-plug, HomeAssistant and MQTT-bridge
@@ -115,7 +123,47 @@ pub struct BuddyWolCommand {
     pub wol_port: u16,
 }
 
-/// Final result of executing a [`BuddyWolCommand`].
+/// A `BuddyExecuteWebhook` instruction decoded into an owned command.
+///
+/// Serverd forwards it from a controller that asked this buddy to trigger a smart-plug webhook on
+/// the host's LAN. The optional `bearer_token` is sensitive, so the manual [`Debug`]
+/// implementation redacts it and it never appears in logs.
+#[derive(Clone, PartialEq, Eq)]
+pub struct BuddyWebhookCommand {
+    /// Correlation id echoed in every [`SignalingMessage::WakeProgressReport`].
+    pub request_id: u64,
+    /// Signaling device id of the host being woken.
+    pub target_device_id: String,
+    /// Webhook provider flavor selecting the request URL and JSON body shape.
+    pub provider: WebhookProvider,
+    /// Webhook endpoint URL (plain `http://`).
+    pub endpoint_url: String,
+    /// Optional bearer token sent in the `Authorization: Bearer` header.
+    pub bearer_token: Option<String>,
+    /// Provider-specific entity or topic identifier.
+    pub entity_or_topic: String,
+    /// When true the executor powers the plug off, waits, then powers it back on.
+    pub power_cycle_if_needed: bool,
+}
+
+impl std::fmt::Debug for BuddyWebhookCommand {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BuddyWebhookCommand")
+            .field("request_id", &self.request_id)
+            .field("target_device_id", &self.target_device_id)
+            .field("provider", &self.provider)
+            .field("endpoint_url", &self.endpoint_url)
+            .field(
+                "bearer_token",
+                &self.bearer_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field("entity_or_topic", &self.entity_or_topic)
+            .field("power_cycle_if_needed", &self.power_cycle_if_needed)
+            .finish()
+    }
+}
+
+/// Final result of executing a [`BuddyWolCommand`] or [`BuddyWebhookCommand`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WakeOutcome {
     /// Last stage reached, matching the final progress report.
@@ -313,9 +361,9 @@ impl WakeBuddy {
 
     /// Handles one signalling frame from serverd.
     ///
-    /// `BuddyExecuteWol` is handed to a spawned task so the read loop keeps sending heartbeats
-    /// while the Magic Packet and optional boot probe run; other messages are logged and
-    /// ignored.
+    /// `BuddyExecuteWol` and `BuddyExecuteWebhook` are handed to spawned tasks so the read loop
+    /// keeps sending heartbeats while the Magic Packet, optional boot probe or webhook HTTP
+    /// request runs; other messages are logged and ignored.
     async fn handle_message(
         &self,
         msg: SignalingMessage,
@@ -345,6 +393,33 @@ impl WakeBuddy {
                 });
                 Ok(())
             }
+            SignalingMessage::BuddyExecuteWebhook {
+                request_id,
+                target_device_id,
+                provider,
+                endpoint_url,
+                bearer_token,
+                entity_or_topic,
+                power_cycle_if_needed,
+            } => {
+                let command = BuddyWebhookCommand {
+                    request_id,
+                    target_device_id,
+                    provider,
+                    endpoint_url,
+                    bearer_token,
+                    entity_or_topic,
+                    power_cycle_if_needed,
+                };
+                info!(?command, "received BuddyExecuteWebhook");
+                // Execute off the read loop so heartbeats keep flowing while HTTP runs.
+                let config = self.config.clone();
+                let tx = tx.clone();
+                tokio::spawn(async move {
+                    execute_webhook_command(&config, command, tx).await;
+                });
+                Ok(())
+            }
             SignalingMessage::HeartbeatAck { server_time_ms } => {
                 debug!(server_time_ms, "heartbeat acknowledged");
                 Ok(())
@@ -367,6 +442,18 @@ impl WakeBuddy {
     ) -> WakeOutcome {
         execute_wol_command(&self.config, command, tx).await
     }
+
+    /// Executes one smart-plug webhook command (exposed for tests and one-shot CLI use).
+    ///
+    /// Delegates to [`execute_webhook_command`] with this buddy's configuration; the terminal
+    /// stage is also sent through `tx` as a [`SignalingMessage::WakeProgressReport`].
+    pub async fn execute_webhook(
+        &self,
+        command: BuddyWebhookCommand,
+        tx: mpsc::Sender<SignalingMessage>,
+    ) -> WakeOutcome {
+        execute_webhook_command(&self.config, command, tx).await
+    }
 }
 
 /// Broadcasts the Magic Packet and reports progress back through `report`.
@@ -388,7 +475,14 @@ pub async fn execute_wol_command(
                 "invalid broadcast address {}: {err}",
                 command.broadcast_ip
             );
-            send_report(&report, &command, WakeStage::Failed, detail.clone()).await;
+            send_report(
+                &report,
+                command.request_id,
+                &command.target_device_id,
+                WakeStage::Failed,
+                detail.clone(),
+            )
+            .await;
             return WakeOutcome {
                 stage: WakeStage::Failed,
                 detail,
@@ -415,7 +509,14 @@ pub async fn execute_wol_command(
                     .map(|p| p.to_string())
                     .unwrap_or_else(|| "ephemeral".to_string())
             );
-            send_report(&report, &command, WakeStage::MagicPacketSent, detail.clone()).await;
+            send_report(
+                &report,
+                command.request_id,
+                &command.target_device_id,
+                WakeStage::MagicPacketSent,
+                detail.clone(),
+            )
+            .await;
 
             match config.probe_target {
                 Some(probe) => probe_host_boot(config, &command, probe, &report, detail).await,
@@ -427,7 +528,86 @@ pub async fn execute_wol_command(
         }
         Err(err) => {
             let detail = format!("WoL send to {target} for {mac} failed: {err}");
-            send_report(&report, &command, WakeStage::Failed, detail.clone()).await;
+            send_report(
+                &report,
+                command.request_id,
+                &command.target_device_id,
+                WakeStage::Failed,
+                detail.clone(),
+            )
+            .await;
+            WakeOutcome {
+                stage: WakeStage::Failed,
+                detail,
+            }
+        }
+    }
+}
+
+/// Executes a smart-plug webhook command through the dependency-free HTTP client and reports the
+/// outcome through `report`.
+///
+/// Reuses [`execute_smart_plug_webhook_with_timeout`] with `config.power_cycle_delay` between the
+/// off/on legs and [`webhook::DEFAULT_HTTP_TIMEOUT`] per HTTP request. On success reports
+/// [`WakeStage::WebhookTriggered`] with a detail naming provider, entity or topic, call count and
+/// HTTP statuses. On failure the error detail is reported and returned as [`WakeStage::Failed`]
+/// rather than as a Rust error. After a successful trigger this function does not probe
+/// `probe_target`: serverd emits the terminal `HostServiceOnline` report automatically when the
+/// woken host registers.
+pub async fn execute_webhook_command(
+    config: &BuddyConfig,
+    command: BuddyWebhookCommand,
+    report: mpsc::Sender<SignalingMessage>,
+) -> WakeOutcome {
+    let result = execute_smart_plug_webhook_with_timeout(
+        command.provider,
+        &command.endpoint_url,
+        command.bearer_token.as_deref(),
+        &command.entity_or_topic,
+        command.power_cycle_if_needed,
+        config.power_cycle_delay,
+        webhook::DEFAULT_HTTP_TIMEOUT,
+    )
+    .await;
+
+    match result {
+        Ok(calls) => {
+            let statuses = calls
+                .iter()
+                .map(|call| format!("HTTP {}", call.status))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let detail = format!(
+                "smart-plug webhook ({:?}) for {} triggered ({} call(s): {}); HostServiceOnline \
+                 will be reported when the host registers",
+                command.provider,
+                command.entity_or_topic,
+                calls.len(),
+                statuses
+            );
+            send_report(
+                &report,
+                command.request_id,
+                &command.target_device_id,
+                WakeStage::WebhookTriggered,
+                detail.clone(),
+            )
+            .await;
+            WakeOutcome {
+                stage: WakeStage::WebhookTriggered,
+                detail,
+            }
+        }
+        Err(err) => {
+            let detail = format!("smart-plug webhook failed: {err}");
+            send_report(
+                &report,
+                command.request_id,
+                &command.target_device_id,
+                WakeStage::Failed,
+                detail.clone(),
+            )
+            .await;
             WakeOutcome {
                 stage: WakeStage::Failed,
                 detail,
@@ -457,7 +637,14 @@ async fn probe_host_boot(
         match tokio::time::timeout(Duration::from_secs(2), TcpStream::connect(probe)).await {
             Ok(Ok(_stream)) => {
                 let detail = format!("host answered TCP probe on {probe} after {attempt} attempt(s)");
-                send_report(report, command, WakeStage::LanPingResponding, detail.clone()).await;
+                send_report(
+                    report,
+                    command.request_id,
+                    &command.target_device_id,
+                    WakeStage::LanPingResponding,
+                    detail.clone(),
+                )
+                .await;
                 return WakeOutcome {
                     stage: WakeStage::LanPingResponding,
                     detail,
@@ -474,7 +661,14 @@ async fn probe_host_boot(
                  within {:?}",
                 config.probe_timeout
             );
-            send_report(report, command, WakeStage::Failed, detail.clone()).await;
+            send_report(
+                report,
+                command.request_id,
+                &command.target_device_id,
+                WakeStage::Failed,
+                detail.clone(),
+            )
+            .await;
             return WakeOutcome {
                 stage: WakeStage::Failed,
                 detail,
@@ -489,21 +683,22 @@ async fn probe_host_boot(
 /// A closed send channel is logged as a warning and otherwise ignored.
 async fn send_report(
     report: &mpsc::Sender<SignalingMessage>,
-    command: &BuddyWolCommand,
+    request_id: u64,
+    target_device_id: &str,
     stage: WakeStage,
     detail: String,
 ) {
     info!(
-        request_id = command.request_id,
-        target = %command.target_device_id,
+        request_id,
+        target = target_device_id,
         ?stage,
         %detail,
         "wake progress"
     );
     if report
         .send(SignalingMessage::WakeProgressReport {
-            request_id: command.request_id,
-            target_device_id: command.target_device_id.clone(),
+            request_id,
+            target_device_id: target_device_id.to_string(),
             stage,
             detail,
         })
@@ -626,5 +821,37 @@ mod tests {
         assert!(cfg.heartbeat_interval < Duration::from_secs(90));
         assert!(cfg.reconnect_delay <= cfg.max_reconnect_delay);
         assert_eq!(cfg.power_cycle_delay, Duration::from_secs(5));
+    }
+
+    #[test]
+    fn webhook_signaling_payload_roundtrip() {
+        let msg = SignalingMessage::BuddyExecuteWebhook {
+            request_id: 0x42,
+            target_device_id: "host".to_string(),
+            provider: WebhookProvider::MqttBrokerHttpBridge,
+            endpoint_url: "http://mqtt.local/publish".to_string(),
+            bearer_token: Some("secret-token".to_string()),
+            entity_or_topic: "home/pc/power".to_string(),
+            power_cycle_if_needed: true,
+        };
+        let raw = encode_signaling_payload(&msg).expect("encode");
+        let decoded = decode_signaling_payload(&raw).expect("decode");
+        assert_eq!(decoded, msg);
+    }
+
+    #[test]
+    fn webhook_command_debug_redacts_bearer_token() {
+        let command = BuddyWebhookCommand {
+            request_id: 7,
+            target_device_id: "host".to_string(),
+            provider: WebhookProvider::HomeAssistantRest,
+            endpoint_url: "http://ha.local:8123".to_string(),
+            bearer_token: Some("super-secret-token".to_string()),
+            entity_or_topic: "switch.pc".to_string(),
+            power_cycle_if_needed: false,
+        };
+        let rendered = format!("{command:?}");
+        assert!(!rendered.contains("super-secret-token"), "{rendered}");
+        assert!(rendered.contains("<redacted>"), "{rendered}");
     }
 }

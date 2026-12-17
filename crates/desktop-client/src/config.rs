@@ -5,9 +5,10 @@
 //! directory resolved by `config_path`: the `APPDATA` folder's `PrismaDesk` subfolder on
 //! Windows, `~/Library/Application Support/PrismaDesk` on macOS, and
 //! `$XDG_CONFIG_HOME/prismadesk` (or `~/.config/prismadesk`) elsewhere.
-//! `load_or_create_at` is the main entry point: it loads an existing file, repairs blanks and
-//! clamps out-of-range media limits, backs up unparsable files instead of overwriting them, and
-//! creates a default file on first run. `save` writes the current settings back.
+//! `load_or_create_at` is the main entry point: it loads an existing file, decrypts Windows
+//! DPAPI tokens, repairs blanks and clamps out-of-range media limits, backs up unparsable or
+//! undecryptable files instead of overwriting them, and creates a default file on first run.
+//! `save` writes the current settings back.
 //!
 //! Unknown JSON fields are ignored by serde, and because the struct is tagged with
 //! `#[serde(default)]` any missing field falls back to the value produced by
@@ -15,6 +16,34 @@
 //! `identity_secret` and the `cluster_key` — so its contents must never be logged, committed
 //! or copied into command history. The default role is `RoleMode::ControllerOnly`: even if the
 //! file says `allow_incoming = true`, loading forces it back to `false` for that role.
+//!
+//! # Secret protection on disk
+//!
+//! On Windows, [`save`] encrypts the non-empty sensitive fields ([`AppConfig::password`],
+//! [`AppConfig::identity_secret`] and [`ServerSettings::cluster_key`]) with the Windows Data
+//! Protection API (DPAPI, `CryptProtectData` / `CryptUnprotectData`) and stores each as a
+//! `dpapi:v1:<hex ciphertext>` token. The in-memory [`AppConfig`] stays plaintext; [`save`]
+//! encrypts a copy, and [`load_or_create_at`] decrypts tokens back to plaintext after parsing.
+//! Non-sensitive fields (`device_id`, server endpoints, `manual_peers` including
+//! `pinned_host_pubkey`) remain plaintext JSON, and empty secret fields stay empty strings
+//! (never a meaningless token).
+//!
+//! DPAPI is called with `CRYPTPROTECT_LOCAL_MACHINE | CRYPTPROTECT_UI_FORBIDDEN` (machine
+//! scope, no prompt) and the description `"PrismaDesk client secret"`. Machine scope is
+//! required because `PrismaDeskService` / `--console-host` may run as LocalSystem and must
+//! decrypt the same `client.json` that an interactive user saved; `CurrentUser` scope would
+//! make the service unable to decrypt it. The trade-off is that any other user or an
+//! administrator on the same machine can also decrypt these values: machine-scoped DPAPI only
+//! protects against the file being copied to another machine or accidentally committed to a
+//! repository, and is not equivalent to a hardware-backed key store.
+//!
+//! Legacy plaintext files keep loading unchanged (any value without the `dpapi:v1:` prefix is
+//! treated as plaintext) and are upgraded to tokens on the next [`save`]. A token that is
+//! malformed or cannot be decrypted (for example because the file was copied from another
+//! machine or corrupted) is treated like an unparsable config: the original is moved to
+//! `client.corrupt-<unix-seconds>.json` and a fresh default config is created, without logging
+//! the secret or ciphertext. Non-Windows targets have no DPAPI and keep the existing plaintext
+//! JSON format in both directions; a `dpapi:v1:` value is not interpreted there.
 
 use std::path::PathBuf;
 
@@ -84,6 +113,10 @@ pub struct ServerSettings {
     /// Explicit UDP relay endpoint; empty derives `<signaling host>:21119`.
     pub relay_udp: String,
     /// Shared cluster access key; empty means no key is sent in the cluster config.
+    ///
+    /// On Windows a non-empty value is persisted as a machine-scoped DPAPI token
+    /// (`dpapi:v1:<hex>`) and decrypted on load; empty stays empty. Legacy plaintext values
+    /// still load, and non-Windows targets keep plaintext.
     pub cluster_key: String,
 }
 
@@ -163,8 +196,12 @@ impl ServerSettings {
 
 /// A peer that is not on the local network, reached through a signaling server by device id.
 ///
-/// Entries are stored in [`AppConfig::manual_peers`] and saved to `client.json`; all three
-/// fields must be present when a peer object is deserialized.
+/// Entries are stored in [`AppConfig::manual_peers`] and saved to `client.json`. Older files
+/// that omit `pinned_host_pubkey` still load because the field defaults to an empty string.
+/// After the first successful cluster connection the desktop client records the host's
+/// negotiated X25519 public key here as 64 hex characters; later connections reject a
+/// mismatched signaling-supplied key with `HostKeyMismatch` before any handshake or
+/// authentication traffic until the operator explicitly resets the pin.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManualPeer {
     /// Host-side device id the peer registered with its signaling server.
@@ -173,6 +210,39 @@ pub struct ManualPeer {
     pub name: String,
     /// `host:port` of the signaling server the peer is registered with; empty = my own server.
     pub signaling: String,
+    /// TOFU-pinned 32-byte X25519 host public key as 64 hex characters; empty = not pinned yet.
+    #[serde(default)]
+    pub pinned_host_pubkey: String,
+}
+
+impl ManualPeer {
+    /// Parses [`Self::pinned_host_pubkey`] into raw X25519 key bytes.
+    ///
+    /// An empty (or whitespace-only) value means no pin has been recorded yet and yields
+    /// `Ok(None)`, so the first connection trusts and records the negotiated host key. A
+    /// non-empty value must be exactly 64 hex characters; otherwise an actionable error is
+    /// returned without echoing the stored value.
+    pub fn pinned_host_pubkey_bytes(&self) -> Result<Option<[u8; 32]>, String> {
+        let raw = self.pinned_host_pubkey.trim();
+        if raw.is_empty() {
+            return Ok(None);
+        }
+        hex_decode(raw).map(Some).ok_or_else(|| {
+            "主机公钥指纹格式无效（需为 64 位十六进制 X25519 公钥），请在设备页重置钉扎后重试"
+                .to_string()
+        })
+    }
+
+    /// Stores `key` as the TOFU pin in lowercase 64-character hex.
+    pub fn set_pinned_host_pubkey(&mut self, key: [u8; 32]) {
+        self.pinned_host_pubkey = hex_encode(&key);
+    }
+
+    /// Returns `true` when any pin string is stored; validate it with
+    /// [`Self::pinned_host_pubkey_bytes`].
+    pub fn has_pinned_host_pubkey(&self) -> bool {
+        !self.pinned_host_pubkey.trim().is_empty()
+    }
 }
 
 /// Desktop client configuration persisted to `client.json`.
@@ -180,7 +250,7 @@ pub struct ManualPeer {
 /// Missing JSON fields deserialize from [`AppConfig::default`] because of `#[serde(default)]`,
 /// and unknown fields are ignored. [`load_or_create_at`] additionally fills blank identity
 /// fields, clamps the media limits and re-applies the role invariant before returning the config.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
     /// Device id other machines use to connect to this instance's host side (when hosting is
@@ -200,12 +270,20 @@ pub struct AppConfig {
     ///
     /// An empty string means passwordless access: [`Self::is_passwordless`] is `true` and
     /// [`Self::host_password`] returns `None`. The field is the single source of truth.
+    ///
+    /// On Windows a non-empty value is persisted as a machine-scoped DPAPI token
+    /// (`dpapi:v1:<hex>`) and decrypted on load; empty stays empty. Legacy plaintext values
+    /// still load, and non-Windows targets keep plaintext.
     pub password: String,
     /// X25519 identity secret as 64 hex characters (32 bytes). Persisted so the device keeps one
     /// identity across restarts.
     ///
     /// A blank value is replaced with a fresh random secret on load. Invalid hex is not repaired
     /// on load; [`Self::identity`] then falls back to an ephemeral generated identity.
+    ///
+    /// On Windows a non-empty value is persisted as a machine-scoped DPAPI token
+    /// (`dpapi:v1:<hex>`) and decrypted on load; empty stays empty. Legacy plaintext values
+    /// still load, and non-Windows targets keep plaintext.
     pub identity_secret: String,
     /// Signaling, STUN and relay endpoints for cluster connections.
     pub server: ServerSettings,
@@ -404,49 +482,70 @@ pub fn config_path() -> PathBuf {
 /// `--config` flag supplies it); `None` uses [`config_path`]. Returns the effective config and
 /// the path that was used.
 ///
+/// After JSON parsing, sensitive fields carrying the Windows DPAPI token prefix `dpapi:v1:` are
+/// decrypted back to plaintext (legacy plaintext values are used as-is; see the module docs).
 /// When the file parses, the returned config is repaired in memory but not written back: a blank
 /// `device_id` is replaced with a fresh default id, a blank `identity_secret` with a random
 /// 32-byte hex secret, `max_fps` and `max_bitrate_kbps` are clamped to the supported ranges,
 /// and `allow_incoming` is forced to `false` when `role_mode` is `RoleMode::ControllerOnly`.
 ///
-/// When the file exists but cannot be parsed, it is renamed to a sibling with a timestamped
-/// extension (`client.corrupt-<unix-seconds>.json`) so the original is preserved; a message is
-/// printed to stderr if the rename succeeds. A new default config is then saved and returned. The
-/// same default-and-save path runs when the file is missing or unreadable; save failures are
-/// ignored.
+/// When the file exists but cannot be parsed, or a DPAPI token cannot be decrypted, a clear
+/// error (never containing secret material) is printed to stderr and the original is renamed to
+/// a sibling with a timestamped extension (`client.corrupt-<unix-seconds>.json`) so it is
+/// preserved; only after that succeeds is a new default config saved and returned. If the
+/// backup cannot be made, or the config path is not a regular file, the original is left
+/// untouched and defaults are returned in memory without writing them. The same
+/// default-and-save path runs when the file is missing; save failures are ignored.
 pub fn load_or_create_at(override_path: Option<&std::path::Path>) -> (AppConfig, PathBuf) {
     let path = override_path.map(PathBuf::from).unwrap_or_else(config_path);
-    if let Ok(raw) = std::fs::read_to_string(&path) {
-        if let Ok(mut cfg) = serde_json::from_str::<AppConfig>(&raw) {
-            if cfg.device_id.trim().is_empty() {
-                cfg.device_id = AppConfig::default().device_id;
+    match std::fs::read_to_string(&path) {
+        Ok(raw) => match parse_and_decrypt_config(&raw) {
+            Ok(mut cfg) => {
+                if cfg.device_id.trim().is_empty() {
+                    cfg.device_id = AppConfig::default().device_id;
+                }
+                if cfg.identity_secret.trim().is_empty() {
+                    cfg.identity_secret = hex_encode(&rand::random::<[u8; 32]>());
+                }
+                cfg.max_fps = cfg.max_fps.clamp(MIN_SUPPORTED_FPS, MAX_SUPPORTED_FPS);
+                cfg.max_bitrate_kbps = cfg
+                    .max_bitrate_kbps
+                    .clamp(MIN_SUPPORTED_BITRATE_KBPS, MAX_SUPPORTED_BITRATE_KBPS);
+                if cfg.role_mode == RoleMode::ControllerOnly {
+                    cfg.allow_incoming = false;
+                }
+                return (cfg, path);
             }
-            if cfg.identity_secret.trim().is_empty() {
-                cfg.identity_secret = hex_encode(&rand::random::<[u8; 32]>());
+            Err(err) => {
+                // An existing but unparsable/undecryptable config must NEVER be silently
+                // destroyed: preserve it as a timestamped `.corrupt` backup and continue with
+                // secure defaults in memory.
+                eprintln!(
+                    "PrismaDesk: config {} could not be loaded ({}); preserving it as a corrupt backup",
+                    path.display(),
+                    err
+                );
+                if let Some(cfg) = preserve_corrupt_config_and_reset(&path) {
+                    return (cfg, path);
+                }
+                return (AppConfig::default(), path);
             }
-            cfg.max_fps = cfg.max_fps.clamp(MIN_SUPPORTED_FPS, MAX_SUPPORTED_FPS);
-            cfg.max_bitrate_kbps = cfg
-                .max_bitrate_kbps
-                .clamp(MIN_SUPPORTED_BITRATE_KBPS, MAX_SUPPORTED_BITRATE_KBPS);
-            if cfg.role_mode == RoleMode::ControllerOnly {
-                cfg.allow_incoming = false;
-            }
-            return (cfg, path);
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            // First run: fall through and create the default file below.
         }
-        // An existing but unparsable config must NEVER be silently destroyed: preserve it as a
-        // timestamped `.corrupt` backup and continue with secure defaults in memory.
-        let backup = path.with_extension(format!(
-            "corrupt-{}.json",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs())
-        ));
-        if std::fs::rename(&path, &backup).is_ok() {
+        Err(err) => {
+            // The file exists but cannot be read as UTF-8 text (or at all): treat it like a
+            // corrupt config so it is never silently overwritten.
             eprintln!(
-                "PrismaDesk: config {} could not be parsed; original preserved as {}",
+                "PrismaDesk: config {} could not be read ({}); preserving it as a corrupt backup",
                 path.display(),
-                backup.display()
+                err
             );
+            if let Some(cfg) = preserve_corrupt_config_and_reset(&path) {
+                return (cfg, path);
+            }
+            return (AppConfig::default(), path);
         }
     }
     let cfg = AppConfig::default();
@@ -454,16 +553,402 @@ pub fn load_or_create_at(override_path: Option<&std::path::Path>) -> (AppConfig,
     (cfg, path)
 }
 
+/// Returns a copy of `cfg` with its non-empty secret fields replaced by persisted tokens.
+///
+/// `cfg` itself is never modified. On Windows [`protect_secret`] encrypts each non-empty secret
+/// with machine-scoped DPAPI and returns a `dpapi:v1:<hex>` token; on other platforms it copies
+/// the value unchanged so the on-disk format remains plaintext. Empty strings always stay empty.
+fn config_for_disk(cfg: &AppConfig) -> Result<AppConfig, String> {
+    let mut disk = cfg.clone();
+    disk.password = protect_secret(&cfg.password).map_err(|e| format!("encrypt password: {e}"))?;
+    disk.identity_secret = protect_secret(&cfg.identity_secret)
+        .map_err(|e| format!("encrypt identity_secret: {e}"))?;
+    disk.server.cluster_key = protect_secret(&cfg.server.cluster_key)
+        .map_err(|e| format!("encrypt server.cluster_key: {e}"))?;
+    Ok(disk)
+}
+
+/// Parses `raw` as [`AppConfig`] and decrypts any `dpapi:v1:` tokens in sensitive fields.
+///
+/// Errors name the failing field / reason only; secret values and ciphertext are never included.
+fn parse_and_decrypt_config(raw: &str) -> Result<AppConfig, String> {
+    let mut cfg: AppConfig = serde_json::from_str(raw).map_err(|e| format!("invalid JSON: {e}"))?;
+    decrypt_loaded_config(&mut cfg)?;
+    Ok(cfg)
+}
+
+/// Decrypts `dpapi:v1:` tokens in the sensitive fields of `cfg` in place.
+///
+/// Legacy plaintext values pass through unchanged. On non-Windows [`unprotect_secret`] is an
+/// identity function, so values are left exactly as stored. Errors name the field and the
+/// decoding/DPAPI failure only.
+fn decrypt_loaded_config(cfg: &mut AppConfig) -> Result<(), String> {
+    let password = unprotect_secret(&cfg.password).map_err(|e| format!("password: {e}"))?;
+    let identity_secret =
+        unprotect_secret(&cfg.identity_secret).map_err(|e| format!("identity_secret: {e}"))?;
+    let cluster_key = unprotect_secret(&cfg.server.cluster_key)
+        .map_err(|e| format!("server.cluster_key: {e}"))?;
+    cfg.password = password;
+    cfg.identity_secret = identity_secret;
+    cfg.server.cluster_key = cluster_key;
+    Ok(())
+}
+
+/// Moves an unparsable/undecryptable config aside and writes a fresh default config.
+///
+/// Computes the `client.corrupt-<unix-seconds>.json` sibling path and delegates to
+/// [`preserve_corrupt_config_into`].
+fn preserve_corrupt_config_and_reset(path: &std::path::Path) -> Option<AppConfig> {
+    let backup = path.with_extension(format!(
+        "corrupt-{}.json",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs())
+    ));
+    preserve_corrupt_config_into(path, &backup)
+}
+
+/// Backs up `path` to `backup` and, only if that succeeds, saves fresh defaults to `path`.
+///
+/// Returns `Some(default_config)` when `path` was a regular file that was successfully renamed
+/// to `backup` and the new default was written (write failures are ignored, matching the
+/// first-run behavior). Returns `None` without touching `path` when it is not a regular file or
+/// the rename fails, so a valid original file can never be overwritten without a backup.
+fn preserve_corrupt_config_into(
+    path: &std::path::Path,
+    backup: &std::path::Path,
+) -> Option<AppConfig> {
+    if !std::fs::metadata(path)
+        .map(|m| m.is_file())
+        .unwrap_or(false)
+    {
+        eprintln!(
+            "PrismaDesk: config path {} is not a regular file; refusing to overwrite it",
+            path.display()
+        );
+        return None;
+    }
+    match std::fs::rename(path, backup) {
+        Ok(()) => {
+            eprintln!(
+                "PrismaDesk: original config preserved as {}",
+                backup.display()
+            );
+            let cfg = AppConfig::default();
+            let _ = save(&cfg, path);
+            Some(cfg)
+        }
+        Err(err) => {
+            eprintln!(
+                "PrismaDesk: config {} could not be backed up ({}); refusing to overwrite it",
+                path.display(),
+                err
+            );
+            None
+        }
+    }
+}
+
 /// Writes `cfg` to `path` as pretty-printed JSON, creating parent directories when needed.
 ///
-/// The file is overwritten in place (not atomically). Returns `Err` with a message naming the
-/// failing path on I/O errors, or the serializer error text on serialization failures.
+/// The file is overwritten in place (not atomically). On Windows, non-empty sensitive fields
+/// (`password`, `identity_secret`, `server.cluster_key`) are encrypted with machine-scoped DPAPI
+/// and written as `dpapi:v1:<hex>` tokens; the in-memory `cfg` is not modified. Non-sensitive
+/// fields stay plaintext, empty secrets stay empty, and non-Windows targets keep plaintext JSON.
+/// Returns `Err` with a message naming the failing path on I/O errors, the failing field and
+/// DPAPI error on encryption failures (never the secret value), or the serializer error text on
+/// serialization failures.
 pub fn save(cfg: &AppConfig, path: &std::path::Path) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
     }
-    let json = serde_json::to_string_pretty(cfg).map_err(|e| e.to_string())?;
+    let disk = config_for_disk(cfg)?;
+    let json = serde_json::to_string_pretty(&disk).map_err(|e| e.to_string())?;
     std::fs::write(path, json).map_err(|e| format!("write {}: {e}", path.display()))
+}
+
+/// Prefix marking a Windows DPAPI-protected secret value in `client.json`.
+///
+/// Format: `dpapi:v1:` followed by lowercase hex ciphertext ([`hex_encode`]). Empty secrets are
+/// never encrypted, and on Windows a legacy plaintext value that starts with this reserved
+/// prefix is interpreted as a token (and quarantined if it cannot be decoded/decrypted).
+#[cfg(any(windows, test))]
+const DPAPI_PREFIX: &str = "dpapi:v1:";
+
+/// Returns `true` when `value` has the Windows DPAPI token prefix `dpapi:v1:`.
+#[cfg(any(windows, test))]
+fn is_dpapi_token(value: &str) -> bool {
+    value.starts_with(DPAPI_PREFIX)
+}
+
+/// Encodes raw DPAPI ciphertext bytes as a `dpapi:v1:<hex>` token.
+#[cfg(any(windows, test))]
+fn encode_dpapi_token(cipher: &[u8]) -> String {
+    format!("{DPAPI_PREFIX}{}", hex_encode(cipher))
+}
+
+/// Decodes the hex payload of a `dpapi:v1:` token into raw ciphertext bytes.
+///
+/// The payload must be non-empty, even-length and strictly ASCII hexadecimal. Errors never
+/// include the payload, so malformed tokens cannot leak into logs.
+#[cfg(any(windows, test))]
+fn decode_dpapi_payload(payload: &str) -> Result<Vec<u8>, String> {
+    if payload.is_empty() {
+        return Err("DPAPI token has an empty payload".to_string());
+    }
+    hex_decode_bytes(payload)
+        .ok_or_else(|| "DPAPI token payload is not valid hexadecimal".to_string())
+}
+
+/// Decodes an even-length, strictly hexadecimal string into raw bytes (no trimming).
+///
+/// Unlike [`hex_decode`] (fixed 32-byte keys, optional surrounding whitespace), this accepts any
+/// length including zero, rejects whitespace and signs (e.g. `+a`, which `u8::from_str_radix`
+/// would accept), and returns `None` on odd length or non-hex input.
+#[cfg(any(windows, test))]
+fn hex_decode_bytes(s: &str) -> Option<Vec<u8>> {
+    if s.len() % 2 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(s.len() / 2);
+    for chunk in s.as_bytes().chunks_exact(2) {
+        out.push((hex_nibble(chunk[0])? << 4) | hex_nibble(chunk[1])?);
+    }
+    Some(out)
+}
+
+/// Maps one ASCII hex digit to its value, rejecting all other bytes.
+#[cfg(any(windows, test))]
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Protects one sensitive field value for persistence.
+///
+/// On Windows, a non-empty `value` is encrypted with machine-scoped DPAPI
+/// (`CRYPTPROTECT_LOCAL_MACHINE | CRYPTPROTECT_UI_FORBIDDEN`) and returned as
+/// `dpapi:v1:<hex>`; an empty string stays empty. On other platforms this returns the value
+/// unchanged (existing plaintext format).
+#[cfg(windows)]
+fn protect_secret(value: &str) -> Result<String, String> {
+    if value.is_empty() {
+        return Ok(String::new());
+    }
+    let cipher = dpapi::protect(value.as_bytes())?;
+    Ok(encode_dpapi_token(&cipher))
+}
+
+/// Restores one sensitive field value loaded from disk.
+///
+/// On Windows, a value starting with `dpapi:v1:` is decoded and decrypted with DPAPI; any other
+/// value is treated as legacy plaintext and returned unchanged. Errors carry only the decoding
+/// or Win32 failure reason, never the plaintext or ciphertext. On other platforms this is an
+/// identity function (plaintext behavior is unchanged).
+#[cfg(windows)]
+fn unprotect_secret(value: &str) -> Result<String, String> {
+    if !is_dpapi_token(value) {
+        return Ok(value.to_string());
+    }
+    let payload = &value[DPAPI_PREFIX.len()..];
+    let cipher = decode_dpapi_payload(payload)?;
+    let plain = dpapi::unprotect(&cipher)?;
+    String::from_utf8(plain).map_err(|_| "DPAPI token did not decrypt to UTF-8".to_string())
+}
+
+/// Non-Windows stub: sensitive fields stay plaintext on disk.
+#[cfg(not(windows))]
+fn protect_secret(value: &str) -> Result<String, String> {
+    Ok(value.to_string())
+}
+
+/// Non-Windows stub: values are returned as stored (plaintext behavior unchanged).
+#[cfg(not(windows))]
+fn unprotect_secret(value: &str) -> Result<String, String> {
+    Ok(value.to_string())
+}
+
+/// Minimal Windows DPAPI bindings (`crypt32.dll`) plus `LocalFree` (`kernel32.dll`).
+///
+/// No extra crate features are needed: the `DATA_BLOB` layout and the two DPAPI entry points are
+/// declared directly. Protection uses `CRYPTPROTECT_LOCAL_MACHINE` so a LocalSystem
+/// `PrismaDeskService` / `--console-host` process can decrypt the config saved by an interactive
+/// user, and `CRYPTPROTECT_UI_FORBIDDEN` because no interactive prompt is ever acceptable in a
+/// service or GUI process. Machine scope means any other user or administrator on the same
+/// machine can also decrypt the values; it only protects against copying the file to another
+/// machine or committing it to a repository.
+#[cfg(windows)]
+mod dpapi {
+    /// Win32 `BOOL`.
+    type Bool = i32;
+    /// Win32 `DWORD`.
+    type Dword = u32;
+
+    /// Never display a DPAPI prompt; fail instead of blocking a service or headless process.
+    const CRYPTPROTECT_UI_FORBIDDEN: Dword = 0x1;
+    /// Use the machine-scoped master key so LocalSystem services can decrypt the same blob.
+    const CRYPTPROTECT_LOCAL_MACHINE: Dword = 0x4;
+
+    /// Optional description stored alongside the protected blob (NUL-terminated UTF-16 source).
+    const DESCRIPTION: &str = "PrismaDesk client secret\0";
+
+    /// Minimal `DATA_BLOB` (`CRYPT_INTEGER_BLOB`) matching the Win32 C layout.
+    #[repr(C)]
+    struct DataBlob {
+        cb_data: u32,
+        pb_data: *mut u8,
+    }
+
+    // SAFETY: signatures mirror the crypt32.dll exports; callers pass live DATA_BLOB
+    // pointers, keep the optional pointer parameters null, and free output buffers with
+    // LocalFree after copying.
+    #[link(name = "crypt32")]
+    unsafe extern "system" {
+        /// `CryptProtectData` — encrypts a `DATA_BLOB` with DPAPI.
+        fn CryptProtectData(
+            data_in: *mut DataBlob,
+            data_descr: *const u16,
+            optional_entropy: *const DataBlob,
+            reserved: *mut core::ffi::c_void,
+            prompt_struct: *const core::ffi::c_void,
+            flags: Dword,
+            data_out: *mut DataBlob,
+        ) -> Bool;
+        /// `CryptUnprotectData` — decrypts a DPAPI `DATA_BLOB`.
+        fn CryptUnprotectData(
+            data_in: *mut DataBlob,
+            data_descr: *mut *mut u16,
+            optional_entropy: *const DataBlob,
+            reserved: *mut core::ffi::c_void,
+            prompt_struct: *const core::ffi::c_void,
+            flags: Dword,
+            data_out: *mut DataBlob,
+        ) -> Bool;
+    }
+
+    // SAFETY: mirrors kernel32!LocalFree; only called with buffers returned by crypt32.
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        /// `LocalFree` — releases a buffer allocated by DPAPI.
+        fn LocalFree(h_mem: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
+    }
+
+    /// Owns a `LocalAlloc` buffer returned by crypt32 and frees it on drop.
+    struct LocalAllocBlob(*mut u8);
+
+    impl Drop for LocalAllocBlob {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` is a buffer allocated by DPAPI with LocalAlloc and has not
+                // been freed elsewhere.
+                unsafe {
+                    let _ = LocalFree(self.0.cast());
+                }
+            }
+        }
+    }
+
+    /// Copies and frees an output `DataBlob` produced by DPAPI.
+    ///
+    /// # Safety
+    ///
+    /// `output` must be a successful out-parameter: either null `pb_data` or a pointer returned
+    /// by DPAPI via `LocalAlloc` with `cb_data` initialized bytes.
+    unsafe fn take_output(output: DataBlob) -> Result<Vec<u8>, String> {
+        if output.pb_data.is_null() {
+            return Err("DPAPI returned no data".to_string());
+        }
+        let guard = LocalAllocBlob(output.pb_data);
+        if output.cb_data == 0 {
+            return Ok(Vec::new());
+        }
+        // SAFETY: DPAPI wrote `cb_data` initialized bytes at `pb_data`; the guard keeps the
+        // allocation alive until after the copy and frees it once on drop.
+        let bytes = unsafe { std::slice::from_raw_parts(guard.0, output.cb_data as usize) };
+        Ok(bytes.to_vec())
+    }
+
+    /// Encrypts `data` with machine-scoped DPAPI (`CRYPTPROTECT_LOCAL_MACHINE |
+    /// CRYPTPROTECT_UI_FORBIDDEN`) and returns the ciphertext bytes.
+    pub(super) fn protect(data: &[u8]) -> Result<Vec<u8>, String> {
+        let len = u32::try_from(data.len())
+            .map_err(|_| "secret is too large to protect with DPAPI".to_string())?;
+        let mut input = DataBlob {
+            cb_data: len,
+            pb_data: data.as_ptr().cast_mut(),
+        };
+        let description: Vec<u16> = DESCRIPTION.encode_utf16().collect();
+        let mut output = DataBlob {
+            cb_data: 0,
+            pb_data: std::ptr::null_mut(),
+        };
+        // SAFETY: `input`, its backing slice and `description` stay alive for the call; the
+        // optional pointers are null as allowed; `output` is a valid out-parameter. On success
+        // DPAPI allocates `output.pb_data` via LocalAlloc and `take_output` copies and frees it.
+        let ok = unsafe {
+            CryptProtectData(
+                &mut input,
+                description.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                CRYPTPROTECT_LOCAL_MACHINE | CRYPTPROTECT_UI_FORBIDDEN,
+                &mut output,
+            )
+        };
+        if ok == 0 {
+            return Err(format!(
+                "CryptProtectData failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        // SAFETY: `ok != 0` means `output` is a DPAPI-allocated output blob.
+        unsafe { take_output(output) }
+    }
+
+    /// Decrypts DPAPI ciphertext produced by [`protect`] (or any DPAPI blob readable by this
+    /// machine) and returns the plaintext bytes.
+    pub(super) fn unprotect(cipher: &[u8]) -> Result<Vec<u8>, String> {
+        let len = u32::try_from(cipher.len())
+            .map_err(|_| "DPAPI token is too large to unprotect".to_string())?;
+        if len == 0 {
+            return Err("DPAPI token has an empty payload".to_string());
+        }
+        let mut input = DataBlob {
+            cb_data: len,
+            pb_data: cipher.as_ptr().cast_mut(),
+        };
+        let mut output = DataBlob {
+            cb_data: 0,
+            pb_data: std::ptr::null_mut(),
+        };
+        // SAFETY: `input` and its backing slice stay alive for the call; the optional pointers
+        // are null as allowed; `output` is a valid out-parameter. No prompt is shown because
+        // CRYPTPROTECT_UI_FORBIDDEN is set. On success `take_output` copies and frees `output`.
+        let ok = unsafe {
+            CryptUnprotectData(
+                &mut input,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut output,
+            )
+        };
+        if ok == 0 {
+            return Err(format!(
+                "CryptUnprotectData failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        // SAFETY: `ok != 0` means `output` is a DPAPI-allocated output blob.
+        unsafe { take_output(output) }
+    }
 }
 
 /// Returns the local hostname from `COMPUTERNAME` (Windows) or `HOSTNAME` (Unix).
@@ -621,5 +1106,441 @@ mod tests {
     fn device_ids_are_lowercase_and_url_safe() {
         assert_eq!(sanitize_id("My PC (Work)"), "my-pc-work");
         assert_eq!(sanitize_id("///"), "device");
+    }
+
+    #[test]
+    fn manual_peer_without_pinned_host_pubkey_loads_with_empty_pin() {
+        // Legacy client.json entries only contain device_id, name and signaling.
+        let raw = r#"{"device_id":"host-1","name":"Office PC","signaling":"sig.example:21116"}"#;
+        let peer: ManualPeer = serde_json::from_str(raw).expect("legacy manual peer");
+        assert_eq!(peer.device_id, "host-1");
+        assert_eq!(peer.name, "Office PC");
+        assert_eq!(peer.signaling, "sig.example:21116");
+        assert!(peer.pinned_host_pubkey.is_empty());
+        assert!(!peer.has_pinned_host_pubkey());
+        assert_eq!(peer.pinned_host_pubkey_bytes(), Ok(None));
+    }
+
+    #[test]
+    fn manual_peer_pinned_host_pubkey_parses_roundtrips_and_rejects_malformed_values() {
+        let mut peer = ManualPeer {
+            device_id: "host-1".into(),
+            name: "Office PC".into(),
+            signaling: String::new(),
+            pinned_host_pubkey: String::new(),
+        };
+        assert!(!peer.has_pinned_host_pubkey());
+        peer.set_pinned_host_pubkey([0xab; 32]);
+        assert_eq!(peer.pinned_host_pubkey, "ab".repeat(32));
+        assert!(peer.has_pinned_host_pubkey());
+        assert_eq!(peer.pinned_host_pubkey_bytes(), Ok(Some([0xab; 32])));
+
+        // Whitespace is ignored and uppercase hex is accepted.
+        peer.pinned_host_pubkey = format!("  {}  ", "AB".repeat(32));
+        assert_eq!(peer.pinned_host_pubkey_bytes(), Ok(Some([0xab; 32])));
+
+        for bad in [
+            "abcd".to_string(),
+            "zz".repeat(32),
+            "aa".repeat(31),
+            format!("{}a", "aa".repeat(32)),
+        ] {
+            peer.pinned_host_pubkey = bad;
+            let err = peer
+                .pinned_host_pubkey_bytes()
+                .expect_err("malformed pin must be rejected");
+            assert!(err.contains("64 位十六进制"));
+        }
+    }
+
+    #[test]
+    fn manual_peer_pinned_host_pubkey_survives_save_and_load() {
+        let dir =
+            std::env::temp_dir().join(format!("prismadesk-config-pin-test-{}", std::process::id()));
+        let path = dir.join("client.json");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cfg = AppConfig::default();
+        let mut peer = ManualPeer {
+            device_id: "host-1".into(),
+            name: "Office PC".into(),
+            signaling: "sig.example:21116".into(),
+            pinned_host_pubkey: String::new(),
+        };
+        peer.set_pinned_host_pubkey([0x42; 32]);
+        cfg.manual_peers.push(peer);
+        save(&cfg, &path).expect("save pinned config");
+        let (loaded, _) = load_or_create_at(Some(&path));
+        assert_eq!(loaded.manual_peers.len(), 1);
+        assert_eq!(loaded.manual_peers[0].device_id, "host-1");
+        assert_eq!(
+            loaded.manual_peers[0].pinned_host_pubkey_bytes(),
+            Ok(Some([0x42; 32]))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn unique_temp_config_dir(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "prismadesk-config-{tag}-{}-{}",
+            std::process::id(),
+            short_random_hex()
+        ))
+    }
+
+    fn corrupt_backups_in(dir: &std::path::Path) -> Vec<PathBuf> {
+        std::fs::read_dir(dir)
+            .map(|entries| {
+                entries
+                    .filter_map(|entry| entry.ok())
+                    .map(|entry| entry.path())
+                    .filter(|path| {
+                        path.file_name()
+                            .and_then(|name| name.to_str())
+                            .is_some_and(|name| {
+                                name.starts_with("client.corrupt-") && name.ends_with(".json")
+                            })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn dpapi_token_helpers_roundtrip_hex_and_reject_malformed_payloads() {
+        assert!(is_dpapi_token("dpapi:v1:00ff"));
+        assert!(!is_dpapi_token("plain-secret"));
+        assert!(!is_dpapi_token(""));
+        assert!(!is_dpapi_token("DPAPI:V1:00ff"));
+
+        assert_eq!(hex_encode(&[0x0a, 0xff, 0x00]), "0aff00");
+        assert_eq!(hex_decode_bytes("0aff00"), Some(vec![0x0a, 0xff, 0x00]));
+        assert_eq!(hex_decode_bytes("0AFF"), Some(vec![0x0a, 0xff]));
+        assert_eq!(hex_decode_bytes(""), Some(Vec::new()));
+        assert_eq!(hex_decode_bytes("0"), None);
+        assert_eq!(hex_decode_bytes("0g"), None);
+        assert_eq!(hex_decode_bytes("+a"), None);
+        assert_eq!(hex_decode_bytes(" 0a"), None);
+
+        let token = encode_dpapi_token(&[0xde, 0xad, 0xbe, 0xef]);
+        assert_eq!(token, "dpapi:v1:deadbeef");
+        assert!(is_dpapi_token(&token));
+        let payload = token.strip_prefix(DPAPI_PREFIX).expect("prefix");
+        assert_eq!(
+            decode_dpapi_payload(payload),
+            Ok(vec![0xde, 0xad, 0xbe, 0xef])
+        );
+        assert!(decode_dpapi_payload("").is_err());
+        assert!(decode_dpapi_payload("abc").is_err());
+        let err = decode_dpapi_payload("deadbeefzz").expect_err("non-hex payload rejected");
+        assert!(
+            !err.contains("deadbeefzz"),
+            "error must not echo the payload"
+        );
+    }
+
+    #[test]
+    fn empty_secret_is_never_encrypted() {
+        assert_eq!(protect_secret("").expect("protect empty"), "");
+        assert_eq!(unprotect_secret("").expect("unprotect empty"), "");
+    }
+
+    #[test]
+    fn legacy_plaintext_blank_fields_are_repaired_and_role_invariant_holds() {
+        let dir = unique_temp_config_dir("legacy-repair");
+        let path = dir.join("client.json");
+        let legacy = serde_json::json!({
+            "device_id": "",
+            "role_mode": "controller_only",
+            "allow_incoming": true,
+            "password": "LegacyPassword1",
+            "identity_secret": "",
+            "max_fps": 1,
+            "max_bitrate_kbps": 1
+        });
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        std::fs::write(&path, serde_json::to_string(&legacy).unwrap()).expect("write legacy");
+        let (loaded, _) = load_or_create_at(Some(&path));
+        assert!(
+            !loaded.device_id.trim().is_empty(),
+            "blank device_id is regenerated"
+        );
+        assert_eq!(
+            loaded.identity_secret.len(),
+            64,
+            "blank identity_secret is regenerated"
+        );
+        assert!(hex_decode(&loaded.identity_secret).is_some());
+        assert_eq!(loaded.password, "LegacyPassword1");
+        assert_eq!(loaded.max_fps, MIN_SUPPORTED_FPS);
+        assert_eq!(loaded.max_bitrate_kbps, MIN_SUPPORTED_BITRATE_KBPS);
+        assert_eq!(loaded.role_mode, RoleMode::ControllerOnly);
+        assert!(
+            !loaded.allow_incoming,
+            "ControllerOnly forces allow_incoming=false"
+        );
+        assert!(corrupt_backups_in(&dir).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_config_is_not_overwritten_when_backup_rename_fails() {
+        let dir = unique_temp_config_dir("corrupt-no-overwrite");
+        let path = dir.join("client.json");
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let original_text = r#"{"password":"dpapi:v1:deadbeef"}"#;
+        std::fs::write(&path, original_text).expect("write original");
+        // A non-empty directory at the backup path makes the rename fail on every platform.
+        let blocker = dir.join("blocked-backup.json");
+        std::fs::create_dir_all(blocker.join("nested")).expect("create blocking dir");
+
+        assert!(preserve_corrupt_config_into(&path, &blocker).is_none());
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("original still present"),
+            original_text,
+            "unbacked-up config must never be overwritten with defaults"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn save_encrypts_sensitive_fields_with_dpapi_and_load_restores_them() {
+        let dir = unique_temp_config_dir("dpapi-roundtrip");
+        let path = dir.join("client.json");
+        let mut cfg = AppConfig::default();
+        cfg.device_id = "roundtrip-host-1234".into();
+        cfg.device_name = "Roundtrip Host".into();
+        cfg.password = "PlainPassword9xQ".into();
+        cfg.identity_secret = hex_encode(&[0x11; 32]);
+        cfg.server.signaling = "sig.example:21116".into();
+        cfg.server.cluster_key = "PlainClusterKey9xQ".into();
+        let mut peer = ManualPeer {
+            device_id: "peer-host-1".into(),
+            name: "Office PC".into(),
+            signaling: "sig.example:21116".into(),
+            pinned_host_pubkey: String::new(),
+        };
+        peer.set_pinned_host_pubkey([0x42; 32]);
+        cfg.manual_peers.push(peer);
+        let original = cfg.clone();
+
+        save(&cfg, &path).expect("save encrypted config");
+        assert_eq!(cfg, original, "save must not mutate the in-memory config");
+
+        let raw = std::fs::read_to_string(&path).expect("read saved config");
+        for secret in [&cfg.password, &cfg.identity_secret, &cfg.server.cluster_key] {
+            assert!(
+                !raw.contains(secret.as_str()),
+                "saved client.json must not contain plaintext secrets"
+            );
+        }
+        let value: serde_json::Value = serde_json::from_str(&raw).expect("saved JSON parses");
+        for field in [
+            &value["password"],
+            &value["identity_secret"],
+            &value["server"]["cluster_key"],
+        ] {
+            let token = field.as_str().expect("secret field is a string");
+            assert!(token.starts_with(DPAPI_PREFIX), "expected DPAPI token");
+            assert!(
+                token.len() > DPAPI_PREFIX.len(),
+                "token must carry ciphertext"
+            );
+        }
+        // Non-sensitive fields stay plaintext JSON.
+        assert_eq!(value["device_id"].as_str(), Some(cfg.device_id.as_str()));
+        assert_eq!(
+            value["device_name"].as_str(),
+            Some(cfg.device_name.as_str())
+        );
+        assert_eq!(
+            value["server"]["signaling"].as_str(),
+            Some(cfg.server.signaling.as_str())
+        );
+        let pin = "42".repeat(32);
+        assert_eq!(
+            value["manual_peers"][0]["pinned_host_pubkey"].as_str(),
+            Some(pin.as_str())
+        );
+
+        let (loaded, loaded_path) = load_or_create_at(Some(&path));
+        assert_eq!(loaded_path, path);
+        assert_eq!(
+            loaded, original,
+            "load must restore the original plaintext config"
+        );
+        assert!(
+            corrupt_backups_in(&dir).is_empty(),
+            "valid encrypted config must not be quarantined"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn empty_sensitive_fields_stay_empty_and_passwordless_config_roundtrips() {
+        let dir = unique_temp_config_dir("dpapi-empty");
+        let path = dir.join("client.json");
+        let mut cfg = AppConfig::default();
+        cfg.set_passwordless(true);
+        cfg.server.cluster_key.clear();
+        let original = cfg.clone();
+
+        save(&cfg, &path).expect("save passwordless config");
+        let raw = std::fs::read_to_string(&path).expect("read saved config");
+        let value: serde_json::Value = serde_json::from_str(&raw).expect("saved JSON parses");
+        assert_eq!(
+            value["password"].as_str(),
+            Some(""),
+            "empty password stays empty"
+        );
+        assert_eq!(
+            value["server"]["cluster_key"].as_str(),
+            Some(""),
+            "empty cluster key stays empty"
+        );
+        let token = value["identity_secret"]
+            .as_str()
+            .expect("identity_secret is a string");
+        assert!(is_dpapi_token(token));
+        assert!(token.len() > DPAPI_PREFIX.len());
+        assert!(!raw.contains(&original.identity_secret));
+
+        let (loaded, _) = load_or_create_at(Some(&path));
+        assert_eq!(loaded, original);
+        assert!(loaded.is_passwordless());
+        assert!(loaded.host_password().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn legacy_plaintext_config_loads_and_is_encrypted_on_next_save() {
+        let dir = unique_temp_config_dir("dpapi-legacy");
+        let path = dir.join("client.json");
+        let identity = hex_encode(&[0x5a; 32]);
+        let legacy = serde_json::json!({
+            "device_id": "legacy-host-0001",
+            "device_name": "Legacy Host",
+            "role_mode": "controller_only",
+            "password": "LegacyPassword1",
+            "identity_secret": identity,
+            "server": {
+                "signaling": "legacy.example:21116",
+                "cluster_key": "LegacyClusterKey1"
+            },
+            "allow_incoming": false,
+            "max_fps": 9999,
+            "max_bitrate_kbps": 120000,
+            "direct_port": DEFAULT_DIRECT_PORT
+        });
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        std::fs::write(&path, serde_json::to_string_pretty(&legacy).unwrap())
+            .expect("write legacy plaintext config");
+
+        let (mut loaded, _) = load_or_create_at(Some(&path));
+        assert_eq!(loaded.password, "LegacyPassword1");
+        assert_eq!(loaded.identity_secret, identity);
+        assert_eq!(loaded.server.cluster_key, "LegacyClusterKey1");
+        assert_eq!(loaded.device_id, "legacy-host-0001");
+        assert_eq!(loaded.max_fps, MAX_SUPPORTED_FPS, "clamp still applies");
+        assert!(corrupt_backups_in(&dir).is_empty());
+
+        // Legacy plaintext stays on disk until the next save upgrades it to DPAPI tokens.
+        let untouched = std::fs::read_to_string(&path).expect("read legacy config");
+        assert!(untouched.contains("LegacyPassword1"));
+
+        loaded.device_name = "Legacy Host Renamed".into();
+        save(&loaded, &path).expect("upgrade legacy config");
+        let upgraded = std::fs::read_to_string(&path).expect("read upgraded config");
+        assert!(!upgraded.contains("LegacyPassword1"));
+        assert!(!upgraded.contains(&identity));
+        assert!(!upgraded.contains("LegacyClusterKey1"));
+        let upgraded_value: serde_json::Value =
+            serde_json::from_str(&upgraded).expect("upgraded JSON parses");
+        for field in [
+            &upgraded_value["password"],
+            &upgraded_value["identity_secret"],
+            &upgraded_value["server"]["cluster_key"],
+        ] {
+            let token = field.as_str().expect("secret field is a string");
+            assert!(token.starts_with(DPAPI_PREFIX), "expected DPAPI token");
+        }
+
+        let (reloaded, _) = load_or_create_at(Some(&path));
+        assert_eq!(reloaded, loaded);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn malformed_or_corrupt_dpapi_token_is_backed_up_and_not_treated_as_passwordless() {
+        for bad_token in ["dpapi:v1:not-hex", "dpapi:v1:", "dpapi:v1:deadbeef"] {
+            let dir = unique_temp_config_dir("dpapi-corrupt");
+            let path = dir.join("client.json");
+            let original_raw = serde_json::json!({
+                "device_id": "victim-host-0001",
+                "device_name": "Victim Host",
+                "role_mode": "host_or_peer",
+                "allow_incoming": true,
+                "password": bad_token,
+                "identity_secret": hex_encode(&[0x33; 32]),
+                "server": {
+                    "signaling": "victim.example:21116",
+                    "cluster_key": "VictimClusterKey1"
+                },
+                "max_fps": 120,
+                "max_bitrate_kbps": 50000,
+                "direct_port": DEFAULT_DIRECT_PORT
+            });
+            let original_text = serde_json::to_string_pretty(&original_raw).unwrap();
+            std::fs::create_dir_all(&dir).expect("create temp dir");
+            std::fs::write(&path, &original_text).expect("write corrupt config");
+
+            let (loaded, loaded_path) = load_or_create_at(Some(&path));
+            assert_eq!(loaded_path, path);
+
+            // Original file was preserved byte-for-byte as a timestamped corrupt backup.
+            let backups = corrupt_backups_in(&dir);
+            assert_eq!(
+                backups.len(),
+                1,
+                "exactly one corrupt backup for {bad_token}"
+            );
+            let preserved = std::fs::read_to_string(&backups[0]).expect("read backup");
+            assert_eq!(
+                preserved, original_text,
+                "backup must preserve the original file"
+            );
+
+            // A fresh valid default config replaced client.json: not passwordless, not the
+            // victim config, and without the bad token.
+            assert_ne!(loaded.device_id, "victim-host-0001");
+            assert!(
+                !loaded.is_passwordless(),
+                "decryption failure must not become an empty password"
+            );
+            assert_eq!(loaded.password.len(), 8);
+            assert_eq!(loaded.role_mode, RoleMode::ControllerOnly);
+            assert!(!loaded.allow_incoming);
+            let new_text = std::fs::read_to_string(&path).expect("read fresh config");
+            assert!(!new_text.contains("VictimClusterKey1"));
+            let new_value: serde_json::Value =
+                serde_json::from_str(&new_text).expect("fresh JSON parses");
+            let new_password = new_value["password"].as_str().expect("password string");
+            assert_ne!(new_password, bad_token);
+            assert!(
+                is_dpapi_token(new_password),
+                "fresh default password is saved as a DPAPI token"
+            );
+            let (reloaded, _) = load_or_create_at(Some(&path));
+            assert_eq!(reloaded.device_id, loaded.device_id);
+            assert_eq!(reloaded.password, loaded.password);
+            assert!(
+                corrupt_backups_in(&dir).len() == 1,
+                "valid fresh config loads cleanly"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

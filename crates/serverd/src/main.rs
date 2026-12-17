@@ -109,6 +109,18 @@ struct Args {
     /// Status file refresh interval in seconds.
     #[arg(long, env = "PRISMA_STATUS_INTERVAL_SECS", default_value_t = 10)]
     status_interval_secs: u64,
+
+    /// Idle read timeout for signaling connections in seconds.
+    #[arg(long, env = "PRISMA_SIGNALING_IDLE_TIMEOUT_SECS", default_value_t = 90)]
+    signaling_idle_timeout_secs: u64,
+
+    /// In-memory offline record and identity-key pin TTL in seconds (default 30 days).
+    #[arg(long, env = "PRISMA_OFFLINE_TTL_SECS", default_value_t = 2_592_000)]
+    offline_ttl_secs: u64,
+
+    /// Maximum number of device identities (online + offline pinned) kept in memory (0 disables pinning).
+    #[arg(long, env = "PRISMA_OFFLINE_CAPACITY", default_value_t = 4096)]
+    offline_capacity: usize,
 }
 
 /// Entry point: parses arguments, initializes logging, starts the daemon and waits for Ctrl+C.
@@ -128,14 +140,14 @@ async fn main() -> Result<()> {
     // already-resolved `--log` value.
     tracing_subscriber::fmt()
         .with_env_filter(
-            EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| EnvFilter::new(args.log.clone())),
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(args.log.clone())),
         )
         .with_target(false)
         .init();
 
     // Clamp the externally supplied timers to avoid zero-second TTL/timeout values; the reap
-    // intervals are fixed at 5 s (relay allocations) and 15 s (heartbeats).
+    // intervals are fixed at 5 s (relay allocations) and 15 s (heartbeats). Offline capacity 0
+    // deliberately disables offline retention / identity-key pinning.
     let config = ServerConfig {
         signaling_bind: args.signaling_bind,
         stun_primary_bind: args.stun_primary_bind,
@@ -148,6 +160,9 @@ async fn main() -> Result<()> {
         relay_reap_interval: Duration::from_secs(5),
         heartbeat_timeout: Duration::from_secs(args.heartbeat_timeout_secs.max(5)),
         heartbeat_reap_interval: Duration::from_secs(15),
+        signaling_idle_timeout: Duration::from_secs(args.signaling_idle_timeout_secs.max(5)),
+        offline_record_ttl: Duration::from_secs(args.offline_ttl_secs.max(1)),
+        offline_table_capacity: args.offline_capacity,
     };
 
     let daemon = ServerDaemon::start(config)

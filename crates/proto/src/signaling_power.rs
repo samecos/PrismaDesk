@@ -381,6 +381,36 @@ pub enum SignalingMessage {
         /// Human-readable progress detail.
         detail: String,
     },
+    /// Signaling Server -> `LanWakeBuddy` instruction to trigger a smart-plug / HomeAssistant /
+    /// MQTT-bridge / generic JSON webhook on the host's LAN.
+    ///
+    /// `prismadesk-serverd` forwards this command verbatim to an online `LanWakeBuddy` and never
+    /// performs the HTTP request itself (serverd owns no HTTP client). The optional
+    /// `bearer_token` and endpoint configuration are delivered only to the LAN wake-buddy over
+    /// the cluster-key-protected signaling connection: serverd does not persist, log or store
+    /// these credentials, and the buddy uses them solely for the single request described here.
+    ///
+    /// Appended after [`SignalingMessage::WakeProgressReport`] to preserve the bincode variant
+    /// discriminants of every earlier message.
+    BuddyExecuteWebhook {
+        /// Request identifier echoed in every `WakeProgressReport` for this wake request.
+        request_id: u64,
+        /// Device identifier of the host to wake.
+        target_device_id: String,
+        /// Webhook provider flavor selecting the request URL and JSON body shape.
+        provider: WebhookProvider,
+        /// Webhook endpoint URL (plain `http://`; the buddy's dependency-free client rejects
+        /// HTTPS unless a reverse proxy terminates TLS on the LAN).
+        endpoint_url: String,
+        /// Optional bearer token sent in the `Authorization: Bearer` header. Delivered only over
+        /// the cluster-key-encrypted signaling connection to the LAN wake-buddy; never persisted.
+        bearer_token: Option<String>,
+        /// Provider-specific entity or topic identifier (for example `switch.pc` for HomeAssistant
+        /// or `home/pc/power` for an MQTT bridge).
+        entity_or_topic: String,
+        /// When true, the buddy powers the plug off, waits, and then powers it back on.
+        power_cycle_if_needed: bool,
+    },
 }
 
 /// Progress stages reported while waking a host.
@@ -601,5 +631,43 @@ impl ControlMessage {
             self,
             Self::Ping { .. } | Self::Pong { .. } | Self::Authenticate { .. }
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{decode_bincode, encode_bincode};
+
+    #[test]
+    fn buddy_execute_webhook_roundtrips_and_is_appended_last() {
+        let msg = SignalingMessage::BuddyExecuteWebhook {
+            request_id: 0xABCD,
+            target_device_id: "host-rtx5070ti".to_string(),
+            provider: WebhookProvider::HomeAssistantRest,
+            endpoint_url: "http://ha.local:8123".to_string(),
+            bearer_token: Some("ha-secret".to_string()),
+            entity_or_topic: "switch.pc".to_string(),
+            power_cycle_if_needed: true,
+        };
+        let encoded = encode_bincode(&msg).expect("encode webhook command");
+        let decoded: SignalingMessage = decode_bincode(&encoded).expect("decode webhook command");
+        assert_eq!(decoded, msg);
+
+        // The new variant is appended after `WakeProgressReport`, so bincode encodes it as the
+        // next enum discriminant and does not renumber any existing message.
+        let report = SignalingMessage::WakeProgressReport {
+            request_id: 1,
+            target_device_id: "host".to_string(),
+            stage: WakeStage::MagicPacketSent,
+            detail: "sent".to_string(),
+        };
+        let report_raw = encode_bincode(&report).expect("encode report");
+        let webhook_raw = encode_bincode(&msg).expect("encode webhook");
+        assert_eq!(report_raw[0], 9, "WakeProgressReport keeps discriminant 9");
+        assert_eq!(
+            webhook_raw[0], 10,
+            "BuddyExecuteWebhook must be appended as discriminant 10"
+        );
     }
 }

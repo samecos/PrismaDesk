@@ -16,7 +16,7 @@
 | `21117` | UDP | STUN 主端口（探测 NAT 类型与公网映射地址） | 必须 |
 | `21118` | UDP | STUN 副端口（与主端口配合测量 **对称 NAT 端口步长**） | 必须 |
 | `21119` | UDP | 高吞吐 **零解密** UDP Relay（4K/120fps 4:4:4 媒体流热备/兜底） | 必须 |
-| `8443 → 443` | TCP | TCP/443 伪装回退 Relay（酒店/企业网络屏蔽 UDP 时使用） | 推荐 |
+| `8443` | TCP | TCP/443 伪装回退 Relay（容器内外均监听/映射 8443，票据通告端口一致） | 推荐 |
 
 > **零知识中继**：Relay 只按 `session_id` 转发 **原始字节**，不持有任何会话密钥，
 > 无法解密视频、音频、输入或剪贴板内容（端到端 ChaCha20-Poly1305）。
@@ -66,7 +66,7 @@ docker compose -f deploy/docker-compose.yml logs -f serverd
 ```
 prismadesk-serverd ready (Ctrl+C to stop)
 signaling=0.0.0.0:21116 stun_primary=0.0.0.0:21117 stun_secondary=0.0.0.0:21118
-relay_udp=0.0.0.0:21119 relay_tcp=Some(0.0.0.0:443) advertised_relay=203.0.113.10:21119
+relay_udp=0.0.0.0:21119 relay_tcp=Some(0.0.0.0:8443) advertised_relay=203.0.113.10:21119
 ```
 
 健康检查读取 `/var/lib/prismadesk/status.json`（每 10 秒刷新一次的 JSON 快照）：
@@ -278,7 +278,7 @@ docker compose -f deploy/docker-compose.yml down            # 停止（保留数
   "stun_primary_addr": "0.0.0.0:21117",
   "stun_secondary_addr": "0.0.0.0:21118",
   "relay_udp_addr": "0.0.0.0:21119",
-  "relay_tcp_addr": "0.0.0.0:443",
+  "relay_tcp_addr": "0.0.0.0:8443",
   "advertised_relay_udp_addr": "203.0.113.10:21119",
   "online_devices": 2,
   "online_wake_buddies": ["openwrt-buddy"],
@@ -318,7 +318,7 @@ docker compose -f deploy/docker-compose.yml down            # 停止（保留数
 | 文件 | 说明 |
 | --- | --- |
 | `Dockerfile` | 多阶段构建：`serverd` 与 `wake-buddy` 两个 slim 运行镜像（非 root + setcap） |
-| `docker-compose.yml` | 一键编排，暴露 21116/tcp、21117+21118/udp、21119/udp、8443→443/tcp |
+| `docker-compose.yml` | 一键编排，暴露 21116/tcp、21117+21118/udp、21119/udp、8443/tcp |
 | `serverd.example.env` | serverd 环境变量模板（`PRISMA_PUBLIC_IP`、`PRISMA_CLUSTER_KEY` 等） |
 | `wake-buddy.example.env` | wake-buddy 环境变量模板 |
 | `systemd/prismadesk-wake-buddy.service` | NAS / 树莓派 / Linux 的 systemd 单元 |

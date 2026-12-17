@@ -1,8 +1,10 @@
 //! Integration proof suite for Workstream 1:
 //! 1. 4096-packet anti-replay window (500-shard out-of-order 4K bursts + replay/age rejection)
-//! 2. Ephemeral X25519 forward-secret Direct-LAN handshake (empty password + low-order key rejection)
+//! 2. Ephemeral X25519 forward-secret Direct-LAN handshake (password-independent key schedule +
+//!    low-order key rejection) with wrong passwords rejected only inside encrypted `Authenticate`
 //! 3. Strict asymmetric protocol firewall, ClipboardPolicy (Disabled, ClientToHostOnly, ExplicitPullFromHost,
-//!    Bidirectional), path-traversal sanitization, 8 MiB clipboard cap, multi-track PTS & 32-track cap, and C-FFI
+//!    Bidirectional), path-traversal sanitization, transport-safe clipboard cap (8 MiB minus 1 KiB
+//!    protocol headroom), multi-track PTS & 32-track cap, and C-FFI
 //! 4. `serverd` Device ID hijacking prevention + multi-relay RTT ranking
 //! 5. Full E2EE session over `RelayTls443` (TCP fallback when `NatType::UdpBlocked`) + >2KB 48kHz lossless PCM audio fragmentation
 //! 6. Full E2EE session over `RelayUdp` -> seamless zero-drop promotion to `Ipv4HolePunch` under continuous
@@ -27,16 +29,18 @@ use parking_lot::Mutex;
 use tokio::net::{TcpListener, TcpStream};
 
 use prismadesk_client_core::{
-    ClientCodecCapabilitiesSpec, ClientSession, ConnectOptions, DirectLanConnectOptions,
-    MAX_VIDEO_TRACKS, MultiTrackVideoDemuxer, PRISMA_ERR_INTERNAL, PRISMA_ERR_NOT_CONNECTED,
-    PRISMA_OK, SeamlessStateStore, SessionCallbacks, SessionConnectionState, UiEvent,
-    encode_format_tag, prismadesk_client_create, prismadesk_client_destroy,
-    prismadesk_client_send_clipboard_text, prismadesk_client_set_clipboard_policy,
+    ClientCodecCapabilitiesSpec, ClientError, ClientSession, ConnectOptions, DEFAULT_IDLE_TIMEOUT,
+    DirectLanConnectOptions, MAX_CLIPBOARD_PAYLOAD_BYTES, MAX_VIDEO_TRACKS, MIN_IDLE_TIMEOUT,
+    MultiTrackVideoDemuxer, PRISMA_ERR_INTERNAL, PRISMA_ERR_NOT_CONNECTED, PRISMA_OK,
+    SeamlessStateStore, SessionCallbacks, SessionConnectionState, UiEvent, encode_format_tag,
+    prismadesk_client_create, prismadesk_client_destroy, prismadesk_client_send_clipboard_text,
+    prismadesk_client_set_clipboard_policy, sanitize_clipboard_payload,
     sanitize_dropped_relative_path,
 };
 use prismadesk_net::{
-    DeviceIdentity, FecVideoPacketizer, HybridSessionTransport, InboundMediaEvent, NetError,
-    SessionCipher, read_maybe_encrypted_signaling_frame, respond_host_ephemeral_handshake,
+    DeviceIdentity, FecVideoPacketizer, HybridSessionTransport, InboundMediaEvent,
+    MAX_FRAGMENTED_MESSAGE_BYTES, NetError, RELIABLE_CONTROL_HEADER_MAX_LEN, SessionCipher,
+    read_maybe_encrypted_signaling_frame, respond_host_ephemeral_handshake,
     write_signaling_frame_auto,
 };
 use prismadesk_proto::{
@@ -81,7 +85,8 @@ fn sample_topology() -> DisplayTopology {
 /// later duplicates must fail with `NetError::ReplayRejected`, and after jumping to sequence 5000
 /// only sequences within 4095 of it remain acceptable. Part B runs the host-side
 /// `respond_host_ephemeral_handshake` and `ClientSession::connect_direct_lan` over loopback
-/// UDP with an empty password and asserts the session reaches `Connected`. A failure in either
+/// UDP (the ephemeral handshake is password-independent; password auth happens later via
+/// encrypted `Authenticate`) and asserts the session reaches `Connected`. A failure in either
 /// part means replay protection, key validation, or forward-secret negotiation regressed.
 #[tokio::test]
 async fn anti_replay_4096_burst_and_ephemeral_forward_secret_direct_lan_handshake() {
@@ -101,7 +106,10 @@ async fn anti_replay_4096_burst_and_ephemeral_forward_secret_direct_lan_handshak
     let mut burst: Vec<(u64, Bytes)> = (1u64..=500)
         .map(|seq| {
             let hdr = WireHeader::new(ChannelKind::VideoShard, 0, sid, seq, seq as u32);
-            (seq, tx_cipher.seal_datagram(hdr, &seq.to_be_bytes()).unwrap())
+            (
+                seq,
+                tx_cipher.seal_datagram(hdr, &seq.to_be_bytes()).unwrap(),
+            )
         })
         .collect();
 
@@ -118,7 +126,7 @@ async fn anti_replay_4096_burst_and_ephemeral_forward_secret_direct_lan_handshak
     for (seq, pkt) in &scrambled {
         let (hdr, plain) = rx_cipher
             .open_datagram(pkt)
-            .expect("500-shard out-of-order burst must pass 4096-packet replay window");
+            .expect("500-shard out-of-order burst must pass 65536-packet replay window");
         assert_eq!(hdr.packet_seq, *seq);
         assert_eq!(&plain[..], &seq.to_be_bytes());
     }
@@ -129,28 +137,40 @@ async fn anti_replay_4096_burst_and_ephemeral_forward_secret_direct_lan_handshak
             Err(NetError::ReplayRejected(r)) if r == *seq
         ));
     }
-    // Jump to seq 5000 past the window: unseen seq 4500 (500 behind) must still open, while
-    // unseen seq 900 (4100 behind) must be rejected as older than 4096 packets.
-    let pkt_5000 = tx_cipher
-        .seal_datagram(WireHeader::new(ChannelKind::VideoShard, 0, sid, 5000, 0), b"5000")
+    // Jump to seq 70000 past the window: unseen seq 69000 (1000 behind) must still open, while
+    // unseen seq 4000 (66000 behind) must be rejected as older than 65536 packets.
+    let pkt_70000 = tx_cipher
+        .seal_datagram(
+            WireHeader::new(ChannelKind::VideoShard, 0, sid, 70000, 0),
+            b"70000",
+        )
         .unwrap();
-    let pkt_4500 = tx_cipher
-        .seal_datagram(WireHeader::new(ChannelKind::VideoShard, 0, sid, 4500, 0), b"4500")
+    let pkt_69000 = tx_cipher
+        .seal_datagram(
+            WireHeader::new(ChannelKind::VideoShard, 0, sid, 69000, 0),
+            b"69000",
+        )
         .unwrap();
-    let pkt_900_unseen = tx_cipher
-        .seal_datagram(WireHeader::new(ChannelKind::VideoShard, 0, sid, 900, 0), b"900")
+    let pkt_4000_unseen = tx_cipher
+        .seal_datagram(
+            WireHeader::new(ChannelKind::VideoShard, 0, sid, 4000, 0),
+            b"4000",
+        )
         .unwrap();
-    rx_cipher.open_datagram(&pkt_5000).unwrap();
+    rx_cipher.open_datagram(&pkt_70000).unwrap();
     rx_cipher
-        .open_datagram(&pkt_4500)
-        .expect("diff=500 <= 4095 must be accepted");
+        .open_datagram(&pkt_69000)
+        .expect("diff=1000 <= 65535 must be accepted");
     assert!(
-        matches!(rx_cipher.open_datagram(&pkt_900_unseen), Err(NetError::ReplayRejected(900))),
-        "packet older than 4096 (5000 - 900 = 4100 >= 4096) must be rejected"
+        matches!(
+            rx_cipher.open_datagram(&pkt_4000_unseen),
+            Err(NetError::ReplayRejected(4000))
+        ),
+        "packet older than 65536 (70000 - 4000 = 66000 >= 65536) must be rejected"
     );
     let _ = &mut burst;
 
-    // Part B: Direct-LAN Ephemeral X25519 Forward-Secret Handshake with EMPTY password
+    // Part B: Direct-LAN Ephemeral X25519 Forward-Secret Handshake (password-independent)
     let host_sock = Arc::new(HybridSessionTransport::bind_dual_stack_any().unwrap());
     let host_port = host_sock.local_addr().unwrap().port();
     let host_addr: SocketAddr = format!("127.0.0.1:{host_port}").parse().unwrap();
@@ -163,7 +183,6 @@ async fn anti_replay_4096_burst_and_ephemeral_forward_secret_direct_lan_handshak
         let (host_cipher, negotiated_sid, client_addr) = respond_host_ephemeral_handshake(
             &host_sock_clone,
             &host_id_clone,
-            Some(""), // Empty password!
             Duration::from_secs(3),
         )
         .await
@@ -243,7 +262,8 @@ async fn anti_replay_4096_burst_and_ephemeral_forward_secret_direct_lan_handshak
 /// `VirtualDisplay`, `SeamlessCommand` and `AudioConfig` commands and asserts all five are
 /// rejected while `PrivacyModeStatus` is delivered; walks `ClientToHostOnly`,
 /// `ExplicitPullFromHost` (including the one-shot pull permit) and `Bidirectional`; checks path
-/// sanitization, a 2.2 MiB PNG reassembly under the 8 MiB cap, `capture_pts_us` propagation, track
+/// sanitization, a 2.2 MiB PNG reassembly under the transport-safe clipboard cap, `capture_pts_us`
+/// propagation, track
 /// removal, the 32-track flood cap and `SelectiveNackSubstream`. Any failure means one of those
 /// guard rails or pipeline behaviors changed.
 #[tokio::test]
@@ -267,18 +287,10 @@ async fn asymmetric_firewall_clipboard_policies_multi_track_pts_and_ffi() {
         Arc::new(SessionCipher::from_ecdh(&h_id, &c_id.public_bytes(), session_id, false).unwrap());
 
     let c_tx = Arc::new(HybridSessionTransport::new(
-        c_sock,
-        session_id,
-        "client",
-        c_cipher,
-        11,
+        c_sock, session_id, "client", c_cipher, 11,
     ));
     let h_tx = Arc::new(HybridSessionTransport::new(
-        h_sock,
-        session_id,
-        "host",
-        h_cipher,
-        11,
+        h_sock, session_id, "host", h_cipher, 11,
     ));
     c_tx.set_direct_peer(h_addr, TransportTier::LanDirect);
     h_tx.set_direct_peer(c_addr, TransportTier::LanDirect);
@@ -371,10 +383,16 @@ async fn asymmetric_firewall_clipboard_policies_multi_track_pts_and_ffi() {
     // status barrier shows up as a UI event.
     for _ in 0..50 {
         if session.rejected_reverse_command_count() == 5
-            && ui_events
-                .lock()
-                .iter()
-                .any(|e| matches!(e, UiEvent::PrivacyModeChanged { active: true, curtain_monitors: 2, .. }))
+            && ui_events.lock().iter().any(|e| {
+                matches!(
+                    e,
+                    UiEvent::PrivacyModeChanged {
+                        active: true,
+                        curtain_monitors: 2,
+                        ..
+                    }
+                )
+            })
         {
             break;
         }
@@ -489,29 +507,34 @@ async fn asymmetric_firewall_clipboard_policies_multi_track_pts_and_ffi() {
     session.set_clipboard_policy(ClipboardPolicy::Bidirectional);
     assert_eq!(sanitize_dropped_relative_path("../../etc/passwd"), None);
     assert_eq!(sanitize_dropped_relative_path(r"C:\Windows\cmd.exe"), None);
-    assert_eq!(sanitize_dropped_relative_path("/root/.ssh/id_ed25519"), None);
+    assert_eq!(
+        sanitize_dropped_relative_path("/root/.ssh/id_ed25519"),
+        None
+    );
     assert_eq!(
         sanitize_dropped_relative_path(r"designs\2026/hero.png"),
         Some("designs/2026/hero.png".into())
     );
 
-    h_tx.send_control(&ControlMessage::Clipboard(ClipboardPayload::FileDropOffer {
-        transfer_id: 404,
-        files: vec![
-            DroppedFileMeta {
-                relative_path: "../../.ssh/authorized_keys".into(),
-                size_bytes: 512,
-            },
-            DroppedFileMeta {
-                relative_path: r"C:\Windows\System32\cmd.exe".into(),
-                size_bytes: 1024,
-            },
-            DroppedFileMeta {
-                relative_path: r"designs\2026/hero.png".into(),
-                size_bytes: 4096,
-            },
-        ],
-    }))
+    h_tx.send_control(&ControlMessage::Clipboard(
+        ClipboardPayload::FileDropOffer {
+            transfer_id: 404,
+            files: vec![
+                DroppedFileMeta {
+                    relative_path: "../../.ssh/authorized_keys".into(),
+                    size_bytes: 512,
+                },
+                DroppedFileMeta {
+                    relative_path: r"C:\Windows\System32\cmd.exe".into(),
+                    size_bytes: 1024,
+                },
+                DroppedFileMeta {
+                    relative_path: r"designs\2026/hero.png".into(),
+                    size_bytes: 4096,
+                },
+            ],
+        },
+    ))
     .await
     .unwrap();
 
@@ -520,7 +543,10 @@ async fn asymmetric_firewall_clipboard_policies_multi_track_pts_and_ffi() {
             matches!(
                 e,
                 UiEvent::ClipboardReceived {
-                    payload: ClipboardPayload::FileDropOffer { transfer_id: 404, .. }
+                    payload: ClipboardPayload::FileDropOffer {
+                        transfer_id: 404,
+                        ..
+                    }
                 }
             )
         }) {
@@ -559,7 +585,10 @@ async fn asymmetric_firewall_clipboard_policies_multi_track_pts_and_ffi() {
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    assert!(got_big_png, "2.2 MiB PNG clipboard must fragment and reassemble under 8 MiB cap");
+    assert!(
+        got_big_png,
+        "2.2 MiB PNG clipboard must fragment and reassemble under the transport-safe clipboard cap"
+    );
 
     // Multi-track PTS propagation + RemoveVideoTrack
     let tag = encode_format_tag(VideoCodec::Hevc, ChromaFormat::Yuv444Native);
@@ -636,7 +665,12 @@ async fn asymmetric_firewall_clipboard_policies_multi_track_pts_and_ffi() {
         .unwrap();
     assert!(
         demux
-            .push_shard(0, 10, flood_shards[0].header, flood_shards[0].payload.clone())
+            .push_shard(
+                0,
+                10,
+                flood_shards[0].header,
+                flood_shards[0].payload.clone()
+            )
             .is_err(),
         "33rd unconfigured track shard must be rejected against track flooding"
     );
@@ -681,7 +715,10 @@ fn ffi_clipboard_policy_and_send_clipboard_text_exports() {
     assert!(!ffi_handle.is_null());
 
     // Policy 0 = Disabled -> sending clipboard text must be blocked immediately
-    assert_eq!(prismadesk_client_set_clipboard_policy(ffi_handle, 0), PRISMA_OK);
+    assert_eq!(
+        prismadesk_client_set_clipboard_policy(ffi_handle, 0),
+        PRISMA_OK
+    );
     let clip_cstr = CString::new("hello-ffi-clipboard").unwrap();
     assert_eq!(
         prismadesk_client_send_clipboard_text(ffi_handle, clip_cstr.as_ptr()),
@@ -689,7 +726,10 @@ fn ffi_clipboard_policy_and_send_clipboard_text_exports() {
     );
 
     // Policy 2 = ExplicitPullFromHost -> allowed when connected, NOT_CONNECTED while idle
-    assert_eq!(prismadesk_client_set_clipboard_policy(ffi_handle, 2), PRISMA_OK);
+    assert_eq!(
+        prismadesk_client_set_clipboard_policy(ffi_handle, 2),
+        PRISMA_OK
+    );
     assert_eq!(
         prismadesk_client_send_clipboard_text(ffi_handle, clip_cstr.as_ptr()),
         PRISMA_ERR_NOT_CONNECTED
@@ -736,7 +776,10 @@ async fn serverd_blocks_device_id_hijack_and_client_ranks_multi_relay_rtt() {
     let ack1 = read_maybe_encrypted_signaling_frame(&mut legit_tcp, None)
         .await
         .unwrap();
-    assert!(matches!(ack1, SignalingMessage::RegisterAck { ok: true, .. }));
+    assert!(matches!(
+        ack1,
+        SignalingMessage::RegisterAck { ok: true, .. }
+    ));
 
     // Attacker tries to hijack "rtx5070ti-workstation" with a different X25519 public key!
     let mut attacker_tcp = TcpStream::connect(daemon.signaling_addr()).await.unwrap();
@@ -762,7 +805,10 @@ async fn serverd_blocks_device_id_hijack_and_client_ranks_multi_relay_rtt() {
     {
         SignalingMessage::RegisterAck { ok, message, .. } => {
             assert!(!ok);
-            assert_eq!(message, "device_id already registered by another identity key");
+            assert_eq!(
+                message,
+                "device_id already registered by another identity key"
+            );
         }
         other => panic!("expected rejection RegisterAck, got {other:?}"),
     }
@@ -822,9 +868,7 @@ async fn serverd_blocks_device_id_hijack_and_client_ranks_multi_relay_rtt() {
 async fn full_e2ee_session_and_large_48khz_audio_over_tcp443_relay_when_udp_blocked() {
     let mut srv_cfg = ServerConfig::loopback_ephemeral();
     srv_cfg.cluster_key = Some("tcp443-relay-cluster-key".into());
-    let daemon = ServerDaemon::start(srv_cfg)
-        .await
-        .expect("start serverd");
+    let daemon = ServerDaemon::start(srv_cfg).await.expect("start serverd");
     let relay_tcp_addr = daemon.relay_tcp_addr().expect("TCP-443 relay enabled");
     let sig_key = "tcp443-relay-cluster-key";
 
@@ -848,6 +892,7 @@ async fn full_e2ee_session_and_large_48khz_audio_over_tcp443_relay_when_udp_bloc
     // Spawn Host peer registered on serverd (Host itself has normal UDP and binds RelayUdp;
     // serverd bridges Client's TCP-443 RelayTls443 stream <-> Host's UDP RelayUdp stream zero-knowledge!)
     let host_id = DeviceIdentity::generate();
+    let host_pubkey = host_id.public_bytes();
     let mut host_sig = TcpStream::connect(daemon.signaling_addr()).await.unwrap();
     write_signaling_frame_auto(
         &mut host_sig,
@@ -872,7 +917,8 @@ async fn full_e2ee_session_and_large_48khz_audio_over_tcp443_relay_when_udp_bloc
         SignalingMessage::RegisterAck { ok: true, .. }
     ));
 
-    let expected_audio_payload: Vec<u8> = (0..6_400).map(|i| ((i * 29 + 11) & 0xFF) as u8).collect();
+    let expected_audio_payload: Vec<u8> =
+        (0..6_400).map(|i| ((i * 29 + 11) & 0xFF) as u8).collect();
     let expected_audio_clone = expected_audio_payload.clone();
 
     let host_task = tokio::spawn(async move {
@@ -903,13 +949,7 @@ async fn full_e2ee_session_and_large_48khz_audio_over_tcp443_relay_when_udp_bloc
             punch_token,
         ));
         let path = h_tx
-            .start_punch_and_relay_race(
-                peer_nat,
-                &[],
-                Some(&ticket),
-                1,
-                Duration::from_millis(25),
-            )
+            .start_punch_and_relay_race(peer_nat, &[], Some(&ticket), 1, Duration::from_millis(25))
             .await
             .unwrap()
             .expect("host RelayUdp path");
@@ -985,6 +1025,7 @@ async fn full_e2ee_session_and_large_48khz_audio_over_tcp443_relay_when_udp_bloc
             },
             capabilities: ClientCodecCapabilitiesSpec::default(),
             prefer_relay_standby: false, // Even false must allocate ticket because local_nat == UdpBlocked!
+            expected_host_pubkey: Some(host_pubkey),
         },
         Arc::new(SeamlessStateStore::new()),
         SessionCallbacks {
@@ -1021,7 +1062,10 @@ async fn full_e2ee_session_and_large_48khz_audio_over_tcp443_relay_when_udp_bloc
     assert_eq!(st.remote_endpoint, relay_tcp_addr.to_string());
     assert_eq!(got_frames.load(Ordering::SeqCst), 1);
 
-    let received_audio = got_audio.lock().clone().expect("received fragmented 48kHz audio");
+    let received_audio = got_audio
+        .lock()
+        .clone()
+        .expect("received fragmented 48kHz audio");
     assert_eq!(received_audio.payload, expected_audio_payload);
     assert_eq!(received_audio.capture_pts_us, 555_000);
 
@@ -1040,7 +1084,7 @@ async fn full_e2ee_session_and_large_48khz_audio_over_tcp443_relay_when_udp_bloc
 /// shortens the direct failback timeout so the session must fall back to `RelayUdp`.
 #[tokio::test]
 async fn relay_udp_promotes_to_ipv4_hole_punch_with_zero_dropped_packets_and_fails_back_on_dead_p2p()
-{
+ {
     let daemon = ServerDaemon::start(ServerConfig::loopback_ephemeral())
         .await
         .expect("start serverd");
@@ -1102,9 +1146,15 @@ async fn relay_udp_promotes_to_ipv4_hole_punch_with_zero_dropped_packets_and_fai
     let h_init = h_init.unwrap().unwrap();
     assert_eq!(c_init.tier, TransportTier::RelayUdp);
     assert!(c_init.is_relayed);
-    assert!(c_tx.relay_bound_ack(), "client must process RelayEnvelope BindAck");
+    assert!(
+        c_tx.relay_bound_ack(),
+        "client must process RelayEnvelope BindAck"
+    );
     assert_eq!(h_init.tier, TransportTier::RelayUdp);
-    assert!(h_tx.relay_bound_ack(), "host must process RelayEnvelope BindAck");
+    assert!(
+        h_tx.relay_bound_ack(),
+        "host must process RelayEnvelope BindAck"
+    );
 
     let received_frame_ids: Arc<Mutex<HashSet<u32>>> = Arc::new(Mutex::new(HashSet::new()));
     let received_title_events: Arc<Mutex<HashSet<u64>>> = Arc::new(Mutex::new(HashSet::new()));
@@ -1308,4 +1358,490 @@ async fn relay_udp_promotes_to_ipv4_hole_punch_with_zero_dropped_packets_and_fai
 
     session.disconnect();
     daemon.shutdown().await;
+}
+
+/// Verifies P0-4 controller idle-timeout detection on a local loopback transport.
+///
+/// Once authenticated, a host that stops answering the client pings must be declared lost near
+/// the configured idle threshold (clamped to the 2 s minimum): the session becomes `Failed`,
+/// emits exactly one `ConnectionStateChanged` plus a final `StatsUpdated`, drops the transport
+/// (releasing unacknowledged reliable-control state), and rejects further sends.
+#[tokio::test]
+async fn idle_timeout_declares_silent_host_lost_once_and_tears_down() {
+    let session_id = 0x4444_CCCC_2222_9999;
+    let c_id = DeviceIdentity::generate();
+    let h_id = DeviceIdentity::generate();
+
+    let c_sock = Arc::new(HybridSessionTransport::bind_dual_stack_any().unwrap());
+    let h_sock = Arc::new(HybridSessionTransport::bind_dual_stack_any().unwrap());
+    let c_addr: SocketAddr = format!("127.0.0.1:{}", c_sock.local_addr().unwrap().port())
+        .parse()
+        .unwrap();
+    let h_addr: SocketAddr = format!("127.0.0.1:{}", h_sock.local_addr().unwrap().port())
+        .parse()
+        .unwrap();
+
+    let c_cipher =
+        Arc::new(SessionCipher::from_ecdh(&c_id, &h_id.public_bytes(), session_id, true).unwrap());
+    let h_cipher =
+        Arc::new(SessionCipher::from_ecdh(&h_id, &c_id.public_bytes(), session_id, false).unwrap());
+
+    let c_tx = Arc::new(HybridSessionTransport::new(
+        c_sock, session_id, "client", c_cipher, 21,
+    ));
+    let h_tx = Arc::new(HybridSessionTransport::new(
+        h_sock, session_id, "host", h_cipher, 21,
+    ));
+    c_tx.set_direct_peer(h_addr, TransportTier::LanDirect);
+    h_tx.set_direct_peer(c_addr, TransportTier::LanDirect);
+    let initial_path = c_tx.active_path().unwrap();
+
+    let ui_events: Arc<Mutex<Vec<UiEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let ui_clone = Arc::clone(&ui_events);
+    let callbacks = SessionCallbacks {
+        on_ui_event: Some(Arc::new(move |ev| {
+            ui_clone.lock().push(ev);
+        })),
+        ..SessionCallbacks::default()
+    };
+
+    let session = ClientSession::from_established_transport(
+        c_tx,
+        session_id,
+        "host".into(),
+        "client".into(),
+        NatType::OpenInternet,
+        initial_path,
+        "pw".into(),
+        SessionViewMode::FullDesktop {
+            active_display_ids: vec![0],
+        },
+        ClientCodecCapabilitiesSpec::default(),
+        Arc::new(SeamlessStateStore::new()),
+        callbacks,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(session.idle_timeout(), DEFAULT_IDLE_TIMEOUT);
+    assert_eq!(DEFAULT_IDLE_TIMEOUT, Duration::from_secs(10));
+    assert_eq!(MIN_IDLE_TIMEOUT, Duration::from_secs(2));
+
+    // Drain Authenticate + ClientCodecCapabilities, then accept authentication.
+    for _ in 0..2 {
+        let _ = tokio::time::timeout(Duration::from_secs(2), h_tx.recv_event())
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    h_tx.send_control(&ControlMessage::AuthResult {
+        accepted: true,
+        reason: "ok".into(),
+        host_gpu_name: "Silent Host Test".into(),
+        topology: None,
+    })
+    .await
+    .unwrap();
+
+    for _ in 0..100 {
+        if session.stats().state == SessionConnectionState::Connected {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(session.stats().state, SessionConnectionState::Connected);
+
+    // Populate the transport unacknowledged reliable queue: the host deliberately stops
+    // reading, so no ControlAck is ever sent back.
+    let transport_weak = {
+        let transport = session
+            .transport()
+            .expect("transport present while connected");
+        session
+            .send_control(ControlMessage::VideoFeedback(
+                VideoFeedback::RequestKeyframe { track_id: 1 },
+            ))
+            .unwrap();
+        for _ in 0..100 {
+            if transport.pending_reliable_control_count() > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            transport.pending_reliable_control_count() > 0,
+            "unacknowledged reliable control must be queued"
+        );
+        Arc::downgrade(&transport)
+    };
+
+    // Requests below the floor are clamped up to 2 s; a 10 ms timeout must NOT fire immediately.
+    session.set_idle_timeout(Duration::from_millis(10));
+    assert_eq!(session.idle_timeout(), MIN_IDLE_TIMEOUT);
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(
+        session.stats().state,
+        SessionConnectionState::Connected,
+        "timeout requests below MIN_IDLE_TIMEOUT must be clamped"
+    );
+
+    // The host stays silent; the watchdog must declare failure shortly after the 2 s threshold.
+    let mut failed_at = false;
+    for _ in 0..160 {
+        if session.stats().state == SessionConnectionState::Failed {
+            failed_at = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(failed_at, "silent session must transition to Failed");
+
+    // Sends are rejected while stats/state queries reflect the lost connection.
+    assert!(matches!(
+        session.send_control(ControlMessage::Ping { client_send_us: 0 }),
+        Err(ClientError::Disconnected)
+    ));
+    assert!(
+        session.transport().is_none(),
+        "timed-out session must drop its transport"
+    );
+
+    // Once aborted tasks unwind, no strong transport handle remains: sockets, relay tasks, and
+    // unacknowledged reliable-control entries are all released.
+    for _ in 0..100 {
+        if transport_weak.upgrade().is_none() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        transport_weak.upgrade().is_none(),
+        "transport must be fully dropped after idle timeout"
+    );
+
+    // Exactly one Failed ConnectionStateChanged and one final StatsUpdated; no repeated spam.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let events = ui_events.lock().clone();
+    let failed_changes: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            UiEvent::ConnectionStateChanged { state, detail }
+                if *state == SessionConnectionState::Failed =>
+            {
+                Some(detail.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        failed_changes.len(),
+        1,
+        "idle timeout must emit exactly one Failed state change"
+    );
+    assert!(
+        failed_changes[0].contains("idle timeout"),
+        "detail must explain the idle timeout, got: {}",
+        failed_changes[0]
+    );
+    let final_stats = events.iter().any(|event| {
+        matches!(
+            event,
+            UiEvent::StatsUpdated { stats } if stats.state == SessionConnectionState::Failed
+        )
+    });
+    assert!(
+        final_stats,
+        "timeout must emit one final StatsUpdated snapshot"
+    );
+}
+
+/// Verifies that the direct-LAN ephemeral handshake is independent of the access password and
+/// that a wrong password is rejected only at the encrypted `Authenticate` layer.
+///
+/// The host answers the ephemeral handshake without any password input, receives the client's
+/// `ControlMessage::Authenticate` proof, checks that it matches the client's chosen (wrong)
+/// password and differs from the host's real password proof, then rejects it with
+/// `AuthResult { accepted: false }`. The client handshake itself must succeed and the session
+/// must transition to `Failed` only after the authentication rejection.
+#[tokio::test]
+async fn direct_lan_handshake_is_password_independent_and_wrong_password_rejected_via_authenticate()
+{
+    let host_sock = Arc::new(HybridSessionTransport::bind_dual_stack_any().unwrap());
+    let host_port = host_sock.local_addr().unwrap().port();
+    let host_addr: SocketAddr = format!("127.0.0.1:{host_port}").parse().unwrap();
+    let host_identity = DeviceIdentity::generate();
+    let lan_session_id = 0x1234_ABCD_5678_EF02;
+    let host_correct_password = "host-correct-password";
+    let client_wrong_password = "client-wrong-password";
+
+    let host_sock_clone = Arc::clone(&host_sock);
+    let host_id_clone = host_identity.clone();
+    let host_task = tokio::spawn(async move {
+        let (host_cipher, negotiated_sid, client_addr) = respond_host_ephemeral_handshake(
+            &host_sock_clone,
+            &host_id_clone,
+            Duration::from_secs(3),
+        )
+        .await
+        .expect("host ephemeral handshake must not depend on the password");
+        assert_eq!(negotiated_sid, lan_session_id);
+
+        let host_tx = HybridSessionTransport::new(
+            host_sock_clone,
+            negotiated_sid,
+            "lan-host",
+            Arc::new(host_cipher),
+            0,
+        );
+        host_tx.set_direct_peer(client_addr, TransportTier::LanDirect);
+
+        let ev = tokio::time::timeout(Duration::from_secs(3), host_tx.recv_event())
+            .await
+            .expect("host waits for Authenticate")
+            .expect("host recv_event");
+        let InboundMediaEvent::Control(ControlMessage::Authenticate {
+            device_id,
+            password_proof_sha256,
+            ..
+        }) = ev
+        else {
+            panic!("expected Authenticate over the ephemeral channel, got {ev:?}");
+        };
+        assert_eq!(device_id, "lan-wrong-pw-client");
+        assert_eq!(
+            password_proof_sha256,
+            ClientSession::hash_password_proof(client_wrong_password, negotiated_sid),
+            "wrong password proof still travels only inside the encrypted Authenticate message"
+        );
+        assert_ne!(
+            password_proof_sha256,
+            ClientSession::hash_password_proof(host_correct_password, negotiated_sid),
+            "wrong password must not match the host's password proof"
+        );
+
+        host_tx
+            .send_control(&ControlMessage::AuthResult {
+                accepted: false,
+                reason: "invalid password".into(),
+                host_gpu_name: String::new(),
+                topology: None,
+            })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    });
+
+    let client_id = DeviceIdentity::generate();
+    let session = ClientSession::connect_direct_lan(
+        &client_id,
+        "lan-wrong-pw-client",
+        DirectLanConnectOptions {
+            host_addr,
+            host_device_id: "lan-host".into(),
+            host_pubkey_x25519: Some(host_identity.public_bytes()),
+            session_id: lan_session_id,
+            password: client_wrong_password.into(),
+            view_mode: SessionViewMode::FullDesktop {
+                active_display_ids: vec![0],
+            },
+            capabilities: ClientCodecCapabilitiesSpec::default(),
+        },
+        Arc::new(SeamlessStateStore::new()),
+        SessionCallbacks::default(),
+    )
+    .await
+    .expect("handshake itself must succeed regardless of password; auth happens via Authenticate");
+
+    for _ in 0..100 {
+        if session.stats().state == SessionConnectionState::Failed {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        session.stats().state,
+        SessionConnectionState::Failed,
+        "wrong password must be rejected after the encrypted Authenticate exchange"
+    );
+    host_task.await.unwrap();
+    session.disconnect();
+}
+
+/// Verifies the P0-7 TOFU public-key pinning entry point in `connect_via_cluster`.
+///
+/// A real in-process `serverd` and a registered host let the client reach `PunchCoordinate`. The
+/// client pins a different X25519 key than the host's registered `peer_pubkey`, so
+/// `connect_via_cluster` must fail with `ClientError::HostKeyMismatch` before deriving session
+/// keys, opening a transport, or sending any UDP datagram (including `Authenticate`). The error
+/// text must not embed either key or the password. The matching-pin path is exercised by the
+/// TCP-443 relay test above, which pins the host's real key.
+#[tokio::test]
+async fn connect_via_cluster_enforces_tofu_expected_host_pubkey_before_handshake() {
+    let mut srv_cfg = ServerConfig::loopback_ephemeral();
+    srv_cfg.cluster_key = Some("tofu-pin-cluster-key".into());
+    let daemon = ServerDaemon::start(srv_cfg).await.expect("start serverd");
+    let sig_key = "tofu-pin-cluster-key";
+
+    let cluster = ServerClusterConfig {
+        signaling_endpoint: daemon.signaling_addr().to_string(),
+        stun_primary: String::new(),
+        stun_secondary: String::new(),
+        relay_nodes: vec![],
+        cluster_access_key: Some(sig_key.into()),
+    };
+
+    let host_id = DeviceIdentity::generate();
+    let host_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let host_udp_addr = host_sock.local_addr().unwrap();
+    let mut host_sig = TcpStream::connect(daemon.signaling_addr()).await.unwrap();
+    write_signaling_frame_auto(
+        &mut host_sig,
+        &SignalingMessage::Register {
+            device_id: "tofu-host".into(),
+            device_name: "TOFU Host".into(),
+            role: DeviceRole::WindowsHost,
+            cluster_key: Some(sig_key.into()),
+            public_key_x25519: host_id.public_bytes(),
+            nat_type: NatType::OpenInternet,
+            candidates: vec![EndpointCandidate {
+                tier: TransportTier::Ipv4HolePunch,
+                addr: host_udp_addr,
+                priority: 750,
+            }],
+            host_mac_addrs: vec![],
+        },
+        Some(sig_key),
+    )
+    .await
+    .unwrap();
+    let ack = read_maybe_encrypted_signaling_frame(&mut host_sig, Some(sig_key))
+        .await
+        .unwrap();
+    assert!(matches!(
+        ack,
+        SignalingMessage::RegisterAck { ok: true, .. }
+    ));
+
+    let host_task = tokio::spawn(async move {
+        let coord = tokio::time::timeout(
+            Duration::from_secs(3),
+            read_maybe_encrypted_signaling_frame(&mut host_sig, Some(sig_key)),
+        )
+        .await
+        .expect("host must receive PunchCoordinate")
+        .unwrap();
+        assert!(matches!(coord, SignalingMessage::PunchCoordinate { .. }));
+        // The pinned-key mismatch must abort before any transport exists, so the host's UDP
+        // socket never receives a punch probe, session datagram, or Authenticate.
+        let mut buf = [0u8; 2048];
+        match tokio::time::timeout(Duration::from_millis(300), host_sock.recv_from(&mut buf)).await
+        {
+            Ok(Ok((n, src))) => panic!(
+                "pinned-key mismatch must not send session datagrams (received {n} bytes from {src})"
+            ),
+            Ok(Err(err)) => panic!("host test socket error: {err}"),
+            Err(_) => {}
+        }
+    });
+
+    let client_id = DeviceIdentity::generate();
+    let wrong_pin = DeviceIdentity::generate().public_bytes();
+    let err = ClientSession::connect_via_cluster(
+        &cluster,
+        &client_id,
+        "tofu-client",
+        "TOFU Client",
+        ConnectOptions {
+            target_device_id: "tofu-host".into(),
+            password: "wrong-password-sentinel".into(),
+            view_mode: SessionViewMode::FullDesktop {
+                active_display_ids: vec![0],
+            },
+            capabilities: ClientCodecCapabilitiesSpec::default(),
+            prefer_relay_standby: false,
+            expected_host_pubkey: Some(wrong_pin),
+        },
+        Arc::new(SeamlessStateStore::new()),
+        SessionCallbacks::default(),
+    )
+    .await
+    .err()
+    .expect("pinned host key mismatch must abort connect_via_cluster");
+
+    assert!(
+        matches!(err, ClientError::HostKeyMismatch),
+        "expected HostKeyMismatch, got {err:?}"
+    );
+    let rendered = err.to_string();
+    assert!(
+        rendered.contains("pinned fingerprint"),
+        "error must clearly describe the pin mismatch: {rendered}"
+    );
+    assert!(
+        !rendered.contains("wrong-password-sentinel"),
+        "error must not leak the password"
+    );
+    let leaked_hex = wrong_pin
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    assert!(!rendered.contains(&leaked_hex));
+    assert!(!rendered.contains(&format!("{wrong_pin:?}")));
+    assert!(!rendered.contains(&format!("{:?}", host_id.public_bytes())));
+
+    host_task.await.unwrap();
+    daemon.shutdown().await;
+}
+
+/// Verifies the client clipboard cap leaves enough protocol headroom for the transport's 8 MiB
+/// fragmented reliable control message limit and that the largest accepted clipboard message
+/// passes transport framing validation without creating a reliable sequence gap.
+#[tokio::test]
+async fn max_clipboard_payload_fits_transport_reliable_framing() {
+    assert!(
+        MAX_CLIPBOARD_PAYLOAD_BYTES + 1024 <= MAX_FRAGMENTED_MESSAGE_BYTES,
+        "clipboard cap must leave at least 1 KiB of protocol headroom"
+    );
+
+    let payload = ClipboardPayload::PlainText("p".repeat(MAX_CLIPBOARD_PAYLOAD_BYTES));
+    assert!(
+        sanitize_clipboard_payload(payload.clone()).is_some(),
+        "the maximum clipboard payload must be accepted"
+    );
+    let mut over_cap = "p".repeat(MAX_CLIPBOARD_PAYLOAD_BYTES);
+    over_cap.push('x');
+    assert!(
+        sanitize_clipboard_payload(ClipboardPayload::PlainText(over_cap)).is_none(),
+        "one byte over the clipboard cap must be rejected"
+    );
+
+    let msg = ControlMessage::Clipboard(payload);
+    let encoded = prismadesk_proto::encode_bincode(&msg).unwrap();
+    assert!(
+        encoded.len() + RELIABLE_CONTROL_HEADER_MAX_LEN <= MAX_FRAGMENTED_MESSAGE_BYTES,
+        "encoded max clipboard {} + worst-case reliable header must fit the transport limit {}",
+        encoded.len(),
+        MAX_FRAGMENTED_MESSAGE_BYTES
+    );
+
+    // With no active path the transport accepts the max clipboard as reliable seq 1 and fails
+    // only at the send step (NoActiveTransportPath), leaving it queued rather than rejecting it
+    // with an oversized Protocol error.
+    let client_id = DeviceIdentity::generate();
+    let host_id = DeviceIdentity::generate();
+    let sock = Arc::new(HybridSessionTransport::bind_any_ipv4(0).unwrap());
+    let cipher = Arc::new(
+        SessionCipher::from_ecdh(&client_id, &host_id.public_bytes(), 0x55AA, true).unwrap(),
+    );
+    let tx = HybridSessionTransport::new(sock, 0x55AA, "client", cipher, 1);
+    let err = tx.send_control(&msg).await.unwrap_err();
+    assert!(
+        matches!(err, NetError::NoActiveTransportPath),
+        "max clipboard must pass size/queue validation (got {err:?})"
+    );
+    assert_eq!(
+        tx.pending_reliable_control_count(),
+        1,
+        "max clipboard must be queued as reliable seq 1 without a sequence gap"
+    );
 }

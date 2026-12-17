@@ -1,6 +1,6 @@
 # PrismaDesk 自托管信令 / STUN / Relay 一键部署（完全替代 Tailscale）
 #
-#   先创建 deploy/serverd.env（仓库里没有示例文件）：填入公网 IP 与集群密钥，不要提交
+#   先复制 deploy/serverd.example.env 为 deploy/serverd.env：填入公网 IP 与集群密钥，不要提交
 #   docker compose -f deploy/docker-compose.yml up -d --build
 #
 # 端口说明：
@@ -8,7 +8,7 @@
 #   21117/udp  STUN 主端口（NAT 类型与对称端口步长分析）
 #   21118/udp  STUN 副端口
 #   21119/udp  高吞吐零解密 UDP Relay
-#   8443:443   TCP/443 伪装回退 Relay（酒店 / 企业防火墙屏蔽 UDP 时使用）
+#   8443/tcp   TCP 回退 Relay（容器内同样监听 8443，票据通告端口与外部映射一致）
 
 name: prismadesk
 
@@ -18,23 +18,24 @@ services:
       context: ..
       dockerfile: deploy/Dockerfile
       target: serverd
+      args:
+        RUST_VERSION: "1.95"
     image: prismadesk-serverd:latest
     container_name: prismadesk-serverd
     restart: unless-stopped
     env_file:
       - ./serverd.env
     environment:
-      # 容器内监听 :443（镜像已通过 setcap 授予非 root 用户 cap_net_bind_service）
-      PRISMA_RELAY_TCP_BIND: "0.0.0.0:443"
+      # 容器内监听 :8443，与外部映射端口一致，serverd 票据通告的 TCP 端口才能连上
+      PRISMA_RELAY_TCP_BIND: "0.0.0.0:8443"
       PRISMA_STATUS_FILE: /var/lib/prismadesk/status.json
     ports:
       - "21116:21116/tcp"
       - "21117:21117/udp"
       - "21118:21118/udp"
       - "21119:21119/udp"
-      # serverd 按容器内监听端口 443 通告 TCP 中继；使用 TCP 回退前要确认对端拿到的端口
-      # 与这里的外部映射端口一致。
-      - "8443:443/tcp"
+      # serverd 按容器内监听端口通告 TCP 中继；内外均为 8443，避免票据端口与映射不一致。
+      - "8443:8443/tcp"
     volumes:
       - serverd-state:/var/lib/prismadesk
     # 注意：中继使用 8MB UDP 套接字缓冲区，受宿主机 net.core.rmem_max / wmem_max 限制。

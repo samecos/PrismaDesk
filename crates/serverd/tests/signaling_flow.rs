@@ -5,19 +5,19 @@
 //! or fixed port is needed. The suite covers synchronized `PunchCoordinate` delivery and relay
 //! standby ticket policy for different NAT pairs, cluster-key enforcement on signaling frames,
 //! rejection of `ConnectRequest` targeting a controller-only operator, rejection of messages
-//! before registration, protection of `device_id` records from X25519-key hijacking, pending-wake
-//! TTL pruning, and encrypted signaling framing round-trips.
+//! before registration, protection of `device_id` records from X25519-key hijacking (online and
+//! while offline key pins are retained), half-open connection cleanup via the signaling idle
+//! timeout and heartbeat reaper, pending-wake TTL pruning, and encrypted signaling framing
+//! round-trips.
 
 use std::net::SocketAddr;
 use std::time::Duration;
 
 use prismadesk_net::{read_maybe_encrypted_signaling_frame, write_signaling_frame_auto};
-use prismadesk_proto::{
-    DeviceRole, EndpointCandidate, NatType, SignalingMessage, TransportTier,
-};
+use prismadesk_proto::{DeviceRole, EndpointCandidate, NatType, SignalingMessage, TransportTier};
 use prismadesk_serverd::{ServerConfig, ServerDaemon};
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::TcpStream;
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 
 /// Per-operation timeout for signaling reads and writes so a stalled socket fails the test
 /// promptly instead of hanging the suite.
@@ -172,7 +172,12 @@ async fn connect_request_pushes_synchronized_punch_coordinate_to_both_peers() {
         other => panic!("expected RegisterAck, got {other:?}"),
     }
     match client
-        .register("client-macbook", DeviceRole::ControllerClient, client_pubkey, None)
+        .register(
+            "client-macbook",
+            DeviceRole::ControllerClient,
+            client_pubkey,
+            None,
+        )
         .await
     {
         SignalingMessage::RegisterAck { ok, .. } => assert!(ok),
@@ -221,8 +226,24 @@ async fn connect_request_pushes_synchronized_punch_coordinate_to_both_peers() {
                 relay_ticket: h_ticket,
             },
         ) => (
-            (c_session, c_token, c_peer, c_pubkey, c_nat, c_candidates, c_ticket),
-            (h_session, h_token, h_peer, h_pubkey, h_nat, h_candidates, h_ticket),
+            (
+                c_session,
+                c_token,
+                c_peer,
+                c_pubkey,
+                c_nat,
+                c_candidates,
+                c_ticket,
+            ),
+            (
+                h_session,
+                h_token,
+                h_peer,
+                h_pubkey,
+                h_nat,
+                h_candidates,
+                h_ticket,
+            ),
         ),
         other => panic!("both peers must receive PunchCoordinate, got {other:?}"),
     };
@@ -284,7 +305,8 @@ async fn relay_ticket_is_omitted_for_cone_to_cone_without_standby_preference() {
 
     let mut host = TestPeer::connect(daemon.signaling_addr()).await;
     let mut client = TestPeer::connect(daemon.signaling_addr()).await;
-    host.register("host", DeviceRole::WindowsHost, [1u8; 32], None).await;
+    host.register("host", DeviceRole::WindowsHost, [1u8; 32], None)
+        .await;
     client
         .register("client", DeviceRole::ControllerClient, [2u8; 32], None)
         .await;
@@ -302,7 +324,10 @@ async fn relay_ticket_is_omitted_for_cone_to_cone_without_standby_preference() {
 
     match client.recv().await {
         SignalingMessage::PunchCoordinate { relay_ticket, .. } => {
-            assert!(relay_ticket.is_none(), "cone-to-cone needs no relay standby");
+            assert!(
+                relay_ticket.is_none(),
+                "cone-to-cone needs no relay standby"
+            );
         }
         other => panic!("expected PunchCoordinate, got {other:?}"),
     }
@@ -329,7 +354,8 @@ async fn symmetric_pair_forces_relay_standby_even_without_preference() {
 
     let mut host = TestPeer::connect(daemon.signaling_addr()).await;
     let mut client = TestPeer::connect(daemon.signaling_addr()).await;
-    host.register("host", DeviceRole::WindowsHost, [1u8; 32], None).await;
+    host.register("host", DeviceRole::WindowsHost, [1u8; 32], None)
+        .await;
     client
         .register("client", DeviceRole::ControllerClient, [2u8; 32], None)
         .await;
@@ -424,7 +450,12 @@ async fn cluster_key_is_enforced_on_register() {
 
     let mut authorized = TestPeer::connect_with_key(daemon.signaling_addr(), Some("s3cret")).await;
     match authorized
-        .register("authorized", DeviceRole::ControllerClient, [4u8; 32], Some("s3cret"))
+        .register(
+            "authorized",
+            DeviceRole::ControllerClient,
+            [4u8; 32],
+            Some("s3cret"),
+        )
         .await
     {
         SignalingMessage::RegisterAck { ok, .. } => assert!(ok),
@@ -449,7 +480,12 @@ async fn connect_request_targeting_a_controller_client_is_rejected() {
 
     let mut operator = TestPeer::connect(daemon.signaling_addr()).await;
     match operator
-        .register("operator-ctl", DeviceRole::ControllerClient, [11u8; 32], None)
+        .register(
+            "operator-ctl",
+            DeviceRole::ControllerClient,
+            [11u8; 32],
+            None,
+        )
         .await
     {
         SignalingMessage::RegisterAck { ok, .. } => assert!(ok),
@@ -523,7 +559,8 @@ async fn messages_before_register_are_rejected() {
 /// pending wake and a 120-second TTL. A failure means identity takeover, reconnect or wake-record
 /// cleanup regressed.
 #[tokio::test]
-async fn serverd_blocks_device_id_hijacking_by_different_x25519_key_while_allowing_same_key_reconnect() {
+async fn serverd_blocks_device_id_hijacking_by_different_x25519_key_while_allowing_same_key_reconnect()
+ {
     let daemon = ServerDaemon::start(ServerConfig::loopback_ephemeral())
         .await
         .expect("start serverd");
@@ -549,7 +586,10 @@ async fn serverd_blocks_device_id_hijacking_by_different_x25519_key_while_allowi
     {
         SignalingMessage::RegisterAck { ok, message, .. } => {
             assert!(!ok, "imposter Register must be rejected");
-            assert_eq!(message, "device_id already registered by another identity key");
+            assert_eq!(
+                message,
+                "device_id already registered by another identity key"
+            );
         }
         other => panic!("expected rejection RegisterAck, got {other:?}"),
     }
@@ -575,12 +615,14 @@ async fn serverd_blocks_device_id_hijacking_by_different_x25519_key_while_allowi
     }
 
     // 3. Pending wakes older than the TTL are pruned so memory does not grow unboundedly.
-    daemon.registry().add_pending_wake(prismadesk_serverd::PendingWake {
-        request_id: 777,
-        requester_id: "client".into(),
-        target_device_id: "offline-pc".into(),
-        created_at: std::time::Instant::now() - Duration::from_secs(180),
-    });
+    daemon
+        .registry()
+        .add_pending_wake(prismadesk_serverd::PendingWake {
+            request_id: 777,
+            requester_id: "client".into(),
+            target_device_id: "offline-pc".into(),
+            created_at: std::time::Instant::now() - Duration::from_secs(180),
+        });
     assert_eq!(daemon.registry().pending_wake_count(), 1);
     let pruned = daemon
         .registry()
@@ -629,8 +671,237 @@ async fn encrypted_signaling_framing_roundtrips_with_serverd() {
     )
     .await
     .unwrap();
-    assert!(was_encrypted, "serverd must reply with encrypted signaling frame");
-    assert!(matches!(ack, SignalingMessage::RegisterAck { ok: true, .. }));
+    assert!(
+        was_encrypted,
+        "serverd must reply with encrypted signaling frame"
+    );
+    assert!(matches!(
+        ack,
+        SignalingMessage::RegisterAck { ok: true, .. }
+    ));
+
+    daemon.shutdown().await;
+}
+
+/// Verifies that a device_id remains pinned to its last registered X25519 public key after the
+/// device disconnects, and releases the pin when the same key reconnects.
+///
+/// A cluster-key holder using a different public key to hijack the disconnected device_id must
+/// receive a negative RegisterAck, the persisted offline record must keep the original key, and
+/// a reconnect with the original key must succeed and clear the offline record. A failure means
+/// powering a host off is enough to steal its device_id.
+#[tokio::test]
+async fn offline_device_key_pin_rejects_different_key_and_allows_same_key_reconnect() {
+    let daemon = ServerDaemon::start(ServerConfig::loopback_ephemeral())
+        .await
+        .expect("start serverd");
+
+    let legit_key = [0x21u8; 32];
+    let imposter_key = [0x77u8; 32];
+
+    let mut host = TestPeer::connect(daemon.signaling_addr()).await;
+    match host
+        .register("office-host", DeviceRole::WindowsHost, legit_key, None)
+        .await
+    {
+        SignalingMessage::RegisterAck { ok, .. } => assert!(ok),
+        other => panic!("expected RegisterAck, got {other:?}"),
+    }
+    drop(host);
+
+    // Wait for the server to observe EOF and move the device offline.
+    let deadline = tokio::time::Instant::now() + IO_TIMEOUT;
+    while daemon.registry().is_online("office-host") {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "host must go offline"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let record = daemon
+        .registry()
+        .offline_record("office-host")
+        .expect("offline record retained");
+    assert_eq!(record.public_key_x25519, legit_key);
+
+    // A different key claiming the same offline device_id must be rejected.
+    let mut imposter = TestPeer::connect(daemon.signaling_addr()).await;
+    match imposter
+        .register("office-host", DeviceRole::WindowsHost, imposter_key, None)
+        .await
+    {
+        SignalingMessage::RegisterAck { ok, message, .. } => {
+            assert!(!ok, "offline device_id takeover must be rejected");
+            assert_eq!(
+                message,
+                "device_id already registered by another identity key"
+            );
+        }
+        other => panic!("expected rejection RegisterAck, got {other:?}"),
+    }
+    assert!(!daemon.registry().is_online("office-host"));
+    assert_eq!(
+        daemon
+            .registry()
+            .offline_record("office-host")
+            .expect("original pin retained")
+            .public_key_x25519,
+        legit_key
+    );
+
+    // Same key may reconnect after going offline and clears the offline record.
+    let mut reconnect = TestPeer::connect(daemon.signaling_addr()).await;
+    match reconnect
+        .register("office-host", DeviceRole::WindowsHost, legit_key, None)
+        .await
+    {
+        SignalingMessage::RegisterAck { ok, .. } => assert!(ok, "same key reconnect must succeed"),
+        other => panic!("expected RegisterAck, got {other:?}"),
+    }
+    assert!(daemon.registry().is_online("office-host"));
+    assert!(daemon.registry().offline_record("office-host").is_none());
+
+    daemon.shutdown().await;
+}
+
+/// Verifies that the configured offline record TTL eventually releases the identity key pin.
+///
+/// Uses a short TTL so after the window elapses a different public key may register the same
+/// device_id; within the window it is rejected. A failure means the offline pin never expires.
+#[tokio::test]
+async fn offline_key_pin_expires_after_configured_ttl() {
+    let mut config = ServerConfig::loopback_ephemeral();
+    config.offline_record_ttl = Duration::from_millis(200);
+    config.heartbeat_reap_interval = Duration::from_millis(50);
+    let daemon = ServerDaemon::start(config).await.expect("start serverd");
+
+    let old_key = [0x31u8; 32];
+    let new_key = [0x65u8; 32];
+
+    let mut host = TestPeer::connect(daemon.signaling_addr()).await;
+    match host
+        .register("ttl-host", DeviceRole::WindowsHost, old_key, None)
+        .await
+    {
+        SignalingMessage::RegisterAck { ok, .. } => assert!(ok),
+        other => panic!("expected RegisterAck, got {other:?}"),
+    }
+    drop(host);
+    let deadline = tokio::time::Instant::now() + IO_TIMEOUT;
+    while daemon.registry().is_online("ttl-host") {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "host must go offline"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Wait past the 200 ms offline TTL, letting the reaper or lazy check expire the record.
+    tokio::time::sleep(Duration::from_millis(320)).await;
+    let mut newcomer = TestPeer::connect(daemon.signaling_addr()).await;
+    match newcomer
+        .register("ttl-host", DeviceRole::WindowsHost, new_key, None)
+        .await
+    {
+        SignalingMessage::RegisterAck { ok, .. } => {
+            assert!(ok, "expired offline pin must allow a new key");
+        }
+        other => panic!("expected RegisterAck, got {other:?}"),
+    }
+
+    daemon.shutdown().await;
+}
+
+/// Verifies that an idle signaling connection (no frames ever sent) is closed by the configured
+/// per-frame read timeout, moves a registered device offline, and does not leak the socket.
+///
+/// A failure means a half-open client can keep a connection task and FD forever.
+#[tokio::test]
+async fn signaling_idle_timeout_closes_half_open_connections() {
+    let mut config = ServerConfig::loopback_ephemeral();
+    config.signaling_idle_timeout = Duration::from_millis(200);
+    let daemon = ServerDaemon::start(config).await.expect("start serverd");
+
+    let key = [0x41u8; 32];
+    let mut host = TestPeer::connect(daemon.signaling_addr()).await;
+    match host
+        .register("idle-host", DeviceRole::WindowsHost, key, None)
+        .await
+    {
+        SignalingMessage::RegisterAck { ok, .. } => assert!(ok),
+        other => panic!("expected RegisterAck, got {other:?}"),
+    }
+
+    // After 200 ms of silence the server must close the socket.
+    let started = tokio::time::Instant::now();
+    assert!(
+        host.recv_or_closed().await.is_err(),
+        "idle signaling connection must be closed by the read timeout"
+    );
+    assert!(
+        started.elapsed() < IO_TIMEOUT,
+        "read timeout must close the connection promptly"
+    );
+
+    let deadline = tokio::time::Instant::now() + IO_TIMEOUT;
+    while daemon.registry().is_online("idle-host") {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed-out connection must be unregistered"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let record = daemon
+        .registry()
+        .offline_record("idle-host")
+        .expect("timed-out host moved offline with key pin");
+    assert_eq!(record.public_key_x25519, key);
+
+    daemon.shutdown().await;
+}
+
+/// Verifies that the heartbeat reaper's `prune_stale` closes the timed-out peer's TCP connection
+/// instead of only changing registry state, and keeps the offline key pin afterwards.
+///
+/// Uses a short heartbeat timeout while leaving the idle read timeout long, so only the reaper
+/// can close the connection. A failure means `prune_stale` leaks the half-open socket/task.
+#[tokio::test]
+async fn prune_stale_closes_timed_out_connection_and_pins_key() {
+    let mut config = ServerConfig::loopback_ephemeral();
+    config.heartbeat_timeout = Duration::from_millis(200);
+    config.heartbeat_reap_interval = Duration::from_millis(50);
+    let daemon = ServerDaemon::start(config).await.expect("start serverd");
+
+    let key = [0x51u8; 32];
+    let mut host = TestPeer::connect(daemon.signaling_addr()).await;
+    match host
+        .register("silent-host", DeviceRole::WindowsHost, key, None)
+        .await
+    {
+        SignalingMessage::RegisterAck { ok, .. } => assert!(ok),
+        other => panic!("expected RegisterAck, got {other:?}"),
+    }
+
+    assert!(
+        host.recv_or_closed().await.is_err(),
+        "heartbeat reaper must close the half-open signaling connection"
+    );
+    assert!(!daemon.registry().is_online("silent-host"));
+    let record = daemon
+        .registry()
+        .offline_record("silent-host")
+        .expect("demoted host moved offline");
+    assert_eq!(record.public_key_x25519, key);
+
+    // The offline pin still rejects a different key after reaper demotion.
+    let mut imposter = TestPeer::connect(daemon.signaling_addr()).await;
+    match imposter
+        .register("silent-host", DeviceRole::WindowsHost, [0x99u8; 32], None)
+        .await
+    {
+        SignalingMessage::RegisterAck { ok, .. } => assert!(!ok),
+        other => panic!("expected rejection RegisterAck, got {other:?}"),
+    }
 
     daemon.shutdown().await;
 }
