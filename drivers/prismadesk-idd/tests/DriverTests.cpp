@@ -21,6 +21,11 @@
 using namespace PrismaDeskIdd;
 using Microsoft::WRL::ComPtr;
 
+/// Parser-side ownership helpers shared with Driver.cpp without changing the frozen public headers.
+std::string GetIddOwnerToken(const ControlCommand& command);
+const char* ValidateIddCreateCommand(const ControlCommand& command, bool displayExists, bool autoCreated);
+const char* ValidateIddRemoveCommand(const ControlCommand& command, const std::string& currentOwner);
+
 /// Test replacement for PrismaIddLog that keeps test output out of the installed driver's log.
 ///
 /// Prints one line to stderr for each call so logging from the code under test is visible;
@@ -38,6 +43,102 @@ static void Check(bool ok, const char* what)
         std::fprintf(stderr, "FAIL: %s (last error %lu)\n", what, GetLastError());
         std::exit(1);
     }
+}
+
+/// Verifies owned create/remove parsing and the exact authorization helpers used by Driver.cpp.
+static void TestOwnershipCommands()
+{
+    ControlCommand cmd;
+    Check(ParseControlLine(
+              R"({"op":"create_owned","request_id":50,"display_id":100,"width":1920,"height":1080,"refresh_hz":60,"owner_token":"session-a"})",
+              cmd) &&
+          cmd.kind == ControlCommand::Kind::Create && GetIddOwnerToken(cmd) == "session-a",
+          "parse owned create lease");
+    Check(ValidateIddCreateCommand(cmd, false, false) == nullptr, "new owned id can create");
+    const char* duplicate = ValidateIddCreateCommand(cmd, true, false);
+    Check(duplicate != nullptr && std::string(duplicate) == "display_already_exists",
+          "same-id owned create cannot replace an existing display");
+
+    Check(ParseControlLine(
+              R"({"op":"create","request_id":51,"display_id":100,"width":1920,"height":1080,"refresh_hz":60})",
+              cmd) &&
+          GetIddOwnerToken(cmd).empty(),
+          "legacy create clears any previous lease");
+    const char* legacyCreate = ValidateIddCreateCommand(cmd, false, false);
+    Check(legacyCreate != nullptr && std::string(legacyCreate) == "ownership_required",
+          "legacy create cannot produce an unowned external display");
+    duplicate = ValidateIddCreateCommand(cmd, true, false);
+    Check(duplicate != nullptr && std::string(duplicate) == "display_already_exists",
+          "same-id legacy create cannot replace an owned display");
+
+    for (const auto line : {
+             R"({"op":"create_owned","request_id":52,"display_id":100,"width":1920,"height":1080,"refresh_hz":60})",
+             R"({"op":"create_owned","request_id":52,"display_id":100,"width":1920,"height":1080,"refresh_hz":60,"owner_token":""})",
+             R"({"op":"create_owned","request_id":52,"display_id":100,"width":1920,"height":1080,"refresh_hz":60,"owner_token":"bad token"})",
+             R"({"op":"remove_owned","request_id":53,"display_id":100})",
+         })
+    {
+        Check(!ParseControlLine(line, cmd), "owned operations require a valid token");
+    }
+
+    Check(ParseControlLine(R"({"op":"remove","request_id":54,"display_id":100})", cmd),
+          "parse legacy remove");
+    const char* error = ValidateIddRemoveCommand(cmd, "session-a");
+    Check(error != nullptr && std::string(error) == "ownership_required",
+          "tokenless remove cannot delete another session's output");
+    error = ValidateIddRemoveCommand(cmd, "");
+    Check(error != nullptr && std::string(error) == "ownership_required",
+          "legacy remove is denied even when the slot has no recorded lease");
+
+    Check(ParseControlLine(
+              R"({"op":"remove_owned","request_id":55,"display_id":100,"owner_token":"session-b"})",
+              cmd),
+          "parse wrong-session remove");
+    error = ValidateIddRemoveCommand(cmd, "session-a");
+    Check(error != nullptr && std::string(error) == "ownership_mismatch",
+          "wrong lease cannot delete another session's output");
+    error = ValidateIddRemoveCommand(cmd, "");
+    Check(error != nullptr && std::string(error) == "ownership_mismatch",
+          "owned remove cannot claim a legacy output");
+
+    Check(ParseControlLine(
+              R"({"op":"remove_owned","request_id":56,"display_id":100,"owner_token":"session-a"})",
+              cmd),
+          "parse owning-session remove");
+    Check(ValidateIddRemoveCommand(cmd, "session-a") == nullptr,
+          "matching lease authorizes removal");
+    Check(ParseControlLine(
+              R"({"op":"create","request_id":56,"display_id":0,"width":1920,"height":1080,"refresh_hz":60})",
+              cmd) &&
+          ValidateIddCreateCommand(cmd, false, true) == nullptr,
+          "only the internal headless bootstrap may create without a lease");
+
+    // Serialize a lost-remove-reply handoff: B may create only after A departed, and a delayed
+    // duplicate remove from A must not delete B's replacement with the same numeric ID.
+    Check(ParseControlLine(
+              R"({"op":"create_owned","request_id":57,"display_id":100,"width":1920,"height":1080,"refresh_hz":60,"owner_token":"session-b"})",
+              cmd),
+          "parse second-session create");
+    duplicate = ValidateIddCreateCommand(cmd, true, false);
+    Check(duplicate != nullptr && std::string(duplicate) == "display_already_exists",
+          "second session cannot seize the live numeric id");
+    Check(ParseControlLine(
+              R"({"op":"remove_owned","request_id":58,"display_id":100,"owner_token":"session-a"})",
+              cmd) &&
+          ValidateIddRemoveCommand(cmd, "session-a") == nullptr,
+          "first-session cleanup releases its own output");
+    Check(ParseControlLine(
+              R"({"op":"create_owned","request_id":59,"display_id":100,"width":1920,"height":1080,"refresh_hz":60,"owner_token":"session-b"})",
+              cmd) &&
+          ValidateIddCreateCommand(cmd, false, false) == nullptr,
+          "second session creates after the old slot is gone");
+    Check(ParseControlLine(
+              R"({"op":"remove_owned","request_id":60,"display_id":100,"owner_token":"session-a"})",
+              cmd),
+          "parse delayed duplicate cleanup");
+    error = ValidateIddRemoveCommand(cmd, "session-b");
+    Check(error != nullptr && std::string(error) == "ownership_mismatch",
+          "delayed old-session cleanup cannot delete the new generation");
 }
 
 /// Verifies PumpFrames around the new-frame event and the frame counters.
@@ -332,6 +433,7 @@ int main(int argc, char** argv)
     if (argc == 1)
     {
         TestPump();
+        TestOwnershipCommands();
         TestControlPipe();
     }
     else

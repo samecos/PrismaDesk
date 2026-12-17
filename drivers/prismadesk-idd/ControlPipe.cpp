@@ -1,9 +1,9 @@
 // Control-pipe implementation for the PrismaDesk IDD driver.
 //
 // Implements line-oriented JSON request parsing, response serialization and the duplex named
-// pipe server declared in ControlPipe.h. ParseControlLine and BuildControlResponseJson are
-// stateless helpers; ControlPipeServer owns one worker thread that accepts connections, serves
-// them serially and keeps a standby listening instance ready for the next client. The installed
+// pipe server declared in ControlPipe.h. BuildControlResponseJson is stateless; ParseControlLine
+// retains only the current thread's parsed lease for its immediate handler. ControlPipeServer owns
+// one worker thread that accepts connections, serves them serially and keeps a standby listening instance ready for the next client. The installed
 // Handler is invoked only on that worker thread, so commands execute in line order. All
 // file-local JSON parser types and helpers stay confined to this translation unit.
 
@@ -17,6 +17,7 @@
 #include "ControlPipe.h"
 #include "Log.h"
 
+#include <algorithm>
 #include <cctype>
 #include <cstdint>
 #include <cstring>
@@ -32,6 +33,31 @@ constexpr DWORD kPipeBufferSize = 4096;
 constexpr DWORD kReadIdleTimeoutMs = 1500;
 /// Largest unterminated line kept in memory; one more byte triggers line_too_long.
 constexpr size_t kMaxPendingLineBytes = 4096;
+/// Largest accepted opaque session lease, in ASCII bytes.
+constexpr size_t kMaxOwnerTokenBytes = 128;
+
+/// Out-of-band lease storage required because the public ControlCommand layout stays compatible.
+/// The pipe parses and dispatches on the same worker thread, and the command pointer prevents a
+/// later request from inheriting an earlier token.
+struct ParsedOwnerToken
+{
+    const ControlCommand* command = nullptr;
+    std::string value;
+};
+thread_local ParsedOwnerToken g_parsedOwnerToken;
+
+/// Accepts only non-empty bounded ASCII tokens so leases cannot confuse logs or the JSON protocol.
+bool IsValidOwnerToken(const std::string& token)
+{
+    if (token.empty() || token.size() > kMaxOwnerTokenBytes)
+    {
+        return false;
+    }
+    return std::all_of(token.begin(), token.end(), [](unsigned char c) {
+        return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') ||
+               (c >= 'a' && c <= 'z') || c == '-' || c == '_';
+    });
+}
 
 /// Value kinds produced by FlatJsonParser; only String, Integer, Bool and Null are interpreted.
 enum class JsonType
@@ -601,6 +627,10 @@ bool ProcessBufferedLines(
             response.error = "internal_error";
         }
 
+        // The handler has consumed any lease; never leave it available to a later command.
+        g_parsedOwnerToken.command = nullptr;
+        g_parsedOwnerToken.value.clear();
+
         // Echo the request identifiers and fill op defaults so parse failures and handlers
         // that leave op empty still emit a complete response.
         response.request_id = command.request_id;
@@ -670,16 +700,19 @@ void ClosePipeInstance(PipeInstance& instance)
 /// Parses one JSON request line into a command.
 ///
 /// The line must be a flat JSON object with a string `op`. `request_id` is optional and
-/// defaults to 0, but when present it must be a non-negative 64-bit integer. `create`
-/// requires non-negative 32-bit display_id, width, height and refresh_hz, reads optional
-/// dpi_scale_percent (100 when absent or not an unsigned integer) and booleans hdr/sandbox
-/// (false when absent or not booleans). `resize` requires the same geometry fields and
-/// optional dpi_scale_percent. `remove` and `stats` require display_id; `capabilities` accepts an
+/// defaults to 0, but when present it must be a non-negative 64-bit integer. `create` and
+/// `create_owned` require non-negative 32-bit display_id, width, height and refresh_hz, read
+/// optional dpi_scale_percent (100 when absent or not an unsigned integer) and booleans hdr/sandbox
+/// (false when absent or not booleans). Owned create/remove additionally require a valid owner_token.
+/// `resize` requires the same geometry fields and optional dpi_scale_percent. `remove`,
+/// `remove_owned` and `stats` require display_id; `capabilities` accepts an
 /// absent display_id or an explicit unsigned 32-bit zero. Unknown fields are parsed and ignored.
 /// Returns false on malformed JSON,
 /// an unknown op or a missing or invalid required field.
 bool ParseControlLine(const std::string& line, ControlCommand& out)
 {
+    g_parsedOwnerToken.command = &out;
+    g_parsedOwnerToken.value.clear();
     out = ControlCommand{};
     std::vector<JsonField> fields;
     FlatJsonParser parser(line);
@@ -701,7 +734,7 @@ bool ParseControlLine(const std::string& line, ControlCommand& out)
     }
     out.op = op;
 
-    if (op == "create")
+    if (op == "create" || op == "create_owned")
     {
         out.kind = ControlCommand::Kind::Create;
         if (!GetUInt32(fields, "display_id", out.display_id) ||
@@ -717,6 +750,13 @@ bool ParseControlLine(const std::string& line, ControlCommand& out)
         }
         out.hdr = GetBool(fields, "hdr", false);
         out.sandbox = GetBool(fields, "sandbox", false);
+        if (op == "create_owned" &&
+            (!GetString(fields, "owner_token", g_parsedOwnerToken.value) ||
+             !IsValidOwnerToken(g_parsedOwnerToken.value)))
+        {
+            g_parsedOwnerToken.value.clear();
+            return false;
+        }
         return true;
     }
     if (op == "resize")
@@ -735,10 +775,21 @@ bool ParseControlLine(const std::string& line, ControlCommand& out)
         }
         return true;
     }
-    if (op == "remove" || op == "stats")
+    if (op == "remove" || op == "remove_owned" || op == "stats")
     {
         out.kind = op == "stats" ? ControlCommand::Kind::Stats : ControlCommand::Kind::Remove;
-        return GetUInt32(fields, "display_id", out.display_id);
+        if (!GetUInt32(fields, "display_id", out.display_id))
+        {
+            return false;
+        }
+        if (op == "remove_owned" &&
+            (!GetString(fields, "owner_token", g_parsedOwnerToken.value) ||
+             !IsValidOwnerToken(g_parsedOwnerToken.value)))
+        {
+            g_parsedOwnerToken.value.clear();
+            return false;
+        }
+        return true;
     }
     if (op == "capabilities")
     {
@@ -752,6 +803,48 @@ bool ParseControlLine(const std::string& line, ControlCommand& out)
         return out.display_id == 0;
     }
     return false;
+}
+
+/// Returns the lease parsed with command on this thread, or an empty string for another command.
+std::string GetIddOwnerToken(const ControlCommand& command)
+{
+    if (g_parsedOwnerToken.command != &command)
+    {
+        return {};
+    }
+    return g_parsedOwnerToken.value;
+}
+
+/// Rejects duplicate IDs and requires a lease for every external create; headless is internal-only.
+const char* ValidateIddCreateCommand(
+    const ControlCommand& command,
+    bool displayExists,
+    bool autoCreated)
+{
+    if (displayExists)
+    {
+        return "display_already_exists";
+    }
+    if (!autoCreated && (command.op != "create_owned" || GetIddOwnerToken(command).empty()))
+    {
+        return "ownership_required";
+    }
+    return nullptr;
+}
+
+/// Every external remove requires remove_owned and an exact lease match; legacy remove is denied.
+const char* ValidateIddRemoveCommand(const ControlCommand& command, const std::string& currentOwner)
+{
+    const std::string token = GetIddOwnerToken(command);
+    if (command.op != "remove_owned" || token.empty())
+    {
+        return "ownership_required";
+    }
+    if (currentOwner.empty())
+    {
+        return "ownership_mismatch";
+    }
+    return token == currentOwner ? nullptr : "ownership_mismatch";
 }
 
 /// Builds the single-line JSON response, without a trailing newline.

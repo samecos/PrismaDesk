@@ -95,6 +95,9 @@ impl IddCommandOutcome {
                     | "adapter_not_ready"
                     | "invalid_geometry"
                     | "monitor_limit"
+                    | "display_already_exists"
+                    | "ownership_required"
+                    | "ownership_mismatch"
             ),
             _ => false,
         }
