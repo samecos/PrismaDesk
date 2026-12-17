@@ -327,6 +327,8 @@ struct TrackHealth {
     max_capture: Duration,
     last_error: Option<String>,
     quarantined: bool,
+    /// Set after a terminal encoder failure; such a track is never retried or rebuilt.
+    terminal: bool,
 }
 
 impl TrackHealth {
@@ -353,6 +355,18 @@ impl TrackHealth {
         } else {
             false
         }
+    }
+
+    /// Immediately quarantines a track after a terminal encoder failure without spending the
+    /// consecutive-failure budget. Terminal tracks are never retried or rebuilt.
+    fn record_terminal_failure(&mut self, elapsed: Duration, error: &str) {
+        self.attempts = self.attempts.saturating_add(1);
+        self.failures = self.failures.saturating_add(1);
+        self.last_capture = Some(elapsed);
+        self.max_capture = self.max_capture.max(elapsed);
+        self.last_error = Some(error.to_owned());
+        self.terminal = true;
+        self.quarantined = true;
     }
 
     fn failure_rate(&self) -> f64 {
@@ -711,6 +725,11 @@ pub struct HostSessionEngine {
     clipboard: WinClipboardManager,
     /// Most recent clipboard payload written from the remote or polled from the local OS.
     last_clipboard: Option<ClipboardPayload>,
+    /// Queued `ConfigureVideoTrack` announcements produced by encoder fallback paths.
+    ///
+    /// Drained by the session media task and sent on the reliable control FIFO before the
+    /// frame encoded with the new configuration is queued for egress.
+    pending_track_configs: Vec<ControlMessage>,
 }
 
 // SAFETY: the raw D3D11 device pointer is only used to create encoders while the engine lock is held.
@@ -827,6 +846,7 @@ impl HostSessionEngine {
             power,
             clipboard,
             last_clipboard: None,
+            pending_track_configs: Vec::new(),
         };
         let initial_actions = engine.ensure_tracks();
         if let Some(reason) = initial_actions.into_iter().find_map(|action| match action {
@@ -953,6 +973,10 @@ impl HostSessionEngine {
             {
                 let track_id = *track_id;
                 track.target = target;
+                // Terminal encoder failures are permanent: never retry or rebuild the track.
+                if track.health.terminal {
+                    continue;
+                }
                 // A new track configuration is an explicit opportunity to retry a quarantined backend.
                 track.health = TrackHealth::default();
                 let curr_cfg = track.encoder.config();
@@ -967,6 +991,18 @@ impl HostSessionEngine {
                         self.config.max_bitrate_kbps,
                     );
                     if let Err(err) = track.encoder.reconfigure(resized_cfg) {
+                        if err.is_terminal() {
+                            let detail = err.to_string();
+                            track
+                                .health
+                                .record_terminal_failure(Duration::ZERO, &detail);
+                            warn!(
+                                track_id,
+                                display_id,
+                                "video track quarantined after terminal encoder reconfigure failure: {detail}"
+                            );
+                            continue;
+                        }
                         tracing::error!(
                             track_id,
                             display_id,
@@ -1025,16 +1061,39 @@ impl HostSessionEngine {
                     return Self::track_backend_failure(reason);
                 }
             };
+            let actual_cfg = encoder.config().clone();
             info!(
                 track_id,
                 display_id,
                 backend = encoder.backend_name(),
                 codec = ?cfg.codec,
+                actual_codec = ?actual_cfg.codec,
                 chroma = ?cfg.chroma,
+                actual_chroma = ?actual_cfg.chroma,
+                requested_quality_mode = ?cfg.requested_quality_mode,
+                actual_quality_mode = ?actual_cfg.quality_mode,
+                degradation_reason = actual_cfg.degradation_reason,
                 width = disp.width,
                 height = disp.height,
                 "created video track"
             );
+            if actual_cfg.codec != cfg.codec
+                || actual_cfg.chroma != cfg.chroma
+                || actual_cfg.quality_mode != cfg.quality_mode
+            {
+                warn!(
+                    track_id,
+                    display_id,
+                    requested_codec = ?cfg.codec,
+                    actual_codec = ?actual_cfg.codec,
+                    requested_chroma = ?cfg.chroma,
+                    actual_chroma = ?actual_cfg.chroma,
+                    requested_quality_mode = ?cfg.requested_quality_mode,
+                    actual_quality_mode = ?actual_cfg.quality_mode,
+                    degradation_reason = actual_cfg.degradation_reason,
+                    "video track encoder created with a degraded configuration; announcing actual configuration"
+                );
+            }
             self.tracks.insert(
                 track_id,
                 TrackState {
@@ -1047,22 +1106,35 @@ impl HostSessionEngine {
         }
 
         actions.extend(self.tracks.iter().map(|(track_id, track)| {
-            let cfg = track.encoder.config();
-            SessionOutboundAction::Control(ControlMessage::ConfigureVideoTrack(VideoTrackConfig {
-                track_id: *track_id,
-                target_id: track.display_id as u64,
-                codec: cfg.codec,
-                chroma: cfg.chroma,
-                bit_depth: cfg.bit_depth,
-                quality_mode: cfg.quality_mode,
-                width: cfg.width,
-                height: cfg.height,
-                target_fps: cfg.target_fps,
-                max_bitrate_kbps: cfg.max_bitrate_kbps,
-                intra_refresh: cfg.intra_refresh,
-            }))
+            SessionOutboundAction::Control(Self::video_track_config_message(
+                *track_id,
+                track.display_id,
+                track.encoder.config(),
+            ))
         }));
         actions
+    }
+
+    /// Builds the `ConfigureVideoTrack` announcement for one track from the actual encoder
+    /// configuration so re-announcements carry the same field semantics as track creation.
+    fn video_track_config_message(
+        track_id: u16,
+        display_id: u32,
+        cfg: &NvencSessionConfig,
+    ) -> ControlMessage {
+        ControlMessage::ConfigureVideoTrack(VideoTrackConfig {
+            track_id,
+            target_id: display_id as u64,
+            codec: cfg.codec,
+            chroma: cfg.chroma,
+            bit_depth: cfg.bit_depth,
+            quality_mode: cfg.quality_mode,
+            width: cfg.width,
+            height: cfg.height,
+            target_fps: cfg.target_fps,
+            max_bitrate_kbps: cfg.max_bitrate_kbps,
+            intra_refresh: cfg.intra_refresh,
+        })
     }
 
     /// Builds the outbound actions that fail a session with a concrete encoder error instead of
@@ -1193,6 +1265,14 @@ impl HostSessionEngine {
     /// Returns the encoder of one video track, or `None` for an unknown track ID.
     pub fn track_encoder(&self, track_id: u16) -> Option<&dyn VideoEncoderBackend> {
         self.tracks.get(&track_id).map(|t| t.encoder.as_ref())
+    }
+
+    /// Drains track configuration announcements produced by encoder fallback paths.
+    ///
+    /// The media task sends each returned `ConfigureVideoTrack` on the reliable control FIFO
+    /// before queueing shards for the frame encoded with that configuration.
+    pub fn take_pending_track_configs(&mut self) -> Vec<ControlMessage> {
+        std::mem::take(&mut self.pending_track_configs)
     }
 
     /// Returns all active video track IDs in ascending order.
@@ -1475,15 +1555,34 @@ impl HostSessionEngine {
             }
             ControlMessage::ConfigureVideoTrack(track_cfg) => {
                 if let Some(track) = self.tracks.get_mut(&track_cfg.track_id) {
-                    let nvenc_cfg = NvencSessionConfig::from_track_config(&track_cfg);
-                    track.encoder.reconfigure(nvenc_cfg)?;
-                    info!(
-                        track_id = track_cfg.track_id,
-                        codec = ?track_cfg.codec,
-                        chroma = ?track_cfg.chroma,
-                        quality = ?track_cfg.quality_mode,
-                        "reconfigured video track encoder"
-                    );
+                    if track.health.terminal {
+                        debug!(
+                            track_id = track_cfg.track_id,
+                            "ignoring ConfigureVideoTrack for a terminal video track"
+                        );
+                    } else {
+                        let nvenc_cfg = NvencSessionConfig::from_track_config(&track_cfg);
+                        match track.encoder.reconfigure(nvenc_cfg) {
+                            Ok(()) => info!(
+                                track_id = track_cfg.track_id,
+                                codec = ?track_cfg.codec,
+                                chroma = ?track_cfg.chroma,
+                                quality = ?track_cfg.quality_mode,
+                                "reconfigured video track encoder"
+                            ),
+                            Err(err) if err.is_terminal() => {
+                                let detail = err.to_string();
+                                track
+                                    .health
+                                    .record_terminal_failure(Duration::ZERO, &detail);
+                                warn!(
+                                    track_id = track_cfg.track_id,
+                                    "video track quarantined after terminal encoder reconfigure failure: {detail}"
+                                );
+                            }
+                            Err(err) => return Err(err.into()),
+                        }
+                    }
                 } else {
                     debug!(
                         track_id = track_cfg.track_id,
@@ -1569,6 +1668,13 @@ impl HostSessionEngine {
                     // resulting configuration so the client learns the new codec and chroma.
                     let track_ids: Vec<u16> = self.tracks.keys().copied().collect();
                     for track_id in track_ids {
+                        if self.tracks[&track_id].health.terminal {
+                            debug!(
+                                track_id,
+                                "skipping codec renegotiation for a terminal video track"
+                            );
+                            continue;
+                        }
                         let curr = self.tracks[&track_id].encoder.config().clone();
                         let negotiated = NvencSessionConfig::negotiate(
                             &self.gpu_profile,
@@ -1584,10 +1690,26 @@ impl HostSessionEngine {
                             codec = ?negotiated.codec,
                             chroma = ?negotiated.chroma,
                             dual_nv12 = negotiated.dual_nv12_mode,
+                            requested_quality_mode = ?negotiated.requested_quality_mode,
+                            actual_quality_mode = ?negotiated.quality_mode,
+                            degradation_reason = negotiated.degradation_reason,
                             "renegotiated NVENC profile from client codec capabilities"
                         );
                         if let Some(track) = self.tracks.get_mut(&track_id) {
-                            track.encoder.reconfigure(negotiated)?;
+                            match track.encoder.reconfigure(negotiated) {
+                                Ok(()) => {}
+                                Err(err) if err.is_terminal() => {
+                                    let detail = err.to_string();
+                                    track
+                                        .health
+                                        .record_terminal_failure(Duration::ZERO, &detail);
+                                    warn!(
+                                        track_id,
+                                        "video track quarantined after terminal encoder reconfigure failure: {detail}"
+                                    );
+                                }
+                                Err(err) => return Err(err.into()),
+                            }
                         }
                     }
                     actions.extend(self.ensure_tracks());
@@ -2002,6 +2124,7 @@ impl HostSessionEngine {
         } else {
             1
         };
+        let mut pending_configs: Vec<ControlMessage> = Vec::new();
         for (track_id, target) in targets {
             let surface_id = match target {
                 CaptureTarget::DesktopDisplay { display_id } => display_id as u64,
@@ -2021,6 +2144,22 @@ impl HostSessionEngine {
                     match track.encoder.encode_frame(&frame, false) {
                         Ok(encoded_frames) => {
                             track.health.record_success(started.elapsed());
+                            if let Some(actual) = track.encoder.take_fallback_config() {
+                                let display_id = track.display_id;
+                                info!(
+                                    track_id,
+                                    display_id,
+                                    requested_quality_mode = ?actual.requested_quality_mode,
+                                    actual_quality_mode = ?actual.quality_mode,
+                                    degradation_reason = actual.degradation_reason,
+                                    codec = ?actual.codec,
+                                    chroma = ?actual.chroma,
+                                    "re-announcing video track configuration after encoder fallback"
+                                );
+                                pending_configs.push(Self::video_track_config_message(
+                                    track_id, display_id, &actual,
+                                ));
+                            }
                             for encoded in encoded_frames {
                                 out.frames.push(TrackFrame {
                                     track_id,
@@ -2029,13 +2168,23 @@ impl HostSessionEngine {
                             }
                         }
                         Err(err) => {
-                            Self::record_media_failure(
-                                track_id,
-                                track.display_id,
-                                &mut track.health,
-                                started.elapsed(),
-                                &err,
-                            );
+                            if err.is_terminal() {
+                                Self::record_media_terminal_failure(
+                                    track_id,
+                                    track.display_id,
+                                    &mut track.health,
+                                    started.elapsed(),
+                                    &err,
+                                );
+                            } else {
+                                Self::record_media_failure(
+                                    track_id,
+                                    track.display_id,
+                                    &mut track.health,
+                                    started.elapsed(),
+                                    &err,
+                                );
+                            }
                         }
                     }
                 }
@@ -2061,6 +2210,8 @@ impl HostSessionEngine {
                 }
             }
         }
+
+        self.pending_track_configs.extend(pending_configs);
 
         // Quarantined tracks stay configured (preserving track IDs and encoder state) but are
         // no longer polled. Only when every active track has exhausted its own failure budget
@@ -2137,6 +2288,25 @@ impl HostSessionEngine {
                 "video track quarantined after independent failure budget"
             );
         }
+    }
+
+    /// Immediately quarantines one track after a terminal encoder failure, recording the
+    /// terminal reason as `last_error` without spending the consecutive-failure budget.
+    fn record_media_terminal_failure(
+        track_id: u16,
+        display_id: u32,
+        health: &mut TrackHealth,
+        elapsed: Duration,
+        error: &dyn std::fmt::Display,
+    ) {
+        let detail = error.to_string();
+        health.record_terminal_failure(elapsed, &detail);
+        warn!(
+            track_id,
+            display_id,
+            attempts = health.attempts,
+            "video track quarantined after terminal encoder failure: {detail}"
+        );
     }
 
     /// Shared retransmit cache handle for the media pipeline (records shards without the engine lock).
@@ -2893,11 +3063,19 @@ async fn run_peer_session(
                         continue;
                     }
                     match guard.capture_and_encode_video_only() {
-                        Ok(raw) => Ok((media.current(), guard.retransmit_cache(), raw)),
+                        Ok(raw) => {
+                            let track_configs = guard.take_pending_track_configs();
+                            Ok((
+                                media.current(),
+                                guard.retransmit_cache(),
+                                raw,
+                                track_configs,
+                            ))
+                        }
                         Err(err) => Err(err),
                     }
                 };
-                let (epoch, cache, raw) = match capture_result {
+                let (epoch, cache, raw, track_configs) = match capture_result {
                     Ok(tick) => tick,
                     Err(HostError::AllVideoTracksFailed(reason)) => {
                         // Every active track is quarantined: report the terminal failure over the
@@ -2924,6 +3102,13 @@ async fn run_peer_session(
                         continue;
                     }
                 };
+
+                // Re-announce fallback track configurations on the reliable control FIFO before
+                // queueing any shard of the frame encoded with the new configuration. The egress
+                // task polls `control_rx` first, so this control item always overtakes the frame.
+                for config in track_configs {
+                    let _ = control_tx.send(EgressItem::Control(config));
+                }
 
                 // Small, latency-sensitive items go out directly, before the video burst.
                 for cursor in &raw.cursors {
@@ -5065,5 +5250,482 @@ mod tests {
             encode_attempts.load(Ordering::Relaxed),
             u64::from(MAX_MEDIA_FAILURES)
         );
+    }
+
+    /// Fake encoder that fails its first frame once (non-terminal), then switches to the
+    /// supplied fallback configuration and reports it through `take_fallback_config` once.
+    struct FirstFrameFallbackEncoder {
+        config: NvencSessionConfig,
+        fallback: NvencSessionConfig,
+        pending_fallback: Option<NvencSessionConfig>,
+        first_failure_pending: bool,
+        applied_fallback: bool,
+        encode_attempts: Arc<AtomicU64>,
+        frame_id: u32,
+    }
+
+    impl VideoEncoderBackend for FirstFrameFallbackEncoder {
+        fn config(&self) -> &NvencSessionConfig {
+            &self.config
+        }
+
+        fn take_fallback_config(&mut self) -> Option<NvencSessionConfig> {
+            self.pending_fallback.take()
+        }
+
+        fn reconfigure(&mut self, config: NvencSessionConfig) -> Result<(), EncoderError> {
+            self.config = config;
+            Ok(())
+        }
+
+        fn encode_frame(
+            &mut self,
+            frame: &CapturedFrame,
+            _force_idr: bool,
+        ) -> Result<Vec<EncodedFrameOutput>, EncoderError> {
+            self.encode_attempts.fetch_add(1, Ordering::Relaxed);
+            if self.first_failure_pending {
+                self.first_failure_pending = false;
+                return Err(EncoderError::InvalidConfig(
+                    "simulated first frame failure".into(),
+                ));
+            }
+            if !self.applied_fallback {
+                self.config = self.fallback.clone();
+                self.pending_fallback = Some(self.fallback.clone());
+                self.applied_fallback = true;
+            }
+            self.frame_id = self.frame_id.saturating_add(1);
+            Ok(vec![EncodedFrameOutput {
+                substream_id: 0,
+                frame_id: self.frame_id,
+                is_keyframe: self.frame_id == 1,
+                is_intra_refresh: false,
+                host_encode_us: 1,
+                format_tag: self.config.format_tag(),
+                capture_pts_us: frame.capture_timestamp_us,
+                bitstream: vec![0x5A; 8].into(),
+            }])
+        }
+
+        fn invalidate_reference_frames(
+            &mut self,
+            _damaged_frame_id: u32,
+            _last_good_frame_id: u32,
+        ) -> Result<bool, EncoderError> {
+            Ok(false)
+        }
+
+        fn last_invalidation(&self) -> Option<crate::encode_nvenc::ReferenceInvalidationRecord> {
+            None
+        }
+    }
+
+    /// Fake encoder that reports a terminal failure on encode or reconfigure and counts attempts.
+    struct TerminalFailureEncoder {
+        config: NvencSessionConfig,
+        reason: String,
+        terminal_on_reconfigure: bool,
+        encode_attempts: Arc<AtomicU64>,
+        reconfigure_attempts: Arc<AtomicU64>,
+    }
+
+    impl VideoEncoderBackend for TerminalFailureEncoder {
+        fn config(&self) -> &NvencSessionConfig {
+            &self.config
+        }
+
+        fn reconfigure(&mut self, config: NvencSessionConfig) -> Result<(), EncoderError> {
+            self.reconfigure_attempts.fetch_add(1, Ordering::Relaxed);
+            if self.terminal_on_reconfigure {
+                return Err(EncoderError::TerminalEncoder {
+                    reason: self.reason.clone(),
+                });
+            }
+            self.config = config;
+            Ok(())
+        }
+
+        fn encode_frame(
+            &mut self,
+            _frame: &CapturedFrame,
+            _force_idr: bool,
+        ) -> Result<Vec<EncodedFrameOutput>, EncoderError> {
+            self.encode_attempts.fetch_add(1, Ordering::Relaxed);
+            Err(EncoderError::TerminalEncoder {
+                reason: self.reason.clone(),
+            })
+        }
+
+        fn invalidate_reference_frames(
+            &mut self,
+            _damaged_frame_id: u32,
+            _last_good_frame_id: u32,
+        ) -> Result<bool, EncoderError> {
+            Ok(false)
+        }
+
+        fn last_invalidation(&self) -> Option<crate::encode_nvenc::ReferenceInvalidationRecord> {
+            None
+        }
+    }
+
+    #[test]
+    fn e10_first_frame_fallback_reannounces_actual_track_config_once() {
+        use prismadesk_proto::{ChromaFormat, VideoCodec};
+
+        let session_id = 0xE10A;
+        let mut engine = local_auth_engine("", session_id);
+        engine
+            .handle_control_message(auth_message("e10-client", [0; 32]))
+            .expect("authenticate synthetic engine");
+        let track_id = engine.track_ids()[0];
+        let initial_cfg = NvencSessionConfig::negotiate(
+            &engine.gpu_profile,
+            &ClientCodecCaps {
+                supports_hevc_444_hw: true,
+                supports_av1_444_hw: true,
+                supports_dual_nv12_shader: true,
+                supports_hdr10: false,
+                max_refresh_hz: 120,
+            },
+            EncodeQualityMode::VisualLossless444,
+            640,
+            360,
+            120,
+            150_000,
+        );
+        let fallback_cfg = initial_cfg
+            .fallback_after_first_frame_failure()
+            .expect("negotiated profile has one H.264 4:2:0 fallback");
+        assert_eq!(fallback_cfg.codec, VideoCodec::H264);
+        assert_eq!(fallback_cfg.chroma, ChromaFormat::Yuv420);
+        assert_ne!(initial_cfg.codec, fallback_cfg.codec);
+        let attempts = Arc::new(AtomicU64::new(0));
+        engine.tracks.get_mut(&track_id).expect("track").encoder =
+            Box::new(FirstFrameFallbackEncoder {
+                config: initial_cfg,
+                fallback: fallback_cfg.clone(),
+                pending_fallback: None,
+                first_failure_pending: true,
+                applied_fallback: false,
+                encode_attempts: Arc::clone(&attempts),
+                frame_id: 0,
+            });
+
+        // First encode fails non-terminally: one failure is recorded, no frame or announcement.
+        let failed = engine
+            .capture_and_encode_video_only()
+            .expect("non-terminal failure keeps the tick alive");
+        assert!(failed.frames.iter().all(|frame| frame.track_id != track_id));
+        assert!(engine.take_pending_track_configs().is_empty());
+        assert_eq!(attempts.load(Ordering::Relaxed), 1);
+        assert!(!engine.tracks[&track_id].health.quarantined);
+
+        // Second encode succeeds through the fallback and must announce the actual config once.
+        let recovered = engine
+            .capture_and_encode_video_only()
+            .expect("fallback frame tick");
+        let frame = recovered
+            .frames
+            .iter()
+            .find(|frame| frame.track_id == track_id)
+            .expect("fallback frame emitted on the same tick");
+        assert_eq!(frame.frame.format_tag, fallback_cfg.format_tag());
+        assert_eq!(frame.frame.format_tag, (2 << 4) | 2);
+        let announcements = engine.take_pending_track_configs();
+        assert_eq!(
+            announcements.len(),
+            1,
+            "fallback must announce exactly one track config"
+        );
+        match &announcements[0] {
+            ControlMessage::ConfigureVideoTrack(cfg) => {
+                assert_eq!(cfg.track_id, track_id);
+                assert_eq!(cfg.target_id, engine.tracks[&track_id].display_id as u64);
+                assert_eq!(cfg.codec, fallback_cfg.codec);
+                assert_eq!(cfg.chroma, fallback_cfg.chroma);
+                assert_eq!(cfg.bit_depth, fallback_cfg.bit_depth);
+                assert_eq!(cfg.quality_mode, fallback_cfg.quality_mode);
+                assert_eq!(cfg.width, fallback_cfg.width);
+                assert_eq!(cfg.height, fallback_cfg.height);
+                assert_eq!(cfg.target_fps, fallback_cfg.target_fps);
+                assert_eq!(cfg.max_bitrate_kbps, fallback_cfg.max_bitrate_kbps);
+                assert_eq!(cfg.intra_refresh, fallback_cfg.intra_refresh);
+            }
+            other => panic!("expected ConfigureVideoTrack, got {other:?}"),
+        }
+        assert_eq!(
+            engine
+                .track_encoder(track_id)
+                .expect("track")
+                .config()
+                .codec,
+            fallback_cfg.codec
+        );
+        assert!(
+            engine.take_pending_track_configs().is_empty(),
+            "fallback announcement is drained exactly once"
+        );
+
+        // Later ticks stay on the fallback configuration without re-announcing it.
+        let next = engine
+            .capture_and_encode_video_only()
+            .expect("subsequent tick");
+        assert!(next.frames.iter().any(|frame| frame.track_id == track_id));
+        assert!(engine.take_pending_track_configs().is_empty());
+        assert_eq!(attempts.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn e10_terminal_encoder_error_quarantines_track_immediately() {
+        let failing_displays = Arc::new(Mutex::new(std::collections::BTreeSet::new()));
+        let capture_attempts = Arc::new(Mutex::new(BTreeMap::new()));
+        let mut engine =
+            dual_display_engine(Arc::clone(&failing_displays), Arc::clone(&capture_attempts));
+        let config1 = engine.track_encoder(1).expect("track 1").config().clone();
+        let attempts1 = Arc::new(AtomicU64::new(0));
+        let reconfigure1 = Arc::new(AtomicU64::new(0));
+        let reason1 = "simulated terminal encoder failure on track 1";
+        engine.tracks.get_mut(&1).expect("track 1").encoder = Box::new(TerminalFailureEncoder {
+            config: config1,
+            reason: reason1.into(),
+            terminal_on_reconfigure: false,
+            encode_attempts: Arc::clone(&attempts1),
+            reconfigure_attempts: Arc::clone(&reconfigure1),
+        });
+
+        let first = engine
+            .capture_and_encode_video_only()
+            .expect("healthy track keeps tick alive");
+        assert!(first.frames.iter().any(|frame| frame.track_id == 2));
+        assert!(first.frames.iter().all(|frame| frame.track_id != 1));
+        assert_eq!(
+            attempts1.load(Ordering::Relaxed),
+            1,
+            "terminal failure must quarantine on the first attempt, not after 60"
+        );
+        {
+            let health = &engine.tracks[&1].health;
+            assert!(health.quarantined);
+            assert!(health.terminal);
+            assert!(health.consecutive_failures < MAX_MEDIA_FAILURES);
+            assert!(
+                health
+                    .last_error
+                    .as_deref()
+                    .is_some_and(|error| error.contains(reason1)),
+                "last_error must retain the terminal reason: {:?}",
+                health.last_error
+            );
+        }
+        assert_eq!(
+            capture_attempts_for(&capture_attempts, 0),
+            1,
+            "terminal track is polled once"
+        );
+
+        for tick in 1..=5 {
+            let raw = engine
+                .capture_and_encode_video_only()
+                .expect("healthy track continues after terminal quarantine");
+            assert!(
+                raw.frames.iter().any(|frame| frame.track_id == 2),
+                "tick {tick}: healthy track must keep emitting frames"
+            );
+            assert!(raw.frames.iter().all(|frame| frame.track_id != 1));
+        }
+        assert_eq!(attempts1.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            capture_attempts_for(&capture_attempts, 0),
+            1,
+            "quarantined terminal track must not be captured again"
+        );
+        assert_eq!(engine.track_ids(), vec![1, 2]);
+
+        // A codec renegotiation must not reconfigure or retry the terminal track either.
+        let caps = engine
+            .handle_control_message(ControlMessage::VideoFeedback(
+                VideoFeedback::ClientCodecCapabilities {
+                    supports_hevc_444_hw: false,
+                    supports_av1_444_hw: false,
+                    supports_dual_nv12_shader: true,
+                    supports_hdr10: false,
+                    max_refresh_hz: 120,
+                },
+            ))
+            .expect("codec capability update handled");
+        assert!(caps.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::Control(ControlMessage::ConfigureVideoTrack(_))
+        )));
+        assert_eq!(reconfigure1.load(Ordering::Relaxed), 0);
+        assert_eq!(attempts1.load(Ordering::Relaxed), 1);
+        let config2 = engine.track_encoder(2).expect("track 2").config().clone();
+
+        // Now make the remaining track terminal as well: all tracks fail together.
+        let attempts2 = Arc::new(AtomicU64::new(0));
+        let reconfigure2 = Arc::new(AtomicU64::new(0));
+        let reason2 = "simulated terminal encoder failure on track 2";
+        engine.tracks.get_mut(&2).expect("track 2").encoder = Box::new(TerminalFailureEncoder {
+            config: config2,
+            reason: reason2.into(),
+            terminal_on_reconfigure: false,
+            encode_attempts: Arc::clone(&attempts2),
+            reconfigure_attempts: Arc::clone(&reconfigure2),
+        });
+        let capture2_before = capture_attempts_for(&capture_attempts, 1);
+        let terminal = match engine.capture_and_encode_video_only() {
+            Ok(_) => panic!("all terminal tracks must return AllVideoTracksFailed"),
+            Err(error) => error,
+        };
+        match terminal {
+            HostError::AllVideoTracksFailed(reason) => {
+                assert!(
+                    reason.contains("track 1 (display 0)") && reason.contains(reason1),
+                    "missing track 1 terminal detail: {reason}"
+                );
+                assert!(
+                    reason.contains("track 2 (display 1)") && reason.contains(reason2),
+                    "missing track 2 terminal detail: {reason}"
+                );
+            }
+            other => panic!("expected AllVideoTracksFailed, got {other:?}"),
+        }
+        assert_eq!(attempts2.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            capture_attempts_for(&capture_attempts, 1),
+            capture2_before + 1
+        );
+
+        // The terminal outcome is sticky and never retries quarantined tracks.
+        assert!(matches!(
+            engine.capture_and_encode_video_only(),
+            Err(HostError::AllVideoTracksFailed(_))
+        ));
+        assert!(matches!(
+            engine.produce_media_tick(),
+            Err(HostError::AllVideoTracksFailed(_))
+        ));
+        assert_eq!(attempts1.load(Ordering::Relaxed), 1);
+        assert_eq!(attempts2.load(Ordering::Relaxed), 1);
+        assert_eq!(capture_attempts_for(&capture_attempts, 0), 1);
+        assert_eq!(
+            capture_attempts_for(&capture_attempts, 1),
+            capture2_before + 1
+        );
+    }
+
+    #[test]
+    fn e10_terminal_reconfigure_failure_quarantines_track_without_rebuild() {
+        let failing_displays = Arc::new(Mutex::new(std::collections::BTreeSet::new()));
+        let capture_attempts = Arc::new(Mutex::new(BTreeMap::new()));
+        let mut engine =
+            dual_display_engine(Arc::clone(&failing_displays), Arc::clone(&capture_attempts));
+        let config1 = engine.track_encoder(1).expect("track 1").config().clone();
+        let attempts1 = Arc::new(AtomicU64::new(0));
+        let reconfigure1 = Arc::new(AtomicU64::new(0));
+        let reason1 = "simulated terminal reconfigure failure on track 1";
+        engine.tracks.get_mut(&1).expect("track 1").encoder = Box::new(TerminalFailureEncoder {
+            config: config1,
+            reason: reason1.into(),
+            terminal_on_reconfigure: true,
+            encode_attempts: Arc::clone(&attempts1),
+            reconfigure_attempts: Arc::clone(&reconfigure1),
+        });
+        let mut topology = engine.virtual_display.topology().clone();
+        topology.displays[0].width = 800;
+        topology.displays[0].height = 600;
+        engine.virtual_display.commit_display_topology(topology);
+        let actions = engine.ensure_tracks();
+        assert!(
+            !actions.iter().any(|action| matches!(
+                action,
+                SessionOutboundAction::Control(ControlMessage::AuthResult { .. })
+                    | SessionOutboundAction::CloseSession
+            )),
+            "a terminal track failure must isolate only the track, got {actions:?}"
+        );
+        assert_eq!(reconfigure1.load(Ordering::Relaxed), 1);
+        let health = &engine.tracks[&1].health;
+        assert!(health.quarantined && health.terminal);
+        assert!(
+            health
+                .last_error
+                .as_deref()
+                .is_some_and(|error| error.contains(reason1))
+        );
+        // Another ensure_tracks pass must not retry or rebuild the terminal track.
+        let _ = engine.ensure_tracks();
+        assert_eq!(reconfigure1.load(Ordering::Relaxed), 1);
+        let tick = engine
+            .capture_and_encode_video_only()
+            .expect("healthy track keeps streaming");
+        assert!(tick.frames.iter().any(|frame| frame.track_id == 2));
+        assert!(tick.frames.iter().all(|frame| frame.track_id != 1));
+        assert_eq!(attempts1.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn e10_terminal_control_reconfigure_quarantines_track_without_failing_session() {
+        let mut engine = local_auth_engine("", 0xE10C);
+        engine
+            .handle_control_message(auth_message("e10-client", [0; 32]))
+            .expect("authenticate synthetic engine");
+        let track_id = engine.track_ids()[0];
+        let config = engine
+            .track_encoder(track_id)
+            .expect("track")
+            .config()
+            .clone();
+        let attempts = Arc::new(AtomicU64::new(0));
+        let reconfigure = Arc::new(AtomicU64::new(0));
+        let reason = "simulated terminal control reconfigure failure";
+        engine.tracks.get_mut(&track_id).expect("track").encoder =
+            Box::new(TerminalFailureEncoder {
+                config: config.clone(),
+                reason: reason.into(),
+                terminal_on_reconfigure: true,
+                encode_attempts: Arc::clone(&attempts),
+                reconfigure_attempts: Arc::clone(&reconfigure),
+            });
+        let track_cfg = prismadesk_proto::VideoTrackConfig {
+            track_id,
+            target_id: engine.tracks[&track_id].display_id as u64,
+            codec: config.codec,
+            chroma: config.chroma,
+            bit_depth: config.bit_depth,
+            quality_mode: config.quality_mode,
+            width: config.width,
+            height: config.height,
+            target_fps: config.target_fps,
+            max_bitrate_kbps: config.max_bitrate_kbps,
+            intra_refresh: config.intra_refresh,
+        };
+        let actions = engine
+            .handle_control_message(ControlMessage::ConfigureVideoTrack(track_cfg.clone()))
+            .expect("terminal reconfigure must not fail the whole session");
+        assert!(actions.is_empty());
+        assert_eq!(reconfigure.load(Ordering::Relaxed), 1);
+        let health = &engine.tracks[&track_id].health;
+        assert!(health.quarantined && health.terminal);
+        assert!(
+            health
+                .last_error
+                .as_deref()
+                .is_some_and(|error| error.contains(reason))
+        );
+        // A second ConfigureVideoTrack for the terminal track is ignored, not retried.
+        engine
+            .handle_control_message(ControlMessage::ConfigureVideoTrack(track_cfg))
+            .expect("terminal track control command ignored");
+        assert_eq!(reconfigure.load(Ordering::Relaxed), 1);
+        match engine.capture_and_encode_video_only() {
+            Err(HostError::AllVideoTracksFailed(detail)) => {
+                assert!(detail.contains(reason), "missing terminal detail: {detail}");
+            }
+            other => panic!("expected AllVideoTracksFailed, got {other:?}"),
+        }
+        assert_eq!(attempts.load(Ordering::Relaxed), 0);
     }
 }
