@@ -63,6 +63,18 @@ pub enum EncoderError {
     NotInitialized,
     #[error("invalid encoder configuration: {0}")]
     InvalidConfig(String),
+    #[error("terminal encoder failure; no further automatic rebuild is allowed: {reason}")]
+    TerminalEncoder {
+        /// Why the bounded compatibility path became terminal.
+        reason: String,
+    },
+}
+
+impl EncoderError {
+    /// Returns true when retrying the same track cannot produce a decodable frame.
+    pub fn is_terminal(&self) -> bool {
+        matches!(self, Self::TerminalEncoder { .. })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -801,6 +813,13 @@ pub struct ReferenceInvalidationRecord {
 pub trait VideoEncoderBackend: Send {
     /// Returns the active encoder configuration.
     fn config(&self) -> &NvencSessionConfig;
+    /// Takes the actual configuration produced by a one-shot compatibility fallback.
+    ///
+    /// The session layer must re-announce this configuration with `ConfigureVideoTrack` before
+    /// relying on the returned frame. Backends that never change configuration return `None`.
+    fn take_fallback_config(&mut self) -> Option<NvencSessionConfig> {
+        None
+    }
     /// True when frames are encoded by the GPU hardware encoder rather than the synthetic test encoder.
     fn is_hardware(&self) -> bool {
         false
@@ -2332,8 +2351,18 @@ pub fn create_best_encoder_checked(
             "hardware NVENC encoder unavailable: no D3D11 device".into(),
         ));
     }
-    match NvencHardwareEncoder::try_create(config.clone(), d3d11_device_ptr) {
-        Ok(hw) => Ok(Box::new(hw)),
+
+    // Capture the pointer as an integer so the factory remains Send; it is used only on the track's
+    // encoder thread, matching NvencHardwareEncoder's existing thread-affinity contract.
+    let device = d3d11_device_ptr as usize;
+    let create = move |config| {
+        NvencHardwareEncoder::try_create(config, device as *mut c_void)
+            .map(|encoder| Box::new(encoder) as Box<dyn VideoEncoderBackend>)
+    };
+    match create(config.clone()) {
+        Ok(encoder) => Ok(Box::new(first_frame_fallback::OneShotEncoder::new(
+            encoder, create, false,
+        ))),
         Err(first_err) => {
             // One bounded compatibility retry: a first-frame setup failure may be specific to
             // the negotiated profile, so H.264 4:2:0 is tried once before the terminal outcome.
@@ -2344,8 +2373,12 @@ pub fn create_best_encoder_checked(
                         reason = fallback.degradation_reason,
                         "first encoder setup failed; applying the single H.264 compatibility retry"
                     );
-                    match NvencHardwareEncoder::try_create(fallback.clone(), d3d11_device_ptr) {
-                        Ok(hw) => return Ok(Box::new(hw)),
+                    match create(fallback.clone()) {
+                        Ok(encoder) => {
+                            return Ok(Box::new(first_frame_fallback::OneShotEncoder::new(
+                                encoder, create, true,
+                            )));
+                        }
                         Err(err) => (fallback, err),
                     }
                 }
