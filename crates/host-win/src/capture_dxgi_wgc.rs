@@ -531,6 +531,18 @@ pub trait FrameCaptureBackend: Send {
         target: CaptureTarget,
         timeout_ms: u32,
     ) -> Result<Option<CapturedFrame>, CaptureError>;
+
+    /// Returns the most recently copied image for `target` without waiting for a new desktop frame.
+    ///
+    /// GPU implementations return the same persistent texture that the next copy will overwrite.
+    /// The caller must keep the capture guard, encode on that same thread and finish within this
+    /// call; the returned frame must never be retained across capture calls. A missing binding or
+    /// an output that has never produced an image returns `None`.
+    fn last_captured_frame(&self, target: CaptureTarget) -> Option<CapturedFrame> {
+        let _ = target;
+        None
+    }
+
     /// Switches the backend to `target` and prepares its capture resources.
     fn reconfigure_target(&mut self, target: CaptureTarget) -> Result<(), CaptureError>;
 
@@ -570,6 +582,8 @@ pub struct SyntheticTestCaptureBackend {
     pattern_width: u32,
     /// Maximum pattern height in pixels, clamped to the target display height.
     pattern_height: u32,
+    /// Last generated image, returned for forced recovery while the pattern is treated as static.
+    last_frame: Option<CapturedFrame>,
 }
 
 impl SyntheticTestCaptureBackend {
@@ -599,6 +613,7 @@ impl SyntheticTestCaptureBackend {
             active_target: CaptureTarget::DesktopDisplay { display_id: 0 },
             pattern_width: width,
             pattern_height: height,
+            last_frame: None,
         }
     }
 
@@ -638,6 +653,7 @@ impl SyntheticTestCaptureBackend {
             active_target: CaptureTarget::DesktopDisplay { display_id: 0 },
             pattern_width,
             pattern_height,
+            last_frame: None,
         }
     }
 
@@ -755,7 +771,7 @@ impl FrameCaptureBackend for SyntheticTestCaptureBackend {
             Some(Self::default_arrow_cursor()),
         ));
 
-        Ok(Some(CapturedFrame {
+        let frame = CapturedFrame {
             surface_id,
             width,
             height,
@@ -769,12 +785,33 @@ impl FrameCaptureBackend for SyntheticTestCaptureBackend {
             }],
             cursor_update,
             pixels: CapturedPixelSource::CpuBgra(bgra),
-        }))
+        };
+        self.last_frame = Some(frame.clone());
+        Ok(Some(frame))
+    }
+
+    fn last_captured_frame(&self, target: CaptureTarget) -> Option<CapturedFrame> {
+        let surface_id = match target {
+            CaptureTarget::DesktopDisplay { display_id } => display_id as u64,
+            CaptureTarget::SeamlessWindow { hwnd, .. } => hwnd,
+        };
+        let mut frame = self
+            .last_frame
+            .as_ref()
+            .filter(|frame| frame.surface_id == surface_id)
+            .cloned()?;
+        // Replay keeps the original frame sequence but never advertises stale cursor or dirty
+        // metadata; callers use it only as the current image for a forced keyframe.
+        frame.capture_timestamp_us = now_us();
+        frame.dirty_rects.clear();
+        frame.cursor_update = None;
+        Some(frame)
     }
 
     /// Records `target` as the active target; synthetic capture has no other state to rebuild.
     fn reconfigure_target(&mut self, target: CaptureTarget) -> Result<(), CaptureError> {
         self.active_target = target;
+        self.last_frame = None;
         Ok(())
     }
 }
@@ -1941,6 +1978,9 @@ pub mod windows_dxgi {
             };
             self.persistent_tex = Some(tex);
             self.persistent_size = (width, height);
+            // A recreated texture holds no copied image until the next successful copy, so the
+            // last-frame replay must report absence rather than this uninitialized resource.
+            self.frame_seq = 0;
             Ok(())
         }
     }
@@ -3544,6 +3584,32 @@ pub mod windows_dxgi {
             DxgiWgcCaptureBackend::refresh_display_topology_with_idd_identities(self, identities)
         }
 
+        fn last_captured_frame(&self, target: CaptureTarget) -> Option<CapturedFrame> {
+            let CaptureTarget::DesktopDisplay { display_id } = target else {
+                return None;
+            };
+            let output = self.outputs.get(&display_id)?;
+            let texture = output.persistent_tex.as_ref()?;
+            if output.frame_seq == 0 || output.persistent_size == (0, 0) {
+                return None;
+            }
+            let (width, height) = output.persistent_size;
+            Some(CapturedFrame {
+                surface_id: display_id as u64,
+                width,
+                height,
+                // Replays neither advance capture nor synthesize dirty metadata.
+                frame_seq: output.frame_seq,
+                capture_timestamp_us: now_us(),
+                dirty_rects: Vec::new(),
+                cursor_update: None,
+                pixels: CapturedPixelSource::GpuD3d11Texture {
+                    raw_texture_ptr: texture.as_raw() as usize,
+                    raw_device_ptr: self.device.as_raw() as usize,
+                },
+            })
+        }
+
         /// Acquires and copies the next frame for `target`, re-binding outputs lazily.
         ///
         /// Prunes a bound output whose identity no longer matches the latest topology, honors the
@@ -3730,5 +3796,91 @@ pub mod windows_dxgi {
             self.cursor
                 .finish_win32_cursor(&rects, surface_id, abs_x, abs_y, visible, shape)
         }
+    }
+}
+
+#[cfg(test)]
+mod last_captured_frame_tests {
+    use super::{
+        CaptureTarget, CapturedPixelSource, FrameCaptureBackend, SyntheticTestCaptureBackend,
+    };
+
+    #[test]
+    fn synthetic_last_captured_frame_replays_only_the_last_copied_image() {
+        let mut backend = SyntheticTestCaptureBackend::new(64, 48, "Synthetic GPU");
+        let primary = CaptureTarget::DesktopDisplay { display_id: 0 };
+        let other_display = CaptureTarget::DesktopDisplay { display_id: 7 };
+        let window = CaptureTarget::SeamlessWindow {
+            hwnd: 0x1234,
+            borderless_win11: false,
+        };
+
+        assert!(
+            backend.last_captured_frame(primary).is_none(),
+            "no image exists before the first successful capture"
+        );
+
+        let first = backend
+            .capture_next_frame(primary, 0)
+            .expect("synthetic capture succeeds")
+            .expect("synthetic capture produces a frame");
+        assert_eq!(first.frame_seq, 1);
+        assert!(!first.dirty_rects.is_empty());
+        assert!(first.cursor_update.is_some());
+
+        let replay = backend
+            .last_captured_frame(primary)
+            .expect("last image is replayable");
+        assert_eq!(replay.surface_id, first.surface_id);
+        assert_eq!((replay.width, replay.height), (first.width, first.height));
+        assert_eq!(
+            replay.frame_seq, first.frame_seq,
+            "replay must not advance the capture sequence"
+        );
+        assert!(
+            replay.dirty_rects.is_empty(),
+            "replay must not advertise stale dirty regions"
+        );
+        assert!(
+            replay.cursor_update.is_none(),
+            "replay must not re-emit a cursor update"
+        );
+        assert!(replay.capture_timestamp_us >= first.capture_timestamp_us);
+        match (&replay.pixels, &first.pixels) {
+            (CapturedPixelSource::CpuBgra(replayed), CapturedPixelSource::CpuBgra(original)) => {
+                assert_eq!(replayed, original, "replay must expose the last image pixels");
+            }
+            _ => panic!("synthetic capture must use CPU BGRA pixels"),
+        }
+
+        assert!(
+            backend.last_captured_frame(other_display).is_none(),
+            "a target that never captured has no last image"
+        );
+        assert!(backend.last_captured_frame(window).is_none());
+
+        let second = backend
+            .capture_next_frame(primary, 0)
+            .expect("second synthetic capture succeeds")
+            .expect("synthetic capture produces a second frame");
+        assert_eq!(second.frame_seq, first.frame_seq + 1);
+        let replay = backend
+            .last_captured_frame(primary)
+            .expect("second image is replayable");
+        assert_eq!(replay.frame_seq, second.frame_seq);
+        match (&replay.pixels, &second.pixels) {
+            (CapturedPixelSource::CpuBgra(replayed), CapturedPixelSource::CpuBgra(original)) => {
+                assert_eq!(replayed, original, "replay must follow the newest image");
+            }
+            _ => panic!("synthetic capture must use CPU BGRA pixels"),
+        }
+
+        backend
+            .reconfigure_target(other_display)
+            .expect("synthetic reconfigure succeeds");
+        assert!(
+            backend.last_captured_frame(primary).is_none(),
+            "reconfiguring targets drops the cached replay image"
+        );
     }
 }
