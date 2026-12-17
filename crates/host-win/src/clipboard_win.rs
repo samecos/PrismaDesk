@@ -172,10 +172,140 @@ fn utf16_nul_terminated(text: &str) -> Vec<u8> {
     bytes
 }
 
+/// Validates PNG chunk structure and decodes one frame before any clipboard mutation.
+///
+/// Every chunk must fit exactly in the input and have a valid CRC. The first chunk must be a
+/// 13-byte IHDR with nonzero dimensions bounded by the existing decoded-image safety limit. At
+/// least one IDAT and one final, empty IEND are required; trailing bytes are rejected. The `png`
+/// decoder then validates the actual image stream, including corrupt IDAT data that has valid
+/// chunk framing and CRCs.
+fn validate_png_for_clipboard(png_bytes: &[u8]) -> Result<(), ClipboardError> {
+    if !png_bytes.starts_with(&PNG_SIGNATURE) {
+        return Err(ClipboardError::InvalidImage(
+            "missing 8-byte PNG signature".into(),
+        ));
+    }
+
+    let mut pos = PNG_SIGNATURE.len();
+    let mut first_chunk = true;
+    let mut saw_idat = false;
+    loop {
+        if pos == png_bytes.len() {
+            return Err(ClipboardError::InvalidImage("missing IEND chunk".into()));
+        }
+        let header_end = pos.checked_add(8).ok_or_else(|| {
+            ClipboardError::InvalidImage("PNG chunk header offset overflow".into())
+        })?;
+        if header_end > png_bytes.len() {
+            return Err(ClipboardError::InvalidImage(
+                "truncated PNG chunk header".into(),
+            ));
+        }
+
+        let data_len = u32::from_be_bytes(
+            png_bytes[pos..pos + 4]
+                .try_into()
+                .expect("four-byte PNG chunk length"),
+        ) as usize;
+        let data_end = header_end
+            .checked_add(data_len)
+            .ok_or_else(|| ClipboardError::InvalidImage("PNG chunk length overflow".into()))?;
+        let chunk_end = data_end
+            .checked_add(4)
+            .ok_or_else(|| ClipboardError::InvalidImage("PNG chunk CRC offset overflow".into()))?;
+        if chunk_end > png_bytes.len() {
+            return Err(ClipboardError::InvalidImage(
+                "truncated PNG chunk data or CRC".into(),
+            ));
+        }
+
+        let chunk_type = &png_bytes[pos + 4..header_end];
+        let data = &png_bytes[header_end..data_end];
+        if first_chunk {
+            if chunk_type != b"IHDR" || data_len != 13 {
+                return Err(ClipboardError::InvalidImage(
+                    "first PNG chunk must be a 13-byte IHDR".into(),
+                ));
+            }
+            let width = u32::from_be_bytes(data[0..4].try_into().expect("IHDR width"));
+            let height = u32::from_be_bytes(data[4..8].try_into().expect("IHDR height"));
+            let rgba_bytes = (width as usize)
+                .checked_mul(height as usize)
+                .and_then(|pixels| pixels.checked_mul(4))
+                .ok_or_else(|| ClipboardError::InvalidImage("PNG dimensions overflow".into()))?;
+            if width == 0 || height == 0 || rgba_bytes > MAX_CLIPBOARD_SYNC_BYTES * 4 {
+                return Err(ClipboardError::InvalidImage(format!(
+                    "unreasonable PNG dimensions {width}x{height}"
+                )));
+            }
+        } else if chunk_type == b"IHDR" {
+            return Err(ClipboardError::InvalidImage("duplicate IHDR chunk".into()));
+        }
+
+        let expected_crc = u32::from_be_bytes(
+            png_bytes[data_end..chunk_end]
+                .try_into()
+                .expect("four-byte PNG chunk CRC"),
+        );
+        let actual_crc = crc32fast::hash(&png_bytes[pos + 4..data_end]);
+        if actual_crc != expected_crc {
+            return Err(ClipboardError::InvalidImage(format!(
+                "PNG chunk {:?} has an invalid CRC",
+                String::from_utf8_lossy(chunk_type)
+            )));
+        }
+
+        match chunk_type {
+            b"IDAT" => saw_idat = true,
+            b"IEND" => {
+                if data_len != 0 {
+                    return Err(ClipboardError::InvalidImage(
+                        "IEND chunk must be empty".into(),
+                    ));
+                }
+                if !saw_idat {
+                    return Err(ClipboardError::InvalidImage(
+                        "PNG contains no IDAT chunk".into(),
+                    ));
+                }
+                if chunk_end != png_bytes.len() {
+                    return Err(ClipboardError::InvalidImage(
+                        "trailing bytes after IEND chunk".into(),
+                    ));
+                }
+                break;
+            }
+            _ => {}
+        }
+
+        pos = chunk_end;
+        first_chunk = false;
+    }
+
+    let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
+    let mut reader = decoder
+        .read_info()
+        .map_err(|err| ClipboardError::InvalidImage(format!("PNG header decode failed: {err}")))?;
+    let buffer_size = reader.output_buffer_size().ok_or_else(|| {
+        ClipboardError::InvalidImage("PNG decoded size exceeds safety limits".into())
+    })?;
+    if buffer_size > MAX_CLIPBOARD_SYNC_BYTES * 4 {
+        return Err(ClipboardError::InvalidImage(format!(
+            "PNG decoded frame is too large ({buffer_size} bytes)"
+        )));
+    }
+    let mut frame = vec![0u8; buffer_size];
+    reader.next_frame(&mut frame).map_err(|err| {
+        ClipboardError::InvalidImage(format!("PNG image data decode failed: {err}"))
+    })?;
+    Ok(())
+}
+
 /// Validates that `payload` can be written to the OS clipboard without touching it.
 ///
 /// Rejects payloads above [`MAX_CLIPBOARD_SYNC_BYTES`], a `FileDropOffer` (metadata only; file
-/// transfer is not implemented), and PNG data without the PNG signature.
+/// transfer is not implemented), and PNG data whose chunk structure, CRCs, or image stream is
+/// invalid.
 fn validate_writable_payload(payload: &ClipboardPayload) -> Result<(), ClipboardError> {
     let len = clipboard_payload_byte_len(payload);
     if len > MAX_CLIPBOARD_SYNC_BYTES {
@@ -183,14 +313,7 @@ fn validate_writable_payload(payload: &ClipboardPayload) -> Result<(), Clipboard
     }
     match payload {
         ClipboardPayload::PlainText(_) | ClipboardPayload::Html(_) => Ok(()),
-        ClipboardPayload::ImagePng(png_bytes) => {
-            if png_bytes.len() < 8 || png_bytes[..8] != PNG_SIGNATURE {
-                return Err(ClipboardError::InvalidImage(
-                    "missing 8-byte PNG signature".into(),
-                ));
-            }
-            Ok(())
-        }
+        ClipboardPayload::ImagePng(png_bytes) => validate_png_for_clipboard(png_bytes),
         ClipboardPayload::FileDropOffer { .. } => Err(ClipboardError::UnsupportedPayload(
             "FileDropOffer carries file metadata only and has no OS clipboard writer; file transfer is not implemented"
                 .into(),
@@ -1057,7 +1180,8 @@ impl WinClipboardManager {
     /// [`ClipboardError::PayloadTooLarge`] when [`clipboard_payload_byte_len`] exceeds
     /// [`MAX_CLIPBOARD_SYNC_BYTES`], [`ClipboardError::UnsupportedPayload`] for a
     /// `FileDropOffer` (file transfer is not implemented), and [`ClipboardError::InvalidImage`]
-    /// when PNG data lacks the PNG signature. Rejected payloads preserve the previous clipboard
+    /// when PNG chunk structure, CRCs, or image data are invalid. Rejected payloads preserve the
+    /// previous clipboard
     /// contents. In `dry_run` mode a valid payload is only stored in memory and the simulated
     /// sequence/hash are recorded.
     pub fn write_payload(&mut self, payload: &ClipboardPayload) -> Result<(), ClipboardError> {
@@ -1395,7 +1519,7 @@ mod win32_clip {
     /// Replaces the OS clipboard contents with `payload`.
     ///
     /// Validates `payload` and prepares every format before opening the clipboard, so an
-    /// unsupported `FileDropOffer`, an `ImagePng` without the PNG signature, or an oversized
+    /// unsupported `FileDropOffer`, an invalid `ImagePng`, or an oversized
     /// payload returns an error without clearing the existing contents. Then acquires the
     /// clipboard lock, empties the clipboard, and writes the prepared formats: `PlainText` as
     /// `CF_UNICODETEXT` (UTF-16LE + NUL); `Html` as `"HTML Format"` plus a plain UTF-16 fallback;
@@ -1878,6 +2002,112 @@ mod tests {
             self.contents.push((format, bytes.to_vec()));
             Ok(())
         }
+    }
+
+    fn minimal_test_png() -> Vec<u8> {
+        encode_rgba_to_png(1, 1, &[12, 34, 56, 255]).expect("encode minimal PNG")
+    }
+
+    fn png_chunk_offset(png: &[u8], wanted: &[u8; 4]) -> usize {
+        let mut pos = PNG_SIGNATURE.len();
+        while pos + 12 <= png.len() {
+            let data_len =
+                u32::from_be_bytes(png[pos..pos + 4].try_into().expect("chunk length")) as usize;
+            if &png[pos + 4..pos + 8] == wanted {
+                return pos;
+            }
+            pos += 12 + data_len;
+        }
+        panic!("missing PNG chunk {wanted:?}");
+    }
+
+    fn rewrite_png_chunk_crc(png: &mut [u8], offset: usize) {
+        let data_len =
+            u32::from_be_bytes(png[offset..offset + 4].try_into().expect("chunk length")) as usize;
+        let data_end = offset + 8 + data_len;
+        let crc = crc32fast::hash(&png[offset + 4..data_end]);
+        png[data_end..data_end + 4].copy_from_slice(&crc.to_be_bytes());
+    }
+
+    fn assert_invalid_png_preserves_clipboard(png: Vec<u8>) {
+        let mut clipboard = FakeClipboard::with_plain_text("keep me");
+        let err = write_clipboard_payload(&ClipboardPayload::ImagePng(png), &mut clipboard)
+            .expect_err("invalid PNG must not reach the OS clipboard");
+        assert!(matches!(err, ClipboardError::InvalidImage(_)));
+        assert_eq!(clipboard.clear_calls, 0);
+        assert_eq!(clipboard.write_calls, 0);
+        assert_eq!(clipboard.plain_text().as_deref(), Some("keep me"));
+    }
+
+    #[test]
+    fn fake_clipboard_rejects_truncated_png_chunk_without_clear_or_write() {
+        let mut png = minimal_test_png();
+        let idat_offset = png_chunk_offset(&png, b"IDAT");
+        png.truncate(idat_offset + 10);
+        assert_invalid_png_preserves_clipboard(png);
+    }
+
+    #[test]
+    fn fake_clipboard_rejects_png_crc_mismatch_without_clear_or_write() {
+        let mut png = minimal_test_png();
+        let idat_offset = png_chunk_offset(&png, b"IDAT");
+        let data_len = u32::from_be_bytes(
+            png[idat_offset..idat_offset + 4]
+                .try_into()
+                .expect("IDAT length"),
+        ) as usize;
+        let crc_offset = idat_offset + 8 + data_len;
+        png[crc_offset] ^= 0x01;
+        assert_invalid_png_preserves_clipboard(png);
+    }
+
+    #[test]
+    fn fake_clipboard_rejects_png_without_iend_or_idat_without_clear_or_write() {
+        let mut without_iend = minimal_test_png();
+        let iend_offset = png_chunk_offset(&without_iend, b"IEND");
+        without_iend.truncate(iend_offset);
+        assert_invalid_png_preserves_clipboard(without_iend);
+
+        let mut without_idat = minimal_test_png();
+        let idat_offset = png_chunk_offset(&without_idat, b"IDAT");
+        let data_len = u32::from_be_bytes(
+            without_idat[idat_offset..idat_offset + 4]
+                .try_into()
+                .expect("IDAT length"),
+        ) as usize;
+        without_idat.drain(idat_offset..idat_offset + 12 + data_len);
+        assert_invalid_png_preserves_clipboard(without_idat);
+    }
+
+    #[test]
+    fn fake_clipboard_rejects_corrupt_png_idat_with_valid_crc_without_clear_or_write() {
+        let mut png = minimal_test_png();
+        let idat_offset = png_chunk_offset(&png, b"IDAT");
+        png[idat_offset + 8] ^= 0xff;
+        rewrite_png_chunk_crc(&mut png, idat_offset);
+        assert_invalid_png_preserves_clipboard(png);
+    }
+
+    #[test]
+    fn fake_clipboard_rejects_invalid_png_dimensions_without_clear_or_write() {
+        let mut png = minimal_test_png();
+        let ihdr_offset = png_chunk_offset(&png, b"IHDR");
+        png[ihdr_offset + 8..ihdr_offset + 12].copy_from_slice(&0u32.to_be_bytes());
+        rewrite_png_chunk_crc(&mut png, ihdr_offset);
+        assert_invalid_png_preserves_clipboard(png);
+    }
+
+    #[test]
+    fn fake_clipboard_writes_valid_minimal_png() {
+        let mut clipboard = FakeClipboard::with_plain_text("keep me");
+        let png = minimal_test_png();
+        write_clipboard_payload(&ClipboardPayload::ImagePng(png.clone()), &mut clipboard)
+            .expect("valid minimal PNG write");
+        assert_eq!(clipboard.clear_calls, 1);
+        assert_eq!(clipboard.write_calls, 2);
+        assert_eq!(clipboard.contents[0].0, ClipboardWriteFormat::Png);
+        assert_eq!(clipboard.contents[0].1, png);
+        assert_eq!(clipboard.contents[1].0, ClipboardWriteFormat::Dib);
     }
 
     #[test]
