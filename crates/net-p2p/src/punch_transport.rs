@@ -2325,8 +2325,11 @@ impl HybridSessionTransport {
     /// `cumulative_ack + 1` is sent to `src` (or over the active path) for every accepted,
     /// duplicate, or in-order reliable frame. A newly arrived out-of-order frame dropped because
     /// the buffer is full is not acknowledged. Every message ready for delivery is appended, in
-    /// reliable sequence order, to the shared FIFO `ready_events` queue and this function returns
-    /// `Ok(None)`. All receive entry points (punch race, `recv_event` and `recv_fed_event`) then
+    /// reliable sequence order, to the shared FIFO `ready_events` queue in the same critical
+    /// section that advances `cumulative_ack`, before the ACK is sent, and this function returns
+    /// `Ok(None)`. A cancelled or failed ACK send therefore never loses the queued batch, and a
+    /// retransmission is re-acknowledged without redelivering it. All receive entry points (punch
+    /// race, `recv_event` and `recv_fed_event`) then
     /// drain that same queue, so an early control frame received during the punch race cannot
     /// overtake or be reordered behind a released contiguous successor.
     ///
@@ -2353,25 +2356,25 @@ impl HybridSessionTransport {
         let msg: ControlMessage = decode_bincode(&body[consumed..])?;
         let seq = rel_hdr.reliable_seq;
 
-        let (deliverable, ack_pkt) = {
+        let ack_pkt = {
             let mut rx = self.rx_reliable.lock();
-            let mut out = Vec::new();
+            let mut deliverable = Vec::new();
 
             // Sequence 0 is out-of-band (the sender's counter starts at 1): deliver immediately.
             if seq == 0 {
-                out.push(msg);
+                deliverable.push(msg);
             } else if seq <= rx.cumulative_ack || rx.out_of_order.contains_key(&seq) {
                 // Duplicate retransmission: drop duplicate, re-send current ACK below
             } else if seq == rx.cumulative_ack + 1 {
                 rx.cumulative_ack = seq;
-                out.push(msg);
+                deliverable.push(msg);
                 loop {
                     let next_seq = rx.cumulative_ack + 1;
                     let Some(next_msg) = rx.out_of_order.remove(&next_seq) else {
                         break;
                     };
                     rx.cumulative_ack = next_seq;
-                    out.push(next_msg);
+                    deliverable.push(next_msg);
                 }
             } else if rx.out_of_order.len() < MAX_OOO_RELIABLE_CONTROL {
                 rx.out_of_order.insert(seq, msg);
@@ -2380,6 +2383,22 @@ impl HybridSessionTransport {
                 // without advancing the receive window. The sender retransmits the missing
                 // sequence (and later this one); no gap is skipped or falsely ACKed.
                 return Ok(None);
+            }
+
+            // Persist the complete ordered delivery batch in the same critical section that
+            // advances the receive sequence and before any ACK I/O. Once `cumulative_ack` has
+            // advanced, retransmissions are deduplicated, so the messages must already be held
+            // durably here: cancelling this receive while the ACK send is pending, or a failed
+            // ACK send, then leaves the batch queued for the next `recv_event` instead of
+            // losing it. Every deliverable message enters the single shared FIFO in reliable
+            // sequence order. Returning the first message here would make the punch-race loop
+            // re-append it after its successors, reversing e.g. 2 -> 1 delivery when seq 1
+            // releases buffered seq 2.
+            if !deliverable.is_empty() {
+                let mut ready = self.ready_events.lock();
+                for message in deliverable {
+                    ready.push_back(InboundMediaEvent::Control(message));
+                }
             }
 
             let mut selective_bitmap = 0u64;
@@ -2391,25 +2410,15 @@ impl HybridSessionTransport {
                     selective_bitmap |= 1u64 << bit;
                 }
             }
-            let ack = ControlAckPacket {
+            ControlAckPacket {
                 ack_seq: rx.cumulative_ack,
                 selective_bitmap,
-            };
-            (out, ack)
+            }
         };
 
+        // The batch is already persisted; a cancelled or failed ACK send only makes the peer
+        // retransmit, which is acknowledged again without redelivering the queued messages.
         self.send_control_ack(&ack_pkt, src).await;
-
-        if deliverable.is_empty() {
-            return Ok(None);
-        }
-        // Every deliverable message enters the single shared FIFO in reliable sequence order.
-        // Returning the first message here would make the punch-race loop re-append it after
-        // its successors, reversing e.g. 2 -> 1 delivery when seq 1 releases buffered seq 2.
-        let mut ready = self.ready_events.lock();
-        for message in deliverable {
-            ready.push_back(InboundMediaEvent::Control(message));
-        }
         Ok(None)
     }
 
@@ -2643,5 +2652,214 @@ mod tests {
             }
         }
         assert_eq!(delivered, vec![1, 2]);
+    }
+
+    /// Installs a fake live `RelayTls443` active path whose outbound channel is primed to
+    /// capacity, so an ACK sent over the active path necessarily parks at `tx.send(..).await`
+    /// (Pending) until the test drains the returned receiver.
+    fn install_blocked_tcp_relay(transport: &HybridSessionTransport) -> mpsc::Receiver<Bytes> {
+        let (tx, rx) = mpsc::channel::<Bytes>(1);
+        tx.try_send(Bytes::from_static(b"filler"))
+            .expect("prime outbound relay channel to capacity");
+        let addr: SocketAddr = "127.0.0.1:29999".parse().unwrap();
+        *transport.tcp_tx.write() = Some(TcpRelayConnection {
+            addr,
+            tx,
+            alive: Arc::new(AtomicBool::new(true)),
+        });
+        *transport.active_path.write() = Some(ActivePathState {
+            tier: TransportTier::RelayTls443,
+            remote_addr: addr,
+            is_relayed: true,
+            rtt_us: 0,
+        });
+        rx
+    }
+
+    async fn wait_until(condition: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !condition() {
+            assert!(
+                Instant::now() < deadline,
+                "condition was not reached within 2s"
+            );
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn reliable_control_cancelled_during_pending_ack_in_punch_race_is_delivered_once() {
+        let client_key = DeviceIdentity::generate();
+        let host_key = DeviceIdentity::generate();
+        let session_id = 0x0A0B_0C0F;
+        let host_sock = Arc::new(HybridSessionTransport::bind_any_ipv4(0).unwrap());
+        let host_addr = SocketAddr::new(
+            Ipv4Addr::LOCALHOST.into(),
+            host_sock.local_addr().unwrap().port(),
+        );
+        let c_cipher = Arc::new(
+            SessionCipher::from_ecdh(&client_key, &host_key.public_bytes(), session_id, true)
+                .unwrap(),
+        );
+        let h_cipher = Arc::new(
+            SessionCipher::from_ecdh(&host_key, &client_key.public_bytes(), session_id, false)
+                .unwrap(),
+        );
+        let host_tx = Arc::new(HybridSessionTransport::new(
+            host_sock, session_id, "host", h_cipher, 1,
+        ));
+        let mut relay_rx = install_blocked_tcp_relay(&host_tx);
+
+        let msg = ControlMessage::VideoFeedback(VideoFeedback::RequestKeyframe { track_id: 7 });
+        let packet = reliable_control_datagram(&c_cipher, session_id, 1, 1, &msg);
+
+        let race_host = Arc::clone(&host_tx);
+        let race = tokio::spawn(async move {
+            race_host
+                .start_punch_and_relay_race(
+                    NatType::PortRestrictedCone,
+                    &[],
+                    None,
+                    1,
+                    Duration::from_millis(250),
+                )
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        sender.send_to(packet.as_ref(), host_addr).await.unwrap();
+
+        // The batch must be persisted before the ACK send parks on the full relay channel.
+        wait_until(|| !host_tx.ready_events.lock().is_empty()).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(
+            !race.is_finished(),
+            "race task must be parked in the pending ACK send"
+        );
+        assert_eq!(
+            relay_rx.len(),
+            1,
+            "ACK send must not have queued a frame yet"
+        );
+
+        race.abort();
+        assert!(race.await.unwrap_err().is_cancelled());
+
+        let event = tokio::time::timeout(Duration::from_secs(1), host_tx.recv_event())
+            .await
+            .expect("persisted reliable control must survive the cancelled race")
+            .expect("recv_event");
+        match event {
+            InboundMediaEvent::Control(ControlMessage::VideoFeedback(
+                VideoFeedback::RequestKeyframe { track_id },
+            )) => assert_eq!(track_id, 7),
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        // A retransmission of the same reliable sequence is acknowledged again but is not
+        // delivered a second time.
+        assert_eq!(relay_rx.try_recv().unwrap(), Bytes::from_static(b"filler"));
+        let retransmit = reliable_control_datagram(&c_cipher, session_id, 2, 1, &msg);
+        let sender_addr = sender.local_addr().unwrap();
+        let replayed = tokio::time::timeout(
+            Duration::from_secs(1),
+            host_tx.handle_raw_datagram(&retransmit, sender_addr),
+        )
+        .await
+        .expect("retransmission ACK must complete once the relay channel has capacity")
+        .unwrap();
+        assert!(replayed.is_none());
+        assert!(
+            host_tx.take_ready_event().is_none(),
+            "retransmission must not deliver the message twice"
+        );
+        let ack_raw = relay_rx.try_recv().expect("retransmission ACK frame");
+        let (ack_hdr, ack_plain) = c_cipher.open_datagram(&ack_raw).unwrap();
+        assert_eq!(ack_hdr.channel, ChannelKind::Control);
+        assert_ne!(ack_hdr.flags & WireHeader::FLAG_CONTROL_ACK, 0);
+        let ack: ControlAckPacket = decode_bincode(&ack_plain).unwrap();
+        assert_eq!(ack.ack_seq, 1);
+    }
+
+    #[tokio::test]
+    async fn reliable_control_cancelled_during_pending_ack_in_recv_event_is_delivered_once() {
+        let client_key = DeviceIdentity::generate();
+        let host_key = DeviceIdentity::generate();
+        let session_id = 0x0A0B_0C10;
+        let host_sock = Arc::new(HybridSessionTransport::bind_any_ipv4(0).unwrap());
+        let host_addr = SocketAddr::new(
+            Ipv4Addr::LOCALHOST.into(),
+            host_sock.local_addr().unwrap().port(),
+        );
+        let c_cipher = Arc::new(
+            SessionCipher::from_ecdh(&client_key, &host_key.public_bytes(), session_id, true)
+                .unwrap(),
+        );
+        let h_cipher = Arc::new(
+            SessionCipher::from_ecdh(&host_key, &client_key.public_bytes(), session_id, false)
+                .unwrap(),
+        );
+        let host_tx = Arc::new(HybridSessionTransport::new(
+            host_sock, session_id, "host", h_cipher, 1,
+        ));
+        let mut relay_rx = install_blocked_tcp_relay(&host_tx);
+
+        let msg = ControlMessage::VideoFeedback(VideoFeedback::RequestKeyframe { track_id: 9 });
+        let packet = reliable_control_datagram(&c_cipher, session_id, 1, 1, &msg);
+
+        let recv_host = Arc::clone(&host_tx);
+        let recv_task = tokio::spawn(async move { recv_host.recv_event().await });
+        let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        sender.send_to(packet.as_ref(), host_addr).await.unwrap();
+
+        // The batch must be persisted before the ACK send parks on the full relay channel.
+        wait_until(|| !host_tx.ready_events.lock().is_empty()).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(
+            !recv_task.is_finished(),
+            "recv_event task must be parked in the pending ACK send"
+        );
+        assert_eq!(
+            relay_rx.len(),
+            1,
+            "ACK send must not have queued a frame yet"
+        );
+
+        recv_task.abort();
+        assert!(recv_task.await.unwrap_err().is_cancelled());
+
+        let event = tokio::time::timeout(Duration::from_secs(1), host_tx.recv_event())
+            .await
+            .expect("persisted reliable control must survive the cancelled recv_event")
+            .expect("recv_event");
+        match event {
+            InboundMediaEvent::Control(ControlMessage::VideoFeedback(
+                VideoFeedback::RequestKeyframe { track_id },
+            )) => assert_eq!(track_id, 9),
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        // A retransmission of the same reliable sequence is re-acknowledged without producing
+        // a second delivery.
+        assert_eq!(relay_rx.try_recv().unwrap(), Bytes::from_static(b"filler"));
+        let retransmit = reliable_control_datagram(&c_cipher, session_id, 2, 1, &msg);
+        sender
+            .send_to(retransmit.as_ref(), host_addr)
+            .await
+            .unwrap();
+        let dup_host = Arc::clone(&host_tx);
+        let dup_task = tokio::spawn(async move { dup_host.recv_event().await });
+        wait_until(|| relay_rx.len() == 1).await;
+        assert!(
+            host_tx.take_ready_event().is_none(),
+            "duplicate retransmission must not be delivered a second time"
+        );
+        assert_eq!(host_tx.rx_reliable.lock().cumulative_ack, 1);
+        dup_task.abort();
+        assert!(dup_task.await.unwrap_err().is_cancelled());
+        let ack_raw = relay_rx.try_recv().expect("retransmission ACK frame");
+        let ack_hdr = WireHeader::decode(&ack_raw).unwrap();
+        assert_ne!(ack_hdr.flags & WireHeader::FLAG_CONTROL_ACK, 0);
     }
 }
