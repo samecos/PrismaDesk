@@ -2524,7 +2524,7 @@ async fn run_peer_session(
         /// Control message sent before any queued video.
         Control(ControlMessage),
         /// Batch of video shards sent as one frame burst.
-        Shards(u64, Vec<EncodedVideoShard>),
+        Shards(u64, Vec<EncodedVideoShard>, Instant),
         /// Drain independent sends from the revoked epoch before delivering the rejection.
         MediaBarrier,
         /// Barrier that acknowledges once every earlier queued control reply was sent.
@@ -2538,38 +2538,72 @@ async fn run_peer_session(
         let transport = Arc::clone(&transport);
         let media = Arc::clone(&media);
         tokio::spawn(async move {
+            let mut pending: Option<(u64, Vec<EncodedVideoShard>, usize, Instant)> = None;
             loop {
                 let item = tokio::select! {
-                    // `biased` checks branches top-down, so control beats retransmits beats video.
+                    // Biased polling checks control first, then retransmits, then video. A pending
+                    // burst returns here after every eight shards and rechecks reliable control.
                     biased;
-                    Some(item) = control_rx.recv() => item,
-                    Some(item) = retransmit_rx.recv() => item,
-                    Some(item) = media_rx.recv() => item,
+                    Some(item) = control_rx.recv() => Some(item),
+                    Some(item) = retransmit_rx.recv(), if pending.is_none() => Some(item),
+                    Some(item) = media_rx.recv(), if pending.is_none() => Some(item),
+                    _ = tokio::task::yield_now(), if pending.is_some() => None,
                     else => break,
                 };
+                let mut control_handled = false;
                 match item {
-                    EgressItem::Control(msg) => {
+                    Some(EgressItem::Control(msg)) => {
+                        control_handled = true;
                         let _ = transport.send_control(&msg).await;
                     }
-                    EgressItem::MediaBarrier => media.wait_for_direct_sends().await,
-                    EgressItem::Shards(epoch, batch) => {
-                        for (sent, shard) in batch.iter().enumerate() {
-                            if media
-                                .send_if_current(epoch, transport.send_video_shard(shard))
-                                .await
-                                .is_none()
-                            {
-                                break;
-                            }
-                            // Yield periodically so a large keyframe burst does not monopolize
-                            // the runtime worker.
-                            if sent % 16 == 15 {
-                                tokio::task::yield_now().await;
+                    Some(EgressItem::MediaBarrier) => {
+                        control_handled = true;
+                        media.wait_for_direct_sends().await;
+                    }
+                    Some(EgressItem::Shards(epoch, batch, queued_at)) => {
+                        pending = Some((epoch, batch, 0, queued_at));
+                    }
+                    Some(EgressItem::Flush(ack)) => {
+                        control_handled = true;
+                        let _ = ack.send(());
+                    }
+                    None => {}
+                }
+                if !control_handled {
+                    let finished = if let Some((epoch, batch, offset, queued_at)) = pending.as_mut()
+                    {
+                        let end = (*offset + 8).min(batch.len());
+                        let is_keyframe = batch
+                            .first()
+                            .is_some_and(|shard| shard.header.is_keyframe());
+                        // Stale predicted frames are useless and their successors are not safely
+                        // decodable. A keyframe remains eligible as the recovery restart point.
+                        let expired =
+                            !is_keyframe && queued_at.elapsed() > Duration::from_millis(100);
+                        let mut valid = !expired;
+                        if valid {
+                            for shard in &batch[*offset..end] {
+                                let Some(result) = media
+                                    .send_if_current(*epoch, transport.send_video_shard(shard))
+                                    .await
+                                else {
+                                    valid = false;
+                                    break;
+                                };
+                                if let Err(err) = result {
+                                    debug!("video shard send failed: {err}");
+                                    valid = false;
+                                    break;
+                                }
                             }
                         }
-                    }
-                    EgressItem::Flush(ack) => {
-                        let _ = ack.send(());
+                        *offset = end;
+                        !valid || *offset >= batch.len()
+                    } else {
+                        false
+                    };
+                    if finished {
+                        pending = None;
                     }
                 }
             }
@@ -2691,12 +2725,67 @@ async fn run_peer_session(
                         continue;
                     }
                 };
-                // Backpressure: wait until the egress task has room for this frame.
-                if media_tx
-                    .send(EgressItem::Shards(epoch, shards))
-                    .await
-                    .is_err()
-                {
+                // Keep the existing one-batch channel, but make each item one encoded frame
+                // (one substream for Dual-NV12) with independent byte and age accounting.
+                let mut frames = BTreeMap::<(u16, u8, u32), Vec<EncodedVideoShard>>::new();
+                for shard in shards {
+                    frames
+                        .entry((
+                            shard.header.track_id,
+                            shard.header.substream_id,
+                            shard.header.frame_id,
+                        ))
+                        .or_default()
+                        .push(shard);
+                }
+                let mut closed = false;
+                for ((track_id, _, _), batch) in frames {
+                    let bytes: usize = batch.iter().map(|shard| shard.payload.len()).sum();
+                    let is_keyframe = batch
+                        .first()
+                        .is_some_and(|shard| shard.header.is_keyframe());
+                    if bytes > 64 * 1024 * 1024 {
+                        debug!(track_id, bytes, "oversized video frame dropped");
+                        let _ =
+                            engine
+                                .lock()
+                                .handle_control_message(ControlMessage::VideoFeedback(
+                                    VideoFeedback::RequestKeyframe { track_id },
+                                ));
+                        continue;
+                    }
+                    let item = EgressItem::Shards(epoch, batch, Instant::now());
+                    if is_keyframe {
+                        // Never discard the recovery point. The one-slot queue still bounds memory;
+                        // egress rechecks reliable control every eight shards while sending it.
+                        if media_tx.send(item).await.is_err() {
+                            closed = true;
+                            break;
+                        }
+                    } else {
+                        match media_tx.try_send(item) {
+                            Ok(()) => {}
+                            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                                // A dropped predicted frame invalidates its successors. Recover at
+                                // the next keyframe instead of queueing an undecodable suffix.
+                                debug!(
+                                    track_id,
+                                    bytes, "video queue full; predicted frame dropped"
+                                );
+                                let _ = engine.lock().handle_control_message(
+                                    ControlMessage::VideoFeedback(VideoFeedback::RequestKeyframe {
+                                        track_id,
+                                    }),
+                                );
+                            }
+                            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                                closed = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if closed {
                     break;
                 }
             }
@@ -2780,15 +2869,21 @@ async fn run_peer_session(
                             }
                         }
                     }
-                    // Never block the control loop on egress backpressure; a dropped batch is
-                    // recovered when the client NACKs the missing shards again.
-                    if !retransmit.is_empty()
-                        && retransmit_tx
-                            .try_send(EgressItem::Shards(epoch, retransmit))
+                    // Never block the control loop on egress backpressure. Bound each queued
+                    // retransmit to one shard; the client NACKs any missing shards again.
+                    let mut dropped_retransmits = 0usize;
+                    for shard in retransmit {
+                        if retransmit_tx
+                            .try_send(EgressItem::Shards(epoch, vec![shard], Instant::now()))
                             .is_err()
-                    {
+                        {
+                            dropped_retransmits += 1;
+                        }
+                    }
+                    if dropped_retransmits > 0 {
                         debug!(
-                            "retransmit queue full; dropping batch (the client will NACK again)"
+                            dropped_retransmits,
+                            "retransmit queue full; client will NACK missing shards again"
                         );
                     }
                     if close_session {

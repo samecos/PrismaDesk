@@ -50,8 +50,18 @@ const AUTH_TIMEOUT: Duration = Duration::from_secs(25);
 const STREAM_CHECK_INTERVAL: Duration = Duration::from_millis(200);
 /// Capacity in shards of the outbound retransmit cache used to answer selective NACKs.
 const RETRANSMIT_CACHE_ENTRIES: usize = 2048;
-/// Consecutive capture / encode failures before the session is given up on.
+/// Consecutive capture / encode failures before one track is quarantined.
 const MAX_MEDIA_FAILURES: u32 = 60;
+/// Bound each host video queue by frame count, payload bytes and local queueing age.
+const HOST_VIDEO_QUEUE_LIMITS: media_flow::QueueLimits = media_flow::QueueLimits {
+    max_frames: 4,
+    max_bytes: 64 * 1024 * 1024,
+    max_age: Duration::from_millis(100),
+};
+/// Audio is loss-tolerant; reliable control remains on its own unbounded FIFO.
+const AUDIO_QUEUE_CAPACITY: usize = 32;
+const CURSOR_QUEUE_CAPACITY: usize = 2;
+const RETRANSMIT_QUEUE_CAPACITY: usize = 64;
 
 /// Process-wide registry of live inbound sessions (`session_id -> preempt flag`).
 ///
@@ -644,12 +654,15 @@ async fn run_inner(
 
     let settings = Arc::clone(&params.settings);
     let (media_tx, media_rx) = std_mpsc::channel::<MediaCmd>();
+    // Control ordering and reliable events (including key releases) are never dropped. Video,
+    // cursor and audio use separate loss-tolerant queues so a slow sender cannot grow memory.
     let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel::<ControlMessage>();
-    let (retx_tx, mut retx_rx) = mpsc::unbounded_channel::<(u64, EncodedVideoShard)>();
-    let (shard_tx, mut shard_rx) = mpsc::unbounded_channel::<(u64, Vec<EncodedVideoShard>)>();
+    let (retx_tx, mut retx_rx) =
+        mpsc::channel::<(u64, EncodedVideoShard)>(RETRANSMIT_QUEUE_CAPACITY);
+    let (shard_tx, shard_rx) = media_flow::async_video_queue(HOST_VIDEO_QUEUE_LIMITS);
     let (cursor_tx, mut cursor_rx) =
-        mpsc::unbounded_channel::<(u64, prismadesk_proto::CursorFastUpdate)>();
-    let (audio_tx, mut audio_rx) = mpsc::unbounded_channel::<(u64, AudioPacket)>();
+        mpsc::channel::<(u64, prismadesk_proto::CursorFastUpdate)>(CURSOR_QUEUE_CAPACITY);
+    let (audio_tx, mut audio_rx) = mpsc::channel::<(u64, AudioPacket)>(AUDIO_QUEUE_CAPACITY);
     let (init_tx, init_rx) = oneshot::channel::<Result<BackendInfo, String>>();
     let media = Arc::new(MediaGate::new());
     let backend_failed = Arc::new(AtomicBool::new(false));
@@ -694,53 +707,89 @@ async fn run_inner(
         tokio::spawn(async move {
             let (mut ctl_open, mut cur_open, mut aud_open, mut retx_open, mut shard_open) =
                 (true, true, true, true, true);
+            let mut pending_shards: Option<(u64, Vec<EncodedVideoShard>, usize)> = None;
             loop {
+                let mut priority_handled = false;
                 tokio::select! { biased;
-                    msg = ctl_rx.recv(), if ctl_open => match msg {
-                        Some(msg) => {
-                            if let Err(err) = transport.send_control(&msg).await {
-                                warn!("control send failed: {err}");
-                            }
-                        }
-                        None => ctl_open = false,
-                    },
-                    cursor = cursor_rx.recv(), if cur_open => match cursor {
-                        Some((epoch, cursor)) => {
-                            let _ = media.send_if_current(epoch, transport.send_cursor(&cursor)).await;
-                        }
-                        None => cur_open = false,
-                    },
-                    audio = audio_rx.recv(), if aud_open => match audio {
-                        Some((epoch, pkt)) => {
-                            let _ = media.send_if_current(epoch, transport.send_audio(&pkt)).await;
-                        }
-                        None => aud_open = false,
-                    },
-                    shard = retx_rx.recv(), if retx_open => match shard {
-                        Some((epoch, shard)) => {
-                            let _ = media.send_if_current(epoch, transport.send_video_shard(&shard)).await;
-                        }
-                        None => retx_open = false,
-                    },
-                    batch = shard_rx.recv(), if shard_open => match batch {
-                        Some((epoch, shards)) => {
-                            for (i, shard) in shards.iter().enumerate() {
-                                let Some(result) = media.send_if_current(epoch, transport.send_video_shard(shard)).await else {
-                                    break;
-                                };
-                                if let Err(err) = result {
-                                    if !matches!(err, NetError::NoActiveTransportPath) {
-                                        warn!("video shard send failed: {err}");
-                                    }
-                                    break;
-                                }
-                                if i % 16 == 15 {
-                                    tokio::task::yield_now().await;
+                    msg = ctl_rx.recv(), if ctl_open => {
+                        priority_handled = true;
+                        match msg {
+                            Some(msg) => {
+                                if let Err(err) = transport.send_control(&msg).await {
+                                    warn!("control send failed: {err}");
                                 }
                             }
+                            None => ctl_open = false,
                         }
+                    },
+                    cursor = cursor_rx.recv(), if cur_open => {
+                        priority_handled = true;
+                        match cursor {
+                            Some((epoch, cursor)) => {
+                                let _ = media.send_if_current(epoch, transport.send_cursor(&cursor)).await;
+                            }
+                            None => cur_open = false,
+                        }
+                    },
+                    audio = audio_rx.recv(), if aud_open => {
+                        priority_handled = true;
+                        match audio {
+                            Some((epoch, pkt)) => {
+                                let _ = media.send_if_current(epoch, transport.send_audio(&pkt)).await;
+                            }
+                            None => aud_open = false,
+                        }
+                    },
+                    shard = retx_rx.recv(), if retx_open => {
+                        priority_handled = true;
+                        match shard {
+                            Some((epoch, shard)) => {
+                                let _ = media.send_if_current(epoch, transport.send_video_shard(&shard)).await;
+                            }
+                            None => retx_open = false,
+                        }
+                    },
+                    batch = shard_rx.recv(), if shard_open && pending_shards.is_none() => match batch {
+                        Some((epoch, shards)) => pending_shards = Some((epoch, shards, 0)),
                         None => shard_open = false,
                     },
+                    // A pending video burst yields here after every small batch. The biased select
+                    // then rechecks reliable control, cursor, audio and retransmits before video.
+                    _ = tokio::task::yield_now(), if pending_shards.is_some() => {},
+                }
+                if !priority_handled {
+                    let finished = if let Some((epoch, shards, offset)) = pending_shards.as_mut() {
+                        let Some((start, end)) =
+                            media_flow::video_burst_range(*offset, shards.len())
+                        else {
+                            pending_shards = None;
+                            continue;
+                        };
+                        let mut valid = true;
+                        for shard in &shards[start..end] {
+                            let Some(result) = media
+                                .send_if_current(*epoch, transport.send_video_shard(shard))
+                                .await
+                            else {
+                                valid = false;
+                                break;
+                            };
+                            if let Err(err) = result {
+                                if !matches!(err, NetError::NoActiveTransportPath) {
+                                    warn!("video shard send failed: {err}");
+                                }
+                                valid = false;
+                                break;
+                            }
+                        }
+                        *offset = end;
+                        !valid || *offset >= shards.len()
+                    } else {
+                        false
+                    };
+                    if finished {
+                        pending_shards = None;
+                    }
                 }
                 if !ctl_open && !cur_open && !aud_open && !retx_open && !shard_open {
                     break;
@@ -940,7 +989,7 @@ async fn handle_event(
     event: InboundMediaEvent,
     media_tx: &std_mpsc::Sender<MediaCmd>,
     ctl_tx: &mpsc::UnboundedSender<ControlMessage>,
-    retx_tx: &mpsc::UnboundedSender<(u64, EncodedVideoShard)>,
+    retx_tx: &mpsc::Sender<(u64, EncodedVideoShard)>,
     now: Instant,
 ) -> Result<(), String> {
     let msg = match event {
@@ -1124,7 +1173,7 @@ async fn handle_event(
                     "selective NACK"
                 );
                 for shard in found {
-                    let _ = retx_tx.send((state.media.current(), shard));
+                    let _ = retx_tx.try_send((state.media.current(), shard));
                 }
             }
             VideoFeedback::SelectiveNackSubstream {
@@ -1140,7 +1189,7 @@ async fn handle_event(
                     &missing_shards,
                 );
                 for shard in found {
-                    let _ = retx_tx.send((state.media.current(), shard));
+                    let _ = retx_tx.try_send((state.media.current(), shard));
                 }
             }
             VideoFeedback::RequestKeyframe { track_id } => {
@@ -1555,6 +1604,7 @@ async fn sync_tracks(
     Ok(())
 }
 
+mod media_flow;
 mod poll_budget;
 
 /// Owns the platform backend on the dedicated media thread and executes [`MediaCmd`]s.
@@ -1569,8 +1619,9 @@ mod poll_budget;
 /// tracks share the per-tick capture wait budget so every stream gets a bounded non-zero wait
 /// without an idle monitor stalling the loop for the whole period.
 ///
-/// After [`MAX_MEDIA_FAILURES`] consecutive capture / encode failures the backend is marked failed,
-/// streaming stops and a rejected `AuthResult` is sent so the peer learns why the stream ended.
+/// Each track has an independent failure budget and capture-time / failure-rate report. A failing
+/// track is quarantined without stopping healthy tracks; only when every active track has failed is
+/// streaming stopped and a rejected `AuthResult` sent so the peer learns why the stream ended.
 /// The loop exits on `Shutdown` or when the command channel disconnects.
 #[allow(clippy::too_many_arguments)]
 fn media_loop(
@@ -1578,9 +1629,9 @@ fn media_loop(
     factory: BackendFactory,
     settings: Arc<HostSettings>,
     rx: std_mpsc::Receiver<MediaCmd>,
-    shard_tx: mpsc::UnboundedSender<(u64, Vec<EncodedVideoShard>)>,
-    cursor_tx: mpsc::UnboundedSender<(u64, prismadesk_proto::CursorFastUpdate)>,
-    audio_tx: mpsc::UnboundedSender<(u64, AudioPacket)>,
+    shard_tx: media_flow::AsyncVideoSender<(u64, Vec<EncodedVideoShard>)>,
+    cursor_tx: mpsc::Sender<(u64, prismadesk_proto::CursorFastUpdate)>,
+    audio_tx: mpsc::Sender<(u64, AudioPacket)>,
     ctl_tx: mpsc::UnboundedSender<ControlMessage>,
     media: Arc<MediaGate>,
     backend_failed: Arc<AtomicBool>,
@@ -1610,7 +1661,7 @@ fn media_loop(
     let mut tracks: Vec<(u16, u32)> = Vec::new();
     let mut period = Duration::from_micros(1_000_000 / 160);
     let mut next_tick = Instant::now();
-    let mut failures = 0u32;
+    let mut track_health = media_flow::TrackHealthBook::new(MAX_MEDIA_FAILURES);
     let mut privacy_watch = None;
     let mut next_privacy_poll = Instant::now();
 
@@ -1652,6 +1703,7 @@ fn media_loop(
                 epoch = next_epoch;
                 streaming = on && epoch == media.current();
                 tracks = next;
+                track_health.reset();
                 period = Duration::from_micros((1_000_000 / u64::from(fps.clamp(15, 360))).max(1));
                 next_tick = Instant::now();
                 if streaming {
@@ -1738,16 +1790,18 @@ fn media_loop(
             let capture_pts_us = session_epoch.elapsed().as_micros() as u64;
             let timeout_ms = poll_budget::track_capture_timeout_ms(tracks.len(), period);
 
+            let mut quarantined = Vec::new();
             for &(track_id, display_id) in &tracks {
                 // Every track gets a non-zero share of the per-tick wait budget so empty polls
                 // never consume a pending keyframe request before a frame is captured, and two
                 // streams can deliver their recovery frames in the same tick without an idle
                 // monitor stalling the loop for the whole period.
+                let capture_started = Instant::now();
                 match backend.capture_and_encode(display_id, timeout_ms) {
                     Ok(frames) => {
-                        failures = 0;
+                        track_health.record_success(track_id, capture_started.elapsed());
                         if let Some(cursor) = backend.take_cursor(display_id) {
-                            let _ = cursor_tx.send((epoch, cursor));
+                            let _ = cursor_tx.try_send((epoch, cursor));
                         }
                         for frame in frames {
                             match packetizer.packetize_frame_with_pts(
@@ -1763,7 +1817,28 @@ fn media_loop(
                             ) {
                                 Ok(shards) => {
                                     if media.record(epoch, &shards) {
-                                        let _ = shard_tx.send((epoch, shards));
+                                        let bytes =
+                                            shards.iter().map(|shard| shard.payload.len()).sum();
+                                        let is_keyframe = shards
+                                            .first()
+                                            .is_some_and(|shard| shard.header.is_keyframe());
+                                        if !shard_tx.push(
+                                            (epoch, shards),
+                                            bytes,
+                                            is_keyframe,
+                                            Instant::now(),
+                                        ) {
+                                            let stats = shard_tx.stats();
+                                            debug!(
+                                                track_id,
+                                                display_id,
+                                                queued_frames = stats.high_water_frames,
+                                                queued_bytes = stats.high_water_bytes,
+                                                dropped_frames = stats.dropped_frames,
+                                                "video queue rejected a frame; requesting keyframe"
+                                            );
+                                            backend.force_keyframe(display_id);
+                                        }
                                     }
                                 }
                                 Err(err) => warn!(track_id, "FEC packetization failed: {err}"),
@@ -1771,22 +1846,47 @@ fn media_loop(
                         }
                     }
                     Err(err) => {
-                        failures += 1;
+                        let health =
+                            track_health.record_failure(track_id, capture_started.elapsed());
+                        let failures = health.consecutive_failures;
                         if failures == 1 || failures % 10 == 0 {
-                            warn!(display_id, failures, "capture/encode failed: {err}");
+                            warn!(
+                                track_id,
+                                display_id,
+                                failures,
+                                failure_rate = health.failure_rate,
+                                capture_ms =
+                                    health.last_capture.map_or(0, |elapsed| elapsed.as_millis()),
+                                "capture/encode failed: {err}"
+                            );
                         }
-                        if failures >= MAX_MEDIA_FAILURES {
-                            streaming = false;
-                            backend_failed.store(true, Ordering::Relaxed);
-                            let _ = ctl_tx.send(ControlMessage::AuthResult {
-                                accepted: false,
-                                reason: format!("host capture/encode failed: {err}"),
-                                host_gpu_name: String::new(),
-                                topology: None,
-                            });
+                        if health.quarantined {
+                            quarantined.push((track_id, display_id, err));
                         }
                     }
                 }
+            }
+            let mut terminal_error = None;
+            for (track_id, display_id, err) in quarantined {
+                warn!(
+                    track_id,
+                    display_id, "video track quarantined after independent failure budget"
+                );
+                tracks.retain(|(candidate, _)| *candidate != track_id);
+                terminal_error = Some(err);
+            }
+            if terminal_error.is_some() && tracks.is_empty() {
+                streaming = false;
+                backend_failed.store(true, Ordering::Relaxed);
+                let _ = ctl_tx.send(ControlMessage::AuthResult {
+                    accepted: false,
+                    reason: format!(
+                        "host capture/encode failed: {}",
+                        terminal_error.unwrap_or_default()
+                    ),
+                    host_gpu_name: String::new(),
+                    topology: None,
+                });
             }
 
             // Drain up to 16 queued 5ms host audio packets and lock their PTS to the shared monotonic clock.
@@ -1796,7 +1896,7 @@ fn media_loop(
                 };
                 let session_pts_us = session_epoch.elapsed().as_micros() as u64;
                 pkt.capture_pts_us = audio_pts.stamp(pkt.capture_pts_us, session_pts_us);
-                let _ = audio_tx.send((epoch, pkt));
+                let _ = audio_tx.try_send((epoch, pkt));
             }
 
             // Poll local host clipboard changes (echo-suppressed) and emit offer + payload.
@@ -2237,7 +2337,7 @@ mod tests {
         let mut state = test_state(&info, attacker_source, Arc::clone(&throttle));
         let (media_tx, _media_rx) = std_mpsc::channel::<MediaCmd>();
         let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel();
-        let (retx_tx, _retx_rx) = mpsc::unbounded_channel();
+        let (retx_tx, _retx_rx) = mpsc::channel(RETRANSMIT_QUEUE_CAPACITY);
 
         // Wrong password: rejected AuthResult is queued and the handler returns Err so the
         // session loop tears the connection down instead of allowing more guesses.
@@ -2302,7 +2402,7 @@ mod tests {
         let mut victim_state = test_state(&victim_info, victim_source, Arc::clone(&throttle));
         let (victim_media_tx, _victim_media_rx) = std_mpsc::channel::<MediaCmd>();
         let (victim_ctl_tx, mut victim_ctl_rx) = mpsc::unbounded_channel();
-        let (victim_retx_tx, _victim_retx_rx) = mpsc::unbounded_channel();
+        let (victim_retx_tx, _victim_retx_rx) = mpsc::channel(RETRANSMIT_QUEUE_CAPACITY);
         let victim_result = handle_event(
             &victim_params,
             &victim_params.settings,
@@ -2372,7 +2472,7 @@ mod tests {
         let mut state = test_state(&info, direct_ip(99), Arc::clone(&throttle));
         let (media_tx, _media_rx) = std_mpsc::channel::<MediaCmd>();
         let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel();
-        let (retx_tx, _retx_rx) = mpsc::unbounded_channel();
+        let (retx_tx, _retx_rx) = mpsc::channel(RETRANSMIT_QUEUE_CAPACITY);
         let correct = direct_lan_psk("Secret99", session_id);
 
         let blocked = handle_event(
@@ -2694,7 +2794,7 @@ mod tests {
         let mut state = test_state(&info, direct_ip(30), throttle);
         let (media_tx, media_log, media_thread) = spawn_fake_media_thread();
         let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel();
-        let (retx_tx, _retx_rx) = mpsc::unbounded_channel();
+        let (retx_tx, _retx_rx) = mpsc::channel(RETRANSMIT_QUEUE_CAPACITY);
         let result = handle_event(
             &params,
             &params.settings,
@@ -2766,7 +2866,7 @@ mod tests {
         let epoch = media.current();
         let (media_tx, media_rx) = std_mpsc::channel();
         let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel();
-        let (retx_tx, _) = mpsc::unbounded_channel();
+        let (retx_tx, _) = mpsc::channel(RETRANSMIT_QUEUE_CAPACITY);
         let event = f05_fixed_authenticate_event("peer", params.session_id, f05_seamless_mode());
         {
             let rejection = handle_event(
@@ -2827,7 +2927,7 @@ mod tests {
         let mut state = test_state(&info, direct_ip(31), throttle);
         let (media_tx, media_log, media_thread) = spawn_fake_media_thread();
         let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel();
-        let (retx_tx, mut retx_rx) = mpsc::unbounded_channel();
+        let (retx_tx, mut retx_rx) = mpsc::channel(RETRANSMIT_QUEUE_CAPACITY);
         let now = Instant::now();
 
         // Establish a full-desktop session with one active track and streaming enabled.

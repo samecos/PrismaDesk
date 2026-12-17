@@ -39,6 +39,8 @@ use prismadesk_proto::{
 };
 
 pub(crate) mod connection_recovery;
+#[path = "host/session/media_flow.rs"]
+mod media_flow;
 pub(crate) mod track_metrics;
 
 use crate::config::AppConfig;
@@ -116,6 +118,13 @@ pub const AUDIO_QUEUE_CAPACITY: usize = 256;
 ///
 /// The oldest payload is discarded once the inbox is full.
 const CLIPBOARD_QUEUE_CAPACITY: usize = 64;
+/// Per-track encoded video bounds; reliable input and control never pass through this queue.
+const VIEWER_VIDEO_QUEUE_LIMITS: media_flow::QueueLimits = media_flow::QueueLimits {
+    max_frames: 4,
+    max_bytes: 64 * 1024 * 1024,
+    max_age: Duration::from_millis(100),
+};
+const QUEUE_RECOVERY_COOLDOWN: Duration = Duration::from_secs(1);
 
 /// One encoded frame (including optional Dual-NV12 chroma substream) delivered to a per-track decoder.
 #[derive(Debug, Clone)]
@@ -168,26 +177,83 @@ pub struct TrackMetadata {
     pub aux_chroma_frames: u64,
 }
 
+/// Non-blocking encoded-frame sender owned by one track.
+pub struct TrackFrameSender {
+    inner: TrackFrameSenderInner,
+}
+
+enum TrackFrameSenderInner {
+    Bounded(media_flow::SyncVideoSender<EncodedChunk>),
+    #[cfg(test)]
+    Unbounded(std_mpsc::Sender<EncodedChunk>),
+}
+
+impl TrackFrameSender {
+    fn push(&self, chunk: EncodedChunk, now: Instant) -> bool {
+        match &self.inner {
+            TrackFrameSenderInner::Bounded(tx) => {
+                let bytes = chunk.bitstream.len()
+                    + chunk.aux_chroma_bitstream.as_ref().map_or(0, Bytes::len);
+                let is_keyframe = chunk.is_keyframe;
+                tx.push(chunk, bytes, is_keyframe, now)
+            }
+            #[cfg(test)]
+            TrackFrameSenderInner::Unbounded(tx) => tx.send(chunk).is_ok(),
+        }
+    }
+
+    #[cfg(test)]
+    fn unbounded(tx: std_mpsc::Sender<EncodedChunk>) -> Self {
+        Self {
+            inner: TrackFrameSenderInner::Unbounded(tx),
+        }
+    }
+}
+
+/// Hands frames to the decoder by rendezvous, retaining unsent frames in the bounded policy queue.
+fn bounded_decoder_queue() -> (TrackFrameSender, std_mpsc::Receiver<EncodedChunk>) {
+    let (tx, consumer) = media_flow::sync_video_queue(VIEWER_VIDEO_QUEUE_LIMITS);
+    let (decode_tx, decode_rx) = std_mpsc::sync_channel::<EncodedChunk>(0);
+    std::thread::Builder::new()
+        .name("prisma-video-queue".into())
+        .spawn(move || {
+            loop {
+                if let Some((id, chunk)) = consumer.front(Instant::now()) {
+                    match decode_tx.try_send(chunk) {
+                        Ok(()) => {
+                            consumer.acknowledge(id, Instant::now());
+                        }
+                        Err(std_mpsc::TrySendError::Full(_)) => {
+                            consumer.wait_for_work(Duration::from_millis(2));
+                        }
+                        Err(std_mpsc::TrySendError::Disconnected(_)) => break,
+                    }
+                } else if !consumer.wait_for_work(Duration::from_millis(2)) {
+                    break;
+                }
+            }
+        })
+        .expect("spawn bounded video queue pump");
+    (
+        TrackFrameSender {
+            inner: TrackFrameSenderInner::Bounded(tx),
+        },
+        decode_rx,
+    )
+}
+
 /// Spawns a per-track consumer returning `(Sender<EncodedChunk>, Arc<FrameSlot>, Option<Decoder>)`.
 ///
 /// The sender receives every chunk routed to the track, the frame slot holds the decoded output
 /// for the UI, and the optional `Decoder` handle is stored by the sink for the lifetime of the
 /// track.
-pub type TrackDecoderSpawner = Arc<
-    dyn Fn(
-            u16,
-        ) -> (
-            std_mpsc::Sender<EncodedChunk>,
-            Arc<FrameSlot>,
-            Option<Decoder>,
-        ) + Send
-        + Sync,
->;
+pub type TrackDecoderSpawner =
+    Arc<dyn Fn(u16) -> (TrackFrameSender, Arc<FrameSlot>, Option<Decoder>) + Send + Sync>;
 
 /// Per-track routing state owned by [`MultiTrackSink`].
 struct TrackSink {
     /// Channel to the track's decoder or test worker.
-    tx: std_mpsc::Sender<EncodedChunk>,
+    tx: TrackFrameSender,
     /// Latest decoded frame slot shared with the UI renderer.
     slot: Arc<FrameSlot>,
     /// Decoder handle kept alive while the track exists; `None` with custom test spawners.
@@ -198,6 +264,8 @@ struct TrackSink {
     recent_arrivals: VecDeque<Instant>,
     /// Independent receive, decode, upload and paint-submit accounting.
     metrics: track_metrics::TrackMetrics,
+    /// Last local queue-overflow recovery request, rate-limited independently per track.
+    last_queue_recovery: Option<Instant>,
 }
 
 /// Concurrent multi-track video sink: automatically spawns and feeds a dedicated `Decoder` +
@@ -223,7 +291,7 @@ impl MultiTrackSink {
         let keyframe_cb: Arc<Mutex<Option<KeyframeCallback>>> = Arc::new(Mutex::new(None));
         let kf_shared = Arc::clone(&keyframe_cb);
         let spawner: TrackDecoderSpawner = Arc::new(move |_track_id| {
-            let (tx, rx) = std_mpsc::channel::<EncodedChunk>();
+            let (tx, rx) = bounded_decoder_queue();
             let repaint_box: Option<Box<dyn Fn() + Send + Sync>> = repaint.as_ref().map(|cb| {
                 let cb = Arc::clone(cb);
                 Box::new(move || cb()) as Box<dyn Fn() + Send + Sync>
@@ -304,9 +372,7 @@ impl MultiTrackSink {
             .aux_chroma_bitstream
             .as_ref()
             .is_some_and(|b| !b.is_empty());
-        let _is_sync = chunk.is_keyframe || chunk.is_intra_refresh;
-
-        let tx = {
+        let request_keyframe = {
             // Hold the tombstone lock before the map lock (the same order as remove_track) so a
             // late frame cannot recreate a decoder while its removal is being committed.
             let removed = self.removed_tracks.lock();
@@ -334,6 +400,7 @@ impl MultiTrackSink {
                     },
                     recent_arrivals: VecDeque::with_capacity(256),
                     metrics: track_metrics::TrackMetrics::default(),
+                    last_queue_recovery: None,
                 }
             });
 
@@ -361,10 +428,19 @@ impl MultiTrackSink {
                     .record_pts_hint(track_id, frame_id, capture_pts_us);
             }
 
-            sink.tx.clone()
+            let accepted = sink.tx.push(chunk, now);
+            let request = !accepted
+                && sink.last_queue_recovery.is_none_or(|last| {
+                    now.saturating_duration_since(last) >= QUEUE_RECOVERY_COOLDOWN
+                });
+            if request {
+                sink.last_queue_recovery = Some(now);
+            }
+            request
         };
-
-        let _ = tx.send(chunk);
+        if request_keyframe && let Some(cb) = self.keyframe_cb.lock().clone() {
+            cb(track_id, frame_id);
+        }
     }
 
     /// Ordered list of all active `track_id`s that have received frames.
@@ -1320,7 +1396,7 @@ mod tests {
     fn removed_decoder_track_rejects_late_frames_until_reconfigured() {
         let sink = MultiTrackSink::with_spawner(Arc::new(|_track_id| {
             let (tx, _rx) = std_mpsc::channel::<EncodedChunk>();
-            (tx, FrameSlot::new(None), None)
+            (TrackFrameSender::unbounded(tx), FrameSlot::new(None), None)
         }));
         let chunk = EncodedChunk {
             track_id: 7,
@@ -1348,6 +1424,43 @@ mod tests {
         sink.allow_track(7);
         sink.push_chunk(chunk, 102);
         assert_eq!(sink.track_ids(), vec![7]);
+    }
+
+    #[test]
+    fn s04_bounded_decoder_queue_waits_for_consumer_and_jumps_to_keyframe() {
+        let (tx, rx) = bounded_decoder_queue();
+        let chunk = |frame_id: u32, is_keyframe: bool| EncodedChunk {
+            track_id: 1,
+            frame_id,
+            bitstream: Bytes::from_static(&[1, 2, 3, 4]),
+            aux_chroma_bitstream: None,
+            width: 640,
+            height: 480,
+            is_keyframe,
+            is_intra_refresh: false,
+            codec: VideoCodec::Hevc,
+            chroma: ChromaFormat::Yuv420,
+        };
+        assert!(tx.push(chunk(1, true), Instant::now()));
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(1))
+                .expect("rendezvous delivery")
+                .frame_id,
+            1
+        );
+        // No receiver is waiting now, so the pump cannot drain the bounded queue. Four predicted
+        // frames fit; the fifth would break the configured frame budget and invalidate successors.
+        for frame_id in 2..=5 {
+            assert!(tx.push(chunk(frame_id, false), Instant::now()));
+        }
+        assert!(!tx.push(chunk(6, false), Instant::now()));
+        assert!(tx.push(chunk(7, true), Instant::now()));
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(1))
+                .expect("keyframe jumps stale backlog")
+                .frame_id,
+            7
+        );
     }
 
     #[test]
@@ -1397,7 +1510,7 @@ mod tests {
                     ));
                 }
             });
-            (tx, slot, None)
+            (TrackFrameSender::unbounded(tx), slot, None)
         }));
 
         let events = Arc::new(Mutex::new(Vec::new()));
