@@ -1,7 +1,7 @@
 #Requires -RunAsAdministrator
 <#
 .SYNOPSIS
-    PrismaDesk Windows 宿主机部署、显卡能力检测、网卡远程唤醒 (WoL) 配置与系统服务安装脚本
+    PrismaDesk Windows 宿主机部署、显卡能力检测、网卡远程唤醒 (WoL) 配置与可选开机计划任务注册脚本
     针对 NVIDIA RTX 50 系列 (如 RTX 5070 Ti Blackwell) / RTX 20-40 / Intel / AMD 自动调优
 
 .DESCRIPTION
@@ -10,7 +10,7 @@
       2. -EnableWol 时为已连接的物理有线网卡开启 Magic Packet 唤醒，并关闭 Windows 快速启动
          （HiberbootEnabled），否则 S5 混合关机后网卡不再保持待机供电。
       3. 重建名为 "PrismaDesk Host UDP/P2P" 的入站 UDP 21120-21130 防火墙规则。
-      4. -RegisterService 时按需构建 prismadesk-host.exe，并注册、启动 PrismaDeskHost 服务。
+      4. -RegisterService 时按需构建 prismadesk-host.exe，并注册、启动 PrismaDeskHost 开机计划任务。
 
 .PARAMETER SignalingServer
     信令服务器地址 (host:port)，默认 127.0.0.1:21116。
@@ -31,10 +31,10 @@
     编码质量档位：lossless（硬件真无损）、444（YUV 4:4:4）、adaptive（带宽自适应）。
 
 .PARAMETER EnableWol
-    是否配置网卡 WoL、快速启动与防火墙。默认 $true，脚本会修改系统电源与网络设置。
+    是否配置网卡 WoL 与快速启动。默认 $true；无论此参数取值，脚本都会删除并重建入站防火墙规则。
 
 .PARAMETER RegisterService
-    是否注册并启动 PrismaDeskHost 系统服务。默认 $false。
+    是否注册并启动 PrismaDeskHost 开机计划任务。默认 $false。
 
 .EXAMPLE
     .\install-windows-host.ps1 -SignalingServer "your-vps.example.com:21116" -DeviceId "win-rtx5070ti" -EnableWol

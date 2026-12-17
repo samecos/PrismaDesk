@@ -174,7 +174,8 @@ cargo build --locked --release -p prismadesk-host
 **脚本会改动系统设置，执行前逐项确认**：
 
 - GPU 检测只读（枚举显卡并检查 `System32\nvEncodeAPI64.dll` 是否存在，不安装驱动）。
-- `-EnableWol` **默认就是 `$true`**：会对已连接的物理有线网卡启用 Wake-on-Magic-Packet，写注册表 `HiberbootEnabled=0`（关闭快速启动），并删除/重建入站防火墙规则 `PrismaDesk Host UDP/P2P`（UDP `21120-21130`，Private/Domain/Public）。不需要这些改动时显式传 `-EnableWol:$false`。
+- `-EnableWol` **默认就是 `$true`**：会对已连接的物理有线网卡启用 Wake-on-Magic-Packet，写注册表 `HiberbootEnabled=0`（关闭快速启动）。不需要这些 WoL/电源改动时显式传 `-EnableWol:$false`。
+- **防火墙改动不受 `-EnableWol` 控制**：无论是否传 `-EnableWol:$false`，脚本都会删除/重建入站防火墙规则 `PrismaDesk Host UDP/P2P`（UDP `21120-21130`，Private/Domain/Public）。
 - `-RegisterService` 默认为 `$false`；开启后按需构建 `prismadesk-host.exe`，创建受 ACL 保护的 `%ProgramData%\PrismaDesk\host.json`（仅 SYSTEM/Administrators 可读，集群密钥只写在这里），清理旧版错误注册的 SCM 服务 `PrismaDeskHost` 与同名旧计划任务，然后注册并启动开机计划任务 `PrismaDeskHost`。
 - **注意区别**：`prismadesk-host.exe` 是控制台程序，不是 Windows SCM 服务；脚本创建的是**计划任务**，参数使用 `--config-json`、`--server`、`--stun-primary`、`--stun-secondary`、`--device-id`、`--device-name`、`--quality`、`--service-mode`（**没有 `--signaling`**）。
 
