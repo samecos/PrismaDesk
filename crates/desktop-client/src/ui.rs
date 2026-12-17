@@ -1981,6 +1981,13 @@ impl DesktopApp {
                     );
                 }
                 Err(err) => {
+                    let active = viewer.satellites.active_display_ids();
+                    if active.is_empty() {
+                        viewer.satellites_open = false;
+                        viewer.satellite_track_displays.clear();
+                    } else {
+                        viewer.satellites_open = true;
+                    }
                     self.notify(format!("开启原生 D3D11 多屏窗口失败：{err}"), true);
                 }
             }
@@ -2300,8 +2307,22 @@ impl DesktopApp {
         for (idx, stamped) in drain_satellite_events(sources) {
             let session_id = self.sessions[idx].session_id;
             match stamped.event {
-                SatelliteInputEvent::Input { surface_id, event } => {
-                    let route = if satellite_input_ready(&self.sessions[idx], surface_id) {
+                SatelliteInputEvent::Input {
+                    surface_id,
+                    generation,
+                    event,
+                } => {
+                    let Ok(display_id) = u32::try_from(surface_id) else {
+                        continue;
+                    };
+                    let current = self.sessions[idx]
+                        .satellites
+                        .window_generation(display_id);
+                    if current != Some(generation) {
+                        continue;
+                    }
+                    let route = if satellite_input_ready(&self.sessions[idx], display_id, generation)
+                    {
                         self.input_targets.resolve_satellite_input(
                             session_id,
                             surface_id,
@@ -2317,9 +2338,25 @@ impl DesktopApp {
                 }
                 SatelliteInputEvent::FocusChanged {
                     display_id,
+                    generation,
                     focused,
-                } => self.apply_satellite_focus_change(session_id, display_id, focused),
-                SatelliteInputEvent::WindowClosed { display_id } => {
+                } => {
+                    if self.sessions[idx].satellites.window_generation(display_id)
+                        != Some(generation)
+                    {
+                        continue;
+                    }
+                    self.apply_satellite_focus_change(session_id, display_id, focused);
+                }
+                SatelliteInputEvent::WindowClosed {
+                    display_id,
+                    generation,
+                } => {
+                    if self.sessions[idx].satellites.window_generation(display_id)
+                        != Some(generation)
+                    {
+                        continue;
+                    }
                     self.apply_satellite_focus_change(session_id, display_id, false);
                     let viewer = &mut self.sessions[idx];
                     viewer.satellites.close_window(display_id);
@@ -2686,6 +2723,7 @@ impl DesktopApp {
                     let active_displays = viewer.satellites.active_display_ids();
                     if active_displays.is_empty() {
                         viewer.satellites_open = false;
+                        viewer.satellite_track_displays.clear();
                     }
                     satellite_window_updates.push((viewer.session_id, active_displays));
                     if let Some(err) = sync_error {
@@ -5533,22 +5571,33 @@ fn satellite_track_set_changed(viewer: &Viewer) -> bool {
     )
 }
 
-/// Checks the current subscription, generation arrival and presented frame for satellite input.
+/// Checks the current subscription, generation arrival, window generation and presented frame
+/// for satellite input.
 ///
 /// `arrived` contains displays whose current target and decoder generation completed a texture
-/// upload. `telemetry` must report a successfully presented frame whose capture PTS matches the
-/// current track slot, so stale frames from earlier subscriptions or decoder generations stay
+/// upload. `telemetry` must belong to the same window `window_generation` as the input event and
+/// report a successfully presented frame whose capture PTS matches the current track slot, so
+/// stale frames or events from earlier windows, subscriptions or decoder generations stay
 /// blocked.
+#[allow(clippy::too_many_arguments)]
 fn satellite_input_ready_from(
     subscribed_tracks: &[(u16, u32)],
     arrived: &[u32],
     mut current_track_pts_us: impl FnMut(u16) -> Option<u64>,
     telemetry: Option<SwapChainTelemetry>,
     surface_id: u64,
+    window_generation: Option<u64>,
+    event_generation: u64,
 ) -> bool {
     let Ok(display_id) = u32::try_from(surface_id) else {
         return false;
     };
+    let Some(current_generation) = window_generation else {
+        return false;
+    };
+    if event_generation != current_generation {
+        return false;
+    }
     let Some(&(track_id, _)) = subscribed_tracks
         .iter()
         .find(|(_, target_id)| *target_id == display_id)
@@ -5561,7 +5610,10 @@ fn satellite_input_ready_from(
     let Some(telemetry) = telemetry else {
         return false;
     };
-    if telemetry.display_id != display_id || telemetry.frames_presented == 0 {
+    if telemetry.display_id != display_id
+        || telemetry.generation != current_generation
+        || telemetry.frames_presented == 0
+    {
         return false;
     }
     let Some(pts_us) = current_track_pts_us(track_id) else {
@@ -5570,11 +5622,10 @@ fn satellite_input_ready_from(
     pts_us > 0 && telemetry.last_capture_pts_us == pts_us
 }
 
-/// Returns whether a satellite input event may reach the host for `surface_id`.
-fn satellite_input_ready(viewer: &Viewer, surface_id: u64) -> bool {
-    let Ok(display_id) = u32::try_from(surface_id) else {
-        return false;
-    };
+/// Returns whether a satellite input event from `display_id`'s window `generation` may reach
+/// the host.
+fn satellite_input_ready(viewer: &Viewer, display_id: u32, generation: u64) -> bool {
+    let surface_id = u64::from(display_id);
     let subscribed = subscribed_track_displays(viewer);
     let arrived = arrived_display_ids(viewer);
     let snapshots = viewer.remote.tracks.track_snapshots();
@@ -5589,6 +5640,8 @@ fn satellite_input_ready(viewer: &Viewer, surface_id: u64) -> bool {
         },
         viewer.satellites.telemetry(display_id),
         surface_id,
+        viewer.satellites.window_generation(display_id),
+        generation,
     )
 }
 
@@ -5604,6 +5657,7 @@ fn sync_satellite_windows_with(
     mapping_report: Option<&DisplayMappingReport>,
     track_displays: &[(u16, u32)],
     mut set_sink: impl FnMut(u16, Option<RgbaFrameSink>),
+    mut request_keyframe: impl FnMut(u16),
 ) -> Result<(), String> {
     let displays = satellite_displays_for_tracks(displays, track_displays);
     let replaced = backend.displays_to_replace_or_remove(&displays, mapping_report);
@@ -5613,6 +5667,13 @@ fn sync_satellite_windows_with(
         }
     }
     let result = backend.sync_topology(&displays, mapping_report, track_displays);
+    // Replaced windows start with an empty mailbox; ask the host for a fresh keyframe so they
+    // show the current desktop without waiting for the next natural frame.
+    for &(track_id, display_id) in track_displays {
+        if replaced.contains(&display_id) {
+            request_keyframe(track_id);
+        }
+    }
     for &(track_id, display_id) in track_displays {
         set_sink(track_id, backend.make_frame_sink(display_id));
     }
@@ -5648,6 +5709,9 @@ fn sync_satellite_windows(viewer: &mut Viewer) -> Result<usize, String> {
             if let Some((_, _, slot)) = snapshots.iter().find(|(tid, _, _)| *tid == track_id) {
                 slot.set_rgba_sink(sink);
             }
+        },
+        |track_id| {
+            let _ = viewer.remote.session.request_keyframe(track_id);
         },
     );
     result.map(|()| subscribed_count)
@@ -6717,6 +6781,7 @@ mod tests {
             None,
             &track_displays,
             |track_id, sink| calls.push((track_id, sink.is_some())),
+            |_track_id| {},
         );
         assert_eq!(result, Err("display 30 failed to open".into()));
         assert_eq!(
@@ -6740,6 +6805,7 @@ mod tests {
             None,
             &track_displays,
             |track_id, sink| success_calls.push((track_id, sink.is_some())),
+            |_track_id| {},
         );
         assert_eq!(result, Ok(()));
         assert_eq!(
@@ -6755,6 +6821,77 @@ mod tests {
         );
     }
 
+    #[test]
+    fn satellite_sync_requests_keyframe_for_replaced_displays_only() {
+        struct FakeBackend {
+            replaced: Vec<u32>,
+            open: Vec<u32>,
+        }
+        impl SatelliteSyncBackend for FakeBackend {
+            fn displays_to_replace_or_remove(
+                &self,
+                _displays: &[DisplayDescriptor],
+                _mapping_report: Option<&DisplayMappingReport>,
+            ) -> Vec<u32> {
+                self.replaced.clone()
+            }
+            fn sync_topology(
+                &mut self,
+                _displays: &[DisplayDescriptor],
+                _mapping_report: Option<&DisplayMappingReport>,
+                _track_displays: &[(u16, u32)],
+            ) -> Result<(), String> {
+                Ok(())
+            }
+            fn make_frame_sink(&self, display_id: u32) -> Option<crate::decode::RgbaFrameSink> {
+                self.open.contains(&display_id).then(|| {
+                    Arc::new(|_view: crate::decode::RgbaFrameView<'_>| {})
+                        as crate::decode::RgbaFrameSink
+                })
+            }
+        }
+        let display = |display_id: u32| DisplayDescriptor {
+            display_id,
+            name: format!("DISPLAY{display_id}"),
+            gpu_adapter_name: "test".into(),
+            is_primary: display_id == 10,
+            is_virtual_idd: false,
+            is_seamless_sandbox: false,
+            desktop_x: 0,
+            desktop_y: 0,
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60,
+            dpi_scale_percent: 100,
+            hdr_enabled: false,
+        };
+        let displays = vec![display(10), display(20)];
+        let track_displays = [(1u16, 10u32), (2, 20), (3, 30)];
+        let mut backend = FakeBackend {
+            replaced: vec![10, 30],
+            open: vec![10, 20],
+        };
+        let mut keyframes = Vec::new();
+        let mut sinks = Vec::new();
+        let result = sync_satellite_windows_with(
+            &mut backend,
+            &displays,
+            None,
+            &track_displays,
+            |track_id, sink| sinks.push((track_id, sink.is_some())),
+            |track_id| keyframes.push(track_id),
+        );
+        assert_eq!(result, Ok(()));
+        assert_eq!(
+            keyframes,
+            vec![1, 3],
+            "only tracks whose display window was replaced or removed need a fresh keyframe"
+        );
+        assert_eq!(
+            sinks,
+            vec![(1, false), (3, false), (1, true), (2, true), (3, false)]
+        );
+    }
     #[test]
     fn subscribed_track_displays_require_active_configuration_and_decoder_generation() {
         let tracks = subscribed_track_displays_from(
@@ -6854,6 +6991,7 @@ mod tests {
             None,
             &track_displays,
             |track_id, sink| called.push((track_id, sink.is_some())),
+            |_track_id| {},
         );
         assert_eq!(result, Ok(()));
         assert_eq!(
@@ -6870,10 +7008,14 @@ mod tests {
         );
 
         let mut closed_calls = Vec::new();
-        let result =
-            sync_satellite_windows_with(&mut backend, &displays, None, &[], |track_id, sink| {
-                closed_calls.push((track_id, sink.is_some()))
-            });
+        let result = sync_satellite_windows_with(
+            &mut backend,
+            &displays,
+            None,
+            &[],
+            |track_id, sink| closed_calls.push((track_id, sink.is_some())),
+            |_track_id| {},
+        );
         assert_eq!(result, Ok(()));
         assert!(backend.synced_displays.is_empty());
         assert!(backend.open_windows.is_empty());
@@ -6903,6 +7045,7 @@ mod tests {
         let telemetry =
             |display_id: u32, frames_presented: u64, last_capture_pts_us: u64| SwapChainTelemetry {
                 display_id,
+                generation: 3,
                 frames_presented,
                 last_capture_pts_us,
                 ..Default::default()
@@ -6919,7 +7062,9 @@ mod tests {
             &arrived,
             current_pts,
             Some(telemetry(10, 3, 500)),
-            10
+            10,
+            Some(3),
+            3
         ));
         assert!(
             !satellite_input_ready_from(
@@ -6927,7 +7072,9 @@ mod tests {
                 &arrived,
                 current_pts,
                 Some(telemetry(30, 3, 500)),
-                30
+                30,
+                Some(3),
+                3
             ),
             "an unsubscribed display is never input-ready"
         );
@@ -6937,7 +7084,9 @@ mod tests {
                 &[20],
                 current_pts,
                 Some(telemetry(10, 3, 500)),
-                10
+                10,
+                Some(3),
+                3
             ),
             "the current target and decoder generation must have arrived"
         );
@@ -6946,7 +7095,9 @@ mod tests {
             &arrived,
             current_pts,
             None,
-            10
+            10,
+            Some(3),
+            3
         ));
         assert!(
             !satellite_input_ready_from(
@@ -6954,7 +7105,9 @@ mod tests {
                 &arrived,
                 current_pts,
                 Some(telemetry(10, 0, 500)),
-                10
+                10,
+                Some(3),
+                3
             ),
             "a window without a successfully presented frame stays blocked"
         );
@@ -6964,7 +7117,9 @@ mod tests {
                 &arrived,
                 current_pts,
                 Some(telemetry(10, 3, 450)),
-                10
+                10,
+                Some(3),
+                3
             ),
             "a presented PTS from an older frame must not unlock input"
         );
@@ -6973,28 +7128,69 @@ mod tests {
             &arrived,
             current_pts,
             Some(telemetry(10, 3, 0)),
-            10
+            10,
+            Some(3),
+            3
         ));
         assert!(!satellite_input_ready_from(
             &subscribed,
             &arrived,
             |_| Some(0),
             Some(telemetry(10, 1, 0)),
-            10
+            10,
+            Some(3),
+            3
         ));
         assert!(!satellite_input_ready_from(
             &subscribed,
             &arrived,
             current_pts,
             Some(telemetry(20, 3, 500)),
-            10
+            10,
+            Some(3),
+            3
         ));
         assert!(!satellite_input_ready_from(
             &subscribed,
             &arrived,
             current_pts,
             Some(telemetry(10, 3, 500)),
-            u64::from(u32::MAX) + 1
+            u64::from(u32::MAX) + 1,
+            Some(3),
+            3
+        ));
+        assert!(
+            !satellite_input_ready_from(
+                &subscribed,
+                &arrived,
+                current_pts,
+                Some(telemetry(10, 3, 500)),
+                10,
+                Some(3),
+                4
+            ),
+            "an input event from an older window generation is rejected"
+        );
+        assert!(
+            !satellite_input_ready_from(
+                &subscribed,
+                &arrived,
+                current_pts,
+                Some(telemetry(10, 3, 500)),
+                10,
+                Some(4),
+                4
+            ),
+            "telemetry from another window generation must not unlock input"
+        );
+        assert!(!satellite_input_ready_from(
+            &subscribed,
+            &arrived,
+            current_pts,
+            Some(telemetry(10, 3, 500)),
+            10,
+            None,
+            3
         ));
     }
 

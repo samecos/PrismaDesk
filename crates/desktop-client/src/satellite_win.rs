@@ -163,19 +163,34 @@ impl LocalMonitorRect {
 }
 
 /// Events emitted by satellite windows back to the session controller.
+///
+/// Every event carries the unique `generation` of the window instance that emitted it so
+/// stale events from a replaced or closed window can never affect its successor.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SatelliteInputEvent {
     /// Mouse move / button / wheel / scancode tagged with `surface_id` (`display_id as u64`).
     /// `surface_id` duplicates the target surface stored inside `event` for quick routing.
-    Input { surface_id: u64, event: InputEvent },
+    Input {
+        surface_id: u64,
+        generation: u64,
+        event: InputEvent,
+    },
     /// User toggled borderless fullscreen (`Ctrl+Alt+Shift+F`) on a satellite window;
     /// `display_id` is the window's display and `fullscreen` is the new state.
-    FullscreenToggled { display_id: u32, fullscreen: bool },
+    FullscreenToggled {
+        display_id: u32,
+        generation: u64,
+        fullscreen: bool,
+    },
     /// User closed a satellite window (`WM_CLOSE`); the window thread then exits and the
     /// manager should drop the worker via `close_window(display_id)`.
-    WindowClosed { display_id: u32 },
+    WindowClosed { display_id: u32, generation: u64 },
     /// Focus entered (`focused = true`) or left (`focused = false`) a satellite window.
-    FocusChanged { display_id: u32, focused: bool },
+    FocusChanged {
+        display_id: u32,
+        generation: u64,
+        focused: bool,
+    },
 }
 
 /// Local ordering metadata; only the payload is ever forwarded to a remote session.
@@ -222,6 +237,8 @@ pub(crate) fn drain_satellite_events<'a>(
 pub struct SwapChainTelemetry {
     /// Remote display identifier this snapshot describes.
     pub display_id: u32,
+    /// Unique generation of the satellite window instance that produced this receipt.
+    pub generation: u64,
     /// Current client-area width in pixels.
     pub window_width: u32,
     /// Current client-area height in pixels.
@@ -503,10 +520,79 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
         telem: SharedTelemetry,
     }
 
+    /// Cancellation guard for one in-progress window-thread startup.
+    ///
+    /// If the manager stops waiting before the thread reports its HWND (timeout, channel error
+    /// or startup error), cancelling or dropping the guard sets the cooperative stop flag, wakes a
+    /// window that managed to finish creation, and joins the thread so no hidden or partially
+    /// initialized window thread can leak. On success the caller disarms the guard with
+    /// [`Self::disarm`].
+    pub(super) struct WindowStartupGuard {
+        /// Cooperative stop flag checked by the window thread.
+        pub(super) stop: Arc<AtomicBool>,
+        /// Thread handle joined on cancellation.
+        pub(super) join: Option<JoinHandle<()>>,
+        /// Receives the startup handshake result from the window thread.
+        pub(super) ready_rx: mpsc::Receiver<Result<isize, String>>,
+        /// HWND reported by the handshake, if already received.
+        pub(super) hwnd_raw: Option<isize>,
+        /// Whether dropping the guard must still cancel and join the thread.
+        pub(super) armed: bool,
+    }
+
+    impl WindowStartupGuard {
+        /// Posts the shutdown wake message to the HWND when it is already known.
+        fn post_shutdown(&self) {
+            if let Some(raw) = self.hwnd_raw
+                && raw != 0
+            {
+                let hwnd = HWND(raw as *mut c_void);
+                // SAFETY: posting to a possibly-destroyed HWND is harmless and returns an error
+                // that is ignored; the stop flag also terminates the loop.
+                unsafe {
+                    let _ = PostMessageW(Some(hwnd), WM_SAT_SHUTDOWN, WPARAM(0), LPARAM(0));
+                }
+            }
+        }
+
+        /// Stops the window thread, wakes it when its HWND became available, and joins it.
+        fn cancel(&mut self) {
+            self.armed = false;
+            self.stop.store(true, Ordering::Release);
+            if self.hwnd_raw.is_none()
+                && let Ok(Ok(raw)) = self.ready_rx.try_recv()
+            {
+                self.hwnd_raw = Some(raw);
+            }
+            self.post_shutdown();
+            if let Some(join) = self.join.take() {
+                let _ = join.join();
+            }
+        }
+
+        /// Disarms the guard after a successful handshake and returns the thread handle.
+        pub(super) fn disarm(&mut self) -> JoinHandle<()> {
+            self.armed = false;
+            self.join
+                .take()
+                .expect("window startup thread handle present")
+        }
+    }
+
+    impl Drop for WindowStartupGuard {
+        fn drop(&mut self) {
+            if self.armed {
+                self.cancel();
+            }
+        }
+    }
+
     /// Handle to one running satellite window thread and its shared state.
     struct SatelliteWindowWorker {
         /// Remote display identifier this worker serves.
         display_id: u32,
+        /// Unique generation of this window instance, carried by telemetry and every event.
+        generation: u64,
         /// Local monitor slot this window was spawned on; a different slot respawns it.
         monitor_slot: usize,
         /// Raw `HWND` value used to post messages from other threads without sending `HWND`
@@ -517,17 +603,18 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
         /// Cooperative shutdown flag checked by the window thread every loop iteration.
         stop: Arc<AtomicBool>,
         /// Join handle of the window thread; taken by `shutdown`.
-        join: Option<JoinHandle<()>>,
+        join: Mutex<Option<JoinHandle<()>>>,
     }
 
     impl SatelliteWindowWorker {
         /// Spawns the satellite window thread and waits up to 5 seconds for its HWND.
         ///
         /// Returns an error if the thread cannot be spawned, the creation handshake times out, or
-        /// window/D3D11 initialization fails on the window thread. The returned worker owns the
-        /// thread handle and shuts the window down on drop.
+        /// window/D3D11 initialization fails on the window thread. Startup is wrapped in a
+        /// cancel-on-drop guard so a timeout or failure never leaves a window thread running.
         fn spawn(
             spec: SatelliteDisplaySpec,
+            generation: u64,
             monitor_slot: usize,
             borderless_fullscreen: bool,
             show_window: bool,
@@ -562,6 +649,7 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
                 .spawn(move || {
                     window_thread_main(
                         spec,
+                        generation,
                         monitor_slot,
                         borderless_fullscreen,
                         show_window,
@@ -573,17 +661,38 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
                 })
                 .map_err(|e| format!("failed to spawn satellite window thread: {e}"))?;
 
-            let hwnd_raw = ready_rx
-                .recv_timeout(Duration::from_secs(5))
-                .map_err(|e| format!("satellite window startup timeout: {e}"))??;
+            let mut guard = WindowStartupGuard {
+                stop: Arc::clone(&stop),
+                join: Some(join),
+                ready_rx,
+                hwnd_raw: None,
+                armed: true,
+            };
+            let hwnd_raw = match guard.ready_rx.recv_timeout(Duration::from_secs(5)) {
+                Ok(Ok(hwnd_raw)) => {
+                    guard.hwnd_raw = Some(hwnd_raw);
+                    hwnd_raw
+                }
+                Ok(Err(err)) => return Err(err),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    return Err("satellite window startup timeout: timed out waiting for window"
+                        .to_string());
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err("satellite window startup failed: window thread exited without reporting"
+                        .to_string());
+                }
+            };
+            let join = guard.disarm();
 
             Ok(Self {
                 display_id,
+                generation,
                 monitor_slot,
                 hwnd_raw,
                 mailbox,
                 stop,
-                join: Some(join),
+                join: Mutex::new(Some(join)),
             })
         }
 
@@ -629,7 +738,9 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
                     height
                 ));
             }
-            if self.mailbox.telem.closed.load(Ordering::Acquire) {
+            if self.stop.load(Ordering::Acquire)
+                || self.mailbox.telem.closed.load(Ordering::Acquire)
+            {
                 return Err(format!("satellite window #{} is closed", self.display_id));
             }
 
@@ -687,6 +798,7 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
             let t = &self.mailbox.telem;
             SwapChainTelemetry {
                 display_id: self.display_id,
+                generation: self.generation,
                 window_width: t.window_width.load(Ordering::Relaxed),
                 window_height: t.window_height.load(Ordering::Relaxed),
                 frame_width: t.frame_width.load(Ordering::Relaxed),
@@ -703,8 +815,9 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
         /// Signals the window thread to exit, posts `WM_SAT_SHUTDOWN`, and joins it.
         ///
         /// Blocks until the window thread has destroyed its window and D3D11 resources. Safe to
-        /// call more than once; `join` is only present on the first call.
-        fn shutdown(&mut self) {
+        /// call more than once and through a shared `Arc`, so closing a window never waits for
+        /// outstanding frame sinks to release their reference.
+        fn shutdown(&self) {
             self.stop.store(true, Ordering::Release);
             let hwnd = HWND(self.hwnd_raw as *mut c_void);
             if !hwnd.0.is_null() {
@@ -714,9 +827,10 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
                     let _ = PostMessageW(Some(hwnd), WM_SAT_SHUTDOWN, WPARAM(0), LPARAM(0));
                 }
             }
-            if let Some(join) = self.join.take() {
-                // The window thread is not the current thread: only the manager calls shutdown,
-                // and the thread never touches its own `SatelliteWindowWorker`.
+            let join = self.join.lock().take();
+            if let Some(join) = join {
+                // The window thread is not the current thread: only the manager (or the last
+                // Arc owner) calls shutdown, and the thread never owns a worker handle.
                 let _ = join.join();
             }
         }
@@ -733,6 +847,8 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
     struct WndProcState {
         /// Remote display identifier for emitted events and window updates.
         display_id: u32,
+        /// Unique generation of the window instance that owns this state.
+        generation: u64,
         /// Surface identifier sent with input events; always `display_id as u64`.
         surface_id: u64,
         /// Channel delivering input/focus/fullscreen/close events to the desktop client.
@@ -1244,17 +1360,45 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
         blob.ok_or_else(|| "D3DCompile returned no blob".to_string())
     }
 
+    /// Tears down one initialized window thread: flags telemetry closed, wakes blocking
+    /// presenters, releases GPU resources and cached cursors, and destroys the HWND after
+    /// detaching `WndProcState` from `GWLP_USERDATA`.
+    fn teardown_window(
+        hwnd: HWND,
+        presenter: D3d11FlipPresenter,
+        wnd_state: &mut WndProcState,
+        mailbox: &SharedFrameMailbox,
+    ) {
+        // Teardown order matters: flag closed before waking waiters so blocking presenters stop
+        // waiting, then release GPU resources (Allowing Drop of the SwapChain) and finally
+        // destroy the window after detaching `WndProcState` from `GWLP_USERDATA`.
+        mailbox.telem.closed.store(true, Ordering::Release);
+        if let Ok(guard) = mailbox.present_lock.lock() {
+            let _ = &*guard;
+            mailbox.present_done.notify_all();
+        }
+        drop(presenter);
+        wnd_state.destroy_cached_cursors();
+        // SAFETY: this thread owns `hwnd`; clearing `GWLP_USERDATA` prevents messages generated
+        // during `DestroyWindow` from reaching the soon-to-be-dropped `WndProcState`.
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+
     /// Entry point of a satellite window thread: creates the window and presenter, then runs the
     /// message and presentation loop until shutdown.
     ///
     /// Sets per-monitor DPI awareness for this thread, registers the shared window class once,
     /// places the window on `monitor_slot % monitor_count` (or a synthetic 1920x1080 monitor when
-    /// enumeration is empty), reports the HWND or startup error on `ready_tx`, and owns the
-    /// `WndProcState` heap allocation until teardown. Teardown marks telemetry closed, wakes
-    /// blocking presenters, drops the presenter and cached cursors, and destroys the HWND.
+    /// enumeration is empty), initializes the presenter before showing the window, and reports
+    /// the HWND on `ready_tx`. If startup was cancelled or the handshake receiver is gone, the
+    /// thread tears the window down without entering the main loop.
     #[allow(clippy::too_many_arguments)]
     fn window_thread_main(
         mut spec: SatelliteDisplaySpec,
+        generation: u64,
         monitor_slot: usize,
         start_fullscreen: bool,
         show_window: bool,
@@ -1360,6 +1504,7 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
 
         let mut wnd_state = Box::new(WndProcState {
             display_id: spec.display_id,
+            generation,
             surface_id: u64::from(spec.display_id),
             input_tx: input_tx.clone(),
             client_w: init_cw,
@@ -1420,14 +1565,6 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
             }
         };
 
-        if show_window {
-            // SAFETY: `hwnd` was just created on this thread; `SW_SHOWNOACTIVATE` avoids stealing
-            // focus from the main viewer window when a satellite window pops up.
-            unsafe {
-                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-            }
-        }
-
         let mut client_rc = RECT::default();
         // SAFETY: `hwnd` is live and `client_rc` is a valid out pointer on the stack.
         if unsafe { GetClientRect(hwnd, &mut client_rc) }.is_ok() {
@@ -1465,7 +1602,24 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
             .window_height
             .store(wnd_state.client_h, Ordering::Relaxed);
 
-        let _ = ready_tx.send(Ok(hwnd.0 as isize));
+        if stop.load(Ordering::Acquire) {
+            teardown_window(hwnd, presenter, &mut wnd_state, &mailbox);
+            let _ = ready_tx.send(Err("satellite window startup cancelled".into()));
+            return;
+        }
+        if show_window {
+            // SAFETY: `hwnd` was just created on this thread; `SW_SHOWNOACTIVATE` avoids stealing
+            // focus from the main viewer window when a satellite window pops up. Showing only
+            // after the presenter exists keeps a failed startup from flashing an empty window.
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            }
+        }
+        if ready_tx.send(Ok(hwnd.0 as isize)).is_err() {
+            // The manager timed out or dropped the receiver; do not run an unmanaged window.
+            teardown_window(hwnd, presenter, &mut wnd_state, &mailbox);
+            return;
+        }
 
         // Dedicated low-latency Win32 message + D3D11 Flip-Model presentation loop. It never
         // blocks in `GetMessageW`; instead it drains messages with `PeekMessageW`, presents the
@@ -1533,6 +1687,7 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
                     .store(wnd_state.fullscreen, Ordering::Relaxed);
                 input_tx.emit(SatelliteInputEvent::FullscreenToggled {
                     display_id: wnd_state.display_id,
+                    generation: wnd_state.generation,
                     fullscreen: wnd_state.fullscreen,
                 });
             }
@@ -1601,22 +1756,7 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
             }
         }
 
-        // Teardown order matters: flag closed before waking waiters so blocking presenters stop
-        // waiting, then release GPU resources (Allowing Drop of the SwapChain) and finally
-        // destroy the window after detaching `WndProcState` from `GWLP_USERDATA`.
-        mailbox.telem.closed.store(true, Ordering::Release);
-        if let Ok(guard) = mailbox.present_lock.lock() {
-            let _ = &*guard;
-            mailbox.present_done.notify_all();
-        }
-        drop(presenter);
-        wnd_state.destroy_cached_cursors();
-        // SAFETY: this thread owns `hwnd`; clearing `GWLP_USERDATA` prevents messages generated
-        // during `DestroyWindow` from reaching the soon-to-be-dropped `WndProcState`.
-        unsafe {
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-            let _ = DestroyWindow(hwnd);
-        }
+        teardown_window(hwnd, presenter, &mut wnd_state, &mailbox);
     }
 
     /// Toggles the window between borderless fullscreen on its current monitor and its previous
@@ -1931,6 +2071,7 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
             WM_SETFOCUS => {
                 st.input_tx.emit(SatelliteInputEvent::FocusChanged {
                     display_id: st.display_id,
+                    generation: st.generation,
                     focused: true,
                 });
                 LRESULT(0)
@@ -1940,6 +2081,7 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
                 st.fullscreen_hotkey_down = false;
                 st.input_tx.emit(SatelliteInputEvent::FocusChanged {
                     display_id: st.display_id,
+                    generation: st.generation,
                     focused: false,
                 });
                 LRESULT(0)
@@ -1952,6 +2094,7 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
                 {
                     st.input_tx.emit(SatelliteInputEvent::Input {
                         surface_id: st.surface_id,
+                        generation: st.generation,
                         event: InputEvent::MouseMoveAbsolute {
                             surface_id: st.surface_id,
                             norm_x,
@@ -2002,6 +2145,7 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
                 if let Some((norm_x, norm_y)) = normalize_viewport_point(x, y, st.viewport, true) {
                     st.input_tx.emit(SatelliteInputEvent::Input {
                         surface_id: st.surface_id,
+                        generation: st.generation,
                         event: InputEvent::MouseMoveAbsolute {
                             surface_id: st.surface_id,
                             norm_x,
@@ -2011,6 +2155,7 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
                 }
                 st.input_tx.emit(SatelliteInputEvent::Input {
                     surface_id: st.surface_id,
+                    generation: st.generation,
                     event: InputEvent::MouseButton {
                         surface_id: st.surface_id,
                         button,
@@ -2030,6 +2175,7 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
                 };
                 st.input_tx.emit(SatelliteInputEvent::Input {
                     surface_id: st.surface_id,
+                    generation: st.generation,
                     event: InputEvent::MouseWheel {
                         surface_id: st.surface_id,
                         delta_x,
@@ -2056,6 +2202,7 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
                             if let Some(text) = read_ime_result_string(himc) {
                                 st.input_tx.emit(SatelliteInputEvent::Input {
                                     surface_id: st.surface_id,
+                                    generation: st.generation,
                                     event: InputEvent::UnicodeText { text },
                                 });
                             }
@@ -2121,6 +2268,7 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
 
                 st.input_tx.emit(SatelliteInputEvent::Input {
                     surface_id: st.surface_id,
+                    generation: st.generation,
                     event: InputEvent::KeyboardKey {
                         scancode,
                         vk_code,
@@ -2136,6 +2284,7 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
                 st.close_req = true;
                 st.input_tx.emit(SatelliteInputEvent::WindowClosed {
                     display_id: st.display_id,
+                    generation: st.generation,
                 });
                 LRESULT(0)
             }
@@ -2220,8 +2369,45 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
         input_tx: SatelliteEventSender,
         /// Open satellite windows keyed by remote `display_id`.
         windows: HashMap<u32, Arc<SatelliteWindowWorker>>,
+        /// Latest window generation per display shared with previously handed-out frame sinks.
+        sink_generations: HashMap<u32, Arc<AtomicU64>>,
+        /// Monotonic generator for unique window generations within this manager.
+        next_generation: u64,
         /// Whether windows created from now on are shown immediately.
         show_windows: bool,
+    }
+
+    struct SyncAdapter<'a, F> {
+        inner: &'a mut InnerManager,
+        track_for_display: F,
+        borderless_fullscreen: bool,
+    }
+
+    impl<F: Fn(u32) -> u16> super::TopologySyncBackend for SyncAdapter<'_, F> {
+        fn window_snapshots(&self) -> Vec<(u32, u64)> {
+            self.inner
+                .windows
+                .iter()
+                .map(|(&display_id, worker)| (display_id, worker.generation))
+                .collect()
+        }
+
+        fn close_window(&mut self, display_id: u32) {
+            self.inner.close_window(display_id);
+        }
+
+        fn open_or_update_window(
+            &mut self,
+            display: &DisplayDescriptor,
+            monitor_slot: usize,
+        ) -> Result<(), String> {
+            let spec = SatelliteDisplaySpec::from_descriptor(
+                display,
+                (self.track_for_display)(display.display_id),
+            );
+            self.inner
+                .open_or_update_window(spec, monitor_slot, self.borderless_fullscreen)
+        }
     }
 
     impl InnerManager {
@@ -2230,8 +2416,19 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
             Self {
                 input_tx: SatelliteEventSender(input_tx),
                 windows: HashMap::new(),
+                sink_generations: HashMap::new(),
+                next_generation: 0,
                 show_windows: true,
             }
+        }
+
+        /// Allocates the next nonzero unique window generation.
+        fn allocate_generation(&mut self) -> u64 {
+            self.next_generation = self.next_generation.wrapping_add(1);
+            if self.next_generation == 0 {
+                self.next_generation = 1;
+            }
+            self.next_generation
         }
 
         /// Sets whether windows spawned after this call become visible immediately.
@@ -2262,16 +2459,43 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
                     return Ok(());
                 }
             }
-            self.windows.remove(&spec.display_id);
+            if let Some(old) = self.windows.remove(&spec.display_id) {
+                old.shutdown();
+            }
+            let generation = self.allocate_generation();
             let worker = Arc::new(SatelliteWindowWorker::spawn(
                 spec.clone(),
+                generation,
                 monitor_slot,
                 borderless_fullscreen,
                 self.show_windows,
                 self.input_tx.clone(),
             )?);
+            let current = self
+                .sink_generations
+                .entry(spec.display_id)
+                .or_insert_with(|| Arc::new(AtomicU64::new(0)));
+            current.store(generation, Ordering::Release);
             self.windows.insert(spec.display_id, worker);
             Ok(())
+        }
+
+        /// Reconciles mapped windows with `displays` and rolls back newly created or replaced
+        /// windows when a later window fails to open.
+        pub fn sync_topology(
+            &mut self,
+            displays: &[DisplayDescriptor],
+            mapping_report: Option<&DisplayMappingReport>,
+            track_for_display: impl Fn(u32) -> u16,
+            borderless_fullscreen: bool,
+        ) -> Result<(), String> {
+            let slots = super::planned_satellite_monitor_slots(displays, mapping_report);
+            let mut adapter = SyncAdapter {
+                inner: self,
+                track_for_display,
+                borderless_fullscreen,
+            };
+            super::sync_topology_windows(&mut adapter, displays, &slots)
         }
 
         /// Returns display IDs whose existing windows the next `sync_topology` will remove or
@@ -2323,7 +2547,14 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
         /// Returns `None` if no window is open for `display_id`.
         pub fn make_frame_sink(&self, display_id: u32) -> Option<RgbaFrameSink> {
             let worker = self.windows.get(&display_id)?.clone();
+            let generation = worker.generation;
+            let current = self.sink_generations.get(&display_id)?.clone();
             Some(Arc::new(move |view: RgbaFrameView<'_>| {
+                // A sink handed out for an earlier window generation must never feed a replaced
+                // window, even before its old worker thread has fully unwound.
+                if current.load(Ordering::Acquire) != generation {
+                    return;
+                }
                 // The sink signature has no error channel; present failures (for example while the
                 // window is closing) are intentionally dropped here.
                 let _ = worker.present_rgba_sync(
@@ -2334,6 +2565,11 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
                     false,
                 );
             }))
+        }
+
+        /// Returns the generation of the window currently mapped to `display_id`, if any.
+        pub fn window_generation(&self, display_id: u32) -> Option<u64> {
+            self.windows.get(&display_id).map(|w| w.generation)
         }
 
         /// Queues a cursor update for the window matching `cursor.surface_id` (cast to `u32`).
@@ -2360,16 +2596,13 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
             }
         }
 
-        /// Removes `display_id` from the map and shuts its window down if no other references
-        /// remain.
+        /// Removes `display_id` from the map and actively stops and joins its window thread.
         ///
-        /// If an outstanding [`RgbaFrameSink`] still holds the worker, shutdown is deferred until
-        /// that sink is dropped (its `Drop` impl joins the window thread).
+        /// Shutdown signals the worker's stop flag directly instead of waiting for outstanding
+        /// [`RgbaFrameSink`] references to drop, so replaced or closed windows exit promptly.
         pub fn close_window(&mut self, display_id: u32) {
-            if let Some(worker) = self.windows.remove(&display_id)
-                && let Ok(mut owned) = Arc::try_unwrap(worker)
-            {
-                owned.shutdown();
+            if let Some(worker) = self.windows.remove(&display_id) {
+                worker.shutdown();
             }
         }
 
@@ -2412,6 +2645,61 @@ fn should_reuse_window(
     requested_monitor_slot: usize,
 ) -> bool {
     !existing_closed && existing_monitor_slot == requested_monitor_slot
+}
+
+/// Window-set operations used by the topology sync loop with rollback.
+trait TopologySyncBackend {
+    /// Returns `(display_id, generation)` for every currently mapped window.
+    fn window_snapshots(&self) -> Vec<(u32, u64)>;
+    /// Closes the window for `display_id`, actively stopping its thread.
+    fn close_window(&mut self, display_id: u32);
+    /// Creates or updates the window for `display` on `monitor_slot`.
+    fn open_or_update_window(
+        &mut self,
+        display: &DisplayDescriptor,
+        monitor_slot: usize,
+    ) -> Result<(), String>;
+}
+
+/// Reconciles satellite windows with a placement plan and rolls back this call's new windows.
+///
+/// Windows absent from `displays` are closed first. If creating or replacing a later display
+/// window fails, every window whose generation was not present before this call is closed again,
+/// so a failed sync never leaves partially created visible windows behind.
+fn sync_topology_windows(
+    backend: &mut impl TopologySyncBackend,
+    displays: &[DisplayDescriptor],
+    requested_slots: &[usize],
+) -> Result<(), String> {
+    let before: HashMap<u32, u64> = backend.window_snapshots().into_iter().collect();
+    let keep: std::collections::HashSet<u32> =
+        displays.iter().map(|display| display.display_id).collect();
+    let mut stale: Vec<u32> = before
+        .keys()
+        .copied()
+        .filter(|display_id| !keep.contains(display_id))
+        .collect();
+    stale.sort_unstable();
+    for display_id in stale {
+        backend.close_window(display_id);
+    }
+    for (display, &slot) in displays.iter().zip(requested_slots) {
+        if let Err(err) = backend.open_or_update_window(display, slot) {
+            let mut rollback: Vec<u32> = backend
+                .window_snapshots()
+                .into_iter()
+                .filter(|(display_id, generation)| before.get(display_id) != Some(generation))
+                .map(|(display_id, _)| display_id)
+                .collect();
+            rollback.sort_unstable();
+            rollback.dedup();
+            for display_id in rollback {
+                backend.close_window(display_id);
+            }
+            return Err(err);
+        }
+    }
+    Ok(())
 }
 
 /// Computes the local-monitor slots a satellite topology sync would assign to `displays`.
@@ -2546,8 +2834,8 @@ impl SatelliteWindowManager {
     /// whose applied descriptor matches a report entry is bound to the local monitor whose
     /// geometry matches the entry's requested client monitor (preferring mapping over slice
     /// order); unmapped displays take the first unused monitor and wrap modulo the local count.
-    /// Returns the first window-creation error encountered; windows already opened in this call
-    /// are left open.
+    /// Returns the first window-creation error encountered; every window created or replaced by
+    /// this call is closed again before returning so no partial windows are left open.
     pub fn sync_topology(
         &mut self,
         displays: &[DisplayDescriptor],
@@ -2555,20 +2843,16 @@ impl SatelliteWindowManager {
         track_for_display: impl Fn(u32) -> u16,
         borderless_fullscreen: bool,
     ) -> Result<(), String> {
-        let keep: std::collections::HashSet<u32> =
-            displays.iter().map(|d| d.display_id).collect();
-        for existing in self.active_display_ids() {
-            if !keep.contains(&existing) {
-                self.close_window(existing);
-            }
+        #[cfg(windows)]
+        {
+            self.inner
+                .sync_topology(displays, mapping_report, track_for_display, borderless_fullscreen)
         }
-        let slots = planned_satellite_monitor_slots(displays, mapping_report);
-        for (desc, slot) in displays.iter().zip(slots) {
-            let spec =
-                SatelliteDisplaySpec::from_descriptor(desc, track_for_display(desc.display_id));
-            self.open_or_update_window(spec, slot, borderless_fullscreen)?;
+        #[cfg(not(windows))]
+        {
+            let _ = (displays, mapping_report, track_for_display, borderless_fullscreen);
+            Ok(())
         }
-        Ok(())
     }
 
     /// Returns the display IDs whose existing satellite windows will be closed or recreated by
@@ -2726,6 +3010,22 @@ impl SatelliteWindowManager {
         }
     }
 
+    /// Returns the generation of the window currently mapped to `display_id`, if any.
+    ///
+    /// Events and telemetry carry the same generation so callers can ignore stale notifications
+    /// from a window that has since been replaced.
+    pub fn window_generation(&self, display_id: u32) -> Option<u64> {
+        #[cfg(windows)]
+        {
+            self.inner.window_generation(display_id)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = display_id;
+            None
+        }
+    }
+
     /// Returns the display IDs of open satellite windows that have not started closing, sorted
     /// ascending.
     ///
@@ -2752,8 +3052,141 @@ impl Drop for SatelliteWindowManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc;
 
+    #[test]
+    fn sync_topology_windows_rolls_back_created_and_replaced_windows_on_failure() {
+        struct FakeBackend {
+            windows: Vec<(u32, u64)>,
+            next_generation: u64,
+            replace_existing: Vec<u32>,
+            fail_on: Option<u32>,
+            closed: Vec<u32>,
+        }
+
+        impl TopologySyncBackend for FakeBackend {
+            fn window_snapshots(&self) -> Vec<(u32, u64)> {
+                self.windows.clone()
+            }
+
+            fn close_window(&mut self, display_id: u32) {
+                self.closed.push(display_id);
+                self.windows.retain(|(id, _)| *id != display_id);
+            }
+
+            fn open_or_update_window(
+                &mut self,
+                display: &DisplayDescriptor,
+                _monitor_slot: usize,
+            ) -> Result<(), String> {
+                if self.fail_on == Some(display.display_id) {
+                    return Err(format!("display {} failed", display.display_id));
+                }
+                if self.replace_existing.contains(&display.display_id)
+                    || !self.windows.iter().any(|(id, _)| *id == display.display_id)
+                {
+                    self.windows.retain(|(id, _)| *id != display.display_id);
+                    self.next_generation += 1;
+                    self.windows.push((display.display_id, self.next_generation));
+                }
+                Ok(())
+            }
+        }
+
+        let descriptor = |display_id: u32| DisplayDescriptor {
+            display_id,
+            name: format!("DISPLAY{display_id}"),
+            gpu_adapter_name: "test".into(),
+            is_primary: display_id == 10,
+            is_virtual_idd: false,
+            is_seamless_sandbox: false,
+            desktop_x: 0,
+            desktop_y: 0,
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60,
+            dpi_scale_percent: 100,
+            hdr_enabled: false,
+        };
+        let displays = vec![descriptor(10), descriptor(20), descriptor(30)];
+
+        // Display 50 is removed; 20 is new; 30 fails. The new window for 20 must be closed again
+        // while the pre-existing window for 10 keeps its original generation.
+        let mut backend = FakeBackend {
+            windows: vec![(10, 1), (50, 2)],
+            next_generation: 3,
+            replace_existing: Vec::new(),
+            fail_on: Some(30),
+            closed: Vec::new(),
+        };
+        let err = sync_topology_windows(&mut backend, &displays, &[0, 1, 0]).unwrap_err();
+        assert_eq!(err, "display 30 failed");
+        assert_eq!(backend.windows, vec![(10, 1)]);
+        assert_eq!(backend.closed, vec![50, 20]);
+
+        // A window replaced in this call is also rolled back when a later display fails.
+        let mut backend = FakeBackend {
+            windows: vec![(10, 1)],
+            next_generation: 1,
+            replace_existing: vec![10],
+            fail_on: Some(20),
+            closed: Vec::new(),
+        };
+        let err = sync_topology_windows(&mut backend, &displays[..2], &[0, 1]).unwrap_err();
+        assert_eq!(err, "display 20 failed");
+        assert!(backend.windows.is_empty());
+        assert_eq!(backend.closed, vec![10]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn startup_guard_cancel_and_disarm_control_window_thread_lifetime() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let finished = Arc::new(AtomicBool::new(false));
+        let finished_bg = Arc::clone(&finished);
+        let join = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+            finished_bg.store(true, Ordering::Release);
+        });
+        let (_tx, rx) = mpsc::sync_channel::<Result<isize, String>>(1);
+        let guard = imp::WindowStartupGuard {
+            stop: Arc::clone(&stop),
+            join: Some(join),
+            ready_rx: rx,
+            hwnd_raw: None,
+            armed: true,
+        };
+        // Dropping an armed guard models the startup timeout path: the thread is cancelled and
+        // joined instead of leaking.
+        drop(guard);
+        assert!(stop.load(Ordering::Acquire));
+        assert!(finished.load(Ordering::Acquire));
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let join = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+        });
+        let (_tx, rx) = mpsc::sync_channel::<Result<isize, String>>(1);
+        let mut guard = imp::WindowStartupGuard {
+            stop: Arc::clone(&stop),
+            join: Some(join),
+            ready_rx: rx,
+            hwnd_raw: None,
+            armed: true,
+        };
+        let join = guard.disarm();
+        drop(guard);
+        assert!(!stop.load(Ordering::Acquire), "disarmed guard must not cancel a live window");
+        stop.store(true, Ordering::Release);
+        join.join().expect("thread exits after explicit stop");
+    }
     #[test]
     fn satellite_events_merge_by_emission_order_across_session_channels() {
         let (tx_c, rx_c) = mpsc::channel();
@@ -2761,10 +3194,12 @@ mod tests {
         let (c, a) = (SatelliteEventSender(tx_c), SatelliteEventSender(tx_a));
         let focus = |display_id, focused| SatelliteInputEvent::FocusChanged {
             display_id,
+            generation: 1,
             focused,
         };
         let ctrl = |surface_id| SatelliteInputEvent::Input {
             surface_id,
+            generation: 1,
             event: InputEvent::KeyboardKey {
                 scancode: 0x1D,
                 vk_code: 0xA2,
@@ -2888,7 +3323,7 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn satellite_window_creates_flip_discard_swapchain_presents_4k_frame_and_tears_down_cleanly() {
+    fn live_satellite_window_creates_flip_discard_swapchain_presents_4k_frame_and_tears_down_cleanly() {
         let (tx, _rx) = mpsc::channel();
         let mut mgr = SatelliteWindowManager::new(tx);
         // Keep test window hidden/non-intrusive while still creating a real Win32 HWND + real
