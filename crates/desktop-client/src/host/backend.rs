@@ -230,8 +230,30 @@ pub trait HostBackend: Send {
     /// Returns the displays that can currently be streamed.
     ///
     /// Called once at session startup for `AuthResult`; later changes arrive through
-    /// [`Self::apply_virtual_display`].
+    /// [`Self::apply_virtual_display`] and committed physical hotplug updates through
+    /// [`Self::apply_physical_topology`].
     fn topology(&self) -> DisplayTopology;
+
+    /// Re-enumerates the physical displays currently attached to the operating system.
+    ///
+    /// Called on the media thread at a fixed interval during an authenticated session. The
+    /// returned topology is only an observation: implementations must not modify the committed
+    /// session topology, session-owned virtual IDD outputs or their ownership. Returning an
+    /// error tells the session to keep its previous topology until the next fixed poll. The
+    /// default implementation reports the cached [`Self::topology`], so platforms without OS
+    /// polling produce no hotplug events.
+    fn enumerate_physical_topology(&mut self) -> Result<DisplayTopology, String> {
+        Ok(self.topology())
+    }
+
+    /// Commits a merged physical-topology update produced by the session.
+    ///
+    /// `topology` already carries the session's virtual IDD outputs, privacy flag and Seamless
+    /// sandbox markers verbatim. Implementations must apply it without creating, removing or
+    /// taking ownership of virtual outputs. The default implementation does nothing.
+    fn apply_physical_topology(&mut self, topology: DisplayTopology) {
+        let _ = topology;
+    }
 
     /// Creates the encoder for `display_id`, or reconfigures it when it already exists.
     ///

@@ -29,9 +29,9 @@ use prismadesk_net::{
 };
 use prismadesk_proto::{
     AudioCodec, AudioPacket, ClipboardFormatKind, ClipboardPayload, ControlMessage,
-    DisplayMappingReport, DisplayMappingStatus, DisplayTopology, EncodeQualityMode,
-    HostPowerCommand, InputEvent, SeamlessWindowEvent, SessionViewMode, VideoFeedback,
-    VideoTrackConfig, VirtualDisplayCommand,
+    DisplayDescriptor, DisplayMappingReport, DisplayMappingStatus, DisplayTopology,
+    EncodeQualityMode, HostPowerCommand, InputEvent, SeamlessWindowEvent, SessionViewMode,
+    VideoFeedback, VideoTrackConfig, VirtualDisplayCommand,
 };
 use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, oneshot};
@@ -54,6 +54,15 @@ const CAPABILITY_V2_GRACE: Duration = Duration::from_millis(500);
 /// Interval of the session loop's housekeeping tick: authentication timeout, backend-failure
 /// check and streaming-ownership check.
 const STREAM_CHECK_INTERVAL: Duration = Duration::from_millis(200);
+/// Interval between OS physical display-topology polls during an authenticated session.
+///
+/// 500 ms reports hotplug promptly at two low-cost enumerations per second.
+const PHYSICAL_TOPOLOGY_POLL_INTERVAL: Duration = Duration::from_millis(500);
+/// Maximum time the control loop waits for one physical topology enumeration reply.
+///
+/// A timed-out poll is treated as a read failure: the previous topology is kept and the next
+/// fixed poll interval retries without blocking control-message handling.
+const PHYSICAL_TOPOLOGY_ENUM_TIMEOUT: Duration = Duration::from_secs(2);
 /// Upper bound on waiting for the egress task to drain queued control messages before the
 /// session aborts it after a rejection was queued.
 const EGRESS_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
@@ -968,6 +977,12 @@ enum MediaCmd {
         reply: oneshot::Sender<VirtualDisplayOutcome>,
         privacy_updates: Option<std_mpsc::Sender<(bool, PrivacyComponents)>>,
     },
+    /// Re-enumerates physical displays on the media thread without committing a topology change.
+    PollPhysicalTopology {
+        reply: oneshot::Sender<Result<DisplayTopology, String>>,
+    },
+    /// Commits a merged physical topology to the backend before track resync commands.
+    ApplyPhysicalTopology(DisplayTopology),
     /// Writes a clipboard payload to the local host clipboard.
     SetClipboard(ClipboardPayload),
     /// Reads the local host clipboard in `format`; any payload is sent as
@@ -1002,6 +1017,8 @@ struct CtlState {
     view_mode: SessionViewMode,
     /// Latest known host display topology.
     topology: DisplayTopology,
+    /// First observation of an unconfirmed physical change for two-poll debounce.
+    physical_topology_candidate: Option<DisplayTopology>,
     /// Replaced with each privacy request so queued observations cannot overtake its result.
     privacy_updates: Option<std_mpsc::Receiver<(bool, PrivacyComponents)>>,
     /// `Some` distinguishes a reconciled empty selection from the legacy "all displays" default.
@@ -1274,6 +1291,8 @@ async fn run_inner(
         mpsc::channel::<(u64, prismadesk_proto::CursorFastUpdate)>(CURSOR_QUEUE_CAPACITY);
     let (audio_tx, audio_rx) = mpsc::channel::<(u64, AudioPacket)>(AUDIO_QUEUE_CAPACITY);
     let (init_tx, init_rx) = oneshot::channel::<Result<BackendInfo, String>>();
+    let (physical_poll_tx, mut physical_poll_rx) =
+        mpsc::unbounded_channel::<Result<DisplayTopology, String>>();
     let media = Arc::new(MediaGate::with_video_queue(video_queue_invalidator));
     let egress_flush = EgressFlush::ordered(control_tx);
 
@@ -1359,6 +1378,7 @@ async fn run_inner(
             active_display_ids: Vec::new(),
         },
         topology: info.topology.clone(),
+        physical_topology_candidate: None,
         privacy_updates: None,
         mapped_display_ids: None,
         caps: ClientCaps::default(),
@@ -1379,6 +1399,8 @@ async fn run_inner(
     let mut error_streak = 0u32;
     let mut check = tokio::time::interval(STREAM_CHECK_INTERVAL);
     check.tick().await;
+    let mut physical_topology_poll = physical_topology_poll_timer();
+    let mut physical_poll_in_flight = false;
     // Anti-silent-control banner for this session, created only once authentication is accepted.
     let mut banner: Option<SessionBanner> = None;
 
@@ -1425,6 +1447,39 @@ async fn run_inner(
                     state.streaming = want;
                     state.update_streaming(&media_tx, settings.target_fps);
                     info!(session_id = params.session_id, streaming = want, "video streaming toggled");
+                }
+            }
+            _ = physical_topology_poll.tick() => {
+                if let Some(reply_rx) = maybe_request_physical_topology_poll(
+                    &state,
+                    &media_tx,
+                    &mut physical_poll_in_flight,
+                ) {
+                    let poll_tx = physical_poll_tx.clone();
+                    tokio::spawn(async move {
+                        let observation = await_physical_topology_reply(
+                            reply_rx,
+                            PHYSICAL_TOPOLOGY_ENUM_TIMEOUT,
+                        )
+                        .await;
+                        let _ = poll_tx.send(observation);
+                    });
+                }
+            }
+            observation = physical_poll_rx.recv() => {
+                if let Some(observation) = observation {
+                    physical_poll_in_flight = false;
+                    if let Err(failure) = apply_physical_topology_update(
+                        &mut state,
+                        &settings,
+                        &media_tx,
+                        &ctl_tx,
+                        observation,
+                    )
+                    .await
+                    {
+                        break Err(failure);
+                    }
                 }
             }
             received = tokio::time::timeout(silence_left, recv) => {
@@ -2163,6 +2218,8 @@ async fn handle_event<S: ControlSend + Sync>(
             match reply_rx.await {
                 Ok(Ok((new_topology, privacy_status, mapping_report))) => {
                     state.topology = new_topology.clone();
+                    // An explicit virtual-display command supersedes any unconfirmed poll snapshot.
+                    state.physical_topology_candidate = None;
                     let _ = ctl_tx.send(ControlMessage::DisplayTopologyChanged(new_topology));
                     if let Some(report) = mapping_report {
                         let mut seen = std::collections::BTreeSet::new();
@@ -2420,6 +2477,222 @@ impl CtlState {
     }
 }
 
+/// Fields that identify one physical display's hotplug state.
+///
+/// Virtual IDD outputs are filtered out of the projected set: they are owned by explicit
+/// virtual-display commands, so virtual-only additions, removals and mode changes are not
+/// hotplug events. `is_virtual_idd` participates through set membership, meaning a descriptor
+/// that flips between physical and virtual changes the projected set and is reported. The list
+/// is sorted by display id so display-order changes alone are not hotplug events.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PhysicalDisplayState {
+    display_id: u32,
+    is_virtual_idd: bool,
+    width: u32,
+    height: u32,
+    refresh_hz: u16,
+    dpi_scale_percent: u16,
+    desktop_x: i32,
+    desktop_y: i32,
+    is_primary: bool,
+}
+
+/// Projects a topology to the physical display set and the fields that constitute hotplug.
+fn physical_display_states(topology: &DisplayTopology) -> Vec<PhysicalDisplayState> {
+    let mut states: Vec<PhysicalDisplayState> = topology
+        .displays
+        .iter()
+        .filter(|display| !display.is_virtual_idd)
+        .map(|display| PhysicalDisplayState {
+            display_id: display.display_id,
+            is_virtual_idd: display.is_virtual_idd,
+            width: display.width,
+            height: display.height,
+            refresh_hz: display.refresh_hz,
+            dpi_scale_percent: display.dpi_scale_percent,
+            desktop_x: display.desktop_x,
+            desktop_y: display.desktop_y,
+            is_primary: display.is_primary,
+        })
+        .collect();
+    states.sort_by_key(|state| state.display_id);
+    states
+}
+
+/// Returns true only when the physical display set, geometry, mode, DPI, position or primary
+/// state changed. A physical/virtual reclassification changes the projected physical set and
+/// therefore counts; privacy-only and virtual-only differences do not.
+fn physical_display_topology_changed(
+    previous: &DisplayTopology,
+    current: &DisplayTopology,
+) -> bool {
+    physical_display_states(previous) != physical_display_states(current)
+}
+
+/// Builds the next advertised topology by updating only physical outputs from `observed`.
+///
+/// Virtual IDD outputs are copied verbatim from `current` so a physical hotplug can neither
+/// remove, rebuild nor rewrite them. Privacy blanking and Seamless sandbox markers are carried
+/// over from `current` because OS enumeration cannot report them. Existing physical displays
+/// keep their relative order; newly observed physical outputs are appended in display-id order.
+fn merge_physical_topology(
+    current: &DisplayTopology,
+    observed: &DisplayTopology,
+) -> DisplayTopology {
+    let observed_physical: BTreeMap<u32, &DisplayDescriptor> = observed
+        .displays
+        .iter()
+        .filter(|display| !display.is_virtual_idd)
+        .map(|display| (display.display_id, display))
+        .collect();
+    let virtual_ids: BTreeSet<u32> = current
+        .displays
+        .iter()
+        .filter(|display| display.is_virtual_idd)
+        .map(|display| display.display_id)
+        .collect();
+    let mut seen_physical = BTreeSet::new();
+    let mut displays = Vec::with_capacity(current.displays.len().max(observed_physical.len()));
+    for existing in &current.displays {
+        if existing.is_virtual_idd {
+            displays.push(existing.clone());
+            continue;
+        }
+        let Some(fresh) = observed_physical.get(&existing.display_id) else {
+            continue;
+        };
+        let mut descriptor = (*fresh).clone();
+        descriptor.is_virtual_idd = false;
+        descriptor.is_seamless_sandbox = existing.is_seamless_sandbox;
+        seen_physical.insert(existing.display_id);
+        displays.push(descriptor);
+    }
+    for (&display_id, fresh) in &observed_physical {
+        if seen_physical.contains(&display_id) || virtual_ids.contains(&display_id) {
+            continue;
+        }
+        let mut descriptor = (*fresh).clone();
+        descriptor.is_virtual_idd = false;
+        descriptor.is_seamless_sandbox = false;
+        displays.push(descriptor);
+    }
+    DisplayTopology {
+        displays,
+        privacy_blank_screen: current.privacy_blank_screen,
+    }
+}
+
+/// Creates the dedicated timer that drives physical topology polling at the fixed interval.
+///
+/// `interval_at` starts one full period in the future (never polling at session start) and
+/// `Delay` keeps missed ticks from bursting a backlog when the control loop was busy.
+fn physical_topology_poll_timer() -> tokio::time::Interval {
+    let mut timer = tokio::time::interval_at(
+        tokio::time::Instant::now() + PHYSICAL_TOPOLOGY_POLL_INTERVAL,
+        PHYSICAL_TOPOLOGY_POLL_INTERVAL,
+    );
+    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    timer
+}
+
+/// Queues one physical topology enumeration command on the media thread when polling is allowed.
+///
+/// Unauthenticated sessions never poll. At most one poll is in flight at a time; the caller
+/// invokes this on every tick of the fixed-interval timer, and a failed or slow read is retried
+/// on the next tick instead of amplifying retries.
+fn maybe_request_physical_topology_poll(
+    state: &CtlState,
+    media_tx: &std_mpsc::Sender<MediaCmd>,
+    in_flight: &mut bool,
+) -> Option<oneshot::Receiver<Result<DisplayTopology, String>>> {
+    if !state.authenticated || *in_flight {
+        return None;
+    }
+    let (reply, reply_rx) = oneshot::channel();
+    if media_tx
+        .send(MediaCmd::PollPhysicalTopology { reply })
+        .is_err()
+    {
+        return None;
+    }
+    *in_flight = true;
+    Some(reply_rx)
+}
+
+/// Waits for one media-thread physical topology reply with a bounded timeout.
+///
+/// A dropped reply or timeout is converted into a read error so the caller keeps the previous
+/// topology and retries only on the next fixed poll.
+async fn await_physical_topology_reply(
+    reply_rx: oneshot::Receiver<Result<DisplayTopology, String>>,
+    timeout: Duration,
+) -> Result<DisplayTopology, String> {
+    match tokio::time::timeout(timeout, reply_rx).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(_)) => Err("media thread stopped before replying to physical topology poll".into()),
+        Err(_) => Err("physical display topology poll timed out".into()),
+    }
+}
+
+/// Applies one OS physical-topology observation to an authenticated session.
+///
+/// The first observation of a physical change is held as a candidate; a second consecutive
+/// observation with the same physical state confirms it. A transient missing or partial output
+/// therefore never removes tracks and its recovery never adds them. On confirmation the merged
+/// topology (virtual IDD outputs, privacy flag and Seamless sandbox markers preserved) is
+/// committed to the backend before `DisplayTopologyChanged` and track resync, while track
+/// syncing stays behind the existing decoder-capability barrier. Failed or timed-out reads keep
+/// the previous topology and clear any unconfirmed candidate.
+async fn apply_physical_topology_update<S: ControlSend + Sync>(
+    state: &mut CtlState,
+    settings: &HostSettings,
+    media_tx: &std_mpsc::Sender<MediaCmd>,
+    ctl_tx: &S,
+    observation: Result<DisplayTopology, String>,
+) -> Result<bool, SessionFailure> {
+    if !state.authenticated {
+        state.physical_topology_candidate = None;
+        return Ok(false);
+    }
+    let observed = match observation {
+        Ok(observed) => observed,
+        Err(error) => {
+            state.physical_topology_candidate = None;
+            debug!(
+                %error,
+                "physical display topology poll failed; keeping previous topology"
+            );
+            return Ok(false);
+        }
+    };
+    let merged = merge_physical_topology(&state.topology, &observed);
+    if !physical_display_topology_changed(&state.topology, &merged) {
+        // Current topology is still authoritative; a transient partial or recovered snapshot
+        // clears any unconfirmed candidate without producing a Remove/Add.
+        state.physical_topology_candidate = None;
+        return Ok(false);
+    }
+    let confirmed = state
+        .physical_topology_candidate
+        .as_ref()
+        .is_some_and(|candidate| !physical_display_topology_changed(candidate, &observed));
+    if !confirmed {
+        state.physical_topology_candidate = Some(observed);
+        return Ok(false);
+    }
+    state.physical_topology_candidate = None;
+    info!(
+        previous_displays = state.topology.displays.len(),
+        next_displays = merged.displays.len(),
+        "physical display topology changed; announcing updated topology"
+    );
+    // Commit before any Configure/Close commands produced by sync_tracks (same FIFO channel).
+    let _ = media_tx.send(MediaCmd::ApplyPhysicalTopology(merged.clone()));
+    state.topology = merged.clone();
+    let _ = ctl_tx.send(ControlMessage::DisplayTopologyChanged(merged));
+    sync_tracks_if_capabilities_ready(state, settings, media_tx, ctl_tx).await?;
+    Ok(true)
+}
 /// Revoke in-flight work before announcing either a failed switch or a rejected Authenticate.
 async fn reject_application_capture<S: ControlSend + Sync>(
     state: &mut CtlState,
@@ -2975,6 +3248,13 @@ fn media_loop<S: ControlSend + Send + 'static>(
                     (topo, status, report)
                 });
                 let _ = reply.send(outcome);
+            }
+            Ok(MediaCmd::PollPhysicalTopology { reply }) => {
+                let observation = backend.enumerate_physical_topology();
+                let _ = reply.send(observation);
+            }
+            Ok(MediaCmd::ApplyPhysicalTopology(topology)) => {
+                backend.apply_physical_topology(topology);
             }
             Ok(MediaCmd::SetClipboard(payload)) => {
                 if let Err(err) = backend.set_clipboard(payload) {
@@ -3647,6 +3927,7 @@ mod tests {
                 active_display_ids: Vec::new(),
             },
             topology: info.topology.clone(),
+            physical_topology_candidate: None,
             privacy_updates: None,
             mapped_display_ids: None,
             caps: ClientCaps::default(),
@@ -4107,12 +4388,14 @@ mod tests {
         }
     }
 
-    #[derive(Debug, PartialEq, Eq)]
+    #[derive(Debug, Clone, PartialEq, Eq)]
     enum RecordedMediaCmd {
         Configure(u32),
         Close(u32),
         SetStreaming { on: bool, tracks: Vec<(u16, u32)> },
         AudioConfig { enabled: bool },
+        ApplyPhysicalTopology(Vec<u32>),
+        PollPhysicalTopology,
         Shutdown,
         Other,
     }
@@ -4150,6 +4433,23 @@ mod tests {
                         thread_log
                             .lock()
                             .push(RecordedMediaCmd::AudioConfig { enabled });
+                    }
+                    MediaCmd::ApplyPhysicalTopology(topology) => {
+                        thread_log
+                            .lock()
+                            .push(RecordedMediaCmd::ApplyPhysicalTopology(
+                                topology
+                                    .displays
+                                    .iter()
+                                    .map(|display| display.display_id)
+                                    .collect(),
+                            ));
+                    }
+                    MediaCmd::PollPhysicalTopology { reply } => {
+                        thread_log
+                            .lock()
+                            .push(RecordedMediaCmd::PollPhysicalTopology);
+                        let _ = reply.send(Err("poll not scripted in fake media thread".into()));
                     }
                     // Test-only FIFO barrier: all earlier queued commands are already handled.
                     MediaCmd::VirtualDisplay { reply, .. } => {
@@ -5120,6 +5420,13 @@ mod tests {
         pending_profile_updates: BTreeMap<u32, TrackProfile>,
         capture_block: Option<BlockingCapture>,
         next_frame_id: u32,
+        poll_observations: std::collections::VecDeque<Result<DisplayTopology, String>>,
+        poll_calls: usize,
+        applied_topologies: Vec<DisplayTopology>,
+        capture_bindings: BTreeSet<u32>,
+        released_capture_bindings: Vec<u32>,
+        virtual_removal_pending: BTreeSet<u32>,
+        shutdown_remove_retries: Vec<u32>,
     }
 
     impl FakeMediaBackendState {
@@ -5144,6 +5451,13 @@ mod tests {
                 pending_profile_updates: BTreeMap::new(),
                 capture_block: None,
                 next_frame_id: 0,
+                poll_observations: std::collections::VecDeque::new(),
+                poll_calls: 0,
+                applied_topologies: Vec::new(),
+                capture_bindings: BTreeSet::new(),
+                released_capture_bindings: Vec::new(),
+                virtual_removal_pending: BTreeSet::new(),
+                shutdown_remove_retries: Vec::new(),
             }
         }
     }
@@ -5161,6 +5475,79 @@ mod tests {
             self.state.lock().topology.clone()
         }
 
+        fn enumerate_physical_topology(&mut self) -> Result<DisplayTopology, String> {
+            let mut state = self.state.lock();
+            state.poll_calls += 1;
+            if let Some(observation) = state.poll_observations.pop_front() {
+                observation
+            } else {
+                Ok(state.topology.clone())
+            }
+        }
+
+        fn apply_physical_topology(&mut self, topology: DisplayTopology) {
+            let mut state = self.state.lock();
+            let before_virtual: Vec<_> = state
+                .topology
+                .displays
+                .iter()
+                .filter(|display| display.is_virtual_idd)
+                .cloned()
+                .collect();
+            let after_virtual: Vec<_> = topology
+                .displays
+                .iter()
+                .filter(|display| display.is_virtual_idd)
+                .cloned()
+                .collect();
+            assert_eq!(
+                before_virtual, after_virtual,
+                "a poll-driven physical apply must preserve virtual IDD descriptors verbatim"
+            );
+            // Model DXGI duplication/pending-cursor and GDI surface release for outputs the
+            // confirmed physical topology no longer contains.
+            let present_ids: BTreeSet<u32> = topology
+                .displays
+                .iter()
+                .map(|display| display.display_id)
+                .collect();
+            let released: Vec<u32> = state
+                .capture_bindings
+                .iter()
+                .filter(|display_id| !present_ids.contains(display_id))
+                .copied()
+                .collect();
+            for display_id in released {
+                state.capture_bindings.remove(&display_id);
+                state.released_capture_bindings.push(display_id);
+            }
+            state.applied_topologies.push(topology.clone());
+            state.topology = topology;
+        }
+
+        fn apply_virtual_display(
+            &mut self,
+            cmd: VirtualDisplayCommand,
+        ) -> Result<DisplayTopology, String> {
+            match cmd {
+                VirtualDisplayCommand::RemoveMonitor { display_id } => {
+                    let mut state = self.state.lock();
+                    let before = state.topology.displays.len();
+                    state.topology.displays.retain(|display| {
+                        !(display.display_id == display_id && display.is_virtual_idd)
+                    });
+                    if state.topology.displays.len() == before {
+                        return Err(format!("virtual display {display_id} not found"));
+                    }
+                    // Model an unconfirmed IDD remove: the output leaves the advertised topology
+                    // while ownership stays removal-pending until shutdown retries the remove.
+                    state.virtual_removal_pending.insert(display_id);
+                    Ok(state.topology.clone())
+                }
+                _ => Err("virtual display command not scripted in fake backend".into()),
+            }
+        }
+
         fn configure_track(
             &mut self,
             display_id: u32,
@@ -5175,6 +5562,7 @@ mod tests {
             if let Some(err) = state.configure_errors.get(&display_id) {
                 return Err(err.clone());
             }
+            state.capture_bindings.insert(display_id);
             Ok(state.profile)
         }
 
@@ -5270,6 +5658,14 @@ mod tests {
 
         fn inject_input(&mut self, _events: &[InputEvent]) -> Result<(), String> {
             Ok(())
+        }
+    }
+
+    impl Drop for FakeMediaBackend {
+        fn drop(&mut self) {
+            let mut state = self.state.lock();
+            let pending: Vec<u32> = state.virtual_removal_pending.iter().copied().collect();
+            state.shutdown_remove_retries.extend(pending);
         }
     }
 
@@ -7700,5 +8096,1103 @@ mod tests {
                 "{tagged}"
             );
         }
+    }
+
+    fn physical_descriptor(
+        display_id: u32,
+        is_primary: bool,
+        desktop_x: i32,
+        width: u32,
+        height: u32,
+    ) -> DisplayDescriptor {
+        DisplayDescriptor {
+            display_id,
+            name: format!("DISPLAY{display_id}"),
+            gpu_adapter_name: "RTX 5070 Ti".into(),
+            is_primary,
+            is_virtual_idd: false,
+            is_seamless_sandbox: false,
+            desktop_x,
+            desktop_y: 0,
+            width,
+            height,
+            refresh_hz: 60,
+            dpi_scale_percent: 100,
+            hdr_enabled: false,
+        }
+    }
+
+    fn virtual_idd_descriptor(display_id: u32, desktop_x: i32) -> DisplayDescriptor {
+        DisplayDescriptor {
+            display_id,
+            name: format!("PRISMA_IDD_{display_id}"),
+            gpu_adapter_name: "PrismaDesk Indirect Display Driver (IDD)".into(),
+            is_primary: false,
+            is_virtual_idd: true,
+            is_seamless_sandbox: false,
+            desktop_x,
+            desktop_y: 0,
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60,
+            dpi_scale_percent: 100,
+            hdr_enabled: false,
+        }
+    }
+
+    #[test]
+    fn physical_topology_comparison_tracks_only_physical_hotplug_fields() {
+        let base = DisplayTopology {
+            displays: vec![
+                physical_descriptor(0, true, 0, 1920, 1080),
+                physical_descriptor(1, false, 1920, 1920, 1080),
+                virtual_idd_descriptor(100, 3840),
+            ],
+            privacy_blank_screen: false,
+        };
+        assert!(!physical_display_topology_changed(&base, &base.clone()));
+
+        let mut virtual_only = base.clone();
+        virtual_only.displays[2].width = 1280;
+        virtual_only.displays[2].height = 720;
+        virtual_only.privacy_blank_screen = true;
+        assert!(
+            !physical_display_topology_changed(&base, &virtual_only),
+            "virtual-only and privacy-only differences are not physical hotplug events"
+        );
+
+        let mut reordered = base.clone();
+        reordered.displays.swap(0, 1);
+        assert!(
+            !physical_display_topology_changed(&base, &reordered),
+            "display list order alone is not a hotplug event"
+        );
+
+        let mut added = base.clone();
+        added
+            .displays
+            .push(physical_descriptor(2, false, 3840, 1024, 768));
+        assert!(
+            physical_display_topology_changed(&base, &added),
+            "physical addition"
+        );
+
+        let mut removed = base.clone();
+        removed.displays.retain(|display| display.display_id != 1);
+        assert!(
+            physical_display_topology_changed(&base, &removed),
+            "physical removal"
+        );
+
+        fn assert_changed(
+            base: &DisplayTopology,
+            context: &str,
+            mutate: impl FnOnce(&mut DisplayTopology),
+        ) {
+            let mut changed = base.clone();
+            mutate(&mut changed);
+            assert!(
+                physical_display_topology_changed(base, &changed),
+                "{context}"
+            );
+        }
+
+        assert_changed(&base, "width", |topology| {
+            topology.displays[0].width = 2560;
+        });
+        assert_changed(&base, "height", |topology| {
+            topology.displays[0].height = 1440;
+        });
+        assert_changed(&base, "refresh_hz", |topology| {
+            topology.displays[0].refresh_hz = 144;
+        });
+        assert_changed(&base, "dpi_scale_percent", |topology| {
+            topology.displays[0].dpi_scale_percent = 150;
+        });
+        assert_changed(&base, "negative desktop_x", |topology| {
+            topology.displays[1].desktop_x = -1024;
+        });
+        assert_changed(&base, "desktop_y", |topology| {
+            topology.displays[1].desktop_y = -1080;
+        });
+        assert_changed(&base, "primary flag", |topology| {
+            topology.displays[0].is_primary = false;
+            topology.displays[1].is_primary = true;
+        });
+        assert_changed(&base, "physical-to-virtual reclassification", |topology| {
+            topology.displays[1].is_virtual_idd = true;
+        });
+    }
+
+    #[test]
+    fn merge_physical_topology_preserves_current_virtual_outputs_and_session_flags() {
+        let mut current_virtual = virtual_idd_descriptor(100, 3840);
+        current_virtual.is_seamless_sandbox = true;
+        let current = DisplayTopology {
+            displays: vec![
+                physical_descriptor(0, true, 0, 1920, 1080),
+                current_virtual.clone(),
+                physical_descriptor(1, false, 1920, 1920, 1080),
+            ],
+            privacy_blank_screen: true,
+        };
+
+        let mut observed_virtual = current_virtual.clone();
+        observed_virtual.width = 640;
+        observed_virtual.height = 480;
+        observed_virtual.desktop_x = 4096;
+        let observed = DisplayTopology {
+            displays: vec![
+                physical_descriptor(0, true, 0, 2560, 1440),
+                observed_virtual,
+                physical_descriptor(2, false, -1024, 1024, 768),
+                physical_descriptor(100, false, 500, 800, 600),
+            ],
+            privacy_blank_screen: false,
+        };
+        let merged = merge_physical_topology(&current, &observed);
+        assert!(merged.privacy_blank_screen);
+        let ids: Vec<u32> = merged.displays.iter().map(|d| d.display_id).collect();
+        assert_eq!(
+            ids,
+            vec![0, 100, 2],
+            "virtual stays in place, removed physical 1 drops, new physical 2 appends, and a collision with virtual id 100 is ignored"
+        );
+        let merged_virtual = merged
+            .displays
+            .iter()
+            .find(|d| d.display_id == 100)
+            .expect("virtual display kept");
+        assert_eq!(
+            merged_virtual, &current_virtual,
+            "virtual descriptor stays verbatim despite OS rewriting it"
+        );
+        let merged_physical = merged
+            .displays
+            .iter()
+            .find(|d| d.display_id == 0)
+            .expect("physical display refreshed");
+        assert_eq!(
+            (merged_physical.width, merged_physical.height),
+            (2560, 1440)
+        );
+        let new_physical = merged
+            .displays
+            .iter()
+            .find(|d| d.display_id == 2)
+            .expect("new physical display appended");
+        assert_eq!(new_physical.desktop_x, -1024);
+        assert!(!new_physical.is_virtual_idd);
+        assert!(!new_physical.is_seamless_sandbox);
+        assert_eq!(
+            merged
+                .displays
+                .iter()
+                .filter(|d| d.display_id == 100)
+                .count(),
+            1
+        );
+
+        let observed_without_virtual = DisplayTopology {
+            displays: vec![
+                physical_descriptor(0, true, 0, 1920, 1080),
+                physical_descriptor(1, false, 1920, 1920, 1080),
+            ],
+            privacy_blank_screen: false,
+        };
+        let merged = merge_physical_topology(&current, &observed_without_virtual);
+        assert!(
+            merged
+                .displays
+                .iter()
+                .any(|d| d.display_id == 100 && d.is_virtual_idd),
+            "an OS snapshot missing the virtual output must not remove it"
+        );
+        assert!(!physical_display_topology_changed(&current, &merged));
+    }
+
+    #[tokio::test]
+    async fn physical_poll_requires_auth_and_runs_on_fixed_single_flight_interval() {
+        assert_eq!(PHYSICAL_TOPOLOGY_POLL_INTERVAL, Duration::from_millis(500));
+        assert_eq!(PHYSICAL_TOPOLOGY_ENUM_TIMEOUT, Duration::from_secs(2));
+
+        let (_params, info) = test_params(0xE060_0010, "Secret99");
+        let (media_tx, media_rx) = std_mpsc::channel::<MediaCmd>();
+        let mut state = test_state(
+            &info,
+            direct_ip(40),
+            Arc::new(Mutex::new(AuthThrottle::new())),
+        );
+        let mut in_flight = false;
+
+        assert_eq!(
+            physical_topology_poll_timer().period(),
+            Duration::from_millis(500),
+            "the dedicated poll timer must tick every 500 ms"
+        );
+        assert!(
+            maybe_request_physical_topology_poll(&state, &media_tx, &mut in_flight).is_none(),
+            "unauthenticated sessions must not poll"
+        );
+        assert!(media_rx.try_recv().is_err());
+        assert!(!in_flight);
+
+        state.authenticated = true;
+        let reply_rx = maybe_request_physical_topology_poll(&state, &media_tx, &mut in_flight)
+            .expect("authenticated session polls on the timer tick");
+        assert!(in_flight);
+        match media_rx.try_recv().expect("poll command queued") {
+            MediaCmd::PollPhysicalTopology { reply } => {
+                reply.send(Ok(info.topology.clone())).expect("poll reply");
+            }
+            _ => panic!("expected PollPhysicalTopology"),
+        }
+        assert_eq!(
+            reply_rx
+                .await
+                .expect("poll reply received")
+                .expect("observation"),
+            info.topology
+        );
+        assert!(
+            maybe_request_physical_topology_poll(&state, &media_tx, &mut in_flight).is_none(),
+            "only one poll may be in flight"
+        );
+        assert!(media_rx.try_recv().is_err());
+        assert!(in_flight);
+        in_flight = false;
+        let _second = maybe_request_physical_topology_poll(&state, &media_tx, &mut in_flight)
+            .expect("next fixed poll after the reply");
+        assert!(in_flight);
+    }
+
+    #[tokio::test]
+    async fn physical_poll_reply_timeout_is_treated_as_read_failure() {
+        let (_reply_tx, reply_rx) = oneshot::channel::<Result<DisplayTopology, String>>();
+        let started = Instant::now();
+        let result = await_physical_topology_reply(reply_rx, Duration::from_millis(25)).await;
+        let error = result.expect_err("an unanswered poll must time out");
+        assert!(error.contains("timed out"), "unexpected error: {error}");
+        assert!(started.elapsed() >= Duration::from_millis(20));
+
+        let (reply_tx, reply_rx) = oneshot::channel::<Result<DisplayTopology, String>>();
+        drop(reply_tx);
+        let error = await_physical_topology_reply(reply_rx, Duration::from_secs(1))
+            .await
+            .expect_err("a dropped media reply is a read failure");
+        assert!(error.contains("media thread"), "unexpected error: {error}");
+    }
+
+    #[tokio::test]
+    async fn unauthenticated_physical_observation_is_ignored() {
+        let (params, _) = test_params(0xE060_0017, "Secret99");
+        let info = two_display_info();
+        let mut state = test_state(
+            &info,
+            direct_ip(47),
+            Arc::new(Mutex::new(AuthThrottle::new())),
+        );
+        let (media_tx, media_rx) = std_mpsc::channel::<MediaCmd>();
+        let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel();
+        let mut removed = info.topology.clone();
+        removed.displays.retain(|display| display.display_id != 1);
+        for _ in 0..2 {
+            assert!(
+                !apply_physical_topology_update(
+                    &mut state,
+                    &params.settings,
+                    &media_tx,
+                    &ctl_tx,
+                    Ok(removed.clone()),
+                )
+                .await
+                .expect("unauthenticated observation is ignored")
+            );
+        }
+        assert!(state.physical_topology_candidate.is_none());
+        assert_eq!(state.topology.displays, info.topology.displays);
+        assert!(media_rx.try_recv().is_err());
+        assert!(ctl_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn transient_partial_physical_poll_recovers_without_remove_or_add() {
+        let info = two_display_info();
+        let (params, _) = test_params(0xE060_0011, "Secret99");
+        let fake_state = Arc::new(Mutex::new({
+            let mut fake =
+                FakeMediaBackendState::new(e10_profile(VideoCodec::H264, ChromaFormat::Yuv420));
+            fake.topology = info.topology.clone();
+            fake
+        }));
+        let media = FakeMediaLoop::start(Arc::clone(&fake_state)).await;
+        let mut state = test_state(
+            &info,
+            direct_ip(41),
+            Arc::new(Mutex::new(AuthThrottle::new())),
+        );
+        state.authenticated = true;
+        state.capabilities_ready = true;
+        state.view_mode = f05_desktop_mode();
+        state.media = Arc::clone(&media.media);
+        let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel();
+        sync_tracks(&mut state, &params.settings, &media.media_tx, &ctl_tx)
+            .await
+            .expect("initial tracks");
+        while ctl_rx.try_recv().is_ok() {}
+        assert_eq!(state.tracks.len(), 2);
+        {
+            let fake = fake_state.lock();
+            assert_eq!(fake.configure_calls, vec![0, 1]);
+            assert_eq!(fake.capture_bindings, BTreeSet::from([0, 1]));
+        }
+
+        let mut missing = info.topology.clone();
+        missing.displays.retain(|display| display.display_id != 1);
+        assert!(
+            !apply_physical_topology_update(
+                &mut state,
+                &params.settings,
+                &media.media_tx,
+                &ctl_tx,
+                Ok(missing.clone()),
+            )
+            .await
+            .expect("transient missing first poll")
+        );
+        assert!(state.physical_topology_candidate.is_some());
+        assert_eq!(state.topology.displays, info.topology.displays);
+        assert_eq!(state.tracks.len(), 2);
+
+        assert!(
+            !apply_physical_topology_update(
+                &mut state,
+                &params.settings,
+                &media.media_tx,
+                &ctl_tx,
+                Ok(info.topology.clone()),
+            )
+            .await
+            .expect("recovered poll")
+        );
+        assert!(state.physical_topology_candidate.is_none());
+        assert_eq!(state.topology.displays, info.topology.displays);
+        assert_eq!(state.tracks.len(), 2);
+
+        let mut extra = info.topology.clone();
+        extra
+            .displays
+            .push(physical_descriptor(2, false, 3840, 1024, 768));
+        assert!(
+            !apply_physical_topology_update(
+                &mut state,
+                &params.settings,
+                &media.media_tx,
+                &ctl_tx,
+                Ok(extra),
+            )
+            .await
+            .expect("transient addition first poll")
+        );
+        assert!(state.physical_topology_candidate.is_some());
+        assert!(
+            !apply_physical_topology_update(
+                &mut state,
+                &params.settings,
+                &media.media_tx,
+                &ctl_tx,
+                Ok(info.topology.clone()),
+            )
+            .await
+            .expect("recovered addition poll")
+        );
+        assert!(state.physical_topology_candidate.is_none());
+
+        assert!(ctl_rx.try_recv().is_err(), "no topology or track events");
+        let fake = fake_state.lock();
+        assert!(fake.applied_topologies.is_empty());
+        assert!(fake.released_capture_bindings.is_empty());
+        assert_eq!(fake.capture_bindings, BTreeSet::from([0, 1]));
+        assert!(fake.close_calls.is_empty());
+        assert_eq!(fake.configure_calls, vec![0, 1]);
+    }
+
+    #[tokio::test]
+    async fn physical_hotplug_keeps_removal_pending_virtual_and_retries_remove() {
+        let (params, _) = test_params(0xE060_0012, "Secret99");
+        let initial = f05_info();
+        let advertised_virtual = initial
+            .topology
+            .displays
+            .iter()
+            .find(|display| display.is_virtual_idd)
+            .cloned()
+            .expect("initial virtual display");
+        let fake_state = Arc::new(Mutex::new({
+            let mut fake =
+                FakeMediaBackendState::new(e10_profile(VideoCodec::H264, ChromaFormat::Yuv420));
+            fake.topology = initial.topology.clone();
+            fake
+        }));
+        let media = FakeMediaLoop::start(Arc::clone(&fake_state)).await;
+        let mut state = test_state(
+            &initial,
+            direct_ip(42),
+            Arc::new(Mutex::new(AuthThrottle::new())),
+        );
+        state.authenticated = true;
+        state.capabilities_ready = false;
+        state.view_mode = f05_desktop_mode();
+        state.media = Arc::clone(&media.media);
+        let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel();
+        let (retx_tx, _retx_rx) = mpsc::channel::<(u64, u16, u64, EncodedVideoShard)>(1);
+
+        // Unconfirmed remove: the virtual output leaves the advertised topology, but the
+        // controller keeps RemovalPending ownership and the OS may still enumerate that ID.
+        handle_event(
+            &params,
+            &params.settings,
+            &initial,
+            &mut state,
+            InboundMediaEvent::Control(ControlMessage::VirtualDisplay(
+                VirtualDisplayCommand::RemoveMonitor { display_id: 100 },
+            )),
+            &media.media_tx,
+            &ctl_tx,
+            &retx_tx,
+            Instant::now(),
+        )
+        .await
+        .expect("unconfirmed remove delivered");
+        assert!(
+            state
+                .topology
+                .displays
+                .iter()
+                .all(|display| !display.is_virtual_idd)
+        );
+        {
+            let fake = fake_state.lock();
+            assert_eq!(fake.virtual_removal_pending, BTreeSet::from([100]));
+            assert!(
+                fake.topology
+                    .displays
+                    .iter()
+                    .all(|display| !display.is_virtual_idd)
+            );
+        }
+        while ctl_rx.try_recv().is_ok() {}
+
+        state.capabilities_ready = true;
+        let observation = DisplayTopology {
+            displays: vec![
+                physical_descriptor(0, true, 0, 1920, 1080),
+                physical_descriptor(1, false, 1920, 1920, 1080),
+                advertised_virtual,
+            ],
+            privacy_blank_screen: false,
+        };
+        assert!(
+            !apply_physical_topology_update(
+                &mut state,
+                &params.settings,
+                &media.media_tx,
+                &ctl_tx,
+                Ok(observation.clone()),
+            )
+            .await
+            .expect("first hotplug poll")
+        );
+        assert!(state.physical_topology_candidate.is_some());
+        assert!(ctl_rx.try_recv().is_err());
+        {
+            let fake = fake_state.lock();
+            assert!(fake.applied_topologies.is_empty());
+            assert_eq!(fake.virtual_removal_pending, BTreeSet::from([100]));
+        }
+        assert!(
+            apply_physical_topology_update(
+                &mut state,
+                &params.settings,
+                &media.media_tx,
+                &ctl_tx,
+                Ok(observation),
+            )
+            .await
+            .expect("confirmed hotplug poll")
+        );
+        let announced: Vec<DisplayTopology> = std::iter::from_fn(|| ctl_rx.try_recv().ok())
+            .filter_map(|message| match message {
+                ControlMessage::DisplayTopologyChanged(topology) => Some(topology),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(announced.len(), 1);
+        let announced_ids: Vec<u32> = announced[0]
+            .displays
+            .iter()
+            .map(|display| display.display_id)
+            .collect();
+        assert_eq!(
+            announced_ids,
+            vec![0, 1],
+            "the stale OS virtual output must not be re-advertised"
+        );
+        assert!(
+            announced[0]
+                .displays
+                .iter()
+                .all(|display| !display.is_virtual_idd)
+        );
+        let state_ids: Vec<u32> = state
+            .topology
+            .displays
+            .iter()
+            .map(|display| display.display_id)
+            .collect();
+        assert_eq!(state_ids, vec![0, 1]);
+        {
+            let fake = fake_state.lock();
+            assert_eq!(fake.applied_topologies.len(), 1);
+            let applied_ids: Vec<u32> = fake.applied_topologies[0]
+                .displays
+                .iter()
+                .map(|display| display.display_id)
+                .collect();
+            assert_eq!(applied_ids, vec![0, 1]);
+            assert_eq!(
+                fake.virtual_removal_pending,
+                BTreeSet::from([100]),
+                "physical polling must not release RemovalPending ownership"
+            );
+            assert!(fake.shutdown_remove_retries.is_empty());
+        }
+        drop(media);
+        let fake = fake_state.lock();
+        assert_eq!(
+            fake.shutdown_remove_retries,
+            vec![100],
+            "teardown must still retry remove for the RemovalPending virtual display"
+        );
+    }
+
+    #[tokio::test]
+    async fn physical_hotplug_addition_confirms_and_configures_new_track() {
+        let info = f05_info();
+        let (params, _) = test_params(0xE060_0013, "Secret99");
+        let fake_state = Arc::new(Mutex::new({
+            let mut fake =
+                FakeMediaBackendState::new(e10_profile(VideoCodec::H264, ChromaFormat::Yuv420));
+            fake.topology = info.topology.clone();
+            fake
+        }));
+        let media = FakeMediaLoop::start(Arc::clone(&fake_state)).await;
+        let mut state = test_state(
+            &info,
+            direct_ip(43),
+            Arc::new(Mutex::new(AuthThrottle::new())),
+        );
+        state.authenticated = true;
+        state.capabilities_ready = true;
+        state.view_mode = f05_desktop_mode();
+        state.media = Arc::clone(&media.media);
+        let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel();
+        sync_tracks(&mut state, &params.settings, &media.media_tx, &ctl_tx)
+            .await
+            .expect("initial track");
+        while ctl_rx.try_recv().is_ok() {}
+        assert_eq!(state.tracks, BTreeMap::from([(1, 0)]));
+        let virtual_before = info
+            .topology
+            .displays
+            .iter()
+            .find(|display| display.is_virtual_idd)
+            .cloned()
+            .expect("virtual display");
+
+        let mut stale_virtual = virtual_before.clone();
+        stale_virtual.width = 640;
+        stale_virtual.height = 480;
+        stale_virtual.desktop_x = 4096;
+        let observation = DisplayTopology {
+            displays: vec![
+                physical_descriptor(0, true, 0, 1920, 1080),
+                physical_descriptor(1, false, -1024, 1024, 768),
+                stale_virtual,
+            ],
+            privacy_blank_screen: false,
+        };
+        assert!(
+            !apply_physical_topology_update(
+                &mut state,
+                &params.settings,
+                &media.media_tx,
+                &ctl_tx,
+                Ok(observation.clone()),
+            )
+            .await
+            .expect("first poll")
+        );
+        assert!(state.physical_topology_candidate.is_some());
+        assert_eq!(state.topology.displays, info.topology.displays);
+        assert!(ctl_rx.try_recv().is_err());
+        {
+            let fake = fake_state.lock();
+            assert!(fake.applied_topologies.is_empty());
+            assert_eq!(fake.configure_calls, vec![0]);
+        }
+        assert!(
+            apply_physical_topology_update(
+                &mut state,
+                &params.settings,
+                &media.media_tx,
+                &ctl_tx,
+                Ok(observation),
+            )
+            .await
+            .expect("second poll")
+        );
+        let messages: Vec<ControlMessage> = std::iter::from_fn(|| ctl_rx.try_recv().ok()).collect();
+        let announced = messages
+            .iter()
+            .find_map(|message| match message {
+                ControlMessage::DisplayTopologyChanged(topology) => Some(topology.clone()),
+                _ => None,
+            })
+            .expect("DisplayTopologyChanged");
+        let ids: Vec<u32> = announced.displays.iter().map(|d| d.display_id).collect();
+        assert_eq!(ids, vec![0, 100, 1]);
+        let announced_virtual = announced
+            .displays
+            .iter()
+            .find(|display| display.is_virtual_idd)
+            .expect("virtual display preserved");
+        assert_eq!(
+            announced_virtual, &virtual_before,
+            "an OS rewrite of the virtual output must be ignored"
+        );
+        let added = announced
+            .displays
+            .iter()
+            .find(|display| display.display_id == 1)
+            .expect("new physical display");
+        assert_eq!(added.desktop_x, -1024);
+        assert_eq!(added.width, 1024);
+        assert_eq!(added.height, 768);
+        assert!(
+            messages.iter().any(|message| matches!(
+                message,
+                ControlMessage::ConfigureVideoTrack(config)
+                    if config.track_id == 2 && config.target_id == 1
+            )),
+            "new display track announced: {messages:?}"
+        );
+        assert_eq!(
+            state
+                .topology
+                .displays
+                .iter()
+                .map(|display| display.display_id)
+                .collect::<Vec<_>>(),
+            vec![0, 100, 1]
+        );
+        assert_eq!(state.tracks, BTreeMap::from([(1, 0), (2, 1)]));
+        let fake = fake_state.lock();
+        assert_eq!(fake.applied_topologies.len(), 1);
+        assert_eq!(
+            fake.applied_topologies[0]
+                .displays
+                .iter()
+                .map(|display| display.display_id)
+                .collect::<Vec<_>>(),
+            vec![0, 100, 1]
+        );
+        assert_eq!(fake.configure_calls, vec![0, 0, 1]);
+        assert_eq!(fake.capture_bindings, BTreeSet::from([0, 1]));
+    }
+
+    #[tokio::test]
+    async fn physical_mode_dpi_primary_change_updates_topology_after_confirmation() {
+        let info = BackendInfo {
+            name: "Test Backend".into(),
+            topology: DisplayTopology {
+                displays: vec![
+                    physical_descriptor(0, true, 0, 1920, 1080),
+                    physical_descriptor(1, false, 1920, 1920, 1080),
+                ],
+                privacy_blank_screen: true,
+            },
+            supports_display_reconciliation: false,
+        };
+        let (params, _) = test_params(0xE060_0014, "Secret99");
+        let (media_tx, media_log, thread) = spawn_fake_media_thread();
+        let mut state = test_state(
+            &info,
+            direct_ip(44),
+            Arc::new(Mutex::new(AuthThrottle::new())),
+        );
+        state.authenticated = true;
+        state.capabilities_ready = false;
+        state.view_mode = f05_desktop_mode();
+        let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel();
+        let mut observed = info.topology.clone();
+        observed.privacy_blank_screen = false;
+        observed.displays[0].width = 2560;
+        observed.displays[0].height = 1440;
+        observed.displays[0].refresh_hz = 144;
+        observed.displays[0].dpi_scale_percent = 150;
+        observed.displays[0].is_primary = false;
+        observed.displays[1].is_primary = true;
+        observed.displays[1].desktop_x = -1024;
+        observed.displays[1].desktop_y = 120;
+        assert!(
+            !apply_physical_topology_update(
+                &mut state,
+                &params.settings,
+                &media_tx,
+                &ctl_tx,
+                Ok(observed.clone()),
+            )
+            .await
+            .expect("first poll")
+        );
+        assert!(ctl_rx.try_recv().is_err());
+        assert_eq!(state.topology, info.topology);
+        assert!(
+            apply_physical_topology_update(
+                &mut state,
+                &params.settings,
+                &media_tx,
+                &ctl_tx,
+                Ok(observed),
+            )
+            .await
+            .expect("second poll")
+        );
+        flush_fake_media(&media_tx).await;
+        let messages: Vec<ControlMessage> = std::iter::from_fn(|| ctl_rx.try_recv().ok()).collect();
+        let announced = messages
+            .iter()
+            .find_map(|message| match message {
+                ControlMessage::DisplayTopologyChanged(topology) => Some(topology.clone()),
+                _ => None,
+            })
+            .expect("DisplayTopologyChanged");
+        assert!(
+            announced.privacy_blank_screen,
+            "privacy flag is preserved from the session topology"
+        );
+        let first = announced
+            .displays
+            .iter()
+            .find(|display| display.display_id == 0)
+            .expect("display 0");
+        assert_eq!(
+            (
+                first.width,
+                first.height,
+                first.refresh_hz,
+                first.dpi_scale_percent,
+                first.is_primary
+            ),
+            (2560, 1440, 144, 150, false)
+        );
+        let second = announced
+            .displays
+            .iter()
+            .find(|display| display.display_id == 1)
+            .expect("display 1");
+        assert_eq!(
+            (second.desktop_x, second.desktop_y, second.is_primary),
+            (-1024, 120, true)
+        );
+        assert_eq!(state.topology.displays, announced.displays);
+        let log = media_log.lock().clone();
+        assert_eq!(
+            log,
+            vec![RecordedMediaCmd::ApplyPhysicalTopology(vec![0, 1])]
+        );
+        drop(media_tx);
+        thread.join().expect("fake media thread");
+    }
+
+    #[tokio::test]
+    async fn physical_hotplug_announces_before_capability_barrier_but_defers_tracks() {
+        let info = f05_info();
+        let (params, _) = test_params(0xE060_0015, "Secret99");
+        let (media_tx, media_log, thread) = spawn_fake_media_thread();
+        let mut state = test_state(
+            &info,
+            direct_ip(45),
+            Arc::new(Mutex::new(AuthThrottle::new())),
+        );
+        state.authenticated = true;
+        state.capabilities_ready = false;
+        state.view_mode = f05_desktop_mode();
+        let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel();
+        let mut observed = info.topology.clone();
+        observed
+            .displays
+            .push(physical_descriptor(1, false, 3840, 1024, 768));
+        let mut confirmed = false;
+        for _ in 0..2 {
+            confirmed = apply_physical_topology_update(
+                &mut state,
+                &params.settings,
+                &media_tx,
+                &ctl_tx,
+                Ok(observed.clone()),
+            )
+            .await
+            .expect("poll");
+        }
+        assert!(confirmed);
+        flush_fake_media(&media_tx).await;
+        let messages: Vec<ControlMessage> = std::iter::from_fn(|| ctl_rx.try_recv().ok()).collect();
+        assert!(messages.iter().any(|message| matches!(
+            message,
+            ControlMessage::DisplayTopologyChanged(topology)
+                if topology.displays.iter().any(|display| display.display_id == 1)
+        )));
+        assert!(
+            !messages.iter().any(|message| matches!(
+                message,
+                ControlMessage::ConfigureVideoTrack(_) | ControlMessage::RemoveVideoTrack { .. }
+            )),
+            "track announcements wait for the capability barrier: {messages:?}"
+        );
+        assert!(state.tracks.is_empty());
+        assert_eq!(
+            state
+                .topology
+                .displays
+                .iter()
+                .map(|display| display.display_id)
+                .collect::<Vec<_>>(),
+            vec![0, 100, 1]
+        );
+        assert_eq!(
+            media_log.lock().clone(),
+            vec![RecordedMediaCmd::ApplyPhysicalTopology(vec![0, 100, 1])]
+        );
+        drop(media_tx);
+        thread.join().expect("fake media thread");
+    }
+
+    #[tokio::test]
+    async fn physical_poll_failure_and_timeout_keep_topology_and_clear_pending_confirmation() {
+        let info = two_display_info();
+        let (params, _) = test_params(0xE060_0016, "Secret99");
+        let (media_tx, media_log, thread) = spawn_fake_media_thread();
+        let mut state = test_state(
+            &info,
+            direct_ip(46),
+            Arc::new(Mutex::new(AuthThrottle::new())),
+        );
+        state.authenticated = true;
+        state.capabilities_ready = false;
+        state.view_mode = f05_desktop_mode();
+        state.tracks = BTreeMap::from([(1, 0), (2, 1)]);
+        let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel();
+        let mut removed = info.topology.clone();
+        removed.displays.retain(|display| display.display_id != 1);
+        assert!(
+            !apply_physical_topology_update(
+                &mut state,
+                &params.settings,
+                &media_tx,
+                &ctl_tx,
+                Ok(removed.clone()),
+            )
+            .await
+            .expect("first poll")
+        );
+        assert!(state.physical_topology_candidate.is_some());
+        assert!(
+            !apply_physical_topology_update(
+                &mut state,
+                &params.settings,
+                &media_tx,
+                &ctl_tx,
+                Err("physical display topology poll timed out".into()),
+            )
+            .await
+            .expect("timed-out poll")
+        );
+        assert!(state.physical_topology_candidate.is_none());
+        assert_eq!(state.topology, info.topology);
+        assert_eq!(state.tracks.len(), 2);
+        assert!(ctl_rx.try_recv().is_err());
+        assert!(
+            media_log.lock().is_empty(),
+            "a failed poll must send no backend command"
+        );
+
+        assert!(
+            !apply_physical_topology_update(
+                &mut state,
+                &params.settings,
+                &media_tx,
+                &ctl_tx,
+                Ok(removed.clone()),
+            )
+            .await
+            .expect("post-failure first poll")
+        );
+        assert!(
+            apply_physical_topology_update(
+                &mut state,
+                &params.settings,
+                &media_tx,
+                &ctl_tx,
+                Ok(removed),
+            )
+            .await
+            .expect("post-failure second poll")
+        );
+        flush_fake_media(&media_tx).await;
+        let messages: Vec<ControlMessage> = std::iter::from_fn(|| ctl_rx.try_recv().ok()).collect();
+        assert!(messages.iter().any(|message| matches!(
+            message,
+            ControlMessage::DisplayTopologyChanged(topology)
+                if topology
+                    .displays
+                    .iter()
+                    .map(|display| display.display_id)
+                    .collect::<Vec<_>>()
+                    == vec![0, 100]
+        )));
+        assert_eq!(
+            state
+                .topology
+                .displays
+                .iter()
+                .map(|display| display.display_id)
+                .collect::<Vec<_>>(),
+            vec![0, 100]
+        );
+        assert_eq!(
+            media_log.lock().clone(),
+            vec![RecordedMediaCmd::ApplyPhysicalTopology(vec![0, 100])]
+        );
+        drop(media_tx);
+        thread.join().expect("fake media thread");
+    }
+
+    #[tokio::test]
+    async fn physical_removal_poll_releases_capture_binding_before_track_close() {
+        let info = two_display_info();
+        let (params, _) = test_params(0xE060_0018, "Secret99");
+        let fake_state = Arc::new(Mutex::new({
+            let mut fake =
+                FakeMediaBackendState::new(e10_profile(VideoCodec::H264, ChromaFormat::Yuv420));
+            fake.topology = info.topology.clone();
+            fake
+        }));
+        let media = FakeMediaLoop::start(Arc::clone(&fake_state)).await;
+        let mut state = test_state(
+            &info,
+            direct_ip(48),
+            Arc::new(Mutex::new(AuthThrottle::new())),
+        );
+        state.authenticated = true;
+        state.capabilities_ready = true;
+        state.view_mode = f05_desktop_mode();
+        state.media = Arc::clone(&media.media);
+        let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel();
+        sync_tracks(&mut state, &params.settings, &media.media_tx, &ctl_tx)
+            .await
+            .expect("initial tracks");
+        while ctl_rx.try_recv().is_ok() {}
+        assert_eq!(state.tracks, BTreeMap::from([(1, 0), (2, 1)]));
+        {
+            let fake = fake_state.lock();
+            assert_eq!(fake.configure_calls, vec![0, 1]);
+            assert_eq!(fake.capture_bindings, BTreeSet::from([0, 1]));
+            assert!(fake.released_capture_bindings.is_empty());
+            assert!(fake.close_calls.is_empty());
+        }
+
+        let mut removed_observation = info.topology.clone();
+        removed_observation
+            .displays
+            .retain(|display| display.display_id != 1);
+        assert!(
+            !apply_physical_topology_update(
+                &mut state,
+                &params.settings,
+                &media.media_tx,
+                &ctl_tx,
+                Ok(removed_observation.clone()),
+            )
+            .await
+            .expect("first poll")
+        );
+        {
+            let fake = fake_state.lock();
+            assert!(fake.applied_topologies.is_empty());
+            assert_eq!(
+                fake.capture_bindings,
+                BTreeSet::from([0, 1]),
+                "an unconfirmed partial observation must not release bindings"
+            );
+            assert_eq!(state.tracks, BTreeMap::from([(1, 0), (2, 1)]));
+        }
+        assert!(
+            apply_physical_topology_update(
+                &mut state,
+                &params.settings,
+                &media.media_tx,
+                &ctl_tx,
+                Ok(removed_observation),
+            )
+            .await
+            .expect("second poll")
+        );
+        let messages: Vec<ControlMessage> = std::iter::from_fn(|| ctl_rx.try_recv().ok()).collect();
+        assert!(
+            messages.iter().any(|message| matches!(
+                message,
+                ControlMessage::DisplayTopologyChanged(topology)
+                    if topology
+                        .displays
+                        .iter()
+                        .map(|display| display.display_id)
+                        .collect::<Vec<_>>()
+                        == vec![0, 100]
+            )),
+            "topology announcement preserves virtual 100: {messages:?}"
+        );
+        assert!(
+            messages
+                .iter()
+                .any(|message| matches!(message, ControlMessage::RemoveVideoTrack { track_id: 2 }))
+        );
+        assert!(messages.iter().any(|message| matches!(
+            message,
+            ControlMessage::ConfigureVideoTrack(config)
+                if config.track_id == 1 && config.target_id == 0
+        )));
+        assert_eq!(state.tracks, BTreeMap::from([(1, 0)]));
+        let fake = fake_state.lock();
+        assert_eq!(
+            fake.released_capture_bindings,
+            vec![1],
+            "confirmed disappearance must release the removed output's capture binding immediately"
+        );
+        assert_eq!(fake.capture_bindings, BTreeSet::from([0]));
+        assert_eq!(fake.close_calls, vec![1]);
+        assert_eq!(fake.applied_topologies.len(), 1);
+        assert_eq!(
+            fake.applied_topologies[0]
+                .displays
+                .iter()
+                .map(|display| display.display_id)
+                .collect::<Vec<_>>(),
+            vec![0, 100]
+        );
+        assert!(fake.virtual_removal_pending.is_empty());
+        assert_eq!(fake.configure_calls, vec![0, 1, 0]);
+        assert_eq!(state.topology.displays, fake.applied_topologies[0].displays);
     }
 }
