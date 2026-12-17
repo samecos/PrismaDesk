@@ -42,11 +42,11 @@ use prismadesk_net::{
     write_signaling_frame_auto,
 };
 use prismadesk_proto::{
-    AudioCaptureScope, AudioPacket, ClipboardFormatKind, ClipboardPayload, ControlMessage,
-    CursorFastUpdate, DEFAULT_SIGNALING_PORT, DEFAULT_STUN_PRIMARY_PORT,
+    AudioCaptureScope, AudioPacket, ChromaFormat, ClipboardFormatKind, ClipboardPayload,
+    ControlMessage, CursorFastUpdate, DEFAULT_SIGNALING_PORT, DEFAULT_STUN_PRIMARY_PORT,
     DEFAULT_STUN_SECONDARY_PORT, DeviceRole, DisplayMappingReport, DisplayMappingStatus,
     EncodeQualityMode, SeamlessClientCommand, SeamlessWindowEvent, SessionViewMode,
-    SignalingMessage, VideoFeedback, VideoTrackConfig, VirtualDisplayCommand,
+    SignalingMessage, VideoCodec, VideoFeedback, VideoTrackConfig, VirtualDisplayCommand,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -725,7 +725,8 @@ pub struct HostSessionEngine {
     clipboard: WinClipboardManager,
     /// Most recent clipboard payload written from the remote or polled from the local OS.
     last_clipboard: Option<ClipboardPayload>,
-    /// Queued `ConfigureVideoTrack` announcements produced by encoder fallback paths.
+    /// Queued per-track control messages (`ConfigureVideoTrack` fallback announcements and
+    /// `RemoveVideoTrack` failures) produced by encoder fallback and failure paths.
     ///
     /// Drained by the session media task and sent on the reliable control FIFO before the
     /// frame encoded with the new configuration is queued for egress.
@@ -764,6 +765,21 @@ impl MediaGate {
         // No engine lock is held across network I/O. Old work waiting for this lock will
         // re-check its epoch after acquiring it, so only already-started sends can delay us.
         drop(self.direct_sends.write().await);
+    }
+}
+
+/// Returns the terminal reason when a track encoder configuration would stream H.264 4:2:0
+/// to a client that declared it cannot decode H.264 4:2:0 (`allow_h264_fallback == false`).
+fn undecodable_h264_420_reason(track_id: u16, cfg: &NvencSessionConfig) -> Option<String> {
+    if !cfg.allow_h264_fallback
+        && cfg.codec == VideoCodec::H264
+        && cfg.chroma == ChromaFormat::Yuv420
+    {
+        Some(format!(
+            "video track {track_id} would stream H.264 4:2:0 but the client declared it cannot decode H.264 4:2:0"
+        ))
+    } else {
+        None
     }
 }
 
@@ -977,10 +993,9 @@ impl HostSessionEngine {
                 if track.health.terminal {
                     continue;
                 }
-                // A new track configuration is an explicit opportunity to retry a quarantined backend.
-                track.health = TrackHealth::default();
                 let curr_cfg = track.encoder.config();
                 if curr_cfg.width != disp.width || curr_cfg.height != disp.height {
+                    // A new track configuration is an explicit opportunity to retry a quarantined backend.
                     let resized_cfg = NvencSessionConfig::negotiate(
                         &self.gpu_profile,
                         &self.client_caps,
@@ -1001,6 +1016,9 @@ impl HostSessionEngine {
                                 display_id,
                                 "video track quarantined after terminal encoder reconfigure failure: {detail}"
                             );
+                            actions.push(SessionOutboundAction::Control(
+                                ControlMessage::RemoveVideoTrack { track_id },
+                            ));
                             continue;
                         }
                         tracing::error!(
@@ -1009,7 +1027,7 @@ impl HostSessionEngine {
                             "video track reconfigure failed: {err}"
                         );
                         return Self::track_backend_failure(format!(
-                            "video track {track_id} reconfigure failed: {err}"
+                            "host capture/encode failed: video track {track_id} reconfigure failed: {err}"
                         ));
                     }
                     if self.d3d11_device.is_some() && !track.encoder.is_hardware() {
@@ -1022,7 +1040,22 @@ impl HostSessionEngine {
                             "video track {track_id} is not hardware-encoded after reconfigure"
                         ));
                     }
+                    if let Some(reason) =
+                        undecodable_h264_420_reason(track_id, track.encoder.config())
+                    {
+                        track
+                            .health
+                            .record_terminal_failure(Duration::ZERO, &reason);
+                        warn!(track_id, display_id, "{reason}");
+                        actions.push(SessionOutboundAction::Control(
+                            ControlMessage::RemoveVideoTrack { track_id },
+                        ));
+                        continue;
+                    }
+                    track.health = TrackHealth::default();
                 }
+                // Quarantined tracks that were not reconfigured stay isolated and are skipped by
+                // the announcement loop below; the client already received RemoveVideoTrack.
                 continue;
             }
             let track_id = self
@@ -1094,24 +1127,38 @@ impl HostSessionEngine {
                     "video track encoder created with a degraded configuration; announcing actual configuration"
                 );
             }
+            let mut health = TrackHealth::default();
+            if let Some(reason) = undecodable_h264_420_reason(track_id, &actual_cfg) {
+                health.record_terminal_failure(Duration::ZERO, &reason);
+                warn!(track_id, display_id, "{reason}");
+                actions.push(SessionOutboundAction::Control(
+                    ControlMessage::RemoveVideoTrack { track_id },
+                ));
+            }
             self.tracks.insert(
                 track_id,
                 TrackState {
                     display_id,
                     target,
                     encoder,
-                    health: TrackHealth::default(),
+                    health,
                 },
             );
         }
 
-        actions.extend(self.tracks.iter().map(|(track_id, track)| {
-            SessionOutboundAction::Control(Self::video_track_config_message(
-                *track_id,
-                track.display_id,
-                track.encoder.config(),
-            ))
-        }));
+        // Terminal and quarantined tracks were removed at the client; never re-announce them.
+        actions.extend(
+            self.tracks
+                .iter()
+                .filter(|(_, track)| !track.health.terminal && !track.health.quarantined)
+                .map(|(track_id, track)| {
+                    SessionOutboundAction::Control(Self::video_track_config_message(
+                        *track_id,
+                        track.display_id,
+                        track.encoder.config(),
+                    ))
+                }),
+        );
         actions
     }
 
@@ -1267,10 +1314,10 @@ impl HostSessionEngine {
         self.tracks.get(&track_id).map(|t| t.encoder.as_ref())
     }
 
-    /// Drains track configuration announcements produced by encoder fallback paths.
+    /// Drains per-track control messages produced by encoder fallback and failure paths.
     ///
-    /// The media task sends each returned `ConfigureVideoTrack` on the reliable control FIFO
-    /// before queueing shards for the frame encoded with that configuration.
+    /// The media task sends each returned `ConfigureVideoTrack` / `RemoveVideoTrack` on the
+    /// reliable control FIFO before queueing shards for the frame encoded with that configuration.
     pub fn take_pending_track_configs(&mut self) -> Vec<ControlMessage> {
         std::mem::take(&mut self.pending_track_configs)
     }
@@ -1418,7 +1465,19 @@ impl HostSessionEngine {
             );
             if let Some(track) = self.tracks.get_mut(&track_id) {
                 match track.encoder.reconfigure(negotiated) {
-                    Ok(()) => {}
+                    Ok(()) => {
+                        if let Some(reason) =
+                            undecodable_h264_420_reason(track_id, track.encoder.config())
+                        {
+                            track
+                                .health
+                                .record_terminal_failure(Duration::ZERO, &reason);
+                            warn!(track_id, "{reason}");
+                            actions.push(SessionOutboundAction::Control(
+                                ControlMessage::RemoveVideoTrack { track_id },
+                            ));
+                        }
+                    }
                     Err(err) if err.is_terminal() => {
                         let detail = err.to_string();
                         track
@@ -1428,8 +1487,16 @@ impl HostSessionEngine {
                             track_id,
                             "video track quarantined after terminal encoder reconfigure failure: {detail}"
                         );
+                        actions.push(SessionOutboundAction::Control(
+                            ControlMessage::RemoveVideoTrack { track_id },
+                        ));
                     }
-                    Err(err) => return Err(err.into()),
+                    Err(err) => {
+                        tracing::error!(track_id, "video track reconfigure failed: {err}");
+                        return Ok(Self::track_backend_failure(format!(
+                            "host capture/encode failed: video track {track_id} reconfigure failed: {err}"
+                        )));
+                    }
                 }
             }
         }
@@ -1625,13 +1692,29 @@ impl HostSessionEngine {
                     } else {
                         let nvenc_cfg = NvencSessionConfig::from_track_config(&track_cfg);
                         match track.encoder.reconfigure(nvenc_cfg) {
-                            Ok(()) => info!(
-                                track_id = track_cfg.track_id,
-                                codec = ?track_cfg.codec,
-                                chroma = ?track_cfg.chroma,
-                                quality = ?track_cfg.quality_mode,
-                                "reconfigured video track encoder"
-                            ),
+                            Ok(()) => {
+                                info!(
+                                    track_id = track_cfg.track_id,
+                                    codec = ?track_cfg.codec,
+                                    chroma = ?track_cfg.chroma,
+                                    quality = ?track_cfg.quality_mode,
+                                    "reconfigured video track encoder"
+                                );
+                                if let Some(reason) = undecodable_h264_420_reason(
+                                    track_cfg.track_id,
+                                    track.encoder.config(),
+                                ) {
+                                    track
+                                        .health
+                                        .record_terminal_failure(Duration::ZERO, &reason);
+                                    warn!(track_id = track_cfg.track_id, "{reason}");
+                                    actions.push(SessionOutboundAction::Control(
+                                        ControlMessage::RemoveVideoTrack {
+                                            track_id: track_cfg.track_id,
+                                        },
+                                    ));
+                                }
+                            }
                             Err(err) if err.is_terminal() => {
                                 let detail = err.to_string();
                                 track
@@ -1641,8 +1724,22 @@ impl HostSessionEngine {
                                     track_id = track_cfg.track_id,
                                     "video track quarantined after terminal encoder reconfigure failure: {detail}"
                                 );
+                                actions.push(SessionOutboundAction::Control(
+                                    ControlMessage::RemoveVideoTrack {
+                                        track_id: track_cfg.track_id,
+                                    },
+                                ));
                             }
-                            Err(err) => return Err(err.into()),
+                            Err(err) => {
+                                tracing::error!(
+                                    track_id = track_cfg.track_id,
+                                    "video track reconfigure failed: {err}"
+                                );
+                                return Ok(Self::track_backend_failure(format!(
+                                    "host capture/encode failed: video track {} reconfigure failed: {err}",
+                                    track_cfg.track_id
+                                )));
+                            }
                         }
                     }
                 } else {
@@ -2156,7 +2253,22 @@ impl HostSessionEngine {
             1
         };
         let mut pending_configs: Vec<ControlMessage> = Vec::new();
+        let mut newly_terminal_tracks: Vec<u16> = Vec::new();
         for (track_id, target) in targets {
+            if let Some(track) = self.tracks.get(&track_id) {
+                if let Some(reason) = undecodable_h264_420_reason(track_id, track.encoder.config())
+                {
+                    let display_id = track.display_id;
+                    if let Some(track) = self.tracks.get_mut(&track_id) {
+                        track
+                            .health
+                            .record_terminal_failure(Duration::ZERO, &reason);
+                    }
+                    warn!(track_id, display_id, "{reason}");
+                    newly_terminal_tracks.push(track_id);
+                    continue;
+                }
+            }
             let surface_id = match target {
                 CaptureTarget::DesktopDisplay { display_id } => display_id as u64,
                 CaptureTarget::SeamlessWindow { hwnd, .. } => hwnd,
@@ -2207,14 +2319,15 @@ impl HostSessionEngine {
                                     started.elapsed(),
                                     &err,
                                 );
-                            } else {
-                                Self::record_media_failure(
-                                    track_id,
-                                    track.display_id,
-                                    &mut track.health,
-                                    started.elapsed(),
-                                    &err,
-                                );
+                                newly_terminal_tracks.push(track_id);
+                            } else if Self::record_media_failure(
+                                track_id,
+                                track.display_id,
+                                &mut track.health,
+                                started.elapsed(),
+                                &err,
+                            ) {
+                                newly_terminal_tracks.push(track_id);
                             }
                         }
                     }
@@ -2230,18 +2343,25 @@ impl HostSessionEngine {
                 }
                 Err(err) => {
                     if let Some(track) = self.tracks.get_mut(&track_id) {
-                        Self::record_media_failure(
+                        if Self::record_media_failure(
                             track_id,
                             track.display_id,
                             &mut track.health,
                             started.elapsed(),
                             &err,
-                        );
+                        ) {
+                            newly_terminal_tracks.push(track_id);
+                        }
                     }
                 }
             }
         }
 
+        // Isolated tracks are removed at the client on the reliable control FIFO so it does not
+        // keep showing a frozen track or receive later announcements for it.
+        for track_id in newly_terminal_tracks {
+            pending_configs.push(ControlMessage::RemoveVideoTrack { track_id });
+        }
         self.pending_track_configs.extend(pending_configs);
 
         // Quarantined tracks stay configured (preserving track IDs and encoder state) but are
@@ -2296,7 +2416,7 @@ impl HostSessionEngine {
         health: &mut TrackHealth,
         elapsed: Duration,
         error: &dyn std::fmt::Display,
-    ) {
+    ) -> bool {
         let detail = error.to_string();
         let newly_quarantined = health.record_failure(elapsed, &detail);
         let failures = health.consecutive_failures;
@@ -2319,6 +2439,7 @@ impl HostSessionEngine {
                 "video track quarantined after independent failure budget"
             );
         }
+        newly_quarantined
     }
 
     /// Immediately quarantines one track after a terminal encoder failure, recording the
@@ -2834,22 +2955,373 @@ impl PeerLiveness {
 /// Returns an error when the transport race fails, the host engine cannot be initialized,
 /// hardware encoding is required but no hardware track exists, control handling fails, or
 /// every active video track exhausts its capture/encode failure budget.
+/// Upper bound for best-effort reliable delivery of an engine-initialization rejection.
+const INIT_FAILURE_DELIVERY_TIMEOUT: Duration = Duration::from_millis(1500);
+/// Brief window to wait for an inbound path before giving up on an unqueued rejection.
+const INIT_FAILURE_PATH_WAIT: Duration = Duration::from_millis(500);
+/// Poll interval for checking whether the reliable control queue drained.
+const RELIABLE_DELIVERY_POLL_INTERVAL: Duration = Duration::from_millis(20);
+
+/// Best-effort reliable delivery of an engine-initialization rejection.
+///
+/// The egress task and its receive loop have not started yet, so this function drives
+/// [`HybridSessionTransport::recv_event`] itself: that pumps reliable-control retransmits,
+/// processes the client `ControlAckPacket`, and promotes an inbound probe path that appears
+/// while waiting. It returns when [`HybridSessionTransport::pending_reliable_control_count`]
+/// reaches zero, the bounded delivery deadline expires, or no path becomes available within
+/// the short path-wait window.
 async fn deliver_engine_initialization_failure(
     transport: &HybridSessionTransport,
     error: &HostError,
 ) {
-    let reason = error.to_string();
+    let reason = format!("host capture/encode failed: {error}");
     let rejection = ControlMessage::AuthResult {
         accepted: false,
         reason,
         host_gpu_name: String::new(),
         topology: None,
     };
-    // The egress pipeline has not started yet, so awaiting this reliable send flushes the only
-    // outbound item before the caller drops the transport and closes the session.
-    if let Err(send_error) = transport.send_control(&rejection).await {
-        warn!("failed to deliver engine initialization rejection: {send_error}");
+    let initial_send = transport.send_control(&rejection).await;
+    if let Err(send_error) = &initial_send {
+        warn!(
+            "engine initialization rejection initial send failed; relying on reliable retransmission: {send_error}"
+        );
     }
+    if transport.pending_reliable_control_count() == 0 {
+        match initial_send {
+            Ok(()) => info!("engine initialization rejection acknowledged immediately"),
+            Err(send_error) => warn!(
+                "engine initialization rejection was rejected before it could be queued: {send_error}"
+            ),
+        }
+        return;
+    }
+
+    let start = Instant::now();
+    let delivery_deadline = start + INIT_FAILURE_DELIVERY_TIMEOUT;
+    let path_wait_deadline = start + INIT_FAILURE_PATH_WAIT;
+    let mut waited_for_path_logged = false;
+    let mut retry_after_recv_error = false;
+    let mut recv = Box::pin(transport.recv_event());
+    loop {
+        let pending = transport.pending_reliable_control_count();
+        if pending == 0 {
+            info!(
+                elapsed_ms = start.elapsed().as_millis() as u64,
+                "engine initialization rejection acknowledged by client"
+            );
+            return;
+        }
+        let now = Instant::now();
+        if now >= delivery_deadline {
+            warn!(
+                pending,
+                elapsed_ms = start.elapsed().as_millis() as u64,
+                "engine initialization rejection was not acknowledged before the delivery timeout"
+            );
+            return;
+        }
+        if transport.active_path().is_none() {
+            if now >= path_wait_deadline {
+                warn!(
+                    pending,
+                    waited_ms = INIT_FAILURE_PATH_WAIT.as_millis() as u64,
+                    "no active transport path became available for the engine initialization rejection"
+                );
+                return;
+            }
+            if !waited_for_path_logged {
+                waited_for_path_logged = true;
+                debug!(
+                    "no active transport path yet; waiting briefly for inbound path promotion before giving up on the engine initialization rejection"
+                );
+            }
+        }
+        if retry_after_recv_error {
+            retry_after_recv_error = false;
+            let remaining = delivery_deadline.saturating_duration_since(Instant::now());
+            if !remaining.is_zero() {
+                tokio::time::sleep(RELIABLE_DELIVERY_POLL_INTERVAL.min(remaining)).await;
+            }
+            continue;
+        }
+        let mut restart_recv = false;
+        tokio::select! {
+            _ = tokio::time::sleep(RELIABLE_DELIVERY_POLL_INTERVAL) => {}
+            event = recv.as_mut() => {
+                match event {
+                    Ok(event) => debug!(
+                        ?event,
+                        "inbound event while waiting for engine initialization rejection acknowledgment"
+                    ),
+                    Err(err) => {
+                        debug!(
+                            "receive error while waiting for engine initialization rejection acknowledgment: {err}"
+                        );
+                        retry_after_recv_error = true;
+                    }
+                }
+                restart_recv = true;
+            }
+        }
+        if restart_recv {
+            recv = Box::pin(transport.recv_event());
+        }
+    }
+}
+
+/// Bound for waiting until the reliable control queue drains at session teardown.
+const EGRESS_FLUSH_TIMEOUT: Duration = Duration::from_millis(2000);
+/// Extra time given to the egress task to report its flush outcome to the caller.
+const EGRESS_FLUSH_GRACE: Duration = Duration::from_millis(250);
+/// Poll interval while the egress task waits for unacknowledged reliable control messages.
+const EGRESS_FLUSH_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+/// Outbound item queued for the single egress task.
+enum EgressItem {
+    /// Control message sent before any queued video.
+    Control(ControlMessage),
+    /// Batch of video shards sent as one frame burst.
+    Shards(u64, Vec<EncodedVideoShard>, Instant),
+    /// Drain independent sends from the revoked epoch before delivering the rejection.
+    MediaBarrier,
+    /// Barrier that reports once earlier reliable control replies are acknowledged (or the
+    /// bounded timeout expires).
+    Flush(tokio::sync::oneshot::Sender<EgressFlushOutcome>),
+}
+
+/// Outcome reported by the egress task when an [`EgressItem::Flush`] barrier completes.
+#[derive(Debug)]
+struct EgressFlushOutcome {
+    /// Whether every queued reliable control message was acknowledged before the timeout.
+    acknowledged: bool,
+    /// Number of reliable control messages still awaiting acknowledgement.
+    pending_control: usize,
+    /// Last `send_control` error observed before the barrier, if any.
+    send_error: Option<String>,
+}
+
+/// Spawns the single egress task that serializes control replies, NACK retransmissions and
+/// video bursts. Returns the last unflushed `send_control` error when the task exits on its own.
+fn spawn_egress_task(
+    transport: Arc<HybridSessionTransport>,
+    media: Arc<MediaGate>,
+    mut control_rx: tokio::sync::mpsc::UnboundedReceiver<EgressItem>,
+    mut retransmit_rx: tokio::sync::mpsc::Receiver<EgressItem>,
+    mut media_rx: tokio::sync::mpsc::Receiver<EgressItem>,
+) -> tokio::task::JoinHandle<Option<String>> {
+    tokio::spawn(async move {
+        let mut pending: Option<(u64, Vec<EncodedVideoShard>, usize, Instant)> = None;
+        let mut last_send_error: Option<String> = None;
+        loop {
+            let item = tokio::select! {
+                // Biased polling checks control first, then retransmits, then video. A pending
+                // burst returns here after every eight shards and rechecks reliable control.
+                biased;
+                Some(item) = control_rx.recv() => Some(item),
+                Some(item) = retransmit_rx.recv(), if pending.is_none() => Some(item),
+                Some(item) = media_rx.recv(), if pending.is_none() => Some(item),
+                _ = tokio::task::yield_now(), if pending.is_some() => None,
+                else => break,
+            };
+            let mut control_handled = false;
+            match item {
+                Some(EgressItem::Control(msg)) => {
+                    control_handled = true;
+                    if let Err(err) = transport.send_control(&msg).await {
+                        warn!(?err, "egress failed to send reliable control message");
+                        last_send_error = Some(err.to_string());
+                    }
+                }
+                Some(EgressItem::MediaBarrier) => {
+                    control_handled = true;
+                    media.wait_for_direct_sends().await;
+                }
+                Some(EgressItem::Shards(epoch, batch, queued_at)) => {
+                    pending = Some((epoch, batch, 0, queued_at));
+                }
+                Some(EgressItem::Flush(ack)) => {
+                    control_handled = true;
+                    let deadline = Instant::now() + EGRESS_FLUSH_TIMEOUT;
+                    loop {
+                        let pending_control = transport.pending_reliable_control_count();
+                        if pending_control == 0 || Instant::now() >= deadline {
+                            if pending_control > 0 {
+                                warn!(
+                                    pending_control,
+                                    timeout_ms = EGRESS_FLUSH_TIMEOUT.as_millis() as u64,
+                                    "egress flush timed out with unacknowledged reliable control messages"
+                                );
+                            }
+                            let _ = ack.send(EgressFlushOutcome {
+                                acknowledged: pending_control == 0,
+                                pending_control,
+                                send_error: last_send_error.take(),
+                            });
+                            break;
+                        }
+                        tokio::time::sleep(EGRESS_FLUSH_POLL_INTERVAL).await;
+                    }
+                }
+                None => {}
+            }
+            if !control_handled {
+                let finished = if let Some((epoch, batch, offset, queued_at)) = pending.as_mut() {
+                    let end = (*offset + 8).min(batch.len());
+                    let is_keyframe = batch
+                        .first()
+                        .is_some_and(|shard| shard.header.is_keyframe());
+                    // Stale predicted frames are useless and their successors are not safely
+                    // decodable. A keyframe remains eligible as the recovery restart point.
+                    let expired = !is_keyframe && queued_at.elapsed() > Duration::from_millis(100);
+                    let mut valid = !expired;
+                    if valid {
+                        for shard in &batch[*offset..end] {
+                            let Some(result) = media
+                                .send_if_current(*epoch, transport.send_video_shard(shard))
+                                .await
+                            else {
+                                valid = false;
+                                break;
+                            };
+                            if let Err(err) = result {
+                                debug!("video shard send failed: {err}");
+                                valid = false;
+                                break;
+                            }
+                        }
+                    }
+                    *offset = end;
+                    !valid || *offset >= batch.len()
+                } else {
+                    false
+                };
+                if finished {
+                    pending = None;
+                }
+            }
+        }
+        last_send_error
+    })
+}
+
+/// Queues a [`EgressItem::Flush`] barrier and waits for its outcome within `timeout`.
+async fn await_egress_flush(
+    control_tx: &tokio::sync::mpsc::UnboundedSender<EgressItem>,
+    timeout: Duration,
+) -> Option<EgressFlushOutcome> {
+    let (flush_tx, mut flush_rx) = tokio::sync::oneshot::channel();
+    if control_tx.send(EgressItem::Flush(flush_tx)).is_err() {
+        warn!("egress task stopped before the flush barrier could be queued");
+        return None;
+    }
+    match tokio::time::timeout(timeout, &mut flush_rx).await {
+        Ok(Ok(outcome)) => Some(outcome),
+        Ok(Err(_)) => {
+            warn!("egress task dropped the flush barrier without reporting an outcome");
+            None
+        }
+        Err(_) => {
+            warn!(
+                timeout_ms = timeout.as_millis() as u64,
+                "timed out waiting for the egress flush barrier"
+            );
+            None
+        }
+    }
+}
+
+/// Logs the outcome of an egress flush barrier, including any propagated control send error.
+fn log_egress_flush_outcome(outcome: &Option<EgressFlushOutcome>, context: &str) {
+    match outcome {
+        Some(outcome) => {
+            if let Some(send_error) = &outcome.send_error {
+                warn!(
+                    context,
+                    send_error, "egress reported a control send error before flush"
+                );
+            }
+            if outcome.acknowledged {
+                debug!(
+                    context,
+                    "egress flush acknowledged all reliable control messages"
+                );
+            } else {
+                warn!(
+                    context,
+                    pending_control = outcome.pending_control,
+                    "egress flush finished with unacknowledged reliable control messages"
+                );
+            }
+        }
+        None => warn!(context, "egress flush did not complete before the timeout"),
+    }
+}
+
+/// Queues a [`EgressItem::Flush`] barrier while this task keeps draining inbound datagrams so
+/// client `ControlAckPacket` replies are processed while the session is closing.
+async fn flush_egress_pumping_inbound(
+    transport: &HybridSessionTransport,
+    control_tx: &tokio::sync::mpsc::UnboundedSender<EgressItem>,
+    timeout: Duration,
+) -> Option<EgressFlushOutcome> {
+    let (flush_tx, mut flush_rx) = tokio::sync::oneshot::channel();
+    if control_tx.send(EgressItem::Flush(flush_tx)).is_err() {
+        warn!("egress task stopped before the session-termination flush barrier could be queued");
+        return None;
+    }
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut recv = Box::pin(transport.recv_event());
+    loop {
+        tokio::select! {
+            biased;
+            outcome = &mut flush_rx => {
+                return match outcome {
+                    Ok(outcome) => Some(outcome),
+                    Err(_) => {
+                        warn!("egress task dropped the session-termination flush barrier");
+                        None
+                    }
+                };
+            }
+            _ = tokio::time::sleep_until(deadline) => {
+                warn!(
+                    timeout_ms = timeout.as_millis() as u64,
+                    "timed out waiting for the session-termination egress flush barrier"
+                );
+                return None;
+            }
+            event = recv.as_mut() => {
+                match event {
+                    Ok(event) => debug!(
+                        ?event,
+                        "draining inbound event while flushing session termination reply"
+                    ),
+                    Err(err) => {
+                        debug!(
+                            "ignoring inbound receive error while flushing session termination reply: {err}"
+                        );
+                    }
+                }
+            }
+        }
+        recv = Box::pin(transport.recv_event());
+    }
+}
+
+/// Sends the terminal rejection on the reliable control FIFO and waits for the egress flush
+/// barrier to report that every queued reliable control message was acknowledged (bounded).
+async fn send_terminal_rejection_and_flush(
+    control_tx: &tokio::sync::mpsc::UnboundedSender<EgressItem>,
+    rejection: ControlMessage,
+) -> bool {
+    if control_tx.send(EgressItem::Control(rejection)).is_err() {
+        warn!("egress task stopped before the terminal rejection could be queued");
+        return false;
+    }
+    let outcome = await_egress_flush(control_tx, EGRESS_FLUSH_TIMEOUT + EGRESS_FLUSH_GRACE).await;
+    log_egress_flush_outcome(&outcome, "terminal rejection flush");
+    outcome.is_some_and(|outcome| outcome.acknowledged && outcome.send_error.is_none())
 }
 
 async fn run_peer_session(
@@ -2917,99 +3389,20 @@ async fn run_peer_session(
     // One egress task serializes every burst: control replies first, then NACK retransmissions,
     // then new-frame shards. Control therefore jumps ahead of queued video, and overlapping
     // senders can never multiply a burst.
-    /// Outbound item queued for the single egress task.
-    enum EgressItem {
-        /// Control message sent before any queued video.
-        Control(ControlMessage),
-        /// Batch of video shards sent as one frame burst.
-        Shards(u64, Vec<EncodedVideoShard>, Instant),
-        /// Drain independent sends from the revoked epoch before delivering the rejection.
-        MediaBarrier,
-        /// Barrier that acknowledges once every earlier queued control reply was sent.
-        Flush(tokio::sync::oneshot::Sender<()>),
-    }
-    let (control_tx, mut control_rx) = tokio::sync::mpsc::unbounded_channel::<EgressItem>();
-    let (retransmit_tx, mut retransmit_rx) = tokio::sync::mpsc::channel::<EgressItem>(8);
+    let (control_tx, control_rx) = tokio::sync::mpsc::unbounded_channel::<EgressItem>();
+    let (retransmit_tx, retransmit_rx) = tokio::sync::mpsc::channel::<EgressItem>(8);
     // One queued frame at most: the media task waits instead of piling up multi-megabyte batches.
-    let (media_tx, mut media_rx) = tokio::sync::mpsc::channel::<EgressItem>(1);
+    let (media_tx, media_rx) = tokio::sync::mpsc::channel::<EgressItem>(1);
     // Set only after the media task flushed its terminal rejection through the reliable control
     // FIFO; the control loop watches it to stop the session and tear down all tasks.
     let session_terminated = Arc::new(AtomicBool::new(false));
-    let egress_task = {
-        let transport = Arc::clone(&transport);
-        let media = Arc::clone(&media);
-        tokio::spawn(async move {
-            let mut pending: Option<(u64, Vec<EncodedVideoShard>, usize, Instant)> = None;
-            loop {
-                let item = tokio::select! {
-                    // Biased polling checks control first, then retransmits, then video. A pending
-                    // burst returns here after every eight shards and rechecks reliable control.
-                    biased;
-                    Some(item) = control_rx.recv() => Some(item),
-                    Some(item) = retransmit_rx.recv(), if pending.is_none() => Some(item),
-                    Some(item) = media_rx.recv(), if pending.is_none() => Some(item),
-                    _ = tokio::task::yield_now(), if pending.is_some() => None,
-                    else => break,
-                };
-                let mut control_handled = false;
-                match item {
-                    Some(EgressItem::Control(msg)) => {
-                        control_handled = true;
-                        let _ = transport.send_control(&msg).await;
-                    }
-                    Some(EgressItem::MediaBarrier) => {
-                        control_handled = true;
-                        media.wait_for_direct_sends().await;
-                    }
-                    Some(EgressItem::Shards(epoch, batch, queued_at)) => {
-                        pending = Some((epoch, batch, 0, queued_at));
-                    }
-                    Some(EgressItem::Flush(ack)) => {
-                        control_handled = true;
-                        let _ = ack.send(());
-                    }
-                    None => {}
-                }
-                if !control_handled {
-                    let finished = if let Some((epoch, batch, offset, queued_at)) = pending.as_mut()
-                    {
-                        let end = (*offset + 8).min(batch.len());
-                        let is_keyframe = batch
-                            .first()
-                            .is_some_and(|shard| shard.header.is_keyframe());
-                        // Stale predicted frames are useless and their successors are not safely
-                        // decodable. A keyframe remains eligible as the recovery restart point.
-                        let expired =
-                            !is_keyframe && queued_at.elapsed() > Duration::from_millis(100);
-                        let mut valid = !expired;
-                        if valid {
-                            for shard in &batch[*offset..end] {
-                                let Some(result) = media
-                                    .send_if_current(*epoch, transport.send_video_shard(shard))
-                                    .await
-                                else {
-                                    valid = false;
-                                    break;
-                                };
-                                if let Err(err) = result {
-                                    debug!("video shard send failed: {err}");
-                                    valid = false;
-                                    break;
-                                }
-                            }
-                        }
-                        *offset = end;
-                        !valid || *offset >= batch.len()
-                    } else {
-                        false
-                    };
-                    if finished {
-                        pending = None;
-                    }
-                }
-            }
-        })
-    };
+    let egress_task = spawn_egress_task(
+        Arc::clone(&transport),
+        Arc::clone(&media),
+        control_rx,
+        retransmit_rx,
+        media_rx,
+    );
 
     // Independent fast 5ms audio drain + periodic MediaSyncClock + OS clipboard change poller:
     // decoupled from video FPS & heavy keyframe FEC so 48kHz audio never underruns or bursts.
@@ -3118,11 +3511,11 @@ async fn run_peer_session(
                             host_gpu_name: String::new(),
                             topology: None,
                         };
-                        let _ = control_tx.send(EgressItem::Control(rejection));
-                        let (flush_tx, flush_rx) = tokio::sync::oneshot::channel();
-                        if control_tx.send(EgressItem::Flush(flush_tx)).is_ok() {
-                            let _ =
-                                tokio::time::timeout(Duration::from_millis(300), flush_rx).await;
+                        if !send_terminal_rejection_and_flush(&control_tx, rejection).await {
+                            warn!(
+                                session_id,
+                                "terminal rejection was not acknowledged before the flush deadline"
+                            );
                         }
                         session_terminated.store(true, Ordering::Release);
                         warn!(session_id, "all active video tracks failed; ending session");
@@ -3337,15 +3730,20 @@ async fn run_peer_session(
                         );
                     }
                     if close_session {
-                        // Authentication was rejected: let the queued AuthResult leave (bounded
-                        // by a short timeout), then stop reading so no further control message is
-                        // processed and the transport is released when the tasks exit.
-                        let (flush_tx, flush_rx) = tokio::sync::oneshot::channel();
-                        if control_tx.send(EgressItem::Flush(flush_tx)).is_ok() {
-                            let _ =
-                                tokio::time::timeout(Duration::from_millis(300), flush_rx).await;
-                        }
-                        info!(session_id, "closing session after rejected authentication");
+                        // Explicit rejection (authentication or reconfigure failure): pump inbound
+                        // ACKs until the queued AuthResult is acknowledged or the bounded flush
+                        // timeout expires, then stop reading and release the transport.
+                        let outcome = flush_egress_pumping_inbound(
+                            &transport,
+                            &control_tx,
+                            EGRESS_FLUSH_TIMEOUT + EGRESS_FLUSH_GRACE,
+                        )
+                        .await;
+                        log_egress_flush_outcome(&outcome, "session close flush");
+                        info!(
+                            session_id,
+                            "closing session after explicit termination reply"
+                        );
                         break;
                     }
                 }
@@ -3396,13 +3794,30 @@ async fn run_peer_session(
     drop(banner_guard);
     media_task.abort();
     audio_aux_task.abort();
+    let _ = media_task.await;
+    let _ = audio_aux_task.await;
+    // Never abort the egress task before its queued reliable control replies are acknowledged
+    // (or the bounded flush timeout expires): the terminal rejection must leave before the
+    // transport is dropped. The control loop still owns the single inbound reader here, so pump
+    // ACKs while waiting for the egress flush barrier.
+    let final_flush = flush_egress_pumping_inbound(
+        &transport,
+        &control_tx,
+        EGRESS_FLUSH_TIMEOUT + EGRESS_FLUSH_GRACE,
+    )
+    .await;
+    log_egress_flush_outcome(&final_flush, "session teardown flush");
     egress_task.abort();
+    let egress_result = egress_task.await;
+    if let Ok(Some(send_error)) = egress_result {
+        warn!(
+            send_error,
+            "egress task reported an unflushed control send error"
+        );
+    }
     // Wait for all tasks to drop their engine and transport references before returning: the
     // next session can only bind an output once this session's duplication object is released,
     // and dropping `engine` releases any held keys, tears down privacy curtains, and restores display modes.
-    let _ = media_task.await;
-    let _ = audio_aux_task.await;
-    let _ = egress_task.await;
     match control_result {
         Ok(()) if session_terminated.load(Ordering::Acquire) => {
             Err(HostError::AllVideoTracksFailed(
@@ -4639,20 +5054,30 @@ mod tests {
             expected_reason.contains("video track 0 hardware encoder unavailable"),
             "constructor must preserve the concrete track failure: {expected_reason}"
         );
+        let prefixed_reason = format!("host capture/encode failed: {expected_reason}");
 
-        deliver_engine_initialization_failure(&host, &init_error).await;
-        let event = tokio::time::timeout(Duration::from_secs(2), client.recv_event())
-            .await
-            .expect("client must receive the initialization rejection")
-            .expect("receive rejection");
+        let ((), event) = tokio::join!(
+            deliver_engine_initialization_failure(&host, &init_error),
+            async {
+                tokio::time::timeout(Duration::from_secs(2), client.recv_event())
+                    .await
+                    .expect("client must receive the initialization rejection")
+                    .expect("receive rejection")
+            }
+        );
         match event {
             InboundMediaEvent::Control(ControlMessage::AuthResult {
                 accepted: false,
                 reason,
                 ..
-            }) => assert_eq!(reason, expected_reason),
+            }) => assert_eq!(reason, prefixed_reason),
             other => panic!("expected a concrete AuthResult rejection, got {other:?}"),
         }
+        assert_eq!(
+            host.pending_reliable_control_count(),
+            0,
+            "initialization rejection must be acknowledged before delivery returns"
+        );
 
         // A retransmitted reliable rejection is valid, but no synthetic video or other media may
         // follow the failed constructor.
@@ -5737,7 +6162,13 @@ mod tests {
         let actions = engine
             .handle_control_message(ControlMessage::ConfigureVideoTrack(track_cfg.clone()))
             .expect("terminal reconfigure must not fail the whole session");
-        assert!(actions.is_empty());
+        assert!(
+            matches!(
+                actions.as_slice(),
+                [SessionOutboundAction::Control(ControlMessage::RemoveVideoTrack { track_id: removed })] if *removed == track_id
+            ),
+            "terminal track failure must remove the track at the client, got {actions:?}"
+        );
         assert_eq!(reconfigure.load(Ordering::Relaxed), 1);
         let health = &engine.tracks[&track_id].health;
         assert!(health.quarantined && health.terminal);
@@ -5825,5 +6256,733 @@ mod tests {
         assert_eq!(h264.codec, VideoCodec::H264);
         assert_eq!(h264.chroma, ChromaFormat::Yuv420);
         assert!(!h264.dual_nv12_mode);
+    }
+
+    /// Fake encoder whose reconfigure fails with a non-terminal error.
+    struct NonTerminalReconfigureFailureEncoder {
+        config: NvencSessionConfig,
+    }
+
+    impl VideoEncoderBackend for NonTerminalReconfigureFailureEncoder {
+        fn config(&self) -> &NvencSessionConfig {
+            &self.config
+        }
+
+        fn reconfigure(&mut self, _config: NvencSessionConfig) -> Result<(), EncoderError> {
+            Err(EncoderError::InvalidConfig(
+                "simulated reconfigure failure".into(),
+            ))
+        }
+
+        fn encode_frame(
+            &mut self,
+            _frame: &CapturedFrame,
+            _force_idr: bool,
+        ) -> Result<Vec<EncodedFrameOutput>, EncoderError> {
+            Err(EncoderError::InvalidConfig(
+                "simulated encoder unavailable".into(),
+            ))
+        }
+
+        fn invalidate_reference_frames(
+            &mut self,
+            _damaged_frame_id: u32,
+            _last_good_frame_id: u32,
+        ) -> Result<bool, EncoderError> {
+            Ok(false)
+        }
+
+        fn last_invalidation(&self) -> Option<crate::encode_nvenc::ReferenceInvalidationRecord> {
+            None
+        }
+    }
+
+    /// Fake encoder that accepts reconfiguration, counts encode attempts and emits one frame.
+    struct ConfigurableEncoder {
+        config: NvencSessionConfig,
+        encode_attempts: Arc<AtomicU64>,
+        frame_id: u32,
+    }
+
+    impl VideoEncoderBackend for ConfigurableEncoder {
+        fn config(&self) -> &NvencSessionConfig {
+            &self.config
+        }
+
+        fn reconfigure(&mut self, config: NvencSessionConfig) -> Result<(), EncoderError> {
+            self.config = config;
+            Ok(())
+        }
+
+        fn encode_frame(
+            &mut self,
+            frame: &CapturedFrame,
+            _force_idr: bool,
+        ) -> Result<Vec<EncodedFrameOutput>, EncoderError> {
+            self.encode_attempts.fetch_add(1, Ordering::Relaxed);
+            self.frame_id = self.frame_id.saturating_add(1);
+            Ok(vec![EncodedFrameOutput {
+                substream_id: 0,
+                frame_id: self.frame_id,
+                is_keyframe: self.frame_id == 1,
+                is_intra_refresh: false,
+                host_encode_us: 1,
+                format_tag: self.config.format_tag(),
+                capture_pts_us: frame.capture_timestamp_us,
+                bitstream: vec![0x5A; 8].into(),
+            }])
+        }
+
+        fn invalidate_reference_frames(
+            &mut self,
+            _damaged_frame_id: u32,
+            _last_good_frame_id: u32,
+        ) -> Result<bool, EncoderError> {
+            Ok(false)
+        }
+
+        fn last_invalidation(&self) -> Option<crate::encode_nvenc::ReferenceInvalidationRecord> {
+            None
+        }
+    }
+
+    struct TestTransportPair {
+        host: Arc<HybridSessionTransport>,
+        client: Arc<HybridSessionTransport>,
+        client_addr: SocketAddr,
+    }
+
+    fn test_transport_pair(
+        session_id: u64,
+        host_device_id: &str,
+        client_device_id: &str,
+    ) -> TestTransportPair {
+        let client_key = DeviceIdentity::generate();
+        let host_key = DeviceIdentity::generate();
+        let client_socket = Arc::new(HybridSessionTransport::bind_any_ipv4(0).unwrap());
+        let host_socket = Arc::new(HybridSessionTransport::bind_any_ipv4(0).unwrap());
+        let client_addr = SocketAddr::new(
+            Ipv4Addr::LOCALHOST.into(),
+            client_socket.local_addr().unwrap().port(),
+        );
+        let client_cipher = Arc::new(
+            SessionCipher::from_ecdh(&client_key, &host_key.public_bytes(), session_id, true)
+                .unwrap(),
+        );
+        let host_cipher = Arc::new(
+            SessionCipher::from_ecdh(&host_key, &client_key.public_bytes(), session_id, false)
+                .unwrap(),
+        );
+        let client = Arc::new(HybridSessionTransport::new(
+            client_socket,
+            session_id,
+            client_device_id,
+            client_cipher,
+            1,
+        ));
+        let host = Arc::new(HybridSessionTransport::new(
+            host_socket,
+            session_id,
+            host_device_id,
+            host_cipher,
+            1,
+        ));
+        TestTransportPair {
+            host,
+            client,
+            client_addr,
+        }
+    }
+
+    fn spawn_test_egress_task(
+        transport: &Arc<HybridSessionTransport>,
+    ) -> (
+        tokio::sync::mpsc::UnboundedSender<EgressItem>,
+        tokio::sync::mpsc::Sender<EgressItem>,
+        tokio::sync::mpsc::Sender<EgressItem>,
+        tokio::task::JoinHandle<Option<String>>,
+    ) {
+        let (control_tx, control_rx) = tokio::sync::mpsc::unbounded_channel::<EgressItem>();
+        let (retransmit_tx, retransmit_rx) = tokio::sync::mpsc::channel::<EgressItem>(8);
+        let (media_tx, media_rx) = tokio::sync::mpsc::channel::<EgressItem>(1);
+        let task = spawn_egress_task(
+            Arc::clone(transport),
+            Arc::new(MediaGate::default()),
+            control_rx,
+            retransmit_rx,
+            media_rx,
+        );
+        (control_tx, retransmit_tx, media_tx, task)
+    }
+
+    fn undecodable_h264_420_config() -> NvencSessionConfig {
+        use prismadesk_proto::{Chroma420Caps, ChromaFormat, VideoCodec};
+        let caps = ClientCodecCaps {
+            supports_hevc_444_hw: false,
+            supports_av1_444_hw: false,
+            supports_dual_nv12_shader: false,
+            supports_hdr10: false,
+            max_refresh_hz: 120,
+            supports_420: Some(Chroma420Caps {
+                h264: false,
+                hevc: false,
+                av1: false,
+            }),
+        };
+        let config = NvencSessionConfig::negotiate(
+            &GpuCapabilityProfile::rtx_5070_ti(),
+            &caps,
+            EncodeQualityMode::VisualLossless444,
+            640,
+            360,
+            120,
+            150_000,
+        );
+        assert!(!config.allow_h264_fallback);
+        assert_eq!(config.codec, VideoCodec::H264);
+        assert_eq!(config.chroma, ChromaFormat::Yuv420);
+        config
+    }
+
+    #[test]
+    fn f06_client_codec_caps_reconfigure_failure_rejects_session_with_reason() {
+        use prismadesk_proto::Chroma420Caps;
+        let session_id = 0xF061;
+        let mut engine = local_auth_engine("", session_id);
+        engine
+            .handle_control_message(auth_message("f06-cap-client", [0; 32]))
+            .expect("authenticate synthetic engine");
+        let track_id = engine.track_ids()[0];
+        let cfg = engine
+            .track_encoder(track_id)
+            .expect("track")
+            .config()
+            .clone();
+        engine.tracks.get_mut(&track_id).expect("track").encoder =
+            Box::new(NonTerminalReconfigureFailureEncoder { config: cfg });
+        let actions = engine
+            .handle_control_message(ControlMessage::VideoFeedback(
+                VideoFeedback::ClientCodecCapabilitiesV2 {
+                    supports_hevc_444_hw: false,
+                    supports_av1_444_hw: false,
+                    supports_dual_nv12_shader: false,
+                    supports_hdr10: false,
+                    max_refresh_hz: 120,
+                    supports_420: Chroma420Caps {
+                        h264: true,
+                        hevc: false,
+                        av1: false,
+                    },
+                },
+            ))
+            .expect("non-terminal reconfigure failure must not return Err");
+        assert!(
+            actions.iter().any(|action| matches!(
+                action,
+                SessionOutboundAction::Control(ControlMessage::AuthResult {
+                    accepted: false,
+                    reason,
+                    ..
+                }) if reason.starts_with("host capture/encode failed: ")
+                    && reason.contains("simulated reconfigure failure")
+            )),
+            "client must receive the concrete reconfigure failure, got {actions:?}"
+        );
+        assert!(
+            actions
+                .iter()
+                .any(|action| matches!(action, SessionOutboundAction::CloseSession)),
+            "reconfigure failure must close the session after the rejection, got {actions:?}"
+        );
+    }
+
+    #[test]
+    fn f06_control_configure_video_track_reconfigure_failure_rejects_session_with_reason() {
+        let session_id = 0xF062;
+        let mut engine = local_auth_engine("", session_id);
+        engine
+            .handle_control_message(auth_message("f06-control-client", [0; 32]))
+            .expect("authenticate synthetic engine");
+        let track_id = engine.track_ids()[0];
+        let cfg = engine
+            .track_encoder(track_id)
+            .expect("track")
+            .config()
+            .clone();
+        let track_cfg = prismadesk_proto::VideoTrackConfig {
+            track_id,
+            target_id: engine.tracks[&track_id].display_id as u64,
+            codec: cfg.codec,
+            chroma: cfg.chroma,
+            bit_depth: cfg.bit_depth,
+            quality_mode: cfg.quality_mode,
+            width: cfg.width,
+            height: cfg.height,
+            target_fps: cfg.target_fps,
+            max_bitrate_kbps: cfg.max_bitrate_kbps,
+            intra_refresh: cfg.intra_refresh,
+        };
+        engine.tracks.get_mut(&track_id).expect("track").encoder =
+            Box::new(NonTerminalReconfigureFailureEncoder { config: cfg });
+        let actions = engine
+            .handle_control_message(ControlMessage::ConfigureVideoTrack(track_cfg))
+            .expect("non-terminal reconfigure failure must not return Err");
+        assert!(
+            actions.iter().any(|action| matches!(
+                action,
+                SessionOutboundAction::Control(ControlMessage::AuthResult {
+                    accepted: false,
+                    reason,
+                    ..
+                }) if reason.starts_with("host capture/encode failed: ")
+                    && reason.contains("simulated reconfigure failure")
+            )),
+            "client must receive the concrete reconfigure failure, got {actions:?}"
+        );
+        assert!(
+            actions
+                .iter()
+                .any(|action| matches!(action, SessionOutboundAction::CloseSession)),
+            "reconfigure failure must close the session after the rejection, got {actions:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn f06_initialization_failure_retransmits_after_path_wait_and_waits_for_ack() {
+        let TestTransportPair {
+            host,
+            client,
+            client_addr,
+        } = test_transport_pair(0xF063, "f06-host", "f06-client");
+        let init_error = HostError::Encoder(EncoderError::InvalidConfig(
+            "simulated initialization detail".into(),
+        ));
+        let expected_reason = format!("host capture/encode failed: {init_error}");
+        let started = Instant::now();
+        let host_for_join = Arc::clone(&host);
+        let ((), event) = tokio::join!(
+            deliver_engine_initialization_failure(&host_for_join, &init_error),
+            async {
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                host.set_direct_peer(client_addr, prismadesk_proto::TransportTier::LanDirect);
+                tokio::time::timeout(Duration::from_secs(2), client.recv_event())
+                    .await
+                    .expect("client must receive the initialization rejection after retry")
+                    .expect("receive rejection")
+            }
+        );
+        match event {
+            InboundMediaEvent::Control(ControlMessage::AuthResult {
+                accepted: false,
+                reason,
+                ..
+            }) => {
+                assert_eq!(reason, expected_reason);
+                assert!(reason.starts_with("host capture/encode failed: "));
+                assert!(reason.contains("simulated initialization detail"));
+            }
+            other => panic!("expected a concrete AuthResult rejection, got {other:?}"),
+        }
+        assert_eq!(
+            host_for_join.pending_reliable_control_count(),
+            0,
+            "the rejection must be acknowledged before delivery returns"
+        );
+        assert!(
+            started.elapsed() < INIT_FAILURE_DELIVERY_TIMEOUT,
+            "delivery should return as soon as acknowledged, elapsed {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn f06_initialization_failure_without_path_is_bounded_by_path_wait() {
+        let TestTransportPair { host, .. } = test_transport_pair(0xF064, "f06-host", "f06-client");
+        let init_error = HostError::Encoder(EncoderError::InvalidConfig("no path detail".into()));
+        let started = Instant::now();
+        deliver_engine_initialization_failure(&host, &init_error).await;
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= INIT_FAILURE_PATH_WAIT - Duration::from_millis(50),
+            "delivery must wait briefly for a transport path, elapsed {elapsed:?}"
+        );
+        assert!(
+            elapsed < INIT_FAILURE_DELIVERY_TIMEOUT + Duration::from_millis(200),
+            "path wait must stay bounded, elapsed {elapsed:?}"
+        );
+        assert_eq!(
+            host.pending_reliable_control_count(),
+            1,
+            "an unacknowledged rejection stays queued for a future path"
+        );
+    }
+
+    #[test]
+    fn s04_single_terminal_track_is_removed_and_not_reannounced() {
+        let failing_displays = Arc::new(Mutex::new(std::collections::BTreeSet::new()));
+        let capture_attempts = Arc::new(Mutex::new(BTreeMap::new()));
+        let mut engine =
+            dual_display_engine(Arc::clone(&failing_displays), Arc::clone(&capture_attempts));
+        let reason = "simulated terminal encoder failure on track 1";
+        let config1 = engine.track_encoder(1).expect("track 1").config().clone();
+        engine.tracks.get_mut(&1).expect("track 1").encoder = Box::new(TerminalFailureEncoder {
+            config: config1,
+            reason: reason.into(),
+            terminal_on_reconfigure: false,
+            encode_attempts: Arc::new(AtomicU64::new(0)),
+            reconfigure_attempts: Arc::new(AtomicU64::new(0)),
+        });
+        let raw = engine
+            .capture_and_encode_video_only()
+            .expect("healthy track keeps the tick alive");
+        assert!(raw.frames.iter().any(|frame| frame.track_id == 2));
+        assert!(raw.frames.iter().all(|frame| frame.track_id != 1));
+        let pending = engine.take_pending_track_configs();
+        assert!(
+            matches!(
+                pending.as_slice(),
+                [ControlMessage::RemoveVideoTrack { track_id: 1 }]
+            ),
+            "single terminal track failure must remove the track, got {pending:?}"
+        );
+        let next = engine
+            .capture_and_encode_video_only()
+            .expect("healthy track continues after terminal failure");
+        assert!(next.frames.iter().any(|frame| frame.track_id == 2));
+        assert!(
+            engine.take_pending_track_configs().is_empty(),
+            "the removal must be announced exactly once"
+        );
+        let actions = engine.ensure_tracks();
+        assert!(
+            !actions.iter().any(|action| matches!(
+                action,
+                SessionOutboundAction::Control(ControlMessage::ConfigureVideoTrack(cfg))
+                    if cfg.track_id == 1
+            )),
+            "terminal track must not be re-announced: {actions:?}"
+        );
+        assert!(actions.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::Control(ControlMessage::ConfigureVideoTrack(cfg))
+                if cfg.track_id == 2
+        )));
+        assert!(
+            !actions.iter().any(|action| matches!(
+                action,
+                SessionOutboundAction::Control(ControlMessage::RemoveVideoTrack { track_id: 1 })
+            )),
+            "ensure_tracks must not repeat the removal: {actions:?}"
+        );
+    }
+
+    #[test]
+    fn s04_quarantined_track_is_removed_and_not_reannounced_or_retried() {
+        let failing_displays = Arc::new(Mutex::new(std::collections::BTreeSet::new()));
+        let capture_attempts = Arc::new(Mutex::new(BTreeMap::new()));
+        let mut engine =
+            dual_display_engine(Arc::clone(&failing_displays), Arc::clone(&capture_attempts));
+        let config1 = engine.track_encoder(1).expect("track 1").config().clone();
+        let encode_attempts = Arc::new(AtomicU64::new(0));
+        engine.tracks.get_mut(&1).expect("track 1").encoder = Box::new(TimedOutEncoder {
+            config: config1,
+            attempts: Arc::clone(&encode_attempts),
+        });
+        for tick in 1..=u64::from(MAX_MEDIA_FAILURES) {
+            let raw = engine
+                .capture_and_encode_video_only()
+                .expect("healthy track keeps the tick alive");
+            assert!(
+                raw.frames.iter().any(|frame| frame.track_id == 2),
+                "tick {tick}: healthy track must keep emitting frames"
+            );
+        }
+        let pending = engine.take_pending_track_configs();
+        assert!(
+            matches!(
+                pending.as_slice(),
+                [ControlMessage::RemoveVideoTrack { track_id: 1 }]
+            ),
+            "quarantined track must remove the track once, got {pending:?}"
+        );
+        assert_eq!(
+            encode_attempts.load(Ordering::Relaxed),
+            u64::from(MAX_MEDIA_FAILURES)
+        );
+        let after = engine
+            .capture_and_encode_video_only()
+            .expect("healthy track keeps streaming after quarantine");
+        assert!(after.frames.iter().all(|frame| frame.track_id == 2));
+        assert!(engine.take_pending_track_configs().is_empty());
+        let actions = engine.ensure_tracks();
+        assert!(
+            !actions.iter().any(|action| matches!(
+                action,
+                SessionOutboundAction::Control(ControlMessage::ConfigureVideoTrack(cfg))
+                    if cfg.track_id == 1
+            )),
+            "quarantined track must not be re-announced: {actions:?}"
+        );
+        assert!(actions.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::Control(ControlMessage::ConfigureVideoTrack(cfg))
+                if cfg.track_id == 2
+        )));
+        assert!(
+            engine.tracks[&1].health.quarantined && !engine.tracks[&1].health.terminal,
+            "ensure_tracks must not revive a quarantined track without a reconfiguration"
+        );
+        assert_eq!(
+            encode_attempts.load(Ordering::Relaxed),
+            u64::from(MAX_MEDIA_FAILURES)
+        );
+    }
+
+    #[test]
+    fn e10_client_without_h264_420_decoder_gets_terminal_track_reason_and_no_frames() {
+        use prismadesk_proto::Chroma420Caps;
+        let session_id = 0xE104;
+        let mut engine = local_auth_engine("", session_id);
+        engine
+            .handle_control_message(auth_message("e10-h264-client", [0; 32]))
+            .expect("authenticate synthetic engine");
+        let track_id = engine.track_ids()[0];
+        let cfg = engine
+            .track_encoder(track_id)
+            .expect("track")
+            .config()
+            .clone();
+        let encode_attempts = Arc::new(AtomicU64::new(0));
+        engine.tracks.get_mut(&track_id).expect("track").encoder = Box::new(ConfigurableEncoder {
+            config: cfg,
+            encode_attempts: Arc::clone(&encode_attempts),
+            frame_id: 0,
+        });
+        let actions = engine
+            .handle_control_message(ControlMessage::VideoFeedback(
+                VideoFeedback::ClientCodecCapabilitiesV2 {
+                    supports_hevc_444_hw: false,
+                    supports_av1_444_hw: false,
+                    supports_dual_nv12_shader: false,
+                    supports_hdr10: false,
+                    max_refresh_hz: 120,
+                    supports_420: Chroma420Caps {
+                        h264: false,
+                        hevc: false,
+                        av1: false,
+                    },
+                },
+            ))
+            .expect("codec capability update handled without error");
+        assert!(
+            actions.iter().any(|action| matches!(
+                action,
+                SessionOutboundAction::Control(ControlMessage::RemoveVideoTrack { track_id: removed })
+                    if *removed == track_id
+            )),
+            "undecodable track must be removed at the client, got {actions:?}"
+        );
+        assert!(!actions.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::Control(ControlMessage::ConfigureVideoTrack(cfg))
+                if cfg.track_id == track_id
+        )));
+        let health = &engine.tracks[&track_id].health;
+        assert!(health.terminal && health.quarantined);
+        assert!(
+            health
+                .last_error
+                .as_deref()
+                .is_some_and(|error| error.contains("H.264 4:2:0"))
+        );
+        match engine.capture_and_encode_video_only() {
+            Err(HostError::AllVideoTracksFailed(detail)) => {
+                assert!(
+                    detail.contains("H.264 4:2:0"),
+                    "missing undecodable H.264 4:2:0 reason: {detail}"
+                );
+            }
+            other => panic!("expected AllVideoTracksFailed for undecodable track, got {other:?}"),
+        }
+        assert_eq!(
+            encode_attempts.load(Ordering::Relaxed),
+            0,
+            "an undecodable H.264 4:2:0 track must not encode any frame"
+        );
+    }
+
+    #[test]
+    fn e10_undecodable_h264_420_track_is_isolated_while_healthy_track_continues() {
+        let failing_displays = Arc::new(Mutex::new(std::collections::BTreeSet::new()));
+        let capture_attempts = Arc::new(Mutex::new(BTreeMap::new()));
+        let mut engine =
+            dual_display_engine(Arc::clone(&failing_displays), Arc::clone(&capture_attempts));
+        let cfg1 = undecodable_h264_420_config();
+        let encode_attempts1 = Arc::new(AtomicU64::new(0));
+        engine.tracks.get_mut(&1).expect("track 1").encoder = Box::new(ConfigurableEncoder {
+            config: cfg1,
+            encode_attempts: Arc::clone(&encode_attempts1),
+            frame_id: 0,
+        });
+        let raw = engine
+            .capture_and_encode_video_only()
+            .expect("healthy track keeps the tick alive");
+        assert!(raw.frames.iter().any(|frame| frame.track_id == 2));
+        assert!(raw.frames.iter().all(|frame| frame.track_id != 1));
+        assert_eq!(encode_attempts1.load(Ordering::Relaxed), 0);
+        let health = &engine.tracks[&1].health;
+        assert!(health.terminal && health.quarantined);
+        assert!(
+            health
+                .last_error
+                .as_deref()
+                .is_some_and(|error| error.contains("H.264 4:2:0"))
+        );
+        let pending = engine.take_pending_track_configs();
+        assert!(
+            matches!(
+                pending.as_slice(),
+                [ControlMessage::RemoveVideoTrack { track_id: 1 }]
+            ),
+            "undecodable track must be removed, got {pending:?}"
+        );
+        let actions = engine.ensure_tracks();
+        assert!(!actions.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::Control(ControlMessage::ConfigureVideoTrack(cfg))
+                if cfg.track_id == 1
+        )));
+    }
+
+    #[tokio::test]
+    async fn session_close_flush_pumps_inbound_ack_before_teardown() {
+        let TestTransportPair {
+            host,
+            client,
+            client_addr,
+        } = test_transport_pair(0xE105, "flush-host", "flush-client");
+        host.set_direct_peer(client_addr, prismadesk_proto::TransportTier::LanDirect);
+        let (control_tx, _retransmit_tx, _media_tx, egress_task) = spawn_test_egress_task(&host);
+        let reason = "host capture/encode failed: simulated terminal failure";
+        control_tx
+            .send(EgressItem::Control(ControlMessage::AuthResult {
+                accepted: false,
+                reason: reason.into(),
+                host_gpu_name: String::new(),
+                topology: None,
+            }))
+            .expect("queue rejection");
+        let client_recv = async {
+            tokio::time::timeout(Duration::from_secs(2), client.recv_event())
+                .await
+                .expect("client must receive the rejection")
+                .expect("receive rejection")
+        };
+        let (outcome, event) = tokio::join!(
+            flush_egress_pumping_inbound(
+                &host,
+                &control_tx,
+                EGRESS_FLUSH_TIMEOUT + EGRESS_FLUSH_GRACE
+            ),
+            client_recv
+        );
+        let outcome = outcome.expect("flush must report an outcome");
+        assert!(
+            outcome.acknowledged,
+            "flush must wait for the reliable ACK before tearing down: {outcome:?}"
+        );
+        assert_eq!(outcome.pending_control, 0);
+        assert!(outcome.send_error.is_none());
+        match event {
+            InboundMediaEvent::Control(ControlMessage::AuthResult {
+                accepted: false,
+                reason: received,
+                ..
+            }) => assert_eq!(received, reason),
+            other => panic!("expected rejection, got {other:?}"),
+        }
+        assert_eq!(host.pending_reliable_control_count(), 0);
+        egress_task.abort();
+        let _ = egress_task.await;
+    }
+
+    #[tokio::test]
+    async fn terminal_rejection_flush_waits_for_ack_pumped_by_control_loop() {
+        let TestTransportPair {
+            host,
+            client,
+            client_addr,
+        } = test_transport_pair(0xE106, "flush-host", "flush-client");
+        host.set_direct_peer(client_addr, prismadesk_proto::TransportTier::LanDirect);
+        let (control_tx, _retransmit_tx, _media_tx, egress_task) = spawn_test_egress_task(&host);
+        let pump_host = {
+            let host = Arc::clone(&host);
+            tokio::spawn(async move {
+                loop {
+                    let _ = host.recv_event().await;
+                }
+            })
+        };
+        let rejection = ControlMessage::AuthResult {
+            accepted: false,
+            reason: "host capture/encode failed: simulated terminal failure".into(),
+            host_gpu_name: String::new(),
+            topology: None,
+        };
+        let (delivered, event) = tokio::join!(
+            send_terminal_rejection_and_flush(&control_tx, rejection),
+            async {
+                tokio::time::timeout(Duration::from_secs(2), client.recv_event())
+                    .await
+                    .expect("client must receive the rejection")
+                    .expect("receive rejection")
+            }
+        );
+        assert!(
+            delivered,
+            "flush must confirm the rejection was acknowledged, got {event:?}"
+        );
+        assert_eq!(host.pending_reliable_control_count(), 0);
+        pump_host.abort();
+        let _ = pump_host.await;
+        egress_task.abort();
+        let _ = egress_task.await;
+    }
+
+    #[tokio::test]
+    async fn egress_flush_reports_unacknowledged_control_and_send_error_after_bounded_timeout() {
+        let TestTransportPair { host, .. } =
+            test_transport_pair(0xE107, "flush-host", "flush-client");
+        let (control_tx, _retransmit_tx, _media_tx, egress_task) = spawn_test_egress_task(&host);
+        control_tx
+            .send(EgressItem::Control(ControlMessage::AuthResult {
+                accepted: false,
+                reason: "host capture/encode failed: timeout".into(),
+                host_gpu_name: String::new(),
+                topology: None,
+            }))
+            .expect("queue rejection");
+        let started = Instant::now();
+        let outcome = await_egress_flush(&control_tx, EGRESS_FLUSH_TIMEOUT + EGRESS_FLUSH_GRACE)
+            .await
+            .expect("egress flush must report an outcome after the bounded wait");
+        assert!(!outcome.acknowledged);
+        assert_eq!(outcome.pending_control, 1);
+        assert!(
+            outcome.send_error.is_some(),
+            "send_control error must be propagated upward: {outcome:?}"
+        );
+        assert!(
+            started.elapsed() >= EGRESS_FLUSH_TIMEOUT - Duration::from_millis(100),
+            "flush must wait for acknowledgement, elapsed {:?}",
+            started.elapsed()
+        );
+        assert!(
+            started.elapsed() < EGRESS_FLUSH_TIMEOUT + Duration::from_secs(1),
+            "flush must stay bounded, elapsed {:?}",
+            started.elapsed()
+        );
+        egress_task.abort();
+        let _ = egress_task.await;
     }
 }
