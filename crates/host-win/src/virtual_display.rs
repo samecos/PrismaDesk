@@ -45,6 +45,7 @@ use crate::display_reconciler::{DisplayReconcileOps, PhysicalModeAttempt, reconc
 use crate::idd_client::{IddCommandOutcome, IddControlResponse, send_command};
 use crate::privacy_curtain::{
     PrivacyCurtainController, PrivacyModeAppliedStatus, PrivacyModeConfig,
+    privacy_mode_request_fully_applied,
 };
 
 /// Starting display ID reserved for PrismaDesk IDD virtual monitors.
@@ -396,9 +397,46 @@ impl VirtualDisplayController {
             .find(|d| d.display_id == display_id)
     }
 
-    /// Returns the current Privacy Mode status reported by the curtain controller.
+    /// Returns the current Privacy Mode status with `active` set only on complete application.
     pub fn privacy_status(&self) -> PrivacyModeAppliedStatus {
-        self.privacy_curtain.status()
+        self.normalized_privacy_status(self.privacy_curtain.status())
+    }
+
+    /// Returns the number of non-virtual physical outputs the curtain worker must cover.
+    pub fn privacy_physical_monitor_count(&self) -> u32 {
+        self.topology
+            .displays
+            .iter()
+            .filter(|display| !display.is_virtual_idd && !display.is_seamless_sandbox)
+            .count() as u32
+    }
+
+    /// Returns whether the OS-wide curtain count can be compared with physical outputs safely.
+    fn privacy_curtain_identity_is_unambiguous(&self) -> bool {
+        self.topology
+            .displays
+            .iter()
+            .all(|display| !display.is_virtual_idd && !display.is_seamless_sandbox)
+    }
+
+    /// Converts raw worker evidence into a complete-request verdict.
+    fn normalized_privacy_status(
+        &self,
+        mut status: PrivacyModeAppliedStatus,
+    ) -> PrivacyModeAppliedStatus {
+        let config = self.privacy_curtain.config();
+        let physical_monitors = self.privacy_physical_monitor_count();
+        if self.dry_run {
+            status.curtain_monitors = if config.blank_physical_monitors {
+                physical_monitors
+            } else {
+                0
+            };
+        }
+        status.active = (!config.blank_physical_monitors
+            || self.privacy_curtain_identity_is_unambiguous())
+            && privacy_mode_request_fully_applied(config, physical_monitors, status);
+        status
     }
 
     /// Returns the Privacy Mode curtain controller.
@@ -602,11 +640,12 @@ impl VirtualDisplayController {
                     }
                 };
                 let st = self.privacy_curtain.apply(next_cfg);
-                self.topology.privacy_blank_screen = if self.dry_run {
-                    enabled
-                } else {
-                    st.curtain_monitors > 0
-                };
+                let st = self.normalized_privacy_status(st);
+                let physical_monitors = self.privacy_physical_monitor_count();
+                self.topology.privacy_blank_screen = self.privacy_curtain_identity_is_unambiguous()
+                    && enabled
+                    && physical_monitors > 0
+                    && st.curtain_monitors == physical_monitors;
                 info!(
                     enabled,
                     curtains = st.curtain_monitors,
@@ -623,11 +662,12 @@ impl VirtualDisplayController {
                     block_physical_input,
                     mute_local_speakers,
                 });
-                self.topology.privacy_blank_screen = if self.dry_run {
-                    blank_physical_monitors
-                } else {
-                    st.curtain_monitors > 0
-                };
+                let st = self.normalized_privacy_status(st);
+                let physical_monitors = self.privacy_physical_monitor_count();
+                self.topology.privacy_blank_screen = self.privacy_curtain_identity_is_unambiguous()
+                    && blank_physical_monitors
+                    && physical_monitors > 0
+                    && st.curtain_monitors == physical_monitors;
                 info!(
                     ?st,
                     "applied full Win32 Privacy Mode (WDA_EXCLUDEFROMCAPTURE curtains + input hook + speaker mute)"
@@ -1822,5 +1862,49 @@ mod tests {
             .apply_command(create_command())
             .expect("retry succeeds on a new id");
         assert_eq!(created.displays.last().map(|d| d.display_id), Some(101));
+    }
+
+    #[test]
+    fn privacy_mode_dry_run_reports_every_physical_monitor() {
+        let initial = topology(vec![physical_display(0), physical_display(1)]);
+        let mut controller = VirtualDisplayController::new(initial).with_dry_run(true);
+
+        let updated = controller
+            .apply_command(VirtualDisplayCommand::SetPrivacyMode {
+                blank_physical_monitors: true,
+                block_physical_input: true,
+                mute_local_speakers: false,
+            })
+            .expect("dry-run privacy mode applies");
+        let status = controller.privacy_status();
+
+        assert_eq!(status.curtain_monitors, 2);
+        assert!(status.active);
+        assert!(updated.privacy_blank_screen);
+    }
+
+    #[test]
+    fn privacy_mode_with_virtual_outputs_fails_closed_when_curtain_identity_is_ambiguous() {
+        let initial = topology(vec![
+            physical_display(0),
+            preexisting_virtual_display(5, false),
+        ]);
+        let mut controller = VirtualDisplayController::new(initial).with_dry_run(true);
+        controller
+            .apply_command(VirtualDisplayCommand::SetPrivacyMode {
+                blank_physical_monitors: true,
+                block_physical_input: true,
+                mute_local_speakers: false,
+            })
+            .expect("dry-run privacy mode applies");
+
+        let status = controller.normalized_privacy_status(PrivacyModeAppliedStatus {
+            active: true,
+            curtain_monitors: 1,
+            physical_input_blocked: true,
+            local_speakers_muted: false,
+        });
+        assert!(!status.active);
+        assert!(!controller.topology().privacy_blank_screen);
     }
 }

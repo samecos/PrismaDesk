@@ -68,6 +68,7 @@ use prismadesk_proto::{
     DroppedFileMeta, EndpointCandidate, HostPowerCommand, InputEvent, NatType, RelayNodeConfig,
     SeamlessClientCommand, ServerClusterConfig, SessionViewMode, SignalingMessage,
     StunProbeMessage, TransportTier, VideoCodec, VideoFeedback, VirtualDisplayCommand,
+    decode_privacy_curtain_coverage,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -525,6 +526,12 @@ pub enum UiEvent {
         physical_input_blocked: bool,
         /// Whether the host's local speakers are muted.
         local_speakers_muted: bool,
+        /// Physical monitors the host attempted to cover; zero for legacy reports.
+        #[serde(default)]
+        physical_monitors: u32,
+        /// Whether the host supplied verified component-level accounting.
+        #[serde(default)]
+        detailed: bool,
     },
     /// A Seamless RemoteApp window-tree or app-catalog notification.
     Seamless {
@@ -2028,14 +2035,20 @@ impl ClientSession {
                 physical_input_blocked,
                 local_speakers_muted,
             } => {
+                let coverage = decode_privacy_curtain_coverage(curtain_monitors);
                 if let Some(ref mut topo) = *topology.write() {
-                    topo.privacy_blank_screen = active;
+                    topo.privacy_blank_screen = coverage.verified
+                        && active
+                        && coverage.physical_monitors > 0
+                        && coverage.curtain_monitors == coverage.physical_monitors;
                 }
                 callbacks.emit_ui(UiEvent::PrivacyModeChanged {
                     active,
-                    curtain_monitors,
+                    curtain_monitors: coverage.curtain_monitors,
                     physical_input_blocked,
                     local_speakers_muted,
+                    physical_monitors: coverage.physical_monitors,
+                    detailed: coverage.verified,
                 });
             }
             ControlMessage::SeamlessEvent(ev) => {
