@@ -1099,8 +1099,12 @@ const PHYSICAL_TOPOLOGY_POLL_TIMEOUT: Duration = Duration::from_secs(2);
 /// the same class of residual as a timed-out physical enumeration holding its in-flight guard;
 /// the capture lock architecture is intentionally unchanged in this round.
 ///
-/// Worst-case control-loop pause: 5 * 400 ms attempt timeouts + 4 * 50 ms retry sleeps +
-/// 49 * 5 ms validation-lock sleeps = 2.445 s.
+/// Documented retry budget for one IDD command: 5 * 400 ms attempt timeouts + 4 * 50 ms retry
+/// sleeps + 49 * 5 ms validation-lock sleeps = 2.445 s.
+///
+/// This is not a hard wall-clock ceiling for the whole command: the final topology read-back and
+/// per-target capture binding confirmations are not wrapped in `timeout`, so a blocking driver
+/// call there can push actual elapsed time past this value.
 const IDD_REFRESH_ATTEMPT_TIMEOUT: Duration = Duration::from_millis(400);
 /// Maximum off-lock OS topology refresh attempts for one IDD command.
 const IDD_REFRESH_MAX_ATTEMPTS: u32 = 5;
@@ -1110,7 +1114,9 @@ const IDD_REFRESH_RETRY_SLEEP: Duration = Duration::from_millis(50);
 const IDD_VALIDATION_MAX_ATTEMPTS: u32 = 50;
 /// Delay between non-blocking capture-lock validation attempts.
 const IDD_VALIDATION_RETRY_SLEEP: Duration = Duration::from_millis(5);
-/// Worst-case control-loop pause for one IDD command; keep in sync with the comment above.
+/// Documented retry budget (attempt timeouts, retry sleeps and validation-lock waits) for one IDD
+/// command; keep in sync with the comment above. Final read-back and binding confirmation are not
+/// included.
 #[cfg(test)]
 const IDD_REFRESH_WORST_CASE: Duration = Duration::from_millis(2445);
 
@@ -1899,9 +1905,13 @@ fn carry_forward_non_os_display_flags(actual: &mut DisplayTopology, provisional:
     }
 }
 
-/// Returns whether two already-normalized snapshots describe the same OS display generation:
-/// the same set of output identities (display IDs, names, adapter names and virtual flags) with
-/// identical geometry, mode and layout.
+/// Returns whether two already-normalized snapshots describe the same public OS display
+/// generation: identical `DisplayDescriptor` values (display IDs, names, adapter names, virtual
+/// flags, geometry, mode and layout).
+///
+/// Only the public descriptor is compared; it carries no adapter LUID, monitor path, ContainerId
+/// or OS target ID. Identity changes confined to those private fields are not detected here and
+/// rely on the per-target capture binding checks.
 fn same_display_generation(left: &DisplayTopology, right: &DisplayTopology) -> bool {
     if left.displays.len() != right.displays.len() {
         return false;
@@ -1918,11 +1928,14 @@ fn same_display_generation(left: &DisplayTopology, right: &DisplayTopology) -> b
 ///
 /// Re-enumerates the OS once and rejects the commit when the snapshot no longer matches the
 /// refreshed generation (or when a snapshot that claimed completeness read back incomplete).
-/// Then confirms that every target whose rebinding succeeded still has a live capture binding by
-/// re-issuing `reconfigure_target`: on the DXGI backend that call re-resolves the output identity
-/// against a fresh enumeration and only succeeds while the target is still bound or bindable, so
-/// a binding silently dropped while later targets were rebound is caught instead of trusting a
-/// descriptor-only comparison.
+/// Then confirms each target whose rebinding succeeded by re-issuing `reconfigure_target`.
+///
+/// That confirmation only proves each target was still bindable when its own check ran. The
+/// checks are sequential and each real `reconfigure_target` re-enumerates and prunes existing
+/// bindings against the latest identities, so a target confirmed earlier can lose its binding
+/// while a later target is confirmed. This loop does not prove that every target remains
+/// simultaneously bound once the loop finishes; that guarantee requires batched binding over an
+/// immutable identity snapshot in the capture backend.
 fn verify_refreshed_idd_capture_generation(
     capture: &mut dyn FrameCaptureBackend,
     provisional: &DisplayTopology,
@@ -1972,11 +1985,13 @@ fn verify_refreshed_idd_capture_generation(
 /// Carries forward non-OS flags and validates capture targets for one refreshed topology.
 ///
 /// The controller topology is snapshotted after revalidation and before
-/// `commit_display_topology_with_observed` replaces it with the advertised validated view; that
-/// snapshot is controller removal evidence, while the capture-filtered validated view is only
-/// used for advertising, tracks and reports. A validated view is committed only after the
-/// same-generation read-back and binding confirmation succeed, and the committed controller
-/// topology is returned so input mapping, tracks and broadcasts can never diverge from it.
+/// `commit_display_topology_with_observed_and_completeness` replaces it with the advertised
+/// validated view; that snapshot is controller removal evidence, while the capture-filtered
+/// validated view is only used for advertising, tracks and reports. A validated view is committed
+/// only after the same-generation read-back and binding confirmation succeed, and the committed
+/// controller topology is returned so input mapping, tracks and broadcasts can never diverge
+/// from it. The commit receives `os_complete`, so an incomplete OS snapshot never releases
+/// `RemovalPending` ownership, driver identities or pending cleanup on unproven absence.
 fn complete_refreshed_idd_update(
     virtual_display: &mut VirtualDisplayController,
     capture: &mut dyn FrameCaptureBackend,
@@ -2027,7 +2042,11 @@ fn complete_refreshed_idd_update(
             &capture_confirmed_ids,
         ) {
             Ok(()) => {
-                virtual_display.commit_display_topology_with_observed(&actual, validated.clone());
+                virtual_display.commit_display_topology_with_observed_and_completeness(
+                    &actual,
+                    validated.clone(),
+                    os_complete,
+                );
                 Ok(virtual_display.topology().clone())
             }
             Err(error) => {
@@ -20782,6 +20801,181 @@ mod tests {
             assert!(
                 !guard.tracks.values().any(|track| track.display_id == 100),
                 "no video track may be created for a removal-pending output"
+            );
+        }
+        fixture.lifecycle.abort();
+    }
+
+    #[tokio::test]
+    async fn e06_incomplete_snapshot_absent_removal_pending_keeps_ownership_and_stays_hidden() {
+        let fixture = hidden_owned_idd_fixture(0xE094).await;
+        // An unconfirmed remove leaves owned 100 as RemovalPending while the OS still enumerates it.
+        fixture
+            .engine
+            .lock()
+            .virtual_display
+            .push_forced_idd_outcome(crate::idd_client::IddCommandOutcome::WrittenUnverified(
+                "remove timeout".into(),
+            ));
+        let remove_actions = process_inbound_control_off_lock(
+            &fixture.engine,
+            &fixture.capture_handle,
+            &fixture.lifecycle,
+            AuthPeerSource::SharedOrUnknown,
+            ControlMessage::VirtualDisplay(VirtualDisplayCommand::RemoveMonitor {
+                display_id: 100,
+            }),
+        )
+        .await
+        .expect("unconfirmed hidden owned remove stays harmless");
+        assert!(!remove_actions.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::CloseSession
+        )));
+        {
+            let guard = fixture.engine.lock();
+            assert!(guard.virtual_display.owns_display(100));
+            assert!(guard.virtual_display.find_display(100).is_none());
+        }
+
+        // The OS snapshot becomes incomplete and skips owned 100 (for example because its identity
+        // could not be resolved). Two identical incomplete read-backs must not release ownership,
+        // identity or pending cleanup state, and must not tombstone the owned output.
+        {
+            let mut state = fixture.refresh_state.lock();
+            state.topology = DisplayTopology {
+                displays: vec![hotplug_descriptor(0, 0, 0, 640, 480)],
+                privacy_blank_screen: false,
+            };
+            state.complete = false;
+            state.reconfigure_fail_ids.clear();
+        }
+        for round in 0..2 {
+            let actions = process_inbound_control_off_lock(
+                &fixture.engine,
+                &fixture.capture_handle,
+                &fixture.lifecycle,
+                AuthPeerSource::SharedOrUnknown,
+                ControlMessage::VirtualDisplay(VirtualDisplayCommand::MatchClientDisplays {
+                    specs: vec![prismadesk_proto::ClientDisplaySpec {
+                        display_index: 0,
+                        width: 640,
+                        height: 480,
+                        refresh_hz: 120,
+                        dpi_scale_percent: 150,
+                    }],
+                    restore_on_disconnect: true,
+                }),
+            )
+            .await
+            .unwrap_or_else(|err| {
+                panic!("incomplete absence refresh round {round} failed: {err:?}")
+            });
+            assert!(!actions.iter().any(|action| matches!(
+                action,
+                SessionOutboundAction::CloseSession
+            )));
+            let topology = actions
+                .iter()
+                .find_map(|action| match action {
+                    SessionOutboundAction::Control(ControlMessage::DisplayTopologyChanged(
+                        topology,
+                    )) => Some(topology),
+                    _ => None,
+                })
+                .expect("incomplete absence topology broadcast");
+            assert!(topology
+                .displays
+                .iter()
+                .any(|display| display.display_id == 0));
+            assert!(topology
+                .displays
+                .iter()
+                .all(|display| display.display_id != 100));
+            let guard = fixture.engine.lock();
+            assert!(
+                guard.virtual_display.owns_display(100),
+                "incomplete absence must keep RemovalPending ownership (round {round})"
+            );
+            assert!(
+                !guard.excluded_display_ids.contains(&100),
+                "incomplete absence must not tombstone the removal-pending output (round {round})"
+            );
+            assert!(guard.owned_virtual_display_ids.contains(&100));
+            assert!(guard.virtual_display.find_display(100).is_none());
+            assert!(
+                !guard.tracks.values().any(|track| track.display_id == 100),
+                "no video track may be created for a removal-pending output (round {round})"
+            );
+        }
+
+        // A later complete snapshot that enumerates 100 again must neither re-advertise it nor
+        // create a track for it: RemovalPending ownership survived the incomplete snapshots.
+        {
+            let mut state = fixture.refresh_state.lock();
+            let mut virtual_100 = hotplug_virtual_descriptor(100, 640, 0, 1280, 720);
+            virtual_100.refresh_hz = 60;
+            virtual_100.dpi_scale_percent = 100;
+            state.topology = DisplayTopology {
+                displays: vec![
+                    hotplug_descriptor(0, 0, 0, 640, 480),
+                    virtual_100,
+                ],
+                privacy_blank_screen: false,
+            };
+            state.complete = true;
+            state.reconfigure_fail_ids.clear();
+        }
+        let actions = process_inbound_control_off_lock(
+            &fixture.engine,
+            &fixture.capture_handle,
+            &fixture.lifecycle,
+            AuthPeerSource::SharedOrUnknown,
+            ControlMessage::VirtualDisplay(VirtualDisplayCommand::MatchClientDisplays {
+                specs: vec![prismadesk_proto::ClientDisplaySpec {
+                    display_index: 0,
+                    width: 640,
+                    height: 480,
+                    refresh_hz: 120,
+                    dpi_scale_percent: 150,
+                }],
+                restore_on_disconnect: true,
+            }),
+        )
+        .await
+        .expect("complete re-enumeration of removal-pending output");
+        assert!(!actions.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::CloseSession
+        )));
+        let topology = actions
+            .iter()
+            .find_map(|action| match action {
+                SessionOutboundAction::Control(ControlMessage::DisplayTopologyChanged(topology)) => {
+                    Some(topology)
+                }
+                _ => None,
+            })
+            .expect("complete re-enumeration topology broadcast");
+        assert!(topology
+            .displays
+            .iter()
+            .any(|display| display.display_id == 0));
+        assert!(
+            topology
+                .displays
+                .iter()
+                .all(|display| display.display_id != 100),
+            "a RemovalPending output must stay hidden when a complete snapshot enumerates it again: {topology:?}"
+        );
+        {
+            let guard = fixture.engine.lock();
+            assert!(guard.virtual_display.owns_display(100));
+            assert!(!guard.excluded_display_ids.contains(&100));
+            assert!(guard.virtual_display.find_display(100).is_none());
+            assert!(
+                !guard.tracks.values().any(|track| track.display_id == 100),
+                "a complete re-enumeration must not create a video track for a removal-pending output"
             );
         }
         fixture.lifecycle.abort();

@@ -460,53 +460,75 @@ impl VirtualDisplayController {
 
     /// Commits separate OS-observation and advertised generations without conflating their meaning.
     ///
+    /// Delegates to [`Self::commit_display_topology_with_observed_and_completeness`] with
+    /// `os_complete = true`, preserving the complete-snapshot semantics used by the desktop host.
+    pub fn commit_display_topology_with_observed(
+        &mut self,
+        observed: &DisplayTopology,
+        validated: DisplayTopology,
+    ) {
+        self.commit_display_topology_with_observed_and_completeness(observed, validated, true);
+    }
+
+    /// Commits separate OS-observation and advertised generations with explicit snapshot
+    /// completeness.
+    ///
     /// `observed` is the unfiltered OS snapshot and is the only source of disappearance evidence for
     /// `RemovalPending` ownership, pending-create cleanup and stale driver identities. `validated`
     /// is the capture-filtered view stored for input, client notifications and video tracks. Thus an
     /// output withheld from advertising remains present for lifecycle purposes until the OS really
     /// stops enumerating it.
-    pub fn commit_display_topology_with_observed(
+    ///
+    /// When `os_complete` is `false`, the enumeration skipped outputs whose identity could not be
+    /// resolved, so absence from `observed` is not disappearance evidence: `RemovalPending`
+    /// ownership, pending-create cleanup and driver identities are all left untouched. The
+    /// advertised validated view is still replaced, with pending-cleanup and removal-pending
+    /// virtual outputs withheld.
+    pub fn commit_display_topology_with_observed_and_completeness(
         &mut self,
         observed: &DisplayTopology,
         mut validated: DisplayTopology,
+        os_complete: bool,
     ) {
-        let present_virtual_ids: BTreeSet<u32> = observed
-            .displays
-            .iter()
-            .filter(|display| display.is_virtual_idd)
-            .map(|display| display.display_id)
-            .collect();
-        // Only the unfiltered OS generation can prove cleanup; the advertising filter cannot.
-        self.pending_idd_cleanup.retain(|display_id, cleanup| {
-            !cleanup.remove_attempted || present_virtual_ids.contains(display_id)
-        });
+        if os_complete {
+            let present_virtual_ids: BTreeSet<u32> = observed
+                .displays
+                .iter()
+                .filter(|display| display.is_virtual_idd)
+                .map(|display| display.display_id)
+                .collect();
+            // Only the unfiltered OS generation can prove cleanup; the advertising filter cannot.
+            self.pending_idd_cleanup.retain(|display_id, cleanup| {
+                !cleanup.remove_attempted || present_virtual_ids.contains(display_id)
+            });
+            self.idd_identities
+                .retain(|display_id, _| present_virtual_ids.contains(display_id));
+            self.idd_ownership.retain(|display_id, state| {
+                let present = present_virtual_ids.contains(display_id);
+                match *state {
+                    IddOwnershipState::Confirmed => {
+                        if present {
+                            *state = IddOwnershipState::Appeared;
+                        }
+                        true
+                    }
+                    IddOwnershipState::Appeared | IddOwnershipState::Capturable => {
+                        if !present {
+                            *state = IddOwnershipState::Confirmed;
+                        }
+                        true
+                    }
+                    IddOwnershipState::RemovalPending => present,
+                }
+            });
+        }
         // An unconfirmed create is never promoted into the committed topology, even if a delayed
         // OS arrival appears before its teardown remove completes.
         validated.displays.retain(|display| {
             !(display.is_virtual_idd && self.pending_idd_cleanup.contains_key(&display.display_id))
         });
-        self.idd_identities
-            .retain(|display_id, _| present_virtual_ids.contains(display_id));
-        self.idd_ownership.retain(|display_id, state| {
-            let present = present_virtual_ids.contains(display_id);
-            match *state {
-                IddOwnershipState::Confirmed => {
-                    if present {
-                        *state = IddOwnershipState::Appeared;
-                    }
-                    true
-                }
-                IddOwnershipState::Appeared | IddOwnershipState::Capturable => {
-                    if !present {
-                        *state = IddOwnershipState::Confirmed;
-                    }
-                    true
-                }
-                IddOwnershipState::RemovalPending => present,
-            }
-        });
-        // A display whose explicit removal has not been confirmed (or observed gone) stays
-        // owned as RemovalPending and must not reappear in the advertised validated view.
+        // A display whose explicit removal has not been confirmed (or observed gone in a complete
+        // snapshot) stays owned as RemovalPending and must not reappear in the advertised view.
         validated.displays.retain(|display| {
             !(display.is_virtual_idd
                 && matches!(
@@ -4391,6 +4413,111 @@ mod tests {
         let absent = topology(vec![physical_display(0)]);
         controller.commit_display_topology_with_observed(&absent, absent.clone());
         assert!(!controller.owns_virtual_display(100));
+    }
+
+    #[test]
+    fn incomplete_commit_preserves_removal_pending_identity_and_pending_cleanup() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let initial = topology(vec![
+            physical_display(0),
+            preexisting_virtual_display(5, false),
+        ]);
+        let mut controller = VirtualDisplayController::new(initial).with_dry_run(true);
+        controller.command_log = Some(log.clone());
+        controller.idd_identities.insert(
+            5,
+            IddControlResponse {
+                display_id: 5,
+                has_os_identity: true,
+                ..Default::default()
+            },
+        );
+        controller.apply_command(create_command()).unwrap();
+        controller
+            .forced_idd_outcomes
+            .push_back(IddCommandOutcome::WrittenUnverified(
+                "remove timeout".into(),
+            ));
+        controller
+            .apply_command(VirtualDisplayCommand::RemoveMonitor { display_id: 100 })
+            .unwrap();
+        assert_eq!(
+            controller.idd_ownership.get(&100),
+            Some(&IddOwnershipState::RemovalPending)
+        );
+        // An unconfirmed create of the next output leaves a pending cleanup record.
+        controller
+            .forced_idd_outcomes
+            .push_back(IddCommandOutcome::WrittenUnverified(
+                "create timeout".into(),
+            ));
+        assert!(controller.apply_command(create_command()).is_err());
+        assert!(controller.pending_idd_cleanup.contains_key(&101));
+        // Model a teardown remove attempt whose outcome is still unconfirmed: from here on only a
+        // complete OS absence may release the pending cleanup record.
+        controller
+            .pending_idd_cleanup
+            .get_mut(&101)
+            .expect("pending cleanup record")
+            .remove_attempted = true;
+
+        // Two identical incomplete snapshots omit every virtual output. Absence in an incomplete
+        // enumeration is not disappearance evidence and must not release lifecycle state.
+        let incomplete_absent = topology(vec![physical_display(0)]);
+        for _ in 0..2 {
+            controller.commit_display_topology_with_observed_and_completeness(
+                &incomplete_absent,
+                incomplete_absent.clone(),
+                false,
+            );
+            assert_eq!(
+                controller.idd_ownership.get(&100),
+                Some(&IddOwnershipState::RemovalPending),
+                "incomplete absence must not release RemovalPending ownership"
+            );
+            assert!(controller.owns_virtual_display(100));
+            assert!(
+                controller.idd_identities.contains_key(&5),
+                "incomplete absence must not drop recorded driver identities"
+            );
+            assert!(
+                controller.pending_idd_cleanup.contains_key(&101),
+                "incomplete absence must not release pending-create cleanup"
+            );
+            assert_eq!(topology_display_ids(&controller), vec![0]);
+            assert!(controller.find_display(100).is_none());
+        }
+
+        // A complete snapshot that enumerates 100 again must keep it withheld while ownership is
+        // still RemovalPending, and release only cleanup proven gone by complete absence.
+        let observed_with_100 = topology(vec![
+            physical_display(0),
+            preexisting_virtual_display(5, false),
+            virtual_display_with_mode(100, 1280, 720, 60, 100),
+        ]);
+        controller.commit_display_topology_with_observed_and_completeness(
+            &observed_with_100,
+            observed_with_100.clone(),
+            true,
+        );
+        assert_eq!(
+            controller.idd_ownership.get(&100),
+            Some(&IddOwnershipState::RemovalPending)
+        );
+        assert_eq!(topology_display_ids(&controller), vec![0, 5]);
+        assert!(controller.find_display(100).is_none());
+        assert!(controller.idd_identities.contains_key(&5));
+        assert!(controller.pending_idd_cleanup.is_empty());
+
+        let complete_absent = topology(vec![physical_display(0)]);
+        controller.commit_display_topology_with_observed_and_completeness(
+            &complete_absent,
+            complete_absent.clone(),
+            true,
+        );
+        assert!(controller.idd_ownership.is_empty());
+        assert!(!controller.owns_virtual_display(100));
+        assert!(!controller.idd_identities.contains_key(&5));
     }
 
     #[test]
