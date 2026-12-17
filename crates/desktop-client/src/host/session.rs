@@ -506,6 +506,16 @@ struct AllTracksFailed {
     failures: Vec<TrackFailure>,
 }
 
+/// Latest failure retained for one selected display, tied to the media epoch and track
+/// configuration generation that produced it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TrackFailureRecord {
+    track_id: u16,
+    epoch: u64,
+    profile_generation: u64,
+    error: String,
+}
+
 /// One queued logical frame batch tagged with the track lifetime it belongs to.
 #[derive(Debug)]
 struct QueuedVideoBatch {
@@ -1019,6 +1029,12 @@ struct CtlState {
     topology: DisplayTopology,
     /// First observation of an unconfirmed physical change for two-poll debounce.
     physical_topology_candidate: Option<DisplayTopology>,
+    /// All-tracks-failed summary deferred while a physical topology candidate is pending.
+    ///
+    /// The summary is revalidated on every absorb pass: it is rejected once the candidate is
+    /// abandoned without changing the topology, and discarded once a confirmed topology change
+    /// removes the failed displays from the selection or the epoch/track generation turns stale.
+    deferred_all_tracks_failed: Option<AllTracksFailed>,
     /// Replaced with each privacy request so queued observations cannot overtake its result.
     privacy_updates: Option<std_mpsc::Receiver<(bool, PrivacyComponents)>>,
     /// `Some` distinguishes a reconciled empty selection from the legacy "all displays" default.
@@ -1036,7 +1052,7 @@ struct CtlState {
     /// Next session-unique track id. IDs are never derived from the remaining map and never reused.
     next_track_id: u16,
     /// Latest failure by display, retained only while that display remains in the wanted set.
-    track_failures: BTreeMap<u32, (u16, String)>,
+    track_failures: BTreeMap<u32, TrackFailureRecord>,
     /// Displays whose encoder failed terminally while remaining in the current selection.
     terminal_displays: BTreeSet<u32>,
     /// Whether authentication, ownership and the active path allow streaming. An application
@@ -1379,6 +1395,7 @@ async fn run_inner(
         },
         topology: info.topology.clone(),
         physical_topology_candidate: None,
+        deferred_all_tracks_failed: None,
         privacy_updates: None,
         mapped_display_ids: None,
         caps: ClientCaps::default(),
@@ -2338,7 +2355,10 @@ impl CtlState {
     /// tracks are forgotten without marking the display permanently terminal so an explicit
     /// reconfiguration can retry it. Records that no longer match the current selection, track
     /// id or configuration generation are discarded. A current all-tracks-failed summary returns
-    /// a rejection failure for the caller to end the session.
+    /// a rejection failure for the caller to end the session, unless a pending physical topology
+    /// candidate covers every display implicated by the summary and failure records: then the
+    /// summary is retained and revalidated until the candidate is confirmed or abandoned, so a
+    /// hot-unplug is never rejected ahead of the two-poll debounce.
     fn absorb_terminal_track_failures<S: ControlSend>(
         &mut self,
         ctl_tx: &S,
@@ -2346,6 +2366,14 @@ impl CtlState {
         let terminal = self.media.take_terminal_tracks();
         let quarantined = self.media.take_quarantined_tracks();
         let all_failed = self.media.take_all_tracks_failed();
+        let pending_summary = match all_failed {
+            Some(summary) => {
+                // A fresh summary supersedes any summary deferred for an earlier candidate.
+                self.deferred_all_tracks_failed = None;
+                Some(summary)
+            }
+            None => self.deferred_all_tracks_failed.take(),
+        };
         let selected = self.selected_displays();
         let terminal: Vec<TrackFailure> = terminal
             .into_iter()
@@ -2379,20 +2407,28 @@ impl CtlState {
                 current
             })
             .collect();
+        let mut removed_tracks = Vec::new();
         for failure in terminal {
+            if self.tracks.get(&failure.track_id) == Some(&failure.display_id) {
+                removed_tracks.push(failure.track_id);
+            }
             self.absorb_track_failure(failure, true);
         }
         for failure in quarantined {
+            if self.tracks.get(&failure.track_id) == Some(&failure.display_id) {
+                removed_tracks.push(failure.track_id);
+            }
             self.absorb_track_failure(failure, false);
         }
-        // The media thread records per-track failures before the all-tracks summary, so one
-        // absorb pass may consume a track's failure before its summary is recorded. Decide from
-        // the control layer's current state: either the summary covers every still-active track,
-        // or those tracks were already absorbed and every selected display retains a current
-        // failure record. Aging epoch, track id or profile generation checks still discard stale
-        // records and stale summaries without touching terminal state or live tracks.
+        // The media thread records per-track failures before the all-tracks summary, and a
+        // control-side terminal Configure failure never enters the media thread's local
+        // failed_tracks. Decide from the control layer's current selection: either the summary
+        // covers every still-active track, or every track is gone and every selected display
+        // retains a current failure record. Aging epoch, track id or profile generation checks
+        // still discard stale records and stale summaries without touching terminal state or
+        // live tracks.
         let current_epoch = self.media.current();
-        let summary_current = all_failed.as_ref().is_some_and(|summary| {
+        let summary_current = pending_summary.as_ref().is_some_and(|summary| {
             summary.epoch == current_epoch && !summary.failures.is_empty() && !selected.is_empty()
         });
         let summary_covers_track = |summary: &AllTracksFailed, track_id: u16, display_id: u32| {
@@ -2409,35 +2445,116 @@ impl CtlState {
             && !self.tracks.is_empty()
             && self.tracks.iter().all(|(track_id, display_id)| {
                 selected.contains(display_id)
-                    && all_failed.as_ref().is_some_and(|summary| {
+                    && pending_summary.as_ref().is_some_and(|summary| {
                         summary_covers_track(summary, *track_id, *display_id)
                     })
             });
+        // Every selected display must have a failure record that still belongs to the current
+        // selection: recorded in the current media epoch, still on the current track generation,
+        // or terminally failed while selected. A control-side terminal Configure failure
+        // therefore counts even though the media thread never listed it in its summary.
+        let selected_failures_current = selected.iter().all(|display_id| {
+            self.track_failures.get(display_id).is_some_and(|record| {
+                record.epoch == current_epoch
+                    || self
+                        .media
+                        .track_profile_is_current(record.track_id, record.profile_generation)
+                    || self.terminal_displays.contains(display_id)
+            })
+        });
+        let summary_confirms_current_failure = pending_summary.as_ref().is_some_and(|summary| {
+            summary.failures.iter().any(|failure| {
+                failure.epoch == current_epoch
+                    && selected.contains(&failure.display_id)
+                    && self
+                        .media
+                        .track_profile_is_current(failure.track_id, failure.profile_generation)
+            })
+        });
+        let all_selected_in_current_epoch = selected.iter().all(|display_id| {
+            self.track_failures
+                .get(display_id)
+                .is_some_and(|record| record.epoch == current_epoch)
+        });
         let absorbed_failures_current = summary_current
             && self.tracks.is_empty()
-            && selected.iter().all(|display_id| {
-                self.track_failures
-                    .get(display_id)
-                    .is_some_and(|(track_id, _)| {
-                        all_failed.as_ref().is_some_and(|summary| {
-                            summary_covers_track(summary, *track_id, *display_id)
-                        })
-                    })
-            });
+            && selected_failures_current
+            && (summary_confirms_current_failure || all_selected_in_current_epoch);
         let all_failed_current = active_tracks_failed || absorbed_failures_current;
-        if all_failed.is_some() && !all_failed_current {
+        if pending_summary.is_some() && !all_failed_current {
             debug!(
                 epoch = current_epoch,
                 "discarding stale all-tracks-failed summary"
             );
         }
         if all_failed_current {
+            // A hot-unplug removes a display before the two-poll debounce commits its topology.
+            // If the pending physical candidate covers every display implicated by the summary
+            // and the recorded failures, defer rejection and re-evaluate once the candidate is
+            // confirmed or abandoned. A failure record outside the changed physical set still
+            // rejects immediately: an unrelated display failure is not hidden by a hotplug.
+            let failure_record_ids: BTreeSet<u32> = selected
+                .iter()
+                .copied()
+                .filter(|display_id| {
+                    self.track_failures.contains_key(display_id)
+                        || self.terminal_displays.contains(display_id)
+                        || self.tracks.values().any(|tracked| tracked == display_id)
+                })
+                .collect();
+            let covered_by_pending_candidate = self
+                .physical_topology_candidate
+                .as_ref()
+                .zip(pending_summary.as_ref())
+                .is_some_and(|(candidate, summary)| {
+                    let changed = physical_change_display_ids(&self.topology, candidate);
+                    summary
+                        .failures
+                        .iter()
+                        .all(|failure| changed.contains(&failure.display_id))
+                        && failure_record_ids
+                            .iter()
+                            .all(|display_id| changed.contains(display_id))
+                });
+            if covered_by_pending_candidate {
+                debug!(
+                    displays = ?failure_record_ids,
+                    "deferring all-tracks-failed rejection until the pending physical topology candidate resolves"
+                );
+                // The media thread recorded the summary only after every active track failed, so
+                // no per-track removal reached the peer for these tracks. Announce the removed
+                // tracks that the control layer just absorbed so the peer stops waiting on them
+                // while the topology candidate is pending.
+                for track_id in removed_tracks {
+                    let _ = ctl_tx.send(ControlMessage::RemoveVideoTrack { track_id });
+                }
+                self.deferred_all_tracks_failed = pending_summary;
+                return Ok(());
+            }
             let mut failures: Vec<(u16, u32, String)> = selected
                 .iter()
                 .filter_map(|display_id| {
-                    self.track_failures
-                        .get(display_id)
-                        .map(|(track_id, error)| (*track_id, *display_id, error.clone()))
+                    if let Some(record) = self.track_failures.get(display_id) {
+                        return Some((record.track_id, *display_id, record.error.clone()));
+                    }
+                    // The media thread records a per-track failure and the all-tracks summary
+                    // in separate critical sections. An absorb pass can therefore observe a
+                    // current summary before the matching quarantine/terminal entry while the
+                    // failed track is still in `self.tracks`. Fall back to the summary entry
+                    // for that still-active selected track so the rejection detail stays
+                    // specific instead of degrading to an empty track list.
+                    pending_summary.as_ref().and_then(|summary| {
+                        summary.failures.iter().find_map(|failure| {
+                            (failure.display_id == *display_id
+                                && failure.epoch == current_epoch
+                                && self.tracks.get(&failure.track_id) == Some(display_id)
+                                && self.media.track_profile_is_current(
+                                    failure.track_id,
+                                    failure.profile_generation,
+                                ))
+                            .then(|| (failure.track_id, *display_id, failure.error.clone()))
+                        })
+                    })
                 })
                 .collect();
             failures.sort_by_key(|(track_id, _, _)| *track_id);
@@ -2461,13 +2578,21 @@ impl CtlState {
     /// queued shards, retransmit cache and pending retransmissions without touching other tracks.
     fn absorb_track_failure(&mut self, failure: TrackFailure, terminal: bool) {
         let TrackFailure {
+            epoch,
             track_id,
             display_id,
+            profile_generation,
             error,
-            ..
         } = failure;
-        self.track_failures
-            .insert(display_id, (track_id, error.clone()));
+        self.track_failures.insert(
+            display_id,
+            TrackFailureRecord {
+                track_id,
+                epoch,
+                profile_generation,
+                error: error.clone(),
+            },
+        );
         if terminal {
             self.terminal_displays.insert(display_id);
         }
@@ -2549,6 +2674,31 @@ fn physical_display_topology_changed(
     current: &DisplayTopology,
 ) -> bool {
     physical_display_states(previous) != physical_display_states(current)
+}
+
+/// Returns the physical display ids whose hotplug state differs between `current` and
+/// `candidate`: added, removed, or changed in geometry, mode, DPI, position or primary flag.
+///
+/// Only physical outputs participate; virtual IDD outputs are session-owned and never change
+/// because of a poll observation.
+fn physical_change_display_ids(
+    current: &DisplayTopology,
+    candidate: &DisplayTopology,
+) -> BTreeSet<u32> {
+    let current_states: BTreeMap<u32, PhysicalDisplayState> = physical_display_states(current)
+        .into_iter()
+        .map(|state| (state.display_id, state))
+        .collect();
+    let candidate_states: BTreeMap<u32, PhysicalDisplayState> = physical_display_states(candidate)
+        .into_iter()
+        .map(|state| (state.display_id, state))
+        .collect();
+    current_states
+        .keys()
+        .chain(candidate_states.keys())
+        .copied()
+        .filter(|display_id| current_states.get(display_id) != candidate_states.get(display_id))
+        .collect()
 }
 
 /// Builds the next advertised topology by updating only physical outputs from `observed`.
@@ -2663,8 +2813,9 @@ async fn await_physical_topology_reply(
 /// therefore never removes tracks and its recovery never adds them. On confirmation the merged
 /// topology (virtual IDD outputs, privacy flag and Seamless sandbox markers preserved) is
 /// committed to the backend before `DisplayTopologyChanged` and track resync, while track
-/// syncing stays behind the existing decoder-capability barrier. Failed or timed-out reads keep
-/// the previous topology and clear any unconfirmed candidate.
+/// syncing stays behind the existing decoder-capability barrier. Failed, timed-out or
+/// incomplete reads are reported as errors and keep the previous topology while clearing any
+/// unconfirmed candidate, so two-poll confirmation only ever compares complete snapshots.
 async fn apply_physical_topology_update<S: ControlSend + Sync>(
     state: &mut CtlState,
     settings: &HostSettings,
@@ -2886,8 +3037,8 @@ async fn sync_tracks_preserving_epoch<S: ControlSend + Sync>(
     known_displays.extend(state.terminal_displays.iter().copied());
     known_displays.retain(|display_id| !selected.contains(display_id));
     for display_id in known_displays {
-        if let Some((track_id, _)) = state.track_failures.get(&display_id) {
-            state.media.invalidate_track(*track_id);
+        if let Some(record) = state.track_failures.get(&display_id) {
+            state.media.invalidate_track(record.track_id);
         }
         let _ = media_tx.send(MediaCmd::Close { display_id });
         state.track_failures.remove(&display_id);
@@ -2943,9 +3094,15 @@ async fn sync_tracks_preserving_epoch<S: ControlSend + Sync>(
                     profile_generation,
                     error: err.clone(),
                 });
-                state
-                    .track_failures
-                    .insert(display_id, (track_id, err.clone()));
+                state.track_failures.insert(
+                    display_id,
+                    TrackFailureRecord {
+                        track_id,
+                        epoch: state.media.current(),
+                        profile_generation,
+                        error: err.clone(),
+                    },
+                );
                 state.terminal_displays.insert(display_id);
                 state.tracks.remove(&track_id);
                 state.media.invalidate_track(track_id);
@@ -3031,7 +3188,7 @@ async fn sync_tracks_preserving_epoch<S: ControlSend + Sync>(
                 state
                     .track_failures
                     .get(display_id)
-                    .map(|(track_id, error)| (*track_id, *display_id, error.clone()))
+                    .map(|record| (record.track_id, *display_id, record.error.clone()))
             })
             .collect();
         failures.sort_by_key(|(track_id, _, _)| *track_id);
@@ -3950,6 +4107,7 @@ mod tests {
             },
             topology: info.topology.clone(),
             physical_topology_candidate: None,
+            deferred_all_tracks_failed: None,
             privacy_updates: None,
             mapped_display_ids: None,
             caps: ClientCaps::default(),
@@ -7403,7 +7561,12 @@ mod tests {
         assert!(control.terminal_displays.contains(&0));
         assert_eq!(
             control.track_failures.get(&0),
-            Some(&(3, current_failure.error))
+            Some(&TrackFailureRecord {
+                track_id: 3,
+                epoch: current_epoch,
+                profile_generation: 1,
+                error: current_failure.error,
+            })
         );
         assert!(control.tracks.is_empty());
     }
@@ -9216,5 +9379,731 @@ mod tests {
         assert!(fake.virtual_removal_pending.is_empty());
         assert_eq!(fake.configure_calls, vec![0, 1, 0]);
         assert_eq!(state.topology.displays, fake.applied_topologies[0].displays);
+    }
+
+    fn single_physical_display_info() -> BackendInfo {
+        BackendInfo {
+            name: "Test Backend".into(),
+            topology: DisplayTopology {
+                displays: vec![physical_descriptor(0, true, 0, 1920, 1080)],
+                privacy_blank_screen: false,
+            },
+            supports_display_reconciliation: false,
+        }
+    }
+
+    #[test]
+    fn physical_change_display_ids_covers_removed_added_and_modified_physical_outputs() {
+        let current = DisplayTopology {
+            displays: vec![
+                physical_descriptor(0, true, 0, 1920, 1080),
+                physical_descriptor(1, false, 1920, 1920, 1080),
+                virtual_idd_descriptor(100, 3840),
+            ],
+            privacy_blank_screen: false,
+        };
+        let mut candidate = DisplayTopology {
+            displays: vec![
+                physical_descriptor(1, false, 1920, 2560, 1440),
+                physical_descriptor(2, false, 4480, 1024, 768),
+                virtual_idd_descriptor(100, 5504),
+            ],
+            privacy_blank_screen: true,
+        };
+        assert_eq!(
+            physical_change_display_ids(&current, &candidate),
+            BTreeSet::from([0, 1, 2]),
+            "removed, resized and added physical outputs are all part of the change set"
+        );
+        candidate.displays.retain(|display| display.display_id != 1);
+        candidate
+            .displays
+            .push(physical_descriptor(1, false, 1920, 1920, 1080));
+        assert_eq!(
+            physical_change_display_ids(&current, &candidate),
+            BTreeSet::from([0, 2]),
+            "an unchanged physical output and virtual-only changes are excluded"
+        );
+    }
+
+    #[tokio::test]
+    async fn physical_hotplug_single_display_failure_budget_defers_until_two_polls_confirm_empty_topology() {
+        let info = single_physical_display_info();
+        let (params, _) = test_params(0xE060_0019, "Secret99");
+        let fake_state = Arc::new(Mutex::new({
+            let mut fake =
+                FakeMediaBackendState::new(e10_profile(VideoCodec::H264, ChromaFormat::Yuv420));
+            fake.topology = info.topology.clone();
+            fake.failing_displays.insert(0);
+            fake
+        }));
+        let media = FakeMediaLoop::start(Arc::clone(&fake_state)).await;
+        let mut state = test_state(
+            &info,
+            direct_ip(49),
+            Arc::new(Mutex::new(AuthThrottle::new())),
+        );
+        state.authenticated = true;
+        state.capabilities_ready = true;
+        state.view_mode = f05_desktop_mode();
+        state.media = Arc::clone(&media.media);
+        let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel();
+        sync_tracks(&mut state, &params.settings, &media.media_tx, &ctl_tx)
+            .await
+            .expect("initial single-display track");
+        while ctl_rx.try_recv().is_ok() {}
+        assert_eq!(state.tracks, BTreeMap::from([(1, 0)]));
+
+        // Drive the real media loop at the default desktop rate so the production 60-failure
+        // budget quarantines the single track and records an all-tracks-failed summary.
+        media.set_streaming_at_fps(vec![(1, 0)], 160);
+        wait_for_all_tracks_failed(&media).await;
+        assert_eq!(
+            fake_state
+                .lock()
+                .capture_calls
+                .iter()
+                .filter(|display_id| **display_id == 0)
+                .count(),
+            60,
+            "the all-tracks summary must come from the real failure budget"
+        );
+
+        let empty = DisplayTopology {
+            displays: Vec::new(),
+            privacy_blank_screen: false,
+        };
+        // First complete poll only records the removal candidate; topology and tracks stay put.
+        assert!(
+            !apply_physical_topology_update(
+                &mut state,
+                &params.settings,
+                &media.media_tx,
+                &ctl_tx,
+                Ok(empty.clone()),
+            )
+            .await
+            .expect("first poll")
+        );
+        assert!(state.physical_topology_candidate.is_some());
+        assert_eq!(state.topology.displays, info.topology.displays);
+
+        // Housekeeping absorbs the quarantined track and all-failed summary while the removal
+        // candidate is still pending: it must defer instead of rejecting the session.
+        state
+            .absorb_terminal_track_failures(&ctl_tx)
+            .expect("all-tracks failure must wait for physical topology confirmation");
+        assert!(state.tracks.is_empty());
+        assert!(state.deferred_all_tracks_failed.is_some());
+        assert_eq!(state.topology.displays, info.topology.displays);
+        state
+            .absorb_terminal_track_failures(&ctl_tx)
+            .expect("a still-pending candidate keeps deferring");
+        assert!(state.deferred_all_tracks_failed.is_some());
+        let during_debounce: Vec<ControlMessage> =
+            std::iter::from_fn(|| ctl_rx.try_recv().ok()).collect();
+        assert!(
+            during_debounce
+                .iter()
+                .any(|message| matches!(message, ControlMessage::RemoveVideoTrack { track_id: 1 })),
+            "the quarantined track removal reaches the peer: {during_debounce:?}"
+        );
+        assert!(
+            !during_debounce.iter().any(|message| matches!(
+                message,
+                ControlMessage::AuthResult {
+                    accepted: false,
+                    ..
+                }
+            )),
+            "hot-unplug must not reject before confirmation: {during_debounce:?}"
+        );
+
+        // Second consistent complete poll confirms the removal: announce the empty topology and
+        // keep the session alive waiting for a display to return.
+        assert!(
+            apply_physical_topology_update(
+                &mut state,
+                &params.settings,
+                &media.media_tx,
+                &ctl_tx,
+                Ok(empty),
+            )
+            .await
+            .expect("second poll")
+        );
+        assert!(state.topology.displays.is_empty());
+        assert!(state.physical_topology_candidate.is_none());
+        assert!(state.deferred_all_tracks_failed.is_none());
+        assert!(state.tracks.is_empty());
+        state
+            .absorb_terminal_track_failures(&ctl_tx)
+            .expect("an empty selection never rejects");
+        let confirmed: Vec<ControlMessage> =
+            std::iter::from_fn(|| ctl_rx.try_recv().ok()).collect();
+        assert!(
+            confirmed.iter().any(|message| matches!(
+                message,
+                ControlMessage::DisplayTopologyChanged(topology) if topology.displays.is_empty()
+            )),
+            "confirmed hot-unplug must announce the empty topology: {confirmed:?}"
+        );
+        assert!(
+            !confirmed.iter().any(|message| matches!(
+                message,
+                ControlMessage::AuthResult {
+                    accepted: false,
+                    ..
+                }
+            )),
+            "session must stay waiting for replug: {confirmed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn deferred_all_tracks_failure_rejects_after_physical_candidate_is_abandoned() {
+        let info = single_physical_display_info();
+        let (params, _) = test_params(0xE060_001A, "Secret99");
+        let (media_tx, _media_rx) = std_mpsc::channel::<MediaCmd>();
+        let mut state = test_state(
+            &info,
+            direct_ip(50),
+            Arc::new(Mutex::new(AuthThrottle::new())),
+        );
+        state.authenticated = true;
+        state.view_mode = f05_desktop_mode();
+        state.tracks = BTreeMap::from([(1, 0)]);
+        state.media = Arc::new(MediaGate::new());
+        state.media.ensure_track(1);
+        let generation = state.media.begin_track_profile(1);
+        let failure = TrackFailure {
+            epoch: state.media.current(),
+            track_id: 1,
+            display_id: 0,
+            profile_generation: generation,
+            error: "simulated capture failure on display 0".into(),
+        };
+        assert!(state.media.record_quarantined_track(failure.clone()));
+        assert!(state.media.record_all_tracks_failed(state.media.current(), vec![failure]));
+        let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel();
+        let empty = DisplayTopology {
+            displays: Vec::new(),
+            privacy_blank_screen: false,
+        };
+        assert!(
+            !apply_physical_topology_update(
+                &mut state,
+                &params.settings,
+                &media_tx,
+                &ctl_tx,
+                Ok(empty),
+            )
+            .await
+            .expect("first poll")
+        );
+        assert!(state.physical_topology_candidate.is_some());
+        state
+            .absorb_terminal_track_failures(&ctl_tx)
+            .expect("pending candidate defers rejection");
+        assert!(state.deferred_all_tracks_failed.is_some());
+
+        // The next poll matches the committed topology again: the candidate is abandoned, so the
+        // deferred summary is re-evaluated against the unchanged topology and must reject.
+        assert!(
+            !apply_physical_topology_update(
+                &mut state,
+                &params.settings,
+                &media_tx,
+                &ctl_tx,
+                Ok(info.topology.clone()),
+            )
+            .await
+            .expect("abandoned candidate poll")
+        );
+        assert!(state.physical_topology_candidate.is_none());
+        let failure = state
+            .absorb_terminal_track_failures(&ctl_tx)
+            .expect_err("abandoned candidate must re-evaluate and reject the all-failed selection");
+        assert!(failure.rejection_queued);
+        assert!(
+            failure
+                .reason
+                .contains("track 1 (display 0): simulated capture failure on display 0"),
+            "unexpected rejection reason: {}",
+            failure.reason
+        );
+        assert!(state.deferred_all_tracks_failed.is_none());
+        let messages: Vec<ControlMessage> =
+            std::iter::from_fn(|| ctl_rx.try_recv().ok()).collect();
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|message| matches!(message, ControlMessage::RemoveVideoTrack { .. }))
+                .count(),
+            1,
+            "the removed track is announced exactly once: {messages:?}"
+        );
+        assert!(messages.iter().any(|message| matches!(
+            message,
+            ControlMessage::AuthResult {
+                accepted: false,
+                reason,
+                ..
+            } if reason == &failure.reason
+        )));
+    }
+
+    #[tokio::test]
+    async fn all_tracks_failure_involving_display_outside_physical_candidate_still_rejects() {
+        let info = BackendInfo {
+            name: "Test Backend".into(),
+            topology: DisplayTopology {
+                displays: vec![
+                    physical_descriptor(0, true, 0, 1920, 1080),
+                    physical_descriptor(1, false, 1920, 1920, 1080),
+                ],
+                privacy_blank_screen: false,
+            },
+            supports_display_reconciliation: false,
+        };
+        let (params, _) = test_params(0xE060_001B, "Secret99");
+        let (media_tx, _media_rx) = std_mpsc::channel::<MediaCmd>();
+        let mut state = test_state(
+            &info,
+            direct_ip(51),
+            Arc::new(Mutex::new(AuthThrottle::new())),
+        );
+        state.authenticated = true;
+        state.view_mode = f05_desktop_mode();
+        state.tracks = BTreeMap::from([(1, 0), (2, 1)]);
+        state.media = Arc::new(MediaGate::new());
+        let mut failures = Vec::new();
+        for (track_id, display_id) in [(1, 0), (2, 1)] {
+            state.media.ensure_track(track_id);
+            let generation = state.media.begin_track_profile(track_id);
+            let failure = TrackFailure {
+                epoch: state.media.current(),
+                track_id,
+                display_id,
+                profile_generation: generation,
+                error: format!("simulated capture failure on display {display_id}"),
+            };
+            assert!(state.media.record_quarantined_track(failure.clone()));
+            failures.push(failure);
+        }
+        assert!(state.media.record_all_tracks_failed(state.media.current(), failures));
+        let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel();
+        // Candidate removes only display 0; display 1 is unchanged and keeps failing.
+        let observed = DisplayTopology {
+            displays: vec![physical_descriptor(1, false, 1920, 1920, 1080)],
+            privacy_blank_screen: false,
+        };
+        assert!(
+            !apply_physical_topology_update(
+                &mut state,
+                &params.settings,
+                &media_tx,
+                &ctl_tx,
+                Ok(observed),
+            )
+            .await
+            .expect("first poll")
+        );
+        assert!(state.physical_topology_candidate.is_some());
+        let failure = state
+            .absorb_terminal_track_failures(&ctl_tx)
+            .expect_err("a failing display outside the candidate change set must reject");
+        assert!(failure.rejection_queued);
+        assert!(
+            failure
+                .reason
+                .contains("track 1 (display 0): simulated capture failure on display 0"),
+            "missing display 0 detail: {}",
+            failure.reason
+        );
+        assert!(
+            failure
+                .reason
+                .contains("track 2 (display 1): simulated capture failure on display 1"),
+            "missing unchanged failing display detail: {}",
+            failure.reason
+        );
+        assert!(state.deferred_all_tracks_failed.is_none());
+        let messages: Vec<ControlMessage> =
+            std::iter::from_fn(|| ctl_rx.try_recv().ok()).collect();
+        assert!(messages.iter().any(|message| matches!(
+            message,
+            ControlMessage::AuthResult {
+                accepted: false,
+                reason,
+                ..
+            } if reason == &failure.reason
+        )));
+    }
+
+    fn two_physical_display_info() -> BackendInfo {
+        BackendInfo {
+            name: "Test Backend".into(),
+            topology: DisplayTopology {
+                displays: vec![
+                    physical_descriptor(0, true, 0, 1920, 1080),
+                    physical_descriptor(1, false, 1920, 1920, 1080),
+                ],
+                privacy_blank_screen: false,
+            },
+            supports_display_reconciliation: false,
+        }
+    }
+
+    async fn terminal_configure_error_state(
+        session_id: u64,
+        terminal_error: &str,
+    ) -> (CtlState, FakeMediaLoop, mpsc::UnboundedSender<ControlMessage>, mpsc::UnboundedReceiver<ControlMessage>) {
+        let info = two_physical_display_info();
+        let (params, _) = test_params(session_id, "Secret99");
+        let fake_state = Arc::new(Mutex::new({
+            let mut fake =
+                FakeMediaBackendState::new(e10_profile(VideoCodec::H264, ChromaFormat::Yuv420));
+            fake.topology = info.topology.clone();
+            fake.configure_errors.insert(0, terminal_error.to_string());
+            fake
+        }));
+        let media = FakeMediaLoop::start(Arc::clone(&fake_state)).await;
+        let mut state = test_state(
+            &info,
+            direct_ip(52),
+            Arc::new(Mutex::new(AuthThrottle::new())),
+        );
+        state.authenticated = true;
+        state.capabilities_ready = true;
+        state.view_mode = SessionViewMode::FullDesktop {
+            active_display_ids: vec![0, 1],
+        };
+        state.media = Arc::clone(&media.media);
+        let (ctl_tx, ctl_rx) = mpsc::unbounded_channel();
+        sync_tracks(&mut state, &params.settings, &media.media_tx, &ctl_tx)
+            .await
+            .expect("terminal configure failure must stop only display 0");
+        assert_eq!(state.terminal_displays, BTreeSet::from([0]));
+        assert_eq!(state.tracks, BTreeMap::from([(2, 1)]));
+        assert!(state.track_failures.contains_key(&0));
+        (state, media, ctl_tx, ctl_rx)
+    }
+
+    #[tokio::test]
+    async fn all_tracks_failure_rejects_configure_terminal_failure_with_last_failure_same_absorb() {
+        let terminal_error =
+            format!("{E10_TERMINAL_PREFIX}: display 0 rejected the compatibility encode");
+        let (mut state, _media, ctl_tx, mut ctl_rx) =
+            terminal_configure_error_state(0xE060_001C, &terminal_error).await;
+        let epoch = state.media.current();
+        let media_failure = TrackFailure {
+            epoch,
+            track_id: 2,
+            display_id: 1,
+            profile_generation: 1,
+            error: format!(
+                "{E10_TERMINAL_PREFIX}: display 1 rejected the compatibility encode"
+            ),
+        };
+        // The media summary contains only display 1; display 0 failed during Configure and
+        // never entered the media thread's local failed_tracks.
+        assert!(state.media.record_terminal_track(media_failure.clone()));
+        assert!(state.media.record_all_tracks_failed(epoch, vec![media_failure]));
+        let failure = state
+            .absorb_terminal_track_failures(&ctl_tx)
+            .expect_err("all selected displays failed; control-recorded failure must count");
+        assert!(failure.rejection_queued);
+        assert!(
+            failure
+                .reason
+                .contains(&format!("track 1 (display 0): {terminal_error}")),
+            "missing display 0 detail: {}",
+            failure.reason
+        );
+        assert!(
+            failure
+                .reason
+                .contains("track 2 (display 1): terminal video encode failure: display 1 rejected the compatibility encode"),
+            "missing display 1 detail: {}",
+            failure.reason
+        );
+        let messages: Vec<ControlMessage> =
+            std::iter::from_fn(|| ctl_rx.try_recv().ok()).collect();
+        assert!(messages.iter().any(|message| matches!(
+            message,
+            ControlMessage::AuthResult {
+                accepted: false,
+                reason,
+                ..
+            } if reason == &failure.reason
+        )));
+    }
+
+    #[tokio::test]
+    async fn all_tracks_failure_rejects_configure_terminal_failure_with_last_failure_split_absorb() {
+        let terminal_error =
+            format!("{E10_TERMINAL_PREFIX}: display 0 rejected the compatibility encode");
+        let (mut state, _media, ctl_tx, _ctl_rx) =
+            terminal_configure_error_state(0xE060_001D, &terminal_error).await;
+        let epoch = state.media.current();
+        let media_failure = TrackFailure {
+            epoch,
+            track_id: 2,
+            display_id: 1,
+            profile_generation: 1,
+            error: format!(
+                "{E10_TERMINAL_PREFIX}: display 1 rejected the compatibility encode"
+            ),
+        };
+        // First absorb consumes only the media failure while the summary is not yet recorded.
+        assert!(state.media.record_terminal_track(media_failure.clone()));
+        state
+            .absorb_terminal_track_failures(&ctl_tx)
+            .expect("a failure without an all-tracks summary must not reject");
+        assert!(state.tracks.is_empty());
+        assert!(state.track_failures.contains_key(&0));
+        assert!(state.track_failures.contains_key(&1));
+        // The all-tracks summary arrives in a later absorb pass and must still reject.
+        assert!(state.media.record_all_tracks_failed(epoch, vec![media_failure]));
+        let failure = state
+            .absorb_terminal_track_failures(&ctl_tx)
+            .expect_err("deferred summary must reject once it covers the all-failed selection");
+        assert!(failure.rejection_queued);
+        assert!(
+            failure
+                .reason
+                .contains(&format!("track 1 (display 0): {terminal_error}")),
+            "missing display 0 detail: {}",
+            failure.reason
+        );
+        assert!(
+            failure.reason.contains("track 2 (display 1):"),
+            "missing display 1 detail: {}",
+            failure.reason
+        );
+    }
+
+    #[tokio::test]
+    async fn all_tracks_failure_rejects_terminal_display_kept_across_epoch_sync() {
+        let info = two_physical_display_info();
+        let (params, _) = test_params(0xE060_001E, "Secret99");
+        let fake_state = Arc::new(Mutex::new({
+            let mut fake =
+                FakeMediaBackendState::new(e10_profile(VideoCodec::H264, ChromaFormat::Yuv420));
+            fake.topology = info.topology.clone();
+            fake
+        }));
+        let media = FakeMediaLoop::start(Arc::clone(&fake_state)).await;
+        let mut state = test_state(
+            &info,
+            direct_ip(53),
+            Arc::new(Mutex::new(AuthThrottle::new())),
+        );
+        state.authenticated = true;
+        state.capabilities_ready = true;
+        state.view_mode = SessionViewMode::FullDesktop {
+            active_display_ids: vec![0, 1],
+        };
+        state.media = Arc::clone(&media.media);
+        let (ctl_tx, _ctl_rx) = mpsc::unbounded_channel();
+        sync_tracks(&mut state, &params.settings, &media.media_tx, &ctl_tx)
+            .await
+            .expect("both physical displays configured");
+        assert_eq!(state.tracks, BTreeMap::from([(1, 0), (2, 1)]));
+
+        // Display 0 fails terminally through the media thread and is absorbed while selected.
+        let first_epoch = state.media.current();
+        let first_failure = TrackFailure {
+            epoch: first_epoch,
+            track_id: 1,
+            display_id: 0,
+            profile_generation: 1,
+            error: "old epoch terminal failure on display 0".into(),
+        };
+        assert!(state.media.record_terminal_track(first_failure));
+        state
+            .absorb_terminal_track_failures(&ctl_tx)
+            .expect("single display terminal failure is absorbed");
+        assert_eq!(state.terminal_displays, BTreeSet::from([0]));
+        assert_eq!(state.tracks, BTreeMap::from([(2, 1)]));
+
+        // Both displays stay selected across a sync: the epoch advances, the media thread later
+        // drops old-epoch failed tracks, and the control-side terminal record is retained.
+        assert_eq!(state.selected_displays(), vec![0, 1]);
+        sync_tracks(&mut state, &params.settings, &media.media_tx, &ctl_tx)
+            .await
+            .expect("sync keeps terminal display selected and reconfigures display 1");
+        let second_epoch = state.media.current();
+        assert!(second_epoch > first_epoch);
+        assert_eq!(state.terminal_displays, BTreeSet::from([0]));
+        assert!(state.track_failures.contains_key(&0));
+        assert_eq!(state.tracks, BTreeMap::from([(2, 1)]));
+
+        // Display 1 fails in the new epoch; the summary only lists display 1.
+        let second_failure = TrackFailure {
+            epoch: second_epoch,
+            track_id: 2,
+            display_id: 1,
+            profile_generation: 2,
+            error: "new epoch terminal failure on display 1".into(),
+        };
+        assert!(state.media.record_terminal_track(second_failure.clone()));
+        assert!(state.media.record_all_tracks_failed(second_epoch, vec![second_failure]));
+        let failure = state
+            .absorb_terminal_track_failures(&ctl_tx)
+            .expect_err("terminal display kept selected plus newly failed track must reject");
+        assert!(failure.rejection_queued);
+        assert!(
+            failure
+                .reason
+                .contains("track 1 (display 0): old epoch terminal failure on display 0"),
+            "missing retained terminal display detail: {}",
+            failure.reason
+        );
+        assert!(
+            failure
+                .reason
+                .contains("track 2 (display 1): new epoch terminal failure on display 1"),
+            "missing new-epoch failure detail: {}",
+            failure.reason
+        );
+    }
+
+    #[tokio::test]
+    async fn partial_selected_failure_and_deselected_failure_do_not_reject() {
+        let info = two_physical_display_info();
+        let (params, _) = test_params(0xE060_001F, "Secret99");
+        let (media_tx, _media_rx) = std_mpsc::channel::<MediaCmd>();
+        let mut state = test_state(
+            &info,
+            direct_ip(54),
+            Arc::new(Mutex::new(AuthThrottle::new())),
+        );
+        state.authenticated = true;
+        state.view_mode = SessionViewMode::FullDesktop {
+            active_display_ids: vec![0, 1],
+        };
+        state.tracks = BTreeMap::from([(1, 0), (2, 1)]);
+        state.media = Arc::new(MediaGate::new());
+        let epoch = state.media.current();
+        state.media.ensure_track(1);
+        let generation = state.media.begin_track_profile(1);
+        let failure = TrackFailure {
+            epoch,
+            track_id: 1,
+            display_id: 0,
+            profile_generation: generation,
+            error: "terminal failure on display 0".into(),
+        };
+        assert!(state.media.record_terminal_track(failure.clone()));
+        assert!(state.media.record_all_tracks_failed(epoch, vec![failure]));
+        let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel();
+
+        // Only display 0 failed while display 1 still has a healthy active track: no rejection.
+        state
+            .absorb_terminal_track_failures(&ctl_tx)
+            .expect("partial selected failure must not reject");
+        assert_eq!(state.tracks, BTreeMap::from([(2, 1)]));
+        assert!(state.terminal_displays.contains(&0));
+        assert!(state.track_failures.contains_key(&0));
+
+        // A failure belonging to a display no longer in the selection must not delete the live
+        // track, overwrite terminal state or reject even with a same-epoch summary present.
+        state.view_mode = SessionViewMode::FullDesktop {
+            active_display_ids: vec![1],
+        };
+        state.media.ensure_track(3);
+        let retired_generation = state.media.begin_track_profile(3);
+        let retired_failure = TrackFailure {
+            epoch,
+            track_id: 3,
+            display_id: 0,
+            profile_generation: retired_generation,
+            error: "deselected display failure".into(),
+        };
+        assert!(state.media.record_terminal_track(retired_failure.clone()));
+        assert!(state.media.record_all_tracks_failed(epoch, vec![retired_failure]));
+        state
+            .absorb_terminal_track_failures(&ctl_tx)
+            .expect("failure of a deselected display must not reject");
+        assert_eq!(state.tracks, BTreeMap::from([(2, 1)]));
+        assert!(state.terminal_displays.contains(&0));
+        assert_eq!(
+            state
+                .track_failures
+                .get(&0)
+                .map(|record| record.error.as_str()),
+            Some("terminal failure on display 0"),
+            "a stale deselected failure must not overwrite the retained record"
+        );
+        assert!(
+            ctl_rx.try_recv().is_err(),
+            "partial or deselected failures must not emit a rejection or removal"
+        );
+        let _ = (params, media_tx);
+    }
+
+    #[tokio::test]
+    async fn all_tracks_failure_uses_summary_detail_before_quarantined_record_arrives() {
+        let info = two_physical_display_info();
+        let (params, _) = test_params(0xE060_0120, "Secret99");
+        let (media_tx, _media_rx) = std_mpsc::channel::<MediaCmd>();
+        let mut state = test_state(
+            &info,
+            direct_ip(55),
+            Arc::new(Mutex::new(AuthThrottle::new())),
+        );
+        state.authenticated = true;
+        state.view_mode = SessionViewMode::FullDesktop {
+            active_display_ids: vec![0],
+        };
+        state.tracks = BTreeMap::from([(1, 0)]);
+        state.media = Arc::new(MediaGate::new());
+        let epoch = state.media.current();
+        state.media.ensure_track(1);
+        let generation = state.media.begin_track_profile(1);
+        let failure = TrackFailure {
+            epoch,
+            track_id: 1,
+            display_id: 0,
+            profile_generation: generation,
+            error: "simulated capture failure on display 0".into(),
+        };
+        // Model the media thread publishing the all-tracks summary after the control layer
+        // already took an empty quarantined list: the active track and summary are present,
+        // but no control-side failure record exists yet.
+        assert!(state.media.record_all_tracks_failed(epoch, vec![failure]));
+        assert!(state.track_failures.is_empty());
+        let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel();
+        let failure = state
+            .absorb_terminal_track_failures(&ctl_tx)
+            .expect_err("all active tracks failed even before the per-track record is absorbed");
+        assert!(failure.rejection_queued);
+        assert!(
+            failure
+                .reason
+                .contains("track 1 (display 0): simulated capture failure on display 0"),
+            "the current summary failure must supply the rejection detail: {}",
+            failure.reason
+        );
+        assert!(
+            !failure
+                .reason
+                .contains("selected displays have no active video track"),
+            "the rejection detail must not degrade to an empty track list: {}",
+            failure.reason
+        );
+        let messages: Vec<ControlMessage> =
+            std::iter::from_fn(|| ctl_rx.try_recv().ok()).collect();
+        assert!(messages.iter().any(|message| matches!(
+            message,
+            ControlMessage::AuthResult {
+                accepted: false,
+                reason,
+                ..
+            } if reason == &failure.reason
+        )));
+        let _ = (params, media_tx);
     }
 }

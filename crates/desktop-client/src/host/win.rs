@@ -829,18 +829,34 @@ impl HostBackend for WinBackend {
         topology
     }
 
-    /// Re-enumerates physical displays without committing a topology change.
+    /// Re-enumerates physical displays for hotplug polling without committing a session topology.
     ///
     /// Dry-run sessions keep their cached topology so diagnostics never touch the real desktop.
-    /// The DXGI path installs a fresh read-only OS snapshot (including IDD identities) so newly
-    /// attached outputs become capturable, while the GDI path only observes the monitors.
+    /// The DXGI path calls [`FrameCaptureBackend::refresh_physical_display_topology`]: a complete
+    /// snapshot prunes stale output bindings and installs fresh display identity / rectangle
+    /// lookup tables so newly attached outputs become capturable, while an incomplete snapshot
+    /// leaves those tables and bindings untouched and is reported here as a read failure so the
+    /// session clears its debounce candidate. The GDI path re-enumerates the monitors without
+    /// modifying its cached list or surfaces; API or callback failures are read failures, while a
+    /// successful empty enumeration remains a genuine empty topology.
     fn enumerate_physical_topology(&mut self) -> Result<DisplayTopology, String> {
         if self._dry_run {
             return Ok(self.topology());
         }
-        match &self.capture {
-            Capture::Dxgi(dxgi) => dxgi.enumerate_displays().map_err(|err| err.to_string()),
-            Capture::Gdi(gdi) => Ok(gdi.observe_displays()),
+        match &mut self.capture {
+            Capture::Dxgi(dxgi) => {
+                let refresh = dxgi
+                    .refresh_physical_display_topology()
+                    .map_err(|err| err.to_string())?;
+                if !refresh.complete {
+                    return Err(
+                        "incomplete physical display topology snapshot; keeping previous topology"
+                            .into(),
+                    );
+                }
+                Ok(refresh.topology)
+            }
+            Capture::Gdi(gdi) => gdi.observe_displays(),
         }
     }
 
@@ -850,9 +866,11 @@ impl HostBackend for WinBackend {
     /// sandbox markers verbatim. The virtual-display controller is deliberately not committed:
     /// polling must not advance Confirmed ownership to Appeared, retain or release RemovalPending
     /// ownership, prune `idd_identities` or pending-create cleanup records, or rebuild virtual
-    /// outputs. Only physical capture bindings are refreshed here: disappeared DXGI outputs and
-    /// pending cursors are pruned, GDI surfaces/cursor state follow the physical set, and the
-    /// input mapper is updated from the merged topology.
+    /// outputs. Only physical capture bindings are refreshed here: a complete DXGI physical
+    /// refresh prunes disappeared outputs and pending cursors without touching IDD hints or
+    /// clearing `bind_failures` backoff/throttle state, GDI releases removed surfaces/cursor
+    /// state and updates only surfaces that already exist (new outputs allocate lazily on
+    /// configure or capture), and the input mapper is updated from the merged topology.
     fn apply_physical_topology(&mut self, topology: DisplayTopology) {
         let previous_physical_ids: BTreeSet<u32> = self
             .topology
@@ -877,14 +895,20 @@ impl HostBackend for WinBackend {
         match &mut self.capture {
             Capture::Dxgi(dxgi) => {
                 if !self._dry_run {
-                    let identities = self.virtual_display.borrow().idd_os_identity_snapshot();
-                    if let Err(error) =
-                        dxgi.refresh_display_topology_with_idd_identities(&identities)
-                    {
-                        warn!(
+                    // Use the physical refresh entry instead of
+                    // refresh_display_topology_with_idd_identities: physical hotplug does not
+                    // change IDD hints, and this avoids clearing every display's bind_failures
+                    // backoff and warning throttle on each confirmed change. An incomplete read
+                    // leaves existing bindings and lookup tables untouched.
+                    match dxgi.refresh_physical_display_topology() {
+                        Ok(refresh) if refresh.complete => {}
+                        Ok(_) => warn!(
+                            "incomplete DXGI topology snapshot after physical topology change; keeping existing capture bindings"
+                        ),
+                        Err(error) => warn!(
                             %error,
-                            "failed to release disappeared DXGI capture bindings after physical topology change"
-                        );
+                            "failed to refresh DXGI capture bindings after physical topology change"
+                        ),
                     }
                 }
             }
@@ -1403,7 +1427,9 @@ impl HostBackend for WinBackend {
         }
 
         if let Capture::Gdi(ref mut gdi) = self.capture {
-            let mut actual = gdi.refresh_displays();
+            let mut actual = gdi
+                .refresh_displays()
+                .map_err(|err| format!("GDI display refresh failed: {err}"))?;
             actual.privacy_blank_screen = topo.privacy_blank_screen;
             if is_reconcile {
                 // GDI ordinal IDs cannot prove an IDD identity. Revalidate only against outputs
@@ -1791,24 +1817,35 @@ struct RawEnumMonitor {
     dpi_scale_percent: u16,
 }
 
+/// State shared with the `EnumDisplayMonitors` callback during one enumeration pass.
+struct GdiMonitorEnumState {
+    /// Monitors collected so far.
+    monitors: Vec<RawEnumMonitor>,
+    /// First callback read failure, returned after enumeration completes.
+    error: Option<String>,
+}
+
 /// Enumerates the display monitors currently attached to the desktop.
 ///
 /// Each monitor's current mode is read with `EnumDisplaySettingsExW(ENUM_CURRENT_SETTINGS)`;
 /// when that fails or reports a size below 16 pixels, the `GetMonitorInfoW` rectangle is used
 /// instead with 60 Hz and 100 % scale. Monitors whose even-rounded size is below 16x16 are
-/// skipped. The result is sorted primary first, then top-to-bottom, left-to-right.
-fn enumerate_physical_gdi_monitors() -> Vec<RawEnumMonitor> {
+/// skipped. The result is sorted primary first, then top-to-bottom, left-to-right. Returns an
+/// error when `EnumDisplayMonitors` fails or any monitor's `GetMonitorInfoW` call fails, so a
+/// read failure is never confused with a successful enumeration of zero monitors.
+fn enumerate_physical_gdi_monitors() -> Result<Vec<RawEnumMonitor>, String> {
     // SAFETY: the callback matches the `MONITORENUMPROC` ABI and is only invoked
-    // synchronously by `EnumDisplayMonitors` below while `lparam` points to the live `Vec`.
+    // synchronously by `EnumDisplayMonitors` below while `lparam` points to the live
+    // `GdiMonitorEnumState`.
     unsafe extern "system" fn enum_monitor_cb(
         hmon: HMONITOR,
         _hdc: HDC,
         _lprect: *mut RECT,
         lparam: LPARAM,
     ) -> BOOL {
-        // SAFETY: `lparam` is the `&mut Vec<RawEnumMonitor>` passed below; it outlives the
+        // SAFETY: `lparam` is the `&mut GdiMonitorEnumState` passed below; it outlives the
         // synchronous enumeration and the callback is not called concurrently.
-        let out = unsafe { &mut *(lparam.0 as *mut Vec<RawEnumMonitor>) };
+        let state = unsafe { &mut *(lparam.0 as *mut GdiMonitorEnumState) };
         let mut mi_ex = MONITORINFOEXW::default();
         mi_ex.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
         // SAFETY: `hmon` is a valid monitor handle supplied by Windows and `mi_ex` has its
@@ -1822,6 +1859,12 @@ fn enumerate_physical_gdi_monitors() -> Vec<RawEnumMonitor> {
             .as_bool()
         };
         if !ok {
+            if state.error.is_none() {
+                state.error = Some(format!(
+                    "GetMonitorInfoW failed: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
             return BOOL::from(true);
         }
         let nul = mi_ex
@@ -1884,7 +1927,7 @@ fn enumerate_physical_gdi_monitors() -> Vec<RawEnumMonitor> {
         let width = raw_w & !1;
         let height = raw_h & !1;
         if width >= 16 && height >= 16 {
-            out.push(RawEnumMonitor {
+            state.monitors.push(RawEnumMonitor {
                 device_name,
                 is_primary,
                 desktop_x,
@@ -1898,21 +1941,114 @@ fn enumerate_physical_gdi_monitors() -> Vec<RawEnumMonitor> {
         BOOL::from(true)
     }
 
-    let mut monitors: Vec<RawEnumMonitor> = Vec::new();
+    let mut state = GdiMonitorEnumState {
+        monitors: Vec::new(),
+        error: None,
+    };
     // SAFETY: `EnumDisplayMonitors` invokes the callback synchronously on this thread while
-    // `monitors` stays alive and exclusively borrowed; the callback is an `extern "system"` fn
+    // `state` stays alive and exclusively borrowed; the callback is an `extern "system"` fn
     // with the expected signature.
-    unsafe {
-        let _ = EnumDisplayMonitors(
+    let enumerated = unsafe {
+        EnumDisplayMonitors(
             None,
             None,
             Some(enum_monitor_cb),
-            LPARAM(&mut monitors as *mut Vec<RawEnumMonitor> as isize),
-        );
+            LPARAM(&mut state as *mut GdiMonitorEnumState as isize),
+        )
+    };
+    if !enumerated.as_bool() {
+        return Err(format!(
+            "EnumDisplayMonitors failed: {}",
+            std::io::Error::last_os_error()
+        ));
     }
+    if let Some(error) = state.error {
+        return Err(error);
+    }
+    let mut monitors = state.monitors;
     // Deterministic spatial ordering: primary first if desired or top-to-bottom, left-to-right.
     monitors.sort_by_key(|m| (!m.is_primary, m.desktop_y, m.desktop_x));
-    monitors
+    Ok(monitors)
+}
+
+/// Builds the GDI topology from one monitor enumeration result and an optional virtual-screen
+/// fallback rectangle `(origin_x, origin_y, width, height)`.
+///
+/// A successful empty enumeration uses the fallback when the desktop still exists and yields a
+/// genuine empty topology otherwise; an enumeration error propagates unchanged.
+fn gdi_topology_from_observation(
+    adapter_name: &str,
+    enumerated: Result<Vec<RawEnumMonitor>, String>,
+    virtual_fallback: Option<(i32, i32, u32, u32)>,
+    privacy_blank_screen: bool,
+) -> Result<DisplayTopology, String> {
+    let enumerated = enumerated?;
+    let mut displays = Vec::new();
+    if !enumerated.is_empty() {
+        for (idx, m) in enumerated.into_iter().enumerate() {
+            let display_id = idx as u32;
+            let name = if m.device_name.is_empty() {
+                format!("显示器 {}", idx + 1)
+            } else {
+                m.device_name
+            };
+            displays.push(DisplayDescriptor {
+                display_id,
+                name,
+                gpu_adapter_name: adapter_name.to_string(),
+                is_primary: m.is_primary || idx == 0,
+                is_virtual_idd: false,
+                is_seamless_sandbox: false,
+                desktop_x: m.desktop_x,
+                desktop_y: m.desktop_y,
+                width: m.width,
+                height: m.height,
+                refresh_hz: m.refresh_hz,
+                dpi_scale_percent: m.dpi_scale_percent,
+                hdr_enabled: false,
+            });
+        }
+    } else if let Some((origin_x, origin_y, width, height)) = virtual_fallback {
+        displays.push(DisplayDescriptor {
+            display_id: 0,
+            name: "显示器 1（GDI 抓屏）".into(),
+            gpu_adapter_name: adapter_name.to_string(),
+            is_primary: true,
+            is_virtual_idd: false,
+            is_seamless_sandbox: false,
+            desktop_x: origin_x,
+            desktop_y: origin_y,
+            width,
+            height,
+            refresh_hz: 60,
+            dpi_scale_percent: 100,
+            hdr_enabled: false,
+        });
+    }
+    // Ensure single primary flag consistency.
+    if !displays.is_empty() && !displays.iter().any(|d| d.is_primary) {
+        displays[0].is_primary = true;
+    }
+    Ok(DisplayTopology {
+        displays,
+        privacy_blank_screen,
+    })
+}
+
+/// Reads the desktop virtual-screen bounds for the GDI empty-enumeration fallback.
+///
+/// Returns `None` when no captureable desktop exists (for example after every monitor was
+/// removed), which lets the caller report a genuine empty topology instead of fabricating a
+/// display.
+fn gdi_virtual_screen_fallback() -> Option<(i32, i32, u32, u32)> {
+    // SAFETY: `GetSystemMetrics` takes only integer indices and returns plain values.
+    unsafe {
+        let origin_x = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let origin_y = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        let width = GetSystemMetrics(SM_CXVIRTUALSCREEN) & !1;
+        let height = GetSystemMetrics(SM_CYVIRTUALSCREEN) & !1;
+        (width >= 2 && height >= 2).then_some((origin_x, origin_y, width as u32, height as u32))
+    }
 }
 
 /// Per-display cursor fast-path state for the GDI fallback.
@@ -2200,7 +2336,7 @@ impl GdiCapture {
                 surfaces: BTreeMap::new(),
                 cursor_states: BTreeMap::new(),
             };
-            let topo = this.refresh_displays();
+            let topo = this.refresh_displays()?;
             if topo.displays.is_empty() {
                 ReleaseDC(ptr::null_mut(), this.screen_dc);
                 this.screen_dc = ptr::null_mut();
@@ -2225,78 +2361,24 @@ impl GdiCapture {
     /// only if no physical monitor handle is returned.
     ///
     /// Display ids are the enumeration indices; an empty device name becomes a numbered label,
-    /// and the first display is forced primary if none is flagged. This observation is read-only:
-    /// the cached display list and surfaces are not modified.
-    fn observe_displays(&self) -> DisplayTopology {
-        let enumerated = enumerate_physical_gdi_monitors();
-        let mut displays = Vec::new();
-
-        if !enumerated.is_empty() {
-            for (idx, m) in enumerated.into_iter().enumerate() {
-                let display_id = idx as u32;
-                let name = if m.device_name.is_empty() {
-                    format!("显示器 {}", idx + 1)
-                } else {
-                    m.device_name
-                };
-                displays.push(DisplayDescriptor {
-                    display_id,
-                    name,
-                    gpu_adapter_name: self.adapter_name.clone(),
-                    is_primary: m.is_primary || idx == 0,
-                    is_virtual_idd: false,
-                    is_seamless_sandbox: false,
-                    desktop_x: m.desktop_x,
-                    desktop_y: m.desktop_y,
-                    width: m.width,
-                    height: m.height,
-                    refresh_hz: m.refresh_hz,
-                    dpi_scale_percent: m.dpi_scale_percent,
-                    hdr_enabled: false,
-                });
-            }
-        } else {
-            // SAFETY: `GetSystemMetrics` takes only integer indices and returns plain values.
-            unsafe {
-                let origin_x = GetSystemMetrics(SM_XVIRTUALSCREEN);
-                let origin_y = GetSystemMetrics(SM_YVIRTUALSCREEN);
-                let width = GetSystemMetrics(SM_CXVIRTUALSCREEN) & !1;
-                let height = GetSystemMetrics(SM_CYVIRTUALSCREEN) & !1;
-                if width >= 2 && height >= 2 {
-                    displays.push(DisplayDescriptor {
-                        display_id: 0,
-                        name: "显示器 1（GDI 抓屏）".into(),
-                        gpu_adapter_name: self.adapter_name.clone(),
-                        is_primary: true,
-                        is_virtual_idd: false,
-                        is_seamless_sandbox: false,
-                        desktop_x: origin_x,
-                        desktop_y: origin_y,
-                        width: width as u32,
-                        height: height as u32,
-                        refresh_hz: 60,
-                        dpi_scale_percent: 100,
-                        hdr_enabled: false,
-                    });
-                }
-            }
-        }
-
-        // Ensure single primary flag consistency.
-        if !displays.is_empty() && !displays.iter().any(|d| d.is_primary) {
-            displays[0].is_primary = true;
-        }
-        DisplayTopology {
-            displays,
-            privacy_blank_screen: PRIVACY_BLANK_ACTIVE.load(Ordering::Acquire),
-        }
+    /// and the first display is forced primary if none is flagged. This observation does not
+    /// modify the cached display list or surfaces. Enumeration or callback read failures return
+    /// an error; a successful empty enumeration with no captureable desktop is a genuine empty
+    /// topology.
+    fn observe_displays(&self) -> Result<DisplayTopology, String> {
+        gdi_topology_from_observation(
+            &self.adapter_name,
+            enumerate_physical_gdi_monitors(),
+            gdi_virtual_screen_fallback(),
+            PRIVACY_BLANK_ACTIVE.load(Ordering::Acquire),
+        )
     }
 
     /// Enumerates physical monitors and replaces the cached display list with the result.
-    fn refresh_displays(&mut self) -> DisplayTopology {
-        let topology = self.observe_displays();
+    fn refresh_displays(&mut self) -> Result<DisplayTopology, String> {
+        let topology = self.observe_displays()?;
         self.displays = topology.displays.clone();
-        topology
+        Ok(topology)
     }
 
     /// Applies a merged topology to the cached physical descriptors, surfaces and cursor state.
@@ -2304,7 +2386,9 @@ impl GdiCapture {
     /// Virtual IDD outputs are skipped because GDI capture only targets physical monitors.
     /// Existing surfaces are reused when geometry is unchanged and replaced otherwise; surfaces
     /// and cursor state of disappeared physical monitors are released immediately so stale GDI
-    /// bindings are not kept until the next bind or session end.
+    /// bindings are not kept until the next bind or session end. Newly attached outputs are
+    /// recorded in the cached descriptor list without preallocating a surface: configure_track
+    /// and capture_display allocate it lazily once the session selects the display.
     fn apply_physical_topology(&mut self, topology: &DisplayTopology) {
         let displays: Vec<DisplayDescriptor> = topology
             .displays
@@ -2320,6 +2404,12 @@ impl GdiCapture {
             .retain(|display_id, _| physical_ids.contains(display_id));
         self.displays = displays.clone();
         for descriptor in &displays {
+            // Only keep surfaces of displays that already had one (for example an already
+            // configured track resized by the change). A newly attached, not yet configured
+            // display allocates its DIB surface lazily in configure_track/capture_display.
+            if !self.surfaces.contains_key(&descriptor.display_id) {
+                continue;
+            }
             if let Err(error) = self.ensure_surface(
                 descriptor.display_id,
                 descriptor.desktop_x,
@@ -3061,7 +3151,7 @@ mod tests {
     /// `PRIVACY_BLANK_ACTIVE` set while privacy blanking is active.
     #[test]
     fn gdi_enumerates_physical_monitors_with_native_resolution_and_refresh_rate() {
-        let monitors = enumerate_physical_gdi_monitors();
+        let monitors = enumerate_physical_gdi_monitors().expect("GDI monitor enumeration");
         // On headless CI without physical monitors attached, `monitors` may be empty;
         // whenever physical/virtual monitors are present, each must have valid native geometry & Hz.
         for m in &monitors {
@@ -3763,5 +3853,131 @@ mod tests {
             gdi.displays.is_empty(),
             "virtual outputs are not GDI targets"
         );
+    }
+
+    #[test]
+    fn gdi_observation_distinguishes_read_failure_from_genuine_empty_topology() {
+        let failure = gdi_topology_from_observation(
+            "test-gdi",
+            Err("EnumDisplayMonitors failed: synthetic".into()),
+            Some((0, 0, 1920, 1080)),
+            false,
+        )
+        .expect_err("a GDI read failure must not look like an empty topology");
+        assert!(failure.contains("EnumDisplayMonitors failed: synthetic"));
+
+        let empty = gdi_topology_from_observation("test-gdi", Ok(Vec::new()), None, false)
+            .expect("a successful empty enumeration without a desktop is a valid observation");
+        assert!(empty.displays.is_empty());
+
+        let fallback = gdi_topology_from_observation(
+            "test-gdi",
+            Ok(Vec::new()),
+            Some((-10, 5, 1280, 720)),
+            true,
+        )
+        .expect("a successful empty enumeration falls back to the virtual screen");
+        assert!(fallback.privacy_blank_screen);
+        assert_eq!(fallback.displays.len(), 1);
+        assert_eq!(fallback.displays[0].display_id, 0);
+        assert_eq!(fallback.displays[0].name, "显示器 1（GDI 抓屏）");
+        assert_eq!(
+            (fallback.displays[0].desktop_x, fallback.displays[0].desktop_y),
+            (-10, 5)
+        );
+        assert_eq!(
+            (fallback.displays[0].width, fallback.displays[0].height),
+            (1280, 720)
+        );
+        assert!(fallback.displays[0].is_primary);
+        assert!(!fallback.displays[0].is_virtual_idd);
+
+        let monitors = vec![
+            RawEnumMonitor {
+                device_name: String::new(),
+                is_primary: false,
+                desktop_x: 0,
+                desktop_y: 0,
+                width: 1920,
+                height: 1080,
+                refresh_hz: 120,
+                dpi_scale_percent: 150,
+            },
+            RawEnumMonitor {
+                device_name: "\\\\.\\DISPLAY2".into(),
+                is_primary: true,
+                desktop_x: 1920,
+                desktop_y: 0,
+                width: 2560,
+                height: 1440,
+                refresh_hz: 60,
+                dpi_scale_percent: 100,
+            },
+        ];
+        let observed = gdi_topology_from_observation(
+            "test-gdi",
+            Ok(monitors),
+            Some((0, 0, 4480, 1440)),
+            false,
+        )
+        .expect("successful enumeration yields descriptors");
+        assert_eq!(observed.displays.len(), 2);
+        assert_eq!(observed.displays[0].display_id, 0);
+        assert_eq!(observed.displays[0].name, "显示器 1");
+        assert!(
+            observed.displays[0].is_primary,
+            "the first display is forced primary when no monitor is flagged"
+        );
+        assert_eq!(observed.displays[0].refresh_hz, 120);
+        assert_eq!(observed.displays[0].dpi_scale_percent, 150);
+        assert_eq!(observed.displays[1].display_id, 1);
+        assert_eq!(observed.displays[1].name, "\\\\.\\DISPLAY2");
+        assert!(observed.displays[1].is_primary);
+        assert_eq!(observed.displays[1].desktop_x, 1920);
+        assert_eq!(
+            (observed.displays[1].width, observed.displays[1].height),
+            (2560, 1440)
+        );
+    }
+
+    #[test]
+    fn gdi_physical_apply_updates_existing_surfaces_without_preallocating_new_displays() {
+        let existing = win_test_physical_descriptor(0, true, 0, 64, 64);
+        let mut gdi = GdiCapture {
+            adapter_name: "test-gdi".into(),
+            screen_dc: ptr::null_mut(),
+            displays: vec![existing.clone()],
+            surfaces: BTreeMap::new(),
+            cursor_states: BTreeMap::new(),
+        };
+        gdi.surfaces.insert(
+            existing.display_id,
+            GdiMonitorSurface::new(ptr::null_mut(), 0, 0, 64, 64)
+                .expect("create a tiny off-screen DIB surface without touching the desktop"),
+        );
+        let resized = win_test_physical_descriptor(0, true, 20, 128, 96);
+        let added = win_test_physical_descriptor(1, false, 160, 64, 64);
+        let topology = DisplayTopology {
+            displays: vec![
+                resized.clone(),
+                added.clone(),
+                win_test_virtual_descriptor(100, 400),
+            ],
+            privacy_blank_screen: false,
+        };
+        gdi.apply_physical_topology(&topology);
+
+        assert_eq!(gdi.displays, vec![resized.clone(), added.clone()]);
+        let surface = gdi
+            .surfaces
+            .get(&resized.display_id)
+            .expect("an existing display keeps its surface after a resize");
+        assert_eq!((surface.width, surface.height), (128, 96));
+        assert_eq!((surface.origin_x, surface.origin_y), (20, 0));
+        assert!(
+            !gdi.surfaces.contains_key(&added.display_id),
+            "a newly attached display must not preallocate a surface before configure_track"
+        );
+        assert_eq!(gdi.surfaces.len(), 1);
     }
 }
