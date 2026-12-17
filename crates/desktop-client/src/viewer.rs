@@ -838,6 +838,15 @@ pub struct ConnectRequest {
     pub pinned_host_pubkey: Option<[u8; 32]>,
 }
 
+impl ConnectRequest {
+    /// Retains a first-use negotiated key so every later retry verifies the same cluster host.
+    fn pin_first_use_host_key(&mut self, host_pubkey: Option<[u8; 32]>) {
+        if matches!(&self.route, Route::Cluster { .. }) && self.pinned_host_pubkey.is_none() {
+            self.pinned_host_pubkey = host_pubkey;
+        }
+    }
+}
+
 /// Sinks supplied when establishing a [`ViewerSession`].
 pub struct ViewerSinks {
     /// Concurrent multi-track decoder map (decodes all remote screens `0..N` simultaneously).
@@ -1048,7 +1057,7 @@ pub async fn connect(
     request: ConnectRequest,
     sinks: ViewerSinks,
 ) -> Result<ViewerSession, String> {
-    let retry_request = request.clone();
+    let mut retry_request = request.clone();
     let capabilities = capabilities(
         cfg.max_fps,
         crate::decode::find_ffmpeg(&cfg.ffmpeg).is_some(),
@@ -1151,6 +1160,9 @@ pub async fn connect(
             _ => tokio::time::sleep(Duration::from_millis(50)).await,
         }
     }
+
+    // Do not let a later recovery silently repeat first-use trust after this connection succeeded.
+    retry_request.pin_first_use_host_key(session.host_pubkey_x25519());
 
     tracks.set_keyframe_callback(keyframe_requester(&session));
     session.set_clipboard_policy(cfg.clipboard_policy);
@@ -1622,6 +1634,45 @@ mod tests {
         assert_eq!(shape.height, 2);
         assert_eq!(&shape.rgba[0..4], &[255, 255, 255, 255]);
         assert_eq!(&shape.rgba[4..8], &[0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn first_use_retry_request_keeps_pin_and_changed_key_never_auto_retries() {
+        let saved_key = [0x11; 32];
+        let changed_key = [0x22; 32];
+        let mut cfg = AppConfig::default();
+        cfg.server.signaling = "127.0.0.1:21116".into();
+        let mut request = ConnectRequest {
+            route: route_for(&cfg, "host-device").expect("cluster route"),
+            password: "test-password".into(),
+            label: "host".into(),
+            pinned_host_pubkey: None,
+        };
+
+        request.pin_first_use_host_key(Some(saved_key));
+        assert_eq!(request.pinned_host_pubkey, Some(saved_key));
+
+        let mut same_key_retry = request.clone();
+        same_key_retry.pin_first_use_host_key(Some(saved_key));
+        assert_eq!(same_key_retry.pinned_host_pubkey, Some(saved_key));
+
+        let mut changed_key_retry = request.clone();
+        changed_key_retry.pin_first_use_host_key(Some(changed_key));
+        assert_eq!(changed_key_retry.pinned_host_pubkey, Some(saved_key));
+
+        let raw = "host identity public key does not match the pinned fingerprint";
+        let reason = describe_error(raw);
+        let failure = connection_recovery::classify_failure(&reason);
+        assert_eq!(failure, connection_recovery::FailureClass::Identity);
+        let now = Instant::now();
+        let mut recovery = connection_recovery::RecoveryState::new(request.route.describe(), now);
+        recovery.authenticated(now);
+        recovery.fail(failure, reason, now);
+        assert_eq!(recovery.retry_at(), None);
+        assert_eq!(
+            recovery.tick(now + Duration::from_secs(60)),
+            connection_recovery::RecoveryAction::None
+        );
     }
 
     #[test]
