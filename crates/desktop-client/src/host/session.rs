@@ -3998,7 +3998,11 @@ struct ActiveTrack {
 /// generation onto the same clock), and polls host clipboard changes to emit `ClipboardOffer`
 /// plus `Clipboard`. While not streaming it wakes every 200 ms to process commands. Multiple
 /// tracks share the per-tick capture wait budget so every stream gets a bounded non-zero wait
-/// without an idle monitor stalling the loop for the whole period.
+/// without an idle monitor stalling the loop for the whole period. Each track's wait timeout,
+/// latency budget and cooldown are decided by [`media_flow::TrackScheduler`] from injected time;
+/// a poll that exceeds its budget cools down for at least 32 ticks and 500 ms, resumes behind a
+/// forced keyframe, and three consecutive overruns quarantine the track without changing the
+/// independent failure-budget accounting.
 ///
 /// Each track has an independent failure budget and capture-time / failure-rate report. A failing
 /// track is quarantined without stopping healthy tracks and reported to the control layer and the
@@ -4048,7 +4052,7 @@ fn media_loop<S: ControlSend + Send + 'static>(
     let mut terminal_displays: BTreeSet<u32> = BTreeSet::new();
     let mut period = Duration::from_micros(1_000_000 / 160);
     let mut next_tick = Instant::now();
-    let mut track_health = media_flow::TrackHealthBook::new(MAX_MEDIA_FAILURES);
+    let mut track_scheduler = media_flow::TrackScheduler::new(MAX_MEDIA_FAILURES);
     let mut failed_tracks: BTreeMap<u16, TrackFailure> = BTreeMap::new();
     let mut privacy_watch = None;
     let mut next_privacy_poll = Instant::now();
@@ -4097,6 +4101,8 @@ fn media_loop<S: ControlSend + Send + 'static>(
                             active.track_token = token;
                         }
                     }
+                    // A reconfigured track starts with a fresh cooldown and overrun history.
+                    track_scheduler.clear_schedule(track_id);
                 }
                 if let Err(error) = &result {
                     debug!(track_id, display_id, %error, "video track configuration failed");
@@ -4175,7 +4181,7 @@ fn media_loop<S: ControlSend + Send + 'static>(
                     let failures = failed_tracks.values().cloned().collect();
                     let _ = media.record_all_tracks_failed(next_epoch, failures);
                 }
-                track_health.reset();
+                track_scheduler.reset();
                 period = Duration::from_micros((1_000_000 / u64::from(fps.clamp(15, 360))).max(1));
                 next_tick = Instant::now();
                 if streaming {
@@ -4267,15 +4273,23 @@ fn media_loop<S: ControlSend + Send + 'static>(
         if streaming && Instant::now() >= next_tick {
             next_tick = Instant::now() + period;
             let capture_pts_us = session_epoch.elapsed().as_micros() as u64;
-            let timeout_ms = poll_budget::track_capture_timeout_ms(tracks.len(), period);
 
             let tick_epoch = epoch;
             let mut quarantined: Vec<TrackFailure> = Vec::new();
             let mut terminal_stopped: Vec<TrackFailure> = Vec::new();
-            for track in tracks.clone() {
+            let active_track_ids: Vec<u16> = tracks.iter().map(|track| track.track_id).collect();
+            let poll_plans = track_scheduler.poll_plan(&active_track_ids, Instant::now(), period);
+            for plan in poll_plans {
                 if tick_epoch != media.current() {
                     break;
                 }
+                let Some(track) = tracks
+                    .iter()
+                    .find(|track| track.track_id == plan.track_id)
+                    .copied()
+                else {
+                    continue;
+                };
                 let ActiveTrack {
                     track_id,
                     display_id,
@@ -4294,12 +4308,14 @@ fn media_loop<S: ControlSend + Send + 'static>(
                 if !media.track_is_ready(current_fence) {
                     continue;
                 }
-                // Every track gets a non-zero share of the per-tick wait budget so empty polls
-                // never consume a pending keyframe request before a frame is captured, and two
-                // streams can deliver their recovery frames in the same tick without an idle
-                // monitor stalling the loop for the whole period.
+                if plan.resume_keyframe {
+                    // Cooldown broke the reference chain; request a fresh keyframe before resuming.
+                    backend.force_keyframe(display_id);
+                }
                 let capture_started = Instant::now();
-                let captured = backend.capture_and_encode(display_id, timeout_ms);
+                let captured = backend.capture_and_encode(display_id, plan.timeout_ms);
+                let capture_finished = Instant::now();
+                let capture_elapsed = capture_finished.saturating_duration_since(capture_started);
                 if let Some(profile) = backend.take_profile_update(display_id) {
                     // Compare-and-advance: only the capture that still owns the shared generation
                     // and media epoch may publish a fallback profile.
@@ -4363,9 +4379,6 @@ fn media_loop<S: ControlSend + Send + 'static>(
                 }
                 match captured {
                     Ok(frames) => {
-                        if frames.is_empty() {
-                            track_health.record_empty_poll(track_id, capture_started.elapsed());
-                        }
                         if let Some(cursor) = backend.take_cursor(display_id) {
                             let _ = cursor_tx.try_send((epoch, cursor));
                         }
@@ -4437,17 +4450,83 @@ fn media_loop<S: ControlSend + Send + 'static>(
                                 }
                             }
                         }
-                        if produced_output {
-                            track_health.record_success(track_id, capture_started.elapsed());
+                        let outcome = if produced_output {
+                            media_flow::CaptureResult::Output
+                        } else {
+                            media_flow::CaptureResult::NoOutput
+                        };
+                        let report = track_scheduler.record_result(
+                            track_id,
+                            capture_finished,
+                            period,
+                            &plan,
+                            outcome,
+                            capture_elapsed,
+                        );
+                        log_slow_track_poll(&report, track_id, display_id, &plan, capture_elapsed);
+                        if report.quarantined_now
+                            == Some(media_flow::TrackQuarantineReason::Overruns)
+                        {
+                            quarantined.push(TrackFailure {
+                                epoch: tick_epoch,
+                                track_id,
+                                display_id,
+                                profile_generation: current_generation,
+                                track_token: current_token,
+                                error: media_flow::overrun_quarantine_message(
+                                    &report,
+                                    &plan,
+                                    capture_elapsed,
+                                ),
+                            });
                         }
                     }
                     Err(err) => {
                         if err.is_retry_deferred() {
+                            let report = track_scheduler.record_result(
+                                track_id,
+                                capture_finished,
+                                period,
+                                &plan,
+                                media_flow::CaptureResult::RetryDeferred,
+                                capture_elapsed,
+                            );
+                            log_slow_track_poll(
+                                &report,
+                                track_id,
+                                display_id,
+                                &plan,
+                                capture_elapsed,
+                            );
+                            if report.quarantined_now
+                                == Some(media_flow::TrackQuarantineReason::Overruns)
+                            {
+                                quarantined.push(TrackFailure {
+                                    epoch: tick_epoch,
+                                    track_id,
+                                    display_id,
+                                    profile_generation: current_generation,
+                                    track_token: current_token,
+                                    error: media_flow::overrun_quarantine_message(
+                                        &report,
+                                        &plan,
+                                        capture_elapsed,
+                                    ),
+                                });
+                            }
                             debug!(track_id, display_id, error = %err, "capture bind retry deferred; not consuming failure budget");
                             continue;
                         }
                         let err = err.into_message();
                         if backend.is_terminal_video_error(&err) {
+                            let _ = track_scheduler.record_result(
+                                track_id,
+                                capture_finished,
+                                period,
+                                &plan,
+                                media_flow::CaptureResult::Terminal,
+                                capture_elapsed,
+                            );
                             terminal_stopped.push(TrackFailure {
                                 epoch: tick_epoch,
                                 track_id,
@@ -4457,8 +4536,22 @@ fn media_loop<S: ControlSend + Send + 'static>(
                                 error: err,
                             });
                         } else {
-                            let health =
-                                track_health.record_failure(track_id, capture_started.elapsed());
+                            let report = track_scheduler.record_result(
+                                track_id,
+                                capture_finished,
+                                period,
+                                &plan,
+                                media_flow::CaptureResult::Failure,
+                                capture_elapsed,
+                            );
+                            log_slow_track_poll(
+                                &report,
+                                track_id,
+                                display_id,
+                                &plan,
+                                capture_elapsed,
+                            );
+                            let health = report.health;
                             let failures = health.consecutive_failures;
                             if failures == 1 || failures % 10 == 0 {
                                 warn!(
@@ -4472,14 +4565,25 @@ fn media_loop<S: ControlSend + Send + 'static>(
                                     "capture/encode failed: {err}"
                                 );
                             }
-                            if health.quarantined {
+                            if let Some(trigger) = report.quarantined_now {
+                                let error = match trigger {
+                                    media_flow::TrackQuarantineReason::Failures => err,
+                                    media_flow::TrackQuarantineReason::Overruns => format!(
+                                        "{}; last capture error: {err}",
+                                        media_flow::overrun_quarantine_message(
+                                            &report,
+                                            &plan,
+                                            capture_elapsed,
+                                        )
+                                    ),
+                                };
                                 quarantined.push(TrackFailure {
                                     epoch: tick_epoch,
                                     track_id,
                                     display_id,
                                     profile_generation: current_generation,
                                     track_token: current_token,
-                                    error: err,
+                                    error,
                                 });
                             }
                         }
@@ -4493,7 +4597,7 @@ fn media_loop<S: ControlSend + Send + 'static>(
                     let display_id = failure.display_id;
                     warn!(
                         track_id,
-                        display_id, "video track quarantined after independent failure budget"
+                        display_id, "video track quarantined after exhausting its per-track budget"
                     );
                     backend.close_track(display_id);
                     if !media.commit_quarantined_track(failure.clone()) {
@@ -4528,6 +4632,7 @@ fn media_loop<S: ControlSend + Send + 'static>(
                     terminal_displays.insert(display_id);
                     failed_tracks.insert(track_id, failure);
                     tracks.retain(|candidate| candidate.track_id != track_id);
+                    track_scheduler.clear_schedule(track_id);
                     failed_this_tick.push(track_id);
                 } else {
                     debug!(
@@ -4583,6 +4688,32 @@ fn media_loop<S: ControlSend + Send + 'static>(
         injected = backend.injected_input_count(),
         "media thread stopped"
     );
+}
+
+/// Logs slow-track overruns with rate limiting: the first and every fifth overrun.
+fn log_slow_track_poll(
+    report: &media_flow::TrackPollReport,
+    track_id: u16,
+    display_id: u32,
+    plan: &media_flow::TrackPollPlan,
+    elapsed: Duration,
+) {
+    if !report.overrun {
+        return;
+    }
+    let overruns = report.health.overruns;
+    if overruns == 1 || overruns % 5 == 0 {
+        warn!(
+            track_id,
+            display_id,
+            elapsed_ms = elapsed.as_millis(),
+            budget_ms = plan.budget.as_millis(),
+            overruns,
+            consecutive_overruns = report.health.consecutive_overruns,
+            cooldown_ms = report.health.cooldown_remaining.as_millis(),
+            "capture/encode exceeded per-track latency budget; cooling down"
+        );
+    }
 }
 
 /// Constant-time 32-byte digest comparison (no data-dependent branches or early return).
@@ -6413,6 +6544,10 @@ mod tests {
         configure_errors: BTreeMap<u32, String>,
         close_calls: Vec<u32>,
         capture_calls: Vec<u32>,
+        /// Per-display synthetic delay inside the fake capture/encode call.
+        capture_delay: BTreeMap<u32, Duration>,
+        /// Display ids passed to force_keyframe, in call order.
+        force_keyframe_calls: Vec<u32>,
         terminal_displays: BTreeSet<u32>,
         /// Display -> capture call count at which it starts returning a terminal encode error.
         terminal_after_captures: BTreeMap<u32, usize>,
@@ -6448,6 +6583,8 @@ mod tests {
                 configure_errors: BTreeMap::new(),
                 close_calls: Vec::new(),
                 capture_calls: Vec::new(),
+                capture_delay: BTreeMap::new(),
+                force_keyframe_calls: Vec::new(),
                 terminal_displays: BTreeSet::new(),
                 terminal_after_captures: BTreeMap::new(),
                 failing_displays: BTreeSet::new(),
@@ -6608,6 +6745,10 @@ mod tests {
                     return Err(error.into());
                 }
             }
+            let delay = self.state.lock().capture_delay.get(&display_id).copied();
+            if let Some(delay) = delay {
+                std::thread::sleep(delay);
+            }
             let mut state = self.state.lock();
             state.capture_calls.push(display_id);
             let display_calls = state
@@ -6677,7 +6818,9 @@ mod tests {
             message.starts_with(E10_TERMINAL_PREFIX)
         }
 
-        fn force_keyframe(&mut self, _display_id: u32) {}
+        fn force_keyframe(&mut self, display_id: u32) {
+            self.state.lock().force_keyframe_calls.push(display_id);
+        }
 
         fn invalidate_reference(
             &mut self,
@@ -7517,7 +7660,8 @@ mod tests {
         // Quarantine is not permanent: explicit reconfiguration retries display 0.
         state.lock().failing_displays.remove(&0);
         media.configure_track(3, 0).await;
-        // Both fake tracks emit keyframes, so the queue keeps the last track pushed each tick.
+        // Both fake tracks emit keyframes; keyframes only clear their own track, so the shared
+        // queue keeps entries for both and the drain loop skips healthy track 2 until track 3 arrives.
         media.set_streaming(vec![(2, 1), (3, 0)]);
         let retried = tokio::time::timeout(Duration::from_secs(2), async {
             loop {
@@ -7551,6 +7695,219 @@ mod tests {
         );
         drop(snapshot);
         assert!(!media.media.has_all_tracks_failed());
+    }
+
+    #[derive(Debug)]
+    struct RealtimeLoadReport {
+        healthy_p95_us: u64,
+        healthy_batches: usize,
+        healthy_last_batch_ms: u128,
+        slow_capture_calls: usize,
+        healthy_capture_calls: usize,
+        slow_force_keyframe_calls: usize,
+        healthy_force_keyframe_calls: usize,
+        slow_quarantined: bool,
+        healthy_quarantined: usize,
+        quarantine_error: Option<String>,
+        removed_slow_track: bool,
+    }
+
+    fn percentile_95_us(values: &mut [u64]) -> u64 {
+        values.sort_unstable();
+        values[(values.len() - 1) * 95 / 100]
+    }
+
+    async fn run_realtime_media_load(
+        slow_delay: Option<Duration>,
+        duration: Duration,
+    ) -> RealtimeLoadReport {
+        let state = Arc::new(Mutex::new({
+            let mut state =
+                FakeMediaBackendState::new(e10_profile(VideoCodec::H264, ChromaFormat::Yuv420));
+            if let Some(delay) = slow_delay {
+                state.capture_delay.insert(0, delay);
+            }
+            state
+        }));
+        let mut media = FakeMediaLoop::start(Arc::clone(&state)).await;
+        media.configure_track(1, 0).await;
+        media.configure_track(2, 1).await;
+        media.set_streaming_at_fps(vec![(1, 0), (2, 1)], 144);
+
+        let started = Instant::now();
+        let deadline = started + duration;
+        let mut healthy_intervals_us = Vec::new();
+        let mut healthy_last: Option<u64> = None;
+        let mut healthy_batches = 0usize;
+        let mut healthy_last_batch_us = 0u64;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(remaining, media.shard_rx.recv()).await {
+                Ok(Some(batch)) => {
+                    if batch.shards.iter().any(|shard| shard.header.track_id == 2) {
+                        let now_us = started.elapsed().as_micros() as u64;
+                        if let Some(previous) = healthy_last.replace(now_us) {
+                            healthy_intervals_us.push(now_us - previous);
+                        }
+                        healthy_batches += 1;
+                        healthy_last_batch_us = now_us;
+                    }
+                }
+                Ok(None) | Err(_) => break,
+            }
+        }
+        let healthy_p95_us = percentile_95_us(&mut healthy_intervals_us);
+        let snapshot = state.lock();
+        let slow_capture_calls = snapshot
+            .capture_calls
+            .iter()
+            .filter(|display| **display == 0)
+            .count();
+        let healthy_capture_calls = snapshot
+            .capture_calls
+            .iter()
+            .filter(|display| **display == 1)
+            .count();
+        let slow_force_keyframe_calls = snapshot
+            .force_keyframe_calls
+            .iter()
+            .filter(|display| **display == 0)
+            .count();
+        let healthy_force_keyframe_calls = snapshot
+            .force_keyframe_calls
+            .iter()
+            .filter(|display| **display == 1)
+            .count();
+        drop(snapshot);
+        let quarantined = media.media.take_quarantined_tracks();
+        let slow_quarantined = quarantined
+            .iter()
+            .any(|failure| failure.track_id == 1 && failure.display_id == 0);
+        let healthy_quarantined = quarantined
+            .iter()
+            .filter(|failure| failure.track_id != 1)
+            .count();
+        let quarantine_error = quarantined
+            .iter()
+            .find(|failure| failure.track_id == 1 && failure.display_id == 0)
+            .map(|failure| failure.error.clone());
+        let removed_slow_track =
+            std::iter::from_fn(|| media.ctl_rx.try_recv().ok()).any(|message| {
+                matches!(
+                    message,
+                    ControlMessage::RemoveVideoTrack { track_id } if track_id == 1
+                )
+            });
+        drop(media);
+        RealtimeLoadReport {
+            healthy_p95_us,
+            healthy_batches,
+            healthy_last_batch_ms: u128::from(healthy_last_batch_us) / 1_000,
+            slow_capture_calls,
+            healthy_capture_calls,
+            slow_force_keyframe_calls,
+            healthy_force_keyframe_calls,
+            slow_quarantined,
+            healthy_quarantined,
+            quarantine_error,
+            removed_slow_track,
+        }
+    }
+
+    #[tokio::test]
+    async fn s04_realtime_slow_track_is_throttled_and_isolated_while_healthy_track_streams() {
+        const RUN: Duration = Duration::from_millis(1800);
+        let baseline = run_realtime_media_load(None, RUN).await;
+        let injected = run_realtime_media_load(Some(Duration::from_millis(30)), RUN).await;
+
+        assert!(
+            baseline.healthy_capture_calls >= 100,
+            "baseline healthy track must poll continuously: {baseline:?}"
+        );
+        assert!(
+            baseline.slow_capture_calls >= 100,
+            "baseline slow-display track must poll continuously: {baseline:?}"
+        );
+        assert_eq!(baseline.healthy_quarantined, 0);
+        assert!(!baseline.slow_quarantined);
+
+        // At 144 Hz with two tracks the wait timeout is 1 ms and the budget is 17 ms, so a 30 ms
+        // capture blocks the media thread and overruns. Cooldown is max(32 ticks, 500 ms) and the
+        // slow budget quarantines the track after 3 consecutive overruns. Without cooldown the same
+        // 1.8 s window would poll ~50+ times; polling is bounded to the budgeted cooldown windows.
+        assert!(
+            (2..=3).contains(&injected.slow_capture_calls),
+            "slow track polls must be bounded by cooldown/overrun budget: {injected:?}"
+        );
+        assert!(
+            injected.slow_capture_calls * 20 <= baseline.slow_capture_calls,
+            "slow track must be throttled far below the healthy poll rate: {injected:?} vs {baseline:?}"
+        );
+        assert!(
+            injected.slow_quarantined,
+            "persistently slow track must be isolated: {injected:?}"
+        );
+        assert_eq!(injected.healthy_quarantined, 0);
+        assert!(
+            injected
+                .quarantine_error
+                .as_deref()
+                .is_some_and(|error| error.contains("latency budget")),
+            "slow quarantine must carry an explicit latency-budget reason: {injected:?}"
+        );
+        assert!(injected.removed_slow_track);
+        // Configure and SetStreaming each request one keyframe; every resume after cooldown
+        // requests another before the slow track is polled again.
+        assert!(
+            injected.slow_force_keyframe_calls >= baseline.slow_force_keyframe_calls + 1,
+            "cooldown resume must force a keyframe before polling: {injected:?} vs {baseline:?}"
+        );
+        assert_eq!(
+            injected.healthy_force_keyframe_calls,
+            baseline.healthy_force_keyframe_calls
+        );
+
+        // The healthy track keeps streaming throughout the run and after slow isolation.
+        assert!(
+            injected.healthy_capture_calls >= baseline.healthy_capture_calls / 2,
+            "healthy track must keep being polled: {injected:?} vs {baseline:?}"
+        );
+        assert!(
+            injected.healthy_batches >= 80,
+            "healthy track must keep emitting frames: {injected:?}"
+        );
+        assert!(
+            injected.healthy_last_batch_ms >= 1400,
+            "healthy track must still present near the end of the run: {injected:?}"
+        );
+
+        // The real-time threshold is deliberately looser than the deterministic 20% target because
+        // OS timer jitter dominates here; the ten-minute simulation enforces the exact 20%.
+        assert!(
+            injected.healthy_p95_us * 100 <= baseline.healthy_p95_us * 150,
+            "realtime healthy p95 degraded beyond 50%: baseline={}us injected={}us",
+            baseline.healthy_p95_us,
+            injected.healthy_p95_us
+        );
+        println!(
+            "S04 realtime=1800ms baseline_p95_us={} injected_p95_us={} baseline_healthy_batches={} injected_healthy_batches={} baseline_slow_polls={} injected_slow_polls={} baseline_healthy_polls={} injected_healthy_polls={} injected_slow_force_keyframes={} baseline_slow_force_keyframes={} slow_quarantined={} removed={} last_batch_ms={}",
+            baseline.healthy_p95_us,
+            injected.healthy_p95_us,
+            baseline.healthy_batches,
+            injected.healthy_batches,
+            baseline.slow_capture_calls,
+            injected.slow_capture_calls,
+            baseline.healthy_capture_calls,
+            injected.healthy_capture_calls,
+            injected.slow_force_keyframe_calls,
+            baseline.slow_force_keyframe_calls,
+            injected.slow_quarantined,
+            injected.removed_slow_track,
+            injected.healthy_last_batch_ms,
+        );
     }
 
     #[tokio::test]

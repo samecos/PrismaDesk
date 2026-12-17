@@ -6,7 +6,7 @@
 //! All policy decisions use injected timestamps so load tests can simulate long sessions without
 //! touching a capture device, decoder, network or wall clock.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -449,6 +449,26 @@ impl<T> Drop for SyncVideoConsumer<T> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrackHealthState {
+    Healthy,
+    Slow,
+    Failed,
+    Quarantined,
+}
+
+impl Default for TrackHealthState {
+    fn default() -> Self {
+        Self::Healthy
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrackQuarantineReason {
+    Failures,
+    Overruns,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct TrackHealthSnapshot {
     pub attempts: u64,
@@ -458,6 +478,16 @@ pub struct TrackHealthSnapshot {
     pub max_capture: Duration,
     pub failure_rate: f64,
     pub quarantined: bool,
+    /// Healthy, slow (cooling down after an overrun), failed or quarantined.
+    pub state: TrackHealthState,
+    /// Remaining cooldown after a latency-budget overrun; zero when not cooling.
+    pub cooldown_remaining: Duration,
+    /// Total capture polls whose elapsed time exceeded the per-track latency budget.
+    pub overruns: u64,
+    /// Overruns since the last successful output frame that fit the budget.
+    pub consecutive_overruns: u32,
+    /// Why the track was quarantined, when `quarantined` is true.
+    pub quarantine_reason: Option<TrackQuarantineReason>,
 }
 
 #[derive(Debug, Default)]
@@ -472,6 +502,13 @@ struct TrackHealth {
 
 impl TrackHealth {
     fn snapshot(&self) -> TrackHealthSnapshot {
+        let state = if self.quarantined {
+            TrackHealthState::Quarantined
+        } else if self.consecutive_failures > 0 {
+            TrackHealthState::Failed
+        } else {
+            TrackHealthState::Healthy
+        };
         TrackHealthSnapshot {
             attempts: self.attempts,
             failures: self.failures,
@@ -484,6 +521,11 @@ impl TrackHealth {
                 self.failures as f64 / self.attempts as f64
             },
             quarantined: self.quarantined,
+            state,
+            cooldown_remaining: Duration::ZERO,
+            overruns: 0,
+            consecutive_overruns: 0,
+            quarantine_reason: self.quarantined.then_some(TrackQuarantineReason::Failures),
         }
     }
 }
@@ -546,6 +588,326 @@ impl TrackHealthBook {
     pub fn snapshot(&self, track_id: u16) -> Option<TrackHealthSnapshot> {
         self.tracks.get(&track_id).map(TrackHealth::snapshot)
     }
+
+    pub fn track_ids(&self) -> impl Iterator<Item = u16> + '_ {
+        self.tracks.keys().copied()
+    }
+}
+
+/// Returns the capture wait timeout (milliseconds) used for one pollable track in one tick.
+///
+/// A single track gets the full single-track budget (`period / 2`, clamped to 1..=8 ms). With
+/// multiple pollable tracks the budget is split evenly so each track still gets at least 1 ms and
+/// no stream is polled with a zero timeout. Tracks that are cooling down or quarantined are
+/// excluded from the divisor, so a stalled monitor cannot shrink the healthy tracks' wait window.
+pub fn track_capture_timeout_ms(track_count: usize, period: Duration) -> u32 {
+    let single_timeout_ms = ((period.as_millis() as u32) / 2).clamp(1, 8);
+    if track_count <= 1 {
+        return single_timeout_ms;
+    }
+    (single_timeout_ms / track_count as u32).max(1)
+}
+
+/// Extra time allowed beyond the backend wait timeout before a poll counts as an overrun.
+///
+/// One 60 Hz frame is the margin: hardware encode completion for a 1080p frame is normally a
+/// few milliseconds, and a single capture call that runs a whole frame past its wait budget is
+/// already delaying every other track on the shared media thread.
+pub const TRACK_ENCODE_MARGIN: Duration = Duration::from_millis(16);
+/// Minimum cooldown measured in polling ticks after an overrun.
+pub const SLOW_TRACK_COOLDOWN_TICKS: u32 = 32;
+/// Minimum cooldown elapsed time after an overrun.
+pub const SLOW_TRACK_COOLDOWN_MIN: Duration = Duration::from_millis(500);
+/// Consecutive overrun polls before a persistently slow track is quarantined.
+pub const SLOW_TRACK_MAX_CONSECUTIVE_OVERRUNS: u32 = 3;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureResult {
+    /// The backend produced at least one complete logical frame that was admitted for send.
+    Output,
+    /// The backend returned successfully but produced no admitted frame (empty or invalid poll).
+    NoOutput,
+    /// The backend deferred the bind retry; this does not consume the failure budget.
+    RetryDeferred,
+    /// A non-terminal capture/encode failure that consumes the per-track failure budget.
+    Failure,
+    /// A terminal error that stops the track immediately.
+    Terminal,
+}
+
+/// One scheduled poll for a single track in the current tick.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TrackPollPlan {
+    pub track_id: u16,
+    /// Wait timeout handed to `HostBackend::capture_and_encode`.
+    pub timeout_ms: u32,
+    /// Latency budget for this poll: wait timeout plus the encode margin.
+    pub budget: Duration,
+    /// The track just left cooldown; call `force_keyframe` before polling it.
+    pub resume_keyframe: bool,
+}
+
+/// Outcome of one poll, including the separate slow-track report.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TrackPollReport {
+    pub health: TrackHealthSnapshot,
+    /// The poll exceeded `TrackPollPlan::budget`.
+    pub overrun: bool,
+    /// This overrun put the track into a new cooldown window.
+    pub cooldown_started: bool,
+    /// Set when this poll caused the track to become quarantined.
+    pub quarantined_now: Option<TrackQuarantineReason>,
+}
+
+#[derive(Debug, Default)]
+struct TrackSchedule {
+    cooldown_until: Option<Instant>,
+    consecutive_overruns: u32,
+    overruns: u64,
+    slow_quarantined: bool,
+    last_elapsed: Option<Duration>,
+    max_elapsed: Duration,
+}
+
+/// Per-track media polling scheduler with injected time.
+///
+/// Decides which tracks are polled in a tick (healthy and not cooling), each track's wait
+/// timeout and latency budget, and when a slow track may resume behind a forced keyframe.
+/// Failure-budget bookkeeping remains in [`TrackHealthBook`] so cooldown and slow-track limits
+/// never change attempt, failure or `RetryDeferred` accounting.
+#[derive(Debug)]
+pub struct TrackScheduler {
+    health: TrackHealthBook,
+    schedules: BTreeMap<u16, TrackSchedule>,
+}
+
+impl TrackScheduler {
+    pub fn new(failure_threshold: u32) -> Self {
+        Self {
+            health: TrackHealthBook::new(failure_threshold),
+            schedules: BTreeMap::new(),
+        }
+    }
+
+    /// Clears every track's health and scheduling state for a new streaming epoch.
+    pub fn reset(&mut self) {
+        self.health.reset();
+        self.schedules.clear();
+    }
+
+    /// Drops the polling schedule of one reconfigured or removed track.
+    pub fn clear_schedule(&mut self, track_id: u16) {
+        self.schedules.remove(&track_id);
+    }
+
+    pub fn is_quarantined(&self, track_id: u16) -> bool {
+        self.health.is_quarantined(track_id)
+            || self
+                .schedules
+                .get(&track_id)
+                .is_some_and(|schedule| schedule.slow_quarantined)
+    }
+
+    /// Returns the tracks pollable at `now` and the timeout/budget for each poll.
+    pub fn poll_plan(
+        &mut self,
+        track_ids: &[u16],
+        now: Instant,
+        period: Duration,
+    ) -> Vec<TrackPollPlan> {
+        let mut pollable = Vec::new();
+        {
+            let health = &self.health;
+            let schedules = &mut self.schedules;
+            for &track_id in track_ids {
+                let schedule = schedules.entry(track_id).or_default();
+                if health.is_quarantined(track_id) || schedule.slow_quarantined {
+                    continue;
+                }
+                if schedule.cooldown_until.is_some_and(|until| now < until) {
+                    continue;
+                }
+                pollable.push(track_id);
+            }
+        }
+        let timeout_ms = track_capture_timeout_ms(pollable.len(), period);
+        let budget =
+            Duration::from_millis(u64::from(timeout_ms)).saturating_add(TRACK_ENCODE_MARGIN);
+        pollable
+            .into_iter()
+            .map(|track_id| TrackPollPlan {
+                track_id,
+                timeout_ms,
+                budget,
+                resume_keyframe: self
+                    .schedules
+                    .get(&track_id)
+                    .is_some_and(|schedule| schedule.cooldown_until.is_some()),
+            })
+            .collect()
+    }
+
+    /// Records one completed poll. `now` is the completion time and starts any cooldown.
+    pub fn record_result(
+        &mut self,
+        track_id: u16,
+        now: Instant,
+        period: Duration,
+        plan: &TrackPollPlan,
+        result: CaptureResult,
+        elapsed: Duration,
+    ) -> TrackPollReport {
+        let was_quarantined = self.is_quarantined(track_id);
+        let overrun = elapsed > plan.budget && !matches!(result, CaptureResult::Terminal);
+        let health_quarantined = self.health.is_quarantined(track_id);
+        let mut slow_quarantine_now = false;
+        {
+            let schedule = self.schedules.entry(track_id).or_default();
+            schedule.last_elapsed = Some(elapsed);
+            schedule.max_elapsed = schedule.max_elapsed.max(elapsed);
+            if overrun && !schedule.slow_quarantined && !health_quarantined {
+                schedule.overruns = schedule.overruns.saturating_add(1);
+                schedule.consecutive_overruns = schedule.consecutive_overruns.saturating_add(1);
+                if schedule.consecutive_overruns >= SLOW_TRACK_MAX_CONSECUTIVE_OVERRUNS {
+                    schedule.slow_quarantined = true;
+                    schedule.cooldown_until = None;
+                    slow_quarantine_now = true;
+                } else {
+                    schedule.cooldown_until = Some(
+                        now + period
+                            .saturating_mul(SLOW_TRACK_COOLDOWN_TICKS)
+                            .max(SLOW_TRACK_COOLDOWN_MIN),
+                    );
+                }
+            } else if !overrun {
+                schedule.cooldown_until = None;
+                if matches!(result, CaptureResult::Output) {
+                    schedule.consecutive_overruns = 0;
+                }
+            } else {
+                schedule.cooldown_until = None;
+            }
+        }
+        match result {
+            CaptureResult::Output => {
+                self.health.record_success(track_id, elapsed);
+            }
+            CaptureResult::NoOutput => {
+                self.health.record_empty_poll(track_id, elapsed);
+            }
+            CaptureResult::RetryDeferred | CaptureResult::Terminal => {}
+            CaptureResult::Failure => {
+                self.health.record_failure(track_id, elapsed);
+            }
+        }
+        let quarantined = self.is_quarantined(track_id);
+        let quarantined_now = if !was_quarantined && quarantined {
+            if self.health.is_quarantined(track_id) {
+                Some(TrackQuarantineReason::Failures)
+            } else if slow_quarantine_now {
+                Some(TrackQuarantineReason::Overruns)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if quarantined_now.is_some()
+            && let Some(schedule) = self.schedules.get_mut(&track_id)
+        {
+            schedule.cooldown_until = None;
+        }
+        let cooldown_started = self
+            .schedules
+            .get(&track_id)
+            .is_some_and(|schedule| schedule.cooldown_until.is_some());
+        let health = self
+            .snapshot(track_id, now)
+            .expect("recorded track must have a snapshot");
+        TrackPollReport {
+            health,
+            overrun,
+            cooldown_started,
+            quarantined_now,
+        }
+    }
+
+    /// Snapshot of one track, combining failure budget, slow cooldown and latency state.
+    pub fn snapshot(&self, track_id: u16, now: Instant) -> Option<TrackHealthSnapshot> {
+        let health = self.health.snapshot(track_id);
+        let schedule = self.schedules.get(&track_id);
+        if health.is_none() && schedule.is_none() {
+            return None;
+        }
+        let mut snapshot = health.unwrap_or_default();
+        let cooldown_remaining = schedule
+            .and_then(|schedule| schedule.cooldown_until)
+            .map_or(Duration::ZERO, |until| until.saturating_duration_since(now));
+        let overruns = schedule.map_or(0, |schedule| schedule.overruns);
+        let consecutive_overruns = schedule.map_or(0, |schedule| schedule.consecutive_overruns);
+        let slow_quarantined = schedule.is_some_and(|schedule| schedule.slow_quarantined);
+        if let Some(schedule) = schedule {
+            if let Some(last) = schedule.last_elapsed {
+                snapshot.last_capture = Some(last);
+            }
+            snapshot.max_capture = snapshot.max_capture.max(schedule.max_elapsed);
+        }
+        let health_quarantined = self.health.is_quarantined(track_id);
+        let quarantined = health_quarantined || slow_quarantined;
+        snapshot.quarantined = quarantined;
+        snapshot.overruns = overruns;
+        snapshot.consecutive_overruns = consecutive_overruns;
+        snapshot.cooldown_remaining = if quarantined {
+            Duration::ZERO
+        } else {
+            cooldown_remaining
+        };
+        snapshot.state = if quarantined {
+            TrackHealthState::Quarantined
+        } else if cooldown_remaining > Duration::ZERO {
+            TrackHealthState::Slow
+        } else if snapshot.consecutive_failures > 0 {
+            TrackHealthState::Failed
+        } else {
+            TrackHealthState::Healthy
+        };
+        snapshot.quarantine_reason = if health_quarantined {
+            Some(TrackQuarantineReason::Failures)
+        } else if slow_quarantined {
+            Some(TrackQuarantineReason::Overruns)
+        } else {
+            None
+        };
+        Some(snapshot)
+    }
+
+    /// Snapshots of every tracked track keyed by id.
+    pub fn snapshots(&self, now: Instant) -> BTreeMap<u16, TrackHealthSnapshot> {
+        self.health
+            .track_ids()
+            .chain(self.schedules.keys().copied())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .filter_map(|track_id| {
+                self.snapshot(track_id, now)
+                    .map(|snapshot| (track_id, snapshot))
+            })
+            .collect()
+    }
+}
+
+/// Human-readable quarantine reason for a track that exhausted its slow-track budget.
+pub fn overrun_quarantine_message(
+    report: &TrackPollReport,
+    plan: &TrackPollPlan,
+    elapsed: Duration,
+) -> String {
+    format!(
+        "capture/encode exceeded the per-track latency budget: {} consecutive overruns, last {} ms > {} ms",
+        report.health.consecutive_overruns,
+        elapsed.as_millis(),
+        plan.budget.as_millis()
+    )
 }
 
 pub const VIDEO_SHARD_BURST: usize = 8;
@@ -771,20 +1133,464 @@ mod tests {
         assert_eq!(success.attempts, 61);
     }
 
+    #[test]
+    fn s04_scheduler_budget_cools_overrun_track_and_forces_keyframe_on_resume() {
+        let t0 = Instant::now();
+        let period = Duration::from_micros(1_000_000 / 144);
+        let mut scheduler = TrackScheduler::new(60);
+        let plans = scheduler.poll_plan(&[60, 144], t0, period);
+        assert_eq!(plans.len(), 2);
+        assert!(plans.iter().all(|plan| plan.timeout_ms == 1));
+        assert!(plans.iter().all(|plan| !plan.resume_keyframe));
+        assert_eq!(
+            plans[0].budget,
+            Duration::from_millis(1) + TRACK_ENCODE_MARGIN
+        );
+        let plan = plans[1];
+        // Exactly at the budget is not an overrun; a poll past it starts the cooldown.
+        let at_budget = scheduler.record_result(
+            144,
+            t0 + plan.budget,
+            period,
+            &plan,
+            CaptureResult::NoOutput,
+            plan.budget,
+        );
+        assert!(!at_budget.overrun);
+        assert!(!at_budget.cooldown_started);
+        assert_eq!(at_budget.health.state, TrackHealthState::Healthy);
+
+        let over = Duration::from_millis(30);
+        let started_at = t0 + plan.budget + Duration::from_millis(1);
+        let cooled =
+            scheduler.record_result(144, started_at, period, &plan, CaptureResult::Output, over);
+        assert!(cooled.overrun);
+        assert!(cooled.cooldown_started);
+        assert_eq!(cooled.health.state, TrackHealthState::Slow);
+        assert_eq!(cooled.health.overruns, 1);
+        assert_eq!(cooled.health.consecutive_overruns, 1);
+        assert_eq!(cooled.health.last_capture, Some(over));
+        assert_eq!(cooled.health.max_capture, over);
+        assert_eq!(
+            cooled.health.cooldown_remaining,
+            Duration::from_millis(500),
+            "32 ticks at 144 Hz is 222 ms, so the 500 ms floor wins"
+        );
+        assert!(!cooled.health.quarantined);
+        assert_eq!(cooled.health.failures, 0);
+
+        let cooldown_until = started_at + Duration::from_millis(500);
+        let cooling_now = started_at + Duration::from_millis(10);
+        let plans = scheduler.poll_plan(&[60, 144], cooling_now, period);
+        assert_eq!(plans.len(), 1);
+        assert_eq!(plans[0].track_id, 60);
+        assert_eq!(
+            plans[0].timeout_ms, 3,
+            "a single pollable track regains the full wait share"
+        );
+        let snapshot = scheduler
+            .snapshot(144, cooling_now)
+            .expect("slow track report");
+        assert_eq!(snapshot.state, TrackHealthState::Slow);
+        assert_eq!(snapshot.cooldown_remaining, Duration::from_millis(490));
+
+        assert!(
+            scheduler
+                .poll_plan(&[144], cooldown_until - Duration::from_millis(1), period)
+                .is_empty()
+        );
+        let resumed = scheduler.poll_plan(&[144], cooldown_until, period);
+        assert_eq!(resumed.len(), 1);
+        assert!(resumed[0].resume_keyframe);
+        let resumed_plan = resumed[0];
+        let recovered = scheduler.record_result(
+            144,
+            cooldown_until + Duration::from_millis(2),
+            period,
+            &resumed_plan,
+            CaptureResult::Output,
+            Duration::from_millis(2),
+        );
+        assert!(!recovered.overrun);
+        assert!(!recovered.cooldown_started);
+        assert_eq!(recovered.health.state, TrackHealthState::Healthy);
+        assert_eq!(recovered.health.cooldown_remaining, Duration::ZERO);
+        assert_eq!(recovered.health.overruns, 1);
+        assert_eq!(recovered.health.consecutive_overruns, 0);
+        let next = scheduler.poll_plan(&[144], cooldown_until + Duration::from_millis(3), period);
+        assert_eq!(next.len(), 1);
+        assert!(!next[0].resume_keyframe);
+    }
+
+    #[test]
+    fn s04_scheduler_cooldown_is_at_least_32_ticks_and_500ms() {
+        let t0 = Instant::now();
+        let slow_period = Duration::from_micros(1_000_000 / 15);
+        let mut scheduler = TrackScheduler::new(60);
+        let plan = scheduler.poll_plan(&[1], t0, slow_period)[0];
+        let started = t0 + Duration::from_millis(1);
+        let report = scheduler.record_result(
+            1,
+            started,
+            slow_period,
+            &plan,
+            CaptureResult::NoOutput,
+            Duration::from_millis(30),
+        );
+        assert!(report.cooldown_started);
+        let expected = slow_period.saturating_mul(SLOW_TRACK_COOLDOWN_TICKS);
+        assert!(expected >= Duration::from_millis(500));
+        assert_eq!(report.health.cooldown_remaining, expected);
+        let just_before = started + expected - Duration::from_micros(1);
+        assert_eq!(
+            scheduler.snapshot(1, just_before).unwrap().state,
+            TrackHealthState::Slow
+        );
+        assert!(
+            scheduler
+                .poll_plan(&[1], just_before, slow_period)
+                .is_empty()
+        );
+        let resumed = scheduler.poll_plan(&[1], started + expected, slow_period);
+        assert_eq!(resumed.len(), 1);
+        assert!(resumed[0].resume_keyframe);
+    }
+
+    #[test]
+    fn s04_slow_output_track_is_cooled_then_quarantined_without_failures() {
+        let t0 = Instant::now();
+        let period = Duration::from_micros(1_000_000 / 144);
+        let mut scheduler = TrackScheduler::new(60);
+        let mut now = t0;
+        let mut plan = scheduler.poll_plan(&[7, 60], now, period)[0];
+        assert_eq!(plan.track_id, 7);
+        for overrun in 1..=SLOW_TRACK_MAX_CONSECUTIVE_OVERRUNS {
+            let finished = now + Duration::from_millis(30);
+            let report = scheduler.record_result(
+                7,
+                finished,
+                period,
+                &plan,
+                CaptureResult::Output,
+                Duration::from_millis(30),
+            );
+            assert!(report.overrun);
+            assert_eq!(report.health.overruns, u64::from(overrun));
+            assert_eq!(report.health.consecutive_overruns, overrun);
+            assert_eq!(report.health.failures, 0);
+            assert_eq!(report.health.attempts, u64::from(overrun));
+            assert_eq!(report.health.consecutive_failures, 0);
+            if overrun < SLOW_TRACK_MAX_CONSECUTIVE_OVERRUNS {
+                assert_eq!(report.health.state, TrackHealthState::Slow);
+                assert_eq!(report.health.quarantine_reason, None);
+                assert_eq!(report.quarantined_now, None);
+                let resume_at = finished + Duration::from_millis(500);
+                assert!(
+                    scheduler
+                        .poll_plan(&[7, 60], resume_at - Duration::from_millis(1), period)
+                        .iter()
+                        .all(|plan| plan.track_id != 7)
+                );
+                now = resume_at;
+                let plans = scheduler.poll_plan(&[7, 60], now, period);
+                plan = plans
+                    .iter()
+                    .copied()
+                    .find(|plan| plan.track_id == 7)
+                    .expect("cooled track resumes after cooldown");
+                assert!(plan.resume_keyframe);
+            } else {
+                assert_eq!(report.health.state, TrackHealthState::Quarantined);
+                assert_eq!(
+                    report.health.quarantine_reason,
+                    Some(TrackQuarantineReason::Overruns)
+                );
+                assert_eq!(
+                    report.quarantined_now,
+                    Some(TrackQuarantineReason::Overruns)
+                );
+                assert!(report.health.quarantined);
+                assert_eq!(report.health.cooldown_remaining, Duration::ZERO);
+            }
+        }
+        assert!(scheduler.is_quarantined(7));
+        assert!(
+            scheduler
+                .poll_plan(&[7, 60], now + Duration::from_secs(1), period)
+                .iter()
+                .all(|plan| plan.track_id != 7)
+        );
+        // The healthy track's report is independent and never carries slow or failure state.
+        let healthy = scheduler.snapshot(60, now).expect("healthy track report");
+        assert_eq!(healthy.state, TrackHealthState::Healthy);
+    }
+
+    #[test]
+    fn s04_fast_output_resets_consecutive_overruns_but_keeps_history() {
+        let t0 = Instant::now();
+        let period = Duration::from_micros(1_000_000 / 144);
+        let mut scheduler = TrackScheduler::new(60);
+        let mut now = t0;
+        let mut plan = scheduler.poll_plan(&[5], now, period)[0];
+        for _ in 0..2 {
+            let report = scheduler.record_result(
+                5,
+                now + Duration::from_millis(30),
+                period,
+                &plan,
+                CaptureResult::Output,
+                Duration::from_millis(30),
+            );
+            assert!(!report.health.quarantined);
+            now = now + Duration::from_millis(30) + Duration::from_millis(500);
+            plan = scheduler.poll_plan(&[5], now, period)[0];
+        }
+        let recovered = scheduler.record_result(
+            5,
+            now + Duration::from_millis(2),
+            period,
+            &plan,
+            CaptureResult::Output,
+            Duration::from_millis(2),
+        );
+        assert_eq!(recovered.health.state, TrackHealthState::Healthy);
+        assert_eq!(recovered.health.overruns, 2);
+        assert_eq!(recovered.health.consecutive_overruns, 0);
+        assert!(!recovered.health.quarantined);
+        now += Duration::from_millis(3);
+        let mut plan = scheduler.poll_plan(&[5], now, period)[0];
+        for overrun in 1..=2 {
+            let report = scheduler.record_result(
+                5,
+                now + Duration::from_millis(30),
+                period,
+                &plan,
+                CaptureResult::Output,
+                Duration::from_millis(30),
+            );
+            assert_eq!(report.health.overruns, 2 + u64::from(overrun));
+            assert_eq!(report.health.consecutive_overruns, overrun);
+            assert!(!report.health.quarantined);
+            now = now + Duration::from_millis(30) + Duration::from_millis(500);
+            plan = scheduler.poll_plan(&[5], now, period)[0];
+        }
+    }
+
+    #[test]
+    fn s04_scheduler_cooldown_preserves_failure_budget_and_retry_deferred_semantics() {
+        let t0 = Instant::now();
+        let period = Duration::from_micros(1_000_000 / 144);
+        let mut scheduler = TrackScheduler::new(2);
+        let plan = scheduler.poll_plan(&[9], t0, period)[0];
+        let first = scheduler.record_result(
+            9,
+            t0,
+            period,
+            &plan,
+            CaptureResult::Failure,
+            Duration::from_millis(2),
+        );
+        assert_eq!(first.health.state, TrackHealthState::Failed);
+        assert_eq!(first.health.attempts, 1);
+        assert_eq!(first.health.failures, 1);
+        assert_eq!(first.health.consecutive_failures, 1);
+        assert!(!first.overrun);
+
+        let empty = scheduler.record_result(
+            9,
+            t0,
+            period,
+            &plan,
+            CaptureResult::NoOutput,
+            Duration::from_millis(1),
+        );
+        assert_eq!(empty.health.consecutive_failures, 1);
+        assert_eq!(empty.health.attempts, 1);
+        assert_eq!(empty.health.failures, 1);
+
+        let deferred = scheduler.record_result(
+            9,
+            t0,
+            period,
+            &plan,
+            CaptureResult::RetryDeferred,
+            Duration::from_millis(1),
+        );
+        assert_eq!(deferred.health.attempts, 1);
+        assert_eq!(deferred.health.failures, 1);
+        assert_eq!(deferred.health.consecutive_failures, 1);
+
+        let slow_deferred = scheduler.record_result(
+            9,
+            t0 + Duration::from_millis(30),
+            period,
+            &plan,
+            CaptureResult::RetryDeferred,
+            Duration::from_millis(30),
+        );
+        assert!(slow_deferred.overrun);
+        assert_eq!(slow_deferred.health.state, TrackHealthState::Slow);
+        assert_eq!(slow_deferred.health.attempts, 1);
+        assert_eq!(slow_deferred.health.failures, 1);
+        assert_eq!(slow_deferred.health.consecutive_failures, 1);
+        assert_eq!(slow_deferred.health.overruns, 1);
+
+        let cooldown_until = t0 + Duration::from_millis(30) + Duration::from_millis(500);
+        let resumed = scheduler.poll_plan(&[9], cooldown_until, period)[0];
+        assert!(resumed.resume_keyframe);
+        let second = scheduler.record_result(
+            9,
+            cooldown_until,
+            period,
+            &resumed,
+            CaptureResult::Failure,
+            Duration::from_millis(2),
+        );
+        assert_eq!(second.health.consecutive_failures, 2);
+        assert_eq!(second.health.failures, 2);
+        assert_eq!(second.health.state, TrackHealthState::Quarantined);
+        assert_eq!(
+            second.health.quarantine_reason,
+            Some(TrackQuarantineReason::Failures)
+        );
+        assert_eq!(
+            second.quarantined_now,
+            Some(TrackQuarantineReason::Failures)
+        );
+        assert!(!second.overrun);
+
+        let healthy_plan = scheduler.poll_plan(&[60], cooldown_until, period)[0];
+        let healthy = scheduler.record_result(
+            60,
+            cooldown_until,
+            period,
+            &healthy_plan,
+            CaptureResult::Output,
+            Duration::from_millis(2),
+        );
+        assert_eq!(healthy.health.state, TrackHealthState::Healthy);
+        assert_eq!(healthy.health.failures, 0);
+    }
+
+    #[test]
+    fn s04_scheduler_reconfigure_and_epoch_reset_clear_slow_state() {
+        let t0 = Instant::now();
+        let period = Duration::from_micros(1_000_000 / 144);
+        let mut scheduler = TrackScheduler::new(60);
+        let plan = scheduler.poll_plan(&[1, 2], t0, period)[1];
+        scheduler.record_result(
+            2,
+            t0 + Duration::from_millis(30),
+            period,
+            &plan,
+            CaptureResult::Output,
+            Duration::from_millis(30),
+        );
+        assert_eq!(
+            scheduler
+                .snapshot(2, t0 + Duration::from_millis(30))
+                .unwrap()
+                .state,
+            TrackHealthState::Slow
+        );
+        scheduler.clear_schedule(2);
+        let plan_now = t0 + Duration::from_millis(40);
+        let plans = scheduler.poll_plan(&[1, 2], plan_now, period);
+        assert_eq!(plans.len(), 2);
+        assert!(plans.iter().all(|plan| !plan.resume_keyframe));
+        let snapshot = scheduler.snapshot(2, plan_now).unwrap();
+        assert_eq!(snapshot.overruns, 0);
+        assert_eq!(snapshot.cooldown_remaining, Duration::ZERO);
+        assert_ne!(snapshot.state, TrackHealthState::Slow);
+        assert_eq!(scheduler.snapshots(plan_now).len(), 2);
+        scheduler.reset();
+        assert!(scheduler.snapshot(1, plan_now).is_none());
+        assert!(scheduler.snapshot(2, plan_now).is_none());
+        assert!(scheduler.snapshots(plan_now).is_empty());
+    }
+
     #[derive(Debug)]
     struct LoadReport {
         healthy_p95_us: u64,
         healthy_last_present_us: u64,
-        healthy_high_frames: usize,
-        healthy_high_bytes: usize,
-        faulty_high_frames: usize,
-        faulty_high_bytes: usize,
-        faulty_quarantined: bool,
+        high_water_frames: usize,
+        high_water_bytes: usize,
+        healthy_state: TrackHealthState,
         healthy_failures: u64,
+        healthy_overruns: u64,
+        healthy_max_capture_ms: u128,
+        faulty_state: TrackHealthState,
+        faulty_quarantine_reason: Option<TrackQuarantineReason>,
+        faulty_quarantined: bool,
         faulty_failures: u64,
+        faulty_overruns: u64,
         faulty_max_capture_ms: u128,
+        faulty_capture_polls: u64,
         inputs: Vec<u32>,
         healthy_presented: usize,
+        faulty_presented: usize,
+    }
+
+    struct LoadSim {
+        t0: Instant,
+        now_us: u64,
+        next_consume_us: u64,
+        queue: BoundedVideoQueue<(u16, u32)>,
+        healthy_intervals: Vec<u64>,
+        healthy_last_present_us: Option<u64>,
+        healthy_presented: usize,
+        faulty_presented: usize,
+    }
+
+    impl LoadSim {
+        fn new(limits: QueueLimits) -> Self {
+            Self {
+                t0: Instant::now(),
+                now_us: 0,
+                next_consume_us: 0,
+                queue: BoundedVideoQueue::new(limits),
+                healthy_intervals: Vec::new(),
+                healthy_last_present_us: None,
+                healthy_presented: 0,
+                faulty_presented: 0,
+            }
+        }
+
+        fn now(&self) -> Instant {
+            self.t0 + Duration::from_micros(self.now_us)
+        }
+
+        /// Advances simulated time to `target_us`, letting the 30 Hz consumer pop every due slot
+        /// on its own wall-time cadence even while the media thread is blocked in a capture call.
+        fn run_consumers_until(&mut self, target_us: u64) {
+            loop {
+                let next = self.next_consume_us.min(target_us);
+                if next > self.now_us {
+                    self.now_us = next;
+                }
+                if self.next_consume_us <= target_us && self.now_us == self.next_consume_us {
+                    let pop_now = self.now();
+                    if let Some((track_id, _)) = self.queue.pop_front(pop_now) {
+                        if track_id == 60 {
+                            if let Some(previous) =
+                                self.healthy_last_present_us.replace(self.now_us)
+                            {
+                                self.healthy_intervals.push(self.now_us - previous);
+                            }
+                            self.healthy_presented += 1;
+                        } else {
+                            self.faulty_presented += 1;
+                        }
+                    }
+                    self.next_consume_us += 1_000_000 / 30;
+                    continue;
+                }
+                break;
+            }
+            if target_us > self.now_us {
+                self.now_us = target_us;
+            }
+        }
     }
 
     fn percentile_95(values: &mut [u64]) -> u64 {
@@ -793,89 +1599,140 @@ mod tests {
     }
 
     fn run_ten_minute_load(inject_timeout: bool) -> LoadReport {
-        // One simulation tick is 1/144 s. Track A produces on five of every 12 ticks (60 Hz),
-        // track B every tick (144 Hz), and the single production consumer pops on five of every
-        // 24 ticks (30 Hz). 86,400 iterations model exactly 600 seconds with no sleeps. Both runs
-        // use one shared queue, matching the production AsyncVideoSender/Receiver topology.
-        let t0 = Instant::now();
-        let at = |tick: u64| t0 + Duration::from_micros(tick * 1_000_000 / 144);
+        // Production topology: one shared bounded queue, a 144 Hz media tick (the production
+        // Duration::from_micros(1_000_000 / 144)), track 60 at 60 Hz, track 144 at 144 Hz and one
+        // rate-limited 30 Hz consumer. Every poll runs through TrackScheduler and advances
+        // injected time by its simulated elapsed duration, modelling the serial media thread.
+        // 600 simulated seconds therefore need no sleeps.
+        let period = Duration::from_micros(1_000_000 / 144);
         let queue_limits = QueueLimits {
             max_frames: 4,
             max_bytes: 16 * 1024,
             max_age: Duration::from_millis(250),
         };
-        let mut queue = BoundedVideoQueue::new(queue_limits);
-        let mut health = TrackHealthBook::new(60);
-        let mut healthy_frames = 0u64;
-        let mut faulty_frames = 0u64;
-        let mut healthy_last = None;
-        let mut faulty_last = None;
-        let mut healthy_intervals = Vec::new();
-        let mut healthy_presented = 0usize;
-        let mut healthy_last_present_us = 0;
+        let mut sim = LoadSim::new(queue_limits);
+        let mut scheduler = TrackScheduler::new(60);
+        let mut active_tracks = vec![60u16, 144u16];
+        let mut next_tick_us = 0u64;
+        let mut next_healthy_us = 0u64;
+        let mut next_faulty_us = 0u64;
+        let mut healthy_seq = 0u32;
+        let mut faulty_seq = 0u32;
+        let mut next_input_second = 0u64;
         let mut reliable_inputs = VecDeque::new();
         let mut delivered_inputs = Vec::new();
-        for tick in 0..(144 * 600) {
-            let now = at(tick);
-            let now_us = tick * 1_000_000 / 144;
-            if tick % 144 == 0 {
-                let second = tick / 144;
+        let mut faulty_capture_polls = 0u64;
+        const END_US: u64 = 600 * 1_000_000;
+        while sim.now_us < END_US {
+            if sim.now_us < next_tick_us {
+                sim.run_consumers_until(next_tick_us);
+            } else {
+                let now_us = sim.now_us;
+                sim.run_consumers_until(now_us);
+            }
+            next_tick_us = sim.now_us + period.as_micros() as u64;
+            while next_input_second < 600 && next_input_second * 1_000_000 <= sim.now_us {
+                let second = next_input_second;
                 reliable_inputs.push_back((second * 2) as u32);
                 reliable_inputs.push_back((second * 2 + 1) as u32);
+                next_input_second += 1;
             }
             // Reliable control is always drained before any video burst; no video drop policy is
             // applied to key presses, key releases or their ordering.
             while let Some(input) = reliable_inputs.pop_front() {
                 delivered_inputs.push(input);
             }
-            if (tick * 5) % 12 < 5 {
-                let keyframe = healthy_frames % 120 == 0;
-                queue.push(60, (60, healthy_frames), 4096, keyframe, now);
-                health.record_success(60, Duration::from_millis(2));
-                healthy_frames += 1;
-            }
-            if !health.is_quarantined(144) {
-                if inject_timeout {
-                    health.record_failure(144, Duration::from_millis(30));
-                } else {
-                    let keyframe = faulty_frames % 120 == 0;
-                    queue.push(144, (144, faulty_frames), 4096, keyframe, now);
-                    health.record_success(144, Duration::from_millis(2));
-                    faulty_frames += 1;
-                }
-            }
-            if (tick * 5) % 24 < 5
-                && let Some((track_id, _)) = queue.pop_front(now)
-            {
+            let plans = scheduler.poll_plan(&active_tracks, sim.now(), period);
+            for plan in plans {
+                let track_id = plan.track_id;
+                let elapsed_us: u64;
+                let result: CaptureResult;
+                let emitted: Option<(u32, bool)>;
                 if track_id == 60 {
-                    if let Some(previous) = healthy_last.replace(now_us) {
-                        healthy_intervals.push(now_us - previous);
+                    elapsed_us = 2_000;
+                    if sim.now_us >= next_healthy_us {
+                        while next_healthy_us <= sim.now_us {
+                            next_healthy_us += 1_000_000 / 60;
+                        }
+                        let seq = healthy_seq;
+                        healthy_seq += 1;
+                        emitted = Some((seq, seq % 120 == 0));
+                        result = CaptureResult::Output;
+                    } else {
+                        emitted = None;
+                        result = CaptureResult::NoOutput;
                     }
-                    healthy_presented += 1;
-                    healthy_last_present_us = now_us;
+                } else if inject_timeout {
+                    // The faulty track blocks the serial media thread for 30 ms and times out.
+                    elapsed_us = 30_000;
+                    result = CaptureResult::Failure;
+                    emitted = None;
+                    faulty_capture_polls += 1;
                 } else {
-                    faulty_last = Some(now_us);
+                    elapsed_us = 2_000;
+                    if sim.now_us >= next_faulty_us {
+                        while next_faulty_us <= sim.now_us {
+                            next_faulty_us += 1_000_000 / 144;
+                        }
+                        let seq = faulty_seq;
+                        faulty_seq += 1;
+                        emitted = Some((seq, seq % 120 == 0));
+                        result = CaptureResult::Output;
+                    } else {
+                        emitted = None;
+                        result = CaptureResult::NoOutput;
+                    }
+                    faulty_capture_polls += 1;
+                }
+                sim.run_consumers_until(sim.now_us + elapsed_us);
+                if let Some((seq, is_keyframe)) = emitted {
+                    sim.queue
+                        .push(track_id, (track_id, seq), 4096, is_keyframe, sim.now());
+                }
+                let report = scheduler.record_result(
+                    track_id,
+                    sim.now(),
+                    period,
+                    &plan,
+                    result,
+                    Duration::from_micros(elapsed_us),
+                );
+                if report.quarantined_now.is_some() {
+                    active_tracks.retain(|id| *id != track_id);
                 }
             }
         }
-        assert!(faulty_last.is_some() || inject_timeout);
-        let healthy_health = health.snapshot(60).expect("healthy track report");
-        let faulty_health = health.snapshot(144).expect("faulty track report");
-        let healthy_p95_us = percentile_95(&mut healthy_intervals);
-        let stats = queue.stats();
+        if sim.now_us < END_US {
+            sim.run_consumers_until(END_US);
+        }
+        let end_now = sim.now();
+        let healthy = scheduler
+            .snapshot(60, end_now)
+            .expect("healthy track report");
+        let faulty = scheduler
+            .snapshot(144, end_now)
+            .expect("faulty track report");
+        let healthy_p95_us = percentile_95(&mut sim.healthy_intervals);
+        let stats = sim.queue.stats();
         LoadReport {
             healthy_p95_us,
-            healthy_last_present_us,
-            healthy_high_frames: stats.high_water_frames,
-            healthy_high_bytes: stats.high_water_bytes,
-            faulty_high_frames: stats.high_water_frames,
-            faulty_high_bytes: stats.high_water_bytes,
-            faulty_quarantined: health.is_quarantined(144),
-            healthy_failures: healthy_health.failures,
-            faulty_failures: faulty_health.failures,
-            faulty_max_capture_ms: faulty_health.max_capture.as_millis(),
+            healthy_last_present_us: sim.healthy_last_present_us.unwrap_or(0),
+            high_water_frames: stats.high_water_frames,
+            high_water_bytes: stats.high_water_bytes,
+            healthy_state: healthy.state,
+            healthy_failures: healthy.failures,
+            healthy_overruns: healthy.overruns,
+            healthy_max_capture_ms: healthy.max_capture.as_millis(),
+            faulty_state: faulty.state,
+            faulty_quarantine_reason: faulty.quarantine_reason,
+            faulty_quarantined: faulty.quarantined,
+            faulty_failures: faulty.failures,
+            faulty_overruns: faulty.overruns,
+            faulty_max_capture_ms: faulty.max_capture.as_millis(),
+            faulty_capture_polls,
             inputs: delivered_inputs,
-            healthy_presented,
+            healthy_presented: sim.healthy_presented,
+            faulty_presented: sim.faulty_presented,
         }
     }
 
@@ -884,11 +1741,12 @@ mod tests {
         let baseline = run_ten_minute_load(false);
         let injected = run_ten_minute_load(true);
         for report in [&baseline, &injected] {
-            assert!(report.healthy_high_frames <= 4);
-            assert!(report.healthy_high_bytes <= 16 * 1024);
-            assert!(report.faulty_high_frames <= 4);
-            assert!(report.faulty_high_bytes <= 16 * 1024);
-            assert!(report.healthy_last_present_us >= 598_000_000);
+            assert!(report.high_water_frames <= 4);
+            assert!(report.high_water_bytes <= 16 * 1024);
+            assert!(
+                report.healthy_last_present_us >= 597_000_000,
+                "healthy track must keep presenting through the ten-minute run: {report:?}"
+            );
             assert_eq!(report.inputs.len(), 1200);
             assert!(
                 report
@@ -897,28 +1755,59 @@ mod tests {
                     .enumerate()
                     .all(|(i, v)| i as u32 == *v)
             );
+            assert_eq!(report.healthy_state, TrackHealthState::Healthy);
+            assert_eq!(report.healthy_failures, 0);
+            assert_eq!(report.healthy_overruns, 0);
+            assert_eq!(report.healthy_max_capture_ms, 2);
+            assert!(report.healthy_presented > 0);
         }
+        assert_eq!(baseline.faulty_state, TrackHealthState::Healthy);
         assert!(!baseline.faulty_quarantined);
+        assert_eq!(baseline.faulty_failures, 0);
+        assert_eq!(baseline.faulty_overruns, 0);
+        assert_eq!(baseline.faulty_quarantine_reason, None);
+        assert!(baseline.faulty_presented > 0);
+
+        // Injected 30 ms capture timeout against the 1 ms + 16 ms budget: the faulty track is
+        // cooled after each overrun, isolated by the slow budget after three consecutive
+        // overruns, and reported separately while the healthy track stays healthy.
+        assert_eq!(injected.faulty_state, TrackHealthState::Quarantined);
         assert!(injected.faulty_quarantined);
-        assert_eq!(injected.healthy_failures, 0);
-        assert_eq!(injected.faulty_failures, 60);
+        assert_eq!(
+            injected.faulty_quarantine_reason,
+            Some(TrackQuarantineReason::Overruns)
+        );
+        assert_eq!(
+            injected.faulty_capture_polls,
+            u64::from(SLOW_TRACK_MAX_CONSECUTIVE_OVERRUNS)
+        );
+        assert_eq!(injected.faulty_overruns, 3);
+        assert_eq!(injected.faulty_failures, 3);
         assert_eq!(injected.faulty_max_capture_ms, 30);
         assert!(injected.healthy_presented > 0);
-        assert!(injected.healthy_p95_us * 100 <= baseline.healthy_p95_us * 120);
+        assert!(
+            injected.healthy_p95_us * 100 <= baseline.healthy_p95_us * 120,
+            "healthy p95 degraded more than 20%: baseline={}us injected={}us",
+            baseline.healthy_p95_us,
+            injected.healthy_p95_us
+        );
         println!(
-            "S04 simulated=600s baseline_p95_us={} injected_p95_us={} healthy_high={}f/{}B faulty_high={}f/{}B healthy_presented={} inputs={} faulty_quarantined={} healthy_failures={} faulty_failures={} faulty_max_capture_ms={}",
+            "S04 simulated=600s baseline_p95_us={} injected_p95_us={} high_water={}f/{}B baseline_healthy_presented={} injected_healthy_presented={} inputs={} baseline_faulty_presented={} injected_faulty_state={:?} reason={:?} polls={} overruns={} failures={} max_capture_ms={} healthy_max_capture_ms={}",
             baseline.healthy_p95_us,
             injected.healthy_p95_us,
-            injected.healthy_high_frames,
-            injected.healthy_high_bytes,
-            injected.faulty_high_frames,
-            injected.faulty_high_bytes,
+            injected.high_water_frames,
+            injected.high_water_bytes,
+            baseline.healthy_presented,
             injected.healthy_presented,
             injected.inputs.len(),
-            injected.faulty_quarantined,
-            injected.healthy_failures,
+            baseline.faulty_presented,
+            injected.faulty_state,
+            injected.faulty_quarantine_reason,
+            injected.faulty_capture_polls,
+            injected.faulty_overruns,
             injected.faulty_failures,
             injected.faulty_max_capture_ms,
+            injected.healthy_max_capture_ms,
         );
     }
 
