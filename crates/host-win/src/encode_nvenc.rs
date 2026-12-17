@@ -318,8 +318,12 @@ pub struct NvencSessionConfig {
     pub chroma: ChromaFormat,
     /// Colour bit depth; `Bit10Hdr` is only used on native 4:4:4 visual-lossless profiles.
     pub bit_depth: ColorBitDepth,
-    /// Quality/latency mode requested by the controller.
+    /// Quality/latency mode requested by the controller, retained across fallback.
+    pub requested_quality_mode: EncodeQualityMode,
+    /// Actual quality/rate-control mode after codec and chroma negotiation.
     pub quality_mode: EncodeQualityMode,
+    /// Why the actual mode differs from the requested hardware-lossless mode.
+    pub degradation_reason: Option<&'static str>,
     /// Encoder width in pixels; even (negotiation clears the low bit).
     pub width: u32,
     /// Encoder height in pixels; even.
@@ -354,8 +358,9 @@ impl NvencSessionConfig {
     ///
     /// Width and height are rounded down to even values and `target_fps` is clamped to
     /// `15..=max(client.max_refresh_hz, 30)`. `HardwareLossless` prefers HEVC 4:4:4 with
-    /// `constQP = 0`, then Dual-NV12, then HEVC 4:2:0; `VisualLossless444` prefers AV1 4:4:4, then
-    /// HEVC 4:4:4, then Dual-NV12, then HEVC 4:2:0; `AdaptiveWan` prefers AV1 4:4:4, then AV1 4:2:0
+    /// `constQP = 0`, then Dual-NV12, then HEVC 4:2:0. Lossy fallbacks retain the request and
+    /// report their actual tier plus a degradation reason. `VisualLossless444` prefers AV1 4:4:4,
+    /// then HEVC 4:4:4, Dual-NV12 and HEVC 4:2:0; `AdaptiveWan` prefers AV1 4:4:4, then AV1 4:2:0
     /// or HEVC 4:2:0.
     pub fn negotiate(
         host_gpu: &GpuCapabilityProfile,
@@ -386,7 +391,9 @@ impl NvencSessionConfig {
                         codec: VideoCodec::Hevc,
                         chroma: ChromaFormat::Yuv444Native,
                         bit_depth: ColorBitDepth::Bit8Sdr,
+                        requested_quality_mode: EncodeQualityMode::HardwareLossless,
                         quality_mode: EncodeQualityMode::HardwareLossless,
+                        degradation_reason: None,
                         width,
                         height,
                         target_fps: clamped_fps,
@@ -428,7 +435,9 @@ impl NvencSessionConfig {
                         codec: VideoCodec::Av1,
                         chroma: ChromaFormat::Yuv444Native,
                         bit_depth,
+                        requested_quality_mode: EncodeQualityMode::VisualLossless444,
                         quality_mode: EncodeQualityMode::VisualLossless444,
+                        degradation_reason: None,
                         width,
                         height,
                         target_fps: clamped_fps,
@@ -448,7 +457,9 @@ impl NvencSessionConfig {
                         codec: VideoCodec::Hevc,
                         chroma: ChromaFormat::Yuv444Native,
                         bit_depth,
+                        requested_quality_mode: EncodeQualityMode::VisualLossless444,
                         quality_mode: EncodeQualityMode::VisualLossless444,
+                        degradation_reason: None,
                         width,
                         height,
                         target_fps: clamped_fps,
@@ -489,7 +500,9 @@ impl NvencSessionConfig {
                         codec: VideoCodec::Av1,
                         chroma: ChromaFormat::Yuv444Native,
                         bit_depth: ColorBitDepth::Bit8Sdr,
+                        requested_quality_mode: EncodeQualityMode::AdaptiveWan,
                         quality_mode: EncodeQualityMode::AdaptiveWan,
+                        degradation_reason: None,
                         width,
                         height,
                         target_fps: clamped_fps,
@@ -529,24 +542,31 @@ impl NvencSessionConfig {
     /// Uses AV1 4:2:0 when the host supports it except in `HardwareLossless`, where HEVC is used.
     fn build_dual_nv12(
         host_gpu: &GpuCapabilityProfile,
-        quality_mode: EncodeQualityMode,
+        requested_mode: EncodeQualityMode,
         width: u32,
         height: u32,
         target_fps: u16,
         max_bitrate_kbps: u32,
     ) -> Self {
         // Hardware lossless Dual-NV12 stays on HEVC; other modes use AV1 4:2:0 when available.
-        let codec = if host_gpu.supports_av1_420 && quality_mode != EncodeQualityMode::HardwareLossless
-        {
-            VideoCodec::Av1
-        } else {
-            VideoCodec::Hevc
-        };
+        let codec =
+            if host_gpu.supports_av1_420 && requested_mode != EncodeQualityMode::HardwareLossless {
+                VideoCodec::Av1
+            } else {
+                VideoCodec::Hevc
+            };
+        let quality_mode =
+            Self::actual_quality_mode(codec, ChromaFormat::Yuv444DualNv12, requested_mode);
+        let degradation_reason = (quality_mode != requested_mode).then_some(
+            "native HEVC 4:4:4 const-QP-0 lossless is unavailable; using Dual-NV12 with low-latency rate control",
+        );
         Self {
             codec,
             chroma: ChromaFormat::Yuv444DualNv12,
             bit_depth: ColorBitDepth::Bit8Sdr,
+            requested_quality_mode: requested_mode,
             quality_mode,
+            degradation_reason,
             width,
             height,
             target_fps,
@@ -567,17 +587,23 @@ impl NvencSessionConfig {
     /// `chroma_format_idc` of 1.
     fn build_standard_420(
         codec: VideoCodec,
-        quality_mode: EncodeQualityMode,
+        requested_mode: EncodeQualityMode,
         width: u32,
         height: u32,
         target_fps: u16,
         max_bitrate_kbps: u32,
     ) -> Self {
+        let quality_mode = Self::actual_quality_mode(codec, ChromaFormat::Yuv420, requested_mode);
+        let degradation_reason = (quality_mode != requested_mode).then_some(
+            "native HEVC 4:4:4 const-QP-0 lossless is unavailable; using 4:2:0 with low-latency rate control",
+        );
         Self {
             codec,
             chroma: ChromaFormat::Yuv420,
             bit_depth: ColorBitDepth::Bit8Sdr,
+            requested_quality_mode: requested_mode,
             quality_mode,
+            degradation_reason,
             width,
             height,
             target_fps,
@@ -594,26 +620,52 @@ impl NvencSessionConfig {
         }
     }
 
+    /// Returns the actual rate-control tier representable by a codec/chroma pair.
+    ///
+    /// Only native HEVC 4:4:4 can retain a hardware-lossless request. Dual-NV12 is a lossy
+    /// 4:4:4 reconstruction path, while single-stream 4:2:0 uses the adaptive lossy tier.
+    pub fn actual_quality_mode(
+        codec: VideoCodec,
+        chroma: ChromaFormat,
+        requested_mode: EncodeQualityMode,
+    ) -> EncodeQualityMode {
+        if requested_mode != EncodeQualityMode::HardwareLossless {
+            return requested_mode;
+        }
+        match (codec, chroma) {
+            (VideoCodec::Hevc, ChromaFormat::Yuv444Native) => EncodeQualityMode::HardwareLossless,
+            (_, ChromaFormat::Yuv444Native | ChromaFormat::Yuv444DualNv12) => {
+                EncodeQualityMode::VisualLossless444
+            }
+            _ => EncodeQualityMode::AdaptiveWan,
+        }
+    }
+
     /// Converts a controller-supplied `VideoTrackConfig` into encoder settings.
     ///
-    /// Applies the same preset/tuning split as `negotiate`: `P1` with `Lossless` tuning and
-    /// `constQP = 0` for `HardwareLossless`, `P2` with `UltraLowLatency` otherwise, and
-    /// `P1`/`UltraLowLatency` for `AdaptiveWan`. The frame dimensions are used as supplied.
+    /// Applies the same preset/tuning split as `negotiate`: only an actual native HEVC 4:4:4
+    /// `HardwareLossless` profile gets `Lossless` tuning and `constQP = 0`. Lossy profiles use
+    /// `UltraLowLatency`; `AdaptiveWan` uses `P1`. The frame dimensions are used as supplied.
     pub fn from_track_config(track: &VideoTrackConfig) -> Self {
         // Mirror the preset/tuning/lossless choices made by `negotiate`.
-        let is_lossless = track.quality_mode == EncodeQualityMode::HardwareLossless;
+        let quality_mode = Self::actual_quality_mode(track.codec, track.chroma, track.quality_mode);
+        let is_lossless = quality_mode == EncodeQualityMode::HardwareLossless;
+        let degradation_reason = (quality_mode != track.quality_mode)
+            .then_some("reported codec/chroma cannot provide HEVC 4:4:4 const-QP-0 lossless");
         let is_444 = track.chroma == ChromaFormat::Yuv444Native;
         let is_dual = track.chroma == ChromaFormat::Yuv444DualNv12;
         Self {
             codec: track.codec,
             chroma: track.chroma,
             bit_depth: track.bit_depth,
-            quality_mode: track.quality_mode,
+            requested_quality_mode: track.quality_mode,
+            quality_mode,
+            degradation_reason,
             width: track.width,
             height: track.height,
             target_fps: track.target_fps,
             max_bitrate_kbps: track.max_bitrate_kbps,
-            preset: if is_lossless || track.quality_mode == EncodeQualityMode::AdaptiveWan {
+            preset: if is_lossless || quality_mode == EncodeQualityMode::AdaptiveWan {
                 NvEncPresetTier::P1
             } else {
                 NvEncPresetTier::P2

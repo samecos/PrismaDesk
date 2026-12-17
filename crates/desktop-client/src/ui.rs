@@ -28,6 +28,8 @@ use std::sync::mpsc as std_mpsc;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+mod quality;
+
 use parking_lot::Mutex;
 use prismadesk_client_core::{SessionConnectionState, UiEvent};
 use prismadesk_net::DeviceIdentity;
@@ -3156,6 +3158,14 @@ impl DesktopApp {
             let topology = viewer.remote.session.topology();
             let tier_badge = format_route_tier_badge(stats.active_tier);
             let snapshots = viewer.remote.tracks.track_snapshots();
+            let track_configs: Vec<_> = viewer
+                .remote
+                .session
+                .active_track_ids()
+                .into_iter()
+                .filter_map(|track_id| viewer.remote.session.track_config(track_id))
+                .collect();
+            let quality_summary = quality::format_track_quality_summary(&track_configs);
             let first_dec = snapshots
                 .first()
                 .map(|(_, _, slot)| slot.decoder_info())
@@ -3184,13 +3194,11 @@ impl DesktopApp {
                     String::new()
                 };
                 ui.label(format!(
-                    "{} 轨同解 · {:.0} fps · {:.1} Mbps · RTT {:.0}ms · {:?}/{:?}{dec_str}",
+                    "{} 轨同解 · {:.0} fps · {:.1} Mbps · RTT {:.0}ms · {quality_summary}{dec_str}",
                     snapshots.len().max(1),
                     stats.fps,
                     stats.bitrate_mbps,
                     stats.rtt_ms,
-                    stats.active_codec,
-                    stats.active_chroma,
                 ));
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

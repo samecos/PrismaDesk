@@ -516,11 +516,25 @@ impl HostBackend for WinBackend {
                     display.width as i32,
                     display.height as i32,
                 )?;
+                let quality_mode = NvencSessionConfig::actual_quality_mode(
+                    VideoCodec::H264,
+                    ChromaFormat::Yuv420,
+                    quality,
+                );
+                if quality_mode != quality {
+                    warn!(
+                        display_id,
+                        requested_quality = ?quality,
+                        actual_quality = ?quality_mode,
+                        reason = "GDI H.264 4:2:0 cannot provide HEVC 4:4:4 const-QP-0 lossless",
+                        "video quality request degraded"
+                    );
+                }
                 let profile = TrackProfile {
                     codec: VideoCodec::H264,
                     chroma: ChromaFormat::Yuv420,
                     bit_depth: ColorBitDepth::Bit8Sdr,
-                    quality_mode: quality,
+                    quality_mode,
                     width: display.width,
                     height: display.height,
                     target_fps,
