@@ -1580,16 +1580,22 @@ impl HostSessionEngine {
         self.ensure_tracks()
     }
 
-    /// Advances the media epoch and swaps in an empty retransmit cache.
+    /// Advances the media epoch, swaps in an empty retransmit cache and resets reference chains.
     ///
     /// Queued frames, direct cursor/audio sends and cached shards from the previous view,
     /// track layout or codec are fenced off. A blocking FEC job only keeps the old cache handle,
-    /// so even reused track/frame IDs cannot expose its shards through a later NACK.
+    /// so even reused track/frame IDs cannot expose its shards through a later NACK. Every healthy
+    /// surviving track emits an independent keyframe before it can resume a predicted-frame chain.
     fn invalidate_media_state(&mut self) {
         self.media.epoch.fetch_add(1, Ordering::AcqRel);
         self.retransmit_cache = Arc::new(Mutex::new(OutboundShardRetransmitCache::new(
             self.config.retransmit_cache_size,
         )));
+        for track in self.tracks.values_mut() {
+            if !track.health.quarantined {
+                track.encoder.force_keyframe();
+            }
+        }
     }
 
     fn reject_application_capture(&mut self) -> Vec<SessionOutboundAction> {
@@ -2848,6 +2854,9 @@ impl HostSessionEngine {
         // Removing a track also revokes every previously queued frame and cached shard. Do this
         // under the caller's engine lock before its removal notification enters the control FIFO.
         if !newly_terminal_tracks.is_empty() {
+            // Frames encoded earlier in this tick belong to the fenced reference epoch. Retain only
+            // independently decodable keyframes; the fence forces every survivor's next frame too.
+            out.frames.retain(|frame| frame.frame.is_keyframe);
             self.invalidate_media_state();
         }
         // Isolated tracks are removed at the client on the reliable control FIFO so it does not
@@ -6333,10 +6342,19 @@ mod tests {
             let raw = engine
                 .capture_and_encode_video_only()
                 .expect("faulty track must not abort the tick");
-            assert!(
-                raw.frames.iter().any(|frame| frame.track_id == 2),
-                "tick {tick}: healthy track must keep emitting frames"
-            );
+            if tick == u64::from(MAX_MEDIA_FAILURES) {
+                assert!(
+                    raw.frames
+                        .iter()
+                        .all(|frame| frame.track_id != 2 || frame.frame.is_keyframe),
+                    "tick {tick}: isolation must not release a pre-fence predicted frame"
+                );
+            } else {
+                assert!(
+                    raw.frames.iter().any(|frame| frame.track_id == 2),
+                    "tick {tick}: healthy track must keep emitting frames"
+                );
+            }
             assert!(
                 raw.frames.iter().all(|frame| frame.track_id != 1),
                 "tick {tick}: timed-out track must not emit frames"
@@ -6448,7 +6466,10 @@ mod tests {
             .capture_and_encode_video_only()
             .expect("quarantine tick keeps healthy track running");
         assert!(raw.frames.iter().all(|frame| frame.track_id == 2));
-        assert!(raw.frames.iter().any(|frame| frame.track_id == 2));
+        assert!(
+            raw.frames.iter().all(|frame| frame.frame.is_keyframe),
+            "quarantine must not relabel the healthy track's predicted frame"
+        );
         let quarantined_attempts = capture_attempts_for(&capture_attempts, 0);
         assert_eq!(quarantined_attempts, start + u64::from(MAX_MEDIA_FAILURES));
 
@@ -6456,6 +6477,7 @@ mod tests {
             .capture_and_encode_video_only()
             .expect("healthy track continues after quarantine");
         assert!(!after.frames.is_empty());
+        assert!(after.frames.iter().all(|frame| frame.frame.is_keyframe));
         assert!(after.frames.iter().all(|frame| frame.track_id == 2));
         assert_eq!(engine.track_ids(), vec![1, 2]);
         assert_eq!(
@@ -7593,10 +7615,19 @@ mod tests {
             let raw = engine
                 .capture_and_encode_video_only()
                 .expect("healthy track keeps the tick alive");
-            assert!(
-                raw.frames.iter().any(|frame| frame.track_id == 2),
-                "tick {tick}: healthy track must keep emitting frames"
-            );
+            if tick == u64::from(MAX_MEDIA_FAILURES) {
+                assert!(
+                    raw.frames
+                        .iter()
+                        .all(|frame| frame.track_id != 2 || frame.frame.is_keyframe),
+                    "tick {tick}: isolation must not release a pre-fence predicted frame"
+                );
+            } else {
+                assert!(
+                    raw.frames.iter().any(|frame| frame.track_id == 2),
+                    "tick {tick}: healthy track must keep emitting frames"
+                );
+            }
         }
         let pending = engine.take_pending_track_configs();
         assert!(
@@ -8179,10 +8210,19 @@ mod tests {
             let raw = engine
                 .capture_and_encode_video_only()
                 .expect("healthy track keeps the tick alive");
-            assert!(
-                raw.frames.iter().any(|frame| frame.track_id == 2),
-                "tick {tick}: healthy track must keep emitting frames"
-            );
+            if tick == u64::from(MAX_MEDIA_FAILURES) {
+                assert!(
+                    raw.frames
+                        .iter()
+                        .all(|frame| frame.track_id != 2 || frame.frame.is_keyframe),
+                    "tick {tick}: isolation must not release a pre-fence predicted frame"
+                );
+            } else {
+                assert!(
+                    raw.frames.iter().any(|frame| frame.track_id == 2),
+                    "tick {tick}: healthy track must keep emitting frames"
+                );
+            }
         }
         assert!(matches!(
             engine.take_pending_track_configs().as_slice(),
@@ -8302,10 +8342,19 @@ mod tests {
             let raw = engine
                 .capture_and_encode_video_only()
                 .expect("healthy track keeps the tick alive");
-            assert!(
-                raw.frames.iter().any(|frame| frame.track_id == 2),
-                "tick {tick}: healthy track must keep emitting frames"
-            );
+            if tick == u64::from(MAX_MEDIA_FAILURES) {
+                assert!(
+                    raw.frames
+                        .iter()
+                        .all(|frame| frame.track_id != 2 || frame.frame.is_keyframe),
+                    "tick {tick}: isolation must not release a pre-fence predicted frame"
+                );
+            } else {
+                assert!(
+                    raw.frames.iter().any(|frame| frame.track_id == 2),
+                    "tick {tick}: healthy track must keep emitting frames"
+                );
+            }
         }
         assert!(matches!(
             engine.take_pending_track_configs().as_slice(),
@@ -9035,8 +9084,20 @@ mod tests {
         assert_eq!(epoch, media.current());
         assert_eq!(epoch, before_epoch + 1, "isolation must fence media once");
         assert!(!Arc::ptr_eq(&cache, &old_cache));
-        assert!(raw.frames.iter().any(|frame| frame.track_id == 2));
         assert!(raw.frames.iter().all(|frame| frame.track_id != 1));
+        assert!(
+            raw.frames.iter().all(|frame| frame.frame.is_keyframe),
+            "a pre-fence predicted frame must not enter the new epoch"
+        );
+        let recovery = engine
+            .capture_and_encode_video_only()
+            .expect("forced survivor recovery frame");
+        assert!(
+            recovery
+                .frames
+                .iter()
+                .any(|frame| { frame.track_id == 2 && frame.frame.is_keyframe })
+        );
         assert!(
             engine.take_pending_track_configs().is_empty(),
             "locked capture wrapper must drain notifications into the control FIFO"
@@ -9193,12 +9254,29 @@ mod tests {
         assert!(!close_session);
         assert_eq!(isolated_epoch, old_epoch + 1);
         assert!(!Arc::ptr_eq(&old_cache, &isolated_cache));
-        let fresh_shards = packetize_media_tick(&isolated)
-            .expect("packetize healthy survivor")
+        assert!(
+            isolated.frames.iter().all(|frame| frame.frame.is_keyframe),
+            "the isolation tick must not relabel a pre-fence predicted frame"
+        );
+        let recovery = engine
+            .capture_and_encode_video_only()
+            .expect("encode forced survivor recovery frame");
+        let recovery_frame = recovery
+            .frames
+            .iter()
+            .find(|frame| frame.track_id == 2)
+            .expect("surviving track recovery frame");
+        assert!(
+            recovery_frame.frame.is_keyframe,
+            "the first survivor frame after the fence must be independently decodable"
+        );
+        let fresh_shards = packetize_media_tick(&recovery)
+            .expect("packetize healthy survivor keyframe")
             .into_iter()
             .filter(|shard| shard.header.track_id == 2)
             .collect::<Vec<_>>();
         assert!(!fresh_shards.is_empty());
+        assert!(fresh_shards.iter().all(|shard| shard.header.is_keyframe()));
         isolated_cache.lock().record_all(fresh_shards.clone());
         media_tx
             .send(EgressItem::Shards(
@@ -9236,6 +9314,12 @@ mod tests {
                     }
                     InboundMediaEvent::VideoShard { shard_header, .. } => {
                         let track_id = shard_header.track_id;
+                        if track_id == 2 {
+                            assert!(
+                                shard_header.is_keyframe(),
+                                "the first post-fence survivor shard must be a keyframe"
+                            );
+                        }
                         if !client_tracks.contains(&track_id) {
                             client_tracks.insert(track_id);
                         }
@@ -9335,6 +9419,15 @@ mod tests {
         );
         let new_cache = engine.retransmit_cache();
         assert!(!Arc::ptr_eq(&old_cache, &new_cache));
+        let recovery = engine
+            .capture_and_encode_video_only()
+            .expect("post-switch recovery frame");
+        assert!(
+            recovery
+                .frames
+                .iter()
+                .any(|frame| { frame.track_id == 2 && frame.frame.is_keyframe })
+        );
         assert!(
             engine
                 .handle_control_message(nack())
@@ -9467,6 +9560,15 @@ mod tests {
                 .expect("late old cache nack")
                 .is_empty()
         );
+        let recovery = engine
+            .capture_and_encode_video_only()
+            .expect("late V2 recovery frame");
+        assert!(
+            recovery
+                .frames
+                .iter()
+                .any(|frame| { frame.track_id == track_id && frame.frame.is_keyframe })
+        );
     }
 
     #[test]
@@ -9558,6 +9660,15 @@ mod tests {
                 .handle_control_message(nack())
                 .expect("late old cache nack")
                 .is_empty()
+        );
+        let recovery = engine
+            .capture_and_encode_video_only()
+            .expect("explicit reconfigure recovery frame");
+        assert!(
+            recovery
+                .frames
+                .iter()
+                .any(|frame| { frame.track_id == track_id && frame.frame.is_keyframe })
         );
     }
 
