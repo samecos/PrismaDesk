@@ -132,10 +132,11 @@ impl GpuCapabilityProfile {
     /// Classifies host GPU encoding capabilities from the DXGI adapter name string.
     ///
     /// This is a name-based heuristic (model numbers and vendor keywords) for 4:4:4/lossless/HDR
-    /// guesses; those flags should be confirmed with `probe_nvenc_driver_caps` and
-    /// `apply_driver_caps` when a driver is available. The 4:2:0 codec bits
-    /// (`supports_hevc_420` and `supports_av1_420`) are never inferred from the adapter name:
-    /// they stay false until the driver probe confirms them.
+    /// guesses; production callers must replace these guesses with `probe_nvenc_driver_caps` and
+    /// `apply_driver_caps`. The probe always returns `Some`: when the driver probe cannot run it
+    /// returns all-false capabilities, which clears every name-inferred enhanced bit. The 4:2:0
+    /// codec bits (`supports_hevc_420` and `supports_av1_420`) are never inferred from the
+    /// adapter name: they stay false until the driver probe confirms them.
     pub fn detect_from_adapter_name(name: &str) -> Self {
         let lower = name.to_ascii_lowercase();
         if lower.contains("nvidia") || lower.contains("geforce") || lower.contains("rtx") {
@@ -251,7 +252,9 @@ impl GpuCapabilityProfile {
     /// Replaces the adapter-name capability flags with what the installed NVENC driver reports.
     ///
     /// Updates the HEVC 4:4:4/lossless, AV1 4:4:4, the confirmed HEVC/AV1 4:2:0 codec bits and
-    /// 10-bit HDR. Adapter names never establish 4:2:0 support.
+    /// 10-bit HDR. Adapter names never establish 4:2:0 support. Applying `NvencDriverCaps::default()`
+    /// (the probe's conservative result when the driver probe fails) clears every unconfirmed
+    /// enhanced capability inferred from the adapter name.
     pub fn apply_driver_caps(&mut self, caps: &NvencDriverCaps) {
         self.supports_hevc_444 = caps.hevc_444;
         self.supports_hevc_lossless = caps.hevc_lossless;
@@ -287,10 +290,21 @@ const NVENC_420_PROBE_HEIGHT: u32 = 256;
 const NVENC_420_PROBE_FPS: u32 = 30;
 /// Low bitrate advertised in `NV_ENC_INITIALIZE_PARAMS` for the throwaway probe session.
 const NVENC_420_PROBE_BITRATE_BPS: u32 = 4_000_000;
-/// Upper bound on entries returned by NVENC GUID / input-format enumeration queries.
+/// Upper bound on entries returned by NVENC GUID / input-format / preset enumeration queries.
 const NVENC_420_PROBE_MAX_ENTRIES: u32 = 64;
+/// Input buffer formats the production 4:2:0 paths register with NVENC, and therefore the
+/// formats the 4:2:0 capability probe must find in `nvEncGetInputFormats`.
+///
+/// Single-stream 4:2:0 (and native 4:4:4) sessions register the captured BGRA surface as
+/// `Argb`; Dual-NV12 substreams register the compute shader's `Nv12` textures. Both paths
+/// consume the same `hevc_420`/`av1_420` capability bits, so both formats are required before
+/// a codec's 4:2:0 capability can be confirmed. `NV_ENC_INITIALIZE_PARAMS::bufferFormat` is
+/// documented as "Used only when DX12 interface type is used", so it cannot stand in for this
+/// D3D11 input-format check.
+const NVENC_420_PROBE_REQUIRED_INPUT_FORMATS: [NvEncBufferFormat; 2] =
+    [NvEncBufferFormat::Argb, NvEncBufferFormat::Nv12];
 
-/// Why a codec failed the direct 4:2:0 capability probe; every variant maps to `false`.
+/// Why a codec failed the direct capability/4:2:0 probe; every variant maps to `false`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Nvenc420ProbeFailure {
     /// A required NVENC entry point is missing from the loaded function table.
@@ -299,15 +313,19 @@ enum Nvenc420ProbeFailure {
     CodecGuidQueryFailed(u32),
     /// The driver did not enumerate the target codec GUID.
     CodecGuidMissing,
+    /// `nvEncGetEncodePresetCount` or `nvEncGetEncodePresetGuids` returned a non-success status.
+    PresetGuidQueryFailed(u32),
+    /// The driver did not enumerate the preset GUID required for this probe.
+    PresetUnsupported(NvEncGuid),
     /// `nvEncGetInputFormatCount` or `nvEncGetInputFormats` returned a non-success status.
     InputFormatQueryFailed(u32),
-    /// The target codec does not accept the 8-bit NV12 input format.
-    Nv12Unsupported,
+    /// The target codec does not accept an input format the production path registers.
+    InputFormatUnsupported(NvEncBufferFormat),
     /// The throwaway initialization session could not be opened on the D3D11 device.
     SessionOpenFailed,
     /// `nvEncGetEncodePresetConfigEx` failed for the probe codec.
     PresetConfigFailed(u32),
-    /// `nvEncInitializeEncoder` failed for the Main-profile NV12 probe configuration.
+    /// `nvEncInitializeEncoder` failed for the Main-profile probe configuration.
     InitializeFailed(u32),
     /// The probe was called for a codec other than HEVC or AV1 4:2:0.
     UnsupportedCodec,
@@ -315,18 +333,24 @@ enum Nvenc420ProbeFailure {
 
 /// Pure decision logic for one codec's direct 4:2:0 probe.
 ///
-/// The injected closures provide the driver results: enumerated codec GUIDs, the input formats
-/// accepted by the target codec, and a real one-shot initialization with the Main profile GUID and
-/// NV12 input. Any failed step becomes `false` at the caller; no result is silently defaulted.
-fn confirm_420_codec_probe<FG, FF, FI>(
+/// The injected closures provide the session evidence in the order the NVENC programming guide
+/// requires: enumerate and match the codec GUID first, enumerate the codec's preset GUIDs and
+/// confirm the `P1` preset the probe initializes with, enumerate the input buffer formats and
+/// confirm every format the production 4:2:0 paths register (`Argb` for single-stream, `Nv12`
+/// for Dual-NV12 substreams), and only then run the one-shot Main-profile initialization. A
+/// failed or missing prerequisite stops the remaining steps, so a codec that was not enumerated
+/// receives neither a preset/input-format query nor an initialization call.
+fn confirm_420_codec_probe<FG, FP, FF, FI>(
     codec_guid: NvEncGuid,
     main_profile_guid: NvEncGuid,
     list_encode_guids: FG,
+    list_preset_guids: FP,
     list_input_formats: FF,
-    initialize_main_nv12: FI,
+    initialize_main_profile: FI,
 ) -> Result<(), Nvenc420ProbeFailure>
 where
     FG: FnOnce() -> Result<Vec<NvEncGuid>, Nvenc420ProbeFailure>,
+    FP: FnOnce(NvEncGuid) -> Result<Vec<NvEncGuid>, Nvenc420ProbeFailure>,
     FF: FnOnce(NvEncGuid) -> Result<Vec<u32>, Nvenc420ProbeFailure>,
     FI: FnOnce(NvEncGuid, NvEncGuid) -> Result<(), Nvenc420ProbeFailure>,
 {
@@ -334,11 +358,19 @@ where
     if !encode_guids.contains(&codec_guid) {
         return Err(Nvenc420ProbeFailure::CodecGuidMissing);
     }
-    let input_formats = list_input_formats(codec_guid)?;
-    if !input_formats.contains(&(NvEncBufferFormat::Nv12 as u32)) {
-        return Err(Nvenc420ProbeFailure::Nv12Unsupported);
+    let preset_guids = list_preset_guids(codec_guid)?;
+    if !preset_guids.contains(&NV_ENC_PRESET_P1_GUID) {
+        return Err(Nvenc420ProbeFailure::PresetUnsupported(
+            NV_ENC_PRESET_P1_GUID,
+        ));
     }
-    initialize_main_nv12(codec_guid, main_profile_guid)
+    let input_formats = list_input_formats(codec_guid)?;
+    for format in NVENC_420_PROBE_REQUIRED_INPUT_FORMATS {
+        if !input_formats.contains(&(format as u32)) {
+            return Err(Nvenc420ProbeFailure::InputFormatUnsupported(format));
+        }
+    }
+    initialize_main_profile(codec_guid, main_profile_guid)
 }
 
 /// Enumerates the codec GUIDs accepted by the driver session; failures are returned, not hidden.
@@ -419,8 +451,63 @@ fn query_nvenc_input_formats(
     Ok(formats)
 }
 
-/// Runs a real `nvEncInitializeEncoder` probe in a throwaway session with the target codec GUID,
-/// Main profile GUID, NV12 input and minimal legal dimensions, then destroys the session.
+/// Enumerates the preset GUIDs the driver supports for `codec_guid`; failures are returned.
+fn query_nvenc_preset_guids(
+    lib: &NvencDynamicLibrary,
+    handle: *mut c_void,
+    codec_guid: NvEncGuid,
+) -> Result<Vec<NvEncGuid>, Nvenc420ProbeFailure> {
+    let count_fn =
+        lib.fns
+            .nv_enc_get_encode_preset_count
+            .ok_or(Nvenc420ProbeFailure::MissingApi(
+                "nvEncGetEncodePresetCount",
+            ))?;
+    let list_fn =
+        lib.fns
+            .nv_enc_get_encode_preset_guids
+            .ok_or(Nvenc420ProbeFailure::MissingApi(
+                "nvEncGetEncodePresetGuids",
+            ))?;
+    let mut count = 0u32;
+    // SAFETY: `handle` is a live NVENC session and `count` is a valid out pointer.
+    let status = unsafe { count_fn(handle, codec_guid, &mut count) };
+    if status != NvEncStatus::Success as u32 {
+        return Err(Nvenc420ProbeFailure::PresetGuidQueryFailed(status));
+    }
+    let capacity = count.min(NVENC_420_PROBE_MAX_ENTRIES);
+    if capacity == 0 {
+        return Ok(Vec::new());
+    }
+    let mut guids = vec![NvEncGuid::default(); capacity as usize];
+    let mut written = 0u32;
+    // SAFETY: `guids` provides `capacity` entries, `written` is a valid out pointer, and
+    // `codec_guid` is the codec whose supported preset GUIDs are enumerated.
+    let status = unsafe {
+        list_fn(
+            handle,
+            codec_guid,
+            guids.as_mut_ptr(),
+            capacity,
+            &mut written,
+        )
+    };
+    if status != NvEncStatus::Success as u32 {
+        return Err(Nvenc420ProbeFailure::PresetGuidQueryFailed(status));
+    }
+    guids.truncate(written.min(capacity) as usize);
+    Ok(guids)
+}
+
+/// Runs a real `nvEncInitializeEncoder` probe in a throwaway session for a codec whose GUID,
+/// `P1` preset and required input formats were already confirmed on the shared query session,
+/// then destroys the throwaway session.
+///
+/// The throwaway session initializes at minimal legal dimensions on the D3D11 device.
+/// `NV_ENC_INITIALIZE_PARAMS::bufferFormat` is documented as "Used only when DX12 interface type
+/// is used"; on D3D11 it neither registers nor validates the input texture, so it only carries
+/// the single-stream production input format (`Argb`) and is not an input-registration test.
+/// Confirming the first real D3D11 registration and encode is left to the production frame path.
 fn initialize_nvenc_420_probe(
     lib: &NvencDynamicLibrary,
     api: NvencApiVersion,
@@ -448,6 +535,8 @@ fn initialize_nvenc_420_probe(
     let result = (|| {
         let tuning_info = NvEncTuningInfo::UltraLowLatency as u32;
         let mut preset = NvEncPresetConfig::new(api);
+        // The preset GUIDs were enumerated for this codec before P1 was confirmed; only a codec
+        // that enumerated P1 reaches this throwaway preset-config query.
         // SAFETY: Calls an NVENC entry point with the live probe handle and valid stack pointers.
         let status = unsafe {
             preset_fn(
@@ -504,7 +593,10 @@ fn initialize_nvenc_420_probe(
         init.max_encode_width = NVENC_420_PROBE_WIDTH;
         init.max_encode_height = NVENC_420_PROBE_HEIGHT;
         init.tuning_info = tuning_info;
-        init.buffer_format = NvEncBufferFormat::Nv12 as u32;
+        // Ignored for D3D11 (SDK: "Used only when DX12 interface type is used"); matches the
+        // single-stream production initialization format. Input-format support is established
+        // separately from the nvEncGetInputFormats evidence.
+        init.buffer_format = NvEncBufferFormat::Argb as u32;
         // SAFETY: Calls an NVENC entry point with the live probe handle and a valid stack config.
         let status = unsafe { initialize_fn(handle, &mut init) };
         if status != NvEncStatus::Success as u32 {
@@ -513,127 +605,375 @@ fn initialize_nvenc_420_probe(
         Ok(())
     })();
     // SAFETY: `handle` is the live probe session created above; it is destroyed on every path.
+    // The destroy status is intentionally ignored. If a driver refuses to destroy, a residual
+    // session can remain and the "one probe session at a time" assumption does not hold.
     unsafe { destroy_fn(handle) };
     result
 }
 
-/// Opens a throwaway NVENC session on `d3d11_device_ptr` (`ID3D11Device*`), queries
-/// `nvEncGetEncodeCaps` for 4:4:4/lossless/10-bit, and directly probes HEVC/AV1 4:2:0 support.
-///
-/// Each 4:2:0 bit requires the driver to enumerate the codec GUID, accept NV12 input, and
-/// initialize a throwaway Main-profile session at a minimal legal size. Any failed query or
-/// initialization reports `false` and is logged explicitly. Tries NVENC API 13.1 and then 13.0
-/// and destroys every probe handle before returning. Returns `None` when the device pointer is
-/// null, the NVENC library cannot be loaded or no session can be opened.
-pub fn probe_nvenc_driver_caps(d3d11_device_ptr: *mut c_void) -> Option<NvencDriverCaps> {
-    if d3d11_device_ptr.is_null() {
-        return None;
+/// Shared-session evidence collected for one NVENC codec in SDK query order.
+#[derive(Debug, Clone)]
+struct NvencCodecEvidence {
+    /// Preset GUIDs enumerated for the codec.
+    preset_guids: Result<Vec<NvEncGuid>, Nvenc420ProbeFailure>,
+    /// Input buffer formats enumerated for the codec.
+    input_formats: Result<Vec<u32>, Nvenc420ProbeFailure>,
+    /// `NV_ENC_CAPS_SUPPORT_YUV444_ENCODE` (false when not queried or the query failed).
+    supports_yuv444: bool,
+    /// `NV_ENC_CAPS_SUPPORT_LOSSLESS_ENCODE` (false when not queried or the query failed).
+    supports_lossless: bool,
+    /// `NV_ENC_CAPS_SUPPORT_10BIT_ENCODE` (false when not queried or the query failed).
+    supports_10bit: bool,
+}
+
+impl NvencCodecEvidence {
+    /// Evidence for a codec the driver did not enumerate: every capability stays unconfirmed.
+    fn not_enumerated() -> Self {
+        Self {
+            preset_guids: Err(Nvenc420ProbeFailure::CodecGuidMissing),
+            input_formats: Err(Nvenc420ProbeFailure::CodecGuidMissing),
+            supports_yuv444: false,
+            supports_lossless: false,
+            supports_10bit: false,
+        }
     }
-    for api in [NvencApiVersion::SDK_13_1, NvencApiVersion::SDK_13_0] {
-        let Ok(lib) = NvencDynamicLibrary::try_load(api) else {
-            continue;
-        };
-        let Some(destroy) = lib.fns.nv_enc_destroy_encoder else {
-            debug!(
-                api = %format!("{}.{}", api.major, api.minor),
-                "NVENC capability probe skipped: nvEncDestroyEncoder is unavailable"
+
+    /// True when preset enumeration succeeded and lists `preset`.
+    fn supports_preset(&self, preset: NvEncGuid) -> bool {
+        matches!(&self.preset_guids, Ok(guids) if guids.contains(&preset))
+    }
+
+    /// True when input-format enumeration succeeded and lists `format`.
+    fn supports_input_format(&self, format: NvEncBufferFormat) -> bool {
+        matches!(&self.input_formats, Ok(formats) if formats.contains(&(format as u32)))
+    }
+}
+
+/// Evidence gathered by the shared probe session for the codecs PrismaDesk probes.
+struct NvencProbeEvidence {
+    /// Codec GUIDs the driver enumerated (recorded once, before any per-codec query).
+    encode_guids: Vec<NvEncGuid>,
+    /// HEVC evidence; all-false when the driver did not enumerate the HEVC GUID.
+    hevc: NvencCodecEvidence,
+    /// AV1 evidence; all-false when the driver did not enumerate the AV1 GUID.
+    av1: NvencCodecEvidence,
+}
+
+/// Runs the shared-session queries for one enumerated codec in NVENC programming guide order:
+/// preset GUID enumeration (3.3.1) and `P1` tier confirmation, input-format enumeration (3.5),
+/// then `nvEncGetEncodeCaps` queries (3.6). A failed or incomplete prerequisite stops the
+/// remaining queries and leaves every affected capability `false`.
+fn query_codec_evidence<FP, FF, FC>(
+    codec_guid: NvEncGuid,
+    mut list_preset_guids: FP,
+    mut list_input_formats: FF,
+    mut query_cap: FC,
+) -> NvencCodecEvidence
+where
+    FP: FnMut() -> Result<Vec<NvEncGuid>, Nvenc420ProbeFailure>,
+    FF: FnMut() -> Result<Vec<u32>, Nvenc420ProbeFailure>,
+    FC: FnMut(u32) -> Option<i32>,
+{
+    let mut evidence = NvencCodecEvidence::not_enumerated();
+    let preset_guids = match list_preset_guids() {
+        Ok(guids) => guids,
+        Err(failure) => {
+            warn!(
+                ?codec_guid,
+                ?failure,
+                "NVENC preset GUID enumeration failed; reporting this codec's capabilities unsupported"
+            );
+            evidence.preset_guids = Err(failure);
+            return evidence;
+        }
+    };
+    evidence.preset_guids = Ok(preset_guids);
+    if !evidence.supports_preset(NV_ENC_PRESET_P1_GUID) {
+        warn!(
+            ?codec_guid,
+            "NVENC driver did not enumerate the P1 preset for this codec; reporting its capabilities unsupported"
+        );
+        return evidence;
+    }
+    let input_formats = match list_input_formats() {
+        Ok(formats) => formats,
+        Err(failure) => {
+            warn!(
+                ?codec_guid,
+                ?failure,
+                "NVENC input-format enumeration failed; reporting this codec's capabilities unsupported"
+            );
+            evidence.input_formats = Err(failure);
+            return evidence;
+        }
+    };
+    evidence.input_formats = Ok(input_formats);
+    evidence.supports_yuv444 = query_cap(NV_ENC_CAPS_SUPPORT_YUV444_ENCODE).unwrap_or(0) != 0;
+    evidence.supports_lossless = query_cap(NV_ENC_CAPS_SUPPORT_LOSSLESS_ENCODE).unwrap_or(0) != 0;
+    evidence.supports_10bit = query_cap(NV_ENC_CAPS_SUPPORT_10BIT_ENCODE).unwrap_or(0) != 0;
+    evidence
+}
+
+/// Enumerates codec GUIDs once (SDK guide 3.2), then runs the per-codec queries only for the
+/// codecs the driver enumerated. A codec GUID the driver did not enumerate never reaches a
+/// preset, input-format or capability query. Returns `Err` only when the codec GUID list itself
+/// cannot be enumerated.
+fn collect_probe_evidence<FG, FP, FF, FC>(
+    mut list_encode_guids: FG,
+    mut list_preset_guids: FP,
+    mut list_input_formats: FF,
+    mut query_cap: FC,
+) -> Result<NvencProbeEvidence, Nvenc420ProbeFailure>
+where
+    FG: FnMut() -> Result<Vec<NvEncGuid>, Nvenc420ProbeFailure>,
+    FP: FnMut(NvEncGuid) -> Result<Vec<NvEncGuid>, Nvenc420ProbeFailure>,
+    FF: FnMut(NvEncGuid) -> Result<Vec<u32>, Nvenc420ProbeFailure>,
+    FC: FnMut(NvEncGuid, u32) -> Option<i32>,
+{
+    let encode_guids = list_encode_guids()?;
+    let mut evidence = NvencProbeEvidence {
+        encode_guids: encode_guids.clone(),
+        hevc: NvencCodecEvidence::not_enumerated(),
+        av1: NvencCodecEvidence::not_enumerated(),
+    };
+    for (codec_guid, slot) in [
+        (NV_ENC_CODEC_HEVC_GUID, &mut evidence.hevc),
+        (NV_ENC_CODEC_AV1_GUID, &mut evidence.av1),
+    ] {
+        if !encode_guids.contains(&codec_guid) {
+            info!(
+                ?codec_guid,
+                "NVENC driver did not enumerate this codec; reporting its capabilities unsupported"
             );
             continue;
-        };
-        let Ok(handle) = NvencHardwareEncoder::open_session(&lib, api, d3d11_device_ptr) else {
-            continue;
-        };
-        let cap = |codec: NvEncGuid, what: u32| match NvencHardwareEncoder::query_cap(
-            &lib, api, handle, codec, what,
-        ) {
-            Some(value) => value != 0,
-            None => {
-                warn!(
-                    codec = ?codec,
-                    cap = what,
-                    "NVENC capability query failed; reporting capability unsupported"
-                );
-                false
+        }
+        *slot = query_codec_evidence(
+            codec_guid,
+            || list_preset_guids(codec_guid),
+            || list_input_formats(codec_guid),
+            |cap| query_cap(codec_guid, cap),
+        );
+    }
+    Ok(evidence)
+}
+
+/// Produces `true` only when a throwaway Main-profile initialization succeeds for a 4:2:0 codec,
+/// after re-checking the enumerated codec GUID, `P1` preset and required production input formats.
+fn probe_420_codec(
+    codec: VideoCodec,
+    codec_guid: NvEncGuid,
+    main_profile_guid: NvEncGuid,
+    encode_guids: &[NvEncGuid],
+    evidence: &NvencCodecEvidence,
+    initialize: impl FnOnce(NvEncGuid, NvEncGuid) -> Result<(), Nvenc420ProbeFailure>,
+) -> bool {
+    let result = confirm_420_codec_probe(
+        codec_guid,
+        main_profile_guid,
+        || Ok(encode_guids.to_vec()),
+        |_guid| evidence.preset_guids.clone(),
+        |_guid| evidence.input_formats.clone(),
+        initialize,
+    );
+    match result {
+        Ok(()) => true,
+        Err(failure) => {
+            warn!(
+                ?codec,
+                ?failure,
+                "NVENC 4:2:0 capability probe failed; reporting codec unsupported"
+            );
+            false
+        }
+    }
+}
+
+/// Derives the final capability flags from shared-session evidence and the per-codec 4:2:0
+/// throwaway initialization results. Native 4:4:4, lossless and 10-bit bits require the preset
+/// tiers and the `Argb` input format their single-stream sessions register; the 4:2:0 bits come
+/// from `probe_420`, which additionally requires the `Nv12` Dual-NV12 input format and a
+/// successful Main-profile initialization.
+fn driver_caps_from_evidence(
+    evidence: &NvencProbeEvidence,
+    mut probe_420: impl FnMut(VideoCodec, NvEncGuid, NvEncGuid, &NvencCodecEvidence) -> bool,
+) -> NvencDriverCaps {
+    let hevc = &evidence.hevc;
+    let av1 = &evidence.av1;
+    let hevc_p1 = hevc.supports_preset(NV_ENC_PRESET_P1_GUID);
+    let av1_p1 = av1.supports_preset(NV_ENC_PRESET_P1_GUID);
+    let hevc_native_input = hevc.supports_input_format(NvEncBufferFormat::Argb);
+    let av1_native_input = av1.supports_input_format(NvEncBufferFormat::Argb);
+    NvencDriverCaps {
+        // Native 4:4:4 profiles request both P1 (hardware lossless) and P2 (visual lossless);
+        // single-stream sessions register the capture surface as Argb.
+        hevc_444: hevc_p1
+            && hevc.supports_preset(NV_ENC_PRESET_P2_GUID)
+            && hevc_native_input
+            && hevc.supports_yuv444,
+        hevc_lossless: hevc_p1 && hevc_native_input && hevc.supports_lossless,
+        hevc_10bit: hevc_p1 && hevc_native_input && hevc.supports_10bit,
+        av1_444: av1_p1
+            && av1.supports_preset(NV_ENC_PRESET_P2_GUID)
+            && av1_native_input
+            && av1.supports_yuv444,
+        hevc_420: probe_420(
+            VideoCodec::Hevc,
+            NV_ENC_CODEC_HEVC_GUID,
+            NV_ENC_HEVC_PROFILE_MAIN_GUID,
+            hevc,
+        ),
+        av1_420: probe_420(
+            VideoCodec::Av1,
+            NV_ENC_CODEC_AV1_GUID,
+            NV_ENC_AV1_PROFILE_MAIN_GUID,
+            av1,
+        ),
+    }
+}
+
+/// Attempts the full NVENC capability probe, trying API 13.1 and then 13.0. Returns `Err` with
+/// every recorded reason when no API version could enumerate the codec GUIDs on an opened session.
+fn probe_nvenc_driver_caps_inner(d3d11_device_ptr: *mut c_void) -> Result<NvencDriverCaps, String> {
+    if d3d11_device_ptr.is_null() {
+        return Err("no D3D11 device pointer was provided".into());
+    }
+    let mut failures: Vec<String> = Vec::new();
+    for api in [NvencApiVersion::SDK_13_1, NvencApiVersion::SDK_13_0] {
+        let api_name = format!("{}.{}", api.major, api.minor);
+        let lib = match NvencDynamicLibrary::try_load(api) {
+            Ok(lib) => lib,
+            Err(err) => {
+                failures.push(format!("NVENC API {api_name} library load failed: {err}"));
+                continue;
             }
         };
-        let hevc_444 = cap(NV_ENC_CODEC_HEVC_GUID, NV_ENC_CAPS_SUPPORT_YUV444_ENCODE);
-        let hevc_lossless = cap(NV_ENC_CODEC_HEVC_GUID, NV_ENC_CAPS_SUPPORT_LOSSLESS_ENCODE);
-        let hevc_10bit = cap(NV_ENC_CODEC_HEVC_GUID, NV_ENC_CAPS_SUPPORT_10BIT_ENCODE);
-        let av1_444 = cap(NV_ENC_CODEC_AV1_GUID, NV_ENC_CAPS_SUPPORT_YUV444_ENCODE);
-        let encode_guids = query_nvenc_encode_guids(&lib, handle);
+        let Some(destroy) = lib.fns.nv_enc_destroy_encoder else {
+            failures.push(format!(
+                "NVENC API {api_name}: nvEncDestroyEncoder is unavailable"
+            ));
+            continue;
+        };
+        let handle = match NvencHardwareEncoder::open_session(&lib, api, d3d11_device_ptr) {
+            Ok(handle) => handle,
+            Err(err) => {
+                failures.push(format!(
+                    "NVENC API {api_name}: nvEncOpenEncodeSessionEx failed: {err}"
+                ));
+                continue;
+            }
+        };
+
+        // SDK order on the shared query session: enumerate codec GUIDs once (3.2), then presets
+        // (3.3.1), input formats (3.5) and capabilities (3.6) only for the enumerated codecs.
+        let evidence = match collect_probe_evidence(
+            || query_nvenc_encode_guids(&lib, handle),
+            |codec_guid| query_nvenc_preset_guids(&lib, handle, codec_guid),
+            |codec_guid| query_nvenc_input_formats(&lib, handle, codec_guid),
+            |codec_guid, cap| match NvencHardwareEncoder::query_cap(
+                &lib, api, handle, codec_guid, cap,
+            ) {
+                Some(value) => Some(value),
+                None => {
+                    warn!(
+                        ?codec_guid,
+                        cap, "NVENC capability query failed; reporting that capability unsupported"
+                    );
+                    None
+                }
+            },
+        ) {
+            Ok(evidence) => evidence,
+            Err(failure) => {
+                // SAFETY: `handle` is the live query session opened above and not yet destroyed.
+                // The destroy status is intentionally ignored; see the note at the shared-session
+                // destroy below.
+                unsafe { destroy(handle) };
+                failures.push(format!(
+                    "NVENC API {api_name}: codec GUID enumeration failed: {failure:?}"
+                ));
+                continue;
+            }
+        };
         // Finish every query on the shared session before any throwaway initialization session is
         // opened. Destroying the shared handle first keeps the probe's peak concurrent NVENC
         // session count at one, avoiding false negatives near the driver's per-process session
-        // limit. Input formats are fetched only for GUIDs the driver enumerated and cached so the
-        // per-codec decision order (GUID -> NV12 -> initialize) and failure reporting stay
-        // unchanged.
-        let input_formats_for = |codec_guid: NvEncGuid| match &encode_guids {
-            Ok(guids) if guids.contains(&codec_guid) => {
-                query_nvenc_input_formats(&lib, handle, codec_guid)
-            }
-            Ok(_) => Err(Nvenc420ProbeFailure::CodecGuidMissing),
-            Err(failure) => Err(*failure),
-        };
-        let hevc_input_formats = input_formats_for(NV_ENC_CODEC_HEVC_GUID);
-        let av1_input_formats = input_formats_for(NV_ENC_CODEC_AV1_GUID);
+        // limit.
         // SAFETY: `handle` is the live shared query session opened above; the codec probes below
         // open their own throwaway sessions only after this handle is destroyed.
+        // The destroy status is intentionally ignored: if the driver fails to destroy the shared
+        // handle, a residual session can make the peak-concurrency claim above untrue.
         unsafe { destroy(handle) };
 
-        let probe_420 = |codec: VideoCodec,
-                         codec_guid: NvEncGuid,
-                         main_profile_guid: NvEncGuid,
-                         input_formats: Result<Vec<u32>, Nvenc420ProbeFailure>|
-         -> bool {
-            let result = confirm_420_codec_probe(
-                codec_guid,
-                main_profile_guid,
-                || encode_guids.clone(),
-                |_guid| input_formats,
-                |guid, profile_guid| {
-                    initialize_nvenc_420_probe(
-                        &lib,
-                        api,
-                        d3d11_device_ptr,
-                        codec,
-                        guid,
-                        profile_guid,
-                    )
-                },
-            );
-            match result {
-                Ok(()) => true,
-                Err(failure) => {
-                    warn!(
-                        ?codec,
-                        ?failure,
-                        "NVENC 4:2:0 capability probe failed; reporting codec unsupported"
-                    );
-                    false
-                }
-            }
-        };
-        let caps = NvencDriverCaps {
-            hevc_444,
-            hevc_lossless,
-            hevc_10bit,
-            av1_444,
-            hevc_420: probe_420(
-                VideoCodec::Hevc,
-                NV_ENC_CODEC_HEVC_GUID,
-                NV_ENC_HEVC_PROFILE_MAIN_GUID,
-                hevc_input_formats,
-            ),
-            av1_420: probe_420(
-                VideoCodec::Av1,
-                NV_ENC_CODEC_AV1_GUID,
-                NV_ENC_AV1_PROFILE_MAIN_GUID,
-                av1_input_formats,
-            ),
-        };
-        return Some(caps);
+        let caps = driver_caps_from_evidence(
+            &evidence,
+            |codec, codec_guid, main_profile_guid, codec_evidence| {
+                probe_420_codec(
+                    codec,
+                    codec_guid,
+                    main_profile_guid,
+                    &evidence.encode_guids,
+                    codec_evidence,
+                    |guid, profile_guid| {
+                        initialize_nvenc_420_probe(
+                            &lib,
+                            api,
+                            d3d11_device_ptr,
+                            codec,
+                            guid,
+                            profile_guid,
+                        )
+                    },
+                )
+            },
+        );
+        return Ok(caps);
     }
-    None
+    Err(format!(
+        "no NVENC API version could complete the capability queries ({})",
+        failures.join("; ")
+    ))
+}
+
+/// Opens a throwaway NVENC session on `d3d11_device_ptr` (`ID3D11Device*`) and returns the
+/// driver-confirmed encoding capabilities consumed by `GpuCapabilityProfile::apply_driver_caps`.
+///
+/// The probe always returns `Some`. Queries follow the NVENC programming guide order: codec GUID
+/// enumeration and validation, preset GUID enumeration and tier confirmation (`P1`, plus `P2`
+/// for native 4:4:4), input-format enumeration, `nvEncGetEncodeCaps` queries, and finally a
+/// one-shot Main-profile initialization per 4:2:0 codec in a separate throwaway session. A
+/// capability is `true` only when every step it depends on succeeded:
+/// - `hevc_444` / `av1_444`: codec GUID enumerated, `P1` and `P2` presets enumerated, `Argb`
+///   input format accepted, `NV_ENC_CAPS_SUPPORT_YUV444_ENCODE` non-zero.
+/// - `hevc_lossless` / `hevc_10bit`: HEVC GUID enumerated, `P1` preset enumerated, `Argb` input
+///   format accepted, the matching capability non-zero.
+/// - `hevc_420` / `av1_420`: codec GUID enumerated, `P1` preset enumerated, both input formats
+///   the production 4:2:0 paths register (`Argb` for single-stream, `Nv12` for Dual-NV12
+///   substreams) enumerated, and the throwaway Main-profile initialization succeeds.
+///
+/// When the device pointer is null, neither NVENC API 13.1 nor 13.0 can be loaded, no session can
+/// be opened, or codec GUID enumeration fails, every failure is logged explicitly and the probe
+/// returns `Some(NvencDriverCaps::default())` (every capability `false`). Callers therefore
+/// overwrite adapter-name heuristics with a conservative profile instead of keeping inferred
+/// 4:4:4/lossless/10-bit capabilities. Tries NVENC API 13.1 and then 13.0 and destroys every
+/// probe handle before returning; the destroy status is ignored, so a driver that refuses to
+/// destroy can leave a residual session behind.
+///
+/// Limits: the probe validates codec/preset/input-format support and throwaway Main-profile
+/// initialization only. It does not register a D3D11 input texture or encode a frame, so it must
+/// not be treated as a full end-to-end validation of the production single-stream or Dual-NV12
+/// encode path; the first real encode and the session's post-creation checks remain the final
+/// gate.
+pub fn probe_nvenc_driver_caps(d3d11_device_ptr: *mut c_void) -> Option<NvencDriverCaps> {
+    match probe_nvenc_driver_caps_inner(d3d11_device_ptr) {
+        Ok(caps) => Some(caps),
+        Err(reason) => {
+            warn!(
+                reason = %reason,
+                "NVENC capability probe failed; reporting every unconfirmed hardware capability as unsupported"
+            );
+            Some(NvencDriverCaps::default())
+        }
+    }
 }
 
 /// Client hardware decoder capabilities advertised via `VideoFeedback::ClientCodecCapabilities`.
