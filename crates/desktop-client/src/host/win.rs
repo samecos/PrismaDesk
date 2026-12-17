@@ -881,7 +881,13 @@ impl HostBackend for WinBackend {
                     display.is_seamless_sandbox = true;
                 }
             }
-            virtual_display.revalidate_pending_display_mapping(&actual);
+            virtual_display.revalidate_pending_display_mapping_with_capture(
+                &actual,
+                |display_id| {
+                    dxgi.reconfigure_target(CaptureTarget::DesktopDisplay { display_id })
+                        .map_err(|err| err.to_string())
+                },
+            );
             virtual_display.commit_display_topology(actual.clone());
             topo = actual;
         }

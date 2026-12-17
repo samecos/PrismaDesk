@@ -390,6 +390,20 @@ impl VirtualDisplayController {
     /// whose output disappeared become `Failed`; entries without an applied descriptor are left
     /// untouched.
     pub fn revalidate_pending_display_mapping(&mut self, actual: &DisplayTopology) {
+        self.revalidate_pending_display_mapping_with_capture(actual, |_| Ok(()));
+    }
+
+    /// Revalidates the pending report and requires each applied output to pass a real capture bind.
+    ///
+    /// The callback must acquire the same capture resource used by video tracks. A failed bind
+    /// fails only that entry and clears its applied descriptor so it cannot become an active track.
+    pub fn revalidate_pending_display_mapping_with_capture<F>(
+        &mut self,
+        actual: &DisplayTopology,
+        mut ensure_capturable: F,
+    ) where
+        F: FnMut(u32) -> Result<(), String>,
+    {
         let Some(report) = self.pending_display_mapping_report.as_mut() else {
             return;
         };
@@ -410,6 +424,15 @@ impl VirtualDisplayController {
                 );
                 continue;
             };
+            if let Err(err) = ensure_capturable(current.display_id) {
+                entry.status = DisplayMappingStatus::Failed;
+                entry.applied = None;
+                entry.detail = format!(
+                    "{}; host output {} was enumerated but capture binding failed: {err}",
+                    entry.detail, current.display_id
+                );
+                continue;
+            }
             let requested = &entry.requested;
             let exact = requested.width == current.width
                 && requested.height == current.height
@@ -2067,6 +2090,69 @@ mod tests {
         assert!(report.entries[1].applied.is_none());
         controller.commit_display_topology(actual);
         assert!(controller.idd_os_identity(100).is_none());
+    }
+
+    #[test]
+    fn capture_binding_failure_fails_only_the_uncapturable_mapping_entry() {
+        let initial = topology(vec![
+            physical_display(0),
+            preexisting_virtual_display(100, false),
+        ]);
+        let mut controller = VirtualDisplayController::new(initial).with_dry_run(true);
+        let requested = vec![
+            prismadesk_proto::ClientMonitorSpec {
+                display_index: 0,
+                desktop_x: 0,
+                desktop_y: 0,
+                width: 1920,
+                height: 1080,
+                refresh_hz: 60,
+                dpi_scale_percent: 100,
+                is_primary: true,
+            },
+            prismadesk_proto::ClientMonitorSpec {
+                display_index: 1,
+                desktop_x: 1920,
+                desktop_y: 0,
+                width: 1920,
+                height: 1080,
+                refresh_hz: 60,
+                dpi_scale_percent: 100,
+                is_primary: false,
+            },
+        ];
+        controller
+            .apply_command(VirtualDisplayCommand::ReconcileClientDisplays {
+                request_id: 80,
+                displays: requested,
+                restore_on_disconnect: true,
+            })
+            .unwrap();
+        let actual = controller.topology().clone();
+        let mut checked = Vec::new();
+        controller.revalidate_pending_display_mapping_with_capture(&actual, |display_id| {
+            checked.push(display_id);
+            if display_id == 100 {
+                Err("simulated DuplicateOutput failure".to_string())
+            } else {
+                Ok(())
+            }
+        });
+        let report = controller.take_display_mapping_report().unwrap();
+
+        assert_eq!(checked, vec![0, 100]);
+        assert_eq!(report.entries[0].status, DisplayMappingStatus::Exact);
+        assert_eq!(
+            report.entries[0].applied.as_ref().map(|d| d.display_id),
+            Some(0)
+        );
+        assert_eq!(report.entries[1].status, DisplayMappingStatus::Failed);
+        assert!(report.entries[1].applied.is_none());
+        assert!(
+            report.entries[1]
+                .detail
+                .contains("simulated DuplicateOutput failure")
+        );
     }
 
     #[test]

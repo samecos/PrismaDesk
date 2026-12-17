@@ -1651,8 +1651,13 @@ impl HostSessionEngine {
                     }
                     // Replace provisional descriptors in the pending report with the actual OS
                     // generation before committing it for input and tracks.
+                    let capture = &mut self.capture;
                     self.virtual_display
-                        .revalidate_pending_display_mapping(&actual);
+                        .revalidate_pending_display_mapping_with_capture(&actual, |display_id| {
+                            capture
+                                .reconfigure_target(CaptureTarget::DesktopDisplay { display_id })
+                                .map_err(|err| err.to_string())
+                        });
                     self.virtual_display.commit_display_topology(actual.clone());
                     updated = actual;
                 }
