@@ -1367,6 +1367,17 @@ impl NvEncLockInputBuffer {
 /// Signature of `nvEncOpenEncodeSession`.
 pub type PfnNvEncOpenEncodeSession =
     unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> u32;
+/// Signature of `nvEncGetEncodeGUIDCount`.
+pub type PfnNvEncGetEncodeGuidCount = unsafe extern "system" fn(*mut c_void, *mut u32) -> u32;
+/// Signature of `nvEncGetEncodeGUIDs`.
+pub type PfnNvEncGetEncodeGuids =
+    unsafe extern "system" fn(*mut c_void, *mut NvEncGuid, u32, *mut u32) -> u32;
+/// Signature of `nvEncGetInputFormatCount`.
+pub type PfnNvEncGetInputFormatCount =
+    unsafe extern "system" fn(*mut c_void, NvEncGuid, *mut u32) -> u32;
+/// Signature of `nvEncGetInputFormats`.
+pub type PfnNvEncGetInputFormats =
+    unsafe extern "system" fn(*mut c_void, NvEncGuid, *mut u32, u32, *mut u32) -> u32;
 /// Signature of `nvEncCreateInputBuffer`.
 pub type PfnNvEncCreateInputBuffer =
     unsafe extern "system" fn(*mut c_void, *mut NvEncCreateInputBuffer) -> u32;
@@ -1428,18 +1439,18 @@ pub struct NvEncodeApiFunctionList {
     pub reserved: u32,
     /// `nvEncopenEncodeSession` entry point; `None` when the driver does not export it.
     pub nv_enc_open_encode_session: Option<PfnNvEncOpenEncodeSession>,
-    /// Unused table slot for `nvEncgetEncodeGuidCount`; kept for layout.
-    pub nv_enc_get_encode_guid_count: *mut c_void,
-    /// Unused table slot for `nvEncgetEncodeProfileGuidCount`; kept for layout.
+    /// `nvEncGetEncodeGUIDCount` entry point; `None` when the driver does not export it.
+    pub nv_enc_get_encode_guid_count: Option<PfnNvEncGetEncodeGuidCount>,
+    /// Unused table slot for `nvEncGetEncodeProfileGUIDCount`; kept for layout.
     pub nv_enc_get_encode_profile_guid_count: *mut c_void,
-    /// Unused table slot for `nvEncgetEncodeProfileGuids`; kept for layout.
+    /// Unused table slot for `nvEncGetEncodeProfileGUIDs`; kept for layout.
     pub nv_enc_get_encode_profile_guids: *mut c_void,
-    /// Unused table slot for `nvEncgetEncodeGuids`; kept for layout.
-    pub nv_enc_get_encode_guids: *mut c_void,
-    /// Unused table slot for `nvEncgetInputFormatCount`; kept for layout.
-    pub nv_enc_get_input_format_count: *mut c_void,
-    /// Unused table slot for `nvEncgetInputFormats`; kept for layout.
-    pub nv_enc_get_input_formats: *mut c_void,
+    /// `nvEncGetEncodeGUIDs` entry point; `None` when the driver does not export it.
+    pub nv_enc_get_encode_guids: Option<PfnNvEncGetEncodeGuids>,
+    /// `nvEncGetInputFormatCount` entry point; `None` when the driver does not export it.
+    pub nv_enc_get_input_format_count: Option<PfnNvEncGetInputFormatCount>,
+    /// `nvEncGetInputFormats` entry point; `None` when the driver does not export it.
+    pub nv_enc_get_input_formats: Option<PfnNvEncGetInputFormats>,
     /// `nvEncgetEncodeCaps` entry point; `None` when the driver does not export it.
     pub nv_enc_get_encode_caps: Option<PfnNvEncGetEncodeCaps>,
     /// Unused table slot for `nvEncgetEncodePresetCount`; kept for layout.
