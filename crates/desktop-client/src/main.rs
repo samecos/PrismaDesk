@@ -43,6 +43,8 @@ mod host;
 mod hotkey_grab;
 /// Local mouse and keyboard event capture for remote input.
 mod input;
+/// Stable session identifiers and focus-aware input targeting across cockpit and satellite windows.
+mod input_target;
 /// Native local-display enumeration used when reconciling the host topology.
 mod local_displays;
 /// Shared Media Foundation start-up, device manager and hardware transform lookup.
