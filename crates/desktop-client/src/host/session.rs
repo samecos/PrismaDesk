@@ -48,6 +48,9 @@ const AUTH_TIMEOUT: Duration = Duration::from_secs(25);
 /// Interval of the session loop's housekeeping tick: authentication timeout, backend-failure
 /// check and streaming-ownership check.
 const STREAM_CHECK_INTERVAL: Duration = Duration::from_millis(200);
+/// Upper bound on waiting for the egress task to drain queued control messages before the
+/// session aborts it after a rejection was queued.
+const EGRESS_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 /// Capacity in shards of the outbound retransmit cache used to answer selective NACKs.
 const RETRANSMIT_CACHE_ENTRIES: usize = 2048;
 /// Consecutive capture / encode failures before one track is quarantined.
@@ -454,6 +457,7 @@ struct MediaGate {
     epoch: AtomicU64,
     cache: Mutex<OutboundShardRetransmitCache>,
     terminal_tracks: Mutex<Vec<(u16, u32, String)>>,
+    quarantined_tracks: Mutex<Vec<(u16, u32, String)>>,
 }
 
 impl MediaGate {
@@ -462,6 +466,7 @@ impl MediaGate {
             epoch: AtomicU64::new(0),
             cache: Mutex::new(OutboundShardRetransmitCache::new(RETRANSMIT_CACHE_ENTRIES)),
             terminal_tracks: Mutex::new(Vec::new()),
+            quarantined_tracks: Mutex::new(Vec::new()),
         }
     }
 
@@ -484,6 +489,18 @@ impl MediaGate {
         std::mem::take(&mut *self.terminal_tracks.lock())
     }
 
+    /// Records a track isolated by the consecutive-failure budget so the control layer stops
+    /// tracking it; unlike a terminal failure the display stays retryable on reconfiguration.
+    fn record_quarantined_track(&self, track_id: u16, display_id: u32, error: String) {
+        self.quarantined_tracks
+            .lock()
+            .push((track_id, display_id, error));
+    }
+
+    fn take_quarantined_tracks(&self) -> Vec<(u16, u32, String)> {
+        std::mem::take(&mut *self.quarantined_tracks.lock())
+    }
+
     fn record(&self, epoch: u64, shards: &[EncodedVideoShard]) -> bool {
         // Check under the cache lock so late FEC cannot repopulate the replacement cache.
         let mut cache = self.cache.lock();
@@ -501,6 +518,54 @@ impl MediaGate {
             return None;
         }
         Some(send.await)
+    }
+}
+
+/// A request for the egress task to acknowledge once every control message queued before it
+/// has been sent.
+enum EgressFlushRequest {
+    /// Acknowledged through a `tokio` oneshot by the async control loop.
+    Async(oneshot::Sender<()>),
+    /// Acknowledged through a `std` channel by the blocking media thread.
+    Blocking(std_mpsc::Sender<()>),
+}
+
+impl EgressFlushRequest {
+    fn ack(self) {
+        match self {
+            Self::Async(ack) => {
+                let _ = ack.send(());
+            }
+            Self::Blocking(ack) => {
+                let _ = ack.send(());
+            }
+        }
+    }
+}
+
+/// Cloneable handle used to request an egress flush bounded by a timeout.
+#[derive(Clone)]
+struct EgressFlush {
+    tx: mpsc::UnboundedSender<EgressFlushRequest>,
+}
+
+impl EgressFlush {
+    /// Requests a flush and waits up to `timeout` for the egress task to drain control.
+    async fn flush_async(&self, timeout: Duration) -> bool {
+        let (ack_tx, ack_rx) = oneshot::channel();
+        if self.tx.send(EgressFlushRequest::Async(ack_tx)).is_err() {
+            return false;
+        }
+        matches!(tokio::time::timeout(timeout, ack_rx).await, Ok(Ok(())))
+    }
+
+    /// Blocking flush request for the media thread; bounded by `timeout`.
+    fn flush_blocking(&self, timeout: Duration) -> bool {
+        let (ack_tx, ack_rx) = std_mpsc::channel();
+        if self.tx.send(EgressFlushRequest::Blocking(ack_tx)).is_err() {
+            return false;
+        }
+        ack_rx.recv_timeout(timeout).is_ok()
     }
 }
 
@@ -670,22 +735,24 @@ async fn run_inner(
     let (media_tx, media_rx) = std_mpsc::channel::<MediaCmd>();
     // Control ordering and reliable events (including key releases) are never dropped. Video,
     // cursor and audio use separate loss-tolerant queues so a slow sender cannot grow memory.
-    let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel::<ControlMessage>();
-    let (retx_tx, mut retx_rx) =
-        mpsc::channel::<(u64, EncodedVideoShard)>(RETRANSMIT_QUEUE_CAPACITY);
+    let (ctl_tx, ctl_rx) = mpsc::unbounded_channel::<ControlMessage>();
+    let (retx_tx, retx_rx) = mpsc::channel::<(u64, EncodedVideoShard)>(RETRANSMIT_QUEUE_CAPACITY);
     let (shard_tx, shard_rx) = media_flow::async_video_queue(HOST_VIDEO_QUEUE_LIMITS);
-    let (cursor_tx, mut cursor_rx) =
+    let (cursor_tx, cursor_rx) =
         mpsc::channel::<(u64, prismadesk_proto::CursorFastUpdate)>(CURSOR_QUEUE_CAPACITY);
-    let (audio_tx, mut audio_rx) = mpsc::channel::<(u64, AudioPacket)>(AUDIO_QUEUE_CAPACITY);
+    let (audio_tx, audio_rx) = mpsc::channel::<(u64, AudioPacket)>(AUDIO_QUEUE_CAPACITY);
     let (init_tx, init_rx) = oneshot::channel::<Result<BackendInfo, String>>();
     let media = Arc::new(MediaGate::new());
     let backend_failed = Arc::new(AtomicBool::new(false));
+    let (flush_tx, flush_rx) = mpsc::unbounded_channel::<EgressFlushRequest>();
+    let egress_flush = EgressFlush { tx: flush_tx };
 
     let media_thread = {
         let factory = Arc::clone(&params.backend);
         let settings = Arc::clone(&settings);
         let media = Arc::clone(&media);
         let backend_failed = Arc::clone(&backend_failed);
+        let egress_flush = egress_flush.clone();
         let ctl_tx = ctl_tx.clone();
         let session_id = params.session_id;
         std::thread::Builder::new()
@@ -702,6 +769,7 @@ async fn run_inner(
                     ctl_tx,
                     media,
                     backend_failed,
+                    egress_flush,
                     init_tx,
                 )
             })
@@ -714,103 +782,18 @@ async fn run_inner(
         .map_err(|_| "media thread stopped during startup".to_string())??;
     info!(session_id = params.session_id, backend = %info.name, displays = info.topology.displays.len(), "host backend ready");
 
-    // Single sender: control, 0ms cursor fast-path, audio, and retransmits take priority over bulk video shards.
-    let egress = {
-        let transport = Arc::clone(transport);
-        let media = Arc::clone(&media);
-        tokio::spawn(async move {
-            let (mut ctl_open, mut cur_open, mut aud_open, mut retx_open, mut shard_open) =
-                (true, true, true, true, true);
-            let mut pending_shards: Option<(u64, Vec<EncodedVideoShard>, usize)> = None;
-            loop {
-                let mut priority_handled = false;
-                tokio::select! { biased;
-                    msg = ctl_rx.recv(), if ctl_open => {
-                        priority_handled = true;
-                        match msg {
-                            Some(msg) => {
-                                if let Err(err) = transport.send_control(&msg).await {
-                                    warn!("control send failed: {err}");
-                                }
-                            }
-                            None => ctl_open = false,
-                        }
-                    },
-                    cursor = cursor_rx.recv(), if cur_open => {
-                        priority_handled = true;
-                        match cursor {
-                            Some((epoch, cursor)) => {
-                                let _ = media.send_if_current(epoch, transport.send_cursor(&cursor)).await;
-                            }
-                            None => cur_open = false,
-                        }
-                    },
-                    audio = audio_rx.recv(), if aud_open => {
-                        priority_handled = true;
-                        match audio {
-                            Some((epoch, pkt)) => {
-                                let _ = media.send_if_current(epoch, transport.send_audio(&pkt)).await;
-                            }
-                            None => aud_open = false,
-                        }
-                    },
-                    shard = retx_rx.recv(), if retx_open => {
-                        priority_handled = true;
-                        match shard {
-                            Some((epoch, shard)) => {
-                                let _ = media.send_if_current(epoch, transport.send_video_shard(&shard)).await;
-                            }
-                            None => retx_open = false,
-                        }
-                    },
-                    batch = shard_rx.recv(), if shard_open && pending_shards.is_none() => match batch {
-                        Some((epoch, shards)) => pending_shards = Some((epoch, shards, 0)),
-                        None => shard_open = false,
-                    },
-                    // A pending video burst yields here after every small batch. The biased select
-                    // then rechecks reliable control, cursor, audio and retransmits before video.
-                    _ = tokio::task::yield_now(), if pending_shards.is_some() => {},
-                }
-                if !priority_handled {
-                    let finished = if let Some((epoch, shards, offset)) = pending_shards.as_mut() {
-                        let Some((start, end)) =
-                            media_flow::video_burst_range(*offset, shards.len())
-                        else {
-                            pending_shards = None;
-                            continue;
-                        };
-                        let mut valid = true;
-                        for shard in &shards[start..end] {
-                            let Some(result) = media
-                                .send_if_current(*epoch, transport.send_video_shard(shard))
-                                .await
-                            else {
-                                valid = false;
-                                break;
-                            };
-                            if let Err(err) = result {
-                                if !matches!(err, NetError::NoActiveTransportPath) {
-                                    warn!("video shard send failed: {err}");
-                                }
-                                valid = false;
-                                break;
-                            }
-                        }
-                        *offset = end;
-                        !valid || *offset >= shards.len()
-                    } else {
-                        false
-                    };
-                    if finished {
-                        pending_shards = None;
-                    }
-                }
-                if !ctl_open && !cur_open && !aud_open && !retx_open && !shard_open {
-                    break;
-                }
-            }
-        })
-    };
+    // Single sender: control, flush barriers, 0ms cursor fast-path, audio, and retransmits take
+    // priority over bulk video shards.
+    let egress = tokio::spawn(run_egress_task(
+        Arc::clone(transport),
+        ctl_rx,
+        flush_rx,
+        cursor_rx,
+        audio_rx,
+        retx_rx,
+        shard_rx,
+        Arc::clone(&media),
+    ));
 
     let mut state = CtlState {
         authenticated: false,
@@ -840,9 +823,11 @@ async fn run_inner(
     // Anti-silent-control banner for this session, created only once authentication is accepted.
     let mut banner: Option<SessionBanner> = None;
 
-    let result = loop {
+    let result: Result<(), SessionFailure> = loop {
         if preempted.load(Ordering::Acquire) {
-            break Err("superseded by a newer remote session".to_string());
+            break Err(SessionFailure::failed(
+                "superseded by a newer remote session",
+            ));
         }
         let silence_left = PEER_SILENCE_TIMEOUT.saturating_sub(last_inbound.elapsed());
         let recv = async {
@@ -866,13 +851,15 @@ async fn run_inner(
         tokio::select! {
             _ = check.tick() => {
                 if !state.authenticated && started.elapsed() > AUTH_TIMEOUT {
-                    break Err("peer never authenticated".to_string());
+                    break Err(SessionFailure::failed("peer never authenticated"));
                 }
                 if backend_failed.load(Ordering::Relaxed) {
-                    break Err("host capture/encode failed".to_string());
+                    // The media thread waited for the egress flush before setting this flag, so
+                    // the rejection was already drained and no second flush is needed here.
+                    break Err(SessionFailure::failed("host capture/encode failed"));
                 }
                 if preempted.load(Ordering::Acquire) {
-                    break Err("superseded by a newer remote session".to_string());
+                    break Err(SessionFailure::failed("superseded by a newer remote session"));
                 }
                 state.absorb_terminal_track_failures(&ctl_tx);
                 state.forward_privacy_updates(&ctl_tx);
@@ -891,7 +878,7 @@ async fn run_inner(
             received = tokio::time::timeout(silence_left, recv) => {
                 let received = match received {
                     Ok(r) => r,
-                    Err(_) => break Err("peer silent for 15 s".to_string()),
+                    Err(_) => break Err(SessionFailure::failed("peer silent for 15 s")),
                 };
                 match received {
                     Recv::Event(ev) => {
@@ -914,17 +901,21 @@ async fn run_inner(
                                     banner = Some(SessionBanner::show(params.session_id, peer));
                                 }
                             }
-                            Err(err) => break Err(err),
+                            Err(failure) => break Err(failure),
                         }
                     }
                     Recv::Idle => {}
-                    Recv::Closed => break Err("direct-LAN listener closed the session".to_string()),
+                    Recv::Closed => {
+                        break Err(SessionFailure::failed(
+                            "direct-LAN listener closed the session",
+                        ));
+                    }
                     Recv::Failed(err) => {
                         error_streak += 1;
                         debug!(session_id = params.session_id, "discarding inbound datagram: {err}");
                         // Briefly back off so repeated malformed datagrams cannot spin the loop.
                         if error_streak > 200 {
-                            break Err(format!("transport error: {err}"));
+                            break Err(SessionFailure::failed(format!("transport error: {err}")));
                         }
                         tokio::time::sleep(Duration::from_millis(20)).await;
                     }
@@ -935,6 +926,20 @@ async fn run_inner(
 
     // Hide this session's banner as soon as the loop exits, before tearing down the media thread.
     drop(banner);
+    // A rejection queued by the control path must leave the control FIFO before the egress task
+    // is aborted. Media-thread rejections already waited for their own flush before setting
+    // `backend_failed`, so only `handle_event` failures need this barrier.
+    if let Err(failure) = &result {
+        if failure.rejection_queued {
+            let flushed = egress_flush.flush_async(EGRESS_FLUSH_TIMEOUT).await;
+            if !flushed {
+                warn!(
+                    reason = %failure.reason,
+                    "egress flush timed out before session teardown"
+                );
+            }
+        }
+    }
     let _ = media_tx.send(MediaCmd::Shutdown);
     egress.abort();
     let _ = tokio::task::spawn_blocking(move || {
@@ -942,7 +947,123 @@ async fn run_inner(
     })
     .await;
     drop(session_guard);
-    result
+    result.map_err(|failure| failure.reason)
+}
+
+/// Serializes every outbound datagram onto the session transport.
+///
+/// Control, flush barriers, 0 ms cursor fast-path, audio, and retransmits are polled before bulk
+/// video shards. The biased select polls the control channel before the flush channel, so a
+/// flush request is acknowledged only after every control message queued before it has been
+/// sent; a rejection can therefore not be dropped by aborting the task after a flush ack.
+#[allow(clippy::too_many_arguments)]
+async fn run_egress_task(
+    transport: Arc<HybridSessionTransport>,
+    mut ctl_rx: mpsc::UnboundedReceiver<ControlMessage>,
+    mut flush_rx: mpsc::UnboundedReceiver<EgressFlushRequest>,
+    mut cursor_rx: mpsc::Receiver<(u64, prismadesk_proto::CursorFastUpdate)>,
+    mut audio_rx: mpsc::Receiver<(u64, AudioPacket)>,
+    mut retx_rx: mpsc::Receiver<(u64, EncodedVideoShard)>,
+    shard_rx: media_flow::AsyncVideoReceiver<(u64, Vec<EncodedVideoShard>)>,
+    media: Arc<MediaGate>,
+) {
+    let (mut ctl_open, mut flush_open, mut cur_open, mut aud_open, mut retx_open, mut shard_open) =
+        (true, true, true, true, true, true);
+    let mut pending_shards: Option<(u64, Vec<EncodedVideoShard>, usize)> = None;
+    loop {
+        let mut priority_handled = false;
+        tokio::select! { biased;
+            msg = ctl_rx.recv(), if ctl_open => {
+                priority_handled = true;
+                match msg {
+                    Some(msg) => {
+                        if let Err(err) = transport.send_control(&msg).await {
+                            warn!("control send failed: {err}");
+                        }
+                    }
+                    None => ctl_open = false,
+                }
+            },
+            flush = flush_rx.recv(), if flush_open => {
+                priority_handled = true;
+                match flush {
+                    Some(request) => request.ack(),
+                    None => flush_open = false,
+                }
+            },
+            cursor = cursor_rx.recv(), if cur_open => {
+                priority_handled = true;
+                match cursor {
+                    Some((epoch, cursor)) => {
+                        let _ = media.send_if_current(epoch, transport.send_cursor(&cursor)).await;
+                    }
+                    None => cur_open = false,
+                }
+            },
+            audio = audio_rx.recv(), if aud_open => {
+                priority_handled = true;
+                match audio {
+                    Some((epoch, pkt)) => {
+                        let _ = media.send_if_current(epoch, transport.send_audio(&pkt)).await;
+                    }
+                    None => aud_open = false,
+                }
+            },
+            shard = retx_rx.recv(), if retx_open => {
+                priority_handled = true;
+                match shard {
+                    Some((epoch, shard)) => {
+                        let _ = media.send_if_current(epoch, transport.send_video_shard(&shard)).await;
+                    }
+                    None => retx_open = false,
+                }
+            },
+            batch = shard_rx.recv(), if shard_open && pending_shards.is_none() => match batch {
+                Some((epoch, shards)) => pending_shards = Some((epoch, shards, 0)),
+                None => shard_open = false,
+            },
+            // A pending video burst yields here after every small batch. The biased select
+            // then rechecks reliable control, flush barriers, cursor, audio and retransmits
+            // before video.
+            _ = tokio::task::yield_now(), if pending_shards.is_some() => {},
+        }
+        if !priority_handled {
+            let finished = if let Some((epoch, shards, offset)) = pending_shards.as_mut() {
+                let Some((start, end)) = media_flow::video_burst_range(*offset, shards.len())
+                else {
+                    pending_shards = None;
+                    continue;
+                };
+                let mut valid = true;
+                for shard in &shards[start..end] {
+                    let Some(result) = media
+                        .send_if_current(*epoch, transport.send_video_shard(shard))
+                        .await
+                    else {
+                        valid = false;
+                        break;
+                    };
+                    if let Err(err) = result {
+                        if !matches!(err, NetError::NoActiveTransportPath) {
+                            warn!("video shard send failed: {err}");
+                        }
+                        valid = false;
+                        break;
+                    }
+                }
+                *offset = end;
+                !valid || *offset >= shards.len()
+            } else {
+                false
+            };
+            if finished {
+                pending_shards = None;
+            }
+        }
+        if !ctl_open && !flush_open && !cur_open && !aud_open && !retx_open && !shard_open {
+            break;
+        }
+    }
 }
 
 /// RAII guard that unregisters the session (and frees display ownership) on every exit path.
@@ -981,6 +1102,50 @@ impl SessionBanner {
     }
 }
 
+/// Session-ending failure returned by [`handle_event`].
+#[derive(Debug)]
+struct SessionFailure {
+    /// Human-readable reason reported in logs and the session-ended event.
+    reason: String,
+    /// Whether a rejected `AuthResult` was already queued on the control channel; `run_inner`
+    /// then flushes the egress task before aborting it so the rejection is not dropped.
+    rejection_queued: bool,
+}
+
+impl SessionFailure {
+    /// A session failure that queued a rejected `AuthResult` for the peer.
+    fn rejected(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+            rejection_queued: true,
+        }
+    }
+
+    /// A session failure with no queued rejection to flush.
+    fn failed(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+            rejection_queued: false,
+        }
+    }
+}
+
+/// Queues a rejected `AuthResult` with a concrete reason and returns the matching failure so
+/// the session loop flushes the egress task before tearing it down.
+fn reject_with_reason(
+    ctl_tx: &mpsc::UnboundedSender<ControlMessage>,
+    reason: String,
+) -> SessionFailure {
+    warn!("rejecting session: {reason}");
+    let _ = ctl_tx.send(ControlMessage::AuthResult {
+        accepted: false,
+        reason: reason.clone(),
+        host_gpu_name: String::new(),
+        topology: None,
+    });
+    SessionFailure::rejected(reason)
+}
+
 /// Handles one [`InboundMediaEvent`] from the transport and updates control state.
 ///
 /// Control messages requiring an authenticated session are dropped until `Authenticate` succeeds.
@@ -994,8 +1159,9 @@ impl SessionBanner {
 ///
 /// # Errors
 ///
-/// Returns an error string when authentication is rejected or when syncing tracks fails (the
-/// media thread is gone, or a track configuration command returns an error).
+/// Returns a [`SessionFailure`] when authentication is rejected or when syncing tracks fails
+/// (the media thread is gone, or a track configuration command returns an error); a rejected
+/// `AuthResult` carrying the concrete reason is queued before returning.
 #[allow(clippy::too_many_arguments)]
 async fn handle_event(
     params: &SessionParams,
@@ -1007,7 +1173,7 @@ async fn handle_event(
     ctl_tx: &mpsc::UnboundedSender<ControlMessage>,
     retx_tx: &mpsc::Sender<(u64, EncodedVideoShard)>,
     now: Instant,
-) -> Result<(), String> {
+) -> Result<(), SessionFailure> {
     let msg = match event {
         InboundMediaEvent::Control(msg) => msg,
         InboundMediaEvent::PathPromoted(path) => {
@@ -1157,10 +1323,12 @@ async fn handle_event(
             });
             if !accepted {
                 // Give the rejection a moment to leave before the session is torn down. Returning
-                // an error stops the session loop, aborts the egress task and releases the
-                // transport, so the peer cannot retry on this connection.
+                // a failure stops the session loop, flushes the egress task, aborts it and
+                // releases the transport, so the peer cannot retry on this connection.
                 tokio::time::sleep(Duration::from_millis(300)).await;
-                return Err(format!("authentication rejected: {reason}"));
+                return Err(SessionFailure::rejected(format!(
+                    "authentication rejected: {reason}"
+                )));
             }
             sync_tracks(state, settings, media_tx, ctl_tx).await?;
         }
@@ -1432,28 +1600,57 @@ impl CtlState {
         }
     }
 
-    /// Consumes terminal track failures reported by the media thread: stops announcing and
-    /// reconfiguring the failed display for the rest of the session so it is never rebuilt.
+    /// Consumes track failures reported by the media thread: terminal failures stop announcing
+    /// and reconfiguring the failed display for the rest of the session, while budget-quarantined
+    /// tracks are forgotten without marking the display permanently terminal so an explicit
+    /// reconfiguration can retry it.
     fn absorb_terminal_track_failures(&mut self, ctl_tx: &mpsc::UnboundedSender<ControlMessage>) {
         for (track_id, display_id, error) in self.media.take_terminal_tracks() {
+            self.absorb_track_failure(ctl_tx, track_id, display_id, error, true);
+        }
+        for (track_id, display_id, error) in self.media.take_quarantined_tracks() {
+            self.absorb_track_failure(ctl_tx, track_id, display_id, error, false);
+        }
+    }
+
+    /// Removes the failed track (and any stale track for the same display) from the control
+    /// map. The media thread already announced the failed track, so only stale track ids are
+    /// sent to the peer as `RemoveVideoTrack`.
+    fn absorb_track_failure(
+        &mut self,
+        ctl_tx: &mpsc::UnboundedSender<ControlMessage>,
+        track_id: u16,
+        display_id: u32,
+        error: String,
+        terminal: bool,
+    ) {
+        if terminal {
             self.terminal_displays.insert(display_id);
-            let stale: Vec<u16> = self
-                .tracks
-                .iter()
-                .filter(|(_, d)| **d == display_id)
-                .map(|(track, _)| *track)
-                .collect();
-            for stale_track in stale {
-                self.tracks.remove(&stale_track);
-                if stale_track != track_id {
-                    let _ = ctl_tx.send(ControlMessage::RemoveVideoTrack {
-                        track_id: stale_track,
-                    });
-                }
+        }
+        let stale: Vec<u16> = self
+            .tracks
+            .iter()
+            .filter(|(_, d)| **d == display_id)
+            .map(|(track, _)| *track)
+            .collect();
+        for stale_track in stale {
+            self.tracks.remove(&stale_track);
+            if stale_track != track_id {
+                let _ = ctl_tx.send(ControlMessage::RemoveVideoTrack {
+                    track_id: stale_track,
+                });
             }
+        }
+        if terminal {
             warn!(
                 track_id,
                 display_id, "terminal video track failure reported to control layer: {error}"
+            );
+        } else {
+            warn!(
+                track_id,
+                display_id,
+                "quarantined video track failure reported to control layer (retryable): {error}"
             );
         }
     }
@@ -1474,7 +1671,7 @@ async fn reject_application_capture(
     settings: &HostSettings,
     media_tx: &std_mpsc::Sender<MediaCmd>,
     ctl_tx: &mpsc::UnboundedSender<ControlMessage>,
-) -> Result<(), String> {
+) -> Result<(), SessionFailure> {
     state.media.invalidate();
     state.application_capture_rejected = true;
     let _ = media_tx.send(MediaCmd::AudioConfig {
@@ -1555,13 +1752,14 @@ pub fn select_wanted_displays(topology: &DisplayTopology, view_mode: &SessionVie
 ///
 /// # Errors
 ///
-/// Returns an error string when the media channel is closed or a track configuration fails.
+/// Returns a [`SessionFailure`] after queueing a rejected `AuthResult` with the concrete
+/// reason when the media channel is closed or a track configuration fails.
 async fn sync_tracks(
     state: &mut CtlState,
     settings: &HostSettings,
     media_tx: &std_mpsc::Sender<MediaCmd>,
     ctl_tx: &mpsc::UnboundedSender<ControlMessage>,
-) -> Result<(), String> {
+) -> Result<(), SessionFailure> {
     state.absorb_terminal_track_failures(ctl_tx);
     let view_wanted = if state.application_capture_rejected {
         Vec::new()
@@ -1607,7 +1805,7 @@ async fn sync_tracks(
             }
         };
         let (reply_tx, reply_rx) = oneshot::channel();
-        media_tx
+        if media_tx
             .send(MediaCmd::Configure {
                 display_id,
                 caps: state.caps,
@@ -1616,10 +1814,34 @@ async fn sync_tracks(
                 max_bitrate_kbps: settings.max_bitrate_kbps,
                 reply: reply_tx,
             })
-            .map_err(|_| "media thread stopped".to_string())?;
-        let profile = reply_rx
-            .await
-            .map_err(|_| "media thread stopped".to_string())??;
+            .is_err()
+        {
+            return Err(reject_with_reason(
+                ctl_tx,
+                format!(
+                    "media thread stopped while configuring video track {track_id} (display {display_id})"
+                ),
+            ));
+        }
+        let profile = match reply_rx.await {
+            Ok(Ok(profile)) => profile,
+            Ok(Err(err)) => {
+                return Err(reject_with_reason(
+                    ctl_tx,
+                    format!(
+                        "video track {track_id} (display {display_id}) configuration failed: {err}"
+                    ),
+                ));
+            }
+            Err(_) => {
+                return Err(reject_with_reason(
+                    ctl_tx,
+                    format!(
+                        "media thread stopped before replying for video track {track_id} (display {display_id})"
+                    ),
+                ));
+            }
+        };
         info!(
             track_id,
             display_id,
@@ -1683,8 +1905,10 @@ mod poll_budget;
 /// without an idle monitor stalling the loop for the whole period.
 ///
 /// Each track has an independent failure budget and capture-time / failure-rate report. A failing
-/// track is quarantined without stopping healthy tracks; only when every active track has failed is
-/// streaming stopped and a rejected `AuthResult` sent so the peer learns why the stream ended.
+/// track is quarantined without stopping healthy tracks and reported to the control layer and the
+/// peer via `RemoveVideoTrack`; only when every active track has been removed is streaming stopped,
+/// a rejected `AuthResult` summarizing each failed track sent, and the egress flush barrier awaited
+/// before `backend_failed` lets the session loop abort the egress task.
 /// The loop exits on `Shutdown` or when the command channel disconnects.
 #[allow(clippy::too_many_arguments)]
 fn media_loop(
@@ -1698,6 +1922,7 @@ fn media_loop(
     ctl_tx: mpsc::UnboundedSender<ControlMessage>,
     media: Arc<MediaGate>,
     backend_failed: Arc<AtomicBool>,
+    egress_flush: EgressFlush,
     init_tx: oneshot::Sender<Result<BackendInfo, String>>,
 ) {
     let mut backend = match factory() {
@@ -1727,6 +1952,7 @@ fn media_loop(
     let mut period = Duration::from_micros(1_000_000 / 160);
     let mut next_tick = Instant::now();
     let mut track_health = media_flow::TrackHealthBook::new(MAX_MEDIA_FAILURES);
+    let mut failed_tracks: BTreeMap<u16, (u32, String)> = BTreeMap::new();
     let mut privacy_watch = None;
     let mut next_privacy_poll = Instant::now();
 
@@ -1784,6 +2010,13 @@ fn media_loop(
                     .into_iter()
                     .filter(|(_, display_id)| !terminal_displays.contains(display_id))
                     .collect();
+                // Explicit reconfiguration retries a display under a fresh track, so older failure
+                // details for displays that are active again are dropped from the summary.
+                failed_tracks.retain(|_, (display_id, _)| {
+                    !tracks
+                        .iter()
+                        .any(|(_, active_display)| active_display == display_id)
+                });
                 track_health.reset();
                 period = Duration::from_micros((1_000_000 / u64::from(fps.clamp(15, 360))).max(1));
                 next_tick = Instant::now();
@@ -1981,46 +2214,52 @@ fn media_loop(
                     }
                 }
             }
-            let mut terminal_error = None;
+            let mut failed_this_tick: Vec<u16> = Vec::new();
             for (track_id, display_id, err) in quarantined {
                 warn!(
                     track_id,
                     display_id, "video track quarantined after independent failure budget"
                 );
+                media.record_quarantined_track(track_id, display_id, err.clone());
+                failed_tracks.insert(track_id, (display_id, err));
                 tracks.retain(|(candidate, _)| *candidate != track_id);
-                terminal_error = Some(err);
+                failed_this_tick.push(track_id);
             }
-            if !terminal_stopped.is_empty() {
-                let last_terminal_error = terminal_stopped.last().map(|(_, _, err)| err.clone());
-                for (track_id, display_id, err) in &terminal_stopped {
-                    warn!(
-                        track_id = *track_id,
-                        display_id = *display_id,
-                        "video track stopped after terminal encode failure: {err}"
-                    );
-                    tracks.retain(|(candidate, _)| *candidate != *track_id);
-                }
+            for (track_id, display_id, err) in terminal_stopped {
+                warn!(
+                    track_id,
+                    display_id, "video track stopped after terminal encode failure: {err}"
+                );
+                media.record_terminal_track(track_id, display_id, err.clone());
+                failed_tracks.insert(track_id, (display_id, err));
+                tracks.retain(|(candidate, _)| *candidate != track_id);
+                failed_this_tick.push(track_id);
+            }
+            if !failed_this_tick.is_empty() {
                 if tracks.is_empty() {
-                    terminal_error = last_terminal_error;
+                    streaming = false;
+                    let failures = failed_tracks
+                        .iter()
+                        .map(|(track_id, (display_id, error))| {
+                            format!("track {track_id} (display {display_id}): {error}")
+                        })
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    let _ = ctl_tx.send(ControlMessage::AuthResult {
+                        accepted: false,
+                        reason: format!("host capture/encode failed: {failures}"),
+                        host_gpu_name: String::new(),
+                        topology: None,
+                    });
+                    // Keep the egress task alive until the rejection leaves the control queue;
+                    // the session loop reacts to `backend_failed` and then aborts it.
+                    egress_flush.flush_blocking(EGRESS_FLUSH_TIMEOUT);
+                    backend_failed.store(true, Ordering::Relaxed);
                 } else {
-                    for (track_id, display_id, err) in terminal_stopped {
-                        media.record_terminal_track(track_id, display_id, err.clone());
+                    for track_id in failed_this_tick {
                         let _ = ctl_tx.send(ControlMessage::RemoveVideoTrack { track_id });
                     }
                 }
-            }
-            if terminal_error.is_some() && tracks.is_empty() {
-                streaming = false;
-                backend_failed.store(true, Ordering::Relaxed);
-                let _ = ctl_tx.send(ControlMessage::AuthResult {
-                    accepted: false,
-                    reason: format!(
-                        "host capture/encode failed: {}",
-                        terminal_error.unwrap_or_default()
-                    ),
-                    host_gpu_name: String::new(),
-                    topology: None,
-                });
             }
 
             // Drain up to 16 queued 5ms host audio packets and lock their PTS to the shared monotonic clock.
@@ -2104,6 +2343,7 @@ mod tests {
     use std::net::Ipv4Addr;
 
     use prismadesk_client_core::ClientSession;
+    use prismadesk_net::{DeviceIdentity, SessionCipher};
     use prismadesk_proto::{
         AudioCodec, ChromaFormat, ColorBitDepth, DisplayDescriptor, SeamlessWindowEvent,
         TransportTier, VideoCodec,
@@ -3396,10 +3636,13 @@ mod tests {
 
     struct FakeMediaBackendState {
         profile: TrackProfile,
+        topology: DisplayTopology,
         configure_calls: Vec<u32>,
+        configure_errors: BTreeMap<u32, String>,
         close_calls: Vec<u32>,
         capture_calls: Vec<u32>,
         terminal_displays: BTreeSet<u32>,
+        failing_displays: BTreeSet<u32>,
         fallback_display: Option<u32>,
         fallback_profile: Option<TrackProfile>,
         fallback_emitted: bool,
@@ -3411,10 +3654,16 @@ mod tests {
         fn new(profile: TrackProfile) -> Self {
             Self {
                 profile,
+                topology: DisplayTopology {
+                    displays: Vec::new(),
+                    privacy_blank_screen: false,
+                },
                 configure_calls: Vec::new(),
+                configure_errors: BTreeMap::new(),
                 close_calls: Vec::new(),
                 capture_calls: Vec::new(),
                 terminal_displays: BTreeSet::new(),
+                failing_displays: BTreeSet::new(),
                 fallback_display: None,
                 fallback_profile: None,
                 fallback_emitted: false,
@@ -3434,10 +3683,7 @@ mod tests {
         }
 
         fn topology(&self) -> DisplayTopology {
-            DisplayTopology {
-                displays: Vec::new(),
-                privacy_blank_screen: false,
-            }
+            self.state.lock().topology.clone()
         }
 
         fn configure_track(
@@ -3450,6 +3696,9 @@ mod tests {
         ) -> Result<TrackProfile, String> {
             let mut state = self.state.lock();
             state.configure_calls.push(display_id);
+            if let Some(err) = state.configure_errors.get(&display_id) {
+                return Err(err.clone());
+            }
             Ok(state.profile)
         }
 
@@ -3468,6 +3717,9 @@ mod tests {
                 return Err(format!(
                     "{E10_TERMINAL_PREFIX}: display {display_id} rejected the compatibility encode"
                 ));
+            }
+            if state.failing_displays.contains(&display_id) {
+                return Err(format!("simulated capture failure on display {display_id}"));
             }
             if state.fallback_display == Some(display_id) && !state.fallback_emitted {
                 state.fallback_emitted = true;
@@ -3518,6 +3770,7 @@ mod tests {
     struct FakeMediaLoop {
         media_tx: std_mpsc::Sender<MediaCmd>,
         ctl_rx: mpsc::UnboundedReceiver<ControlMessage>,
+        flush_rx: mpsc::UnboundedReceiver<EgressFlushRequest>,
         shard_rx: media_flow::AsyncVideoReceiver<(u64, Vec<EncodedVideoShard>)>,
         media: Arc<MediaGate>,
         backend_failed: Arc<AtomicBool>,
@@ -3540,6 +3793,7 @@ mod tests {
             let (cursor_tx, _cursor_rx) = mpsc::channel(CURSOR_QUEUE_CAPACITY);
             let (audio_tx, _audio_rx) = mpsc::channel(AUDIO_QUEUE_CAPACITY);
             let (ctl_tx, ctl_rx) = mpsc::unbounded_channel();
+            let (flush_tx, flush_rx) = mpsc::unbounded_channel();
             let media = Arc::new(MediaGate::new());
             let backend_failed = Arc::new(AtomicBool::new(false));
             let (init_tx, init_rx) = oneshot::channel();
@@ -3554,6 +3808,7 @@ mod tests {
             let thread = std::thread::spawn({
                 let media = Arc::clone(&media);
                 let backend_failed = Arc::clone(&backend_failed);
+                let egress_flush = EgressFlush { tx: flush_tx };
                 move || {
                     media_loop(
                         0xE10,
@@ -3566,6 +3821,7 @@ mod tests {
                         ctl_tx,
                         media,
                         backend_failed,
+                        egress_flush,
                         init_tx,
                     );
                 }
@@ -3577,6 +3833,7 @@ mod tests {
             Self {
                 media_tx,
                 ctl_rx,
+                flush_rx,
                 shard_rx,
                 media,
                 backend_failed,
@@ -3603,12 +3860,16 @@ mod tests {
         }
 
         fn set_streaming(&self, tracks: Vec<(u16, u32)>) {
+            self.set_streaming_at_fps(tracks, 15);
+        }
+
+        fn set_streaming_at_fps(&self, tracks: Vec<(u16, u32)>, fps: u16) {
             self.media_tx
                 .send(MediaCmd::SetStreaming {
                     on: true,
                     epoch: 0,
                     tracks,
-                    fps: 15,
+                    fps,
                 })
                 .expect("media command channel open");
         }
@@ -3621,6 +3882,86 @@ mod tests {
                 let _ = thread.join();
             }
         }
+    }
+
+    async fn next_control(media: &mut FakeMediaLoop) -> ControlMessage {
+        tokio::time::timeout(Duration::from_secs(2), media.ctl_rx.recv())
+            .await
+            .expect("control message within timeout")
+            .expect("control channel open")
+    }
+
+    async fn wait_for_backend_failed(media: &FakeMediaLoop) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !media.backend_failed.load(Ordering::Relaxed) {
+            assert!(
+                Instant::now() < deadline,
+                "backend_failed must be set after the egress flush is acknowledged"
+            );
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+
+    async fn ack_flush_barrier(media: &mut FakeMediaLoop) {
+        let request = tokio::time::timeout(Duration::from_secs(2), media.flush_rx.recv())
+            .await
+            .expect("flush barrier request within timeout")
+            .expect("flush channel open");
+        assert!(
+            !media.backend_failed.load(Ordering::Relaxed),
+            "media thread must wait for the flush acknowledgement before backend_failed"
+        );
+        request.ack();
+        wait_for_backend_failed(media).await;
+    }
+
+    /// Builds two loopback transports sharing one E2EE session with direct paths installed.
+    fn loopback_transports(
+        session_id: u64,
+    ) -> (Arc<HybridSessionTransport>, Arc<HybridSessionTransport>) {
+        let client_key = DeviceIdentity::generate();
+        let host_key = DeviceIdentity::generate();
+        let client_sock =
+            Arc::new(HybridSessionTransport::bind_dual_stack_any().expect("client socket"));
+        let host_sock =
+            Arc::new(HybridSessionTransport::bind_dual_stack_any().expect("host socket"));
+        let client_addr: SocketAddr = format!(
+            "127.0.0.1:{}",
+            client_sock.local_addr().expect("client addr").port()
+        )
+        .parse()
+        .expect("client loopback addr");
+        let host_addr: SocketAddr = format!(
+            "127.0.0.1:{}",
+            host_sock.local_addr().expect("host addr").port()
+        )
+        .parse()
+        .expect("host loopback addr");
+        let client_cipher = Arc::new(
+            SessionCipher::from_ecdh(&client_key, &host_key.public_bytes(), session_id, true)
+                .expect("client cipher"),
+        );
+        let host_cipher = Arc::new(
+            SessionCipher::from_ecdh(&host_key, &client_key.public_bytes(), session_id, false)
+                .expect("host cipher"),
+        );
+        let client_tx = Arc::new(HybridSessionTransport::new(
+            client_sock,
+            session_id,
+            "e10-client",
+            client_cipher,
+            1,
+        ));
+        let host_tx = Arc::new(HybridSessionTransport::new(
+            host_sock,
+            session_id,
+            "e10-host",
+            host_cipher,
+            1,
+        ));
+        client_tx.set_direct_peer(host_addr, TransportTier::LanDirect);
+        host_tx.set_direct_peer(client_addr, TransportTier::LanDirect);
+        (client_tx, host_tx)
     }
 
     #[tokio::test]
@@ -3789,14 +4130,14 @@ mod tests {
                 assert!(!accepted);
                 assert_eq!(
                     reason,
-                    format!("host capture/encode failed: {expected_error}")
+                    format!("host capture/encode failed: track 1 (display 0): {expected_error}")
                 );
                 assert!(host_gpu_name.is_empty());
                 assert!(topology.is_none());
             }
             other => panic!("expected rejected AuthResult, got {other:?}"),
         }
-        assert!(media.backend_failed.load(Ordering::Relaxed));
+        ack_flush_barrier(&mut media).await;
         tokio::time::sleep(Duration::from_millis(150)).await;
         let snapshot = state.lock();
         assert_eq!(snapshot.capture_calls, vec![0]);
@@ -3809,5 +4150,433 @@ mod tests {
             pending.is_empty(),
             "session must terminate after one rejection: {pending:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn s04_quarantined_track_is_removed_reported_and_retryable() {
+        let state = Arc::new(Mutex::new({
+            let mut state =
+                FakeMediaBackendState::new(e10_profile(VideoCodec::H264, ChromaFormat::Yuv420));
+            state.failing_displays.insert(0);
+            state
+        }));
+        let mut media = FakeMediaLoop::start(Arc::clone(&state)).await;
+        media.configure(0).await;
+        media.configure(1).await;
+        media.set_streaming_at_fps(vec![(1, 0), (2, 1)], 360);
+
+        // The 60-failure budget quarantines only display 0 and still notifies peer + control.
+        let control = next_control(&mut media).await;
+        match control {
+            ControlMessage::RemoveVideoTrack { track_id } => assert_eq!(track_id, 1),
+            other => {
+                panic!("expected RemoveVideoTrack for the quarantined track, got {other:?}")
+            }
+        }
+        let quarantined = media.media.take_quarantined_tracks();
+        assert_eq!(quarantined.len(), 1);
+        assert_eq!((quarantined[0].0, quarantined[0].1), (1, 0));
+        assert!(
+            quarantined[0]
+                .2
+                .contains("simulated capture failure on display 0"),
+            "quarantine report must keep the last error: {quarantined:?}"
+        );
+        assert!(media.media.take_terminal_tracks().is_empty());
+        assert!(!media.backend_failed.load(Ordering::Relaxed));
+        let pending: Vec<ControlMessage> =
+            std::iter::from_fn(|| media.ctl_rx.try_recv().ok()).collect();
+        assert!(
+            !pending.iter().any(|msg| matches!(
+                msg,
+                ControlMessage::AuthResult {
+                    accepted: false,
+                    ..
+                }
+            )),
+            "a healthy track must keep the session alive: {pending:?}"
+        );
+
+        // The healthy track keeps streaming without interruption.
+        let batch = tokio::time::timeout(Duration::from_secs(2), media.shard_rx.recv())
+            .await
+            .expect("healthy track frame within timeout")
+            .expect("video queue open");
+        assert!(batch.1.iter().all(|shard| shard.header.track_id == 2));
+
+        // Quarantine is not permanent: explicit reconfiguration retries display 0.
+        state.lock().failing_displays.remove(&0);
+        media.configure(0).await;
+        // Both fake tracks emit keyframes, so the queue keeps the last track pushed each tick.
+        media.set_streaming(vec![(2, 1), (3, 0)]);
+        let retried = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let batch = media.shard_rx.recv().await.expect("video queue open");
+                if batch.1.iter().any(|shard| shard.header.track_id == 3) {
+                    break batch;
+                }
+            }
+        })
+        .await
+        .expect("retried track frames within timeout");
+        assert!(retried.1.iter().any(|shard| shard.header.track_id == 3));
+        let snapshot = state.lock();
+        assert_eq!(
+            snapshot
+                .configure_calls
+                .iter()
+                .filter(|id| **id == 0)
+                .count(),
+            2,
+            "explicit reconfiguration must call configure_track again"
+        );
+        drop(snapshot);
+        assert!(!media.backend_failed.load(Ordering::Relaxed));
+    }
+
+    #[tokio::test]
+    async fn s04_control_layer_absorbs_quarantined_track_without_permanent_terminal() {
+        let info = f05_info();
+        let (params, _) = test_params(0x6004, "Secret99");
+        let mut state = test_state(
+            &info,
+            direct_ip(40),
+            Arc::new(Mutex::new(AuthThrottle::new())),
+        );
+        state.view_mode = f05_desktop_mode();
+        state.tracks = BTreeMap::from([(1, 0), (2, 1)]);
+        state
+            .media
+            .record_quarantined_track(1, 0, "simulated capture failure on display 0".into());
+        let (media_tx, media_log, media_thread) = spawn_fake_media_thread();
+        let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel();
+
+        state.absorb_terminal_track_failures(&ctl_tx);
+        assert_eq!(state.tracks, BTreeMap::from([(2, 1)]));
+        assert!(
+            !state.terminal_displays.contains(&0),
+            "a quarantined display must stay retryable"
+        );
+        assert!(
+            ctl_rx.try_recv().is_err(),
+            "the media thread already sent RemoveVideoTrack for the reported track"
+        );
+
+        // A later explicit sync reconfigures the quarantined display under a fresh track.
+        sync_tracks(&mut state, &params.settings, &media_tx, &ctl_tx)
+            .await
+            .expect("explicit reconfiguration must retry the quarantined display");
+        flush_fake_media(&media_tx).await;
+        assert_eq!(state.tracks, BTreeMap::from([(1, 0)]));
+        let messages: Vec<ControlMessage> = std::iter::from_fn(|| ctl_rx.try_recv().ok()).collect();
+        assert!(
+            messages
+                .iter()
+                .any(|m| matches!(m, ControlMessage::RemoveVideoTrack { track_id: 2 })),
+            "stale tracks must still be removed: {messages:?}"
+        );
+        assert!(
+            messages.iter().any(|m| matches!(
+                m,
+                ControlMessage::ConfigureVideoTrack(cfg)
+                    if cfg.track_id == 1 && cfg.target_id == 0
+            )),
+            "quarantined display must be announced again: {messages:?}"
+        );
+        {
+            let recorded = media_log.lock();
+            assert!(recorded.contains(&RecordedMediaCmd::Close(1)));
+            assert!(recorded.contains(&RecordedMediaCmd::Configure(0)));
+        }
+
+        // Terminal failures remain permanently terminal for the control layer.
+        state
+            .media
+            .record_terminal_track(2, 1, "terminal failure".into());
+        state.absorb_terminal_track_failures(&ctl_tx);
+        assert!(state.terminal_displays.contains(&1));
+        drop(media_tx);
+        media_thread.join().expect("fake media thread");
+    }
+
+    #[tokio::test]
+    async fn s04_all_tracks_failure_rejection_aggregates_each_track_detail_and_waits_for_flush() {
+        let state = Arc::new(Mutex::new({
+            let mut state =
+                FakeMediaBackendState::new(e10_profile(VideoCodec::H264, ChromaFormat::Yuv420));
+            state.terminal_displays.insert(1);
+            state.failing_displays.insert(0);
+            state
+        }));
+        let mut media = FakeMediaLoop::start(Arc::clone(&state)).await;
+        media.configure(0).await;
+        media.configure(1).await;
+        media.set_streaming_at_fps(vec![(1, 0), (2, 1)], 360);
+
+        // The terminal track fails first while the failing track spends its budget.
+        let control = next_control(&mut media).await;
+        match control {
+            ControlMessage::RemoveVideoTrack { track_id } => assert_eq!(track_id, 2),
+            other => {
+                panic!("expected RemoveVideoTrack for the terminal track, got {other:?}")
+            }
+        }
+        // When the last active track is quarantined, one rejection lists both failures.
+        let control = next_control(&mut media).await;
+        match control {
+            ControlMessage::AuthResult {
+                accepted,
+                reason,
+                host_gpu_name,
+                topology,
+            } => {
+                assert!(!accepted);
+                let first = reason
+                    .find("track 1 (display 0): simulated capture failure on display 0")
+                    .unwrap_or_else(|| panic!("missing quarantined track detail: {reason}"));
+                let second = reason
+                    .find(
+                        "track 2 (display 1): terminal video encode failure: display 1 rejected the compatibility encode",
+                    )
+                    .unwrap_or_else(|| panic!("missing terminal track detail: {reason}"));
+                assert!(
+                    first < second,
+                    "details must be ordered by track id: {reason}"
+                );
+                assert!(reason.starts_with("host capture/encode failed: "));
+                assert!(host_gpu_name.is_empty());
+                assert!(topology.is_none());
+            }
+            other => panic!("expected rejected AuthResult, got {other:?}"),
+        }
+        let quarantined = media.media.take_quarantined_tracks();
+        assert_eq!(quarantined.len(), 1);
+        assert_eq!((quarantined[0].0, quarantined[0].1), (1, 0));
+        let terminal = media.media.take_terminal_tracks();
+        assert_eq!(terminal.len(), 1);
+        assert_eq!((terminal[0].0, terminal[0].1), (2, 1));
+
+        // The rejection waits for the egress flush barrier before backend_failed is flagged.
+        ack_flush_barrier(&mut media).await;
+        let snapshot = state.lock();
+        assert_eq!(
+            snapshot.capture_calls.iter().filter(|id| **id == 0).count(),
+            60
+        );
+        assert_eq!(
+            snapshot.capture_calls.iter().filter(|id| **id == 1).count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn s04_same_tick_terminal_failures_aggregate_both_tracks() {
+        let state = Arc::new(Mutex::new({
+            let mut state =
+                FakeMediaBackendState::new(e10_profile(VideoCodec::H264, ChromaFormat::Yuv420));
+            state.terminal_displays.insert(0);
+            state.terminal_displays.insert(1);
+            state
+        }));
+        let mut media = FakeMediaLoop::start(Arc::clone(&state)).await;
+        media.configure(0).await;
+        media.configure(1).await;
+        media.set_streaming(vec![(1, 0), (2, 1)]);
+
+        let control = next_control(&mut media).await;
+        match control {
+            ControlMessage::AuthResult {
+                accepted: false,
+                reason,
+                ..
+            } => {
+                assert!(
+                    reason.contains(
+                        "track 1 (display 0): terminal video encode failure: display 0 rejected the compatibility encode"
+                    ),
+                    "missing track 1 detail: {reason}"
+                );
+                assert!(
+                    reason.contains(
+                        "track 2 (display 1): terminal video encode failure: display 1 rejected the compatibility encode"
+                    ),
+                    "missing track 2 detail: {reason}"
+                );
+            }
+            other => panic!("expected rejected AuthResult, got {other:?}"),
+        }
+        ack_flush_barrier(&mut media).await;
+    }
+
+    #[tokio::test]
+    async fn s04_runtime_configure_failure_queues_explicit_rejection_with_reason() {
+        let session_id = 0xE10C_0F16;
+        let (params, _) = test_params(session_id, "Secret99");
+        let info = f05_info();
+        let backend_state = Arc::new(Mutex::new(FakeMediaBackendState::new(e10_profile(
+            VideoCodec::H264,
+            ChromaFormat::Yuv420,
+        ))));
+        let media = FakeMediaLoop::start(Arc::clone(&backend_state)).await;
+        let mut state = test_state(
+            &info,
+            direct_ip(41),
+            Arc::new(Mutex::new(AuthThrottle::new())),
+        );
+        let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel();
+        let (retx_tx, _retx_rx) = mpsc::channel(RETRANSMIT_QUEUE_CAPACITY);
+        let now = Instant::now();
+        handle_event(
+            &params,
+            &params.settings,
+            &info,
+            &mut state,
+            f05_fixed_authenticate_event("runtime-client", session_id, f05_desktop_mode()),
+            &media.media_tx,
+            &ctl_tx,
+            &retx_tx,
+            now,
+        )
+        .await
+        .expect("desktop authentication must configure the initial track");
+        let initial: Vec<ControlMessage> = std::iter::from_fn(|| ctl_rx.try_recv().ok()).collect();
+        assert!(
+            initial
+                .iter()
+                .any(|msg| matches!(msg, ControlMessage::AuthResult { accepted: true, .. }))
+        );
+        assert!(initial.iter().any(|msg| matches!(
+            msg,
+            ControlMessage::ConfigureVideoTrack(cfg)
+                if cfg.track_id == 1 && cfg.target_id == 0
+        )));
+
+        backend_state
+            .lock()
+            .configure_errors
+            .insert(0, "simulated encoder reconfigure failure".into());
+        let failure = handle_event(
+            &params,
+            &params.settings,
+            &info,
+            &mut state,
+            InboundMediaEvent::Control(ControlMessage::VideoFeedback(
+                VideoFeedback::ClientCodecCapabilities {
+                    supports_hevc_444_hw: false,
+                    supports_av1_444_hw: false,
+                    supports_dual_nv12_shader: false,
+                    supports_hdr10: false,
+                    max_refresh_hz: 60,
+                },
+            )),
+            &media.media_tx,
+            &ctl_tx,
+            &retx_tx,
+            now,
+        )
+        .await
+        .expect_err("runtime reconfigure failure must end the session");
+        assert!(failure.rejection_queued);
+        assert!(
+            failure
+                .reason
+                .contains("video track 1 (display 0) configuration failed"),
+            "rejection must name the failed track: {}",
+            failure.reason
+        );
+        assert!(
+            failure
+                .reason
+                .contains("simulated encoder reconfigure failure"),
+            "rejection must keep the concrete backend error: {}",
+            failure.reason
+        );
+        let after: Vec<ControlMessage> = std::iter::from_fn(|| ctl_rx.try_recv().ok()).collect();
+        assert!(
+            after.iter().any(|msg| matches!(
+                msg,
+                ControlMessage::AuthResult {
+                    accepted: false,
+                    reason,
+                    ..
+                } if reason == &failure.reason
+            )),
+            "peer must receive the explicit rejection: {after:?}"
+        );
+        assert!(
+            !after
+                .iter()
+                .any(|msg| matches!(msg, ControlMessage::ConfigureVideoTrack(_))),
+            "no track may be announced after the configuration failure: {after:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn s04_egress_flush_drains_queued_rejection_before_abort() {
+        let session_id = 0xE10F_1054;
+        let (client_tx, host_tx) = loopback_transports(session_id);
+        let (ctl_tx, ctl_rx) = mpsc::unbounded_channel::<ControlMessage>();
+        let (flush_tx, flush_rx) = mpsc::unbounded_channel::<EgressFlushRequest>();
+        let (_cursor_tx, cursor_rx) = mpsc::channel(CURSOR_QUEUE_CAPACITY);
+        let (_audio_tx, audio_rx) = mpsc::channel(AUDIO_QUEUE_CAPACITY);
+        let (_retx_tx, retx_rx) = mpsc::channel(RETRANSMIT_QUEUE_CAPACITY);
+        let (_shard_tx, shard_rx) = media_flow::async_video_queue(HOST_VIDEO_QUEUE_LIMITS);
+        let media = Arc::new(MediaGate::new());
+        let rejection = ControlMessage::AuthResult {
+            accepted: false,
+            reason: "delivered before teardown".into(),
+            host_gpu_name: String::new(),
+            topology: None,
+        };
+        ctl_tx
+            .send(rejection)
+            .expect("queue the rejection before the egress task polls");
+        let (ack_tx, ack_rx) = oneshot::channel();
+        flush_tx
+            .send(EgressFlushRequest::Async(ack_tx))
+            .expect("queue the flush barrier behind the rejection");
+        let egress = tokio::spawn(run_egress_task(
+            Arc::clone(&host_tx),
+            ctl_rx,
+            flush_rx,
+            cursor_rx,
+            audio_rx,
+            retx_rx,
+            shard_rx,
+            media,
+        ));
+        tokio::time::timeout(Duration::from_secs(2), ack_rx)
+            .await
+            .expect("flush ack within timeout")
+            .expect("flush ack sender");
+        egress.abort();
+        let event = tokio::time::timeout(Duration::from_secs(2), client_tx.recv_event())
+            .await
+            .expect("rejection must be delivered before the egress task is aborted")
+            .expect("client recv_event");
+        match event {
+            InboundMediaEvent::Control(ControlMessage::AuthResult {
+                accepted: false,
+                reason,
+                ..
+            }) => assert_eq!(reason, "delivered before teardown"),
+            other => panic!("expected rejected AuthResult, got {other:?}"),
+        }
+        let _ = egress.await;
+    }
+
+    #[tokio::test]
+    async fn s04_egress_flush_is_bounded_when_egress_never_acknowledges() {
+        assert!(EGRESS_FLUSH_TIMEOUT <= Duration::from_secs(2));
+        let (flush_tx, _flush_rx) = mpsc::unbounded_channel::<EgressFlushRequest>();
+        let flush = EgressFlush { tx: flush_tx };
+        let started = Instant::now();
+        assert!(!flush.flush_blocking(Duration::from_millis(30)));
+        assert!(started.elapsed() >= Duration::from_millis(25));
+        let (closed_tx, closed_rx) = mpsc::unbounded_channel::<EgressFlushRequest>();
+        drop(closed_rx);
+        let closed = EgressFlush { tx: closed_tx };
+        assert!(!closed.flush_blocking(Duration::from_secs(2)));
+        assert!(!closed.flush_async(Duration::from_secs(2)).await);
     }
 }
