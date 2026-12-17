@@ -256,8 +256,9 @@ enum StreamConfigKey {
 /// The decoder keeps the boxed allocation alive for the lifetime of its session and frees it in
 /// `VtStreamDecoder`'s `Drop` after the session has been invalidated.
 struct CallbackCtx {
-    /// Channel used by `vt_decode_callback` to deliver decoded frames or OSStatus errors.
-    tx: mpsc::Sender<Result<CFRetained<CVImageBuffer>, i32>>,
+    /// Channel used by `vt_decode_callback` to deliver `(submission, result)` pairs, where
+    /// the submission tag proves which `decode_frame` call produced the image or error.
+    tx: mpsc::Sender<(u64, Result<CFRetained<CVImageBuffer>, i32>)>,
 }
 
 /// One active VideoToolbox decompression session bound to a single stream configuration.
@@ -278,12 +279,22 @@ struct VtStreamDecoder {
     hardware: bool,
     /// Heap-allocated callback context used as `decompressionOutputRefCon`.
     ctx: *mut CallbackCtx,
-    /// Receiver half of the callback channel carrying decoded frames or OSStatus errors.
-    frames: Receiver<Result<CFRetained<CVImageBuffer>, i32>>,
+    /// Receiver half of the callback channel carrying `(submission, result)` pairs.
+    frames: Receiver<(u64, Result<CFRetained<CVImageBuffer>, i32>)>,
     /// Monotonic presentation timestamp in [`TIMESCALE`] units for the next submitted sample.
     next_pts: i64,
+    /// Tag passed as `sourceFrameRefCon` for the next decode submission, starting at 1.
+    next_submission: u64,
     /// Reusable scratch buffer for AVCC/HVCC/OBU sample conversion.
     sample_scratch: Vec<u8>,
+}
+
+/// Newest callback image together with whether this decode call produced it.
+struct DecodedImage {
+    /// Retained image callback result.
+    image: CFRetained<CVImageBuffer>,
+    /// True only when the callback carrying this image belongs to this call's own submission.
+    from_current_submission: bool,
 }
 
 impl VtStreamDecoder {
@@ -465,6 +476,7 @@ impl VtStreamDecoder {
             ctx,
             frames,
             next_pts: 0,
+            next_submission: 1,
             sample_scratch: Vec::with_capacity(64 * 1024),
         })
     }
@@ -516,9 +528,12 @@ impl VtStreamDecoder {
     ///
     /// H.264/HEVC Annex-B input is converted to AVCC with parameter sets stripped (they belong in
     /// the format description); AV1 input is sanitized for VideoToolbox. The sample is submitted
-    /// with a monotonic PTS advancing by 2000 ticks per call (60 Hz nominal at [`TIMESCALE`]),
-    /// then all pending callback results are drained: the last successful buffer wins, and a
-    /// callback OSStatus error is returned only when no frame arrived.
+    /// with a monotonic PTS advancing by 2000 ticks per call (60 Hz nominal at [`TIMESCALE`]) and
+    /// a unique `sourceFrameRefCon` submission tag, then all pending callback results are drained:
+    /// the last successful buffer wins, and a callback OSStatus error is returned only when no
+    /// frame arrived. The returned image records whether that newest result carries this call's
+    /// submission tag; a frame produced by an earlier submission is never attributed to the
+    /// current chunk.
     ///
     /// # Errors
     ///
@@ -529,7 +544,7 @@ impl VtStreamDecoder {
         codec: VideoCodec,
         bitstream: &[u8],
         is_keyframe: bool,
-    ) -> Result<Option<CFRetained<CVImageBuffer>>, String> {
+    ) -> Result<Option<DecodedImage>, String> {
         self.sample_scratch.clear();
         let converted = match codec {
             VideoCodec::H264 | VideoCodec::Hevc => {
@@ -547,13 +562,21 @@ impl VtStreamDecoder {
         // copies the bytes into a new block buffer and returns an owned sample buffer.
         let sample = unsafe { self.sample_buffer(&self.sample_scratch, is_keyframe) }
             .ok_or_else(|| "无法创建 CMSampleBuffer".to_string())?;
+        // Tag this submission so the callback can prove which decode call produced a frame.
+        // The pointer is an opaque integer tag that is never dereferenced.
+        let submission = self.next_submission;
+        self.next_submission = self.next_submission.wrapping_add(1);
+        let submission_tag =
+            ptr::without_provenance_mut(usize::try_from(submission).unwrap_or(usize::MAX));
         // SAFETY: the session is live, `sample` is a valid one-sample buffer matching the
-        // session's format, and the null output pointers configure callback-only delivery.
+        // session's format, and the source-frame refcon is only stored and passed back to the
+        // callback as an opaque tag without being dereferenced; the final null out pointer
+        // disables info flags.
         let status = unsafe {
             self.session.decode_frame(
                 &sample,
                 VTDecodeFrameFlags(0),
-                ptr::null_mut(),
+                submission_tag,
                 ptr::null_mut(),
             )
         };
@@ -562,22 +585,26 @@ impl VtStreamDecoder {
             return Err(format!("VideoToolbox 解码失败（OSStatus {status}）"));
         }
 
-        // One submission may emit zero or more callback results; keep the newest frame and
-        // remember the last error in case no frame arrived.
+        // One submission may emit zero or more callback results; keep the newest frame, remember
+        // which submission produced it, and keep the last error in case no frame arrived.
         let mut newest = None;
         let mut last_err = None;
-        while let Ok(item) = self.frames.try_recv() {
+        while let Ok((tag, item)) = self.frames.try_recv() {
             match item {
-                Ok(buf) => newest = Some(buf),
+                Ok(buf) => newest = Some((tag, buf)),
                 Err(code) => last_err = Some(code),
             }
         }
-        if newest.is_none()
-            && let Some(code) = last_err
-        {
-            return Err(format!("VideoToolbox 回调错误（OSStatus {code}）"));
-        }
-        Ok(newest)
+        let Some((tag, image)) = newest else {
+            if let Some(code) = last_err {
+                return Err(format!("VideoToolbox 回调错误（OSStatus {code}）"));
+            }
+            return Ok(None);
+        };
+        Ok(Some(DecodedImage {
+            image,
+            from_current_submission: tag == submission,
+        }))
     }
 
     /// Wraps `sample_bytes` in a `CMBlockBuffer` and a one-sample `CMSampleBuffer` with the
@@ -818,7 +845,7 @@ unsafe fn av1_format_description(
 /// only borrowed for the duration of the callback.
 unsafe extern "C-unwind" fn vt_decode_callback(
     refcon: *mut c_void,
-    _source_frame_refcon: *mut c_void,
+    source_frame_refcon: *mut c_void,
     status: i32,
     _info_flags: VTDecodeInfoFlags,
     image: *mut CVImageBuffer,
@@ -829,17 +856,18 @@ unsafe extern "C-unwind" fn vt_decode_callback(
         return;
     }
     // SAFETY: `refcon` is checked non-null and points to the live `CallbackCtx` installed as the
-    // session's output refcon.
+    // session's output refcon. The source-frame refcon is an opaque submission tag we passed in.
     let ctx = &*(refcon as *const CallbackCtx);
+    let submission = source_frame_refcon as usize as u64;
     if status != 0 {
-        let _ = ctx.tx.send(Err(status));
+        let _ = ctx.tx.send((submission, Err(status)));
         return;
     }
     if let Some(nn) = NonNull::new(image) {
         // SAFETY: VideoToolbox passes a valid `CVImageBuffer` for the duration of the callback;
         // retaining it takes an owned reference before returning.
         let retained = CFRetained::retain(nn);
-        let _ = ctx.tx.send(Ok(retained));
+        let _ = ctx.tx.send((submission, Ok(retained)));
     }
 }
 
@@ -1073,7 +1101,6 @@ pub fn run(
         let Some(pri_dec) = primary.as_mut() else {
             continue;
         };
-        let capture_pts_us = slot.lookup_pts_hint(chunk.track_id, chunk.frame_id);
 
         if is_dual {
             let Some(aux_dec) = aux.as_mut() else {
@@ -1088,15 +1115,30 @@ pub fn run(
             ) {
                 (Ok(Some(pri_img)), Ok(Some(aux_img))) => {
                     consecutive_errors = 0;
+                    // Only attribute this pair to the current chunk when both callbacks were
+                    // produced by this call's submission; delayed images publish unknown metadata.
+                    let confirmed =
+                        pri_img.from_current_submission && aux_img.from_current_submission;
+                    let (publish_track, publish_frame, capture_pts_us) = if confirmed {
+                        (
+                            chunk.track_id,
+                            chunk.frame_id,
+                            slot.lookup_pts_hint(chunk.track_id, chunk.frame_id),
+                        )
+                    } else {
+                        (0, 0, 0)
+                    };
+                    let pri_image = pri_img.image;
+                    let aux_image = aux_img.image;
                     let conv = metal.as_mut().expect("checked above");
                     match conv.convert_dual_nv12_color32(
-                        &pri_img,
-                        &aux_img,
+                        &pri_image,
+                        &aux_image,
                         chunk.width,
                         chunk.height,
                     ) {
                         Ok(pixels) => {
-                            let pf = fourcc_label(CVPixelBufferGetPixelFormatType(&pri_img));
+                            let pf = fourcc_label(CVPixelBufferGetPixelFormatType(&pri_image));
                             slot.set_decoder_info(
                                 format!(
                                     "VideoToolbox {} + Metal Dual-NV12 4:4:4",
@@ -1107,8 +1149,8 @@ pub fn run(
                             );
                             slot.record_decode_us(started.elapsed().as_micros() as u32);
                             slot.publish_color32_with_meta(
-                                chunk.track_id,
-                                chunk.frame_id,
+                                publish_track,
+                                publish_frame,
                                 capture_pts_us,
                                 chunk.width,
                                 chunk.height,
@@ -1135,9 +1177,20 @@ pub fn run(
         }
 
         match pri_dec.decode_image(chunk.codec, &chunk.bitstream, chunk.is_keyframe) {
-            Ok(Some(img)) => {
+            Ok(Some(decoded)) => {
                 consecutive_errors = 0;
                 keyframe_create_failures = 0;
+                let (publish_track, publish_frame, capture_pts_us) =
+                    if decoded.from_current_submission {
+                        (
+                            chunk.track_id,
+                            chunk.frame_id,
+                            slot.lookup_pts_hint(chunk.track_id, chunk.frame_id),
+                        )
+                    } else {
+                        (0, 0, 0)
+                    };
+                let img = decoded.image;
                 let pf_code = CVPixelBufferGetPixelFormatType(&img);
                 if let Some(conv) = metal.as_mut() {
                     match conv.convert_single_color32(
@@ -1159,8 +1212,8 @@ pub fn run(
                             );
                             slot.record_decode_us(started.elapsed().as_micros() as u32);
                             slot.publish_color32_with_meta(
-                                chunk.track_id,
-                                chunk.frame_id,
+                                publish_track,
+                                publish_frame,
                                 capture_pts_us,
                                 chunk.width,
                                 chunk.height,
@@ -1176,12 +1229,7 @@ pub fn run(
                     }
                 } else if let Some(frame) = unsafe { copy_bgra_cpu(&img, chunk.width, chunk.height) } {
                     slot.record_decode_us(started.elapsed().as_micros() as u32);
-                    slot.publish_with_meta(
-                        chunk.track_id,
-                        chunk.frame_id,
-                        capture_pts_us,
-                        frame,
-                    );
+                    slot.publish_with_meta(publish_track, publish_frame, capture_pts_us, frame);
                 }
             }
             Ok(None) => {}
