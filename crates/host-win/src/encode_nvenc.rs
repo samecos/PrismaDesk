@@ -279,12 +279,252 @@ pub struct NvencDriverCaps {
     pub av1_420: bool,
 }
 
-/// Opens a throwaway NVENC session on `d3d11_device_ptr` (`ID3D11Device*`) and queries
-/// `nvEncGetEncodeCaps` for the codecs PrismaDesk negotiates.
+/// Minimum even dimensions used for the one-shot 4:2:0 initialization probe.
+const NVENC_420_PROBE_WIDTH: u32 = 256;
+/// Minimum height for the one-shot 4:2:0 initialization probe (see `NVENC_420_PROBE_WIDTH`).
+const NVENC_420_PROBE_HEIGHT: u32 = 256;
+/// Probe frame rate advertised in `NV_ENC_INITIALIZE_PARAMS`.
+const NVENC_420_PROBE_FPS: u32 = 30;
+/// Low bitrate advertised in `NV_ENC_INITIALIZE_PARAMS` for the throwaway probe session.
+const NVENC_420_PROBE_BITRATE_BPS: u32 = 4_000_000;
+/// Upper bound on entries returned by NVENC GUID / input-format enumeration queries.
+const NVENC_420_PROBE_MAX_ENTRIES: u32 = 64;
+
+/// Why a codec failed the direct 4:2:0 capability probe; every variant maps to `false`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Nvenc420ProbeFailure {
+    /// A required NVENC entry point is missing from the loaded function table.
+    MissingApi(&'static str),
+    /// `nvEncGetEncodeGUIDCount` or `nvEncGetEncodeGUIDs` returned a non-success status.
+    CodecGuidQueryFailed(u32),
+    /// The driver did not enumerate the target codec GUID.
+    CodecGuidMissing,
+    /// `nvEncGetInputFormatCount` or `nvEncGetInputFormats` returned a non-success status.
+    InputFormatQueryFailed(u32),
+    /// The target codec does not accept the 8-bit NV12 input format.
+    Nv12Unsupported,
+    /// The throwaway initialization session could not be opened on the D3D11 device.
+    SessionOpenFailed,
+    /// `nvEncGetEncodePresetConfigEx` failed for the probe codec.
+    PresetConfigFailed(u32),
+    /// `nvEncInitializeEncoder` failed for the Main-profile NV12 probe configuration.
+    InitializeFailed(u32),
+    /// The probe was called for a codec other than HEVC or AV1 4:2:0.
+    UnsupportedCodec,
+}
+
+/// Pure decision logic for one codec's direct 4:2:0 probe.
 ///
-/// Tries NVENC API 13.1 and then 13.0 and destroys the probe handle before returning. Returns
-/// `None` when the device pointer is null, the NVENC library cannot be loaded or no session can
-/// be opened.
+/// The injected closures provide the driver results: enumerated codec GUIDs, the input formats
+/// accepted by the target codec, and a real one-shot initialization with the Main profile GUID and
+/// NV12 input. Any failed step becomes `false` at the caller; no result is silently defaulted.
+fn confirm_420_codec_probe<FG, FF, FI>(
+    codec_guid: NvEncGuid,
+    main_profile_guid: NvEncGuid,
+    list_encode_guids: FG,
+    list_input_formats: FF,
+    initialize_main_nv12: FI,
+) -> Result<(), Nvenc420ProbeFailure>
+where
+    FG: FnOnce() -> Result<Vec<NvEncGuid>, Nvenc420ProbeFailure>,
+    FF: FnOnce(NvEncGuid) -> Result<Vec<u32>, Nvenc420ProbeFailure>,
+    FI: FnOnce(NvEncGuid, NvEncGuid) -> Result<(), Nvenc420ProbeFailure>,
+{
+    let encode_guids = list_encode_guids()?;
+    if !encode_guids.contains(&codec_guid) {
+        return Err(Nvenc420ProbeFailure::CodecGuidMissing);
+    }
+    let input_formats = list_input_formats(codec_guid)?;
+    if !input_formats.contains(&(NvEncBufferFormat::Nv12 as u32)) {
+        return Err(Nvenc420ProbeFailure::Nv12Unsupported);
+    }
+    initialize_main_nv12(codec_guid, main_profile_guid)
+}
+
+/// Enumerates the codec GUIDs accepted by the driver session; failures are returned, not hidden.
+fn query_nvenc_encode_guids(
+    lib: &NvencDynamicLibrary,
+    handle: *mut c_void,
+) -> Result<Vec<NvEncGuid>, Nvenc420ProbeFailure> {
+    let count_fn = lib
+        .fns
+        .nv_enc_get_encode_guid_count
+        .ok_or(Nvenc420ProbeFailure::MissingApi("nvEncGetEncodeGUIDCount"))?;
+    let list_fn = lib
+        .fns
+        .nv_enc_get_encode_guids
+        .ok_or(Nvenc420ProbeFailure::MissingApi("nvEncGetEncodeGUIDs"))?;
+    let mut count = 0u32;
+    // SAFETY: `handle` is a live NVENC session and `count` is a valid out pointer.
+    let status = unsafe { count_fn(handle, &mut count) };
+    if status != NvEncStatus::Success as u32 {
+        return Err(Nvenc420ProbeFailure::CodecGuidQueryFailed(status));
+    }
+    let capacity = count.min(NVENC_420_PROBE_MAX_ENTRIES);
+    if capacity == 0 {
+        return Ok(Vec::new());
+    }
+    let mut guids = vec![NvEncGuid::default(); capacity as usize];
+    let mut written = 0u32;
+    // SAFETY: `guids` provides `capacity` entries and `written` is a valid out pointer.
+    let status = unsafe { list_fn(handle, guids.as_mut_ptr(), capacity, &mut written) };
+    if status != NvEncStatus::Success as u32 {
+        return Err(Nvenc420ProbeFailure::CodecGuidQueryFailed(status));
+    }
+    guids.truncate(written.min(capacity) as usize);
+    Ok(guids)
+}
+
+/// Enumerates the input buffer formats accepted by `codec_guid`; failures are returned.
+fn query_nvenc_input_formats(
+    lib: &NvencDynamicLibrary,
+    handle: *mut c_void,
+    codec_guid: NvEncGuid,
+) -> Result<Vec<u32>, Nvenc420ProbeFailure> {
+    let count_fn = lib
+        .fns
+        .nv_enc_get_input_format_count
+        .ok_or(Nvenc420ProbeFailure::MissingApi("nvEncGetInputFormatCount"))?;
+    let list_fn = lib
+        .fns
+        .nv_enc_get_input_formats
+        .ok_or(Nvenc420ProbeFailure::MissingApi("nvEncGetInputFormats"))?;
+    let mut count = 0u32;
+    // SAFETY: `handle` is a live NVENC session and `count` is a valid out pointer.
+    let status = unsafe { count_fn(handle, codec_guid, &mut count) };
+    if status != NvEncStatus::Success as u32 {
+        return Err(Nvenc420ProbeFailure::InputFormatQueryFailed(status));
+    }
+    let capacity = count.min(NVENC_420_PROBE_MAX_ENTRIES);
+    if capacity == 0 {
+        return Ok(Vec::new());
+    }
+    let mut formats = vec![0u32; capacity as usize];
+    let mut written = 0u32;
+    // SAFETY: `formats` provides `capacity` u32 entries matching `NV_ENC_BUFFER_FORMAT`, and
+    // `written` is a valid out pointer.
+    let status = unsafe {
+        list_fn(
+            handle,
+            codec_guid,
+            formats.as_mut_ptr(),
+            capacity,
+            &mut written,
+        )
+    };
+    if status != NvEncStatus::Success as u32 {
+        return Err(Nvenc420ProbeFailure::InputFormatQueryFailed(status));
+    }
+    formats.truncate(written.min(capacity) as usize);
+    Ok(formats)
+}
+
+/// Runs a real `nvEncInitializeEncoder` probe in a throwaway session with the target codec GUID,
+/// Main profile GUID, NV12 input and minimal legal dimensions, then destroys the session.
+fn initialize_nvenc_420_probe(
+    lib: &NvencDynamicLibrary,
+    api: NvencApiVersion,
+    d3d11_device_ptr: *mut c_void,
+    codec: VideoCodec,
+    codec_guid: NvEncGuid,
+    main_profile_guid: NvEncGuid,
+) -> Result<(), Nvenc420ProbeFailure> {
+    let preset_fn =
+        lib.fns
+            .nv_enc_get_encode_preset_config_ex
+            .ok_or(Nvenc420ProbeFailure::MissingApi(
+                "nvEncGetEncodePresetConfigEx",
+            ))?;
+    let initialize_fn = lib
+        .fns
+        .nv_enc_initialize_encoder
+        .ok_or(Nvenc420ProbeFailure::MissingApi("nvEncInitializeEncoder"))?;
+    let destroy_fn = lib
+        .fns
+        .nv_enc_destroy_encoder
+        .ok_or(Nvenc420ProbeFailure::MissingApi("nvEncDestroyEncoder"))?;
+    let handle = NvencHardwareEncoder::open_session(lib, api, d3d11_device_ptr)
+        .map_err(|_| Nvenc420ProbeFailure::SessionOpenFailed)?;
+    let result = (|| {
+        let tuning_info = NvEncTuningInfo::UltraLowLatency as u32;
+        let mut preset = NvEncPresetConfig::new(api);
+        // SAFETY: Calls an NVENC entry point with the live probe handle and valid stack pointers.
+        let status = unsafe {
+            preset_fn(
+                handle,
+                codec_guid,
+                NV_ENC_PRESET_P1_GUID,
+                tuning_info,
+                &mut preset,
+            )
+        };
+        if status != NvEncStatus::Success as u32 {
+            return Err(Nvenc420ProbeFailure::PresetConfigFailed(status));
+        }
+        let mut cfg = preset.preset_cfg;
+        cfg.profile_guid = main_profile_guid;
+        cfg.frame_field_mode = NV_ENC_PARAMS_FRAME_FIELD_MODE_FRAME;
+        cfg.frame_interval_p = 1;
+        cfg.rc_params.version = api.struct_version(1);
+        cfg.rc_params.rate_control_mode = NV_ENC_PARAMS_RC_CBR;
+        cfg.rc_params.average_bit_rate = NVENC_420_PROBE_BITRATE_BPS;
+        cfg.rc_params.max_bit_rate = NVENC_420_PROBE_BITRATE_BPS;
+        cfg.rc_params.flags |= rc_flags::ZERO_REORDER_DELAY;
+        match codec {
+            VideoCodec::Hevc => {
+                // SAFETY: `codec` selects the HEVC union member of the preset configuration.
+                let hevc = unsafe { &mut cfg.encode_codec_config.hevc };
+                hevc.flags = set_bits(hevc.flags, hevc_flags::CHROMA_FORMAT_IDC_SHIFT, 2, 1);
+                hevc.flags &= !hevc_flags::ENABLE_INTRA_REFRESH;
+                hevc.output_bit_depth = NV_ENC_BIT_DEPTH_8;
+                hevc.input_bit_depth = NV_ENC_BIT_DEPTH_8;
+            }
+            VideoCodec::Av1 => {
+                // SAFETY: `codec` selects the AV1 union member of the preset configuration.
+                let av1 = unsafe { &mut cfg.encode_codec_config.av1 };
+                av1.flags = set_bits(av1.flags, av1_flags::CHROMA_FORMAT_IDC_SHIFT, 2, 1);
+                av1.flags &= !av1_flags::ENABLE_INTRA_REFRESH;
+                av1.output_bit_depth = NV_ENC_BIT_DEPTH_8;
+                av1.input_bit_depth = NV_ENC_BIT_DEPTH_8;
+            }
+            VideoCodec::H264 => return Err(Nvenc420ProbeFailure::UnsupportedCodec),
+        }
+        let mut init = NvEncInitializeParams::new(api);
+        init.encode_guid = codec_guid;
+        init.preset_guid = NV_ENC_PRESET_P1_GUID;
+        init.encode_width = NVENC_420_PROBE_WIDTH;
+        init.encode_height = NVENC_420_PROBE_HEIGHT;
+        init.dar_width = NVENC_420_PROBE_WIDTH;
+        init.dar_height = NVENC_420_PROBE_HEIGHT;
+        init.frame_rate_num = NVENC_420_PROBE_FPS;
+        init.frame_rate_den = 1;
+        init.enable_encode_async = 0;
+        init.enable_ptd = 1;
+        init.encode_config = &mut cfg;
+        init.max_encode_width = NVENC_420_PROBE_WIDTH;
+        init.max_encode_height = NVENC_420_PROBE_HEIGHT;
+        init.tuning_info = tuning_info;
+        init.buffer_format = NvEncBufferFormat::Nv12 as u32;
+        // SAFETY: Calls an NVENC entry point with the live probe handle and a valid stack config.
+        let status = unsafe { initialize_fn(handle, &mut init) };
+        if status != NvEncStatus::Success as u32 {
+            return Err(Nvenc420ProbeFailure::InitializeFailed(status));
+        }
+        Ok(())
+    })();
+    // SAFETY: `handle` is the live probe session created above; it is destroyed on every path.
+    unsafe { destroy_fn(handle) };
+    result
+}
+
+/// Opens a throwaway NVENC session on `d3d11_device_ptr` (`ID3D11Device*`), queries
+/// `nvEncGetEncodeCaps` for 4:4:4/lossless/10-bit, and directly probes HEVC/AV1 4:2:0 support.
+///
+/// Each 4:2:0 bit requires the driver to enumerate the codec GUID, accept NV12 input, and
+/// initialize a throwaway Main-profile session at a minimal legal size. Any failed query or
+/// initialization reports `false` and is logged explicitly. Tries NVENC API 13.1 and then 13.0
+/// and destroys every probe handle before returning. Returns `None` when the device pointer is
+/// null, the NVENC library cannot be loaded or no session can be opened.
 pub fn probe_nvenc_driver_caps(d3d11_device_ptr: *mut c_void) -> Option<NvencDriverCaps> {
     if d3d11_device_ptr.is_null() {
         return None;
@@ -293,36 +533,83 @@ pub fn probe_nvenc_driver_caps(d3d11_device_ptr: *mut c_void) -> Option<NvencDri
         let Ok(lib) = NvencDynamicLibrary::try_load(api) else {
             continue;
         };
+        let Some(destroy) = lib.fns.nv_enc_destroy_encoder else {
+            debug!(
+                api = %format!("{}.{}", api.major, api.minor),
+                "NVENC capability probe skipped: nvEncDestroyEncoder is unavailable"
+            );
+            continue;
+        };
         let Ok(handle) = NvencHardwareEncoder::open_session(&lib, api, d3d11_device_ptr) else {
             continue;
         };
-        let cap = |codec: NvEncGuid, what: u32| {
-            NvencHardwareEncoder::query_cap(&lib, api, handle, codec, what).unwrap_or(0) != 0
+        let cap = |codec: NvEncGuid, what: u32| match NvencHardwareEncoder::query_cap(
+            &lib, api, handle, codec, what,
+        ) {
+            Some(value) => value != 0,
+            None => {
+                warn!(
+                    codec = ?codec,
+                    cap = what,
+                    "NVENC capability query failed; reporting capability unsupported"
+                );
+                false
+            }
         };
-        // NVENC has no dedicated 4:2:0 capability query: HEVC Main and AV1 Main are 4:2:0
-        // codecs, so the driver only reports positive maximum dimensions for codec GUIDs its
-        // encoder actually accepts.
-        let codec_supported = |codec: NvEncGuid| {
-            NvencHardwareEncoder::query_cap(&lib, api, handle, codec, NV_ENC_CAPS_WIDTH_MAX)
-                .unwrap_or(0)
-                > 0
-                && NvencHardwareEncoder::query_cap(&lib, api, handle, codec, NV_ENC_CAPS_HEIGHT_MAX)
-                    .unwrap_or(0)
-                    > 0
-        };
+        let hevc_444 = cap(NV_ENC_CODEC_HEVC_GUID, NV_ENC_CAPS_SUPPORT_YUV444_ENCODE);
+        let hevc_lossless = cap(NV_ENC_CODEC_HEVC_GUID, NV_ENC_CAPS_SUPPORT_LOSSLESS_ENCODE);
+        let hevc_10bit = cap(NV_ENC_CODEC_HEVC_GUID, NV_ENC_CAPS_SUPPORT_10BIT_ENCODE);
+        let av1_444 = cap(NV_ENC_CODEC_AV1_GUID, NV_ENC_CAPS_SUPPORT_YUV444_ENCODE);
+        let encode_guids = query_nvenc_encode_guids(&lib, handle);
+        let probe_420 =
+            |codec: VideoCodec, codec_guid: NvEncGuid, main_profile_guid: NvEncGuid| -> bool {
+                let result = confirm_420_codec_probe(
+                    codec_guid,
+                    main_profile_guid,
+                    || encode_guids.clone(),
+                    |guid| query_nvenc_input_formats(&lib, handle, guid),
+                    |guid, profile_guid| {
+                        initialize_nvenc_420_probe(
+                            &lib,
+                            api,
+                            d3d11_device_ptr,
+                            codec,
+                            guid,
+                            profile_guid,
+                        )
+                    },
+                );
+                match result {
+                    Ok(()) => true,
+                    Err(failure) => {
+                        warn!(
+                            ?codec,
+                            ?failure,
+                            "NVENC 4:2:0 capability probe failed; reporting codec unsupported"
+                        );
+                        false
+                    }
+                }
+            };
         let caps = NvencDriverCaps {
-            hevc_444: cap(NV_ENC_CODEC_HEVC_GUID, NV_ENC_CAPS_SUPPORT_YUV444_ENCODE),
-            hevc_lossless: cap(NV_ENC_CODEC_HEVC_GUID, NV_ENC_CAPS_SUPPORT_LOSSLESS_ENCODE),
-            hevc_10bit: cap(NV_ENC_CODEC_HEVC_GUID, NV_ENC_CAPS_SUPPORT_10BIT_ENCODE),
-            av1_444: cap(NV_ENC_CODEC_AV1_GUID, NV_ENC_CAPS_SUPPORT_YUV444_ENCODE),
-            hevc_420: codec_supported(NV_ENC_CODEC_HEVC_GUID),
-            av1_420: codec_supported(NV_ENC_CODEC_AV1_GUID),
+            hevc_444,
+            hevc_lossless,
+            hevc_10bit,
+            av1_444,
+            hevc_420: probe_420(
+                VideoCodec::Hevc,
+                NV_ENC_CODEC_HEVC_GUID,
+                NV_ENC_HEVC_PROFILE_MAIN_GUID,
+            ),
+            av1_420: probe_420(
+                VideoCodec::Av1,
+                NV_ENC_CODEC_AV1_GUID,
+                NV_ENC_AV1_PROFILE_MAIN_GUID,
+            ),
         };
-        if let Some(destroy) = lib.fns.nv_enc_destroy_encoder {
-            // SAFETY: Calls an NVENC entry point with the live session handle and pointers to valid
-            // stack parameter blocks created by this encoder.
-            unsafe { destroy(handle) };
-        }
+        // SAFETY: Calls an NVENC entry point with the live session handle and pointers to valid
+        // stack parameter blocks created by this encoder.
+        unsafe { destroy(handle) };
         return Some(caps);
     }
     None
@@ -436,12 +723,18 @@ pub struct NvencSessionConfig {
     /// Ordered single-stream 4:2:0 codecs in the client/host capability intersection, most
     /// preferred first.
     ///
-    /// Populated only by `negotiate` for single-stream 4:2:0 profiles; empty for legacy clients
-    /// without per-codec 4:2:0 capabilities, native 4:4:4/Dual-NV12 profiles and
-    /// `from_track_config` profiles, which keep the fixed H.264 4:2:0 compatibility retry. The
-    /// first-frame fallback chain advances past the active codec through this list so a failed
-    /// stream lands on the next mutually confirmed codec when one exists.
+    /// Populated by `negotiate` for single-stream 4:2:0 profiles and, for V2 clients with per-codec
+    /// 4:2:0 capabilities, for native 4:4:4 and Dual-NV12 profiles as well; empty for legacy
+    /// clients without per-codec 4:2:0 capabilities and for `from_track_config` profiles, which
+    /// keep the fixed H.264 4:2:0 compatibility retry. The first-frame fallback chain advances
+    /// past the active codec through this list so a failed stream lands on the next mutually
+    /// confirmed codec when one exists.
     pub negotiated_420_chain: Vec<VideoCodec>,
+    /// Index of the next candidate in `negotiated_420_chain` that has not been tried yet.
+    ///
+    /// Internal negotiation progress; starts at 0 and advances as first-frame fallbacks consume
+    /// confirmed candidates. Ignored while the chain is empty.
+    negotiated_420_next_index: usize,
 }
 
 impl NvencSessionConfig {
@@ -507,6 +800,7 @@ impl NvencSessionConfig {
                         dual_nv12_mode: false,
                         allow_h264_fallback: true,
                         negotiated_420_chain: Vec::new(),
+                        negotiated_420_next_index: 0,
                     }
                 } else if client.supports_dual_nv12_shader {
                     match client.supports_420 {
@@ -582,6 +876,7 @@ impl NvencSessionConfig {
                         dual_nv12_mode: false,
                         allow_h264_fallback: true,
                         negotiated_420_chain: Vec::new(),
+                        negotiated_420_next_index: 0,
                     }
                 } else if host_gpu.supports_hevc_444 && client.supports_hevc_444_hw {
                     Self {
@@ -606,6 +901,7 @@ impl NvencSessionConfig {
                         dual_nv12_mode: false,
                         allow_h264_fallback: true,
                         negotiated_420_chain: Vec::new(),
+                        negotiated_420_next_index: 0,
                     }
                 } else if client.supports_dual_nv12_shader {
                     match client.supports_420 {
@@ -680,6 +976,7 @@ impl NvencSessionConfig {
                         dual_nv12_mode: false,
                         allow_h264_fallback: true,
                         negotiated_420_chain: Vec::new(),
+                        negotiated_420_next_index: 0,
                     }
                 } else if client.supports_dual_nv12_shader
                     && !client.supports_hevc_444_hw
@@ -723,7 +1020,7 @@ impl NvencSessionConfig {
                             let codec = if host_gpu.supports_av1_420 && client.supports_av1_444_hw
                             {
                                 VideoCodec::Av1
-                            } else if client.supports_hevc_444_hw {
+                            } else if host_gpu.supports_hevc_420 && client.supports_hevc_444_hw {
                                 VideoCodec::Hevc
                             } else {
                                 VideoCodec::H264
@@ -741,6 +1038,21 @@ impl NvencSessionConfig {
                 }
             }
         };
+
+        // V2 clients advertise per-codec 4:2:0 decode capabilities. Native 4:4:4 profiles keep the
+        // complete ordered 4:2:0 intersection so a first-frame failure can fall through the
+        // mutually confirmed codecs instead of jumping straight to the fixed H.264 baseline.
+        // Legacy clients have no intersection metadata and keep the fixed compatibility retry.
+        if config.chroma == ChromaFormat::Yuv444Native {
+            if let Some(caps) = client.supports_420 {
+                config.negotiated_420_chain = Self::intersect_420_codecs(
+                    host_gpu,
+                    caps,
+                    Self::preference_420(requested_mode),
+                );
+                config.negotiated_420_next_index = 0;
+            }
+        }
 
         if client.supports_hdr10 {
             record_hdr10_downgrade(&mut config.degradation_reason);
@@ -802,16 +1114,16 @@ impl NvencSessionConfig {
             .collect()
     }
 
-    /// Picks the first codec in `preference` that the client declared decodable and the host can
-    /// encode in 4:2:0. Returns `None` when the intersection is empty.
-    fn pick_420_codec(
-        host_gpu: &GpuCapabilityProfile,
-        caps: Chroma420Caps,
-        preference: &[VideoCodec],
-    ) -> Option<VideoCodec> {
-        Self::intersect_420_codecs(host_gpu, caps, preference)
-            .into_iter()
-            .next()
+    /// Codec preference order for single-stream 4:2:0 fallback intersections.
+    fn preference_420(requested_mode: EncodeQualityMode) -> &'static [VideoCodec] {
+        match requested_mode {
+            EncodeQualityMode::AdaptiveWan => {
+                &[VideoCodec::Av1, VideoCodec::Hevc, VideoCodec::H264]
+            }
+            EncodeQualityMode::VisualLossless444 | EncodeQualityMode::HardwareLossless => {
+                &[VideoCodec::Hevc, VideoCodec::H264, VideoCodec::Av1]
+            }
+        }
     }
 
     /// Builds a single-stream 4:2:0 configuration for a client with per-codec 4:2:0 caps.
@@ -832,15 +1144,8 @@ impl NvencSessionConfig {
         target_fps: u16,
         max_bitrate_kbps: u32,
     ) -> Self {
-        let preference: &[VideoCodec] = match requested_mode {
-            EncodeQualityMode::AdaptiveWan => {
-                &[VideoCodec::Av1, VideoCodec::Hevc, VideoCodec::H264]
-            }
-            EncodeQualityMode::VisualLossless444 | EncodeQualityMode::HardwareLossless => {
-                &[VideoCodec::Hevc, VideoCodec::H264, VideoCodec::Av1]
-            }
-        };
-        let chain = Self::intersect_420_codecs(host_gpu, caps, preference);
+        let chain =
+            Self::intersect_420_codecs(host_gpu, caps, Self::preference_420(requested_mode));
         match chain.first().copied() {
             Some(codec) => {
                 let mut config = Self::build_standard_420(
@@ -888,7 +1193,8 @@ impl NvencSessionConfig {
         max_bitrate_kbps: u32,
     ) -> Self {
         let preference = [VideoCodec::H264, VideoCodec::Hevc, VideoCodec::Av1];
-        match Self::pick_420_codec(host_gpu, caps, &preference) {
+        let chain = Self::intersect_420_codecs(host_gpu, caps, &preference);
+        match chain.first().copied() {
             Some(codec) => {
                 let mut config = Self::build_dual_nv12(
                     host_gpu,
@@ -899,6 +1205,8 @@ impl NvencSessionConfig {
                     max_bitrate_kbps,
                 );
                 config.codec = codec;
+                config.negotiated_420_chain = chain;
+                config.negotiated_420_next_index = 0;
                 config
             }
             None => Self::build_negotiated_420(
@@ -971,6 +1279,7 @@ impl NvencSessionConfig {
             dual_nv12_mode: true,
             allow_h264_fallback: true,
             negotiated_420_chain: Vec::new(),
+            negotiated_420_next_index: 0,
         }
     }
 
@@ -1015,6 +1324,7 @@ impl NvencSessionConfig {
             dual_nv12_mode: false,
             allow_h264_fallback: true,
             negotiated_420_chain: Vec::new(),
+            negotiated_420_next_index: 0,
         }
     }
 
@@ -1104,6 +1414,7 @@ impl NvencSessionConfig {
             dual_nv12_mode: is_dual,
             allow_h264_fallback: true,
             negotiated_420_chain: Vec::new(),
+            negotiated_420_next_index: 0,
         }
     }
 
@@ -2838,7 +3149,7 @@ pub fn create_best_encoder_checked(
                 match create(fallback.clone()) {
                     Ok(encoder) => {
                         return Ok(Box::new(first_frame_fallback::OneShotEncoder::new(
-                            encoder, create, true,
+                            encoder, create, false,
                         )));
                     }
                     Err(next_err) => {

@@ -8,44 +8,41 @@ use super::{
     VideoEncoderBackend,
 };
 
-/// Returns the next fallback after the negotiated stream cannot produce a first frame.
-///
-/// A single-stream 4:2:0 profile negotiated from the client/host intersection advances to the
-/// next codec both sides confirmed (`negotiated_420_chain`), so a failed stream lands on the
-/// confirmed intersection when one exists instead of only the fixed baseline. H.264 4:2:0 is
-/// the terminal profile: a failure there is returned to the caller instead of starting another
-/// codec/rebuild cycle. Other profiles keep the fixed H.264 4:2:0 compatibility retry; a
-/// configuration whose client declared H.264 4:2:0 undecodable has no fixed retry either,
-/// because the client could not decode the fallback stream.
-pub(super) fn once(config: &NvencSessionConfig) -> Option<NvencSessionConfig> {
-    if config.chroma == ChromaFormat::Yuv420 && !config.dual_nv12_mode {
-        if let Some(position) = config
-            .negotiated_420_chain
-            .iter()
-            .position(|&codec| codec == config.codec)
-        {
-            let Some(&next_codec) = config.negotiated_420_chain.get(position + 1) else {
-                // The active codec is the last confirmed member of the negotiated intersection.
-                return None;
-            };
-            let mut fallback = NvencSessionConfig::build_standard_420(
-                next_codec,
-                config.requested_quality_mode,
-                config.width,
-                config.height,
-                config.target_fps,
-                config.max_bitrate_kbps,
-            );
-            fallback.allow_h264_fallback = config.allow_h264_fallback;
-            fallback.negotiated_420_chain = config.negotiated_420_chain.clone();
-            fallback.degradation_reason = Some(if next_codec == VideoCodec::H264 {
-                "first frame setup failed for the negotiated 4:2:0 codec; retrying once with H.264 4:2:0"
-            } else {
-                "first frame setup failed for the negotiated 4:2:0 codec; retrying with the next codec confirmed by both sides"
-            });
-            return Some(fallback);
+/// Advances through the confirmed 4:2:0 intersection, skipping the active codec and any
+/// candidate already consumed by the cursor.
+fn next_confirmed_420_fallback(config: &NvencSessionConfig) -> Option<NvencSessionConfig> {
+    let chain = &config.negotiated_420_chain;
+    let mut next_index = config.negotiated_420_next_index;
+    while let Some(&codec) = chain.get(next_index) {
+        next_index += 1;
+        if codec == config.codec {
+            continue;
         }
+        let mut fallback = NvencSessionConfig::build_standard_420(
+            codec,
+            config.requested_quality_mode,
+            config.width,
+            config.height,
+            config.target_fps,
+            config.max_bitrate_kbps,
+        );
+        fallback.allow_h264_fallback = config.allow_h264_fallback;
+        fallback.negotiated_420_chain = chain.clone();
+        fallback.negotiated_420_next_index = next_index;
+        fallback.degradation_reason = Some(if codec == VideoCodec::H264 {
+            "first frame setup failed for the negotiated 4:2:0 codec; retrying once with H.264 4:2:0"
+        } else {
+            "first frame setup failed for the negotiated 4:2:0 codec; retrying with the next codec confirmed by both sides"
+        });
+        return Some(fallback);
     }
+    None
+}
+
+/// Returns the fixed H.264 4:2:0 compatibility retry for profiles without remaining confirmed
+/// chain candidates. H.264 4:2:0 itself is terminal, and clients that declared it undecodable
+/// never receive it.
+fn fixed_h264_fallback(config: &NvencSessionConfig) -> Option<NvencSessionConfig> {
     if !config.allow_h264_fallback {
         return None;
     }
@@ -61,10 +58,26 @@ pub(super) fn once(config: &NvencSessionConfig) -> Option<NvencSessionConfig> {
         config.max_bitrate_kbps,
     );
     fallback.allow_h264_fallback = config.allow_h264_fallback;
+    // Keep the exhausted intersection metadata so the fixed baseline remains terminal.
+    fallback.negotiated_420_chain = config.negotiated_420_chain.clone();
+    fallback.negotiated_420_next_index = fallback.negotiated_420_chain.len();
     fallback.degradation_reason = Some(
         "first frame setup failed for the negotiated codec/chroma; retrying once with H.264 4:2:0",
     );
     Some(fallback)
+}
+
+/// Returns the next fallback after the negotiated stream cannot produce a first frame.
+///
+/// A configuration negotiated from the client/host 4:2:0 intersection (single-stream 4:2:0 and,
+/// for V2 clients, native 4:4:4 or Dual-NV12 as well) advances through the remaining confirmed
+/// codecs in `negotiated_420_chain`. The fixed H.264 4:2:0 compatibility retry is used only once
+/// the confirmed intersection is exhausted or when no intersection metadata exists (legacy
+/// clients and `from_track_config`). A configuration whose client declared H.264 4:2:0
+/// undecodable has no fixed retry either, because the client could not decode the fallback
+/// stream.
+pub(super) fn once(config: &NvencSessionConfig) -> Option<NvencSessionConfig> {
+    next_confirmed_420_fallback(config).or_else(|| fixed_h264_fallback(config))
 }
 
 /// Adds the first-frame fallback chain to failures that occur during lazy first-frame
@@ -128,11 +141,6 @@ where
         initial_config: NvencSessionConfig,
         first_err: EncoderError,
     ) -> Result<Vec<EncodedFrameOutput>, EncoderError> {
-        if self.retry_blocked {
-            return Err(self.fail_terminal(format!(
-                "the track already used its H.264 4:2:0 compatibility retry: {first_err}"
-            )));
-        }
         // The replacement encoder starts at the frame id the old backend would have used next,
         // so ids stay continuous across the swap.
         let next_frame_id = self.encoder.last_frame_id().wrapping_add(1);
@@ -141,9 +149,20 @@ where
         let mut last_err = initial_error.clone();
         let mut retries = 0usize;
         loop {
-            let Some(fallback_config) = failed_config.fallback_after_first_frame_failure() else {
+            // A previously consumed compatibility retry still allows the remaining confirmed
+            // chain candidates; it only suppresses the fixed H.264 baseline.
+            let next_fallback = if self.retry_blocked {
+                next_confirmed_420_fallback(&failed_config)
+            } else {
+                failed_config.fallback_after_first_frame_failure()
+            };
+            let Some(fallback_config) = next_fallback else {
                 let reason = if retries == 0 {
-                    if failed_config.allow_h264_fallback {
+                    if self.retry_blocked {
+                        format!(
+                            "the track already used its H.264 4:2:0 compatibility retry: {first_err}"
+                        )
+                    } else if failed_config.allow_h264_fallback {
                         format!("terminal H.264 4:2:0 could not encode its first frame: {last_err}")
                     } else {
                         format!(
@@ -176,13 +195,18 @@ where
             let mut fallback = match (self.create)(fallback_config.clone()) {
                 Ok(encoder) => encoder,
                 Err(fallback_err) => {
-                    return Err(self.fail_terminal(format!(
-                        "{:?} {:?} fallback creation failed after {:?} {:?} failed with {initial_error}: {fallback_err}",
+                    // A candidate that cannot be created is recorded and skipped so the rest of
+                    // the confirmed chain is still tried before the track becomes terminal.
+                    self.pending_fallback_config = None;
+                    last_err = format!(
+                        "{:?} {:?} fallback creation failed after {:?} {:?}: {fallback_err}",
                         fallback_config.codec,
                         fallback_config.chroma,
                         failed_config.codec,
                         failed_config.chroma
-                    )));
+                    );
+                    failed_config = fallback_config;
+                    continue;
                 }
             };
             fallback.set_next_frame_id(next_frame_id);
