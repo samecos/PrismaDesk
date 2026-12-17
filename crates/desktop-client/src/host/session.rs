@@ -2109,9 +2109,11 @@ async fn run_egress_task(
                                 admit_critical_control(&transport, &message, &media).await
                             {
                                 // The host ends its own session here; it does not send a close
-                                // or a synthetic removal. A direct-UDP peer learns only from
-                                // connection loss or its idle timeout (10 s by default) and
-                                // keeps rendering its last received frame in the meantime.
+                                // or a synthetic removal. The peer learns only from its inbound
+                                // idle timeout (10 s by default) or a rejected `AuthResult`;
+                                // transport errors are transient for the client and a relay TCP
+                                // disconnect fails back to the UDP relay. It keeps rendering its
+                                // last received frame in the meantime.
                                 warn!(
                                     %reason,
                                     "critical control message could not be queued; ending host session"
@@ -2319,8 +2321,9 @@ fn uses_unreliable_control_path(message: &ControlMessage) -> bool {
 /// close packet, so the peer can only learn of host loss through its inbound idle timeout
 /// (10 s by default); the client enters `Failed` only from that timeout or an
 /// `AuthResult { accepted: false }`, treats `recv_event` errors as transient, and a relay TCP
-/// disconnect is treated as transient and fails back to the UDP relay instead of ending the
-/// session. During that window the peer keeps rendering its last received frame. Ending the host
+/// disconnect is treated as transient and fails back to the UDP relay when an active
+/// `RelayTls443` path with a valid relay ticket exists, instead of ending the session. During
+/// that window the peer keeps rendering its last received frame. Ending the host
 /// session must not be read as the peer having already removed the track.
 async fn admit_critical_control(
     transport: &HybridSessionTransport,
