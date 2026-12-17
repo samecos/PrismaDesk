@@ -368,6 +368,8 @@ struct AudioSharedState {
     queued_us_atomic: AtomicU64,
     /// Total number of packets accepted by `push_packet`.
     packets_received: AtomicU64,
+    /// Cumulative receive count at the latest flush, used to suppress the restart warm-up gap.
+    packets_received_at_flush: AtomicU64,
 }
 
 /// Linear-interpolation stereo resampler + A/V drift compensator owned by the audio output thread.
@@ -640,7 +642,8 @@ impl DriftResampler {
 
         if had_underrun
             && !shared.muted.load(Ordering::Relaxed)
-            && shared.packets_received.load(Ordering::Relaxed) > 0
+            && shared.packets_received.load(Ordering::Relaxed)
+                > shared.packets_received_at_flush.load(Ordering::Relaxed)
         {
             clock.inc_underrun();
         }
@@ -713,6 +716,7 @@ impl AudioPlayer {
             rms_bits: AtomicU32::new(0.0f32.to_bits()),
             queued_us_atomic: AtomicU64::new(0),
             packets_received: AtomicU64::new(0),
+            packets_received_at_flush: AtomicU64::new(0),
         });
         let stop = Arc::new(AtomicBool::new(false));
 
@@ -813,6 +817,10 @@ impl AudioPlayer {
     /// Invalidates pending audio and asks the render thread to discard its current chunk.
     fn clear_pending(&self) {
         let mut queue = self.shared.queue.lock();
+        self.shared.packets_received_at_flush.store(
+            self.shared.packets_received.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
         self.shared.flush_generation.fetch_add(1, Ordering::AcqRel);
         queue.chunks.clear();
         queue.total_queued_us = 0;
@@ -1418,6 +1426,48 @@ mod tests {
         assert_eq!(resampler.last_pts_us, None);
         assert_eq!(player.clock.underruns(), 0);
         assert_eq!(player.rms_level(), 0.0);
+    }
+
+    #[test]
+    fn audio_unmute_warmup_skips_underruns_without_resetting_received_total() {
+        let clock = AvSyncClock::new();
+        let mut player = AudioPlayer::spawn_headless(clock);
+        player.stop();
+        let mut resampler = DriftResampler::new();
+        let mut out = [[0.0; 2]; 960];
+
+        player.push_packet(make_48khz_sine_packet(0, 60_000_000, 440.0, 0.5));
+        resampler.render_stereo(&player.shared, &player.clock, 48_000, None, &mut out);
+        assert_eq!(player.clock.underruns(), 1);
+        assert_eq!(player.telemetry().packets_received, 1);
+
+        for cycle in 1..=5u32 {
+            player.set_muted(true);
+            player.set_muted(false);
+            let underruns_before_warmup = player.clock.underruns();
+            let mut warmup = [[0.0; 2]; 16];
+            resampler.render_stereo(
+                &player.shared,
+                &player.clock,
+                48_000,
+                None,
+                &mut warmup,
+            );
+            assert_eq!(player.clock.underruns(), underruns_before_warmup);
+
+            player.push_packet(make_48khz_sine_packet(
+                cycle,
+                60_100_000 + u64::from(cycle) * 10_000,
+                440.0,
+                0.5,
+            ));
+            assert_eq!(player.telemetry().packets_received, u64::from(cycle) + 1);
+            resampler.render_stereo(&player.shared, &player.clock, 48_000, None, &mut out);
+            assert_eq!(player.clock.underruns(), underruns_before_warmup + 1);
+        }
+
+        assert_eq!(player.telemetry().packets_received, 6);
+        assert_eq!(player.clock.underruns(), 6);
     }
 
     fn verify_plus_35ms_skew_convergence(mut player: AudioPlayer, label: &str) {
