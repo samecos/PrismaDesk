@@ -136,6 +136,21 @@ static void TestControlPipe()
     ControlCommand cmd;
     Check(!ParseControlLine(R"({"op":"stats"})", cmd), "stats needs an id");
     Check(!ParseControlLine(R"({"op":"stats","display_id":-1})", cmd), "reject negative id");
+    Check(ParseControlLine(R"({"op":"capabilities","request_id":1})", cmd) &&
+          cmd.kind == ControlCommand::Kind::Capabilities && cmd.display_id == 0,
+          "capabilities defaults to display id zero");
+    Check(ParseControlLine(R"({"op":"capabilities","request_id":1,"display_id":0})", cmd),
+          "capabilities accepts explicit zero");
+    for (const auto line : {
+             R"({"op":"capabilities","request_id":1,"display_id":-1})",
+             R"({"op":"capabilities","request_id":1,"display_id":1})",
+             R"({"op":"capabilities","request_id":1,"display_id":"0"})",
+             R"({"op":"capabilities","request_id":1,"display_id":true})",
+             R"({"op":"capabilities","request_id":1,"display_id":4294967296})",
+         })
+    {
+        Check(!ParseControlLine(line, cmd), "reject invalid capabilities display id");
+    }
     const auto name = LR"(\\.\pipe\PrismaDeskIddTests-)" + std::to_wstring(GetCurrentProcessId());
     ControlPipeServer server(name);
     FrameStats stats;

@@ -6,13 +6,16 @@
 //! - Registered `"HTML Format"` (`CF_HTML`) <-> `ClipboardPayload::Html(String)`.
 //! - Registered `"PNG"` format and `CF_DIB` <-> `ClipboardPayload::ImagePng(Vec<u8>)`. Encoding
 //!   uses the standard `png` crate (compressed DEFLATE); decoding uses a self-contained RFC 1951
-//!   DEFLATE decoder with an Adler-32 check and Win32 `CF_DIB` fallbacks.
+//!   DEFLATE decoder with an Adler-32 check and Win32 `CF_DIB` fallbacks. Animated PNG (APNG)
+//!   payloads carrying `acTL` or `fcTL` chunks are rejected and never written.
 //! - `ClipboardPayload::FileDropOffer` is never read from or written to the OS clipboard;
 //!   the writer rejects it before clearing anything.
 //!
 //! Invariants:
 //! - Every OS clipboard access is serialized through one `OpenClipboard(None)` lock with short
 //!   retry backoff, because other Windows processes may hold the clipboard briefly.
+//! - Writes prepare clipboard format ids and Win32 global-memory blocks before opening or
+//!   emptying the clipboard, so preparation failures preserve the existing clipboard contents.
 //! - Payloads larger than [`MAX_CLIPBOARD_SYNC_BYTES`] are rejected with
 //!   [`ClipboardError::PayloadTooLarge`]; raw Win32 clipboard blobs are capped at four times that
 //!   limit before decoding.
@@ -148,17 +151,29 @@ struct PreparedClipboardWrite {
     fallbacks: Vec<(ClipboardWriteFormat, Vec<u8>)>,
 }
 
-/// Destination for clipboard clear and raw-format writes.
+/// Destination for two-phase clipboard writes: prepare every format first, then clear and commit.
 ///
 /// Production writes go through the Win32 sink; tests use a fake clipboard to assert that
-/// rejected payloads never call [`ClipboardSink::clear`] or [`ClipboardSink::write`].
+/// rejected payloads never call [`ClipboardSink::prepare`], [`ClipboardSink::clear`], or
+/// [`ClipboardSink::commit`].
 #[cfg(any(windows, test))]
 trait ClipboardSink {
-    /// Empties the clipboard before a validated payload is written.
+    /// Platform representation of one format block prepared before the clipboard is mutated.
+    type Prepared;
+
+    /// Resolves the platform format id and prepares one raw format block without opening or
+    /// mutating the clipboard.
+    fn prepare(
+        &mut self,
+        format: ClipboardWriteFormat,
+        bytes: &[u8],
+    ) -> Result<Self::Prepared, ClipboardError>;
+
+    /// Empties the clipboard so a prepared primary block can be installed.
     fn clear(&mut self) -> Result<(), ClipboardError>;
 
-    /// Writes one raw format block.
-    fn write(&mut self, format: ClipboardWriteFormat, bytes: &[u8]) -> Result<(), ClipboardError>;
+    /// Installs one block returned by [`ClipboardSink::prepare`].
+    fn commit(&mut self, prepared: Self::Prepared) -> Result<(), ClipboardError>;
 }
 
 /// Encodes `text` as NUL-terminated UTF-16LE bytes for `CF_UNICODETEXT`.
@@ -176,7 +191,9 @@ fn utf16_nul_terminated(text: &str) -> Vec<u8> {
 ///
 /// Every chunk must fit exactly in the input and have a valid CRC. The first chunk must be a
 /// 13-byte IHDR with nonzero dimensions bounded by the existing decoded-image safety limit. At
-/// least one IDAT and one final, empty IEND are required; trailing bytes are rejected. The `png`
+/// least one IDAT and one final, empty IEND are required; trailing bytes are rejected. Animated
+/// PNG (APNG) data is rejected whenever an `acTL` animation-control or `fcTL` frame-control chunk
+/// is present, even when the `png` decoder would ignore a malformed control chunk. The `png`
 /// decoder then validates the actual image stream, including corrupt IDAT data that has valid
 /// chunk framing and CRCs.
 fn validate_png_for_clipboard(png_bytes: &[u8]) -> Result<(), ClipboardError> {
@@ -256,6 +273,11 @@ fn validate_png_for_clipboard(png_bytes: &[u8]) -> Result<(), ClipboardError> {
         }
 
         match chunk_type {
+            b"acTL" | b"fcTL" => {
+                return Err(ClipboardError::InvalidImage(
+                    "animated PNG (APNG) is not supported".into(),
+                ));
+            }
             b"IDAT" => saw_idat = true,
             b"IEND" => {
                 if data_len != 0 {
@@ -286,6 +308,11 @@ fn validate_png_for_clipboard(png_bytes: &[u8]) -> Result<(), ClipboardError> {
     let mut reader = decoder
         .read_info()
         .map_err(|err| ClipboardError::InvalidImage(format!("PNG header decode failed: {err}")))?;
+    if reader.info().animation_control().is_some() || reader.info().frame_control().is_some() {
+        return Err(ClipboardError::InvalidImage(
+            "animated PNG (APNG) is not supported".into(),
+        ));
+    }
     let buffer_size = reader.output_buffer_size().ok_or_else(|| {
         ClipboardError::InvalidImage("PNG decoded size exceeds safety limits".into())
     })?;
@@ -305,7 +332,7 @@ fn validate_png_for_clipboard(png_bytes: &[u8]) -> Result<(), ClipboardError> {
 ///
 /// Rejects payloads above [`MAX_CLIPBOARD_SYNC_BYTES`], a `FileDropOffer` (metadata only; file
 /// transfer is not implemented), and PNG data whose chunk structure, CRCs, or image stream is
-/// invalid.
+/// invalid or whose chunks mark it as an animated/multi-frame APNG.
 fn validate_writable_payload(payload: &ClipboardPayload) -> Result<(), ClipboardError> {
     let len = clipboard_payload_byte_len(payload);
     if len > MAX_CLIPBOARD_SYNC_BYTES {
@@ -366,25 +393,38 @@ fn prepare_clipboard_write(
     }
 }
 
-/// Clears `sink` and writes `prepared`, propagating primary-write failures and ignoring
-/// best-effort fallback failures.
+/// Prepares every format on `sink`, then clears the clipboard and installs the primary block.
+///
+/// Preparation (format-id resolution and Win32 global-memory allocation) runs before
+/// [`ClipboardSink::clear`], so a primary preparation failure propagates without opening or
+/// emptying the clipboard and leaves existing contents intact. Fallback preparation and commit
+/// failures are ignored because fallbacks are best-effort. The remaining failure window after
+/// `clear` is the primary [`ClipboardSink::commit`] call: if it fails after a successful clear,
+/// the clipboard is left empty.
 #[cfg(any(windows, test))]
 fn execute_prepared_write<S: ClipboardSink>(
     prepared: &PreparedClipboardWrite,
     sink: &mut S,
 ) -> Result<(), ClipboardError> {
-    sink.clear()?;
-    sink.write(prepared.primary.0, &prepared.primary.1)?;
+    let primary = sink.prepare(prepared.primary.0, &prepared.primary.1)?;
+    let mut fallbacks = Vec::with_capacity(prepared.fallbacks.len());
     for (format, bytes) in &prepared.fallbacks {
-        let _ = sink.write(*format, bytes);
+        if let Ok(fallback) = sink.prepare(*format, bytes) {
+            fallbacks.push(fallback);
+        }
+    }
+    sink.clear()?;
+    sink.commit(primary)?;
+    for fallback in fallbacks {
+        let _ = sink.commit(fallback);
     }
     Ok(())
 }
 
-/// Validates `payload` before touching `sink`, then clears and writes it.
+/// Validates and prepares `payload` before touching `sink`, then clears and commits it.
 ///
-/// Invalid, oversized, or unsupported payloads return an error without calling
-/// [`ClipboardSink::clear`] or [`ClipboardSink::write`], preserving existing contents.
+/// Invalid, oversized, unsupported, or un-preparable payloads return an error without calling
+/// [`ClipboardSink::clear`] or [`ClipboardSink::commit`], preserving existing contents.
 #[cfg(test)]
 fn write_clipboard_payload<S: ClipboardSink>(
     payload: &ClipboardPayload,
@@ -1180,7 +1220,8 @@ impl WinClipboardManager {
     /// [`ClipboardError::PayloadTooLarge`] when [`clipboard_payload_byte_len`] exceeds
     /// [`MAX_CLIPBOARD_SYNC_BYTES`], [`ClipboardError::UnsupportedPayload`] for a
     /// `FileDropOffer` (file transfer is not implemented), and [`ClipboardError::InvalidImage`]
-    /// when PNG chunk structure, CRCs, or image data are invalid. Rejected payloads preserve the
+    /// when PNG chunk structure, CRCs, or image data are invalid or the PNG is an animated APNG.
+    /// Rejected payloads preserve the
     /// previous clipboard
     /// contents. In `dry_run` mode a valid payload is only stored in memory and the simulated
     /// sequence/hash are recorded.
@@ -1411,20 +1452,50 @@ mod win32_clip {
         }
     }
 
-    /// Allocates a moveable global-memory block, copies `bytes` into it, and hands it to
-    /// `SetClipboardData(format, ...)`.
+    /// A format id and moveable global-memory block prepared before the clipboard is opened.
     ///
-    /// The caller must already hold the clipboard lock. A zero format id (failed registration)
-    /// returns [`ClipboardError::Platform`]. On success `SetClipboardData` takes ownership of the
-    /// block; on failure or unlock error the block is freed here.
-    fn set_raw_clipboard_bytes(format: u32, bytes: &[u8]) -> Result<(), ClipboardError> {
-        if format == 0 {
+    /// Dropping the block before it is handed to `SetClipboardData` frees the allocation, so a
+    /// preparation failure or an aborted commit never leaks global memory.
+    struct PreparedClipboardBlock {
+        format_id: u32,
+        hglobal: Option<HGLOBAL>,
+    }
+
+    impl Drop for PreparedClipboardBlock {
+        fn drop(&mut self) {
+            if let Some(hglobal) = self.hglobal.take() {
+                // SAFETY: `hglobal` was allocated by `GlobalAlloc` and never transferred to
+                // `SetClipboardData`; freeing it releases the prepared block exactly once.
+                unsafe {
+                    let _ = GlobalFree(Some(hglobal));
+                }
+            }
+        }
+    }
+
+    /// Resolves `format` to a Win32 format id and allocates a moveable global-memory block
+    /// containing `bytes`, without opening or mutating the clipboard.
+    ///
+    /// A zero format id (failed registration) or a failed allocation returns
+    /// [`ClipboardError::Platform`] and leaves the clipboard untouched. The returned block owns
+    /// the allocation until it is committed or dropped.
+    fn prepare_raw_clipboard_bytes(
+        format: ClipboardWriteFormat,
+        bytes: &[u8],
+    ) -> Result<PreparedClipboardBlock, ClipboardError> {
+        let format_id = match format {
+            ClipboardWriteFormat::UnicodeText => CF_UNICODETEXT_FMT,
+            ClipboardWriteFormat::Html => html_clipboard_format(),
+            ClipboardWriteFormat::Png => png_clipboard_format(),
+            ClipboardWriteFormat::Dib => CF_DIB_FMT,
+        };
+        if format_id == 0 {
             return Err(ClipboardError::Platform(
                 "invalid clipboard format id 0".into(),
             ));
         }
         // SAFETY: the allocated HGLOBAL is locked, filled within its `bytes.len()` bounds, and
-        // transferred or freed on every path; the caller holds the clipboard lock.
+        // unlocked before returning; ownership moves into `PreparedClipboardBlock`.
         unsafe {
             let hglobal = GlobalAlloc(GMEM_MOVEABLE, bytes.len().max(1))
                 .map_err(|e| ClipboardError::Platform(format!("GlobalAlloc: {e}")))?;
@@ -1437,15 +1508,11 @@ mod win32_clip {
                 std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr as *mut u8, bytes.len());
             }
             let _ = GlobalUnlock(hglobal);
-
-            if let Err(err) = SetClipboardData(format, Some(HANDLE(hglobal.0))) {
-                let _ = GlobalFree(Some(hglobal));
-                return Err(ClipboardError::Platform(format!(
-                    "SetClipboardData(fmt={format}): {err}"
-                )));
-            }
+            Ok(PreparedClipboardBlock {
+                format_id,
+                hglobal: Some(hglobal),
+            })
         }
-        Ok(())
     }
 
     /// Copies the raw bytes of clipboard `format` into a `Vec`, or returns `Ok(None)` if the
@@ -1489,47 +1556,81 @@ mod win32_clip {
 
     /// Win32 clipboard sink used by [`write_os_clipboard`].
     ///
-    /// The caller holds the clipboard lock for the duration of `clear` and every `write`.
-    struct Win32ClipboardSink;
+    /// `prepare` resolves format ids and allocates global-memory blocks without opening the
+    /// clipboard. `clear` lazily acquires the clipboard lock with backoff and empties the
+    /// clipboard; the lock is held until the sink is dropped after every commit.
+    struct Win32ClipboardSink {
+        guard: Option<ClipboardLockGuard>,
+    }
+
+    impl Win32ClipboardSink {
+        fn new() -> Self {
+            Self { guard: None }
+        }
+    }
 
     impl ClipboardSink for Win32ClipboardSink {
+        type Prepared = PreparedClipboardBlock;
+
+        fn prepare(
+            &mut self,
+            format: ClipboardWriteFormat,
+            bytes: &[u8],
+        ) -> Result<PreparedClipboardBlock, ClipboardError> {
+            prepare_raw_clipboard_bytes(format, bytes)
+        }
+
         fn clear(&mut self) -> Result<(), ClipboardError> {
-            // SAFETY: the caller holds the clipboard lock until the write completes.
+            if self.guard.is_none() {
+                self.guard = Some(ClipboardLockGuard::open_with_backoff()?);
+            }
+            // SAFETY: `self.guard` keeps the clipboard open until the sink is dropped after every
+            // commit completes.
             unsafe {
                 EmptyClipboard()
                     .map_err(|e| ClipboardError::Platform(format!("EmptyClipboard: {e}")))
             }
         }
 
-        fn write(
-            &mut self,
-            format: ClipboardWriteFormat,
-            bytes: &[u8],
-        ) -> Result<(), ClipboardError> {
-            let format_id = match format {
-                ClipboardWriteFormat::UnicodeText => CF_UNICODETEXT_FMT,
-                ClipboardWriteFormat::Html => html_clipboard_format(),
-                ClipboardWriteFormat::Png => png_clipboard_format(),
-                ClipboardWriteFormat::Dib => CF_DIB_FMT,
-            };
-            set_raw_clipboard_bytes(format_id, bytes)
+        fn commit(&mut self, mut prepared: PreparedClipboardBlock) -> Result<(), ClipboardError> {
+            let format_id = prepared.format_id;
+            let hglobal = prepared.hglobal.take().ok_or_else(|| {
+                ClipboardError::Platform("prepared clipboard block missing handle".into())
+            })?;
+            // SAFETY: `self.guard` holds the clipboard open; on success `SetClipboardData`
+            // takes ownership of the moveable global block, so the handle is not restored. On
+            // failure the handle is restored so `PreparedClipboardBlock::drop` frees it.
+            match unsafe { SetClipboardData(format_id, Some(HANDLE(hglobal.0))) } {
+                Ok(_) => Ok(()),
+                Err(err) => {
+                    prepared.hglobal = Some(hglobal);
+                    Err(ClipboardError::Platform(format!(
+                        "SetClipboardData(fmt={format_id}): {err}"
+                    )))
+                }
+            }
         }
     }
 
     /// Replaces the OS clipboard contents with `payload`.
     ///
-    /// Validates `payload` and prepares every format before opening the clipboard, so an
-    /// unsupported `FileDropOffer`, an invalid `ImagePng`, or an oversized
-    /// payload returns an error without clearing the existing contents. Then acquires the
-    /// clipboard lock, empties the clipboard, and writes the prepared formats: `PlainText` as
-    /// `CF_UNICODETEXT` (UTF-16LE + NUL); `Html` as `"HTML Format"` plus a plain UTF-16 fallback;
-    /// `ImagePng` as `"PNG"` plus a synthesized `CF_DIB` when the PNG decodes. Returns an error if
-    /// validation fails, if the clipboard stays busy, or if `EmptyClipboard` or the primary
+    /// Validates `payload` and prepares every format (format ids and moveable global-memory
+    /// blocks) before opening the clipboard, so an unsupported `FileDropOffer`, an invalid or
+    /// animated `ImagePng`, an oversized payload, or a preparation failure returns an error
+    /// without clearing the existing contents. Then acquires the clipboard lock, empties the
+    /// clipboard, and commits the prepared blocks: `PlainText` as `CF_UNICODETEXT` (UTF-16LE +
+    /// NUL); `Html` as `"HTML Format"` plus a plain UTF-16 fallback; `ImagePng` as `"PNG"` plus a
+    /// synthesized `CF_DIB` when the PNG decodes. Returns an error if validation or preparation
+    /// fails, if the clipboard stays busy, or if `EmptyClipboard` or the primary
     /// `SetClipboardData` fails.
+    ///
+    /// Remaining failure window after `EmptyClipboard`: if `EmptyClipboard` fails the existing
+    /// contents stay intact, but once it succeeds the primary `SetClipboardData` call can still
+    /// fail and leave the clipboard empty. Fallback `SetClipboardData` failures are ignored.
     pub fn write_os_clipboard(payload: &ClipboardPayload) -> Result<(), ClipboardError> {
         let prepared = prepare_clipboard_write(payload)?;
-        let _guard = ClipboardLockGuard::open_with_backoff()?;
-        execute_prepared_write(&prepared, &mut Win32ClipboardSink)
+        let mut sink = Win32ClipboardSink::new();
+        execute_prepared_write(&prepared, &mut sink)
     }
 
     /// Decodes UTF-16LE clipboard data into a string, stopping at the first NUL code unit.
@@ -1944,13 +2045,16 @@ mod tests {
         );
     }
 
-    /// Fake clipboard backend that records clear and raw-format write calls without touching the
+    /// Fake clipboard backend that records prepare, clear, and commit calls without touching the
     /// OS clipboard.
     struct FakeClipboard {
         contents: Vec<(ClipboardWriteFormat, Vec<u8>)>,
+        prepare_calls: usize,
         clear_calls: usize,
-        write_calls: usize,
-        fail_on: Option<ClipboardWriteFormat>,
+        commit_calls: usize,
+        fail_prepare_on: Option<ClipboardWriteFormat>,
+        fail_clear: bool,
+        fail_commit_on: Option<ClipboardWriteFormat>,
     }
 
     impl FakeClipboard {
@@ -1960,9 +2064,12 @@ mod tests {
                     ClipboardWriteFormat::UnicodeText,
                     utf16_nul_terminated(text),
                 )],
+                prepare_calls: 0,
                 clear_calls: 0,
-                write_calls: 0,
-                fail_on: None,
+                commit_calls: 0,
+                fail_prepare_on: None,
+                fail_clear: false,
+                fail_commit_on: None,
             }
         }
 
@@ -1982,24 +2089,42 @@ mod tests {
     }
 
     impl ClipboardSink for FakeClipboard {
+        type Prepared = (ClipboardWriteFormat, Vec<u8>);
+
+        fn prepare(
+            &mut self,
+            format: ClipboardWriteFormat,
+            bytes: &[u8],
+        ) -> Result<Self::Prepared, ClipboardError> {
+            self.prepare_calls += 1;
+            if self.fail_prepare_on == Some(format) {
+                return Err(ClipboardError::Platform(format!(
+                    "fake prepare failure for {format:?}"
+                )));
+            }
+            Ok((format, bytes.to_vec()))
+        }
+
         fn clear(&mut self) -> Result<(), ClipboardError> {
             self.clear_calls += 1;
+            if self.fail_clear {
+                return Err(ClipboardError::Platform(
+                    "fake EmptyClipboard failure".into(),
+                ));
+            }
             self.contents.clear();
             Ok(())
         }
 
-        fn write(
-            &mut self,
-            format: ClipboardWriteFormat,
-            bytes: &[u8],
-        ) -> Result<(), ClipboardError> {
-            self.write_calls += 1;
-            if self.fail_on == Some(format) {
+        fn commit(&mut self, prepared: Self::Prepared) -> Result<(), ClipboardError> {
+            self.commit_calls += 1;
+            let (format, bytes) = prepared;
+            if self.fail_commit_on == Some(format) {
                 return Err(ClipboardError::Platform(format!(
-                    "fake write failure for {format:?}"
+                    "fake commit failure for {format:?}"
                 )));
             }
-            self.contents.push((format, bytes.to_vec()));
+            self.contents.push((format, bytes));
             Ok(())
         }
     }
@@ -2029,13 +2154,30 @@ mod tests {
         png[data_end..data_end + 4].copy_from_slice(&crc.to_be_bytes());
     }
 
+    fn insert_png_chunk_before(
+        png: &mut Vec<u8>,
+        before: &[u8; 4],
+        chunk_type: &[u8; 4],
+        data: &[u8],
+    ) {
+        let offset = png_chunk_offset(png, before);
+        let mut chunk = Vec::with_capacity(12 + data.len());
+        chunk.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        chunk.extend_from_slice(chunk_type);
+        chunk.extend_from_slice(data);
+        chunk.extend_from_slice(&[0u8; 4]);
+        png.splice(offset..offset, chunk);
+        rewrite_png_chunk_crc(png, offset);
+    }
+
     fn assert_invalid_png_preserves_clipboard(png: Vec<u8>) {
         let mut clipboard = FakeClipboard::with_plain_text("keep me");
         let err = write_clipboard_payload(&ClipboardPayload::ImagePng(png), &mut clipboard)
             .expect_err("invalid PNG must not reach the OS clipboard");
         assert!(matches!(err, ClipboardError::InvalidImage(_)));
+        assert_eq!(clipboard.prepare_calls, 0);
         assert_eq!(clipboard.clear_calls, 0);
-        assert_eq!(clipboard.write_calls, 0);
+        assert_eq!(clipboard.commit_calls, 0);
         assert_eq!(clipboard.plain_text().as_deref(), Some("keep me"));
     }
 
@@ -2098,13 +2240,39 @@ mod tests {
     }
 
     #[test]
+    fn fake_clipboard_rejects_animated_apng_without_clear_or_write() {
+        // APNG animation control (acTL) before IDAT marks an animation even when a malformed
+        // control chunk such as num_frames == 0 would be ignored by the png decoder.
+        let mut with_actl = minimal_test_png();
+        insert_png_chunk_before(&mut with_actl, b"IDAT", b"acTL", &[0, 0, 0, 2, 0, 0, 0, 0]);
+        assert_invalid_png_preserves_clipboard(with_actl);
+
+        let mut with_zero_frame_actl = minimal_test_png();
+        insert_png_chunk_before(&mut with_zero_frame_actl, b"IDAT", b"acTL", &[0; 8]);
+        assert_invalid_png_preserves_clipboard(with_zero_frame_actl);
+
+        // A frame control chunk (fcTL) marks multi-frame APNG data even without acTL.
+        let mut with_fctl = minimal_test_png();
+        insert_png_chunk_before(
+            &mut with_fctl,
+            b"IDAT",
+            b"fcTL",
+            &[
+                0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0,
+            ],
+        );
+        assert_invalid_png_preserves_clipboard(with_fctl);
+    }
+
+    #[test]
     fn fake_clipboard_writes_valid_minimal_png() {
         let mut clipboard = FakeClipboard::with_plain_text("keep me");
         let png = minimal_test_png();
         write_clipboard_payload(&ClipboardPayload::ImagePng(png.clone()), &mut clipboard)
             .expect("valid minimal PNG write");
+        assert_eq!(clipboard.prepare_calls, 2);
         assert_eq!(clipboard.clear_calls, 1);
-        assert_eq!(clipboard.write_calls, 2);
+        assert_eq!(clipboard.commit_calls, 2);
         assert_eq!(clipboard.contents[0].0, ClipboardWriteFormat::Png);
         assert_eq!(clipboard.contents[0].1, png);
         assert_eq!(clipboard.contents[1].0, ClipboardWriteFormat::Dib);
@@ -2125,8 +2293,9 @@ mod tests {
         let err = write_clipboard_payload(&offer, &mut clipboard)
             .expect_err("FileDropOffer must not reach the OS clipboard");
         assert!(matches!(err, ClipboardError::UnsupportedPayload(_)));
+        assert_eq!(clipboard.prepare_calls, 0);
         assert_eq!(clipboard.clear_calls, 0);
-        assert_eq!(clipboard.write_calls, 0);
+        assert_eq!(clipboard.commit_calls, 0);
         assert_eq!(clipboard.plain_text().as_deref(), Some("keep me"));
 
         for bad in [
@@ -2138,8 +2307,9 @@ mod tests {
             let err = write_clipboard_payload(&ClipboardPayload::ImagePng(bad), &mut clipboard)
                 .expect_err("invalid PNG must not reach the OS clipboard");
             assert!(matches!(err, ClipboardError::InvalidImage(_)));
+            assert_eq!(clipboard.prepare_calls, 0);
             assert_eq!(clipboard.clear_calls, 0);
-            assert_eq!(clipboard.write_calls, 0);
+            assert_eq!(clipboard.commit_calls, 0);
             assert_eq!(clipboard.plain_text().as_deref(), Some("keep me"));
         }
     }
@@ -2152,16 +2322,18 @@ mod tests {
             &mut clipboard,
         )
         .expect("plain text write");
+        assert_eq!(clipboard.prepare_calls, 1);
         assert_eq!(clipboard.clear_calls, 1);
-        assert_eq!(clipboard.write_calls, 1);
+        assert_eq!(clipboard.commit_calls, 1);
         assert_eq!(clipboard.plain_text().as_deref(), Some("hello 你好"));
 
         let mut clipboard = FakeClipboard::with_plain_text("keep me");
         let html = "<b>bold</b>";
         write_clipboard_payload(&ClipboardPayload::Html(html.into()), &mut clipboard)
             .expect("HTML write");
+        assert_eq!(clipboard.prepare_calls, 2);
         assert_eq!(clipboard.clear_calls, 1);
-        assert_eq!(clipboard.write_calls, 2);
+        assert_eq!(clipboard.commit_calls, 2);
         assert_eq!(clipboard.contents.len(), 2);
         assert_eq!(clipboard.contents[0].0, ClipboardWriteFormat::Html);
         assert_eq!(clipboard.contents[0].1, wrap_cf_html_fragment(html));
@@ -2175,8 +2347,9 @@ mod tests {
         let png = encode_rgba_to_png(2, 2, &rgba).expect("encode PNG");
         write_clipboard_payload(&ClipboardPayload::ImagePng(png.clone()), &mut clipboard)
             .expect("PNG write");
+        assert_eq!(clipboard.prepare_calls, 2);
         assert_eq!(clipboard.clear_calls, 1);
-        assert_eq!(clipboard.write_calls, 2);
+        assert_eq!(clipboard.commit_calls, 2);
         assert_eq!(clipboard.contents[0].0, ClipboardWriteFormat::Png);
         assert_eq!(clipboard.contents[0].1, png);
         assert_eq!(clipboard.contents[1].0, ClipboardWriteFormat::Dib);
@@ -2187,24 +2360,70 @@ mod tests {
 
     #[test]
     fn fake_clipboard_propagates_primary_failure_and_ignores_fallback_failure() {
+        // Primary failure now happens while preparing the format block, before the clipboard is
+        // opened or cleared, so the existing clipboard contents survive.
         let mut clipboard = FakeClipboard::with_plain_text("keep me");
-        clipboard.fail_on = Some(ClipboardWriteFormat::Html);
+        clipboard.fail_prepare_on = Some(ClipboardWriteFormat::Html);
         let err =
             write_clipboard_payload(&ClipboardPayload::Html("<i>x</i>".into()), &mut clipboard)
-                .expect_err("primary HTML write failure must propagate");
+                .expect_err("primary HTML prepare failure must propagate before clear");
         assert!(matches!(err, ClipboardError::Platform(_)));
-        assert_eq!(clipboard.clear_calls, 1);
-        assert_eq!(
-            clipboard.write_calls, 1,
-            "fallback must not run after primary failure"
-        );
+        assert_eq!(clipboard.prepare_calls, 1);
+        assert_eq!(clipboard.clear_calls, 0);
+        assert_eq!(clipboard.commit_calls, 0);
+        assert_eq!(clipboard.plain_text().as_deref(), Some("keep me"));
 
+        // Best-effort fallback commit failure is ignored and leaves the primary format available.
         let mut clipboard = FakeClipboard::with_plain_text("keep me");
-        clipboard.fail_on = Some(ClipboardWriteFormat::UnicodeText);
+        clipboard.fail_commit_on = Some(ClipboardWriteFormat::UnicodeText);
         write_clipboard_payload(&ClipboardPayload::Html("<i>x</i>".into()), &mut clipboard)
             .expect("best-effort plain UTF-16 fallback failure must be ignored");
+        assert_eq!(clipboard.prepare_calls, 2);
         assert_eq!(clipboard.clear_calls, 1);
-        assert_eq!(clipboard.write_calls, 2);
+        assert_eq!(clipboard.commit_calls, 2);
+        assert_eq!(clipboard.contents.len(), 1);
+        assert_eq!(clipboard.contents[0].0, ClipboardWriteFormat::Html);
+    }
+
+    #[test]
+    fn fake_clipboard_system_write_failure_preserves_existing_clipboard() {
+        // If EmptyClipboard itself fails, the previously prepared blocks are dropped and the
+        // existing clipboard contents stay intact.
+        let mut clipboard = FakeClipboard::with_plain_text("keep me");
+        clipboard.fail_clear = true;
+        let err =
+            write_clipboard_payload(&ClipboardPayload::Html("<i>x</i>".into()), &mut clipboard)
+                .expect_err("EmptyClipboard failure must propagate");
+        assert!(matches!(err, ClipboardError::Platform(_)));
+        assert_eq!(clipboard.prepare_calls, 2);
+        assert_eq!(clipboard.clear_calls, 1);
+        assert_eq!(clipboard.commit_calls, 0);
+        assert_eq!(clipboard.plain_text().as_deref(), Some("keep me"));
+
+        // Once EmptyClipboard succeeds, a primary commit failure is the only remaining window:
+        // every format was already prepared, fallbacks do not run, and the clipboard stays empty.
+        let mut clipboard = FakeClipboard::with_plain_text("keep me");
+        clipboard.fail_commit_on = Some(ClipboardWriteFormat::Html);
+        let err =
+            write_clipboard_payload(&ClipboardPayload::Html("<i>x</i>".into()), &mut clipboard)
+                .expect_err("primary HTML commit failure must propagate");
+        assert!(matches!(err, ClipboardError::Platform(_)));
+        assert_eq!(clipboard.prepare_calls, 2);
+        assert_eq!(clipboard.clear_calls, 1);
+        assert_eq!(clipboard.commit_calls, 1);
+        assert!(
+            clipboard.contents.is_empty(),
+            "clipboard is only empty inside the narrow post-EmptyClipboard failure window"
+        );
+
+        // A fallback preparation failure is ignored like a fallback commit failure.
+        let mut clipboard = FakeClipboard::with_plain_text("keep me");
+        clipboard.fail_prepare_on = Some(ClipboardWriteFormat::UnicodeText);
+        write_clipboard_payload(&ClipboardPayload::Html("<i>x</i>".into()), &mut clipboard)
+            .expect("fallback prepare failure must not abort the primary write");
+        assert_eq!(clipboard.prepare_calls, 2);
+        assert_eq!(clipboard.clear_calls, 1);
+        assert_eq!(clipboard.commit_calls, 1);
         assert_eq!(clipboard.contents.len(), 1);
         assert_eq!(clipboard.contents[0].0, ClipboardWriteFormat::Html);
     }
