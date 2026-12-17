@@ -66,8 +66,8 @@ use windows::core::{GUID, IUnknown, Interface};
 
 use super::d3d11_csc::D3d11ColorConverter;
 use super::{
-    DecodeGate, DecodeSupport, Decoder420Probe, FrameSlot, KeyframeCallback, RecvOutcome,
-    recv_allowed,
+    DecodeGate, DecodeSupport, Decoder420Probe, DualPairCache, FrameSlot, KeyframeCallback,
+    RecvOutcome, recv_allowed,
 };
 use crate::av1;
 use crate::mf::{self, ComGuard, DeviceManager};
@@ -367,6 +367,17 @@ pub struct Handback {
     pub reason: String,
 }
 
+/// Outcome of feeding one chunk into a Media Foundation decoder session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SessionOutcome {
+    /// Chunk handled without completing a Dual-NV12 pair.
+    Continue,
+    /// At least one Dual-NV12 pair was reconstructed and published.
+    Paired,
+    /// Dual-NV12 pairing stalled past its bound; drop the session and wait for a keyframe.
+    Rebuild,
+}
+
 /// Decodes with Media Foundation until the channel closes or `stop` is set.
 ///
 /// Returns `Err(Handback)` when the stream is unsupported or the decoder fails; the handback
@@ -389,7 +400,10 @@ pub fn run(
 /// remembered as `primed` for a possible handback. While no session exists, a chunk that is
 /// neither a keyframe nor an intra-refresh frame triggers `on_need_keyframe(track_id, frame_id)`
 /// at most once per `KEYFRAME_REQUEST_COOLDOWN`. Decoder creation and decode errors return
-/// `Err(Handback)` immediately with the receiver and the latest primed keyframe.
+/// `Err(Handback)` immediately with the receiver and the latest primed keyframe. Persistent
+/// Dual-NV12 pairing stalls rebuild the session and request a keyframe after
+/// `DUAL_RECOVERY_AFTER` unpaired cycles, and return `Err(Handback)` once
+/// `MAX_DUAL_REBUILDS` rebuilds make no progress.
 pub fn run_with_recovery(
     rx: Receiver<EncodedChunk>,
     slot: Arc<FrameSlot>,
@@ -400,6 +414,7 @@ pub fn run_with_recovery(
     let mut session: Option<Session> = None;
     let mut primed: Option<EncodedChunk> = None;
     let mut last_kf_req: Option<Instant> = None;
+    let mut dual_rebuilds: u32 = 0;
     let mut gate = DecodeGate::from_capabilities(declared);
     loop {
         let chunk = match recv_allowed(&rx, &stop, &mut gate) {
@@ -418,12 +433,40 @@ pub fn run_with_recovery(
                 cb(chunk.track_id, chunk.frame_id);
             }
         }
-        if let Err(reason) = feed(&mut session, &chunk, &slot) {
-            return Err(Handback {
-                rx,
-                primed,
-                reason,
-            });
+        match feed(&mut session, &chunk, &slot) {
+            Ok(SessionOutcome::Continue) => {}
+            Ok(SessionOutcome::Paired) => dual_rebuilds = 0,
+            Ok(SessionOutcome::Rebuild) => {
+                // Drop both MFT pipes and every queued surface so the next keyframe starts a
+                // fresh, aligned Dual-NV12 session.
+                session = None;
+                dual_rebuilds = dual_rebuilds.saturating_add(1);
+                if dual_rebuilds > MAX_DUAL_REBUILDS {
+                    return Err(Handback {
+                        rx,
+                        primed,
+                        reason: format!(
+                            "Dual-NV12 两路解码输出持续无法配对（已重建 {MAX_DUAL_REBUILDS} 次）"
+                        ),
+                    });
+                }
+                warn!(
+                    dual_rebuilds,
+                    track_id = chunk.track_id,
+                    "Dual-NV12 outputs stalled; rebuilding the decoder session and requesting a keyframe"
+                );
+                if let Some(cb) = &on_need_keyframe {
+                    last_kf_req = Some(Instant::now());
+                    cb(chunk.track_id, chunk.frame_id);
+                }
+            }
+            Err(reason) => {
+                return Err(Handback {
+                    rx,
+                    primed,
+                    reason,
+                });
+            }
         }
     }
 }
@@ -439,7 +482,7 @@ fn feed(
     session: &mut Option<Session>,
     chunk: &EncodedChunk,
     slot: &Arc<FrameSlot>,
-) -> Result<(), String> {
+) -> Result<SessionOutcome, String> {
     if let Some(reason) = unsupported(chunk) {
         return Err(reason);
     }
@@ -447,7 +490,7 @@ fn feed(
     if !current {
         // A decoder can only start on a keyframe or intra-refresh frame; other chunks are dropped.
         if !chunk.is_keyframe && !chunk.is_intra_refresh {
-            return Ok(());
+            return Ok(SessionOutcome::Continue);
         }
         // Release the old decoder before creating the new one: the GPU session must be free.
         *session = None;
@@ -537,7 +580,11 @@ impl Session {
     }
 
     /// Decodes one chunk with this session's decoder and publishes every decoded picture to `slot`.
-    fn decode(&mut self, chunk: &EncodedChunk, slot: &Arc<FrameSlot>) -> Result<(), String> {
+    fn decode(
+        &mut self,
+        chunk: &EncodedChunk,
+        slot: &Arc<FrameSlot>,
+    ) -> Result<SessionOutcome, String> {
         self.decoder.decode_chunk(chunk, slot)
     }
 }
@@ -592,62 +639,70 @@ enum DecodedNv12 {
 }
 
 /// Original stream identity attached to one synthetic Media Foundation input timestamp.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct SubmissionMetadata {
+    /// Logical track of the pipe that produced the output; kept when the submission is unknown.
     track_id: u16,
+    /// Host frame identifier of the matched submission; `0` when unknown.
     frame_id: u32,
+    /// Host capture timestamp of the matched submission; `0` when unknown.
     capture_pts_us: u64,
     /// Whether the output sample time proved which input submission produced the surface.
-    known: bool,
+    matched: bool,
 }
 
 impl SubmissionMetadata {
+    /// Returns the pairing key only when the output was proven to belong to this submission.
     fn submission_key(self) -> Option<(u16, u32)> {
-        self.known.then_some((self.track_id, self.frame_id))
+        self.matched.then_some((self.track_id, self.frame_id))
+    }
+
+    /// Metadata for an output whose input submission could not be proven.
+    ///
+    /// The logical track of the pipe is still known; only the frame identifier and capture
+    /// timestamp are unknown (`0`).
+    fn unknown_for_track(track_id: u16) -> Self {
+        Self {
+            track_id,
+            frame_id: 0,
+            capture_pts_us: 0,
+            matched: false,
+        }
     }
 }
 
+/// Maximum number of unpaired Dual-NV12 surfaces retained per substream.
 const DUAL_QUEUE_LIMIT: usize = 8;
+/// Consecutive Dual-NV12 submissions without a reconstructed pair before rebuilding the session.
+const DUAL_RECOVERY_AFTER: u32 = 24;
+/// Maximum session rebuilds after a Dual-NV12 stall before handing the stream to FFmpeg.
+const MAX_DUAL_REBUILDS: u32 = 2;
 
-fn push_dual_queue<T>(
-    queue: &mut VecDeque<(T, SubmissionMetadata)>,
-    other: &mut VecDeque<(T, SubmissionMetadata)>,
-    item: (T, SubmissionMetadata),
+/// Appends newly decoded Dual-NV12 surfaces whose submission was proven to the pairing cache.
+///
+/// Surfaces whose output sample time could not be matched to an input submission are skipped:
+/// they keep their logical track for single-stream publishing, but Dual-NV12 reconstruction
+/// requires both substreams to be proven to belong to the same submission.
+fn enqueue_dual_outputs<T>(
+    cache: &mut DualPairCache<(u16, u32), (T, SubmissionMetadata)>,
+    primary: bool,
+    outputs: Vec<(T, SubmissionMetadata)>,
 ) {
-    if item.1.submission_key().is_none() {
-        return;
+    for (surface, metadata) in outputs {
+        if let Some(key) = metadata.submission_key() {
+            if primary {
+                cache.push_primary(key, (surface, metadata));
+            } else {
+                cache.push_aux(key, (surface, metadata));
+            }
+        }
     }
-    if queue.len() >= DUAL_QUEUE_LIMIT
-        && let Some((_, dropped)) = queue.pop_front()
-        && let Some(dropped_key) = dropped.submission_key()
-        && let Some(position) = other
-            .iter()
-            .position(|(_, metadata)| metadata.submission_key() == Some(dropped_key))
-    {
-        // One-sided overflow must also invalidate the counterpart, preventing a later mismatch.
-        other.remove(position);
-    }
-    queue.push_back(item);
-}
-
-fn pop_dual_submission_pair<T>(
-    primary: &mut VecDeque<(T, SubmissionMetadata)>,
-    aux: &mut VecDeque<(T, SubmissionMetadata)>,
-) -> Option<((T, SubmissionMetadata), (T, SubmissionMetadata))> {
-    let (primary_index, aux_index) = primary.iter().enumerate().find_map(|(primary_index, (_, metadata))| {
-        let key = metadata.submission_key()?;
-        aux.iter()
-            .position(|(_, candidate)| candidate.submission_key() == Some(key))
-            .map(|aux_index| (primary_index, aux_index))
-    })?;
-    let aux = aux.remove(aux_index).expect("matched auxiliary surface");
-    let primary = primary.remove(primary_index).expect("matched primary surface");
-    Some((primary, aux))
 }
 
 fn lookup_submission_metadata(
     pending: &VecDeque<(i64, SubmissionMetadata)>,
     sample_time: Option<i64>,
+    track_id: u16,
 ) -> SubmissionMetadata {
     sample_time
         .and_then(|sample_time| {
@@ -656,7 +711,7 @@ fn lookup_submission_metadata(
                 .find(|(input_time, _)| *input_time == sample_time)
                 .map(|(_, metadata)| *metadata)
         })
-        .unwrap_or_default()
+        .unwrap_or_else(|| SubmissionMetadata::unknown_for_track(track_id))
 }
 
 /// One Media Foundation MFT transform instance (either primary substream 0 or auxiliary substream 1).
@@ -866,7 +921,7 @@ impl MfPipe {
             match self.transform.ProcessInput(0, &sample, 0) {
                 Ok(()) => {}
                 Err(err) if err.code() == MF_E_NOTACCEPTING => {
-                    self.drain_into(&mut produced)?;
+                    self.drain_into(&mut produced, metadata.track_id)?;
                     self.transform
                         .ProcessInput(0, &sample, 0)
                         .map_err(fail("解码器 ProcessInput"))?;
@@ -878,7 +933,7 @@ impl MfPipe {
             self.pending_metadata.pop_front();
         }
         self.pending_metadata.push_back((sample_time, metadata));
-        self.drain_into(&mut produced)?;
+        self.drain_into(&mut produced, metadata.track_id)?;
         Ok(produced)
     }
 
@@ -896,6 +951,7 @@ impl MfPipe {
     fn drain_into(
         &mut self,
         out: &mut Vec<(DecodedNv12, SubmissionMetadata)>,
+        fallback_track_id: u16,
     ) -> Result<(), String> {
         loop {
             let mut buffers = [MFT_OUTPUT_DATA_BUFFER {
@@ -920,6 +976,7 @@ impl MfPipe {
                     let metadata = lookup_submission_metadata(
                         &self.pending_metadata,
                         unsafe { sample.GetSampleTime() }.ok(),
+                        fallback_track_id,
                     );
                     let surf = self.extract_surface(sample)?;
                     out.push((surf, metadata));
@@ -1083,10 +1140,8 @@ pub struct MfDecoder {
     primary: MfPipe,
     /// Optional second decoder pipe for Dual-NV12 substream 1, created lazily if needed.
     aux: Option<MfPipe>,
-    /// FIFO of decoded primary surfaces waiting to pair with an auxiliary surface (max 8).
-    prim_queue: VecDeque<(DecodedNv12, SubmissionMetadata)>,
-    /// FIFO of decoded auxiliary surfaces waiting to pair with a primary surface (max 8).
-    aux_queue: VecDeque<(DecodedNv12, SubmissionMetadata)>,
+    /// Bounded per-submission pairing cache shared by both substreams.
+    dual_cache: DualPairCache<(u16, u32), (DecodedNv12, SubmissionMetadata)>,
     /// GPU compute-shader colour converter; `None` when only the CPU fixed-point path is available.
     csc: Option<D3d11ColorConverter>,
     /// D3D11 device manager shared by every MFT pipe and the colour converter.
@@ -1164,8 +1219,7 @@ impl MfDecoder {
         Ok(Self {
             primary,
             aux,
-            prim_queue: VecDeque::with_capacity(4),
-            aux_queue: VecDeque::with_capacity(4),
+            dual_cache: DualPairCache::new(DUAL_QUEUE_LIMIT, DUAL_RECOVERY_AFTER),
             csc,
             device_manager: manager,
             _com: com,
@@ -1212,8 +1266,9 @@ impl MfDecoder {
     /// Feeds paired Dual-NV12 (`substream 0` + `substream 1`) access units, hardware-decodes both
     /// on the shared D3D11 device, and reconstructs 4:4:4 `RGBA8` via `CS_DualNv12To444Rgba`.
     ///
-    /// Pairing is FIFO and the auxiliary pipe is created on first use if it does not exist yet.
-    /// Frames are published with zeroed `track_id`, `frame_id` and `capture_pts_us` metadata.
+    /// Outputs are paired by the shared submission metadata in a bounded cache and the
+    /// auxiliary pipe is created on first use if it does not exist yet. Frames are published with
+    /// zeroed `track_id`, `frame_id` and `capture_pts_us` metadata.
     #[allow(dead_code)]
     pub fn decode_dual_nv12(
         &mut self,
@@ -1222,6 +1277,7 @@ impl MfDecoder {
         slot: &Arc<FrameSlot>,
     ) -> Result<(), String> {
         self.decode_dual_with_meta(0, 0, 0, primary_bitstream, aux_bitstream, slot)
+            .map(|_| ())
     }
 
     /// Decodes an [`EncodedChunk`] (handling both `Yuv420` and `Yuv444DualNv12`).
@@ -1238,7 +1294,7 @@ impl MfDecoder {
         &mut self,
         chunk: &EncodedChunk,
         slot: &Arc<FrameSlot>,
-    ) -> Result<(), String> {
+    ) -> Result<SessionOutcome, String> {
         self.clean_width = chunk.width;
         self.clean_height = chunk.height;
         let pts_us = slot.lookup_pts_hint(chunk.track_id, chunk.frame_id);
@@ -1262,7 +1318,8 @@ impl MfDecoder {
             pts_us,
             &chunk.bitstream,
             slot,
-        )
+        )?;
+        Ok(SessionOutcome::Continue)
     }
 
     /// Decodes a single-stream bitstream and publishes each decoded surface.
@@ -1290,7 +1347,7 @@ impl MfDecoder {
                 track_id,
                 frame_id,
                 capture_pts_us,
-                known: true,
+                matched: true,
             },
         )?;
         for (surf, metadata) in surfaces {
@@ -1409,12 +1466,16 @@ impl MfDecoder {
 
     /// Decodes paired Dual-NV12 access units and publishes each reconstructed 4:4:4 picture.
     ///
-    /// Both pipes are fed once per call, producing surfaces in decoder order. Surfaces are queued
-    /// in FIFO order with at most 8 entries per side (the oldest is dropped when full) and paired
-    /// oldest-with-oldest. With the compute shader, CPU surfaces are uploaded to GPU slots 0 and 1
-    /// and both textures are reconstructed by `convert_dual_nv12_color32`; without it only CPU
-    /// surface pairs can be reconstructed by the CPU BT.709 full-range path. The auxiliary pipe is
-    /// created on first use.
+    /// Both pipes are fed once per call, producing surfaces in decoder order. Surfaces are
+    /// appended to the bounded per-submission cache, every matching pair is popped and published,
+    /// and only then are over-capacity unpaired surfaces trimmed. With the compute shader, CPU
+    /// surfaces are uploaded to GPU slots 0 and 1 and both textures are reconstructed by
+    /// `convert_dual_nv12_color32`; without it only CPU surface pairs can be reconstructed by the
+    /// CPU BT.709 full-range path. The auxiliary pipe is created on first use.
+    ///
+    /// Returns [`SessionOutcome::Rebuild`] when no pair could be matched for
+    /// `DUAL_RECOVERY_AFTER` consecutive submissions, so the caller can rebuild both pipes and
+    /// request a keyframe instead of stalling forever.
     ///
     /// # Errors
     ///
@@ -1428,7 +1489,7 @@ impl MfDecoder {
         primary_bitstream: &[u8],
         aux_bitstream: &[u8],
         slot: &Arc<FrameSlot>,
-    ) -> Result<(), String> {
+    ) -> Result<SessionOutcome, String> {
         if self.aux.is_none() {
             self.aux = Some(MfPipe::new(
                 self.codec,
@@ -1442,7 +1503,7 @@ impl MfDecoder {
             track_id,
             frame_id,
             capture_pts_us,
-            known: true,
+            matched: true,
         };
         let prim_out = self.primary.decode_surfaces(primary_bitstream, metadata)?;
         let aux_out = self
@@ -1451,17 +1512,14 @@ impl MfDecoder {
             .expect("aux MfPipe")
             .decode_surfaces(aux_bitstream, metadata)?;
 
-        for surface in prim_out {
-            push_dual_queue(&mut self.prim_queue, &mut self.aux_queue, surface);
-        }
-        for surface in aux_out {
-            push_dual_queue(&mut self.aux_queue, &mut self.prim_queue, surface);
-        }
+        enqueue_dual_outputs(&mut self.dual_cache, true, prim_out);
+        enqueue_dual_outputs(&mut self.dual_cache, false, aux_out);
 
-        // Pair only surfaces proven to belong to the same original submission.
-        while let Some(((p_surf, metadata), (a_surf, _))) =
-            pop_dual_submission_pair(&mut self.prim_queue, &mut self.aux_queue)
-        {
+        // Pair only surfaces proven to belong to the same original submission, before any
+        // capacity trimming can evict a lagging counterpart.
+        let mut paired = false;
+        while let Some((_key, (p_surf, metadata), (a_surf, _))) = self.dual_cache.pop_pair() {
+            paired = true;
 
             let (out_w, out_h, pixels) = if let Some(csc) = &mut self.csc {
                 let (p_tex, p_sub) = match &p_surf {
@@ -1584,7 +1642,15 @@ impl MfDecoder {
                 }
             }
         }
-        Ok(())
+        self.dual_cache.trim();
+        if self.dual_cache.note_cycle(paired) {
+            return Ok(SessionOutcome::Rebuild);
+        }
+        Ok(if paired {
+            SessionOutcome::Paired
+        } else {
+            SessionOutcome::Continue
+        })
     }
 }
 
@@ -1732,36 +1798,36 @@ mod tests {
     use std::sync::atomic::Ordering;
     use bytes::Bytes;
     #[test]
-    fn delayed_output_uses_its_own_submission_metadata_or_unknown() {
+    fn delayed_output_uses_its_own_submission_metadata_or_keeps_the_track_when_unknown() {
         let first = SubmissionMetadata {
             track_id: 3,
             frame_id: 10,
             capture_pts_us: 100_000,
-            known: true,
+            matched: true,
         };
         let second = SubmissionMetadata {
             track_id: 3,
             frame_id: 11,
             capture_pts_us: 116_666,
-            known: true,
+            matched: true,
         };
         let pending = VecDeque::from([(100, first), (200, second)]);
-        assert_eq!(
-            lookup_submission_metadata(&pending, Some(100)).frame_id,
-            10
-        );
-        assert_eq!(
-            lookup_submission_metadata(&pending, Some(200)).frame_id,
-            11
-        );
-        assert_eq!(
-            lookup_submission_metadata(&pending, Some(150)).capture_pts_us,
-            0
-        );
-        assert_eq!(
-            lookup_submission_metadata(&pending, None).capture_pts_us,
-            0
-        );
+        let hit = lookup_submission_metadata(&pending, Some(100), 3);
+        assert_eq!((hit.track_id, hit.frame_id, hit.capture_pts_us), (3, 10, 100_000));
+        assert_eq!(hit.submission_key(), Some((3, 10)));
+        let hit = lookup_submission_metadata(&pending, Some(200), 3);
+        assert_eq!((hit.frame_id, hit.capture_pts_us), (11, 116_666));
+        assert_eq!(hit.submission_key(), Some((3, 11)));
+
+        // An unmatched output time proves nothing about the frame id or timestamp, but the
+        // logical track of the pipe is still known and must be preserved.
+        let late = lookup_submission_metadata(&pending, Some(150), 7);
+        assert_eq!((late.track_id, late.frame_id, late.capture_pts_us), (7, 0, 0));
+        assert_eq!(late.submission_key(), None);
+        let missing_time = lookup_submission_metadata(&pending, None, 7);
+        assert_eq!((missing_time.track_id, missing_time.frame_id), (7, 0));
+        assert!(!missing_time.matched);
+        assert_eq!(missing_time.submission_key(), None);
     }
 
     fn keyed_submission(frame_id: u32) -> SubmissionMetadata {
@@ -1769,66 +1835,85 @@ mod tests {
             track_id: 3,
             frame_id,
             capture_pts_us: u64::from(frame_id) * 16_666,
-            known: true,
+            matched: true,
         }
     }
 
     #[test]
-    fn dual_queue_pairs_only_matching_submissions_across_delay_and_reordering() {
-        let mut primary = VecDeque::new();
-        let mut aux = VecDeque::new();
-        push_dual_queue(&mut primary, &mut aux, (1, keyed_submission(1)));
-        push_dual_queue(&mut aux, &mut primary, (2, keyed_submission(2)));
-        assert!(pop_dual_submission_pair(&mut primary, &mut aux).is_none());
+    fn dual_pairing_tolerates_an_eight_frame_lead_and_drops_unproven_submissions() {
+        let mut cache = DualPairCache::new(DUAL_QUEUE_LIMIT, DUAL_RECOVERY_AFTER);
+        let mut pairs = Vec::new();
+        for frame_id in 1u32..=12 {
+            enqueue_dual_outputs(
+                &mut cache,
+                true,
+                vec![(frame_id, keyed_submission(frame_id))],
+            );
+            if frame_id > 8 {
+                let lagging = frame_id - 8;
+                enqueue_dual_outputs(
+                    &mut cache,
+                    false,
+                    vec![(lagging, keyed_submission(lagging))],
+                );
+            }
+            let mut paired = false;
+            while let Some((key, (primary, primary_meta), (aux, aux_meta))) = cache.pop_pair() {
+                assert_eq!(key, (3, primary));
+                assert_eq!(aux, primary);
+                assert_eq!(aux_meta, primary_meta);
+                pairs.push(primary);
+                paired = true;
+            }
+            cache.trim();
+            let (primary_pending, aux_pending) = cache.pending();
+            assert!(primary_pending <= DUAL_QUEUE_LIMIT && aux_pending <= DUAL_QUEUE_LIMIT);
+            assert!(
+                !cache.note_cycle(paired),
+                "an eight-frame primary lead pairs every delayed auxiliary frame before eviction"
+            );
+        }
+        assert_eq!(pairs, vec![1, 2, 3, 4]);
+        assert_eq!(cache.pending(), (DUAL_QUEUE_LIMIT, 0));
 
-        push_dual_queue(&mut aux, &mut primary, (1, keyed_submission(1)));
-        let ((primary_one, _), (aux_one, _)) =
-            pop_dual_submission_pair(&mut primary, &mut aux).expect("frame one pair");
-        assert_eq!((primary_one, aux_one), (1, 1));
-        push_dual_queue(&mut primary, &mut aux, (2, keyed_submission(2)));
-        assert!(pop_dual_submission_pair(&mut primary, &mut aux).is_some());
-
-        // Out-of-order delivery waits for the matching key instead of pairing both queue fronts.
-        push_dual_queue(&mut primary, &mut aux, (4, keyed_submission(4)));
-        push_dual_queue(&mut primary, &mut aux, (3, keyed_submission(3)));
-        push_dual_queue(&mut aux, &mut primary, (3, keyed_submission(3)));
-        let ((primary_three, _), (aux_three, _)) =
-            pop_dual_submission_pair(&mut primary, &mut aux).expect("frame three pair");
-        assert_eq!((primary_three, aux_three), (3, 3));
-        push_dual_queue(&mut aux, &mut primary, (4, keyed_submission(4)));
-        let ((primary_four, _), (aux_four, _)) =
-            pop_dual_submission_pair(&mut primary, &mut aux).expect("frame four pair");
-        assert_eq!((primary_four, aux_four), (4, 4));
-
-        push_dual_queue(&mut primary, &mut aux, (90, SubmissionMetadata::default()));
-        push_dual_queue(&mut aux, &mut primary, (91, SubmissionMetadata::default()));
-        assert!(primary.is_empty() && aux.is_empty(), "unknown submissions are dropped");
+        // Unproven submissions keep their track for single-stream publishing, but they are never
+        // queued for Dual-NV12 pairing and cannot stall or satisfy a pair.
+        let mut cache = DualPairCache::new(DUAL_QUEUE_LIMIT, DUAL_RECOVERY_AFTER);
+        enqueue_dual_outputs(
+            &mut cache,
+            true,
+            vec![(90u32, SubmissionMetadata::unknown_for_track(3))],
+        );
+        enqueue_dual_outputs(
+            &mut cache,
+            false,
+            vec![(91u32, SubmissionMetadata::unknown_for_track(3))],
+        );
+        assert_eq!(cache.pending(), (0, 0));
+        assert!(cache.pop_pair().is_none());
     }
 
     #[test]
-    fn dual_queue_single_side_overflow_also_drops_the_counterpart() {
-        let mut primary = VecDeque::new();
-        let mut aux = VecDeque::new();
-        for frame_id in 1..=DUAL_QUEUE_LIMIT as u32 {
-            push_dual_queue(&mut primary, &mut aux, (frame_id, keyed_submission(frame_id)));
+    fn dual_pairing_reports_a_bounded_stall_for_session_rebuild() {
+        let mut cache = DualPairCache::new(DUAL_QUEUE_LIMIT, DUAL_RECOVERY_AFTER);
+        let mut cycles = 0u32;
+        loop {
+            cycles += 1;
+            // Only the primary substream ever produces output.
+            enqueue_dual_outputs(&mut cache, true, vec![(cycles, keyed_submission(cycles))]);
+            let paired = cache.pop_pair().is_some();
+            cache.trim();
+            if cache.note_cycle(paired) {
+                break;
+            }
+            assert!(cycles < DUAL_RECOVERY_AFTER);
         }
-        push_dual_queue(&mut aux, &mut primary, (1, keyed_submission(1)));
-        push_dual_queue(&mut primary, &mut aux, (9, keyed_submission(9)));
-        assert!(aux.is_empty(), "overflowed primary frame one invalidates its auxiliary");
-
-        for frame_id in 2..=8 {
-            push_dual_queue(&mut aux, &mut primary, (frame_id, keyed_submission(frame_id)));
-        }
-        for expected in 2..=8 {
-            let ((primary, _), (aux, _)) =
-                pop_dual_submission_pair(&mut primary, &mut aux).expect("matching queued pair");
-            assert_eq!((primary, aux), (expected, expected));
-        }
-        push_dual_queue(&mut aux, &mut primary, (9, keyed_submission(9)));
-        let ((primary_nine, _), (aux_nine, _)) =
-            pop_dual_submission_pair(&mut primary, &mut aux).expect("frame nine pair");
-        assert_eq!((primary_nine, aux_nine), (9, 9));
-        assert!(pop_dual_submission_pair(&mut primary, &mut aux).is_none());
+        assert_eq!(cycles, DUAL_RECOVERY_AFTER);
+        assert_eq!(cache.pending(), (DUAL_QUEUE_LIMIT, 0));
+        // A paired rebuild clears the stalled cache and counter.
+        cache.clear();
+        assert_eq!(cache.pending(), (0, 0));
+        assert!(!cache.note_cycle(false));
     }
 
     use windows::Win32::Media::MediaFoundation::{
