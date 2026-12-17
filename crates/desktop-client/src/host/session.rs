@@ -39,6 +39,8 @@ use tracing::{debug, info, warn};
 
 use self::audio_clock::AudioPtsRebaser;
 use super::backend::{ClientCaps, HostBackend, TrackProfile};
+#[cfg(windows)]
+use super::win::TERMINAL_VIDEO_ENCODE_PREFIX;
 use super::{HostEvent, HostSettings};
 
 /// The peer is considered gone when nothing arrives for this long (it pings every second).
@@ -129,6 +131,9 @@ const AUTH_LOCKED_REASON: &str = "too many failed attempts; retry later";
 /// not implemented, and falling back to a desktop display would expose the rest of the desktop.
 const SEAMLESS_APP_UNSUPPORTED_REASON: &str =
     "application capture is not supported yet; choose full desktop mode";
+/// Fallback copy of the Windows NVENC terminal track marker on platforms without that backend.
+#[cfg(not(windows))]
+const TERMINAL_VIDEO_ENCODE_PREFIX: &str = "terminal video encode failure";
 
 /// Observed network origin of an inbound session, used as the rate-limit key.
 ///
@@ -1748,6 +1753,12 @@ pub fn select_wanted_displays(topology: &DisplayTopology, view_mode: &SessionVie
     }
 }
 
+/// Returns whether a track configuration error starts with the terminal video encode prefix so
+/// the session stops only that track instead of rejecting the whole session.
+fn is_terminal_track_config_error(message: &str) -> bool {
+    message.starts_with(TERMINAL_VIDEO_ENCODE_PREFIX)
+}
+
 /// Brings the track set in line with the view mode and (re)configures every encoder, announcing
 /// each track to the peer. Called again whenever the peer's decoder capabilities or topology change.
 ///
@@ -1832,6 +1843,24 @@ async fn sync_tracks(
         }
         let profile = match reply_rx.await {
             Ok(Ok(profile)) => profile,
+            Ok(Err(err)) if is_terminal_track_config_error(&err) => {
+                // A terminal reconfigure failure stops only this track: record it for the control
+                // layer, drop it from the active set, close its encoder, and remove it at the peer
+                // without rejecting the session.
+                state
+                    .media
+                    .record_terminal_track(track_id, display_id, err.clone());
+                state.terminal_displays.insert(display_id);
+                state.tracks.remove(&track_id);
+                let _ = media_tx.send(MediaCmd::Close { display_id });
+                let _ = ctl_tx.send(ControlMessage::RemoveVideoTrack { track_id });
+                warn!(
+                    track_id,
+                    display_id,
+                    "terminal video track reconfigure failure; stopping only this track: {err}"
+                );
+                continue;
+            }
             Ok(Err(err)) => {
                 return Err(reject_with_reason(
                     ctl_tx,
@@ -4521,6 +4550,89 @@ mod tests {
                 .any(|msg| matches!(msg, ControlMessage::ConfigureVideoTrack(_))),
             "no track may be announced after the configuration failure: {after:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn e10_terminal_configure_reconfigure_error_stops_only_the_failed_track() {
+        let session_id = 0xE10C_7E12;
+        let (params, _) = test_params(session_id, "Secret99");
+        let mut info = f05_info();
+        let physical = |id: u32, x: i32| DisplayDescriptor {
+            display_id: id,
+            name: format!("DISPLAY{id}"),
+            gpu_adapter_name: "RTX 5070 Ti".into(),
+            is_primary: id == 0,
+            is_virtual_idd: false,
+            is_seamless_sandbox: false,
+            desktop_x: x,
+            desktop_y: 0,
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60,
+            dpi_scale_percent: 100,
+            hdr_enabled: false,
+        };
+        info.topology.displays = vec![physical(0, 0), physical(1, 1920)];
+        let mut state = test_state(
+            &info,
+            direct_ip(42),
+            Arc::new(Mutex::new(AuthThrottle::new())),
+        );
+        state.view_mode = SessionViewMode::FullDesktop {
+            active_display_ids: vec![0, 1],
+        };
+        state.tracks = BTreeMap::from([(1, 0), (2, 1)]);
+        let backend_state = Arc::new(Mutex::new(FakeMediaBackendState::new(e10_profile(
+            VideoCodec::H264,
+            ChromaFormat::Yuv420,
+        ))));
+        let terminal_error =
+            format!("{E10_TERMINAL_PREFIX}: display 0 rejected the compatibility encode");
+        backend_state
+            .lock()
+            .configure_errors
+            .insert(0, terminal_error.clone());
+        let media = FakeMediaLoop::start(Arc::clone(&backend_state)).await;
+        let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel();
+
+        sync_tracks(&mut state, &params.settings, &media.media_tx, &ctl_tx)
+            .await
+            .expect("terminal track reconfigure failure must not reject the session");
+
+        assert_eq!(state.terminal_displays, BTreeSet::from([0]));
+        assert_eq!(state.tracks, BTreeMap::from([(2, 1)]));
+        let recorded = state.media.take_terminal_tracks();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!((recorded[0].0, recorded[0].1), (1, 0));
+        assert_eq!(recorded[0].2, terminal_error);
+        let messages: Vec<ControlMessage> = std::iter::from_fn(|| ctl_rx.try_recv().ok()).collect();
+        assert!(
+            messages
+                .iter()
+                .any(|msg| matches!(msg, ControlMessage::RemoveVideoTrack { track_id: 1 })),
+            "failed track must be removed at the peer: {messages:?}"
+        );
+        assert!(
+            messages.iter().any(|msg| matches!(
+                msg,
+                ControlMessage::ConfigureVideoTrack(cfg)
+                    if cfg.track_id == 2 && cfg.target_id == 1
+            )),
+            "healthy track must still be announced: {messages:?}"
+        );
+        assert!(
+            !messages.iter().any(|msg| matches!(
+                msg,
+                ControlMessage::AuthResult {
+                    accepted: false,
+                    ..
+                } | ControlMessage::RemoveVideoTrack { track_id: 2 }
+            )),
+            "terminal reconfigure must not reject the session or drop the healthy track: {messages:?}"
+        );
+        let snapshot = backend_state.lock();
+        assert_eq!(snapshot.configure_calls, vec![0, 1]);
+        assert_eq!(snapshot.close_calls, vec![0]);
     }
 
     #[tokio::test]

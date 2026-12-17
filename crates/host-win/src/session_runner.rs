@@ -968,27 +968,30 @@ impl HostSessionEngine {
             }
         };
 
-        // Drop active tracks whose display is no longer wanted (dropping the encoder closes its
-        // session). Terminal and quarantined tracks are already isolated and were removed at the
-        // client when they became isolated: stale cleanup skips them so it never repeats
-        // `RemoveVideoTrack` and preserves their permanent isolation state.
+        // Drop tracks whose display is no longer wanted (dropping the encoder closes its
+        // session). Terminal and quarantined tracks were already isolated and removed at the
+        // client when they became isolated: drop them too so their encoder is released and a
+        // re-enabled display gets a fresh track and budget, but never repeat `RemoveVideoTrack`.
         let wanted: Vec<u32> = desired.iter().map(|(id, _)| *id).collect();
-        let stale: Vec<u16> = self
+        let stale: Vec<(u16, bool)> = self
             .tracks
             .iter()
-            .filter(|(_, track)| {
-                !wanted.contains(&track.display_id)
-                    && !track.health.terminal
-                    && !track.health.quarantined
-            })
-            .map(|(id, _)| *id)
+            .filter(|(_, track)| !wanted.contains(&track.display_id))
+            .map(|(id, track)| (*id, track.health.terminal || track.health.quarantined))
             .collect();
-        for track_id in stale {
+        for (track_id, isolated) in stale {
             self.tracks.remove(&track_id);
-            info!(track_id, "removed video track");
-            actions.push(SessionOutboundAction::Control(
-                ControlMessage::RemoveVideoTrack { track_id },
-            ));
+            if isolated {
+                info!(
+                    track_id,
+                    "dropped isolated video track after its display left the view"
+                );
+            } else {
+                info!(track_id, "removed video track");
+                actions.push(SessionOutboundAction::Control(
+                    ControlMessage::RemoveVideoTrack { track_id },
+                ));
+            }
         }
 
         for (display_id, target) in desired {
@@ -2434,9 +2437,10 @@ impl HostSessionEngine {
         }
         self.pending_track_configs.extend(pending_configs);
 
-        // Quarantined tracks stay configured (preserving track IDs and encoder state) but are
-        // no longer polled. Only when every active track has exhausted its own failure budget
-        // does the media session terminate with every failing track reported.
+        // Quarantined tracks stay configured while their display remains in the active set but
+        // are no longer polled. Only when every remaining active track has exhausted its own
+        // failure budget does the media session terminate with those active failing tracks
+        // reported; isolated tracks dropped after their display left the view are excluded.
         if !self.tracks.is_empty() && self.tracks.values().all(|track| track.health.quarantined) {
             let failures = self
                 .tracks
@@ -7321,14 +7325,36 @@ mod tests {
             "terminal stale track must not be removed twice: {actions:?}"
         );
         assert!(
-            engine.tracks[&1].health.terminal && engine.tracks[&1].health.quarantined,
-            "stale terminal track must keep its permanent isolation state"
+            !engine.tracks.contains_key(&1),
+            "stale terminal track must be dropped from the track table to release its encoder"
         );
         assert!(actions.iter().any(|action| matches!(
             action,
             SessionOutboundAction::Control(ControlMessage::ConfigureVideoTrack(cfg))
                 if cfg.track_id == 2
         )));
+        // Only the remaining active track participates in the all-tracks-failed summary.
+        let config2 = engine.track_encoder(2).expect("track 2").config().clone();
+        engine.tracks.get_mut(&2).expect("track 2").encoder = Box::new(TerminalFailureEncoder {
+            config: config2,
+            reason: "simulated terminal failure on track 2".into(),
+            terminal_on_reconfigure: false,
+            encode_attempts: Arc::new(AtomicU64::new(0)),
+            reconfigure_attempts: Arc::new(AtomicU64::new(0)),
+        });
+        match engine.capture_and_encode_video_only() {
+            Err(HostError::AllVideoTracksFailed(reason)) => {
+                assert!(
+                    reason.contains("track 2 (display 1)"),
+                    "remaining active track must be summarized: {reason}"
+                );
+                assert!(
+                    !reason.contains("track 1"),
+                    "dropped stale track must not appear in the summary: {reason}"
+                );
+            }
+            other => panic!("expected AllVideoTracksFailed, got {other:?}"),
+        }
 
         // Budget-quarantined stale track.
         let failing_displays = Arc::new(Mutex::new(std::collections::BTreeSet::new()));
@@ -7387,8 +7413,136 @@ mod tests {
             "quarantined stale track must not be re-announced: {actions:?}"
         );
         assert!(
-            engine.tracks[&1].health.quarantined && !engine.tracks[&1].health.terminal,
-            "stale quarantined track must keep its isolation state"
+            !engine.tracks.contains_key(&1),
+            "stale quarantined track must be dropped from the track table to release its encoder"
+        );
+    }
+
+    #[test]
+    fn s04_reenabling_isolated_display_rebuilds_track_and_retries_on_same_resolution() {
+        let failing_displays = Arc::new(Mutex::new(std::collections::BTreeSet::new()));
+        let capture_attempts = Arc::new(Mutex::new(BTreeMap::new()));
+        let mut engine =
+            dual_display_engine(Arc::clone(&failing_displays), Arc::clone(&capture_attempts));
+        let config1 = engine.track_encoder(1).expect("track 1").config().clone();
+        engine.tracks.get_mut(&1).expect("track 1").encoder = Box::new(TerminalFailureEncoder {
+            config: config1,
+            reason: "simulated terminal failure".into(),
+            terminal_on_reconfigure: false,
+            encode_attempts: Arc::new(AtomicU64::new(0)),
+            reconfigure_attempts: Arc::new(AtomicU64::new(0)),
+        });
+        let raw = engine
+            .capture_and_encode_video_only()
+            .expect("healthy track keeps the tick alive");
+        assert!(raw.frames.iter().any(|frame| frame.track_id == 2));
+        assert!(matches!(
+            engine.take_pending_track_configs().as_slice(),
+            [ControlMessage::RemoveVideoTrack { track_id: 1 }]
+        ));
+
+        // Display 0 leaves the view: its terminal track is dropped without another removal.
+        engine.view_mode = SessionViewMode::FullDesktop {
+            active_display_ids: vec![1],
+        };
+        let actions = engine.ensure_tracks();
+        assert!(!engine.tracks.contains_key(&1));
+        assert!(
+            !actions.iter().any(|action| matches!(
+                action,
+                SessionOutboundAction::Control(ControlMessage::RemoveVideoTrack { track_id: 1 })
+            )),
+            "isolated stale track must not be removed again: {actions:?}"
+        );
+
+        // Re-enabling display 0 at the same resolution builds a fresh track and encoder.
+        engine.view_mode = SessionViewMode::FullDesktop {
+            active_display_ids: vec![0, 1],
+        };
+        let actions = engine.ensure_tracks();
+        assert_eq!(engine.track_ids(), vec![2, 3]);
+        assert_eq!(engine.tracks[&3].display_id, 0);
+        assert!(
+            !engine.tracks[&3].health.terminal && !engine.tracks[&3].health.quarantined,
+            "rebuilt track must start with a fresh failure budget"
+        );
+        assert!(
+            actions.iter().any(|action| matches!(
+                action,
+                SessionOutboundAction::Control(ControlMessage::ConfigureVideoTrack(cfg))
+                    if cfg.track_id == 3 && cfg.target_id == 0
+            )),
+            "rebuilt track must be announced: {actions:?}"
+        );
+        let raw = engine
+            .capture_and_encode_video_only()
+            .expect("rebuilt track retries capture");
+        assert!(
+            raw.frames.iter().any(|frame| frame.track_id == 3),
+            "re-enabled display must stream again on the rebuilt track"
+        );
+
+        // The same reset applies to a budget-quarantined track.
+        let config3 = engine.track_encoder(3).expect("track 3").config().clone();
+        let attempts3 = Arc::new(AtomicU64::new(0));
+        engine.tracks.get_mut(&3).expect("track 3").encoder = Box::new(TimedOutEncoder {
+            config: config3,
+            attempts: Arc::clone(&attempts3),
+        });
+        for tick in 1..=u64::from(MAX_MEDIA_FAILURES) {
+            let raw = engine
+                .capture_and_encode_video_only()
+                .expect("healthy track keeps the tick alive");
+            assert!(
+                raw.frames.iter().any(|frame| frame.track_id == 2),
+                "tick {tick}: healthy track must keep emitting frames"
+            );
+        }
+        assert!(matches!(
+            engine.take_pending_track_configs().as_slice(),
+            [ControlMessage::RemoveVideoTrack { track_id: 3 }]
+        ));
+        assert!(
+            engine.tracks[&3].health.quarantined && !engine.tracks[&3].health.terminal,
+            "track 3 must be budget-quarantined"
+        );
+        engine.view_mode = SessionViewMode::FullDesktop {
+            active_display_ids: vec![1],
+        };
+        let actions = engine.ensure_tracks();
+        assert!(!engine.tracks.contains_key(&3));
+        assert!(
+            !actions.iter().any(|action| matches!(
+                action,
+                SessionOutboundAction::Control(ControlMessage::RemoveVideoTrack { track_id: 3 })
+            )),
+            "quarantined stale track must not be removed again: {actions:?}"
+        );
+        engine.view_mode = SessionViewMode::FullDesktop {
+            active_display_ids: vec![0, 1],
+        };
+        let actions = engine.ensure_tracks();
+        assert_eq!(engine.track_ids(), vec![2, 3]);
+        assert_eq!(engine.tracks[&3].display_id, 0);
+        assert!(
+            !engine.tracks[&3].health.quarantined && !engine.tracks[&3].health.terminal,
+            "rebuilt track must lose the old quarantine state"
+        );
+        assert!(
+            actions.iter().any(|action| matches!(
+                action,
+                SessionOutboundAction::Control(ControlMessage::ConfigureVideoTrack(cfg))
+                    if cfg.track_id == 3 && cfg.target_id == 0
+            )),
+            "rebuilt track must be announced: {actions:?}"
+        );
+        let raw = engine
+            .capture_and_encode_video_only()
+            .expect("rebuilt track retries capture");
+        assert!(raw.frames.iter().any(|frame| frame.track_id == 3));
+        assert_eq!(
+            attempts3.load(Ordering::Relaxed),
+            u64::from(MAX_MEDIA_FAILURES)
         );
     }
 
