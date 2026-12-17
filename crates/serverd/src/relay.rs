@@ -38,13 +38,13 @@
 //! platform-specific branches.
 
 use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
 use dashmap::DashMap;
-use parking_lot::{Mutex, RwLock};
+use parking_lot::RwLock;
 use rand::RngExt;
 use socket2::{Domain, Protocol, SockRef, Socket, TcpKeepalive, Type};
 use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -141,7 +141,13 @@ pub enum RelaySource {
 #[derive(Debug, Clone)]
 pub enum RelayOutbound {
     /// A `u16` big-endian length-prefixed PrismaDesk datagram.
-    Datagram(Bytes),
+    Datagram {
+        /// Datagram payload, excluding the length prefix added by the writer.
+        datagram: Bytes,
+        /// Allocation captured when the datagram is enqueued. A weak reference avoids a queue
+        /// ownership cycle; if the allocation is gone, only the manager-wide totals are updated.
+        origin: Weak<RelaySession>,
+    },
     /// Raw bytes written without any framing (HTTP decoy response and pre-framed bind acks).
     Raw(Bytes),
 }
@@ -630,16 +636,15 @@ impl RelayManager {
     ///
     /// Called by the per-connection writer task after [`write_outbound_frame`] finishes (and
     /// directly by tests with a fake queue). `written`/`write_failed` are recorded on the
-    /// manager's cumulative totals and on the originating allocation when it still exists; a
-    /// reaped allocation simply stops receiving session-level updates while manager totals keep
-    /// increasing. Raw frames (decoy responses and pre-framed bind acks) carry no forwarded
-    /// bytes and are ignored here.
-    fn account_tcp_write(&self, session_id: Option<u64>, outcome: TcpFrameWrite) {
-        let session = session_id.and_then(|id| {
-            self.sessions
-                .get(&id)
-                .map(|entry| Arc::clone(entry.value()))
-        });
+    /// manager's cumulative totals and on the allocation captured when the frame was enqueued.
+    /// A later rebind or read-side cleanup cannot redirect the write to another allocation. If
+    /// the originating allocation has been dropped, only the manager totals increase. Raw frames
+    /// (decoy responses and pre-framed bind acks) carry no forwarded bytes and are ignored here.
+    fn account_tcp_write(&self, frame: &RelayOutbound, outcome: TcpFrameWrite) {
+        let session = match frame {
+            RelayOutbound::Datagram { origin, .. } => origin.upgrade(),
+            RelayOutbound::Raw(_) => None,
+        };
         match outcome {
             TcpFrameWrite::Written {
                 forwarded_bytes: Some(bytes),
@@ -847,7 +852,10 @@ impl RelayManager {
                 // Never block the shared UDP hot loop on a slow TCP peer: media datagrams are
                 // loss-tolerant (FEC) and a full queue means the TCP peer is already congested.
                 self.record_attempt(&session, bytes);
-                let frame = RelayOutbound::Datagram(Bytes::copy_from_slice(datagram));
+                let frame = RelayOutbound::Datagram {
+                    datagram: Bytes::copy_from_slice(datagram),
+                    origin: Arc::downgrade(&session),
+                };
                 match tx.try_send(frame) {
                     Ok(()) => self.record_enqueued(&session, bytes),
                     Err(mpsc::error::TrySendError::Full(_)) => {
@@ -1281,7 +1289,7 @@ async fn write_outbound_frame<W: AsyncWrite + Unpin>(
                 }
             }
         }
-        RelayOutbound::Datagram(datagram) => {
+        RelayOutbound::Datagram { datagram, .. } => {
             let forwarded_bytes = datagram.len() as u64;
             match u16::try_from(datagram.len()) {
                 Ok(len) => {
@@ -1344,11 +1352,7 @@ async fn handle_tcp_connection(
     let (tx, mut rx) = mpsc::channel::<RelayOutbound>(TCP_PEER_QUEUE);
     let (writer_done_tx, mut writer_done_rx) = oneshot::channel::<()>();
     let mut writer_shutdown = shutdown.clone();
-    // Session currently bound by this connection, shared with the writer task so completed
-    // datagram writes are attributed to the originating allocation as well as the manager.
-    let active_session = Arc::new(Mutex::new(None::<u64>));
     let writer_manager = Arc::clone(&manager);
-    let writer_active_session = Arc::clone(&active_session);
 
     let mut writer_task = tokio::spawn(async move {
         loop {
@@ -1368,8 +1372,7 @@ async fn handle_tcp_connection(
                 },
             };
             let outcome = write_outbound_frame(&mut writer, &frame, TCP_WRITE_TIMEOUT).await;
-            let session_id = *writer_active_session.lock();
-            writer_manager.account_tcp_write(session_id, outcome);
+            writer_manager.account_tcp_write(&frame, outcome);
             match outcome {
                 TcpFrameWrite::Written { .. } => {}
                 // Lengths above `u16::MAX` cannot be framed; skip such frames defensively.
@@ -1455,7 +1458,6 @@ async fn handle_tcp_connection(
                         if let Some((prev_session, prev_device)) = &bound {
                             if *prev_session != session_id || prev_device != &device_id {
                                 manager.unbind_source(*prev_session, &RelaySource::Tcp(conn_id));
-                                *active_session.lock() = None;
                                 bound = None;
                             }
                         }
@@ -1476,7 +1478,6 @@ async fn handle_tcp_connection(
                                     "TCP relay peer bound"
                                 );
                                 bound = Some((session_id, device_id));
-                                *active_session.lock() = Some(session_id);
                                 // Pre-frame the BindAck as raw bytes so the writer does not
                                 // count it as forwarded (data-plane) traffic in the counters.
                                 let ack = encode_bind_ack(session_id, outcome.peer_bound);
@@ -1512,7 +1513,6 @@ async fn handle_tcp_connection(
         }
     }
 
-    *active_session.lock() = None;
     if let Some((session_id, _)) = &bound {
         // Only clears the slot if it still points at this TCP connection; a superseded slot
         // already rebound over UDP or a newer TCP connection is left untouched.
@@ -1931,7 +1931,7 @@ mod tests {
                 forwarded_bytes: Some(3)
             }
         ));
-        manager.account_tcp_write(Some(session_id), outcome);
+        manager.account_tcp_write(&frame, outcome);
         assert_eq!(writer.0, [0, 3, b'o', b'n', b'e']);
         let stats = session.forward_stats();
         assert_eq!((stats.packets_attempted, stats.bytes_attempted), (1, 3));
@@ -1956,7 +1956,7 @@ mod tests {
                 forwarded_bytes: Some(3)
             }
         ));
-        manager.account_tcp_write(Some(session_id), outcome);
+        manager.account_tcp_write(&frame, outcome);
 
         // Capacity 1: one more frame fills the queue, the next one is dropped as full.
         manager
@@ -2026,6 +2026,276 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tcp_write_after_rebind_belongs_to_enqueued_session() {
+        let socket = loopback_udp(0).expect("bind");
+        let addr = socket.local_addr().expect("addr");
+        let manager = RelayManager::new(socket, addr, None, Duration::from_secs(60));
+        let original_id = 20;
+        let rebound_id = 21;
+        let original = manager.allocate(original_id);
+        let rebound = manager.allocate(rebound_id);
+        let original_sender = "127.0.0.1:43000".parse().unwrap();
+        let rebound_sender = "127.0.0.1:43001".parse().unwrap();
+        let (tx, mut rx) = mpsc::channel::<RelayOutbound>(1);
+        manager
+            .bind_udp(
+                original_id,
+                &original.auth_token,
+                "udp-sender",
+                original_sender,
+            )
+            .expect("bind original udp");
+        manager
+            .bind_tcp(original_id, &original.auth_token, "tcp-sink", 7, tx.clone())
+            .expect("bind original tcp");
+        manager
+            .bind_udp(
+                rebound_id,
+                &rebound.auth_token,
+                "udp-sender",
+                rebound_sender,
+            )
+            .expect("bind rebound udp");
+        let original_session = manager.session(original_id).expect("original session");
+        let rebound_session = manager.session(rebound_id).expect("rebound session");
+
+        manager
+            .forward_from(original_id, RelaySource::Udp(original_sender), b"old")
+            .await
+            .expect("queue original datagram");
+        let original_frame = rx.try_recv().expect("original queued frame");
+
+        // The connection takes a new binding before its writer drains the old queue item.
+        manager.unbind_source(original_id, &RelaySource::Tcp(7));
+        manager
+            .bind_tcp(rebound_id, &rebound.auth_token, "tcp-sink", 7, tx)
+            .expect("rebind tcp to another session");
+        let mut writer = RecordingWriter(Vec::new());
+        let outcome =
+            write_outbound_frame(&mut writer, &original_frame, Duration::from_secs(1)).await;
+        manager.account_tcp_write(&original_frame, outcome);
+
+        let original_stats = original_session.forward_stats();
+        assert_eq!(
+            (
+                original_stats.packets_attempted,
+                original_stats.bytes_attempted
+            ),
+            (1, 3)
+        );
+        assert_eq!(
+            (
+                original_stats.packets_enqueued,
+                original_stats.bytes_enqueued
+            ),
+            (1, 3)
+        );
+        assert_eq!(
+            (original_stats.packets_written, original_stats.bytes_written),
+            (1, 3)
+        );
+        assert_eq!(
+            original_stats.packets_attempted,
+            original_stats.packets_enqueued
+                + original_stats.packets_dropped_queue_full
+                + original_stats.packets_dropped_channel_closed
+                + original_stats.packets_send_failed
+        );
+        assert_eq!(
+            original_stats.bytes_attempted,
+            original_stats.bytes_enqueued
+                + original_stats.bytes_dropped_queue_full
+                + original_stats.bytes_dropped_channel_closed
+                + original_stats.bytes_send_failed
+        );
+        assert_eq!(
+            rebound_session.forward_stats(),
+            ForwardStats::default(),
+            "a late write must not be charged to the connection's new binding"
+        );
+
+        // The new binding remains usable and accounts only its own traffic.
+        manager
+            .forward_from(rebound_id, RelaySource::Udp(rebound_sender), b"new")
+            .await
+            .expect("forward through rebound session");
+        let rebound_frame = rx.try_recv().expect("rebound queued frame");
+        let outcome =
+            write_outbound_frame(&mut writer, &rebound_frame, Duration::from_secs(1)).await;
+        manager.account_tcp_write(&rebound_frame, outcome);
+        let rebound_stats = rebound_session.forward_stats();
+        assert_eq!(
+            (
+                rebound_stats.packets_attempted,
+                rebound_stats.bytes_attempted
+            ),
+            (1, 3)
+        );
+        assert_eq!(
+            (rebound_stats.packets_enqueued, rebound_stats.bytes_enqueued),
+            (1, 3)
+        );
+        assert_eq!(
+            (rebound_stats.packets_written, rebound_stats.bytes_written),
+            (1, 3)
+        );
+        assert_eq!(original_session.forward_stats(), original_stats);
+        assert_eq!(manager.total_forwarded(), (2, 6));
+        let totals = manager.total_forward_stats();
+        assert_eq!((totals.packets_written, totals.bytes_written), (2, 6));
+        assert_eq!(totals.packets_attempted, totals.packets_enqueued);
+        assert_eq!(totals.bytes_attempted, totals.bytes_enqueued);
+    }
+
+    #[tokio::test]
+    async fn tcp_write_after_read_cleanup_preserves_origin_and_cumulative_totals() {
+        let socket = loopback_udp(0).expect("bind");
+        let addr = socket.local_addr().expect("addr");
+        let manager = RelayManager::new(socket, addr, None, Duration::from_millis(40));
+        let session_id = 30;
+        let ticket = manager.allocate(session_id);
+        let sender = "127.0.0.1:44000".parse().unwrap();
+        let (tx, mut rx) = mpsc::channel::<RelayOutbound>(1);
+        manager
+            .bind_udp(session_id, &ticket.auth_token, "udp-sender", sender)
+            .expect("bind udp");
+        manager
+            .bind_tcp(session_id, &ticket.auth_token, "tcp-sink", 9, tx)
+            .expect("bind tcp");
+        let original_session = manager.session(session_id).expect("original session");
+        manager
+            .forward_from(session_id, RelaySource::Udp(sender), b"queued")
+            .await
+            .expect("queue datagram");
+        let frame = rx.try_recv().expect("queued frame");
+
+        // Model read-side teardown, then reap the allocation before the writer completes.
+        manager.unbind_source(session_id, &RelaySource::Tcp(9));
+        assert!(!original_session.is_fully_bound());
+        let before_reap = manager.total_forward_stats();
+        tokio::time::sleep(Duration::from_millis(90)).await;
+        assert_eq!(manager.reap_expired(), 1);
+        assert!(manager.session(session_id).is_none());
+        assert_eq!(manager.total_forward_stats(), before_reap);
+
+        // Reusing the numeric id must not capture the old frame's write outcome.
+        let replacement = manager.allocate(session_id);
+        let replacement_session = manager.session(session_id).expect("replacement session");
+        assert_ne!(replacement.auth_token, ticket.auth_token);
+        let mut writer = RecordingWriter(Vec::new());
+        let outcome = write_outbound_frame(&mut writer, &frame, Duration::from_secs(1)).await;
+        manager.account_tcp_write(&frame, outcome);
+
+        let original_stats = original_session.forward_stats();
+        assert_eq!(
+            (
+                original_stats.packets_attempted,
+                original_stats.bytes_attempted
+            ),
+            (1, 6)
+        );
+        assert_eq!(
+            (
+                original_stats.packets_enqueued,
+                original_stats.bytes_enqueued
+            ),
+            (1, 6)
+        );
+        assert_eq!(
+            (original_stats.packets_written, original_stats.bytes_written),
+            (1, 6)
+        );
+        assert_eq!(
+            original_stats.packets_attempted,
+            original_stats.packets_enqueued
+                + original_stats.packets_dropped_queue_full
+                + original_stats.packets_dropped_channel_closed
+                + original_stats.packets_send_failed
+        );
+        assert_eq!(
+            original_stats.bytes_attempted,
+            original_stats.bytes_enqueued
+                + original_stats.bytes_dropped_queue_full
+                + original_stats.bytes_dropped_channel_closed
+                + original_stats.bytes_send_failed
+        );
+        assert_eq!(replacement_session.forward_stats(), ForwardStats::default());
+        let after_write = manager.total_forward_stats();
+        assert_eq!(
+            after_write,
+            ForwardStats {
+                packets_written: before_reap.packets_written + 1,
+                bytes_written: before_reap.bytes_written + 6,
+                ..before_reap
+            }
+        );
+
+        // A bystander allocation still forwards normally after the late write.
+        let healthy_id = 31;
+        let healthy = manager.allocate(healthy_id);
+        let peer_a = UdpSocket::bind("127.0.0.1:0").await.expect("bind peer a");
+        let peer_b = UdpSocket::bind("127.0.0.1:0").await.expect("bind peer b");
+        let addr_a = peer_a.local_addr().expect("addr a");
+        let addr_b = peer_b.local_addr().expect("addr b");
+        manager
+            .bind_udp(healthy_id, &healthy.auth_token, "peer-a", addr_a)
+            .expect("bind healthy a");
+        manager
+            .bind_udp(healthy_id, &healthy.auth_token, "peer-b", addr_b)
+            .expect("bind healthy b");
+        manager
+            .forward_from(healthy_id, RelaySource::Udp(addr_a), b"ok")
+            .await
+            .expect("forward healthy datagram");
+        let mut buf = [0u8; 16];
+        let (len, _) = tokio::time::timeout(Duration::from_secs(2), peer_b.recv_from(&mut buf))
+            .await
+            .expect("healthy datagram within timeout")
+            .expect("receive healthy datagram");
+        assert_eq!(&buf[..len], b"ok");
+        assert_eq!(original_session.forward_stats(), original_stats);
+        assert_eq!(replacement_session.forward_stats(), ForwardStats::default());
+        let healthy_stats = manager
+            .session(healthy_id)
+            .expect("healthy session")
+            .forward_stats();
+        assert_eq!(
+            (
+                healthy_stats.packets_attempted,
+                healthy_stats.bytes_attempted
+            ),
+            (1, 2)
+        );
+        assert_eq!(
+            (healthy_stats.packets_enqueued, healthy_stats.bytes_enqueued),
+            (1, 2)
+        );
+        assert_eq!(
+            (healthy_stats.packets_written, healthy_stats.bytes_written),
+            (1, 2)
+        );
+        let final_totals = manager.total_forward_stats();
+        assert_eq!(
+            final_totals.packets_attempted,
+            final_totals.packets_enqueued
+        );
+        assert_eq!(final_totals.bytes_attempted, final_totals.bytes_enqueued);
+        assert_eq!(
+            final_totals.packets_attempted,
+            after_write.packets_attempted + 1
+        );
+        assert_eq!(
+            final_totals.bytes_attempted,
+            after_write.bytes_attempted + 2
+        );
+        assert_eq!(
+            final_totals.packets_written,
+            after_write.packets_written + 1
+        );
+        assert_eq!(final_totals.bytes_written, after_write.bytes_written + 2);
+    }
+
+    #[tokio::test]
     async fn congested_session_does_not_block_other_sessions_and_reaping_keeps_totals() {
         let socket = loopback_udp(0).expect("bind");
         let addr = socket.local_addr().expect("addr");
@@ -2033,7 +2303,7 @@ mod tests {
         let congested_id = 11;
         let congested = manager.allocate_with_ttl(congested_id, Duration::from_millis(40));
         let sender = "127.0.0.1:42000".parse().unwrap();
-        let (tx, _rx) = mpsc::channel::<RelayOutbound>(1);
+        let (tx, mut rx) = mpsc::channel::<RelayOutbound>(1);
         manager
             .bind_udp(congested_id, &congested.auth_token, "udp-sender", sender)
             .expect("bind udp");
@@ -2098,8 +2368,11 @@ mod tests {
             (2, expected_bytes)
         );
         assert_eq!(before.packets_dropped_queue_full, 1);
+        // Drop the last strong reference so this late write exercises the manager-only bucket.
+        drop(congested_session);
+        let late_frame = rx.try_recv().expect("late queued frame");
         manager.account_tcp_write(
-            Some(congested_id),
+            &late_frame,
             TcpFrameWrite::Written {
                 forwarded_bytes: Some(4),
             },
