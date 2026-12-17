@@ -975,12 +975,35 @@ impl NvencSession {
 unsafe impl Send for NvencHardwareEncoder {}
 
 impl NvencHardwareEncoder {
-    /// Opens a real NVENC session on `d3d11_device_ptr` (`ID3D11Device*`).
+    /// Rejects a driver-unsupported codec without changing the negotiated codec or chroma.
+    fn validate_driver_codec(
+        config: &NvencSessionConfig,
+        av1_444_supported: Option<bool>,
+    ) -> Result<(), EncoderError> {
+        if config.codec == VideoCodec::Av1
+            && config.chroma == ChromaFormat::Yuv444Native
+            && av1_444_supported == Some(false)
+        {
+            return Err(EncoderError::InvalidConfig(
+                "driver does not support requested AV1 4:4:4; another codec requires client negotiation".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Returns only the requested profile. API-version retries never change codec or chroma.
+    fn driver_creation_candidates(
+        config: NvencSessionConfig,
+        av1_444_supported: Option<bool>,
+    ) -> Result<Vec<NvencSessionConfig>, EncoderError> {
+        Self::validate_driver_codec(&config, av1_444_supported)?;
+        Ok(vec![config])
+    }
     /// Opens a real NVENC session on `d3d11_device_ptr` (`ID3D11Device*`).
     ///
-    /// Probes driver AV1 4:4:4 support and downgrades AV1 4:4:4 to HEVC 4:4:4 when unsupported;
-    /// for 4:2:0 streams it retries the alternate codec (AV1 or HEVC) and both API versions (13.1
-    /// then 13.0) before failing. The validation handle is destroyed immediately; actual encoding
+    /// Rejects a requested AV1 4:4:4 profile when the driver does not support it. The driver layer
+    /// never substitutes another codec because only the negotiation layer knows the client's
+    /// decoding capabilities. The validation handle is destroyed immediately; actual encoding
     /// sessions are created lazily per substream on the first encoded frame.
     ///
     /// # Errors
@@ -1000,32 +1023,17 @@ impl NvencHardwareEncoder {
             ));
         }
 
-        // The adapter-name heuristic can be ahead of the driver: fall back to HEVC 4:4:4 when
-        // AV1 4:4:4 is not actually available.
-        let mut config = config;
+        // The adapter-name heuristic can be ahead of the driver. Probe AV1 4:4:4 once, but never
+        // turn a rejected codec into a different codec at this layer.
         let mut av1_444_supported = None;
         if config.codec == VideoCodec::Av1 && config.chroma == ChromaFormat::Yuv444Native {
-            let supported =
-                probe_nvenc_driver_caps(d3d11_device_ptr).map(|c| c.av1_444).unwrap_or(false);
-            av1_444_supported = Some(supported);
-            if !supported {
-                warn!("driver does not support AV1 4:4:4 encoding; using HEVC 4:4:4 instead");
-                config.codec = VideoCodec::Hevc;
-            }
+            av1_444_supported = Some(
+                probe_nvenc_driver_caps(d3d11_device_ptr)
+                    .map(|c| c.av1_444)
+                    .unwrap_or(false),
+            );
         }
-
-        // 4:2:0 streams may use either codec; if the driver refuses the negotiated one (for
-        // example AV1 on an older driver), retry with the other before giving up on hardware.
-        let mut candidates = vec![config];
-        if candidates[0].chroma == ChromaFormat::Yuv420 {
-            let mut alt = candidates[0].clone();
-            alt.codec = if alt.codec == VideoCodec::Av1 {
-                VideoCodec::Hevc
-            } else {
-                VideoCodec::Av1
-            };
-            candidates.push(alt);
-        }
+        let candidates = Self::driver_creation_candidates(config, av1_444_supported)?;
 
         let mut last_err = EncoderError::NotInitialized;
         for candidate in candidates {
@@ -2005,11 +2013,10 @@ impl VideoEncoderBackend for NvencHardwareEncoder {
         self.frame_counter
     }
 
-    /// Probes and caches driver AV1 4:4:4 support when needed, downgrades to HEVC 4:4:4 if
-    /// unsupported, and destroys existing sessions when the configuration changed so they are
-    /// recreated on the next frame.
+    /// Probes and caches driver AV1 4:4:4 support when needed, rejects an unsupported requested
+    /// codec, and destroys existing sessions when the configuration changed so they are recreated
+    /// on the next frame.
     fn reconfigure(&mut self, config: NvencSessionConfig) -> Result<(), EncoderError> {
-        let mut config = config;
         if config.codec == VideoCodec::Av1 && config.chroma == ChromaFormat::Yuv444Native {
             // Probe AV1 4:4:4 driver support at most once and reuse the result on later
             // reconfigures.
@@ -2020,11 +2027,8 @@ impl VideoEncoderBackend for NvencHardwareEncoder {
                         .unwrap_or(false),
                 );
             }
-            if self.av1_444_supported == Some(false) {
-                warn!("driver does not support AV1 4:4:4 encoding; using HEVC 4:4:4 instead");
-                config.codec = VideoCodec::Hevc;
-            }
         }
+        Self::validate_driver_codec(&config, self.av1_444_supported)?;
         if config != self.config {
             // Destroy sessions so they are recreated with the new config on the next frame.
             for mut old in std::mem::take(&mut self.sessions) {
@@ -2423,5 +2427,7 @@ impl VideoEncoderBackend for UnavailableEncoder {
     }
 }
 
+#[cfg(test)]
+mod e10_tests;
 #[cfg(test)]
 mod f06_tests;
