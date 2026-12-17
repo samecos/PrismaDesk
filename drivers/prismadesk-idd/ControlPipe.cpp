@@ -674,8 +674,9 @@ void ClosePipeInstance(PipeInstance& instance)
 /// requires non-negative 32-bit display_id, width, height and refresh_hz, reads optional
 /// dpi_scale_percent (100 when absent or not an unsigned integer) and booleans hdr/sandbox
 /// (false when absent or not booleans). `resize` requires the same geometry fields and
-/// optional dpi_scale_percent. `remove` and `stats` require display_id; `capabilities` has no
-/// required fields. Unknown fields are parsed and ignored. Returns false on malformed JSON,
+/// optional dpi_scale_percent. `remove` and `stats` require display_id; `capabilities` accepts an
+/// absent display_id or an explicit unsigned 32-bit zero. Unknown fields are parsed and ignored.
+/// Returns false on malformed JSON,
 /// an unknown op or a missing or invalid required field.
 bool ParseControlLine(const std::string& line, ControlCommand& out)
 {
@@ -742,7 +743,13 @@ bool ParseControlLine(const std::string& line, ControlCommand& out)
     if (op == "capabilities")
     {
         out.kind = ControlCommand::Kind::Capabilities;
-        return true;
+        // The field is optional for compatibility, but when present it must be exactly uint32 zero.
+        if (FindField(fields, "display_id") != nullptr &&
+            !GetUInt32(fields, "display_id", out.display_id))
+        {
+            return false;
+        }
+        return out.display_id == 0;
     }
     return false;
 }

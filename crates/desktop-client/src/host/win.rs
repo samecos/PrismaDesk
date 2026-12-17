@@ -1210,6 +1210,18 @@ impl HostBackend for WinBackend {
             }
             let Some(mut actual) = refreshed else {
                 let _ = virtual_display.take_display_mapping_report();
+                if !is_reconcile {
+                    // No output can be considered present or capturable after total refresh failure.
+                    // Reuse the standalone/legacy path to reclaim any newly confirmed create now.
+                    let _ = virtual_display.try_revalidate_pending_display_mapping_with_capture(
+                        &DisplayTopology {
+                            displays: Vec::new(),
+                            privacy_blank_screen: false,
+                        },
+                        |_| Ok(()),
+                    )
+                    .map_err(|err| err.to_string())?;
+                }
                 return Err(format!(
                     "OS display topology did not stabilize after IDD changes: {last_error}"
                 ));
@@ -1222,13 +1234,12 @@ impl HostBackend for WinBackend {
                     display.is_seamless_sandbox = true;
                 }
             }
-            virtual_display.revalidate_pending_display_mapping_with_capture(
-                &actual,
-                |display_id| {
+            let actual = virtual_display
+                .try_revalidate_pending_display_mapping_with_capture(&actual, |display_id| {
                     dxgi.reconfigure_target(CaptureTarget::DesktopDisplay { display_id })
                         .map_err(|err| err.to_string())
-                },
-            );
+                })
+                .map_err(|err| err.to_string())?;
             virtual_display.commit_display_topology(actual.clone());
             topo = actual;
         }

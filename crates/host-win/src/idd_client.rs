@@ -60,21 +60,23 @@ pub struct IddControlResponse {
 /// Only [`IddCommandOutcome::Applied`] carries a driver-confirmed result. Callers must not treat
 /// [`IddCommandOutcome::AcceptedUnverified`] or [`IddCommandOutcome::WrittenUnverified`] as
 /// proof that the command ran, that a monitor arrived in the OS topology, or that this session
-/// owns a virtual display.
+/// owns a virtual display. A matching `ok = false` response is [`IddCommandOutcome::Rejected`]:
+/// the driver explicitly denied that exact request, so it is not an unknown-side-effect outcome.
 #[derive(Debug, Clone)]
 pub enum IddCommandOutcome {
-    /// The request was never written to the pipe (invalid request, pipe open failure, or write
-    /// failure before a complete command line reached the driver).
+    /// The request was never written to the pipe (invalid request or pipe open failure).
     NotSent(String),
     /// The command was written to a legacy write-only pipe that has no result channel.
     ///
     /// The OS monitor-arrival result is unverified; a write alone must not be reported as a
     /// present display or as session ownership.
     AcceptedUnverified,
-    /// The command was written to the duplex pipe but no validated matching `ok = true` result
-    /// was obtained (timeout, closed pipe, malformed/stale/mismatched response, or `ok = false`).
-    /// Driver-side effects are unknown.
+    /// The pipe write was attempted but no validated matching result was obtained (write/flush
+    /// failure, timeout, closed pipe, or malformed/stale/mismatched response). Driver-side effects
+    /// are unknown because a partial write or a missing reply cannot prove non-delivery.
     WrittenUnverified(String),
+    /// The driver explicitly rejected the request with matching request, operation and display IDs.
+    Rejected(String),
     /// The driver returned a result that matched the request and reported `ok = true`.
     Applied(IddControlResponse),
 }
@@ -89,7 +91,9 @@ impl IddCommandOutcome {
     pub fn unconfirmed_reason(&self) -> Option<&str> {
         match self {
             Self::Applied(_) => None,
-            Self::NotSent(reason) | Self::WrittenUnverified(reason) => Some(reason.as_str()),
+            Self::NotSent(reason) | Self::WrittenUnverified(reason) | Self::Rejected(reason) => {
+                Some(reason.as_str())
+            }
             Self::AcceptedUnverified => {
                 Some("legacy write-only IDD pipe has no acknowledgement channel")
             }
@@ -165,8 +169,8 @@ pub fn parse_control_response(
 /// Classifies one newline-terminated duplex response line against the request identity.
 ///
 /// A response with a matching non-zero `request_id`, matching `op` and `display_id`, and
-/// `ok = true` becomes [`IddCommandOutcome::Applied`]. Any other response after the request was
-/// written (malformed, stale, mismatched, or `ok = false`) is
+/// `ok = true` becomes [`IddCommandOutcome::Applied`]. A fully matching `ok = false` response is
+/// [`IddCommandOutcome::Rejected`]. Any other response after the write was attempted is
 /// [`IddCommandOutcome::WrittenUnverified`] because the driver may already have acted.
 #[cfg(any(windows, test))]
 fn classify_control_response_line(
@@ -192,18 +196,34 @@ fn classify_control_response_line(
             response.request_id
         ));
     }
+    if let Err(err) = validate_response_identity(&response, expected_op, expected_display_id) {
+        return IddCommandOutcome::WrittenUnverified(err);
+    }
     if !response.ok {
         let reason = if response.error.is_empty() {
             format!("IDD {} command failed", response.op)
         } else {
             response.error.clone()
         };
-        return IddCommandOutcome::WrittenUnverified(reason);
-    }
-    if let Err(err) = validate_response_identity(&response, expected_op, expected_display_id) {
-        return IddCommandOutcome::WrittenUnverified(err);
+        return IddCommandOutcome::Rejected(reason);
     }
     IddCommandOutcome::Applied(response)
+}
+
+/// Writes and flushes one command line, preserving uncertainty after any write attempt.
+///
+/// Returns `None` only after a successful duplex write/flush so the caller can wait for a result.
+#[cfg(any(windows, test))]
+fn write_command_line<W>(writer: &mut W, line: &[u8], legacy: bool) -> Option<IddCommandOutcome>
+where
+    W: std::io::Write,
+{
+    if let Err(err) = writer.write_all(line).and_then(|_| writer.flush()) {
+        return Some(IddCommandOutcome::WrittenUnverified(format!(
+            "write IDD command (legacy={legacy}): {err}"
+        )));
+    }
+    legacy.then_some(IddCommandOutcome::AcceptedUnverified)
 }
 
 /// Sends one JSON command object over the IDD control pipe and waits for the driver's result.
@@ -213,13 +233,12 @@ fn classify_control_response_line(
 /// can be checked against them (operation name and display id).
 ///
 /// The returned [`IddCommandOutcome`] distinguishes the phases of confirmation:
-/// - [`IddCommandOutcome::NotSent`] when the request cannot be built, the pipe cannot be opened,
-///   or writing the complete line fails;
-/// - [`IddCommandOutcome::AcceptedUnverified`] when a legacy write-only pipe accepts the write
-///   without any result channel;
-/// - [`IddCommandOutcome::WrittenUnverified`] when a duplex write succeeds but no validated,
-///   matching `ok = true` result arrives (timeout, closed pipe, malformed/stale/mismatched reply,
-///   or `ok = false`);
+/// - [`IddCommandOutcome::NotSent`] only when request validation or opening the pipe fails;
+/// - [`IddCommandOutcome::AcceptedUnverified`] when a legacy write-only pipe accepts the complete
+///   write and flush without any result channel;
+/// - [`IddCommandOutcome::WrittenUnverified`] once a pipe write was attempted but delivery or the
+///   result remains unknown, including partial-write and flush failures;
+/// - [`IddCommandOutcome::Rejected`] for a matching driver `ok = false` response;
 /// - [`IddCommandOutcome::Applied`] only for a validated matching `ok = true` result.
 ///
 /// For the duplex path the function blocks, polling with `PeekNamedPipe` every 10 ms, until a
@@ -235,7 +254,7 @@ pub fn send_command(
         return IddCommandOutcome::NotSent("IDD command request_id must be non-zero".into());
     }
 
-    use std::io::{Read, Write};
+    use std::io::Read;
     use std::os::windows::io::AsRawHandle;
     use std::time::{Duration, Instant};
     use windows::Win32::Foundation::HANDLE;
@@ -275,17 +294,14 @@ pub fn send_command(
                     return IddCommandOutcome::NotSent(format!("open IDD pipe {pipe_path}: {err}"));
                 }
             };
-            if let Err(err) = legacy
-                .write_all(line.as_bytes())
-                .and_then(|_| legacy.flush())
-            {
-                return IddCommandOutcome::NotSent(format!("write legacy IDD command: {err}"));
+            if let Some(outcome) = write_command_line(&mut legacy, line.as_bytes(), true) {
+                return outcome;
             }
-            return IddCommandOutcome::AcceptedUnverified;
+            unreachable!("legacy writes always produce a terminal outcome");
         }
     };
-    if let Err(err) = pipe.write_all(line.as_bytes()).and_then(|_| pipe.flush()) {
-        return IddCommandOutcome::NotSent(format!("write IDD command: {err}"));
+    if let Some(outcome) = write_command_line(&mut pipe, line.as_bytes(), false) {
+        return outcome;
     }
 
     // Poll instead of blocking on read so the wait can honour the 3 second deadline even if the
@@ -439,10 +455,6 @@ mod tests {
                 r#"{"request_id":42,"op":"create","display_id":101,"ok":true}"#,
                 "mismatched display_id",
             ),
-            (
-                r#"{"request_id":42,"op":"create","display_id":100,"ok":false,"error":"IddCxMonitorArrival failed"}"#,
-                "driver failure",
-            ),
             ("not json", "malformed response"),
         ];
         for (line, label) in rejected {
@@ -458,6 +470,29 @@ mod tests {
             );
         }
 
+        let rejected = classify_control_response_line(
+            r#"{"request_id":42,"op":"create","display_id":100,"ok":false,"error":"monitor_limit"}"#,
+            42,
+            "create",
+            100,
+        );
+        assert!(
+            matches!(&rejected, IddCommandOutcome::Rejected(reason) if reason == "monitor_limit")
+        );
+        assert!(!rejected.is_confirmed());
+
+        // A failure reply for another operation is not proof that this create was rejected.
+        let mismatched_rejection = classify_control_response_line(
+            r#"{"request_id":42,"op":"resize","display_id":100,"ok":false,"error":"failed"}"#,
+            42,
+            "create",
+            100,
+        );
+        assert!(matches!(
+            mismatched_rejection,
+            IddCommandOutcome::WrittenUnverified(_)
+        ));
+
         // The legacy write-only outcome never reports as confirmed either.
         let legacy = IddCommandOutcome::AcceptedUnverified;
         assert!(!legacy.is_confirmed());
@@ -465,5 +500,64 @@ mod tests {
         let not_sent = IddCommandOutcome::NotSent("pipe missing".into());
         assert!(!not_sent.is_confirmed());
         assert_eq!(not_sent.unconfirmed_reason(), Some("pipe missing"));
+    }
+
+    struct PartialThenFailWriter {
+        bytes: Vec<u8>,
+    }
+
+    impl std::io::Write for PartialThenFailWriter {
+        fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+            if self.bytes.is_empty() {
+                self.bytes.extend_from_slice(&buffer[..2]);
+                Ok(2)
+            } else {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "simulated partial write",
+                ))
+            }
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct FlushFailWriter;
+
+    impl std::io::Write for FlushFailWriter {
+        fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+            Ok(buffer.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "simulated flush failure",
+            ))
+        }
+    }
+
+    #[test]
+    fn write_and_flush_failures_are_unverified_for_legacy_and_duplex_pipes() {
+        for legacy in [false, true] {
+            let mut partial = PartialThenFailWriter { bytes: Vec::new() };
+            assert!(matches!(
+                write_command_line(&mut partial, b"{}\n", legacy),
+                Some(IddCommandOutcome::WrittenUnverified(_))
+            ));
+            assert_eq!(partial.bytes, b"{}");
+
+            assert!(matches!(
+                write_command_line(&mut FlushFailWriter, b"{}\n", legacy),
+                Some(IddCommandOutcome::WrittenUnverified(_))
+            ));
+        }
+        assert!(matches!(
+            write_command_line(&mut Vec::new(), b"{}\n", true),
+            Some(IddCommandOutcome::AcceptedUnverified)
+        ));
+        assert!(write_command_line(&mut Vec::new(), b"{}\n", false).is_none());
     }
 }

@@ -7,7 +7,7 @@
 ## 功能与控制协议
 
 - 命名管道 `\\.\pipe\PrismaDeskIddControl` 使用双向字节流；请求和应答均为“一行一个 UTF-8 JSON 对象”。驱动串行处理命令，并按相同顺序逐行写回应答，仍保留备用监听实例避免连续短连接的竞争。
-- 请求可携带非负整数 `request_id`（范围 0 到 2^64-1），缺失时为 0；驱动在应答中原样返回。即使 JSON/命令无效也会尽力返回 `op=invalid`、`request_id=0` 的失败应答，因此宿主不能把“写入成功”当作“创建成功”。
+- 请求必须携带非零整数 `request_id`（范围 1 到 2^64-1），驱动在应答中原样返回。缺失或为 0 时返回 `request_id_required`，且不会执行命令；即使 JSON/命令无效也会尽力返回失败应答，因此宿主不能把“写入成功”当作“创建成功”。
 - 支持的操作：
 
   ```json
@@ -18,7 +18,7 @@
   {"op":"remove","request_id":44,"display_id":100}
   ```
 
-- 每个应答都包含 `request_id`、`op`、`display_id`、`ok`、`error`、`max_monitors` 和 `active_monitors`。成功时 `ok=true` 且 `error=""`；失败时 `ok=false` 且 `error` 是稳定的机器可读错误码。
+- 每个应答都包含 `request_id`、`op`、`display_id`、`ok`、`error`、`max_monitors` 和 `active_monitors`。成功时 `ok=true` 且 `error=""`；失败时 `ok=false` 且 `error` 是稳定的机器可读错误码。外部 `create` / `resize` / `remove` / `stats` 的 `display_id` 必须是非零无符号 32 位整数；0 仅限驱动内部 headless 引导，不对外开放。`capabilities` 的 `display_id` 可省略（默认 0），显式提供时必须是无符号 32 位整数 0；负数、非数字、错误类型或非零值均在执行前拒绝。
 - `capabilities` 可在创建前查询本适配器的连接器预算和当前数量：
 
   ```json
@@ -45,7 +45,7 @@
   {"request_id":42,"op":"create","display_id":100,"ok":false,"error":"monitor_limit","max_monitors":64,"active_monitors":64}
   ```
 
-- 常见错误码包括 `invalid_command`、`line_too_long`、`adapter_not_ready`、`invalid_geometry`、`monitor_limit`、`display_not_found`、`iddcx_monitor_create_failed`、`iddcx_monitor_arrival_failed`、`iddcx_monitor_departure_failed` 和 `internal_error`。具体 NTSTATUS 仍写入驱动日志，失败应答不伪造 OS 目标身份。
+- 常见错误码包括 `invalid_command`、`request_id_required`、`line_too_long`、`adapter_not_ready`、`invalid_geometry`、`monitor_limit`、`display_not_found`、`iddcx_monitor_create_failed`、`iddcx_monitor_arrival_failed`、`iddcx_monitor_departure_failed` 和 `internal_error`。具体 NTSTATUS 仍写入驱动日志，失败应答不伪造 OS 目标身份。
 - 每块屏独立支持 640x480 到 7680x4320、24Hz 到 360Hz 的任意合法组合，不依赖 EDID 像素时钟，也不存在固定“4×4K”模板。
 - 驱动只在成功枚举且显示输出数为零时自动创建 `1920x1080@60`、`display_id=0` 的默认虚拟屏。[Session 0 下 EnumOutputs 可能不可用](https://learn.microsoft.com/en-us/windows/win32/api/dxgi/nf-dxgi-idxgiadapter-enumoutputs)，此时保留显式创建路径。
 - 控制管道仍由单个工作线程串行处理，带 1.5 秒空闲 I/O 超时；首个实例使用 `FILE_FLAG_FIRST_PIPE_INSTANCE`，模式包含 `PIPE_REJECT_REMOTE_CLIENTS`。

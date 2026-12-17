@@ -2024,6 +2024,19 @@ impl HostSessionEngine {
                     }
                     let Some(mut actual) = refreshed else {
                         let _ = self.virtual_display.take_display_mapping_report();
+                        if reconcile_request.is_none() {
+                            // A total refresh failure provides no capturable output. Run the same
+                            // standalone/legacy failure path so a confirmed create is reclaimed now.
+                            let _ = self
+                                .virtual_display
+                                .try_revalidate_pending_display_mapping_with_capture(
+                                    &prismadesk_proto::DisplayTopology {
+                                        displays: Vec::new(),
+                                        privacy_blank_screen: false,
+                                    },
+                                    |_| Ok(()),
+                                )?;
+                        }
                         self.mapped_display_ids = Some(Vec::new());
                         actions.extend(self.ensure_tracks());
                         if let Some((request_id, displays)) = reconcile_request {
@@ -2053,12 +2066,13 @@ impl HostSessionEngine {
                     // Replace provisional descriptors in the pending report with the actual OS
                     // generation before committing it for input and tracks.
                     let capture = &mut self.capture;
-                    self.virtual_display
-                        .revalidate_pending_display_mapping_with_capture(&actual, |display_id| {
+                    let actual = self
+                        .virtual_display
+                        .try_revalidate_pending_display_mapping_with_capture(&actual, |display_id| {
                             capture
                                 .reconfigure_target(CaptureTarget::DesktopDisplay { display_id })
                                 .map_err(|err| err.to_string())
-                        });
+                        })?;
                     self.virtual_display.commit_display_topology(actual.clone());
                     updated = actual;
                 }
