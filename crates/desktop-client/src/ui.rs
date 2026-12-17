@@ -880,6 +880,8 @@ struct SessionClipboardTarget<'a> {
     session_idx: usize,
     /// Policy chosen in the live remote toolbar for this session.
     policy: ClipboardPolicy,
+    /// Whether this session's display switch is currently pausing remote input.
+    display_switch_paused: bool,
     /// Underlying session whose checked `send_clipboard` enforces policy and size limits.
     session: &'a Arc<prismadesk_client_core::ClientSession>,
 }
@@ -887,6 +889,10 @@ struct SessionClipboardTarget<'a> {
 impl ClipboardTarget for SessionClipboardTarget<'_> {
     fn clipboard_policy(&self) -> ClipboardPolicy {
         self.policy
+    }
+
+    fn is_display_switch_paused(&self) -> bool {
+        self.display_switch_paused
     }
 
     fn send_clipboard(
@@ -1774,25 +1780,27 @@ impl DesktopApp {
     /// Sends a control message to the focused session, or broadcasts across ALL connected
     /// sessions when `self.broadcast_input` is active. Paused focus attribution sends nothing.
     ///
+    /// Remote power-class commands (shutdown, reboot, sleep, hibernate, lock and SAS) skip any
+    /// session whose display switch is still pausing input, so they never race the transition.
     /// Send errors are ignored because a session that has stopped accepting messages is detected
     /// and dropped on a later `poll` pass.
     fn send_target_control(&self, msg: ControlMessage) {
-        match self.target_route() {
-            InputRoute::Paused => {}
-            InputRoute::Broadcast => {
-                for v in &self.sessions {
-                    if v.remote.session.stats().state == SessionConnectionState::Connected {
-                        let _ = v.remote.session.send_control(msg.clone());
-                    }
-                }
-            }
-            InputRoute::Single(id) => {
-                if let Some(v) = self.sessions.iter().find(|v| v.session_id == id)
-                    && v.remote.session.stats().state == SessionConnectionState::Connected
-                {
-                    let _ = v.remote.session.send_control(msg);
-                }
-            }
+        let states = self.session_states();
+        let session_ids: Vec<SessionId> = self.sessions.iter().map(|v| v.session_id).collect();
+        let skip_paused = matches!(&msg, ControlMessage::Power(_));
+        let targets = target_control_indices(
+            &states,
+            self.target_route(),
+            &session_ids,
+            skip_paused,
+            |idx| {
+                self.sessions
+                    .get(idx)
+                    .is_some_and(|viewer| viewer.display_switch.is_input_paused())
+            },
+        );
+        for idx in targets {
+            let _ = self.sessions[idx].remote.session.send_control(msg.clone());
         }
     }
 
@@ -1817,6 +1825,7 @@ impl DesktopApp {
                 Some(SessionClipboardTarget {
                     session_idx: idx,
                     policy: viewer.clipboard_policy,
+                    display_switch_paused: viewer.display_switch.is_input_paused(),
                     session: &viewer.remote.session,
                 })
             })
@@ -2347,109 +2356,7 @@ impl DesktopApp {
             Vec::new()
         };
         if !grabbed_events.is_empty() {
-            let mut remote_keys: Vec<InputEvent> = Vec::new();
-            let mut op_actions: Vec<OperatorHotkeyAction> = Vec::new();
-            for ev in grabbed_events {
-                match ev {
-                    GrabbedEvent::RemoteKey {
-                        scancode,
-                        vk_code,
-                        pressed,
-                        is_extended,
-                    } => {
-                        remote_keys.push(InputEvent::KeyboardKey {
-                            scancode,
-                            vk_code,
-                            pressed,
-                            is_extended,
-                        });
-                    }
-                    GrabbedEvent::OperatorAction(action) => op_actions.push(action),
-                }
-            }
-            if !remote_keys.is_empty()
-                && !self.sessions.is_empty()
-                && let Some((active_idx, broadcast)) = self.input_dispatch_target()
-            {
-                self.dispatch_input_batch(active_idx, broadcast, &remote_keys);
-            }
-            for action in op_actions {
-                match action {
-                    OperatorHotkeyAction::ReleaseCapture => self.release_captured_modifiers(),
-                    OperatorHotkeyAction::ToggleBroadcastAll => {
-                        self.toggle_broadcast_input();
-                    }
-                    OperatorHotkeyAction::TogglePrivacyMode => {
-                        self.toggle_active_privacy_mode();
-                    }
-                    OperatorHotkeyAction::PullRemoteClipboard => {
-                        if let Some(v) = self.sessions.get_mut(self.active_session_idx)
-                            && v.remote.session.stats().state == SessionConnectionState::Connected
-                            && v.clipboard_policy != ClipboardPolicy::Disabled
-                        {
-                            v.allow_next_clipboard_pull = true;
-                            let _ = v
-                                .remote
-                                .session
-                                .request_remote_clipboard(ClipboardFormatKind::PlainText);
-                        }
-                    }
-                    OperatorHotkeyAction::PushLocalClipboard => {
-                        self.push_local_clipboard_to_targets();
-                    }
-                    OperatorHotkeyAction::ToggleAudioMute => {
-                        self.toggle_active_audio_mute();
-                    }
-                    OperatorHotkeyAction::ToggleNativeSatelliteWindows => {
-                        self.toggle_active_satellite_windows();
-                    }
-                    OperatorHotkeyAction::ToggleFullscreen => {
-                        // The global low-level hook swallows Ctrl+Alt+Shift+F even while a native
-                        // satellite window has focus, so route it to that satellite when one is
-                        // focused; otherwise toggle the main cockpit window.
-                        if let Some((session_id, display_id)) =
-                            self.input_targets.focused_satellite()
-                        {
-                            if let Some(viewer) =
-                                self.sessions.iter().find(|v| v.session_id == session_id)
-                            {
-                                viewer.satellites.toggle_fullscreen(display_id);
-                            }
-                        } else {
-                            self.toggle_fullscreen();
-                        }
-                    }
-                    OperatorHotkeyAction::SendCtrlAltDel => {
-                        self.send_target_control(ControlMessage::Power(
-                            HostPowerCommand::SendCtrlAltDel,
-                        ));
-                    }
-                    OperatorHotkeyAction::SelectDisplay(slot_num) => {
-                        let all_at_once = self.cfg.multi_screen_all_at_once;
-                        let notice =
-                            self.sessions
-                                .get_mut(self.active_session_idx)
-                                .and_then(|viewer| {
-                                    let topo = viewer.remote.session.topology()?;
-                                    let preferred = viewer.remote.preferred_display_ids(&topo);
-                                    let ordered =
-                                        display_switch::ordered_preferred_ids(&topo, &preferred);
-                                    let target =
-                                        display_switch::selection_for_slot(&ordered, slot_num)?;
-                                    apply_display_selection(
-                                        viewer,
-                                        target,
-                                        all_at_once,
-                                        false,
-                                        Instant::now(),
-                                    )
-                                });
-                        if let Some(message) = notice {
-                            self.notify(message, true);
-                        }
-                    }
-                }
-            }
+            dispatch_grabbed_events(grabbed_events, self);
         }
 
         // In Bidirectional / ClientToHostOnly clipboard mode on Windows, auto-push local OS clipboard edits!
@@ -5082,8 +4989,9 @@ impl eframe::App for DesktopApp {
                     false
                 }
                 egui::Event::Paste(text) => {
-                    // Policy is evaluated per target during dispatch, so Off tabs never receive
-                    // the payload or the synthesized paste keystroke while other tabs still can.
+                    // Policy and display-switch pause are evaluated per target during dispatch,
+                    // so Off or switching tabs never receive the payload or the synthesized paste
+                    // keystroke while other tabs still can.
                     if !text.is_empty() {
                         pasted_texts.push(text.clone());
                     }
@@ -5150,6 +5058,129 @@ impl eframe::App for DesktopApp {
             && let Some((active_idx, broadcast)) = self.input_dispatch_target()
         {
             self.dispatch_input_batch(active_idx, broadcast, &key_and_text_events);
+        }
+    }
+}
+
+/// Sink that receives drained chord-grabber events in their original arrival order.
+trait GrabbedEventSink {
+    /// Sends one contiguous run of forwarded remote keys.
+    fn send_grabbed_keys(&mut self, batch: &[InputEvent]);
+    /// Applies one operator shortcut action after any earlier keys have been flushed.
+    fn apply_operator_action(&mut self, action: OperatorHotkeyAction);
+}
+
+/// Delivers drained chord events strictly in arrival order.
+///
+/// Contiguous remote keys accumulate into one batch that is flushed before every operator
+/// action and once more at the end of the drain. This keeps the order recorded by the hook:
+/// modifier releases and keys recorded before a `SelectDisplay` chord reach the remote host
+/// before the switch starts, while keys recorded after the action are dispatched afterwards and
+/// therefore observe the new routing and display-switch pause state.
+fn dispatch_grabbed_events(
+    events: impl IntoIterator<Item = GrabbedEvent>,
+    sink: &mut impl GrabbedEventSink,
+) {
+    let mut pending: Vec<InputEvent> = Vec::new();
+    for event in events {
+        match event {
+            GrabbedEvent::RemoteKey {
+                scancode,
+                vk_code,
+                pressed,
+                is_extended,
+            } => pending.push(InputEvent::KeyboardKey {
+                scancode,
+                vk_code,
+                pressed,
+                is_extended,
+            }),
+            GrabbedEvent::OperatorAction(action) => {
+                if !pending.is_empty() {
+                    sink.send_grabbed_keys(&pending);
+                    pending.clear();
+                }
+                sink.apply_operator_action(action);
+            }
+        }
+    }
+    if !pending.is_empty() {
+        sink.send_grabbed_keys(&pending);
+    }
+}
+
+impl GrabbedEventSink for DesktopApp {
+    fn send_grabbed_keys(&mut self, batch: &[InputEvent]) {
+        if !self.sessions.is_empty()
+            && let Some((active_idx, broadcast)) = self.input_dispatch_target()
+        {
+            self.dispatch_input_batch(active_idx, broadcast, batch);
+        }
+    }
+
+    fn apply_operator_action(&mut self, action: OperatorHotkeyAction) {
+        match action {
+            OperatorHotkeyAction::ReleaseCapture => self.release_captured_modifiers(),
+            OperatorHotkeyAction::ToggleBroadcastAll => {
+                self.toggle_broadcast_input();
+            }
+            OperatorHotkeyAction::TogglePrivacyMode => {
+                self.toggle_active_privacy_mode();
+            }
+            OperatorHotkeyAction::PullRemoteClipboard => {
+                if let Some(v) = self.sessions.get_mut(self.active_session_idx)
+                    && v.remote.session.stats().state == SessionConnectionState::Connected
+                    && v.clipboard_policy != ClipboardPolicy::Disabled
+                {
+                    v.allow_next_clipboard_pull = true;
+                    let _ = v
+                        .remote
+                        .session
+                        .request_remote_clipboard(ClipboardFormatKind::PlainText);
+                }
+            }
+            OperatorHotkeyAction::PushLocalClipboard => {
+                self.push_local_clipboard_to_targets();
+            }
+            OperatorHotkeyAction::ToggleAudioMute => {
+                self.toggle_active_audio_mute();
+            }
+            OperatorHotkeyAction::ToggleNativeSatelliteWindows => {
+                self.toggle_active_satellite_windows();
+            }
+            OperatorHotkeyAction::ToggleFullscreen => {
+                // The global low-level hook swallows Ctrl+Alt+Shift+F even while a native
+                // satellite window has focus, so route it to that satellite when one is
+                // focused; otherwise toggle the main cockpit window.
+                if let Some((session_id, display_id)) = self.input_targets.focused_satellite() {
+                    if let Some(viewer) = self.sessions.iter().find(|v| v.session_id == session_id)
+                    {
+                        viewer.satellites.toggle_fullscreen(display_id);
+                    }
+                } else {
+                    self.toggle_fullscreen();
+                }
+            }
+            OperatorHotkeyAction::SendCtrlAltDel => {
+                self.send_target_control(ControlMessage::Power(HostPowerCommand::SendCtrlAltDel));
+            }
+            OperatorHotkeyAction::SelectDisplay(slot_num) => {
+                let all_at_once = self.cfg.multi_screen_all_at_once;
+                let session_ids: Vec<SessionId> =
+                    self.sessions.iter().map(|v| v.session_id).collect();
+                let target_idx = display_switch_target_index(&self.input_targets, &session_ids);
+                let notice = target_idx.and_then(|idx| {
+                    let viewer = self.sessions.get_mut(idx)?;
+                    let topo = viewer.remote.session.topology()?;
+                    let preferred = viewer.remote.preferred_display_ids(&topo);
+                    let ordered = display_switch::ordered_preferred_ids(&topo, &preferred);
+                    let target = display_switch::selection_for_slot(&ordered, slot_num)?;
+                    apply_display_selection(viewer, target, all_at_once, false, Instant::now())
+                });
+                if let Some(message) = notice {
+                    self.notify(message, true);
+                }
+            }
         }
     }
 }
@@ -5298,6 +5329,38 @@ fn dispatch_input_to_connected_sinks(
     } else if active_idx < states.len() {
         deliver(active_idx, batch);
     }
+}
+
+/// Resolves the session index targeted by number-key display switching.
+///
+/// Mirrors fullscreen hotkey routing: a focused satellite window's session wins over the main
+/// window's active tab; when no satellite owns focus, the active tab is used.
+fn display_switch_target_index(
+    input_targets: &InputTargetState,
+    sessions: &[SessionId],
+) -> Option<usize> {
+    let target = input_targets.focused_or_active_session()?;
+    sessions.iter().position(|&session| session == target)
+}
+
+/// Returns the connected session indices that may receive an operator control message.
+///
+/// `route` selects the focused session or every session in broadcast mode, and paused focus
+/// selects none. When `skip_paused` is set for remote power-class commands, sessions whose
+/// display switch is still pending are skipped so the command never races the transition.
+fn target_control_indices(
+    states: &[SessionConnectionState],
+    route: InputRoute,
+    session_ids: &[SessionId],
+    skip_paused: bool,
+    mut is_paused: impl FnMut(usize) -> bool,
+) -> Vec<usize> {
+    route
+        .target_indices(session_ids)
+        .into_iter()
+        .filter(|&idx| states.get(idx).copied() == Some(SessionConnectionState::Connected))
+        .filter(|&idx| !skip_paused || !is_paused(idx))
+        .collect()
 }
 
 /// Builds the fail-safe modifier key-up batch sent before uncapturing input.
@@ -8000,6 +8063,219 @@ mod tests {
         assert_eq!(
             paste_key_session_indices(&connected, &[2, 99]),
             Vec::<usize>::new()
+        );
+    }
+
+    struct FakeGrabbedSink {
+        paused: [bool; 3],
+        delivered: Vec<Vec<InputEvent>>,
+        action_log: Vec<OperatorHotkeyAction>,
+        timeline: Vec<String>,
+    }
+
+    impl FakeGrabbedSink {
+        fn new() -> Self {
+            Self {
+                paused: [false; 3],
+                delivered: Vec::new(),
+                action_log: Vec::new(),
+                timeline: Vec::new(),
+            }
+        }
+    }
+
+    fn input_event_label(event: &InputEvent) -> String {
+        match event {
+            InputEvent::KeyboardKey {
+                vk_code, pressed, ..
+            } => format!("key_{vk_code:02x}_{}", if *pressed { "down" } else { "up" }),
+            other => format!("{other:?}"),
+        }
+    }
+
+    fn grabbed_key(scancode: u16, vk_code: u16, pressed: bool) -> GrabbedEvent {
+        GrabbedEvent::RemoteKey {
+            scancode,
+            vk_code,
+            pressed,
+            is_extended: false,
+        }
+    }
+
+    impl GrabbedEventSink for FakeGrabbedSink {
+        fn send_grabbed_keys(&mut self, batch: &[InputEvent]) {
+            let states = [SessionConnectionState::Connected; 3];
+            let paused = self.paused;
+            let timeline = &mut self.timeline;
+            let delivered = &mut self.delivered;
+            dispatch_input_to_connected_sinks(
+                &states,
+                1,
+                false,
+                batch,
+                |idx| paused[idx],
+                |idx, filtered| {
+                    let labels: Vec<String> = filtered.iter().map(input_event_label).collect();
+                    timeline.push(format!("session{idx}:{}", labels.join("+")));
+                    delivered.push(filtered.to_vec());
+                },
+            );
+        }
+
+        fn apply_operator_action(&mut self, action: OperatorHotkeyAction) {
+            self.action_log.push(action);
+            self.timeline.push(format!("action:{action:?}"));
+            if matches!(action, OperatorHotkeyAction::SelectDisplay(_)) {
+                // Starting a display switch pauses new input on the active target session.
+                self.paused[1] = true;
+            }
+        }
+    }
+
+    #[test]
+    fn grabbed_events_process_in_arrival_order_and_flush_keys_before_operator_actions() {
+        // Action first, then remote keys: the switch starts before the keys are dispatched, so
+        // the paused session receives only the key release (never the key-down).
+        let mut sink = FakeGrabbedSink::new();
+        dispatch_grabbed_events(
+            vec![
+                GrabbedEvent::OperatorAction(OperatorHotkeyAction::SelectDisplay(1)),
+                grabbed_key(0x1E, 0x41, true),
+                grabbed_key(0x1E, 0x41, false),
+            ],
+            &mut sink,
+        );
+        assert_eq!(
+            sink.action_log,
+            vec![OperatorHotkeyAction::SelectDisplay(1)]
+        );
+        assert_eq!(
+            sink.timeline,
+            vec!["action:SelectDisplay(1)", "session1:key_41_up"]
+        );
+        assert_eq!(
+            sink.delivered,
+            vec![vec![InputEvent::KeyboardKey {
+                scancode: 0x1E,
+                vk_code: 0x41,
+                pressed: false,
+                is_extended: false,
+            }]]
+        );
+
+        // Keys recorded before the action are flushed first; keys after it are flushed last.
+        let mut sink = FakeGrabbedSink::new();
+        dispatch_grabbed_events(
+            vec![
+                grabbed_key(0x1E, 0x41, true),
+                GrabbedEvent::OperatorAction(OperatorHotkeyAction::ToggleBroadcastAll),
+                grabbed_key(0x1E, 0x41, false),
+            ],
+            &mut sink,
+        );
+        assert_eq!(
+            sink.timeline,
+            vec![
+                "session1:key_41_down",
+                "action:ToggleBroadcastAll",
+                "session1:key_41_up",
+            ]
+        );
+        assert_eq!(
+            sink.delivered,
+            vec![
+                vec![InputEvent::KeyboardKey {
+                    scancode: 0x1E,
+                    vk_code: 0x41,
+                    pressed: true,
+                    is_extended: false,
+                }],
+                vec![InputEvent::KeyboardKey {
+                    scancode: 0x1E,
+                    vk_code: 0x41,
+                    pressed: false,
+                    is_extended: false,
+                }],
+            ]
+        );
+    }
+
+    #[test]
+    fn number_hotkey_display_switch_targets_focused_satellite_session_over_active_tab() {
+        let a = SessionId(1);
+        let b = SessionId(2);
+        let c = SessionId(3);
+        let mut input_targets = InputTargetState::new();
+        input_targets.add_session(a);
+        input_targets.add_session(b);
+        input_targets.add_session(c);
+        input_targets.set_active(b);
+        let sessions = [a, b, c];
+
+        // Main window focused with tab B active.
+        assert_eq!(
+            display_switch_target_index(&input_targets, &sessions),
+            Some(1)
+        );
+
+        // Satellite window C owns OS focus even though tab B remains the active main tab.
+        input_targets.on_satellite_focus(c, 20, true);
+        assert_eq!(input_targets.active(), Some(b));
+        assert_eq!(
+            display_switch_target_index(&input_targets, &sessions),
+            Some(2)
+        );
+
+        // Returning focus to the main window restores the active tab target.
+        input_targets.on_satellite_focus(c, 20, false);
+        input_targets.on_main_focus(true);
+        assert_eq!(
+            display_switch_target_index(&input_targets, &sessions),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn power_control_messages_skip_sessions_paused_by_display_switch() {
+        let states = [
+            SessionConnectionState::Connected,
+            SessionConnectionState::Connected,
+            SessionConnectionState::Connected,
+            SessionConnectionState::Failed,
+        ];
+        let ids = [SessionId(1), SessionId(2), SessionId(3), SessionId(4)];
+        let paused = [false, true, false, false];
+
+        // Broadcast power commands skip paused and failed sessions while reaching connected,
+        // unpaused targets.
+        let broadcasts =
+            target_control_indices(&states, InputRoute::Broadcast, &ids, true, |idx| {
+                paused[idx]
+            });
+        assert_eq!(broadcasts, vec![0, 2]);
+        let unpaused = target_control_indices(&states, InputRoute::Broadcast, &ids, false, |idx| {
+            paused[idx]
+        });
+        assert_eq!(unpaused, vec![0, 1, 2]);
+
+        // A focused single target is skipped while its display switch is pending.
+        assert_eq!(
+            target_control_indices(&states, InputRoute::Single(ids[1]), &ids, true, |idx| {
+                paused[idx]
+            }),
+            Vec::<usize>::new()
+        );
+        assert_eq!(
+            target_control_indices(&states, InputRoute::Single(ids[2]), &ids, true, |idx| {
+                paused[idx]
+            }),
+            vec![2]
+        );
+
+        // Unknown focus pauses every target.
+        assert!(
+            target_control_indices(&states, InputRoute::Paused, &ids, true, |idx| paused[idx])
+                .is_empty()
         );
     }
 }

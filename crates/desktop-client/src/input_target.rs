@@ -207,6 +207,16 @@ impl InputTargetState {
             .filter(|(sid, _)| self.sessions.contains(sid))
     }
 
+    /// Returns the session that operator display actions should target.
+    ///
+    /// A focused satellite window takes precedence over the main window's active tab, matching
+    /// fullscreen hotkey routing; otherwise the selected tab is returned when it is connected.
+    pub fn focused_or_active_session(&self) -> Option<SessionId> {
+        self.focused_satellite()
+            .map(|(session, _)| session)
+            .or_else(|| self.active.filter(|id| self.sessions.contains(id)))
+    }
+
     /// Returns which PrismaDesk window currently owns focus, or `None` when ambiguous.
     pub fn focus_owner(&self) -> Option<FocusOwner> {
         if let Some((session, display_id)) = self.focused_satellite() {
@@ -448,6 +458,36 @@ mod tests {
         let key_tab = key(0x0F, 0x09, true);
         dispatch_route(new_route, &mut sessions, &[key_tab.clone()]);
         assert_eq!(sessions[0].received, vec![key_tab]);
+    }
+
+    #[test]
+    fn focused_satellite_session_takes_precedence_over_active_tab_for_display_actions() {
+        let (mut state, a, b, c) = make_three();
+        // Main window focused: the active tab B is the display target.
+        assert_eq!(state.focused_or_active_session(), Some(b));
+
+        // Focus C's satellite window while tab B stays active: C owns display actions.
+        state.on_satellite_focus(c, 20, true);
+        assert_eq!(state.active(), Some(b));
+        assert_eq!(state.focused_or_active_session(), Some(c));
+
+        // Focus another session's satellite: that session owns display actions instead.
+        state.on_satellite_focus(a, 10, true);
+        assert_eq!(state.focused_or_active_session(), Some(a));
+
+        // Closing the focused satellite and returning to the main window restores the active tab.
+        state.on_satellite_focus(a, 10, false);
+        state.on_main_focus(true);
+        assert_eq!(state.focused_or_active_session(), Some(b));
+
+        // Losing focus to another application keeps the active-tab fallback.
+        state.on_main_focus(false);
+        assert_eq!(state.focused_or_active_session(), Some(b));
+        state.on_main_focus(true);
+
+        // Disconnecting sessions clears the fallback.
+        state.clear_sessions();
+        assert_eq!(state.focused_or_active_session(), None);
     }
 
     #[test]
