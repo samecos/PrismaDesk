@@ -66,7 +66,10 @@ use prismadesk_proto::{ChromaFormat, VideoCodec};
 use tracing::{info, warn};
 
 use super::metal_csc::{ColorHint, MetalConverter};
-use super::{DecodeGate, DecodedFrame, FrameSlot, KeyframeCallback, RecvOutcome, ffmpeg, recv_allowed};
+use super::{
+    DecodeGate, DecodedFrame, DualSubmissionMatch, FrameSlot, KeyframeCallback, RecvOutcome,
+    RunSubmissionTokens, ffmpeg, match_dual_submissions, recv_allowed,
+};
 use crate::annexb::{annex_b_to_avcc, is_parameter_set, nal_type, parameter_sets};
 use crate::av1::{self, Av1SequenceInfo};
 use crate::viewer::EncodedChunk;
@@ -283,8 +286,6 @@ struct VtStreamDecoder {
     frames: Receiver<(u64, Result<CFRetained<CVImageBuffer>, i32>)>,
     /// Monotonic presentation timestamp in [`TIMESCALE`] units for the next submitted sample.
     next_pts: i64,
-    /// Tag passed as `sourceFrameRefCon` for the next decode submission, starting at 1.
-    next_submission: u64,
     /// Reusable scratch buffer for AVCC/HVCC/OBU sample conversion.
     sample_scratch: Vec<u8>,
 }
@@ -295,6 +296,8 @@ struct DecodedImage {
     image: CFRetained<CVImageBuffer>,
     /// True only when the callback carrying this image belongs to this call's own submission.
     from_current_submission: bool,
+    /// Actual callback submission tag, used to pair Dual-NV12 images from the same input.
+    submission: u64,
 }
 
 impl VtStreamDecoder {
@@ -476,7 +479,6 @@ impl VtStreamDecoder {
             ctx,
             frames,
             next_pts: 0,
-            next_submission: 1,
             sample_scratch: Vec::with_capacity(64 * 1024),
         })
     }
@@ -544,6 +546,18 @@ impl VtStreamDecoder {
         codec: VideoCodec,
         bitstream: &[u8],
         is_keyframe: bool,
+        submission: u64,
+    ) -> Result<Option<DecodedImage>, String> {
+        self.decode_image_with_submission(codec, bitstream, is_keyframe, submission)
+    }
+
+    /// Decodes with an outer shared token so independent Dual-NV12 sessions cannot drift apart.
+    fn decode_image_with_submission(
+        &mut self,
+        codec: VideoCodec,
+        bitstream: &[u8],
+        is_keyframe: bool,
+        submission: u64,
     ) -> Result<Option<DecodedImage>, String> {
         self.sample_scratch.clear();
         let converted = match codec {
@@ -564,8 +578,6 @@ impl VtStreamDecoder {
             .ok_or_else(|| "无法创建 CMSampleBuffer".to_string())?;
         // Tag this submission so the callback can prove which decode call produced a frame.
         // The pointer is an opaque integer tag that is never dereferenced.
-        let submission = self.next_submission;
-        self.next_submission = self.next_submission.wrapping_add(1);
         let submission_tag =
             ptr::without_provenance_mut(usize::try_from(submission).unwrap_or(usize::MAX));
         // SAFETY: the session is live, `sample` is a valid one-sample buffer matching the
@@ -604,6 +616,7 @@ impl VtStreamDecoder {
         Ok(Some(DecodedImage {
             image,
             from_current_submission: tag == submission,
+            submission: tag,
         }))
     }
 
@@ -958,6 +971,7 @@ pub fn run(
     stop: Arc<AtomicBool>,
     ffmpeg_path: Option<PathBuf>,
     on_need_keyframe: Option<KeyframeCallback>,
+    declared: Option<prismadesk_client_core::ClientCodecCapabilitiesSpec>,
 ) {
     let mut metal = match MetalConverter::new() {
         Ok(converter) => Some(converter),
@@ -971,6 +985,7 @@ pub fn run(
     let mut primary: Option<VtStreamDecoder> = None;
     let mut aux: Option<VtStreamDecoder> = None;
     let mut newest_keyframe: Option<EncodedChunk> = None;
+    let mut submission_tokens = RunSubmissionTokens::new();
     let mut consecutive_errors: u32 = 0;
     let mut keyframe_create_failures: u32 = 0;
     let mut last_kf_request: Option<Instant> = None;
@@ -985,7 +1000,7 @@ pub fn run(
         }
     };
 
-    let mut gate = DecodeGate::from_declared();
+    let mut gate = DecodeGate::from_capabilities(declared);
     loop {
         let chunk = match recv_allowed(&rx, &stop, &mut gate) {
             RecvOutcome::Chunk(chunk) => chunk,
@@ -1052,7 +1067,7 @@ pub fn run(
                     );
                     if ffmpeg_path.is_some() {
                         let primed = newest_keyframe.or(Some(chunk));
-                        ffmpeg::run(rx, slot, stop, ffmpeg_path, primed);
+                        ffmpeg::run(rx, slot, stop, ffmpeg_path, primed, declared);
                         return;
                     } else {
                         slot.set_error(format!("{err}，且未安装 ffmpeg"));
@@ -1109,16 +1124,34 @@ pub fn run(
             let Some(aux_bytes) = chunk.aux_chroma_bitstream.as_ref() else {
                 continue;
             };
+            let dual_submission = submission_tokens.allocate();
             match (
-                pri_dec.decode_image(chunk.codec, &chunk.bitstream, chunk.is_keyframe),
-                aux_dec.decode_image(chunk.codec, aux_bytes, chunk.is_keyframe),
+                pri_dec.decode_image_with_submission(
+                    chunk.codec,
+                    &chunk.bitstream,
+                    chunk.is_keyframe,
+                    dual_submission,
+                ),
+                aux_dec.decode_image_with_submission(
+                    chunk.codec,
+                    aux_bytes,
+                    chunk.is_keyframe,
+                    dual_submission,
+                ),
             ) {
                 (Ok(Some(pri_img)), Ok(Some(aux_img))) => {
                     consecutive_errors = 0;
-                    // Only attribute this pair to the current chunk when both callbacks were
-                    // produced by this call's submission; delayed images publish unknown metadata.
-                    let confirmed =
-                        pri_img.from_current_submission && aux_img.from_current_submission;
+                    // Only attribute this pair to the current chunk when both callbacks carry the
+                    // shared token. Delayed matching images publish unknown metadata; mismatches drop.
+                    let confirmed = match match_dual_submissions(
+                        pri_img.submission,
+                        aux_img.submission,
+                        dual_submission,
+                    ) {
+                        DualSubmissionMatch::Current => true,
+                        DualSubmissionMatch::Delayed => false,
+                        DualSubmissionMatch::Mismatch => continue,
+                    };
                     let (publish_track, publish_frame, capture_pts_us) = if confirmed {
                         (
                             chunk.track_id,
@@ -1176,7 +1209,13 @@ pub fn run(
             continue;
         }
 
-        match pri_dec.decode_image(chunk.codec, &chunk.bitstream, chunk.is_keyframe) {
+        let single_submission = submission_tokens.allocate();
+        match pri_dec.decode_image(
+            chunk.codec,
+            &chunk.bitstream,
+            chunk.is_keyframe,
+            single_submission,
+        ) {
             Ok(Some(decoded)) => {
                 consecutive_errors = 0;
                 keyframe_create_failures = 0;
@@ -1248,7 +1287,7 @@ pub fn run(
                 if keyframe_create_failures >= 2 && ffmpeg_path.is_some() {
                     warn!("VideoToolbox failed on keyframes repeatedly; switching to FFmpeg");
                     let primed = newest_keyframe.or(Some(chunk));
-                    ffmpeg::run(rx, slot, stop, ffmpeg_path, primed);
+                    ffmpeg::run(rx, slot, stop, ffmpeg_path, primed, declared);
                     return;
                 }
                 request_kf(chunk.track_id, chunk.frame_id, &mut last_kf_request);

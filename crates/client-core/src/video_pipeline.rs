@@ -128,6 +128,17 @@ pub struct AssembledVideoFrame {
     pub fec_recovered: bool,
 }
 
+/// Effect of one explicit track configuration on the decoder generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrackConfigurationUpdate {
+    /// Idempotent announcement or compatible adoption of an already active preconfigured track.
+    Unchanged,
+    /// First configuration before any frame created a decoder.
+    Started,
+    /// Actual identity change requiring decoder teardown and a fresh keyframe.
+    Restarted,
+}
+
 /// Result of pushing a single UDP video shard into [`MultiTrackVideoDemuxer`].
 #[derive(Debug, Default)]
 pub struct VideoPipelineOutput {
@@ -259,6 +270,8 @@ struct TrackPipelineState {
     last_good_frame_id: u32,
     /// Whether `last_good_frame_id` is meaningful (set after the first delivered frame).
     has_good_frame: bool,
+    /// Actual format and dimensions of the most recently delivered preconfigured frame.
+    delivered_format: Option<(VideoCodec, ChromaFormat, u32, u32)>,
 }
 
 impl TrackPipelineState {
@@ -273,6 +286,7 @@ impl TrackPipelineState {
             highest_seen_frame_id: None,
             last_good_frame_id: 0,
             has_good_frame: false,
+            delivered_format: None,
         }
     }
 
@@ -426,15 +440,16 @@ impl MultiTrackVideoDemuxer {
         }
     }
 
-    /// Registers or updates a track configuration.
+    /// Registers or updates a track configuration and reports its decoder-generation effect.
     ///
-    /// Ignored when the track does not exist yet and [`MAX_VIDEO_TRACKS`] tracks are already
-    /// registered. Existing pipeline state is kept when reconfiguring a track; the new config
-    /// supplies dimensions and acts as the fallback codec/chroma when a shard `format_tag` is
-    /// not in range.
-    pub fn configure_track(&mut self, config: VideoTrackConfig) {
+    /// Exact duplicates are idempotent. If media arrived before its first reliable configuration,
+    /// matching actual codec/chroma/dimensions adopt the existing decoder without discarding its
+    /// reference frames. Any configured identity change, or an incompatible preconfigured track,
+    /// returns [`TrackConfigurationUpdate::Restarted`] so the caller can bind teardown to a fresh
+    /// keyframe request. Existing reassembly state is retained in every case.
+    pub fn configure_track(&mut self, config: VideoTrackConfig) -> TrackConfigurationUpdate {
         if !self.tracks.contains_key(&config.track_id) && self.tracks.len() >= MAX_VIDEO_TRACKS {
-            return;
+            return TrackConfigurationUpdate::Unchanged;
         }
         // Reliable control ordering makes this explicit configuration the only operation that
         // revives a removed ID. An ignored over-capacity configuration returns before this point.
@@ -443,7 +458,24 @@ impl MultiTrackVideoDemuxer {
             .tracks
             .entry(config.track_id)
             .or_insert_with(|| TrackPipelineState::new(config.track_id));
+        let update = match state.config.as_ref() {
+            Some(current) if current == &config => TrackConfigurationUpdate::Unchanged,
+            Some(_) => TrackConfigurationUpdate::Restarted,
+            None => match state.delivered_format {
+                Some((codec, chroma, width, height))
+                    if codec == config.codec
+                        && chroma == config.chroma
+                        && width == config.width
+                        && height == config.height =>
+                {
+                    TrackConfigurationUpdate::Unchanged
+                }
+                Some(_) => TrackConfigurationUpdate::Restarted,
+                None => TrackConfigurationUpdate::Started,
+            },
+        };
         state.config = Some(config);
+        update
     }
 
     /// Removes a track, drops its reassembly state, and rejects late shards until reconfiguration.
@@ -797,6 +829,8 @@ impl MultiTrackVideoDemuxer {
             };
 
             if let Some(frame) = assembled_opt {
+                track.delivered_format =
+                    Some((frame.codec, frame.chroma, frame.width, frame.height));
                 if !track.has_good_frame || frame.frame_id >= track.last_good_frame_id {
                     track.last_good_frame_id = frame.frame_id;
                     track.has_good_frame = true;
@@ -1033,6 +1067,62 @@ mod tests {
             frames.extend(out.frames);
         }
         frames
+    }
+
+    #[test]
+    fn repeated_track_configuration_is_idempotent_until_identity_changes() {
+        let mut demuxer = MultiTrackVideoDemuxer::new();
+        let initial = native_config(7);
+        assert_eq!(
+            demuxer.configure_track(initial.clone()),
+            TrackConfigurationUpdate::Started
+        );
+        assert_eq!(
+            demuxer.configure_track(initial.clone()),
+            TrackConfigurationUpdate::Unchanged
+        );
+        let changed = VideoTrackConfig {
+            target_id: 70,
+            ..initial
+        };
+        assert_eq!(
+            demuxer.configure_track(changed.clone()),
+            TrackConfigurationUpdate::Restarted
+        );
+        assert_eq!(
+            demuxer.configure_track(changed),
+            TrackConfigurationUpdate::Unchanged
+        );
+    }
+
+    #[test]
+    fn first_configuration_adopts_only_a_compatible_preconfigured_track() {
+        let packetizer = FecVideoPacketizer::new(0);
+        let mut compatible = MultiTrackVideoDemuxer::new();
+        assert_eq!(
+            push_frame(&mut compatible, &packetizer, 7, 1, &[0x11; 128]).len(),
+            1
+        );
+        assert_eq!(
+            compatible.configure_track(native_config(7)),
+            TrackConfigurationUpdate::Unchanged,
+            "matching media keeps the decoder that already received the keyframe"
+        );
+        assert_eq!(compatible.track_config(7), Some(native_config(7)));
+
+        let mut incompatible = MultiTrackVideoDemuxer::new();
+        assert_eq!(
+            push_frame(&mut incompatible, &packetizer, 7, 1, &[0x11; 128]).len(),
+            1
+        );
+        assert_eq!(
+            incompatible.configure_track(VideoTrackConfig {
+                width: 1280,
+                height: 720,
+                ..native_config(7)
+            }),
+            TrackConfigurationUpdate::Restarted
+        );
     }
 
     #[test]

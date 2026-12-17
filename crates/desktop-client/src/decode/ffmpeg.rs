@@ -286,8 +286,9 @@ impl ShowInfoRecord {
     fn input_ordinal(&self) -> Option<u64> {
         match (self.coded_picture_number, self.sei_ordinal) {
             (Some(coded), Some(sei)) if coded == sei => Some(sei),
-            (Some(coded), None) => Some(coded),
             (None, Some(sei)) => Some(sei),
+            // coded_picture_number is allocated after input acceptance and cannot identify a
+            // discarded input on its own. Without SEI, the capture timestamp stays unknown.
             _ => None,
         }
     }
@@ -580,6 +581,50 @@ fn probe_size_for(first_len: usize) -> usize {
     first_len.max(MIN_PROBE_SIZE)
 }
 
+fn input_demuxer(codec: VideoCodec) -> &'static str {
+    match codec {
+        VideoCodec::Hevc => "hevc",
+        VideoCodec::Av1 => "obu",
+        VideoCodec::H264 => "h264",
+    }
+}
+
+fn generation_allows_publish(current: &Mutex<u64>, generation: u64) -> bool {
+    *current.lock() == generation
+}
+
+fn revoke_publication(current: &Mutex<u64>) {
+    let mut current = current.lock();
+    *current = current.wrapping_add(1);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn publish_color32_if_current(
+    slot: &FrameSlot,
+    current: &Mutex<u64>,
+    generation: u64,
+    track_id: u16,
+    frame_id: u32,
+    capture_pts_us: u64,
+    width: u32,
+    height: u32,
+    pixels: Vec<egui::Color32>,
+) -> bool {
+    let current_generation = current.lock();
+    if *current_generation != generation {
+        return false;
+    }
+    slot.publish_color32_with_meta(
+        track_id,
+        frame_id,
+        capture_pts_us,
+        width,
+        height,
+        pixels,
+    );
+    true
+}
+
 /// One running ffmpeg process: raw bitstream on stdin, raw RGBA8 frames on stdout.
 struct Running {
     /// Running ffmpeg child process.
@@ -596,13 +641,19 @@ struct Running {
     height: u32,
     /// Codec the process was started for.
     codec: VideoCodec,
+    /// Stdout reader retained so shutdown can wait for it after revoking publication.
+    reader: Option<std::thread::JoinHandle<()>>,
+    /// Session-wide current publication generation.
+    publish_generation: Arc<Mutex<u64>>,
+    /// Generation this process and its stdout reader are allowed to publish.
+    generation: u64,
 }
 
 impl Running {
     /// Starts FFmpeg on a keyframe and writes the sanitized frame twice so stream probing finishes
     /// immediately even when the remote desktop is static.
     ///
-    /// The process reads the raw codec demuxer from stdin (hevc, av1 or h264), decodes with
+    /// The process reads the raw codec demuxer from stdin (hevc, obu or h264), decodes with
     /// low-delay flags, scales to width x height RGBA8 with accurate full-chroma swscale flags,
     /// appends showinfo to report one record per decoded frame, and writes raw frames to stdout.
     /// The stream-info probe limit is capped to the first chunk size and output is single-threaded
@@ -621,12 +672,10 @@ impl Running {
         first: &EncodedChunk,
         first_bytes: &[u8],
         slot: &Arc<FrameSlot>,
+        publish_generation: Arc<Mutex<u64>>,
+        generation: u64,
     ) -> std::io::Result<Self> {
-        let demuxer = match first.codec {
-            VideoCodec::Hevc => "hevc",
-            VideoCodec::Av1 => "av1",
-            VideoCodec::H264 => "h264",
-        };
+        let demuxer = input_demuxer(first.codec);
         // avformat_find_stream_info keeps reading until it has consumed probesize bytes; spawn
         // only writes two copies of the first access unit while stdin stays open, so the limit
         // must stay below the bytes written by those copies (2 * first chunk length, plus the
@@ -729,6 +778,7 @@ impl Running {
         let track_id = first.track_id;
         let slot = Arc::clone(slot);
         let reader_pts_map = Arc::clone(&pts_map);
+        let reader_generation = Arc::clone(&publish_generation);
         let reader = std::thread::Builder::new()
             .name("prisma-ffmpeg-reader".into())
             .spawn(move || {
@@ -752,7 +802,9 @@ impl Running {
                         }
                         res
                     };
-                    if read_res.is_err() {
+                    if read_res.is_err()
+                        || !generation_allows_publish(&reader_generation, generation)
+                    {
                         break;
                     }
                     if first_out {
@@ -782,22 +834,32 @@ impl Running {
                         None => 0,
                     };
 
+                    // Hold the generation lock through publication so shutdown cannot revoke this
+                    // reader between its final check and the frame store.
                     seq = seq.wrapping_add(1);
-                    slot.publish_color32_with_meta(
+                    if !publish_color32_if_current(
+                        &slot,
+                        &reader_generation,
+                        generation,
                         track_id,
                         seq,
                         capture_pts_us,
                         width,
                         height,
                         pixels,
-                    );
+                    ) {
+                        break;
+                    }
                 }
             });
-        if let Err(err) = reader {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(err);
-        }
+        let reader = match reader {
+            Ok(reader) => reader,
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(err);
+            }
+        };
 
         Ok(Self {
             child,
@@ -807,6 +869,9 @@ impl Running {
             width,
             height,
             codec: first.codec,
+            reader: Some(reader),
+            publish_generation,
+            generation,
         })
     }
 
@@ -832,21 +897,42 @@ impl Running {
         same_stream(self.width, self.height, self.codec, chunk)
     }
 
-    /// Closes ffmpeg stdin and waits up to 300 ms for a clean exit before killing and reaping.
+    /// Closes stdin, bounded-drains already accepted output, then revokes this process's reader.
+    /// The replacement process starts only after this returns, so old and new readers cannot overlap.
     fn shutdown(mut self) {
+        let publish_generation = Arc::clone(&self.publish_generation);
         drop(self.stdin);
         let deadline = Instant::now() + Duration::from_millis(300);
-        loop {
+        let exited = loop {
             match self.child.try_wait() {
-                Ok(Some(_)) => return,
+                Ok(Some(_)) => break true,
                 Ok(None) if Instant::now() < deadline => {
                     std::thread::sleep(Duration::from_millis(10));
                 }
-                _ => break,
+                _ => break false,
+            }
+        };
+        if !exited {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+        if let Some(reader) = self.reader.take() {
+            let deadline = Instant::now() + Duration::from_millis(300);
+            while !reader.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if reader.is_finished() {
+                let _ = reader.join();
+            } else {
+                warn!(
+                    generation = self.generation,
+                    "FFmpeg stdout reader did not exit within 300 ms"
+                );
             }
         }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        // Revoke before returning even when a stuck reader had to be detached. Its final generation
+        // check and publication hold this same lock, so no late frame can cross into the replacement.
+        revoke_publication(&publish_generation);
     }
 }
 
@@ -860,9 +946,25 @@ struct Session {
     running: Option<Running>,
     /// Reusable buffer for sanitized AV1 OBU access units.
     av1_scratch: Vec<u8>,
+    /// Monotonically advancing generation shared with every child stdout reader.
+    publish_generation: Arc<Mutex<u64>>,
 }
 
 impl Session {
+    /// Stops the old process and drops its unread frame before a replacement can publish.
+    fn shutdown_running_for_restart(
+        running: &mut Option<Running>,
+        slot: &Arc<FrameSlot>,
+        publish_generation: &Arc<Mutex<u64>>,
+    ) {
+        if let Some(previous) = running.take() {
+            previous.shutdown();
+        } else {
+            revoke_publication(publish_generation);
+        }
+        slot.discard_pending_frame();
+    }
+
     /// Feeds one encoded frame, starting or restarting the FFmpeg process as needed.
     ///
     /// AV1 frames are sanitized into av1_scratch; H.264/HEVC frames must start with an Annex-B
@@ -896,10 +998,12 @@ impl Session {
         };
 
         // A codec or frame-size change needs a fresh FFmpeg process with new input/output types.
-        if self.running.as_ref().is_some_and(|r| !r.matches(&chunk))
-            && let Some(previous) = self.running.take()
-        {
-            previous.shutdown();
+        if self.running.as_ref().is_some_and(|r| !r.matches(&chunk)) {
+            Self::shutdown_running_for_restart(
+                &mut self.running,
+                &self.slot,
+                &self.publish_generation,
+            );
         }
 
         // Without a running process only an independently decodable frame can start one.
@@ -909,7 +1013,19 @@ impl Session {
                 || (chunk.codec == VideoCodec::Av1
                     && av1::parse_sequence_header(payload).is_some());
             if can_start {
-                match Running::spawn(&self.ffmpeg, &chunk, payload, &self.slot) {
+                let generation = {
+                    let mut current = self.publish_generation.lock();
+                    *current = current.wrapping_add(1);
+                    *current
+                };
+                match Running::spawn(
+                    &self.ffmpeg,
+                    &chunk,
+                    payload,
+                    &self.slot,
+                    Arc::clone(&self.publish_generation),
+                    generation,
+                ) {
                     Ok(started) => {
                         info!(
                             width = chunk.width,
@@ -932,9 +1048,11 @@ impl Session {
 
         if let Err(err) = decoder.write_chunk(&chunk, payload, &self.slot) {
             warn!("ffmpeg closed its input ({err}); waiting for the next keyframe");
-            if let Some(decoder) = self.running.take() {
-                decoder.shutdown();
-            }
+            Self::shutdown_running_for_restart(
+                &mut self.running,
+                &self.slot,
+                &self.publish_generation,
+            );
         }
         true
     }
@@ -961,17 +1079,19 @@ pub fn run(
     stop: Arc<AtomicBool>,
     ffmpeg: Option<PathBuf>,
     primed: Option<EncodedChunk>,
+    declared: Option<prismadesk_client_core::ClientCodecCapabilitiesSpec>,
 ) {
     let Some(ffmpeg) = ffmpeg else {
         slot.set_error("未找到 ffmpeg：请安装后加入 PATH，或在设置里填写路径");
         return;
     };
-    let mut gate = DecodeGate::from_declared();
+    let mut gate = DecodeGate::from_capabilities(declared);
     let mut session = Session {
         ffmpeg,
         slot,
         running: None,
         av1_scratch: Vec::new(),
+        publish_generation: Arc::new(Mutex::new(0)),
     };
     if let Some(first) = primed
         && gate.accepts(&first)
@@ -1221,6 +1341,7 @@ mod tests {
             slot: Arc::clone(&slot),
             running: None,
             av1_scratch: Vec::new(),
+            publish_generation: Arc::new(Mutex::new(0)),
         };
         let mut invalid = chunk(16, 16, true);
         invalid.frame_id = 9;
@@ -1264,6 +1385,146 @@ mod tests {
         assert_eq!(map.next_ordinal, 0);
         assert_eq!(slot.lookup_pts_hint(c.track_id, c.frame_id), 0);
     }
+
+    #[test]
+    fn av1_uses_the_low_overhead_obu_demuxer() {
+        assert_eq!(input_demuxer(VideoCodec::Av1), "obu");
+        assert_eq!(input_demuxer(VideoCodec::H264), "h264");
+        assert_eq!(input_demuxer(VideoCodec::Hevc), "hevc");
+    }
+
+
+fn child_with_piped_stdin(sleep_ms: u32) -> (Child, ChildStdin) {
+    #[cfg(windows)]
+    let mut command = {
+        let mut command = Command::new("pwsh");
+        command.args([
+            "-NoProfile",
+            "-Command",
+            &format!("Start-Sleep -Milliseconds {sleep_ms}"),
+        ]);
+        command
+    };
+    #[cfg(not(windows))]
+    let mut command = {
+        let mut command = Command::new("sh");
+        command.args(["-c", &format!("sleep {}", sleep_ms.div_ceil(1_000))]);
+        command
+    };
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn test child");
+    let stdin = child.stdin.take().expect("test child stdin");
+    (child, stdin)
+}
+
+fn running_with_reader(
+    session: &Session,
+    generation: u64,
+    reader: thread::JoinHandle<()>,
+    sleep_ms: u32,
+) -> Running {
+    let (child, stdin) = child_with_piped_stdin(sleep_ms);
+    Running {
+        child,
+        stdin,
+        pts_map: Arc::new(Mutex::new(InputPtsMap::new())),
+        sei_scratch: Vec::new(),
+        width: 1,
+        height: 1,
+        codec: VideoCodec::H264,
+        reader: Some(reader),
+        publish_generation: Arc::clone(&session.publish_generation),
+        generation,
+    }
+}
+
+    #[test]
+    fn restart_discards_unread_old_generation_frame_and_blocks_detached_reader() {
+        let slot = FrameSlot::new(None);
+        let publish_generation = Arc::new(Mutex::new(1));
+        let mut session = Session {
+            ffmpeg: PathBuf::from("not-spawned-by-this-test"),
+            slot: Arc::clone(&slot),
+            running: None,
+            av1_scratch: Vec::new(),
+            publish_generation: Arc::clone(&publish_generation),
+        };
+        assert!(publish_color32_if_current(
+            &slot,
+            &publish_generation,
+            1,
+            7,
+            70,
+            1_000,
+            1,
+            1,
+            vec![egui::Color32::RED],
+        ));
+
+        let (release_tx, release_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let reader_slot = Arc::clone(&slot);
+        let reader_generation = Arc::clone(&publish_generation);
+        let reader = thread::spawn(move || {
+            release_rx.recv().expect("release detached reader");
+            let published = publish_color32_if_current(
+                &reader_slot,
+                &reader_generation,
+                1,
+                7,
+                71,
+                1_100,
+                1,
+                1,
+                vec![egui::Color32::BLUE],
+            );
+            done_tx.send(published).expect("detached reader result");
+        });
+        session.running = Some(running_with_reader(&session, 1, reader, 5_000));
+
+        // This is the production restart path: real Running::shutdown waits for the child, times
+        // out joining this blocked reader, detaches it, revokes generation, and clears the slot.
+        Session::shutdown_running_for_restart(
+            &mut session.running,
+            &session.slot,
+            &session.publish_generation,
+        );
+        assert!(slot.take().is_none(), "old pending frame cannot cross restart");
+        assert_eq!(slot.decoded(), 1, "decoded counter remains monotonic");
+        assert!(!generation_allows_publish(&publish_generation, 1));
+
+        release_tx.send(()).expect("release detached old reader");
+        assert!(!done_rx.recv_timeout(Duration::from_secs(1)).expect("detached result"));
+        assert!(slot.take().is_none(), "revoked detached reader cannot publish");
+
+        // A final reader publishes during ordinary Drop. It joins normally and its flushed frame
+        // remains available because only the restart helper discards pending output.
+        let flush_slot = Arc::clone(&slot);
+        let flush_generation = Arc::clone(&publish_generation);
+        let reader = thread::spawn(move || {
+            assert!(publish_color32_if_current(
+                &flush_slot,
+                &flush_generation,
+                2,
+                7,
+                72,
+                2_000,
+                2,
+                1,
+                vec![egui::Color32::GREEN, egui::Color32::GREEN],
+            ));
+        });
+        session.running = Some(running_with_reader(&session, 2, reader, 0));
+        drop(session);
+        let current = slot.take().expect("final Drop flush frame");
+        assert_eq!((current.frame_id, current.capture_pts_us, current.width), (72, 2_000, 2));
+        assert_eq!(slot.decoded(), 2);
+    }
+
 
     #[test]
     fn process_restart_clears_and_restarts_the_input_ordinal_space() {
@@ -1556,8 +1817,8 @@ mod tests {
     }
 
     #[test]
-    fn input_ordinal_requires_coded_and_sei_agreement_when_both_exist() {
-        assert_eq!(record(0, true, Some(4), None).input_ordinal(), Some(4));
+    fn input_ordinal_requires_sei_and_coded_agreement_when_both_exist() {
+        assert_eq!(record(0, true, Some(4), None).input_ordinal(), None);
         assert_eq!(record(0, true, None, Some(4)).input_ordinal(), Some(4));
         assert_eq!(record(0, true, Some(4), Some(4)).input_ordinal(), Some(4));
         assert_eq!(record(0, true, Some(4), Some(5)).input_ordinal(), None);
@@ -2194,7 +2455,7 @@ mod tests {
         let run_slot = Arc::clone(&slot);
         let run_ffmpeg = ffmpeg.to_path_buf();
         let handle = thread::spawn(move || {
-            run(chunk_rx, run_slot, stop, Some(run_ffmpeg), None);
+            run(chunk_rx, run_slot, stop, Some(run_ffmpeg), None, None);
         });
 
         let mut next_frame_id = 1u32;
@@ -2293,7 +2554,7 @@ mod tests {
         let run_slot = Arc::clone(&slot);
         let run_ffmpeg = ffmpeg.to_path_buf();
         let handle = thread::spawn(move || {
-            run(chunk_rx, run_slot, run_stop, Some(run_ffmpeg), None);
+            run(chunk_rx, run_slot, run_stop, Some(run_ffmpeg), None, None);
         });
 
         let first = &stream.chunks[0];
