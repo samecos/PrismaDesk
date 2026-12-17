@@ -923,6 +923,34 @@ impl DecodeGate {
         if declared.allows_format_tag(tag) {
             return true;
         }
+        self.reject(chunk, tag)
+    }
+
+    /// Validates both original tags of a Dual-NV12 pair and requires matching codec/chroma.
+    /// Without a declaration this retains the legacy tolerant pairing behavior.
+    pub fn accepts_dual_with_format_tags(
+        &mut self,
+        chunk: &EncodedChunk,
+        primary_tag: u16,
+        aux_tag: u16,
+    ) -> bool {
+        let Some(declared) = self.declared else {
+            return true;
+        };
+        let primary_allowed = declared.allows_format_tag(primary_tag);
+        let aux_allowed = declared.allows_format_tag(aux_tag);
+        if chunk.chroma == ChromaFormat::Yuv444DualNv12
+            && primary_tag == aux_tag
+            && primary_allowed
+            && aux_allowed
+        {
+            return true;
+        }
+        self.reject(chunk, if primary_allowed { aux_tag } else { primary_tag })
+    }
+
+    /// Counts and reports a rejected frame, returning `false` for the call site.
+    fn reject(&mut self, chunk: &EncodedChunk, tag: u16) -> bool {
         self.dropped = self.dropped.saturating_add(1);
         let due = self
             .last_warn
@@ -1244,6 +1272,20 @@ mod tests {
 
         let mut legacy = DecodeGate::new(None, DROPPED_FORMAT_WARN_INTERVAL);
         assert!(legacy.accepts_with_format_tag(&aliased, 0x32));
+    }
+
+    #[test]
+    fn decode_gate_requires_matching_declared_dual_nv12_raw_tags() {
+        let caps = declared(true, false, true, None);
+        let mut gate = DecodeGate::new(caps, DROPPED_FORMAT_WARN_INTERVAL);
+        let dual = chunk(VideoCodec::H264, ChromaFormat::Yuv444DualNv12);
+        assert!(gate.accepts_dual_with_format_tags(&dual, 0x21, 0x21));
+        assert!(!gate.accepts_dual_with_format_tags(&dual, 0x21, 0x32));
+        assert!(!gate.accepts_dual_with_format_tags(&dual, 0x21, 0x01));
+        assert_eq!(gate.dropped(), 2);
+
+        let mut legacy = DecodeGate::new(None, DROPPED_FORMAT_WARN_INTERVAL);
+        assert!(legacy.accepts_dual_with_format_tags(&dual, 0x21, 0x32));
     }
 
     #[test]

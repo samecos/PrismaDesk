@@ -322,6 +322,7 @@ mod tests {
         force_keyframe_calls: usize,
         reconfigure_calls: usize,
         failures_left: usize,
+        partial_failures_left: usize,
         terminal_reconfigure: bool,
         reject_reconfigure: bool,
     }
@@ -405,6 +406,14 @@ mod tests {
             if calls.failures_left > 0 {
                 calls.failures_left -= 1;
                 return Err(EncoderError::NotInitialized);
+            }
+            if calls.partial_failures_left > 0 {
+                calls.partial_failures_left -= 1;
+                return Err(EncoderError::NvencCall {
+                    call: "fakeSecondSubstream",
+                    status: 1,
+                    detail: "injected unreturned partial output".into(),
+                });
             }
             self.last_emitted_frame_id = frame_id;
             self.next_frame_id = frame_id.wrapping_add(1);
@@ -1436,7 +1445,7 @@ mod tests {
         track
             .reconfigure(initial_cfg)
             .expect("a non-terminal track accepts a reconfigure");
-        calls.lock().unwrap().failures_left = 1;
+        calls.lock().unwrap().partial_failures_left = 1;
 
         let replacement_calls = Arc::new(Mutex::new(FakeCalls::default()));
         let factory = {
@@ -1451,7 +1460,11 @@ mod tests {
         assert!(step.fallback_applied);
         assert_eq!(
             step.outputs[0].frame_id, 2,
-            "a failed pre-incremented attempt must not consume a wire frame id"
+            "an unreturned partial attempt must not consume a wire frame id"
+        );
+        assert!(
+            step.outputs[0].is_keyframe,
+            "the replacement must restart the reference chain with IDR"
         );
 
         let next = track

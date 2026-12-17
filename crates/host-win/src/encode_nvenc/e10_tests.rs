@@ -20,6 +20,7 @@ struct MockEncoder {
     config: NvencSessionConfig,
     fail_next_encode: bool,
     fail_after_reconfigure: bool,
+    partial_failure_after_reconfigure: bool,
     forced: bool,
     // The attempt counter advances before lazy initialization can fail, like the hardware path.
     frame_counter: u32,
@@ -38,6 +39,7 @@ impl MockEncoder {
             config,
             fail_next_encode,
             fail_after_reconfigure: false,
+            partial_failure_after_reconfigure: false,
             forced: false,
             frame_counter: 0,
             last_emitted_frame_id: 0,
@@ -48,6 +50,11 @@ impl MockEncoder {
 
     fn failing_after_reconfigure(mut self) -> Self {
         self.fail_after_reconfigure = true;
+        self
+    }
+
+    fn partially_failing_after_reconfigure(mut self) -> Self {
+        self.partial_failure_after_reconfigure = true;
         self
     }
 }
@@ -87,6 +94,9 @@ impl VideoEncoderBackend for MockEncoder {
         if self.fail_after_reconfigure {
             self.fail_next_encode = true;
         }
+        if self.partial_failure_after_reconfigure {
+            self.fail_after_first_output = true;
+        }
         Ok(())
     }
 
@@ -109,7 +119,6 @@ impl VideoEncoderBackend for MockEncoder {
                 detail: "injected lazy initialization failure".into(),
             });
         }
-        self.last_emitted_frame_id = frame_id;
         let is_keyframe = force_idr || self.forced;
         self.forced = false;
         let output = EncodedFrameOutput {
@@ -124,12 +133,14 @@ impl VideoEncoderBackend for MockEncoder {
         };
         if self.fail_after_first_output {
             self.fail_after_first_output = false;
+            self.forced = true;
             return Err(EncoderError::NvencCall {
                 call: "mockSecondSubstream",
                 status: 1,
                 detail: "injected failure after one output".into(),
             });
         }
+        self.last_emitted_frame_id = frame_id;
         Ok(vec![output])
     }
 
@@ -715,6 +726,37 @@ fn e10_one_shot_retry_continues_frame_ids_from_the_previous_encoder() {
 }
 
 #[test]
+fn e10_partial_failure_fallback_uses_last_returned_id_and_forces_idr() {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let initial = MockEncoder::new(av1_444_config(), false, events.clone())
+        .partially_failing_after_reconfigure();
+    let factory_events = events.clone();
+    let create = move |config: NvencSessionConfig| {
+        Ok(
+            Box::new(MockEncoder::new(config, false, factory_events.clone()))
+                as Box<dyn VideoEncoderBackend>,
+        )
+    };
+    let mut encoder = first_frame_fallback::OneShotEncoder::new(Box::new(initial), create, false);
+    assert_eq!(
+        encoder.encode_frame(&test_frame(), false).unwrap()[0].frame_id,
+        1
+    );
+    assert_eq!(
+        encoder.encode_frame(&test_frame(), false).unwrap()[0].frame_id,
+        2
+    );
+
+    encoder.reconfigure(av1_444_config()).unwrap();
+    let outputs = encoder
+        .encode_frame(&test_frame(), false)
+        .expect("the partial failure falls back to a complete H.264 output");
+    assert_eq!(outputs[0].frame_id, 3);
+    assert!(outputs[0].is_keyframe);
+    assert_eq!(encoder.last_frame_id(), 3);
+}
+
+#[test]
 fn e10_first_frame_preincrement_failure_still_emits_frame_one_after_fallback() {
     let events = Arc::new(Mutex::new(Vec::new()));
     let mut encoder = one_shot_encoder(av1_444_config(), false, events);
@@ -726,7 +768,7 @@ fn e10_first_frame_preincrement_failure_still_emits_frame_one_after_fallback() {
 }
 
 #[test]
-fn e10_failed_attempts_do_not_skip_ids_and_partial_output_is_not_reused() {
+fn e10_failed_attempts_reuse_unreturned_ids_and_partial_retry_is_keyframe() {
     let events = Arc::new(Mutex::new(Vec::new()));
     let mut encoder = MockEncoder::new(h264_420_config(), false, events);
     assert_eq!(
@@ -743,11 +785,17 @@ fn e10_failed_attempts_do_not_skip_ids_and_partial_output_is_not_reused() {
 
     encoder.fail_after_first_output = true;
     assert!(encoder.encode_frame(&test_frame(), false).is_err());
+    assert_eq!(encoder.last_frame_id(), 2);
+    // A failed IDR attempt must not consume the recovery request before a successful output.
+    encoder.fail_next_encode = true;
+    assert!(encoder.encode_frame(&test_frame(), false).is_err());
+    assert_eq!(encoder.last_frame_id(), 2);
+    let retry = encoder
+        .encode_frame(&test_frame(), false)
+        .expect("the partial frame is retried as an independent frame");
+    assert_eq!(retry[0].frame_id, 3);
+    assert!(retry[0].is_keyframe);
     assert_eq!(encoder.last_frame_id(), 3);
-    assert_eq!(
-        encoder.encode_frame(&test_frame(), false).unwrap()[0].frame_id,
-        4
-    );
 }
 
 #[test]

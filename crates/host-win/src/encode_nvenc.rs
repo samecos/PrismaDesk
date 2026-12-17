@@ -1198,12 +1198,10 @@ pub struct NvencHardwareEncoder {
         u32,
         u32,
     )>,
-    /// Candidate 1-based frame id reserved by the current encoding attempt.
-    frame_counter: u32,
-    /// Last successfully produced 1-based frame id (`0` before the first output). A failed attempt
-    /// with no output does not advance this; a partially produced Dual-NV12 attempt does.
+    /// Last 1-based frame id returned as a complete output set (`0` before the first return).
+    /// Driver-only partial output from a failed call never advances this wire-level position.
     last_emitted_frame_id: u32,
-    /// Set by `force_keyframe`; consumed by the next `encode_frame` call.
+    /// Set by `force_keyframe` or partial output; cleared only after a complete output returns.
     force_idr_next: bool,
     /// Recent `(frame_id, input timestamp)` pairs: `nvEncInvalidateRefFrames` identifies frames by
     /// the timestamp passed to `nvEncEncodePicture`, not by the protocol's frame id.
@@ -1415,7 +1413,6 @@ impl NvencHardwareEncoder {
                     converter: None,
                     #[cfg(windows)]
                     crop_tex: None,
-                    frame_counter: 0,
                     last_emitted_frame_id: 0,
                     force_idr_next: false,
                     frame_timestamps: VecDeque::new(),
@@ -2212,12 +2209,11 @@ impl NvencHardwareEncoder {
         };
         let (width, height) = (frame.width, frame.height);
         let start = Instant::now();
-        let force_idr = force_idr || std::mem::replace(&mut self.force_idr_next, false);
+        let force_idr = force_idr || self.force_idr_next;
 
-        // Reserve a candidate from the last successful output, not from a failed attempt. A
-        // completely unsuccessful retry therefore reuses only an id that was never produced.
-        self.frame_counter = self.last_emitted_frame_id.wrapping_add(1);
-        let frame_id = self.frame_counter;
+        // Only complete output sets returned to the caller advance the wire sequence. Every
+        // failed attempt therefore retries an id that no client could have received.
+        let frame_id = self.last_emitted_frame_id.wrapping_add(1);
         let format_tag = self.config.format_tag();
 
         // NVENC (and Dual-NV12 2x2 chroma blocks) require even dimensions: crop odd capture
@@ -2263,18 +2259,30 @@ impl NvencHardwareEncoder {
 
         let mut outputs = Vec::with_capacity(inputs.len());
         for (slot, (input_texture, format)) in inputs.into_iter().enumerate() {
-            let mapped = self.ensure_session_input(slot, input_texture, enc_w, enc_h, format)?;
-            let (bitstream, picture_type, frame_avg_qp) = self.encode_one(
-                slot,
-                mapped,
-                frame_id,
-                frame.capture_timestamp_us,
-                force_idr,
-                format,
-            )?;
-            // Commit as soon as any substream is produced. If a later Dual-NV12 substream fails,
-            // the next attempt must not reuse this partially produced frame id.
-            self.last_emitted_frame_id = frame_id;
+            let encoded = match self.ensure_session_input(slot, input_texture, enc_w, enc_h, format)
+            {
+                Ok(mapped) => self.encode_one(
+                    slot,
+                    mapped,
+                    frame_id,
+                    frame.capture_timestamp_us,
+                    force_idr,
+                    format,
+                ),
+                Err(err) => Err(err),
+            };
+            let (bitstream, picture_type, frame_avg_qp) = match encoded {
+                Ok(encoded) => encoded,
+                Err(err) => {
+                    if !outputs.is_empty() {
+                        // The driver may have retained a reference to a partial frame that was
+                        // never returned or sent. Reuse its wire id only with independently
+                        // decodable IDR output on every affected session.
+                        self.force_idr_next = true;
+                    }
+                    return Err(err);
+                }
+            };
             debug!(
                 frame_id,
                 substream = slot,
@@ -2305,6 +2313,11 @@ impl NvencHardwareEncoder {
         if self.frame_timestamps.len() > 256 {
             self.frame_timestamps.pop_front();
         }
+        // This is the sole wire-id commit point: every configured substream has succeeded and the
+        // complete vector is about to be returned to the packetizer. A recovery IDR request remains
+        // pending across earlier failed attempts and is cleared only together with this commit.
+        self.last_emitted_frame_id = frame_id;
+        self.force_idr_next = false;
         Ok(outputs)
     }
 }
@@ -2342,7 +2355,6 @@ impl VideoEncoderBackend for NvencHardwareEncoder {
 
     fn set_next_frame_id(&mut self, next_frame_id: u32) {
         let previous_frame_id = next_frame_id.wrapping_sub(1);
-        self.frame_counter = previous_frame_id;
         self.last_emitted_frame_id = previous_frame_id;
         // Timestamps are keyed by frame id; drop entries from before the rebase.
         self.frame_timestamps.clear();
