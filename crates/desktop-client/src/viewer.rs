@@ -156,6 +156,8 @@ pub struct EncodedChunk {
 pub struct TrackMetadata {
     /// Remote display track identifier.
     pub track_id: u16,
+    /// Monotonically increasing local generation for this track id.
+    pub generation: u64,
     /// Most recent frame width in pixels.
     pub width: u32,
     /// Most recent frame height in pixels.
@@ -278,6 +280,8 @@ pub struct MultiTrackSink {
     tracks: Mutex<BTreeMap<u16, TrackSink>>,
     /// Tombstones for removed tracks that reject late frames until `allow_track` clears them.
     removed_tracks: Mutex<BTreeSet<u16>>,
+    /// Local generations survive decoder removal so a reused numeric track id is distinguishable.
+    generations: Mutex<BTreeMap<u16, u64>>,
     /// Factory that creates a per-track consumer, slot, and decoder on first frame.
     spawner: TrackDecoderSpawner,
     /// Session keyframe/RFI recovery callback, attached after the session connects.
@@ -311,6 +315,7 @@ impl MultiTrackSink {
         Arc::new(Self {
             tracks: Mutex::new(BTreeMap::new()),
             removed_tracks: Mutex::new(BTreeSet::new()),
+            generations: Mutex::new(BTreeMap::new()),
             spawner,
             keyframe_cb,
         })
@@ -322,6 +327,7 @@ impl MultiTrackSink {
         Arc::new(Self {
             tracks: Mutex::new(BTreeMap::new()),
             removed_tracks: Mutex::new(BTreeSet::new()),
+            generations: Mutex::new(BTreeMap::new()),
             spawner,
             keyframe_cb: Arc::new(Mutex::new(None)),
         })
@@ -379,6 +385,8 @@ impl MultiTrackSink {
             if removed.contains(&track_id) {
                 return;
             }
+            let mut generations = self.generations.lock();
+            let generation = *generations.entry(track_id).or_insert(0);
             let mut guard = self.tracks.lock();
             let sink = guard.entry(track_id).or_insert_with(|| {
                 let (tx, slot, decoder) = (self.spawner)(track_id);
@@ -388,6 +396,7 @@ impl MultiTrackSink {
                     _decoder: decoder,
                     meta: TrackMetadata {
                         track_id,
+                        generation,
                         width: chunk.width,
                         height: chunk.height,
                         codec: chunk.codec,
@@ -511,14 +520,27 @@ impl MultiTrackSink {
             .map(|s| Arc::clone(&s.slot))
     }
 
-    /// Allows a newly configured generation of a previously removed track.
+    /// Starts a newly configured generation and invalidates every slot from the previous one.
     pub fn allow_track(&self, track_id: u16) {
-        self.removed_tracks.lock().remove(&track_id);
+        let mut removed = self.removed_tracks.lock();
+        let mut generations = self.generations.lock();
+        let generation = generations.entry(track_id).or_insert(0);
+        *generation = generation.saturating_add(1);
+        self.tracks.lock().remove(&track_id);
+        removed.remove(&track_id);
+    }
+
+    /// Returns the active generation for a track, or `None` after it was removed.
+    pub fn track_generation(&self, track_id: u16) -> Option<u64> {
+        self.tracks.lock().get(&track_id).map(|sink| sink.meta.generation)
     }
 
     /// Removes a closed track, stops its decoder thread, and rejects all late frames.
     pub fn remove_track(&self, track_id: u16) {
         self.removed_tracks.lock().insert(track_id);
+        let mut generations = self.generations.lock();
+        let generation = generations.entry(track_id).or_insert(0);
+        *generation = generation.saturating_add(1);
         self.tracks.lock().remove(&track_id);
     }
 
@@ -534,6 +556,9 @@ impl MultiTrackSink {
             // documented lock order (`removed_tracks` before `tracks`).
             let mut removed_tracks = self.removed_tracks.lock();
             removed_tracks.remove(&track_id);
+            let mut generations = self.generations.lock();
+            let generation = generations.entry(track_id).or_insert(0);
+            *generation = generation.saturating_add(1);
             let mut tracks = self.tracks.lock();
             tracks.remove(&track_id)
         };
@@ -1498,9 +1523,12 @@ mod tests {
         };
         sink.push_chunk(chunk.clone(), 100);
         assert_eq!(sink.track_ids(), vec![7]);
+        let first_generation = sink.track_generation(7).expect("active generation");
+        let first_slot = sink.slot_for(7).expect("first decoder slot");
 
         sink.remove_track(7);
         assert!(sink.track_ids().is_empty());
+        assert_eq!(sink.track_generation(7), None);
         sink.push_chunk(chunk.clone(), 101);
         assert!(
             sink.track_ids().is_empty(),
@@ -1508,8 +1536,22 @@ mod tests {
         );
 
         sink.allow_track(7);
-        sink.push_chunk(chunk, 102);
+        sink.push_chunk(chunk.clone(), 102);
         assert_eq!(sink.track_ids(), vec![7]);
+        let second_generation = sink.track_generation(7).expect("new generation");
+        assert!(second_generation > first_generation);
+        let second_slot = sink.slot_for(7).expect("second decoder slot");
+        assert!(!Arc::ptr_eq(&first_slot, &second_slot));
+
+        // Re-allowing the same numeric id also invalidates its decoder and all prior PTS state.
+        sink.allow_track(7);
+        assert_eq!(sink.track_generation(7), None);
+        sink.push_chunk(chunk, 103);
+        assert!(sink.track_generation(7).unwrap() > second_generation);
+        assert!(!Arc::ptr_eq(
+            &second_slot,
+            &sink.slot_for(7).expect("third decoder slot")
+        ));
     }
 
     #[test]

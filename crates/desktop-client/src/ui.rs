@@ -584,6 +584,14 @@ impl PrivacyModeState {
     }
 }
 
+/// Exact decoder/target identity behind one successfully uploaded first frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TrackBinding {
+    track_id: u16,
+    target_id: u32,
+    generation: u64,
+}
+
 /// One active remote-control session inside the multi-session operator cockpit.
 struct Viewer {
     /// Stable session identifier used to keep input targeting independent of tab indices.
@@ -600,6 +608,8 @@ struct Viewer {
     route: String,
     /// Per-track live GPU textures (`mipmap_mode: None` for zero-stall 4K @ 160Hz uploads).
     track_textures: BTreeMap<u16, egui::TextureHandle>,
+    /// Exact target and generation confirmed by a successful texture upload for each track.
+    track_bindings: BTreeMap<u16, TrackBinding>,
     /// Last decoded frame dimensions in remote pixels per `track_id`.
     track_sizes: BTreeMap<u16, (u32, u32)>,
     /// Latest rendered `(display_id, image_rect)` per `track_id`, used for exact multi-screen pointer hit-testing.
@@ -2150,6 +2160,7 @@ impl DesktopApp {
                         label,
                         route,
                         track_textures: BTreeMap::new(),
+                        track_bindings: BTreeMap::new(),
                         track_sizes: BTreeMap::new(),
                         track_rects: BTreeMap::new(),
                         layout_mode: initial_layout,
@@ -2719,6 +2730,9 @@ impl DesktopApp {
                 .track_textures
                 .retain(|track_id, _| live_track_ids.contains(track_id));
             viewer
+                .track_bindings
+                .retain(|track_id, _| live_track_ids.contains(track_id));
+            viewer
                 .track_sizes
                 .retain(|track_id, _| live_track_ids.contains(track_id));
             viewer
@@ -2738,16 +2752,27 @@ impl DesktopApp {
                 Vec::new()
             };
             let mut track_errors: Vec<(u16, String)> = Vec::new();
-            for (track_id, _meta, slot) in viewer.remote.tracks.track_snapshots() {
-                viewer
-                    .remote
-                    .tracks
-                    .observe_decoded(track_id, slot.decoded());
+            for (track_id, meta, slot) in viewer.remote.tracks.track_snapshots() {
                 let did = viewer
                     .remote
                     .session
                     .track_config(track_id)
                     .map_or(u32::from(track_id), |c| c.target_id as u32);
+                let binding = TrackBinding {
+                    track_id,
+                    target_id: did,
+                    generation: meta.generation,
+                };
+                if viewer.track_bindings.get(&track_id) != Some(&binding) {
+                    viewer.track_bindings.remove(&track_id);
+                    viewer.track_textures.remove(&track_id);
+                    viewer.track_sizes.remove(&track_id);
+                    viewer.track_rects.remove(&track_id);
+                }
+                viewer
+                    .remote
+                    .tracks
+                    .observe_decoded(track_id, slot.decoded());
                 let satellite_presented = if viewer.satellites_open {
                     viewer
                         .satellites
@@ -2791,6 +2816,7 @@ impl DesktopApp {
                         }
                     }
                     viewer.remote.tracks.note_uploaded(track_id);
+                    viewer.track_bindings.insert(track_id, binding);
                 }
                 if let Some(error) = slot.error() {
                     track_errors.push((track_id, error));
@@ -2807,6 +2833,7 @@ impl DesktopApp {
                 if retry_due {
                     viewer.track_error_reset_at.insert(track_id, Instant::now());
                     viewer.track_textures.remove(&track_id);
+                    viewer.track_bindings.remove(&track_id);
                     let _ = viewer.remote.tracks.reset_track(track_id);
                     mapping_notices.push((
                         format!(
@@ -2818,12 +2845,7 @@ impl DesktopApp {
                 }
             }
 
-            let arrived: Vec<u32> = viewer
-                .track_textures
-                .keys()
-                .filter_map(|track_id| viewer.remote.session.track_config(*track_id))
-                .map(|config| config.target_id as u32)
-                .collect();
+            let arrived = arrived_display_ids(viewer);
             match viewer.display_switch.observe(&arrived, switch_now) {
                 display_switch::SwitchOutcome::Idle
                 | display_switch::SwitchOutcome::Completed { .. } => {}
@@ -4506,9 +4528,14 @@ impl DesktopApp {
         } else {
             let multi_wall = placements.len() > 1;
             for tile in &placements {
-                viewer
-                    .track_rects
-                    .insert(tile.track_id, (tile.display_id, tile.image_rect));
+                let tile_arrived = current_track_binding(viewer, tile.track_id).is_some_and(
+                    |current| viewer.track_bindings.get(&tile.track_id) == Some(&current),
+                );
+                if tile_arrived {
+                    viewer
+                        .track_rects
+                        .insert(tile.track_id, (tile.display_id, tile.image_rect));
+                }
 
                 // Subtle frame border in multi-screen wall mode so monitor boundaries are crystal clear.
                 if multi_wall {
@@ -4527,7 +4554,9 @@ impl DesktopApp {
                     );
                 }
 
-                if let Some(texture) = viewer.track_textures.get(&tile.track_id) {
+                if tile_arrived
+                    && let Some(texture) = viewer.track_textures.get(&tile.track_id)
+                {
                     painter.image(
                         texture.id(),
                         tile.image_rect,
@@ -5466,6 +5495,25 @@ fn sync_satellite_windows(viewer: &mut Viewer) -> Result<usize, String> {
     result.map(|()| displays.len())
 }
 
+/// Returns the current configured target and decoder generation for a live track.
+fn current_track_binding(viewer: &Viewer, track_id: u16) -> Option<TrackBinding> {
+    Some(TrackBinding {
+        track_id,
+        target_id: viewer.remote.session.track_config(track_id)?.target_id as u32,
+        generation: viewer.remote.tracks.track_generation(track_id)?,
+    })
+}
+
+/// Lists displays whose exact current target and generation completed a texture upload.
+fn arrived_display_ids(viewer: &Viewer) -> Vec<u32> {
+    viewer.track_bindings.values()
+        .filter(|uploaded| {
+            current_track_binding(viewer, uploaded.track_id).as_ref() == Some(*uploaded)
+        })
+        .map(|binding| binding.target_id)
+        .collect()
+}
+
 /// Returns the track whose `target_id` is the active primary surface, if one is configured.
 ///
 /// The audio A/V reference follows the track the operator is currently watching, so a primary
@@ -5522,12 +5570,7 @@ fn apply_display_selection(
     }
     let wait_displays = display_switch::wait_displays_for(target, &ordered_ids);
     let subscription = display_switch::switch_subscription(target, all_at_once, &ordered_ids);
-    let arrived: Vec<u32> = viewer
-        .track_textures
-        .keys()
-        .filter_map(|track_id| viewer.remote.session.track_config(*track_id))
-        .map(|config| config.target_id as u32)
-        .collect();
+    let arrived = arrived_display_ids(viewer);
     // Release held keys/buttons on the old display before the host can remove its track.
     release_viewer_holds(viewer, false);
     if let Some(display_ids) = &subscription
