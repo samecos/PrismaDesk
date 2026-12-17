@@ -9,21 +9,25 @@
 //! AV1 chunks are sanitized to a valid low-overhead OBU stream (stripping trailing FEC zero
 //! padding) before being written. The process starts on the first keyframe, intra-refresh frame,
 //! or AV1 chunk with a sequence header, and restarts when codec, width or height changes.
-//! Decoded frames are published with monotonically increasing sequence numbers as frame_id.
+//! Decoded frames are published with the original host `frame_id` recovered from the input
+//! mapping; when that mapping cannot be proven, `frame_id` is published as 0 (unknown) instead
+//! of an output-order counter pretending to be a host sequence number.
 //!
-//! Capture timestamps are resolved from the original encoded-frame hints before each stdin
-//! write. FFmpeg's showinfo filter prints one INFO block per decoded output frame. For H.264 and
-//! HEVC every written access unit is prefixed with a user_data_unregistered SEI carrying the
-//! zero-based stdin write ordinal; showinfo prints that ordinal back in the frame's side-data
-//! block, so reordered or dropped pictures are mapped to the exact input write instead of an
-//! output-order counter. The side-data dump may span multiple stderr lines depending on the
-//! FFmpeg version (5.x prints the name, UUID and User Data separately), so the parser tracks one
-//! unregistered-SEI block at a time. FFmpeg 8.1's showinfo does not print coded_picture_number,
-//! so the injected ordinal is the equivalent per-picture source number; the parser still accepts
-//! coded_picture_number when a build prints it and requires agreement when both are present.
-//! Frames without a resolvable or iskey-consistent input ordinal are published with PTS 0
-//! (unknown) rather than a guessed timestamp. AV1 has no supported SEI injection, so the FFmpeg
-//! decode path never produces real capture timestamps for AV1 and always publishes PTS 0.
+//! Host frame identifiers and capture timestamps are resolved from the original encoded-frame
+//! metadata before each stdin write. FFmpeg's showinfo filter prints one INFO block per decoded
+//! output frame. For H.264 and HEVC every written access unit is prefixed with a
+//! user_data_unregistered SEI carrying the zero-based stdin write ordinal; showinfo prints that
+//! ordinal back in the frame's side-data block, so reordered or dropped pictures are mapped to
+//! the exact input write instead of an output-order counter. The side-data dump may span multiple
+//! stderr lines depending on the FFmpeg version (5.x prints the name, UUID and User Data
+//! separately), so the parser tracks one unregistered-SEI block at a time. FFmpeg 8.1's showinfo
+//! does not print coded_picture_number, so the injected ordinal is the equivalent per-picture
+//! source number; the parser still accepts coded_picture_number when a build prints it and
+//! requires agreement when both are present. Frames without a resolvable or iskey-consistent
+//! input ordinal are published with `frame_id` 0 and PTS 0 (unknown) rather than guessed
+//! metadata. AV1 has no supported SEI injection, so the FFmpeg decode path never produces real
+//! capture timestamps or host frame identifiers for AV1 and always publishes `frame_id` 0 and
+//! PTS 0.
 //!
 //! Decoding stays off the network callback: output is produced directly as RGBA8 using
 //! full-chroma accurate swscale flags so 4:4:4 chroma precision is preserved and no main-thread
@@ -67,6 +71,8 @@ const CONTENT_LUMA_TOLERANCE: u32 = 6;
 /// One written stdin access unit and its host capture metadata.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct InputEntry {
+    /// Host frame identifier of the written chunk; zero means unknown.
+    frame_id: u32,
     /// Host monotonic capture timestamp in microseconds; zero means unknown.
     capture_pts_us: u64,
     /// Whether the written chunk was flagged as a keyframe by the sender.
@@ -94,8 +100,8 @@ impl InputPtsMap {
         }
     }
 
-    /// Reserves the next stdin write ordinal and records its metadata.
-    fn record_input(&mut self, capture_pts_us: u64, is_keyframe: bool) -> u64 {
+    /// Reserves the next stdin write ordinal and records its host frame id and metadata.
+    fn record_input(&mut self, frame_id: u32, capture_pts_us: u64, is_keyframe: bool) -> u64 {
         let ordinal = self.next_ordinal;
         self.next_ordinal = self.next_ordinal.wrapping_add(1);
         if self.entries.len() >= INPUT_PTS_CAPACITY {
@@ -104,6 +110,7 @@ impl InputPtsMap {
         self.entries.push_back((
             ordinal,
             InputEntry {
+                frame_id,
                 capture_pts_us,
                 is_keyframe,
             },
@@ -224,6 +231,7 @@ fn append_with_ordinal_sei(
 fn write_payload(
     stdin: &mut impl Write,
     pts_map: &Arc<Mutex<InputPtsMap>>,
+    frame_id: u32,
     capture_pts_us: u64,
     is_keyframe: bool,
     codec: VideoCodec,
@@ -232,7 +240,7 @@ fn write_payload(
 ) -> std::io::Result<()> {
     let ordinal = pts_map
         .lock()
-        .record_input(capture_pts_us, is_keyframe);
+        .record_input(frame_id, capture_pts_us, is_keyframe);
     let bytes = if append_with_ordinal_sei(codec, payload, ordinal, sei_scratch) {
         sei_scratch.as_slice()
     } else {
@@ -258,6 +266,7 @@ fn write_chunk_payload(
     write_payload(
         stdin,
         pts_map,
+        chunk.frame_id,
         capture_pts_us,
         chunk.is_keyframe,
         chunk.codec,
@@ -544,29 +553,42 @@ fn take_matching_record(
     None
 }
 
-/// Resolves a frame's capture timestamp, tripping the alignment guard on iskey disagreement.
+/// Host metadata of one decoded picture resolved from its input mapping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct ResolvedFrameMeta {
+    /// Original host frame identifier of the matching input; `0` when unknown.
+    frame_id: u32,
+    /// Host capture timestamp of the matching input in microseconds; `0` when unknown.
+    capture_pts_us: u64,
+}
+
+/// Resolves a frame's host metadata, tripping the alignment guard on iskey disagreement.
 ///
-/// Once the guard trips, every later frame of this FFmpeg process yields 0 until it restarts.
-/// A missing ordinal or a missing/evicted mapping entry yields 0 without tripping the guard.
-fn resolve_record_pts(
+/// Once the guard trips, every later frame of this FFmpeg process yields unknown metadata (`0`
+/// frame id and timestamp) until it restarts. A missing ordinal or a missing/evicted mapping
+/// entry yields unknown metadata without tripping the guard.
+fn resolve_record_meta(
     record: &ShowInfoRecord,
     pts_map: &InputPtsMap,
     aligned: &mut bool,
-) -> u64 {
+) -> ResolvedFrameMeta {
     if !*aligned {
-        return 0;
+        return ResolvedFrameMeta::default();
     }
     let Some(ordinal) = record.input_ordinal() else {
-        return 0;
+        return ResolvedFrameMeta::default();
     };
     let Some(entry) = pts_map.lookup(ordinal) else {
-        return 0;
+        return ResolvedFrameMeta::default();
     };
     if entry.is_keyframe != record.iskey {
         *aligned = false;
-        return 0;
+        return ResolvedFrameMeta::default();
     }
-    entry.capture_pts_us
+    ResolvedFrameMeta {
+        frame_id: entry.frame_id,
+        capture_pts_us: entry.capture_pts_us,
+    }
 }
 
 /// Smallest `-probesize` FFmpeg accepts; smaller values are rejected with `ERANGE` before the
@@ -659,9 +681,9 @@ impl Running {
     /// The stream-info probe limit is capped to the first chunk size and output is single-threaded
     /// so the duplicated first write produces its first picture without more stdin or EOF.
     /// The stderr drain thread starts before the duplicated probe write so early records cannot
-    /// be missed. Detached readers pair each complete frame with its original capture timestamp,
-    /// using 0 when that timestamp is unknown. If the initial duplicated write fails the child is
-    /// killed and reaped before returning the error.
+    /// be missed. Detached readers pair each complete frame with its original host frame id and
+    /// capture timestamp, using 0 for each value that cannot be proven. If the initial duplicated
+    /// write fails the child is killed and reaped before returning the error.
     ///
     /// # Errors
     ///
@@ -743,6 +765,7 @@ impl Running {
         let written = write_payload(
             &mut stdin,
             &pts_map,
+            first.frame_id,
             first_pts,
             first.is_keyframe,
             first.codec,
@@ -753,6 +776,7 @@ impl Running {
             write_payload(
                 &mut stdin,
                 &pts_map,
+                first.frame_id,
                 first_pts,
                 first.is_keyframe,
                 first.codec,
@@ -784,7 +808,6 @@ impl Running {
             .spawn(move || {
                 let started = Instant::now();
                 let mut first_out = true;
-                let mut seq = 0u32;
                 let mut frame_index = 0u64;
                 let mut aligned = true;
                 let mut pending_records = VecDeque::new();
@@ -821,7 +844,7 @@ impl Running {
                     slot.record_decode_us(read_started.elapsed().as_micros() as u32);
 
                     // Match this stdout frame's ordinal with the showinfo record carrying the
-                    // same n. Waiting is bounded; missing records always publish unknown (0).
+                    // same n. Waiting is bounded; missing records always publish unknown metadata.
                     let record = take_matching_record(
                         &record_rx,
                         &mut pending_records,
@@ -829,21 +852,22 @@ impl Running {
                         MAX_RECORD_PROBES,
                         RECORD_WAIT_LIMIT,
                     );
-                    let capture_pts_us = match record.as_ref() {
-                        Some(record) => resolve_record_pts(record, &reader_pts_map.lock(), &mut aligned),
-                        None => 0,
+                    let meta = match record.as_ref() {
+                        Some(record) => {
+                            resolve_record_meta(record, &reader_pts_map.lock(), &mut aligned)
+                        }
+                        None => ResolvedFrameMeta::default(),
                     };
 
                     // Hold the generation lock through publication so shutdown cannot revoke this
                     // reader between its final check and the frame store.
-                    seq = seq.wrapping_add(1);
                     if !publish_color32_if_current(
                         &slot,
                         &reader_generation,
                         generation,
                         track_id,
-                        seq,
-                        capture_pts_us,
+                        meta.frame_id,
+                        meta.capture_pts_us,
                         width,
                         height,
                         pixels,
@@ -1242,12 +1266,13 @@ mod tests {
     #[test]
     fn input_map_records_ordinals_looks_up_entries_and_skips_unknowns() {
         let mut map = InputPtsMap::new();
-        assert_eq!(map.record_input(100, true), 0);
-        assert_eq!(map.record_input(200, false), 1);
-        assert_eq!(map.record_input(300, false), 2);
+        assert_eq!(map.record_input(70, 100, true), 0);
+        assert_eq!(map.record_input(71, 200, false), 1);
+        assert_eq!(map.record_input(72, 300, false), 2);
         assert_eq!(
             map.lookup(0),
             Some(InputEntry {
+                frame_id: 70,
                 capture_pts_us: 100,
                 is_keyframe: true
             })
@@ -1255,6 +1280,7 @@ mod tests {
         assert_eq!(
             map.lookup(2),
             Some(InputEntry {
+                frame_id: 72,
                 capture_pts_us: 300,
                 is_keyframe: false
             })
@@ -1266,21 +1292,26 @@ mod tests {
     #[test]
     fn input_pts_map_supports_reordered_lookups_without_draining() {
         let mut map = InputPtsMap::new();
-        for pts in [100, 200, 300, 400] {
-            map.record_input(pts, false);
+        for pts in [100u64, 200, 300, 400] {
+            map.record_input(pts as u32 + 7, pts, false);
         }
         // B-frame output order can reference coded picture ordinals out of order.
-        assert_eq!(map.lookup(0).map(|entry| entry.capture_pts_us), Some(100));
-        assert_eq!(map.lookup(2).map(|entry| entry.capture_pts_us), Some(300));
-        assert_eq!(map.lookup(1).map(|entry| entry.capture_pts_us), Some(200));
-        assert_eq!(map.lookup(3).map(|entry| entry.capture_pts_us), Some(400));
+        let meta = |ordinal| {
+            map.lookup(ordinal)
+                .map(|entry| (entry.frame_id, entry.capture_pts_us))
+        };
+        assert_eq!(meta(0), Some((107, 100)));
+        assert_eq!(meta(2), Some((307, 300)));
+        assert_eq!(meta(1), Some((207, 200)));
+        assert_eq!(meta(3), Some((407, 400)));
         assert_eq!(map.lookup(4), None);
     }
 
     #[test]
     fn duplicated_probe_writes_share_one_pts_and_occupy_two_ordinals() {
         let slot = FrameSlot::new(None);
-        let first = chunk_with_codec(16, 16, true, VideoCodec::H264);
+        let mut first = chunk_with_codec(16, 16, true, VideoCodec::H264);
+        first.frame_id = 70;
         slot.record_pts_hint(first.track_id, first.frame_id, 123_456);
         let first_pts = slot.lookup_pts_hint(first.track_id, first.frame_id);
         let payload = h264_chunk_bytes();
@@ -1288,14 +1319,15 @@ mod tests {
         let mut written = Vec::new();
         let mut scratch = Vec::new();
 
-        write_payload(&mut written, &pts_map, first_pts, true, VideoCodec::H264, &payload, &mut scratch).unwrap();
-        write_payload(&mut written, &pts_map, first_pts, true, VideoCodec::H264, &payload, &mut scratch).unwrap();
+        write_payload(&mut written, &pts_map, first.frame_id, first_pts, true, VideoCodec::H264, &payload, &mut scratch).unwrap();
+        write_payload(&mut written, &pts_map, first.frame_id, first_pts, true, VideoCodec::H264, &payload, &mut scratch).unwrap();
 
         let map = pts_map.lock();
         assert_eq!(map.next_ordinal, 2);
         assert_eq!(
             map.lookup(0),
             Some(InputEntry {
+                frame_id: 70,
                 capture_pts_us: 123_456,
                 is_keyframe: true
             })
@@ -1303,6 +1335,7 @@ mod tests {
         assert_eq!(
             map.lookup(1),
             Some(InputEntry {
+                frame_id: 70,
                 capture_pts_us: 123_456,
                 is_keyframe: true
             })
@@ -1317,18 +1350,18 @@ mod tests {
         let mut written = Vec::new();
         let mut scratch = Vec::new();
         let payload = h264_chunk_bytes();
-        for (frame_id, capture_pts_us, is_keyframe) in [(1, 100, true), (2, 200, false), (3, 300, false)] {
+        for (frame_id, capture_pts_us, is_keyframe) in [(70, 100, true), (71, 200, false), (72, 300, false)] {
             let mut c = chunk_with_codec(16, 16, is_keyframe, VideoCodec::H264);
             c.frame_id = frame_id;
             slot.record_pts_hint(c.track_id, frame_id, capture_pts_us);
             write_chunk_payload(&mut written, &pts_map, &slot, &c, &payload, &mut scratch).unwrap();
         }
         let map = pts_map.lock();
-        assert_eq!(map.lookup(0).map(|e| e.capture_pts_us), Some(100));
+        assert_eq!(map.lookup(0).map(|e| (e.frame_id, e.capture_pts_us)), Some((70, 100)));
         assert_eq!(map.lookup(0).map(|e| e.is_keyframe), Some(true));
-        assert_eq!(map.lookup(1).map(|e| e.capture_pts_us), Some(200));
+        assert_eq!(map.lookup(1).map(|e| (e.frame_id, e.capture_pts_us)), Some((71, 200)));
         assert_eq!(map.lookup(1).map(|e| e.is_keyframe), Some(false));
-        assert_eq!(map.lookup(2).map(|e| e.capture_pts_us), Some(300));
+        assert_eq!(map.lookup(2).map(|e| (e.frame_id, e.capture_pts_us)), Some((72, 300)));
         assert_eq!(map.lookup(3), None);
         assert_eq!(slot.lookup_pts_hint(1, 1), 0);
     }
@@ -1372,7 +1405,7 @@ mod tests {
         c.frame_id = 2;
         slot.record_pts_hint(c.track_id, c.frame_id, 444);
         let pts_map = Arc::new(Mutex::new(InputPtsMap::new()));
-        pts_map.lock().record_input(111, false);
+        pts_map.lock().record_input(70, 111, false);
         let payload = h264_chunk_bytes();
         let mut scratch = Vec::new();
 
@@ -1529,15 +1562,16 @@ fn running_with_reader(
     #[test]
     fn process_restart_clears_and_restarts_the_input_ordinal_space() {
         let mut first = InputPtsMap::new();
-        first.record_input(100, true);
-        first.record_input(200, false);
+        first.record_input(70, 100, true);
+        first.record_input(71, 200, false);
         first.clear();
         assert!(first.entries.is_empty());
         assert_eq!(first.next_ordinal, 0);
-        assert_eq!(first.record_input(300, true), 0);
+        assert_eq!(first.record_input(72, 300, true), 0);
         assert_eq!(
             first.lookup(0),
             Some(InputEntry {
+                frame_id: 72,
                 capture_pts_us: 300,
                 is_keyframe: true
             })
@@ -1547,8 +1581,8 @@ fn running_with_reader(
         // A fresh process starts with its own empty map and restarted ordinals.
         let mut second = InputPtsMap::new();
         assert!(second.entries.is_empty());
-        assert_eq!(second.record_input(900, true), 0);
-        assert_eq!(second.lookup(0).map(|entry| entry.capture_pts_us), Some(900));
+        assert_eq!(second.record_input(900, 9_000, true), 0);
+        assert_eq!(second.lookup(0).map(|entry| (entry.frame_id, entry.capture_pts_us)), Some((900, 9_000)));
         assert_eq!(second.lookup(1), None);
     }
 
@@ -1556,11 +1590,11 @@ fn running_with_reader(
     fn bounded_input_map_degrades_only_evicted_frames_to_unknown_pts() {
         let mut pts_map = InputPtsMap::new();
         for ordinal in 0..=INPUT_PTS_CAPACITY as u64 {
-            pts_map.record_input(1_000 + ordinal, false);
+            pts_map.record_input(ordinal as u32 + 70, 1_000 + ordinal, false);
         }
         assert_eq!(pts_map.entries.len(), INPUT_PTS_CAPACITY);
         assert_eq!(pts_map.lookup(0), None, "the oldest input was evicted");
-        assert_eq!(pts_map.lookup(1).map(|entry| entry.capture_pts_us), Some(1_001));
+        assert_eq!(pts_map.lookup(1).map(|entry| (entry.frame_id, entry.capture_pts_us)), Some((71, 1_001)));
         assert_eq!(
             pts_map.lookup(INPUT_PTS_CAPACITY as u64).map(|entry| entry.capture_pts_us),
             Some(1_000 + INPUT_PTS_CAPACITY as u64)
@@ -1865,10 +1899,14 @@ fn running_with_reader(
         drop(tx);
         let mut pending = VecDeque::new();
         let mut map = InputPtsMap::new();
-        for pts in [100u64, 200, 300, 400, 500] {
-            map.record_input(pts, false);
+        for (index, pts) in [100u64, 200, 300, 400, 500].into_iter().enumerate() {
+            map.record_input(70 + index as u32, pts, false);
         }
         let mut aligned = true;
+        let meta = |frame_id: u32, capture_pts_us: u64| ResolvedFrameMeta {
+            frame_id,
+            capture_pts_us,
+        };
 
         let first = take_matching_record(
             &rx,
@@ -1878,7 +1916,7 @@ fn running_with_reader(
             RECORD_WAIT_LIMIT,
         )
         .expect("n=0 matches");
-        assert_eq!(resolve_record_pts(&first, &map, &mut aligned), 100);
+        assert_eq!(resolve_record_meta(&first, &map, &mut aligned), meta(70, 100));
         let second = take_matching_record(
             &rx,
             &mut pending,
@@ -1887,7 +1925,7 @@ fn running_with_reader(
             RECORD_WAIT_LIMIT,
         )
         .expect("n=1 matches");
-        assert_eq!(resolve_record_pts(&second, &map, &mut aligned), 200);
+        assert_eq!(resolve_record_meta(&second, &map, &mut aligned), meta(71, 200));
 
         // n=3 arrives while n=2 is expected: keep n=3 and publish n=2 as unknown without waiting.
         let started = Instant::now();
@@ -1902,8 +1940,10 @@ fn running_with_reader(
         assert_eq!(
             missing
                 .as_ref()
-                .map_or(0, |record| resolve_record_pts(record, &map, &mut aligned)),
-            0
+                .map_or(ResolvedFrameMeta::default(), |record| {
+                    resolve_record_meta(record, &map, &mut aligned)
+                }),
+            ResolvedFrameMeta::default()
         );
         assert!(
             started.elapsed() < Duration::from_millis(50),
@@ -1914,7 +1954,7 @@ fn running_with_reader(
         let third = take_matching_record(&rx, &mut pending, 3, MAX_RECORD_PROBES, Duration::ZERO)
             .expect("future record n=3 must stay buffered");
         assert_eq!(third.n, 3);
-        assert_eq!(resolve_record_pts(&third, &map, &mut aligned), 400);
+        assert_eq!(resolve_record_meta(&third, &map, &mut aligned), meta(73, 400));
         assert!(aligned);
         let fourth = take_matching_record(
             &rx,
@@ -1925,7 +1965,7 @@ fn running_with_reader(
         )
         .expect("record n=4 must remain in the channel");
         assert_eq!(fourth.n, 4);
-        assert_eq!(resolve_record_pts(&fourth, &map, &mut aligned), 500);
+        assert_eq!(resolve_record_meta(&fourth, &map, &mut aligned), meta(74, 500));
     }
 
     #[test]
@@ -1974,52 +2014,59 @@ fn running_with_reader(
     #[test]
     fn iskey_mismatch_trips_the_alignment_guard_for_the_rest_of_the_process() {
         let mut map = InputPtsMap::new();
-        map.record_input(100, true);
-        map.record_input(200, false);
+        map.record_input(70, 100, true);
+        map.record_input(71, 200, false);
         let mut aligned = true;
+        let known = ResolvedFrameMeta {
+            frame_id: 70,
+            capture_pts_us: 100,
+        };
         assert_eq!(
-            resolve_record_pts(&record(0, true, None, Some(0)), &map, &mut aligned),
-            100
+            resolve_record_meta(&record(0, true, None, Some(0)), &map, &mut aligned),
+            known
         );
         assert!(aligned);
         // Ordinal 1 is mapped to a non-keyframe, but the record claims keyframe: misalignment.
         assert_eq!(
-            resolve_record_pts(&record(1, true, None, Some(1)), &map, &mut aligned),
-            0
+            resolve_record_meta(&record(1, true, None, Some(1)), &map, &mut aligned),
+            ResolvedFrameMeta::default()
         );
         assert!(!aligned);
         // Even a later self-consistent record stays unknown until the process restarts.
         assert_eq!(
-            resolve_record_pts(&record(2, false, None, Some(1)), &map, &mut aligned),
-            0
+            resolve_record_meta(&record(2, false, None, Some(1)), &map, &mut aligned),
+            ResolvedFrameMeta::default()
         );
         let mut restarted = true;
         assert_eq!(
-            resolve_record_pts(&record(0, true, None, Some(0)), &map, &mut restarted),
-            100
+            resolve_record_meta(&record(0, true, None, Some(0)), &map, &mut restarted),
+            known
         );
     }
 
     #[test]
     fn missing_or_unknown_ordinal_yields_zero_without_tripping_the_guard() {
         let mut map = InputPtsMap::new();
-        map.record_input(100, false);
-        map.record_input(200, true);
+        map.record_input(70, 100, false);
+        map.record_input(71, 200, true);
         let mut aligned = true;
         // No ordinal at all (for example a frame whose record was lost).
         assert_eq!(
-            resolve_record_pts(&record(0, false, None, None), &map, &mut aligned),
-            0
+            resolve_record_meta(&record(0, false, None, None), &map, &mut aligned),
+            ResolvedFrameMeta::default()
         );
         // Ordinal not in the map (dropped picture or evicted entry).
         assert_eq!(
-            resolve_record_pts(&record(1, false, None, Some(9)), &map, &mut aligned),
-            0
+            resolve_record_meta(&record(1, false, None, Some(9)), &map, &mut aligned),
+            ResolvedFrameMeta::default()
         );
         assert!(aligned, "missing mappings must not poison later frames");
         assert_eq!(
-            resolve_record_pts(&record(2, true, None, Some(1)), &map, &mut aligned),
-            200
+            resolve_record_meta(&record(2, true, None, Some(1)), &map, &mut aligned),
+            ResolvedFrameMeta {
+                frame_id: 71,
+                capture_pts_us: 200,
+            }
         );
     }
 
@@ -2497,9 +2544,10 @@ fn running_with_reader(
     ) -> usize {
         let mut nonzero = 0usize;
         for frame in frames {
-            let stream = streams
+            let (stream_index, stream) = streams
                 .iter()
-                .find(|stream| stream.width == frame.width && stream.height == frame.height)
+                .enumerate()
+                .find(|(_, stream)| stream.width == frame.width && stream.height == frame.height)
                 .unwrap_or_else(|| {
                     panic!(
                         "published frame {}x{} does not match any fed stream",
@@ -2520,6 +2568,21 @@ fn running_with_reader(
             if frame.capture_pts_us == 0 {
                 continue;
             }
+            let chunk_index = stream
+                .pts_by_chunk
+                .iter()
+                .position(|&pts| pts == expected)
+                .expect("expected PTS must belong to a fed chunk");
+            let fed_offset: usize = streams[..stream_index]
+                .iter()
+                .map(|stream| stream.chunks.len())
+                .sum();
+            let expected_frame_id = (fed_offset + chunk_index + 1) as u32;
+            assert_eq!(
+                frame.frame_id, expected_frame_id,
+                "frame content {content} ({}x{}, PTS {}) published host frame_id {} but belongs to fed chunk {}",
+                frame.width, frame.height, frame.capture_pts_us, frame.frame_id, expected_frame_id
+            );
             assert_eq!(
                 frame.capture_pts_us, expected,
                 "frame content {content} ({}x{}, frame_id {}) published PTS {} but belongs to chunk with PTS {}",
