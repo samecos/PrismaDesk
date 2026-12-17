@@ -2278,18 +2278,39 @@ impl DesktopApp {
                 .retain(|track_id, _| live_track_ids.contains(track_id));
 
             // Upload newly decoded frames for ALL active tracks simultaneously (mipmap_mode = None)!
+            let main_paint_tracks = if idx == self.active_session_idx && self.page == Page::Remote {
+                collect_viewer_tile_specs(viewer)
+                    .into_iter()
+                    .map(|tile| tile.track_id)
+                    .collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            };
             let mut track_errors: Vec<(u16, String)> = Vec::new();
             for (track_id, _meta, slot) in viewer.remote.tracks.track_snapshots() {
                 viewer
                     .remote
                     .tracks
                     .observe_decoded(track_id, slot.decoded());
+                let did = viewer
+                    .remote
+                    .session
+                    .track_config(track_id)
+                    .map_or(u32::from(track_id), |c| c.target_id as u32);
+                let satellite_presented = if viewer.satellites_open {
+                    viewer
+                        .satellites
+                        .telemetry(did)
+                        .map(|telemetry| telemetry.frames_presented)
+                } else {
+                    None
+                };
+                viewer.remote.tracks.update_output_state(
+                    track_id,
+                    satellite_presented.is_some() || main_paint_tracks.contains(&track_id),
+                    satellite_presented,
+                );
                 if viewer.satellites_open {
-                    let did = viewer
-                        .remote
-                        .session
-                        .track_config(track_id)
-                        .map_or(u32::from(track_id), |c| c.target_id as u32);
                     if let Some(sink) = viewer.satellites.make_frame_sink(did) {
                         slot.set_rgba_sink(Some(sink));
                     }
@@ -3645,6 +3666,7 @@ impl DesktopApp {
                         TrackActivity::Starting => "启动中",
                         TrackActivity::Live => "正常",
                         TrackActivity::StaticSource => "静止/空闲源",
+                        TrackActivity::Hidden => "隐藏/后台（暂停停滞判定）",
                         TrackActivity::Stalled => "持续收帧但显示停滞",
                     };
                     ui.label(format!(

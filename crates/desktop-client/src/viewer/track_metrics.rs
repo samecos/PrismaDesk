@@ -21,6 +21,7 @@ pub enum TrackActivity {
     Starting,
     Live,
     StaticSource,
+    Hidden,
     Stalled,
 }
 
@@ -96,13 +97,25 @@ impl RateCounter {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum PresentationPath {
+    #[default]
+    PaintSubmit,
+    SatellitePresent,
+}
+
 #[derive(Debug, Default)]
 pub struct TrackMetrics {
     received: RateCounter,
     decoded: RateCounter,
     uploaded: RateCounter,
     submitted: RateCounter,
+    presented: RateCounter,
     awaiting_submission: bool,
+    hidden: bool,
+    presentation_path: PresentationPath,
+    output_pending: bool,
+    output_path_since: Option<Instant>,
 }
 
 impl TrackMetrics {
@@ -117,19 +130,56 @@ impl TrackMetrics {
         self.awaiting_submission = true;
     }
     pub fn note_submitted(&mut self, now: Instant) -> bool {
-        if !self.awaiting_submission {
+        if self.hidden
+            || self.presentation_path != PresentationPath::PaintSubmit
+            || !self.awaiting_submission
+        {
             return false;
         }
         self.awaiting_submission = false;
         self.submitted.increment(now);
+        self.output_pending = false;
         true
+    }
+
+    pub fn set_visible(&mut self, visible: bool, now: Instant) {
+        let resumed = self.hidden && visible;
+        self.hidden = !visible;
+        if resumed {
+            self.output_pending = true;
+            self.output_path_since = Some(now);
+        }
+    }
+
+    fn select_presentation_path(&mut self, path: PresentationPath, now: Instant) {
+        if self.presentation_path != path {
+            self.presentation_path = path;
+            self.output_pending = true;
+            self.output_path_since = Some(now);
+        }
+    }
+
+    pub fn observe_presented(&mut self, total: u64, now: Instant) {
+        self.select_presentation_path(PresentationPath::SatellitePresent, now);
+        let previous_total = self.presented.total;
+        self.presented.observe_total(total, now);
+        if self.presented.total > previous_total {
+            self.output_pending = false;
+        }
+    }
+
+    pub fn use_paint_submit(&mut self, now: Instant) {
+        self.select_presentation_path(PresentationPath::PaintSubmit, now);
     }
 
     pub fn snapshot(&mut self, now: Instant) -> TrackMetricsSnapshot {
         let received = self.received.snapshot(now);
         let decoded = self.decoded.snapshot(now);
         let uploaded = self.uploaded.snapshot(now);
-        let submitted = self.submitted.snapshot(now);
+        let submitted = match self.presentation_path {
+            PresentationPath::PaintSubmit => self.submitted.snapshot(now),
+            PresentationPath::SatellitePresent => self.presented.snapshot(now),
+        };
         let quiet = |stage: &StageSnapshot| {
             stage
                 .age_ms
@@ -138,20 +188,28 @@ impl TrackMetrics {
         let stale_submit = submitted
             .age_ms
             .is_none_or(|age| age >= STALL_AFTER.as_millis() as u64);
-        let first_submit_timed_out = submitted.total == 0
-            && self
-                .received
-                .first_at
-                .is_some_and(|first| now.saturating_duration_since(first) >= STALL_AFTER);
+        let first_submit_timed_out = if self.output_pending {
+            self.output_path_since
+                .is_some_and(|since| now.saturating_duration_since(since) >= STALL_AFTER)
+        } else {
+            submitted.total == 0
+                && self
+                    .received
+                    .first_at
+                    .is_some_and(|first| now.saturating_duration_since(first) >= STALL_AFTER)
+        };
         let activity = if received.total == 0 {
             TrackActivity::WaitingForFirstFrame
+        } else if self.hidden {
+            TrackActivity::Hidden
         } else if quiet(&received) && quiet(&decoded) {
             TrackActivity::StaticSource
         } else if !quiet(&received)
-            && (stale_submit && submitted.total > 0 || first_submit_timed_out)
+            && (!self.output_pending && stale_submit && submitted.total > 0
+                || first_submit_timed_out)
         {
             TrackActivity::Stalled
-        } else if submitted.total == 0 {
+        } else if self.output_pending || submitted.total == 0 {
             TrackActivity::Starting
         } else {
             TrackActivity::Live
@@ -162,21 +220,50 @@ impl TrackMetrics {
             uploaded,
             submitted,
             activity,
-            has_present_receipt: false,
+            has_present_receipt: self.presentation_path == PresentationPath::SatellitePresent,
+        }
+    }
+}
+
+impl super::MultiTrackSink {
+    /// Supplies the UI output path without inferring visibility from incoming frame activity.
+    pub fn update_output_state(
+        &self,
+        track_id: u16,
+        visible: bool,
+        satellite_presented: Option<u64>,
+    ) {
+        let now = Instant::now();
+        if let Some(sink) = self.tracks.lock().get_mut(&track_id) {
+            sink.metrics.set_visible(visible, now);
+            match satellite_presented {
+                Some(total) => sink.metrics.observe_presented(total, now),
+                None => sink.metrics.use_paint_submit(now),
+            }
         }
     }
 }
 
 pub fn redacted_report(tracks: &[(u16, TrackMetricsSnapshot)]) -> String {
-    let mut out = String::from(
+    let has_present_receipts = tracks.iter().any(|(_, track)| track.has_present_receipt);
+    let mut out = String::from(if has_present_receipts {
+        "PrismaDesk track metrics; final stage=present-receipt where marked, otherwise paint-submit
+"
+    } else {
         "PrismaDesk track metrics; final stage=paint-submit (not present receipt)
-",
-    );
+"
+    });
     for (index, (_, track)) in tracks.iter().enumerate() {
+        let final_stage = if track.has_present_receipt {
+            "present-receipt"
+        } else {
+            "paint-submit"
+        };
         out.push_str(&format!(
-            "track[{}] receive={:.1}fps decode={:.1}fps upload={:.1}fps submit={:.1}fps receive_age_ms={} decode_age_ms={} upload_age_ms={} submit_age_ms={} state={:?}
+            "track[{}] final_stage={} receive={:.1}fps decode={:.1}fps upload={:.1}fps submit={:.1}fps receive_age_ms={} decode_age_ms={} upload_age_ms={} submit_age_ms={} state={:?}
 ",
             index,
+            final_stage,
             track.received.fps,
             track.decoded.fps,
             track.uploaded.fps,
@@ -303,7 +390,95 @@ mod tests {
         let report = redacted_report(&[(42, snapshot)]);
         assert!(report.contains("track[0]"));
         assert!(report.contains("paint-submit"));
+        assert!(report.contains("final_stage=paint-submit"));
         assert!(!report.contains("42"));
         assert!(!report.contains("present receipt) receive"));
+    }
+
+    #[test]
+    fn hidden_active_track_pauses_stall_detection_and_resumes_on_new_submission() {
+        let base = Instant::now();
+        let mut metrics = TrackMetrics::default();
+        metrics.note_received(base);
+        metrics.observe_decoded(1, base);
+        metrics.note_uploaded(base);
+        assert!(metrics.note_submitted(base));
+        metrics.set_visible(false, base);
+        for frame in 1..=180 {
+            let now = at(base, frame);
+            metrics.note_received(now);
+            metrics.observe_decoded(frame + 1, now);
+            metrics.note_uploaded(now);
+        }
+        let resumed_at = base + Duration::from_secs(3);
+        assert_eq!(metrics.snapshot(resumed_at).activity, TrackActivity::Hidden);
+
+        metrics.set_visible(true, resumed_at);
+        assert_eq!(
+            metrics.snapshot(resumed_at).activity,
+            TrackActivity::Starting
+        );
+        assert!(metrics.note_submitted(resumed_at));
+        assert_eq!(metrics.snapshot(resumed_at).activity, TrackActivity::Live);
+    }
+
+    #[test]
+    fn satellite_without_new_present_stalls_even_if_main_window_keeps_painting() {
+        let base = Instant::now();
+        let mut after_success = TrackMetrics::default();
+        let mut before_success = TrackMetrics::default();
+        for metrics in [&mut after_success, &mut before_success] {
+            metrics.note_received(base);
+            metrics.observe_decoded(1, base);
+            metrics.note_uploaded(base);
+            assert!(metrics.note_submitted(base));
+        }
+        after_success.observe_presented(1, base);
+        before_success.observe_presented(0, base);
+        for frame in 1..=180 {
+            let now = at(base, frame);
+            for metrics in [&mut after_success, &mut before_success] {
+                metrics.note_received(now);
+                metrics.observe_decoded(frame + 1, now);
+                metrics.note_uploaded(now);
+                assert!(!metrics.note_submitted(now));
+            }
+            after_success.observe_presented(1, now);
+            before_success.observe_presented(0, now);
+        }
+
+        let end = base + Duration::from_secs(3);
+        let after = after_success.snapshot(end);
+        let before = before_success.snapshot(end);
+        assert_eq!(after.activity, TrackActivity::Stalled);
+        assert_eq!(before.activity, TrackActivity::Stalled);
+        assert!(after.has_present_receipt);
+        assert!(before.has_present_receipt);
+        assert_eq!(after.submitted.total, 1);
+        assert_eq!(after.submitted.fps, 0.0);
+        assert_eq!(after.submitted.age_ms, Some(3_000));
+        assert_eq!(before.submitted.total, 0);
+        assert_eq!(before.submitted.age_ms, None);
+    }
+
+    #[test]
+    fn satellite_present_deltas_drive_live_state_and_export_stage() {
+        let base = Instant::now();
+        let mut metrics = TrackMetrics::default();
+        for frame in 0..60 {
+            let now = at(base, frame);
+            metrics.note_received(now);
+            metrics.observe_decoded(frame + 1, now);
+            metrics.note_uploaded(now);
+            metrics.observe_presented(frame + 1, now);
+        }
+        let snapshot = metrics.snapshot(base + Duration::from_secs(1));
+        assert_eq!(snapshot.activity, TrackActivity::Live);
+        assert!(snapshot.has_present_receipt);
+        assert_eq!(snapshot.submitted.total, 60);
+        assert_eq!(snapshot.submitted.fps, 60.0);
+        let report = redacted_report(&[(42, snapshot)]);
+        assert!(report.contains("final_stage=present-receipt"));
+        assert!(!report.contains("42"));
     }
 }
