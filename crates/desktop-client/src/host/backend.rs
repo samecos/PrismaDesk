@@ -333,7 +333,10 @@ pub trait HostBackend: Send {
     ///
     /// Waits up to `timeout_ms` for a new frame; an empty result means the screen did not change
     /// within that timeout. Implementations may ignore the timeout and poll without blocking
-    /// (macOS does, because capture is callback-driven).
+    /// (macOS does, because capture is callback-driven). A pending keyframe request on a static
+    /// screen is answered by re-encoding the last captured frame with a forced keyframe; if no
+    /// frame has ever been captured the request stays pending and the call returns an empty
+    /// result without an error.
     ///
     /// # Errors
     ///

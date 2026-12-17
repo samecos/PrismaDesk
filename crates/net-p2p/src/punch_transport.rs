@@ -2581,6 +2581,17 @@ impl HybridSessionTransport {
     }
 }
 
+/// Returns whether `msg` takes the transport's unreliable early-exit path.
+///
+/// Read-only classification shared with callers that must tell the unreliable early-exit
+/// rejection of `admit_control_for_recovery` apart from a reliable-control admission failure:
+/// `Ping`/`Pong` liveness messages, or a non-empty `InputBatch` containing only pointer movement
+/// events. It reuses the transport's own predicates so the two can never disagree.
+pub fn uses_unreliable_control_path(msg: &ControlMessage) -> bool {
+    HybridSessionTransport::is_pure_pointer_move(msg)
+        || HybridSessionTransport::is_unreliable_liveness(msg)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
