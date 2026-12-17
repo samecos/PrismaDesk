@@ -306,7 +306,6 @@ impl WinBackend {
     /// Returns `Some` exactly once per successful first-frame fallback. The session layer calls
     /// this after `capture_and_encode` succeeds and sends `ConfigureVideoTrack` with the returned
     /// profile so the peer learns the actual codec, chroma and quality tier.
-    #[allow(dead_code)]
     pub fn take_profile_update(&mut self, display_id: u32) -> Option<TrackProfile> {
         match self.tracks.get_mut(&display_id) {
             Some(Track::Nvenc(track)) => track.take_profile_update(),
@@ -932,6 +931,14 @@ impl HostBackend for WinBackend {
                 }
             }
         }
+    }
+
+    fn take_profile_update(&mut self, display_id: u32) -> Option<TrackProfile> {
+        WinBackend::take_profile_update(self, display_id)
+    }
+
+    fn is_terminal_video_error(&self, message: &str) -> bool {
+        is_terminal_video_error(message)
     }
 
     /// Takes the newest fast-path cursor update for `display_id`, if any.

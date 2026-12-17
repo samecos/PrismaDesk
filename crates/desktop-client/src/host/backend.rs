@@ -177,6 +177,24 @@ pub trait HostBackend: Send {
         timeout_ms: u32,
     ) -> Result<Vec<EncodedFrame>, String>;
 
+    /// Takes the profile that must be re-announced via `ConfigureVideoTrack` after the encoder
+    /// fell back to a different codec/chroma on its first frame.
+    ///
+    /// Returns `Some` at most once per successful fallback. The session calls this after
+    /// `capture_and_encode` succeeds and sends `ConfigureVideoTrack` before the frame from the
+    /// same capture call. The default implementation returns `None`.
+    fn take_profile_update(&mut self, _display_id: u32) -> Option<TrackProfile> {
+        None
+    }
+
+    /// Returns whether `message` from `capture_and_encode` is a terminal video error that must
+    /// not be counted against the failure budget or retried/rebuilt.
+    ///
+    /// The default implementation returns `false`.
+    fn is_terminal_video_error(&self, _message: &str) -> bool {
+        false
+    }
+
     /// Takes the newest 0 ms fast-path cursor update for `display_id`, if any.
     ///
     /// The default implementation returns `None` for backends that do not send cursor updates
