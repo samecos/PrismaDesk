@@ -121,11 +121,23 @@ fn clamp_idle_timeout(timeout: Duration) -> Duration {
     timeout.max(MIN_IDLE_TIMEOUT)
 }
 
-/// Host capability marker appended to `AuthResult::host_gpu_name` by hosts that can decode
+/// Host capability token appended to `AuthResult::host_gpu_name` by hosts that can decode
 /// `ClientCodecCapabilitiesV2`. Clients only send that extended bincode variant after an
-/// accepted `AuthResult` carries this marker; older hosts without it never receive the new
+/// accepted `AuthResult` carries this exact token; older hosts without it never receive the new
 /// variant at all and negotiate only the legacy `ClientCodecCapabilities` message.
-const HOST_CAPS_420_V2_MARKER: &str = ";caps=420v2";
+const HOST_CAPS_420_V2_CAPABILITY: &str = "caps=420v2";
+
+/// Matches one complete host capability token, separated from adjacent tokens by `;` or whitespace.
+fn host_has_capability(host_gpu_name: &str, capability: &str) -> bool {
+    host_gpu_name
+        .split(|c: char| c == ';' || c.is_whitespace())
+        .any(|token| token == capability)
+}
+
+/// Returns whether the host explicitly supports `ClientCodecCapabilitiesV2`.
+fn host_supports_420_v2(host_gpu_name: &str) -> bool {
+    host_has_capability(host_gpu_name, HOST_CAPS_420_V2_CAPABILITY)
+}
 
 /// Returns whether a session with the given liveness and connection state may send outbound
 /// control, input, clipboard, or reverse-audio messages.
@@ -146,9 +158,26 @@ fn host_supports_display_reconciliation(host_gpu_name: &str) -> bool {
     let Some(capability) = capability else {
         return false;
     };
-    host_gpu_name
-        .split(|c: char| c == ';' || c.is_whitespace())
-        .any(|token| token == capability)
+    host_has_capability(host_gpu_name, capability)
+}
+
+/// Registers the three session tasks and aborts all of them if a terminal transition already
+/// won the race with registration. Returns whether the caller must finish terminal cleanup.
+fn register_session_tasks(
+    tasks: &Mutex<Vec<JoinHandle<()>>>,
+    running: &AtomicBool,
+    state: SessionConnectionState,
+    handles: [JoinHandle<()>; 3],
+) -> bool {
+    let mut registered = tasks.lock();
+    registered.extend(handles);
+    if running.load(Ordering::SeqCst) && state != SessionConnectionState::Failed {
+        return false;
+    }
+    for handle in registered.drain(..) {
+        handle.abort();
+    }
+    true
 }
 
 /// Pure inbound-liveness tracker used by the controller idle-timeout watchdog.
@@ -391,13 +420,12 @@ impl Default for SessionStats {
     }
 }
 
-/// Decoder capabilities advertised by the client during session authentication.
+/// Decoder capabilities advertised by the client after session authentication is accepted.
 ///
-/// Sent to the host as the legacy `VideoFeedback::ClientCodecCapabilities` immediately after
-/// `Authenticate` so the host can choose a codec, chroma layout, and refresh rate the client
-/// can decode. A client that cannot decode H.264 4:2:0 additionally sends
-/// `ClientCodecCapabilitiesV2` only after an accepted `AuthResult` whose `host_gpu_name` carries
-/// [`HOST_CAPS_420_V2_MARKER`], so older hosts never receive a variant they cannot decode.
+/// Every accepted session sends legacy `VideoFeedback::ClientCodecCapabilities` first. When the
+/// accepted `AuthResult` carries the exact [`HOST_CAPS_420_V2_CAPABILITY`] token,
+/// `ClientCodecCapabilitiesV2` follows it, regardless of H.264 4:2:0 support. Rejected
+/// authentication sends no capabilities.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientCodecCapabilitiesSpec {
     /// Whether the client can hardware-decode HEVC 4:4:4.
@@ -443,28 +471,51 @@ impl ClientCodecCapabilitiesSpec {
         }
     }
 
-    /// Converts these capabilities into the extended `VideoFeedback::ClientCodecCapabilitiesV2`
-    /// message when the client cannot decode H.264 4:2:0.
-    ///
-    /// Callers must only send the returned message after an accepted `AuthResult` whose
-    /// `host_gpu_name` contains [`HOST_CAPS_420_V2_MARKER`]. Older hosts only receive the legacy
-    /// `ClientCodecCapabilities` message sent immediately after `Authenticate`, so they can
-    /// never encounter an unknown bincode variant on the reliable control channel.
-    pub fn into_extended_feedback(self) -> Option<VideoFeedback> {
-        match self.supports_420 {
-            Some(supports_420) if !supports_420.h264 => {
-                Some(VideoFeedback::ClientCodecCapabilitiesV2 {
-                    supports_hevc_444_hw: self.supports_hevc_444_hw,
-                    supports_av1_444_hw: self.supports_av1_444_hw,
-                    supports_dual_nv12_shader: self.supports_dual_nv12_shader,
-                    supports_hdr10: self.supports_hdr10,
-                    max_refresh_hz: self.max_refresh_hz,
-                    supports_420,
-                })
-            }
-            _ => None,
+    /// Converts these capabilities into V2 after legacy capabilities, preserving explicit 4:2:0
+    /// probe results. `None` retains the legacy H.264 baseline without claiming unprobed HEVC/AV1.
+    fn into_v2_feedback(self) -> VideoFeedback {
+        let supports_420 = self.supports_420.unwrap_or(Chroma420Caps {
+            h264: true,
+            hevc: false,
+            av1: false,
+        });
+        VideoFeedback::ClientCodecCapabilitiesV2 {
+            supports_hevc_444_hw: self.supports_hevc_444_hw,
+            supports_av1_444_hw: self.supports_av1_444_hw,
+            supports_dual_nv12_shader: self.supports_dual_nv12_shader,
+            supports_hdr10: self.supports_hdr10,
+            max_refresh_hz: self.max_refresh_hz,
+            supports_420,
         }
     }
+
+    /// Converts explicit 4:2:0 probe results into the extended capability message.
+    ///
+    /// Callers must only send the returned message after legacy capabilities and an accepted
+    /// `AuthResult` whose `host_gpu_name` contains the exact V2 token. Older hosts only receive
+    /// legacy capabilities and never encounter the unknown bincode variant.
+    pub fn into_extended_feedback(self) -> Option<VideoFeedback> {
+        self.supports_420.map(|_| self.into_v2_feedback())
+    }
+}
+
+/// Builds the ordered capability sequence for an authentication result.
+///
+/// Accepted authentication always sends legacy first. An exact host V2 token appends V2 for both
+/// H.264-capable and incapable clients; rejected authentication sends nothing.
+fn capability_feedback_sequence_after_auth(
+    accepted: bool,
+    host_gpu_name: &str,
+    capabilities: ClientCodecCapabilitiesSpec,
+) -> Vec<VideoFeedback> {
+    if !accepted {
+        return Vec::new();
+    }
+    let mut sequence = vec![capabilities.into_feedback()];
+    if host_supports_420_v2(host_gpu_name) {
+        sequence.push(capabilities.into_v2_feedback());
+    }
+    sequence
 }
 
 /// Options for [`ClientSession::connect_via_cluster`].
@@ -1450,42 +1501,70 @@ impl ClientSession {
         )
         .await?;
 
-        // If started on UDP Relay hot-standby, continue low-rate background hole-punch probes
-        // using `send_punch_probes_only` (NEVER calling `recv_from`, so `inbound_task` receives
-        // `PeerPunchPongAuth` and promotes to Direct P2P with 0 dropped video/control packets!).
-        if active_path.is_relayed && local_nat != NatType::UdpBlocked && !peer_candidates.is_empty()
-        {
-            let bg_transport = session
-                .transport()
-                .expect("transport installed before background punch task");
-            let bg_running = Arc::clone(&session.running);
-            let bg_candidates = peer_candidates;
-            let bg_device_id = local_device_id.to_string();
-            let bg_handle = tokio::spawn(async move {
-                for _ in 0..8 {
-                    if !bg_running.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    if let Some(curr) = bg_transport.active_path() {
-                        if !curr.is_relayed {
-                            break;
-                        }
-                    }
-                    let _ = bg_transport
-                        .send_punch_probes_only(
-                            &bg_device_id,
-                            punch_token,
-                            peer_nat,
-                            &bg_candidates,
-                        )
-                        .await;
-                    tokio::time::sleep(Duration::from_millis(500)).await;
-                }
-            });
-            session.tasks.lock().push(bg_handle);
-        }
+        Self::start_background_hole_punch(
+            &session,
+            active_path,
+            local_nat,
+            peer_nat,
+            peer_candidates,
+            punch_token,
+            local_device_id,
+        );
 
         Ok(session)
+    }
+
+    /// Continues low-rate hole punching after a relay hot-standby cluster connection.
+    ///
+    /// A fast authentication rejection or terminal host failure can tear down the transport
+    /// before cluster setup reaches this point. In that case no probe task is started; the
+    /// failed session is returned so the caller's existing handshake poll can report the error.
+    fn start_background_hole_punch(
+        session: &Arc<Self>,
+        active_path: ActivePathState,
+        local_nat: NatType,
+        peer_nat: NatType,
+        peer_candidates: Vec<EndpointCandidate>,
+        punch_token: u64,
+        local_device_id: &str,
+    ) {
+        if !active_path.is_relayed
+            || local_nat == NatType::UdpBlocked
+            || peer_candidates.is_empty()
+            || !session.running.load(Ordering::SeqCst)
+        {
+            return;
+        }
+        let Some(bg_transport) = session.transport() else {
+            return;
+        };
+
+        // `send_punch_probes_only` never calls `recv_from`, so the inbound task receives
+        // `PeerPunchPongAuth` and promotes to direct P2P without stealing media/control packets.
+        let bg_running = Arc::clone(&session.running);
+        let bg_device_id = local_device_id.to_string();
+        let bg_handle = tokio::spawn(async move {
+            for _ in 0..8 {
+                if !bg_running.load(Ordering::Relaxed) {
+                    break;
+                }
+                if let Some(curr) = bg_transport.active_path() {
+                    if !curr.is_relayed {
+                        break;
+                    }
+                }
+                let _ = bg_transport
+                    .send_punch_probes_only(&bg_device_id, punch_token, peer_nat, &peer_candidates)
+                    .await;
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        });
+        let mut tasks = session.tasks.lock();
+        if session.running.load(Ordering::SeqCst) {
+            tasks.push(bg_handle);
+        } else {
+            bg_handle.abort();
+        }
     }
 
     /// Connects directly to a host on the LAN without signaling or STUN.
@@ -1650,13 +1729,12 @@ impl ClientSession {
 
     /// Sends the authentication handshake and starts the session tasks on an installed transport.
     ///
-    /// Immediately sends `ControlMessage::Authenticate` and the legacy
-    /// `VideoFeedback::ClientCodecCapabilities` message directly on `transport` before any
-    /// background task is spawned, so they precede every queued command. `initial_path` seeds the
-    /// initial transport tier, relay flag, remote endpoint, and RTT in `SessionStats`, and the
-    /// state starts as `Authenticating` until `AuthResult` is handled. Extended
-    /// `ClientCodecCapabilitiesV2` is queued only after an accepted `AuthResult` carries
-    /// [`HOST_CAPS_420_V2_MARKER`] in `host_gpu_name`, so older hosts never receive it.
+    /// Immediately sends `ControlMessage::Authenticate` directly on `transport` before any
+    /// background task is spawned, so it precedes every queued command. Accepted authentication
+    /// queues legacy capabilities first and appends V2 only when the host carries the exact V2
+    /// capability token, regardless of the client's H.264 4:2:0 support. Rejection queues neither.
+    /// `initial_path` seeds the initial transport tier, relay flag, remote endpoint, and RTT in
+    /// `SessionStats`, and the state starts as `Authenticating` until `AuthResult` is handled.
     ///
     /// Starts three tasks:
     /// - outbound writer draining `tx_cmd` in FIFO order,
@@ -1673,7 +1751,7 @@ impl ClientSession {
     /// read-only via [`ClientSession::host_pubkey_x25519`] for TOFU pinning.
     ///
     /// # Errors
-    /// Returns an error if the initial `Authenticate` or capability message cannot be sent.
+    /// Returns an error if the initial `Authenticate` cannot be sent.
     #[allow(clippy::too_many_arguments)]
     async fn finalize_session(
         transport: Arc<HybridSessionTransport>,
@@ -1717,19 +1795,15 @@ impl ClientSession {
         let transport_slot = Arc::new(Mutex::new(Some(Arc::clone(&transport))));
         let tasks: Arc<Mutex<Vec<JoinHandle<()>>>> = Arc::new(Mutex::new(Vec::new()));
 
-        // Authenticate and advertise legacy hardware decoder capabilities immediately, directly on
-        // the transport so they are the first control messages ahead of any queued outbound
-        // command. Extended V2 capabilities are sent only after an accepted `AuthResult` carries
-        // the host capability marker, so older hosts never receive an unknown bincode variant.
+        // Authenticate immediately on the transport so it precedes every queued command. Both
+        // capability messages are withheld until AuthResult so rejection sends neither; accepted
+        // sessions preserve the required Authenticate -> legacy -> optional V2 order.
         let auth_msg = ControlMessage::Authenticate {
             device_id: local_device_id,
             password_proof_sha256: Self::hash_password_proof(&password, session_id),
             requested_mode: view_mode,
         };
         transport.send_control(&auth_msg).await?;
-        transport
-            .send_control(&ControlMessage::VideoFeedback(capabilities.into_feedback()))
-            .await?;
 
         let demuxer = Arc::new(Mutex::new(MultiTrackVideoDemuxer::new()));
 
@@ -1972,11 +2046,19 @@ impl ClientSession {
             }
         });
 
-        {
-            let mut handles = tasks.lock();
-            handles.push(outbound_task);
-            handles.push(inbound_task);
-            handles.push(timer_task);
+        // The inbound task can observe a terminal host failure before these handles are
+        // registered. Register first, then repeat the terminal check so an outbound task already
+        // waiting on `rx_cmd.recv()` cannot escape the earlier empty-drain teardown.
+        let failed_before_registration = register_session_tasks(
+            &tasks,
+            &running,
+            stats.read().state,
+            [outbound_task, inbound_task, timer_task],
+        );
+        if failed_before_registration {
+            running.store(false, Ordering::SeqCst);
+            idle_watch.lock().disarm();
+            let _ = transport_slot.lock().take();
         }
         let watchdog_running = Arc::clone(&running);
         let session = Arc::new(Self {
@@ -2023,9 +2105,9 @@ impl ClientSession {
     ///
     /// Accepted messages are handled as follows:
     /// - `AuthResult`: acceptance moves the session to `Connected`, records `host_gpu_name` (which
-    ///   may carry capability suffixes), publishes the optional topology, and queues
-    ///   `ClientCodecCapabilitiesV2` only when `host_gpu_name` contains
-    ///   [`HOST_CAPS_420_V2_MARKER`] and the client needs it. A rejection during the handshake
+    ///   may carry capability suffixes), publishes the optional topology, and queues legacy
+    ///   capabilities followed by `ClientCodecCapabilitiesV2` only when `host_gpu_name` contains
+    ///   the exact [`HOST_CAPS_420_V2_CAPABILITY`] token. A rejection during the handshake
     ///   moves it to `Failed` with `Authentication rejected: ...`; a rejection after the session
     ///   was authenticated is a host-side termination and moves it to `Failed` with
     ///   `Host terminated the session: ...` instead (for example, host capture or encoder
@@ -2099,12 +2181,14 @@ impl ClientSession {
                         st.state = SessionConnectionState::Connected;
                         st.host_gpu_name = host_gpu_name.clone();
                     }
-                    // Extended codec capabilities are gated on an explicit host capability marker:
-                    // hosts without it only negotiate the legacy capabilities sent after
-                    // `Authenticate` and can never receive an unknown bincode variant.
-                    if host_gpu_name.contains(HOST_CAPS_420_V2_MARKER)
-                        && let Some(feedback) = capabilities.into_extended_feedback()
-                    {
+                    // Legacy always precedes V2 on the FIFO command channel. A marked host waits
+                    // briefly after legacy for this optional V2 message; an unmarked host receives
+                    // legacy only, and rejected authentication sends neither variant.
+                    for feedback in capability_feedback_sequence_after_auth(
+                        accepted,
+                        &host_gpu_name,
+                        capabilities,
+                    ) {
                         let _ = tx_cmd.send(OutboundSessionCmd::Control(
                             ControlMessage::VideoFeedback(feedback),
                         ));
@@ -2844,7 +2928,7 @@ mod tests {
     }
 
     #[test]
-    fn client_codec_capabilities_gate_v2_on_missing_h264_420_decode() {
+    fn client_codec_capabilities_preserve_explicit_420_support_in_v2() {
         let base = ClientCodecCapabilitiesSpec {
             supports_hevc_444_hw: false,
             supports_av1_444_hw: false,
@@ -2862,6 +2946,17 @@ mod tests {
             }
         ));
         assert!(base.into_extended_feedback().is_none());
+        assert!(matches!(
+            base.into_v2_feedback(),
+            VideoFeedback::ClientCodecCapabilitiesV2 {
+                supports_420: Chroma420Caps {
+                    h264: true,
+                    hevc: false,
+                    av1: false,
+                },
+                ..
+            }
+        ));
 
         let h264_true = ClientCodecCapabilitiesSpec {
             supports_420: Some(Chroma420Caps {
@@ -2878,7 +2973,21 @@ mod tests {
                 ..
             }
         ));
-        assert!(h264_true.into_extended_feedback().is_none());
+        assert_eq!(
+            h264_true.into_extended_feedback(),
+            Some(VideoFeedback::ClientCodecCapabilitiesV2 {
+                supports_hevc_444_hw: false,
+                supports_av1_444_hw: false,
+                supports_dual_nv12_shader: false,
+                supports_hdr10: false,
+                max_refresh_hz: 120,
+                supports_420: Chroma420Caps {
+                    h264: true,
+                    hevc: true,
+                    av1: false,
+                },
+            })
+        );
 
         let hevc_only = ClientCodecCapabilitiesSpec {
             supports_hevc_444_hw: false,
@@ -3122,7 +3231,7 @@ mod tests {
     }
 
     #[test]
-    fn extended_codec_capabilities_follow_only_marked_accepted_auth_result() {
+    fn accepted_auth_sends_legacy_then_v2_only_for_exact_host_marker() {
         let capabilities = ClientCodecCapabilitiesSpec {
             supports_hevc_444_hw: false,
             supports_av1_444_hw: false,
@@ -3183,22 +3292,34 @@ mod tests {
             (stats.read().clone(), queued)
         };
 
-        // No marker: legacy capabilities only; the host never receives the V2 variant.
+        // No marker: exactly the legacy capability is sent, even without H.264 4:2:0 support.
         let (legacy_stats, queued) = send(true, "Test GPU", capabilities);
         assert_eq!(legacy_stats.state, SessionConnectionState::Connected);
-        assert!(queued.is_empty(), "unmarked host must not receive V2");
+        assert_eq!(queued.len(), 1);
+        assert!(matches!(
+            queued.first(),
+            Some(OutboundSessionCmd::Control(ControlMessage::VideoFeedback(
+                VideoFeedback::ClientCodecCapabilities { .. }
+            )))
+        ));
 
         // Rejected auth with the marker must not queue anything.
         let (rejected_stats, queued) = send(false, "Test GPU;caps=420v2", capabilities);
         assert_eq!(rejected_stats.state, SessionConnectionState::Failed);
         assert!(queued.is_empty(), "rejected auth must not queue V2");
 
-        // Marker present: queue exactly the V2 message with the client's values.
+        // Exact marker + no H.264 support: legacy first, then V2 with the explicit probe values.
         let (marked_stats, queued) = send(true, "Test GPU;caps=420v2", capabilities);
         assert_eq!(marked_stats.state, SessionConnectionState::Connected);
-        assert_eq!(queued.len(), 1);
+        assert_eq!(queued.len(), 2);
         assert!(matches!(
             queued.first(),
+            Some(OutboundSessionCmd::Control(ControlMessage::VideoFeedback(
+                VideoFeedback::ClientCodecCapabilities { .. }
+            )))
+        ));
+        assert!(matches!(
+            queued.get(1),
             Some(OutboundSessionCmd::Control(ControlMessage::VideoFeedback(
                 VideoFeedback::ClientCodecCapabilitiesV2 {
                     supports_420,
@@ -3208,7 +3329,28 @@ mod tests {
             ))) if !supports_420.h264 && supports_420.hevc
         ));
 
-        // A client that can decode H.264 4:2:0 never sends V2 even with the marker.
+        // Similar strings are not the capability token and must all select legacy only.
+        for host_gpu_name in [
+            "Test GPU;caps=420v20",
+            "Test GPU;caps=420v2-beta",
+            "Test GPU;420v2",
+            "Test GPU;notcaps=420v2",
+            "Test GPU;caps=420v20;caps=420v2-beta",
+        ] {
+            let (_, queued) = send(true, host_gpu_name, capabilities);
+            assert_eq!(queued.len(), 1, "{host_gpu_name}");
+            assert!(
+                matches!(
+                    queued.first(),
+                    Some(OutboundSessionCmd::Control(ControlMessage::VideoFeedback(
+                        VideoFeedback::ClientCodecCapabilities { .. }
+                    )))
+                ),
+                "{host_gpu_name}"
+            );
+        }
+
+        // Exact marker + H.264 support still appends V2 after legacy.
         let h264_capable = ClientCodecCapabilitiesSpec {
             supports_420: Some(Chroma420Caps {
                 h264: true,
@@ -3218,7 +3360,200 @@ mod tests {
             ..capabilities
         };
         let (_, queued) = send(true, "Test GPU;caps=420v2", h264_capable);
-        assert!(queued.is_empty());
+        assert_eq!(queued.len(), 2);
+        assert!(matches!(
+            queued.first(),
+            Some(OutboundSessionCmd::Control(ControlMessage::VideoFeedback(
+                VideoFeedback::ClientCodecCapabilities { .. }
+            )))
+        ));
+        assert!(matches!(
+            queued.get(1),
+            Some(OutboundSessionCmd::Control(ControlMessage::VideoFeedback(
+                VideoFeedback::ClientCodecCapabilitiesV2 {
+                    supports_420,
+                    ..
+                }
+            ))) if supports_420.h264 && supports_420.hevc
+        ));
+    }
+
+    #[tokio::test]
+    async fn terminal_failure_before_task_registration_aborts_every_handle() {
+        let tasks = Mutex::new(Vec::new());
+        let running = AtomicBool::new(false);
+        let (tx_cmd, mut rx_cmd) = mpsc::unbounded_channel::<OutboundSessionCmd>();
+        let outbound = tokio::spawn(async move {
+            let _ = rx_cmd.recv().await;
+            std::future::pending::<()>().await;
+        });
+        let inbound = tokio::spawn(std::future::pending::<()>());
+        let timer = tokio::spawn(std::future::pending::<()>());
+        let handles = [outbound, inbound, timer];
+        let abort_handles: Vec<_> = handles.iter().map(|handle| handle.abort_handle()).collect();
+
+        assert!(register_session_tasks(
+            &tasks,
+            &running,
+            SessionConnectionState::Failed,
+            handles,
+        ));
+        assert!(tasks.lock().is_empty());
+        for _ in 0..20 {
+            if abort_handles.iter().all(|handle| handle.is_finished()) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            abort_handles.iter().all(|handle| handle.is_finished()),
+            "all tasks registered after a terminal failure must be aborted"
+        );
+        assert!(tx_cmd.is_closed(), "the outbound receiver must be dropped");
+    }
+
+    #[tokio::test]
+    async fn relay_hot_standby_fast_host_failure_skips_punch_and_preserves_failure() {
+        let session_id = 0x5151_AAAA_2222_3333;
+        let client_identity = DeviceIdentity::generate();
+        let host_identity = DeviceIdentity::generate();
+        let client_socket = Arc::new(HybridSessionTransport::bind_dual_stack_any().unwrap());
+        let host_socket = Arc::new(HybridSessionTransport::bind_dual_stack_any().unwrap());
+        let client_addr: SocketAddr =
+            format!("127.0.0.1:{}", client_socket.local_addr().unwrap().port())
+                .parse()
+                .unwrap();
+        let host_addr: SocketAddr =
+            format!("127.0.0.1:{}", host_socket.local_addr().unwrap().port())
+                .parse()
+                .unwrap();
+        let client_cipher = Arc::new(
+            SessionCipher::from_ecdh(
+                &client_identity,
+                &host_identity.public_bytes(),
+                session_id,
+                true,
+            )
+            .unwrap(),
+        );
+        let host_cipher = Arc::new(
+            SessionCipher::from_ecdh(
+                &host_identity,
+                &client_identity.public_bytes(),
+                session_id,
+                false,
+            )
+            .unwrap(),
+        );
+        let client_transport = Arc::new(HybridSessionTransport::new(
+            client_socket,
+            session_id,
+            "client",
+            client_cipher,
+            11,
+        ));
+        let host_transport = Arc::new(HybridSessionTransport::new(
+            host_socket,
+            session_id,
+            "host",
+            host_cipher,
+            11,
+        ));
+        client_transport.set_direct_peer(host_addr, TransportTier::LanDirect);
+        host_transport.set_direct_peer(client_addr, TransportTier::LanDirect);
+        let relay_path = ActivePathState {
+            tier: TransportTier::RelayUdp,
+            remote_addr: host_addr,
+            is_relayed: true,
+            rtt_us: 0,
+        };
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let event_sink = Arc::clone(&events);
+        let callbacks = SessionCallbacks {
+            on_ui_event: Some(Arc::new(move |event| event_sink.lock().push(event))),
+            ..SessionCallbacks::default()
+        };
+        let rejecting_host = Arc::clone(&host_transport);
+        let host_task = tokio::spawn(async move {
+            let first = timeout(Duration::from_secs(2), rejecting_host.recv_event())
+                .await
+                .expect("Authenticate timeout")
+                .expect("Authenticate receive");
+            assert!(matches!(
+                first,
+                InboundMediaEvent::Control(ControlMessage::Authenticate { .. })
+            ));
+            rejecting_host
+                .send_control(&ControlMessage::AuthResult {
+                    accepted: false,
+                    reason: "host capture/encode failed: encoder initialization failed".into(),
+                    host_gpu_name: String::new(),
+                    topology: None,
+                })
+                .await
+                .expect("immediate host rejection");
+        });
+
+        let session = ClientSession::from_established_transport(
+            client_transport,
+            session_id,
+            "host".into(),
+            "client".into(),
+            NatType::OpenInternet,
+            relay_path,
+            String::new(),
+            SessionViewMode::FullDesktop {
+                active_display_ids: Vec::new(),
+            },
+            ClientCodecCapabilitiesSpec::default(),
+            Arc::new(SeamlessStateStore::new()),
+            callbacks,
+        )
+        .await
+        .expect("session setup returns before handshake completion");
+        host_task.await.expect("rejecting host task");
+        for _ in 0..100 {
+            if session.stats().state == SessionConnectionState::Failed {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(session.stats().state, SessionConnectionState::Failed);
+        assert!(session.transport().is_none());
+
+        // This is the cluster relay-hot-standby continuation that previously called expect().
+        ClientSession::start_background_hole_punch(
+            &session,
+            relay_path,
+            NatType::OpenInternet,
+            NatType::OpenInternet,
+            vec![EndpointCandidate {
+                tier: TransportTier::Ipv4HolePunch,
+                addr: host_addr,
+                priority: 1,
+            }],
+            11,
+            "client",
+        );
+
+        assert!(!session.running.load(Ordering::SeqCst));
+        assert!(session.tasks.lock().is_empty());
+        let snapshot = session.stats();
+        assert!(
+            snapshot
+                .last_failure_detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("host capture/encode failed"))
+        );
+        assert!(events.lock().iter().any(|event| matches!(
+            event,
+            UiEvent::ConnectionStateChanged {
+                state: SessionConnectionState::Failed,
+                ..
+            }
+        )));
+        session.disconnect();
     }
 
     #[test]
@@ -3251,19 +3586,19 @@ mod tests {
 
         // New marker before the legacy suffix, leaving the suffix at the end.
         let marker_before_suffix = format!(
-            "{gpu}{HOST_CAPS_420_V2_MARKER}{}",
+            "{gpu};{HOST_CAPS_420_V2_CAPABILITY}{}",
             prismadesk_proto::DISPLAY_RECONCILE_CAPABILITY_SUFFIX
         );
         assert!(host_supports_display_reconciliation(&marker_before_suffix));
 
         // New marker after the legacy suffix, so the suffix is no longer at the end.
-        let marker_after_suffix = format!("{old_format}{HOST_CAPS_420_V2_MARKER}");
+        let marker_after_suffix = format!("{old_format};{HOST_CAPS_420_V2_CAPABILITY}");
         assert!(host_supports_display_reconciliation(&marker_after_suffix));
 
         // Plain GPU names and the V2 marker alone do not advertise display reconciliation.
         assert!(!host_supports_display_reconciliation(gpu));
         assert!(!host_supports_display_reconciliation(&format!(
-            "{gpu}{HOST_CAPS_420_V2_MARKER}"
+            "{gpu};{HOST_CAPS_420_V2_CAPABILITY}"
         )));
 
         // Token-boundary check: embedded strings must not match.

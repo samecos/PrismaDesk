@@ -196,12 +196,14 @@ impl RecoveryState {
 pub fn classify_failure(detail: &str) -> FailureClass {
     let lower = detail.to_lowercase();
     let trimmed = lower.trim_start();
+    let generic_host_termination = trimmed.starts_with("host terminated the session")
+        || lower.contains("（host terminated the session");
     // Explicit host-fault markers take precedence over incidental words such as the DXGI error
     // `no DXGI output identity could be resolved`, which must never be classified as an auth or
-    // identity rejection. The Chinese marker covers already-rendered host-failure messages.
+    // identity rejection. A generic Host terminated prefix does not: identity and authentication
+    // text carried by that prefix must retain their real classes.
     if lower.contains("host capture/encode failed")
-        || trimmed.starts_with("host terminated the session")
-        || lower.contains("（host terminated the session")
+        || lower.contains("dxgi")
         || lower.contains("宿主采集或编码失败")
     {
         FailureClass::HostFailure
@@ -214,6 +216,8 @@ pub fn classify_failure(detail: &str) -> FailureClass {
         FailureClass::Identity
     } else if lower.contains("auth") || lower.contains("password") || lower.contains("密码") {
         FailureClass::Authentication
+    } else if generic_host_termination {
+        FailureClass::HostFailure
     } else if lower.contains("decode") || lower.contains("解码") {
         FailureClass::Decoder
     } else if lower.contains("capture") || lower.contains("采集") {
@@ -465,6 +469,26 @@ mod tests {
         let identity =
             classify_failure("连接失败：对方设备身份校验失败（对方可能刚重启或发现信息已过期）");
         assert_eq!(identity, FailureClass::Identity);
+    }
+
+    #[test]
+    fn generic_host_termination_preserves_identity_and_authentication_classes() {
+        for (detail, expected) in [
+            (
+                "Host terminated the session: host identity public key mismatch",
+                FailureClass::Identity,
+            ),
+            (
+                "Host terminated the session: invalid access password",
+                FailureClass::Authentication,
+            ),
+            (
+                "Host terminated the session: encoder stopped",
+                FailureClass::HostFailure,
+            ),
+        ] {
+            assert_eq!(classify_failure(detail), expected, "{detail}");
+        }
     }
 
     #[test]

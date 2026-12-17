@@ -1033,20 +1033,14 @@ impl DesktopApp {
                         carried_recovery,
                     )
                     .await;
-                    let event = match result {
-                        Ok(remote) => WorkerEvent::Connected {
-                            remote,
-                            label,
-                            route,
-                            key,
-                            pin_target,
-                        },
-                        Err(err) => WorkerEvent::Failed {
-                            error: err,
-                            request: retry_request,
-                            key,
-                        },
-                    };
+                    let event = Self::worker_event_from_connect_result(
+                        result,
+                        label,
+                        route,
+                        retry_request,
+                        key,
+                        pin_target,
+                    );
                     let _ = evt_tx.send(event);
                     ctx.request_repaint();
                 }
@@ -2027,6 +2021,56 @@ impl DesktopApp {
         }
     }
 
+    /// Converts a completed worker connection into exactly one result event.
+    fn worker_event_from_connect_result(
+        result: Result<ViewerSession, String>,
+        label: String,
+        route: String,
+        request: ConnectRequest,
+        key: RecoveryKey,
+        pin_target: Option<ManualPinTarget>,
+    ) -> WorkerEvent {
+        match result {
+            Ok(remote) => WorkerEvent::Connected {
+                remote,
+                label,
+                route,
+                key,
+                pin_target,
+            },
+            Err(error) => WorkerEvent::Failed {
+                error,
+                request,
+                key,
+            },
+        }
+    }
+
+    /// Clears UI state owned by one failed connection attempt.
+    fn clear_failed_attempt_state(
+        connecting: &mut Option<ConnectingAttempt>,
+        pending_pins: &mut PendingPinAttempts,
+        key: &RecoveryKey,
+    ) {
+        *connecting = None;
+        pending_pins.clear(key.attempt_id);
+    }
+
+    /// Returns whether a successful attempt replaces an old terminal session for the same target.
+    fn should_close_replaced_session(
+        session_target: &PeerTarget,
+        connected_target: &PeerTarget,
+        recovery_phase: ConnectionPhase,
+        session_state: SessionConnectionState,
+    ) -> bool {
+        session_target == connected_target
+            && (recovery_phase == ConnectionPhase::Disconnected
+                || matches!(
+                    session_state,
+                    SessionConnectionState::Disconnected | SessionConnectionState::Failed
+                ))
+    }
+
     /// Drains worker results, refreshes peers and keeps every active remote session & track current.
     ///
     /// Runs once per UI frame from `eframe::App::ui`. It also syncs the low-level chord grabber,
@@ -2048,6 +2092,26 @@ impl DesktopApp {
                     // target, while other targets keep their independent recovery states.
                     self.connection_recoveries
                         .retain(|entry_key, _| entry_key.target != key.target);
+                    // A fresh success also supersedes terminal viewers for the same target. Close
+                    // them before inserting the new viewer so their old retry cannot create a
+                    // duplicate; healthy same-target multi-sessions and other targets stay intact.
+                    let replaced_sessions: Vec<usize> = self
+                        .sessions
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(idx, viewer)| {
+                            Self::should_close_replaced_session(
+                                &viewer.recovery_key.target,
+                                &key.target,
+                                viewer.remote.recovery.phase(),
+                                viewer.remote.session.stats().state,
+                            )
+                            .then_some(idx)
+                        })
+                        .collect();
+                    for idx in replaced_sessions.into_iter().rev() {
+                        self.disconnect_session(idx);
+                    }
                     // TOFU: persist the first negotiated host key for this manual peer before
                     // the session is moved into the viewer list (failure only shows a notice).
                     self.pin_manual_peer_if_first_connect(&key, pin_target.as_ref(), &remote);
@@ -2124,10 +2188,13 @@ impl DesktopApp {
                     request,
                     key,
                 } => {
-                    self.connecting = None;
                     // A failed attempt invalidates only its own first-use pin binding; another
                     // target's pending attempt token is untouched.
-                    self.pending_pin_attempts.clear(key.attempt_id);
+                    Self::clear_failed_attempt_state(
+                        &mut self.connecting,
+                        &mut self.pending_pin_attempts,
+                        &key,
+                    );
                     let now = Instant::now();
                     let route = request.route.describe();
                     let mut recovery = self
@@ -7108,6 +7175,102 @@ mod tests {
             None
         );
         assert_ne!(key_a.target, key_b.target);
+    }
+
+    #[test]
+    fn fast_failure_produces_worker_failed_and_clears_only_its_attempt_state() {
+        let route_a = test_cluster_route("host-a", "sig.example:21116");
+        let route_b = test_cluster_route("host-b", "sig.example:21116");
+        let key_a = RecoveryKey::new(&route_a, 1);
+        let key_b = RecoveryKey::new(&route_b, 2);
+        let request = ConnectRequest {
+            route: route_a,
+            password: String::new(),
+            label: "host-a".into(),
+            pinned_host_pubkey: None,
+        };
+        let result: Result<ViewerSession, String> =
+            Err("连接失败：宿主采集或编码失败（encoder initialization failed）".into());
+        let event = DesktopApp::worker_event_from_connect_result(
+            result,
+            "host-a".into(),
+            "cluster route".into(),
+            request,
+            key_a.clone(),
+            None,
+        );
+
+        let mut connecting = Some(ConnectingAttempt {
+            label: "host-a".into(),
+        });
+        let mut pending = PendingPinAttempts::default();
+        pending.register(
+            key_a.attempt_id,
+            test_manual_pin("host-a", "", "sig.example:21116"),
+        );
+        pending.register(
+            key_b.attempt_id,
+            test_manual_pin("host-b", "", "sig.example:21116"),
+        );
+        match event {
+            WorkerEvent::Failed {
+                error,
+                request,
+                key,
+            } => {
+                assert!(error.contains("encoder initialization failed"));
+                assert_eq!(request.label, "host-a");
+                assert_eq!(key, key_a);
+                DesktopApp::clear_failed_attempt_state(&mut connecting, &mut pending, &key);
+            }
+            WorkerEvent::Connected { .. } => panic!("fast failure must not emit Connected"),
+        }
+        assert!(connecting.is_none());
+        assert!(!pending.targets.contains_key(&key_a.attempt_id));
+        assert!(pending.targets.contains_key(&key_b.attempt_id));
+    }
+
+    #[test]
+    fn successful_attempt_replaces_only_same_target_terminal_sessions() {
+        let route_a = test_cluster_route("host-a", "sig.example:21116");
+        let route_b = test_cluster_route("host-b", "sig.example:21116");
+        let old_a = RecoveryKey::new(&route_a, 1);
+        let new_a = RecoveryKey::new(&route_a, 2);
+        let old_b = RecoveryKey::new(&route_b, 3);
+
+        for (phase, state) in [
+            (
+                ConnectionPhase::Disconnected,
+                SessionConnectionState::Connected,
+            ),
+            (
+                ConnectionPhase::Displaying,
+                SessionConnectionState::Disconnected,
+            ),
+            (
+                ConnectionPhase::AwaitingFirstFrame,
+                SessionConnectionState::Failed,
+            ),
+        ] {
+            assert!(DesktopApp::should_close_replaced_session(
+                &old_a.target,
+                &new_a.target,
+                phase,
+                state,
+            ));
+        }
+        assert!(!DesktopApp::should_close_replaced_session(
+            &old_a.target,
+            &new_a.target,
+            ConnectionPhase::Displaying,
+            SessionConnectionState::Connected,
+        ));
+        assert!(!DesktopApp::should_close_replaced_session(
+            &old_b.target,
+            &new_a.target,
+            ConnectionPhase::Disconnected,
+            SessionConnectionState::Failed,
+        ));
     }
 
     #[test]
