@@ -48,6 +48,7 @@ cargo fmt -p prismadesk-desktop -- --check
 | 报文、加密、纠错和传输                           | `cargo test --locked -p prismadesk-proto -p prismadesk-net --lib`                                       |
 | 桌面配置、命令行角色和宿主监听                   | `cargo test --locked -p prismadesk-desktop --bin prismadesk-desktop -- config::tests:: controller_only` |
 | 信令注册、密钥和设备身份                         | `cargo test --locked -p prismadesk-serverd --test signaling_flow`                                       |
+| 文档参数、端口与协议常量一致性                   | `cargo test --locked -p prismadesk-serverd --test docs_consistency`                                     |
 | 中继转发、STUN 与唤醒                            | `cargo test --locked -p prismadesk-serverd --test relay_forward --test stun_probe --test wake_flow`     |
 | 会话方向、剪贴板、FFI 和中继切换                 | `cargo test --locked -p prismadesk-client-core --test asymmetric_and_relay_roads`                       |
 | 唤醒节点与 Webhook                               | `cargo test --locked -p prismadesk-wake-buddy`                                                          |
@@ -66,10 +67,11 @@ cargo test --locked -p prismadesk-serverd --test signaling_flow -- cluster_key_i
 
 ```bash
 PRISMA_PUBLIC_IP=203.0.113.10 PRISMA_CLUSTER_KEY="..." cargo run --locked --release -p prismadesk-serverd
+PRISMA_CLUSTER_KEY="..." cargo run --locked --release -p prismadesk-serverd -- release-pin --device-id 节点号 --server 127.0.0.1:21116
 cargo run --locked --release -p prismadesk-wake-buddy -- daemon --server 主机:21116 --device-id 节点号
 ```
 
-`wake-buddy` 另有 `wol`、`webhook`、`selftest` 子命令。部署前核对 [Compose 配置](../deploy/docker-compose.yml) 和 [部署说明](../deploy/README.md)，容器相关的坑见下面「已知陷阱」。
+`serverd` 的 `release-pin` 子命令只从环境读取 `PRISMA_CLUSTER_KEY`，用于身份轮换前释放已注册设备在运行中 serverd 上的 pin（先核实设备归属并停旧实例，再立即重启目标设备）。`wake-buddy` 的常驻参数是 `--server` 与 `--device-id`（不存在 `--signaling` / `--buddy-id`），另有 `wol`、`webhook`、`selftest` 子命令；`--rotate-identity` 只轮换本地身份并打印 `release-pin` 步骤，不发起注册。部署前核对 [Compose 配置](../deploy/docker-compose.yml) 和 [部署说明](../deploy/README.md)，容器相关的坑见下面「已知陷阱」。
 
 ## 代码地图
 
@@ -125,8 +127,8 @@ cargo run --locked --release -p prismadesk-wake-buddy -- daemon --server 主机:
 ## 已知陷阱
 
 - **`cargo test --workspace` 不是安全默认值。** 它会运行真机测试，见「测试」一节的警告。
-- **安装脚本会改系统设置。** `scripts/install-windows-host.ps1` 的 `-EnableWol` 默认为 `$true`，会修改网卡唤醒、快速启动和防火墙；`-RegisterService` 传入的 `--signaling` 与独立宿主实际接受的 `--server` 不符。区分脚本注册的 `PrismaDeskHost` 与桌面端 `--install-service` 管理的 `PrismaDeskService`，不要把安装服务、电源操作或真实设备唤醒当常规检查。
-- **部署镜像的 Rust 版本与端口要对齐。** `deploy/Dockerfile` 默认 `RUST_VERSION=1.95`（Compose 也显式传 1.95），请勿改回低于锁文件要求的版本。`deploy/serverd.example.env` 与 `deploy/wake-buddy.example.env` 是模板，复制为 `deploy/serverd.env` 后填写真实密钥。容器内外 TCP 回退统一监听/映射 `8443`（`8443:8443`），`serverd` 按监听端口在票据中通告 TCP 中继；若要改回 443 需同时对齐 Compose 端口映射与客户端 `tls443_endpoint`。
-- **README 里有几处和代码不一致。** `wake-buddy` 的实际参数是 `--server` 和 `--device-id`，不是 `--signaling` 和 `--buddy-id`；README 的 `cargo test --workspace` 会触发真机测试。以 `wake-buddy/src/main.rs` 和本文件为准。
+- **安装脚本会改系统设置。** `scripts/install-windows-host.ps1` 需管理员运行；`-EnableWol` 默认为 `$true`，会修改有线网卡 WoL、注册表 `HiberbootEnabled=0`（关闭快速启动）并重建入站防火墙规则 `PrismaDesk Host UDP/P2P`（UDP `21120-21130`）；`-RegisterService` 默认为 `$false`，开启后会构建 `prismadesk-host.exe`、写 ACL 保护的 `%ProgramData%\PrismaDesk\host.json`、清理旧 SCM 服务残留，并注册/启动开机计划任务 `PrismaDeskHost`（SYSTEM、Session 0，使用 `--config-json`、`--server`、`--stun-primary`、`--stun-secondary`、`--device-id`、`--device-name`、`--quality`、`--service-mode`，**不是 SCM 服务**、也没有 `--signaling`）。区分脚本注册的计划任务 `PrismaDeskHost`（独立无界面宿主）与桌面端 `--install-service` 注册的 Windows 服务 `PrismaDeskService`（SCM 服务 + 活动控制台 `--console-host` 监督器）；不要把安装服务、电源操作或真实设备唤醒当常规检查。
+- **部署镜像的 Rust 版本与端口要对齐。** `deploy/Dockerfile` 默认 `RUST_VERSION=1.95`（Compose 也显式传 1.95），请勿改回低于锁文件要求的版本。`deploy/serverd.example.env` 与 `deploy/wake-buddy.example.env` 是模板，复制为 `deploy/serverd.env` 后填写真实密钥。容器内外 TCP 回退统一监听/映射 `8443`（`8443:8443`），`serverd` 按监听端口在票据中通告 TCP 中继；裸机默认不启用 TCP 回退，需显式传 `--relay-tcp-bind`，若要改回 443 需同时对齐 Compose 端口映射与客户端 `tls443_endpoint`。TCP 回退是明文 TCP 长度前缀帧承载端到端加密载荷，**不是 TLS**（代码名 `RelayTls443` / `DEFAULT_RELAY_TLS_PORT` 只是历史命名）。
+- **文档参数以 CLI 源码为准并由测试把关。** `wake-buddy daemon` 的参数是 `--server` 和 `--device-id`（不是 `--signaling` / `--buddy-id`），`serverd` 另有 `release-pin` 子命令；README 的快速开始只列离线/回环验证，`cargo test --workspace` 与 live 测试单独标为真机步骤。改 CLI、协议常量、Compose 端口或安装脚本参数时同步更新 `README.md`、`docs/ARCHITECTURE.md` 与本文件，并运行 `cargo test --locked -p prismadesk-serverd --test docs_consistency` 与 `cargo test --locked -p prismadesk-wake-buddy`（文档参数检查在 CI 中执行）。
 - **虚拟副屏依赖 IDD 驱动。** `drivers/prismadesk-idd` 是独立的驱动源码，不在 Cargo 工作区里；未安装 PrismaDesk IDD 驱动时宿主端会拒绝创建无法采集的“假显示器”，拓扑只包含真正能串流的屏幕。新版控制管道为双工 JSON，必须收到匹配 `request_id` 且 `ok=true` 的结果才能确认 IddCx arrival；驱动声明的每适配器资源预算为 64（不是性能保证或 Windows 硬上限），超出及 GPU/采集失败都要逐屏降级或失败，不能再写死 4×4K。
 - **Flutter 界面不等于桌面端。** 仓库没有跟踪 Flutter 平台 Runner，`client-flutter` 需要自备平台工程；显示 `Engine Preview Mode` 时是模拟数据，不要据此判断流媒体链路。

@@ -12,7 +12,7 @@
 | **采集与编码延迟** | 显存拷回 CPU 转格式再编码，单帧延迟 >15ms | **DXGI / WGC 显存纹理 -> D3D11 HLSL Compute Shader -> NVENC 直通注册**，全程 0 CPU 内存回拷（`<1ms`） |
 | **鼠标跟手度** | 光标烧录在视频流中，受网络与编解码延迟拖累 | **硬件光标快车道 (`CursorFastPath`)**：位图 CRC32 哈希缓存 + 高频独立坐标包，控制端本地 0ms 原生光标渲染 |
 | **多屏与高刷** | 多屏拼成单张大图，受限于编码器分辨率且刷新率锁定最低屏 | **Per-Display 独立编码流** + **IDD 虚拟显示器动态热插拔**（按 iPad Pro 120Hz / Mac Retina 动态创建虚拟副屏） |
-| **无 Tailscale 穿透** | 依赖第三方虚拟组网或收费慢速公网中继 | **单二进制自建 `serverd`**（信令 + 双端口 STUN 步长分析 + 五级打洞竞速 + UDP/TLS-443 中继热备秒切） |
+| **无 Tailscale 穿透** | 依赖第三方虚拟组网或收费慢速公网中继 | **单二进制自建 `serverd`**（信令 + 双端口 STUN 步长分析 + 五级打洞竞速 + UDP / TCP 回退中继热备秒切；TCP 回退为明文 TCP 帧，不是 TLS） |
 | **无痕远端 APP** | 强改 Windows 系统 `termsrv.dll` 或抓单窗口漏掉右键菜单 | **IDD 虚拟隔离沙盒屏 + WGC 窗口显存捕获 + `SetWinEventHook` 弹窗/右键菜单树同步 + 单进程音频隔离** |
 | **远程一键开关机** | 关机后网卡与主机断联，无法远程冷启动 | **三合一唤醒编排**：局域网轻量 `wake-buddy` 节点代发 WoL + 公网直发 WoL + 智能插座/HomeAssistant Webhook |
 
@@ -43,7 +43,7 @@
 - `0x01 StunProbe`：双端口 STUN 映射探测与 P2P 打洞心跳。
 - `0x02 Handshake`：X25519 密钥协商。
 - `0x03 Control`：可靠加密控制信令（输入批处理、窗口树同步、虚拟屏管理、NACK/参考帧反馈）。
-- `0x04 VideoShard`：22 字节 `VideoShardHeader` + **GF(2^8) 系统性 Cauchy Reed-Solomon 前向纠错 (FEC)** 分片。
+- `0x04 VideoShard`：34 字节 `VideoShardHeader` + **GF(2^8) 系统性 Cauchy Reed-Solomon 前向纠错 (FEC)** 分片。
 - `0x05 AudioFrame`：48kHz Opus 低延迟音频或局域网无损 PCM。
 - `0x06 CursorFastPath`：0ms 硬件光标坐标与形状更新。
 - `0x07 RelayEnvelope`：自建中继会话令牌绑定头。
@@ -53,7 +53,7 @@
 2. **`Tier 1` IPv6 公网直连 (`Ipv6Direct`)**：优先探测双端全局单播 IPv6，直接绕过运营商 IPv4 CGNAT。
 3. **`Tier 2` UPnP / NAT-PMP 映射 (`UpnpMapped`)**。
 4. **`Tier 3` 增强型 IPv4 STUN 打洞 (`Ipv4HolePunch`)**：`serverd` 双端口 STUN (`21117`/`21118`) 自动测量对称型 NAT 的端口递增步长 `port_stride`；当手机 5G（对称 NAT）连接家庭宽带（锥形 NAT）时，自动按预测步长窗口展开并发探测（`expand_hole_punch_targets`）。
-5. **`Tier 4` 自建中继热备与无缝升级 (`RelayUdp` / `RelayTls443`)**：建连同时可预绑定自建 Relay 令牌，800ms 内保证秒出画面；后台一旦任意 P2P 探测收到 `PeerPunchPong`，`HybridSessionTransport` **原子切换至 P2P 直连路径，全程不断流、不黑屏**。所有媒体载荷均经 **X25519 + HKDF-SHA256 + ChaCha20-Poly1305** 端到端加密（`WireHeader` 作为 AAD 绑定，带 64 包滑动防重放窗口），中继服务器无法解密任何内容。
+5. **`Tier 4` 自建中继热备与无缝升级 (`RelayUdp` / `RelayTls443`)**：建连同时可预绑定自建 Relay 令牌，800ms 内保证秒出画面；后台一旦任意 P2P 探测收到 `PeerPunchPong`，`HybridSessionTransport` **原子切换至 P2P 直连路径，全程不断流、不黑屏**。所有媒体载荷均经 **X25519 + HKDF-SHA256 + ChaCha20-Poly1305** 端到端加密（`WireHeader` 作为 AAD 绑定，带 65536 包滑动防重放窗口），中继服务器无法解密任何内容。`RelayTls443` 仅是代码中的历史层级名：实际封装为带 `u16` 长度前缀的明文 TCP 帧（默认部署映射 `8443/tcp`，裸机可配置 443），**不是 TLS**；`DEFAULT_RELAY_TLS_PORT` 常量同理。
 
 ---
 
