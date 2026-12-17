@@ -2,9 +2,10 @@
 
 /// Maps each capturer generation onto the monotonic session timeline.
 ///
-/// The first non-zero capturer timestamp is anchored at the current session PTS; later packets
-/// keep their original relative spacing. The last emitted PTS survives restarts so a new
-/// capturer cannot make the outgoing audio timeline move backwards.
+/// The first non-zero capturer timestamp is anchored at the current session PTS, or immediately
+/// after the previous generation's last PTS when that is later. Later packets keep their original
+/// relative spacing. The last emitted PTS survives restarts so a new capturer cannot make the
+/// outgoing audio timeline move backwards.
 #[derive(Default)]
 pub(super) struct AudioPtsRebaser {
     capture_origin_pts_us: Option<u64>,
@@ -29,7 +30,8 @@ impl AudioPtsRebaser {
                     // A rebuilt capturer may start again from a small non-zero value. Also
                     // recover from an unexpected rewind within one generation.
                     self.capture_origin_pts_us = Some(capture_pts_us);
-                    self.session_origin_pts_us = session_pts_us;
+                    let next_pts_us = self.last_pts_us.map_or(0, |last| last.saturating_add(1));
+                    self.session_origin_pts_us = session_pts_us.max(next_pts_us);
                     capture_pts_us
                 }
             };
@@ -100,6 +102,24 @@ mod tests {
             "E04 virtual clock: generations=6, final_pts_us={last_pts_us}, abs_av_p95_us={p95}"
         );
         assert!(p95 <= 30_000, "absolute A/V skew p95 was {p95} us");
+    }
+
+    #[test]
+    fn audio_pts_rebaser_preserves_spacing_when_previous_generation_is_ahead() {
+        let mut rebaser = AudioPtsRebaser::default();
+        assert_eq!(rebaser.stamp(1, 60_000_000), 60_000_000);
+        assert_eq!(rebaser.stamp(20_001, 60_020_000), 60_020_000);
+
+        rebaser.restart();
+        let first = rebaser.stamp(1, 60_001_000);
+        let second = rebaser.stamp(5_001, 60_001_100);
+        let third = rebaser.stamp(10_001, 60_001_200);
+
+        assert_eq!(first, 60_020_001);
+        assert_eq!(second, 60_025_001);
+        assert_eq!(third, 60_030_001);
+        assert_eq!(second - first, 5_000);
+        assert_eq!(third - second, 5_000);
     }
 
     #[test]
