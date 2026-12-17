@@ -2,6 +2,7 @@
 //! the layout menu, number hotkeys, display-mapping reports, hotplug handling and satellite
 //! windows.
 
+use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 use prismadesk_proto::{
@@ -18,6 +19,52 @@ pub enum DisplaySelection {
     Wall,
     /// Show only the remote display with this host display id.
     Single(u32),
+}
+
+/// Actual display set currently subscribed on the host session.
+///
+/// Tracks the real subscription separately from the remote topology and local monitors so a
+/// selection only resubscribes when the existing subscription does not already cover what the
+/// selection needs.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum DisplaySubscription {
+    /// No explicit subset has been sent; the host streams every allowed display.
+    #[default]
+    All,
+    /// Explicit non-empty set of display ids last accepted by the host.
+    Explicit(BTreeSet<u32>),
+}
+
+impl DisplaySubscription {
+    /// Builds a subscription state from an active display id list; an empty list means all.
+    pub fn from_active_ids(ids: impl IntoIterator<Item = u32>) -> Self {
+        let ids: BTreeSet<u32> = ids.into_iter().collect();
+        if ids.is_empty() {
+            Self::All
+        } else {
+            Self::Explicit(ids)
+        }
+    }
+
+    /// Returns whether the desired display set already matches this subscription.
+    ///
+    /// The implicit [`Self::All`] state only matches the full preferred display set, so
+    /// narrowing to a single display still emits a resubscribe while wall/single-focus
+    /// selections that already stream the full set do not.
+    pub fn matches(&self, desired: &[u32], all_preferred_ids: &[u32]) -> bool {
+        match self {
+            Self::All => {
+                desired.len() == all_preferred_ids.len()
+                    && desired
+                        .iter()
+                        .all(|display_id| all_preferred_ids.contains(display_id))
+            }
+            Self::Explicit(ids) => {
+                let desired: BTreeSet<u32> = desired.iter().copied().collect();
+                *ids == desired
+            }
+        }
+    }
 }
 
 /// Result of starting a selection switch.
@@ -239,22 +286,34 @@ pub fn wait_displays_for(selection: DisplaySelection, ordered_preferred_ids: &[u
     }
 }
 
-/// Returns the `active_display_ids` payload to send for `selection`, or `None` when the existing
-/// subscription already covers it.
+/// Returns the `active_display_ids` payload to send for `selection`, or `None` when the actual
+/// `subscription` already matches the desired display set.
 ///
-/// Wall always resubscribes the ordered preferred set so returning from a single display restores
-/// every screen. Single display only changes the subscription when simultaneous wall mode is off.
+/// In simultaneous wall mode a single-screen selection is only a focus change, so it still needs
+/// the full ordered preferred set; if a newly hotplugged display is missing from the actual
+/// subscription, that missing display is added by resubscribing the desired set. In single mode
+/// only the selected display is requested, narrowing a wall subscription when needed. An empty
+/// desired set or an identical existing subscription emits no `SwitchViewMode`.
 pub fn switch_subscription(
     selection: DisplaySelection,
     all_at_once: bool,
     ordered_preferred_ids: &[u32],
+    subscription: &DisplaySubscription,
 ) -> Option<Vec<u32>> {
-    match selection {
-        DisplaySelection::Wall => {
-            (!ordered_preferred_ids.is_empty()).then(|| ordered_preferred_ids.to_vec())
+    let desired: Vec<u32> = match selection {
+        DisplaySelection::Wall => ordered_preferred_ids.to_vec(),
+        DisplaySelection::Single(display_id) => {
+            if all_at_once {
+                ordered_preferred_ids.to_vec()
+            } else {
+                vec![display_id]
+            }
         }
-        DisplaySelection::Single(display_id) => (!all_at_once).then(|| vec![display_id]),
+    };
+    if desired.is_empty() || subscription.matches(&desired, ordered_preferred_ids) {
+        return None;
     }
+    Some(desired)
 }
 
 /// Returns `true` when every awaited display id has an arrived first frame.
@@ -454,26 +513,122 @@ mod tests {
         let ids = ordered_preferred_ids(&topo, &[10, 20, 30]);
         assert_eq!(ids, vec![30, 10, 20]);
 
-        // Slot 2 -> second spatially ordered display (id 10), with a host switch request.
+        // Slot 2 -> second spatially ordered display (id 10).
         let hotkey_slot2 = selection_for_slot(&ids, 2).unwrap();
         let menu_slot2 = DisplaySelection::Single(ids[1]);
         assert_eq!(hotkey_slot2, menu_slot2);
+        let wall_subscription = DisplaySubscription::All;
+        let single_subscription = DisplaySubscription::from_active_ids([10]);
         assert_eq!(
-            switch_subscription(hotkey_slot2, false, &ids),
+            switch_subscription(hotkey_slot2, false, &ids, &wall_subscription),
+            Some(vec![10]),
+            "single mode narrows a full-wall subscription down to the selected display"
+        );
+        assert_eq!(
+            switch_subscription(hotkey_slot2, false, &ids, &single_subscription),
+            None
+        );
+        assert_eq!(
+            switch_subscription(
+                hotkey_slot2,
+                false,
+                &ids,
+                &DisplaySubscription::from_active_ids([20])
+            ),
             Some(vec![10])
         );
-        assert_eq!(switch_subscription(hotkey_slot2, true, &ids), None);
+        // Simultaneous wall mode single selection focuses one tile but still needs all preferred
+        // ids, resubscribing when the actual subscription is missing a hotplugged display.
+        assert_eq!(
+            switch_subscription(hotkey_slot2, true, &ids, &wall_subscription),
+            None
+        );
+        assert_eq!(
+            switch_subscription(
+                hotkey_slot2,
+                true,
+                &ids,
+                &DisplaySubscription::from_active_ids([30, 10])
+            ),
+            Some(vec![30, 10, 20])
+        );
 
         // Slot 0 -> wall restores every preferred display in the same order.
         let wall = selection_for_slot(&ids, 0).unwrap();
         assert_eq!(wall, DisplaySelection::Wall);
         assert_eq!(
-            switch_subscription(wall, false, &ids),
+            switch_subscription(wall, false, &ids, &single_subscription),
             Some(vec![30, 10, 20])
         );
         assert_eq!(
-            switch_subscription(wall, true, &ids),
+            switch_subscription(wall, true, &ids, &single_subscription),
             Some(vec![30, 10, 20])
+        );
+        assert_eq!(
+            switch_subscription(wall, true, &ids, &wall_subscription),
+            None
+        );
+        assert_eq!(
+            switch_subscription(wall, false, &[], &single_subscription),
+            None,
+            "an empty preferred display set never emits a subscription"
+        );
+    }
+
+    #[test]
+    fn subscription_diff_resubscribes_when_actual_set_differs_from_desired_set() {
+        let preferred = [10, 20, 30];
+        let actual = DisplaySubscription::from_active_ids([10, 20]);
+        assert!(actual.matches(&[20, 10], &preferred));
+        assert!(!actual.matches(&[10, 20, 30], &preferred));
+        assert!(!actual.matches(&[20], &preferred));
+        assert!(DisplaySubscription::All.matches(&[10, 20, 30], &preferred));
+        assert!(
+            !DisplaySubscription::All.matches(&[10], &preferred),
+            "narrowing from the implicit full subscription to one display is a real diff"
+        );
+        assert_eq!(DisplaySubscription::from_active_ids([]), DisplaySubscription::All);
+
+        // Hotplug added display 30 while the host still streams only [10, 20].
+        assert_eq!(
+            switch_subscription(DisplaySelection::Wall, true, &preferred, &actual),
+            Some(vec![10, 20, 30])
+        );
+        // Simultaneous wall mode single focus must also resubscribe when 30 is missing.
+        assert_eq!(
+            switch_subscription(DisplaySelection::Single(10), true, &preferred, &actual),
+            Some(vec![10, 20, 30])
+        );
+        // Single mode narrows a wider real subscription down to the selected display.
+        assert_eq!(
+            switch_subscription(DisplaySelection::Single(20), false, &preferred, &actual),
+            Some(vec![20])
+        );
+        // A single selection that already matches the real subscription emits nothing.
+        let single = DisplaySubscription::from_active_ids([20]);
+        assert_eq!(
+            switch_subscription(DisplaySelection::Single(20), false, &preferred, &single),
+            None
+        );
+        assert_eq!(
+            switch_subscription(DisplaySelection::Single(30), false, &preferred, &actual),
+            Some(vec![30])
+        );
+        // Wall mode skips a resubscribe when the host already streams the identical full set,
+        // including single-focus mode on a one-display host.
+        let full = DisplaySubscription::from_active_ids(preferred);
+        assert_eq!(
+            switch_subscription(DisplaySelection::Wall, false, &preferred, &full),
+            None
+        );
+        assert_eq!(
+            switch_subscription(
+                DisplaySelection::Single(10),
+                false,
+                &[10],
+                &DisplaySubscription::All
+            ),
+            None
         );
     }
 
@@ -700,7 +855,12 @@ mod tests {
         // Both the layout menu and hotkey 2 resolve to the secondary display in spatial order.
         let slot2 = selection_for_slot(&ids, 2).unwrap();
         assert_eq!(slot2, DisplaySelection::Single(20));
-        let slot2_sub = switch_subscription(slot2, false, &ids);
+        let slot2_sub = switch_subscription(
+            slot2,
+            false,
+            &ids,
+            &DisplaySubscription::from_active_ids([10]),
+        );
         assert_eq!(slot2_sub, Some(vec![20]));
         assert_eq!(
             state.start(
@@ -729,7 +889,12 @@ mod tests {
         // and input waits until all wall tracks have produced a frame.
         let wall = selection_for_slot(&ids, 0).unwrap();
         assert_eq!(wall, DisplaySelection::Wall);
-        let wall_sub = switch_subscription(wall, false, &ids);
+        let wall_sub = switch_subscription(
+            wall,
+            false,
+            &ids,
+            &DisplaySubscription::from_active_ids([20]),
+        );
         assert_eq!(wall_sub, Some(ids.clone()));
         assert_eq!(
             state.start(
