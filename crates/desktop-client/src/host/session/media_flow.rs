@@ -34,6 +34,7 @@ pub struct QueueStats {
 #[derive(Debug)]
 struct Entry<T> {
     id: u64,
+    track_id: u16,
     value: T,
     bytes: usize,
     enqueued_at: Instant,
@@ -43,10 +44,13 @@ struct Entry<T> {
 #[derive(Debug)]
 pub struct BoundedVideoQueue<T> {
     limits: QueueLimits,
+    /// Global arrival order provides cross-track fairness; one entry is one complete logical
+    /// frame, including every Dual-NV12 substream produced for that frame.
     entries: VecDeque<Entry<T>>,
     bytes: usize,
     next_id: u64,
-    needs_keyframe: bool,
+    /// Dependency state is independent for every track even though capacity is shared.
+    needs_keyframe: BTreeMap<u16, bool>,
     stats: QueueStats,
 }
 
@@ -60,37 +64,46 @@ impl<T> BoundedVideoQueue<T> {
             entries: VecDeque::new(),
             bytes: 0,
             next_id: 1,
-            needs_keyframe: false,
+            needs_keyframe: BTreeMap::new(),
             stats: QueueStats::default(),
         }
     }
 
-    pub fn push(&mut self, value: T, bytes: usize, is_keyframe: bool, now: Instant) -> bool {
+    pub fn push(
+        &mut self,
+        track_id: u16,
+        value: T,
+        bytes: usize,
+        is_keyframe: bool,
+        now: Instant,
+    ) -> bool {
         self.expire(now);
         if bytes > self.limits.max_bytes {
-            self.reject(bytes);
+            self.reject(track_id, bytes);
             return false;
         }
         if is_keyframe {
-            // Jump directly to an independently decodable frame instead of sending a stale
-            // dependency chain. Intra-refresh waves are deliberately not treated as keyframes.
-            self.clear_for_keyframe();
-            self.needs_keyframe = false;
-        } else {
-            // Rejecting one predicted frame invalidates later predicted frames until a keyframe.
-            if self.needs_keyframe
-                || self.entries.len() >= self.limits.max_frames
-                || self.bytes.saturating_add(bytes) > self.limits.max_bytes
-            {
-                self.reject(bytes);
-                return false;
-            }
+            // A recovery point revokes only this track's older dependency chain. Other tracks'
+            // keyframes and predicted frames remain in their original global FIFO positions.
+            self.clear_track_for_keyframe(track_id);
         }
+        // Rejecting any frame invalidates only later predicted frames on the same track. A new
+        // keyframe may still have to wait for capacity owned by other tracks; it must never evict
+        // them to make room for itself.
+        if (!is_keyframe && self.needs_keyframe(track_id))
+            || self.entries.len() >= self.limits.max_frames
+            || self.bytes.saturating_add(bytes) > self.limits.max_bytes
+        {
+            self.reject(track_id, bytes);
+            return false;
+        }
+        self.needs_keyframe.insert(track_id, false);
         let id = self.next_id;
         self.next_id = self.next_id.saturating_add(1);
         self.bytes = self.bytes.saturating_add(bytes);
         self.entries.push_back(Entry {
             id,
+            track_id,
             value,
             bytes,
             enqueued_at: now,
@@ -120,8 +133,8 @@ impl<T> BoundedVideoQueue<T> {
         self.entries.is_empty()
     }
 
-    pub fn needs_keyframe(&self) -> bool {
-        self.needs_keyframe
+    pub fn needs_keyframe(&self, track_id: u16) -> bool {
+        self.needs_keyframe.get(&track_id).copied().unwrap_or(false)
     }
 
     pub fn stats(&self) -> QueueStats {
@@ -142,56 +155,94 @@ impl<T> BoundedVideoQueue<T> {
     }
 
     fn expire(&mut self, now: Instant) {
-        let expired = self
+        if !self
             .entries
             .iter()
-            .take_while(|entry| {
-                now.saturating_duration_since(entry.enqueued_at) > self.limits.max_age
-            })
-            .count();
-        if expired == 0 {
+            .any(|entry| now.saturating_duration_since(entry.enqueued_at) > self.limits.max_age)
+        {
             return;
         }
-        // A later keyframe is the only safe decoding restart. Everything before it is stale;
-        // without one, the whole dependent suffix must be discarded.
-        let keep = self
-            .entries
-            .iter()
-            .enumerate()
-            .skip(expired)
-            .find_map(|(index, entry)| entry.is_keyframe.then_some(index));
-        let remove = keep.unwrap_or(self.entries.len());
-        let no_restart = keep.is_none();
-        self.drain_prefix(remove, expired);
-        if no_restart {
-            self.needs_keyframe = true;
+        // Expiry is also track-local. Once a frame ages out, drop only that track's dependent
+        // suffix until an unexpired keyframe supplies a new decoding restart point.
+        let mut discard_until_keyframe = BTreeMap::<u16, bool>::new();
+        let entries = std::mem::take(&mut self.entries);
+        for entry in entries {
+            let expired = now.saturating_duration_since(entry.enqueued_at) > self.limits.max_age;
+            let discarding = discard_until_keyframe
+                .get(&entry.track_id)
+                .copied()
+                .unwrap_or(false);
+            if discarding && entry.is_keyframe && !expired {
+                discard_until_keyframe.insert(entry.track_id, false);
+                self.entries.push_back(entry);
+            } else if discarding || expired {
+                discard_until_keyframe.insert(entry.track_id, true);
+                self.note_dropped(entry, expired);
+            } else {
+                self.entries.push_back(entry);
+            }
         }
-    }
-
-    fn drain_prefix(&mut self, count: usize, expired: usize) {
-        for index in 0..count {
-            let Some(entry) = self.entries.pop_front() else {
-                break;
-            };
-            self.bytes = self.bytes.saturating_sub(entry.bytes);
-            self.stats.dropped_frames = self.stats.dropped_frames.saturating_add(1);
-            self.stats.dropped_bytes = self.stats.dropped_bytes.saturating_add(entry.bytes as u64);
-            if index < expired {
-                self.stats.expired_frames = self.stats.expired_frames.saturating_add(1);
+        for (track_id, waiting) in discard_until_keyframe {
+            if waiting {
+                self.needs_keyframe.insert(track_id, true);
             }
         }
     }
 
-    fn clear_for_keyframe(&mut self) {
-        let count = self.entries.len();
-        if count > 0 {
-            self.stats.keyframe_jumps = self.stats.keyframe_jumps.saturating_add(1);
+    fn note_dropped(&mut self, entry: Entry<T>, expired: bool) {
+        self.bytes = self.bytes.saturating_sub(entry.bytes);
+        self.stats.dropped_frames = self.stats.dropped_frames.saturating_add(1);
+        self.stats.dropped_bytes = self.stats.dropped_bytes.saturating_add(entry.bytes as u64);
+        if expired {
+            self.stats.expired_frames = self.stats.expired_frames.saturating_add(1);
         }
-        self.drain_prefix(count, 0);
     }
 
-    fn reject(&mut self, bytes: usize) {
-        self.needs_keyframe = true;
+    /// Drops every queued entry belonging to `track_id` and clears its dependency state.
+    ///
+    /// Used when a track is closed so stale frames can neither occupy shared queue capacity nor
+    /// be delivered after the peer removed the track. Entries of other tracks stay in FIFO order.
+    pub fn invalidate_track(&mut self, track_id: u16) {
+        let mut dropped_frames = 0u64;
+        let mut dropped_bytes = 0usize;
+        let entries = std::mem::take(&mut self.entries);
+        for entry in entries {
+            if entry.track_id == track_id {
+                dropped_frames = dropped_frames.saturating_add(1);
+                dropped_bytes = dropped_bytes.saturating_add(entry.bytes);
+            } else {
+                self.entries.push_back(entry);
+            }
+        }
+        self.bytes = self.bytes.saturating_sub(dropped_bytes);
+        self.needs_keyframe.remove(&track_id);
+        if dropped_frames > 0 {
+            self.stats.dropped_frames = self.stats.dropped_frames.saturating_add(dropped_frames);
+            self.stats.dropped_bytes = self
+                .stats
+                .dropped_bytes
+                .saturating_add(dropped_bytes as u64);
+        }
+    }
+
+    fn clear_track_for_keyframe(&mut self, track_id: u16) {
+        let mut dropped = 0u64;
+        let entries = std::mem::take(&mut self.entries);
+        for entry in entries {
+            if entry.track_id == track_id {
+                dropped = dropped.saturating_add(1);
+                self.note_dropped(entry, false);
+            } else {
+                self.entries.push_back(entry);
+            }
+        }
+        if dropped > 0 {
+            self.stats.keyframe_jumps = self.stats.keyframe_jumps.saturating_add(1);
+        }
+    }
+
+    fn reject(&mut self, track_id: u16, bytes: usize) {
+        self.needs_keyframe.insert(track_id, true);
         self.stats.dropped_frames = self.stats.dropped_frames.saturating_add(1);
         self.stats.dropped_bytes = self.stats.dropped_bytes.saturating_add(bytes as u64);
         self.stats.rejected_frames = self.stats.rejected_frames.saturating_add(1);
@@ -228,6 +279,10 @@ impl<T> SharedQueue<T> {
         self.sync_wake.notify_all();
         self.async_wake.notify_waiters();
     }
+
+    fn invalidate_track(&self, track_id: u16) {
+        self.state.lock().queue.invalidate_track(track_id);
+    }
 }
 
 #[derive(Debug)]
@@ -238,6 +293,19 @@ pub struct AsyncVideoSender<T> {
 #[derive(Debug)]
 pub struct AsyncVideoReceiver<T> {
     shared: Arc<SharedQueue<T>>,
+}
+
+/// Cloneable queue control handle that invalidates a single track without closing the queue.
+#[derive(Debug)]
+pub struct AsyncVideoQueueInvalidator<T> {
+    shared: Arc<SharedQueue<T>>,
+}
+
+impl<T> AsyncVideoQueueInvalidator<T> {
+    /// Removes every queued frame of `track_id` while leaving other tracks untouched.
+    pub fn invalidate_track(&self, track_id: u16) {
+        self.shared.invalidate_track(track_id);
+    }
 }
 
 pub fn async_video_queue<T>(limits: QueueLimits) -> (AsyncVideoSender<T>, AsyncVideoReceiver<T>) {
@@ -251,10 +319,17 @@ pub fn async_video_queue<T>(limits: QueueLimits) -> (AsyncVideoSender<T>, AsyncV
 }
 
 impl<T> AsyncVideoSender<T> {
-    pub fn push(&self, value: T, bytes: usize, is_keyframe: bool, now: Instant) -> bool {
+    pub fn push(
+        &self,
+        track_id: u16,
+        value: T,
+        bytes: usize,
+        is_keyframe: bool,
+        now: Instant,
+    ) -> bool {
         let accepted = {
             let mut state = self.shared.state.lock();
-            state.open && state.queue.push(value, bytes, is_keyframe, now)
+            state.open && state.queue.push(track_id, value, bytes, is_keyframe, now)
         };
         self.shared.async_wake.notify_one();
         accepted
@@ -262,6 +337,13 @@ impl<T> AsyncVideoSender<T> {
 
     pub fn stats(&self) -> QueueStats {
         self.shared.state.lock().queue.stats()
+    }
+
+    /// Creates a handle that can invalidate one track while this sender keeps the queue open.
+    pub fn invalidator(&self) -> AsyncVideoQueueInvalidator<T> {
+        AsyncVideoQueueInvalidator {
+            shared: Arc::clone(&self.shared),
+        }
     }
 }
 
@@ -316,10 +398,11 @@ pub fn sync_video_queue<T>(limits: QueueLimits) -> (SyncVideoSender<T>, SyncVide
 }
 
 impl<T> SyncVideoSender<T> {
+    /// The viewer has one logical track; retain its original API and use track zero.
     pub fn push(&self, value: T, bytes: usize, is_keyframe: bool, now: Instant) -> bool {
         let accepted = {
             let mut state = self.shared.state.lock();
-            state.open && state.queue.push(value, bytes, is_keyframe, now)
+            state.open && state.queue.push(0, value, bytes, is_keyframe, now)
         };
         self.shared.sync_wake.notify_one();
         accepted
@@ -483,18 +566,38 @@ mod tests {
     fn s04_queue_enforces_frame_and_byte_limits_then_restarts_at_keyframe() {
         let t0 = Instant::now();
         let mut queue = BoundedVideoQueue::new(limits());
-        assert!(queue.push(1, 4, true, t0));
-        assert!(queue.push(2, 4, false, t0 + Duration::from_millis(1)));
-        assert!(!queue.push(3, 1, false, t0 + Duration::from_millis(2)));
+        assert!(queue.push(1, 1, 4, true, t0));
+        assert!(queue.push(1, 2, 4, false, t0 + Duration::from_millis(1)));
+        assert!(!queue.push(1, 3, 1, false, t0 + Duration::from_millis(2)));
         assert_eq!(queue.len(), 2);
         assert_eq!(queue.bytes(), 8);
-        assert!(queue.needs_keyframe());
-        assert!(!queue.push(4, 1, false, t0 + Duration::from_millis(3)));
-        assert!(queue.push(5, 4, true, t0 + Duration::from_millis(4)));
+        assert!(queue.needs_keyframe(1));
+        assert!(!queue.push(1, 4, 1, false, t0 + Duration::from_millis(3)));
+        assert!(queue.push(1, 5, 4, true, t0 + Duration::from_millis(4)));
         assert_eq!(queue.pop_front(t0 + Duration::from_millis(4)), Some(5));
         assert_eq!(queue.stats().high_water_frames, 2);
         assert_eq!(queue.stats().high_water_bytes, 8);
         assert!(queue.stats().keyframe_jumps >= 1);
+    }
+
+    #[test]
+    fn s04_keyframe_jump_isolated_to_its_track_in_shared_queue() {
+        let t0 = Instant::now();
+        let mut queue = BoundedVideoQueue::new(QueueLimits {
+            max_frames: 4,
+            max_bytes: 64,
+            max_age: Duration::from_millis(20),
+        });
+        assert!(queue.push(1, "a-key-old", 4, true, t0));
+        assert!(queue.push(1, "a-predicted", 4, false, t0));
+        assert!(queue.push(2, "b-key", 4, true, t0));
+        assert!(queue.push(2, "b-predicted", 4, false, t0));
+        assert!(queue.push(1, "a-key-new", 4, true, t0));
+        assert!(!queue.needs_keyframe(2));
+        assert_eq!(queue.pop_front(t0), Some("b-key"));
+        assert_eq!(queue.pop_front(t0), Some("b-predicted"));
+        assert_eq!(queue.pop_front(t0), Some("a-key-new"));
+        assert!(queue.is_empty());
     }
 
     #[test]
@@ -505,15 +608,64 @@ mod tests {
             max_bytes: 64,
             max_age: Duration::from_millis(5),
         });
-        assert!(queue.push(1, 4, true, t0));
-        assert!(queue.push(2, 4, false, t0 + Duration::from_millis(1)));
-        assert!(queue.push(3, 4, false, t0 + Duration::from_millis(2)));
+        assert!(queue.push(1, 1, 4, true, t0));
+        assert!(queue.push(1, 2, 4, false, t0 + Duration::from_millis(1)));
+        assert!(queue.push(1, 3, 4, false, t0 + Duration::from_millis(2)));
         assert_eq!(queue.pop_front(t0 + Duration::from_millis(8)), None);
-        assert!(queue.needs_keyframe());
+        assert!(queue.needs_keyframe(1));
         assert_eq!(queue.stats().expired_frames, 3);
-        assert!(!queue.push(4, 4, false, t0 + Duration::from_millis(9)));
-        assert!(queue.push(5, 4, true, t0 + Duration::from_millis(10)));
+        assert!(!queue.push(1, 4, 4, false, t0 + Duration::from_millis(9)));
+        assert!(queue.push(1, 5, 4, true, t0 + Duration::from_millis(10)));
         assert_eq!(queue.pop_front(t0 + Duration::from_millis(10)), Some(5));
+    }
+
+    #[test]
+    fn s04_age_expiry_does_not_drop_a_healthy_track() {
+        let t0 = Instant::now();
+        let mut queue = BoundedVideoQueue::new(QueueLimits {
+            max_frames: 4,
+            max_bytes: 64,
+            max_age: Duration::from_millis(5),
+        });
+        assert!(queue.push(1, "stale-key", 4, true, t0));
+        assert!(queue.push(2, "healthy-key", 4, true, t0 + Duration::from_millis(3)));
+        assert_eq!(
+            queue.pop_front(t0 + Duration::from_millis(8)),
+            Some("healthy-key")
+        );
+        assert!(queue.needs_keyframe(1));
+        assert!(!queue.needs_keyframe(2));
+    }
+
+    #[test]
+    fn s04_dual_nv12_logical_frame_enqueues_and_expires_atomically() {
+        let t0 = Instant::now();
+        let mut queue = BoundedVideoQueue::new(QueueLimits {
+            max_frames: 4,
+            max_bytes: 64,
+            max_age: Duration::from_millis(5),
+        });
+        let keyframe = vec![(0, "luma-key"), (1, "chroma-key")];
+        assert!(queue.push(7, keyframe, 8, true, t0));
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue.bytes(), 8);
+        let predicted = vec![(0, "luma-p"), (1, "chroma-p")];
+        assert!(queue.push(7, predicted, 8, false, t0 + Duration::from_millis(1)));
+        assert!(queue.push(
+            8,
+            vec![(2, "other-track")],
+            4,
+            true,
+            t0 + Duration::from_millis(3)
+        ));
+        assert_eq!(
+            queue.pop_front(t0 + Duration::from_millis(8)),
+            Some(vec![(2, "other-track")])
+        );
+        assert!(queue.is_empty());
+        assert_eq!(queue.stats().expired_frames, 2);
+        assert!(queue.needs_keyframe(7));
+        assert!(!queue.needs_keyframe(8));
     }
 
     #[test]
@@ -524,13 +676,34 @@ mod tests {
             max_bytes: 8,
             max_age: Duration::from_millis(20),
         });
-        assert!(queue.push(1, 5, true, t0));
-        assert!(!queue.push(2, 4, false, t0));
+        assert!(queue.push(1, 1, 5, true, t0));
+        assert!(!queue.push(1, 2, 4, false, t0));
         assert_eq!(queue.len(), 1);
         assert_eq!(queue.bytes(), 5);
-        assert!(!queue.push(3, 9, true, t0));
-        assert!(queue.push(4, 8, true, t0));
+        assert!(!queue.push(1, 3, 9, true, t0));
+        assert!(queue.push(1, 4, 8, true, t0));
         assert_eq!(queue.stats().high_water_bytes, 8);
+    }
+
+    #[test]
+    fn s04_invalidating_one_track_preserves_other_tracks_in_shared_queue() {
+        let t0 = Instant::now();
+        let mut queue = BoundedVideoQueue::new(QueueLimits {
+            max_frames: 4,
+            max_bytes: 64,
+            max_age: Duration::from_millis(20),
+        });
+        assert!(queue.push(1, "old-1a", 4, true, t0));
+        assert!(queue.push(2, "healthy-2", 4, true, t0));
+        assert!(queue.push(1, "old-1b", 4, false, t0));
+        queue.invalidate_track(1);
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue.bytes(), 4);
+        assert_eq!(queue.stats().dropped_frames, 2);
+        assert_eq!(queue.stats().dropped_bytes, 8);
+        assert!(!queue.needs_keyframe(1));
+        assert_eq!(queue.pop_front(t0), Some("healthy-2"));
+        assert!(queue.is_empty());
     }
 
     #[tokio::test]
@@ -542,10 +715,10 @@ mod tests {
         };
         let (tx, rx) = async_video_queue(limits);
         let t0 = Instant::now();
-        assert!(tx.push(1, 4, true, t0));
-        assert!(tx.push(2, 4, false, t0));
-        assert!(!tx.push(3, 4, false, t0));
-        assert!(tx.push(4, 4, true, t0));
+        assert!(tx.push(1, 1, 4, true, t0));
+        assert!(tx.push(1, 2, 4, false, t0));
+        assert!(!tx.push(1, 3, 4, false, t0));
+        assert!(tx.push(1, 4, 4, true, t0));
         assert_eq!(rx.recv().await, Some(4));
         assert_eq!(tx.stats().high_water_frames, 2);
         assert_eq!(tx.stats().high_water_bytes, 8);
@@ -595,10 +768,9 @@ mod tests {
 
     fn run_ten_minute_load(inject_timeout: bool) -> LoadReport {
         // One simulation tick is 1/144 s. Track A produces on five of every 12 ticks (60 Hz),
-        // track B every tick (144 Hz), and each consumer pops on five of every 24 ticks (30 Hz).
-        // 86,400 iterations model
-        // exactly 600 seconds with no sleeps and with the same production/consumption schedule in
-        // both baseline and injected-failure runs.
+        // track B every tick (144 Hz), and the single production consumer pops on five of every
+        // 24 ticks (30 Hz). 86,400 iterations model exactly 600 seconds with no sleeps. Both runs
+        // use one shared queue, matching the production AsyncVideoSender/Receiver topology.
         let t0 = Instant::now();
         let at = |tick: u64| t0 + Duration::from_micros(tick * 1_000_000 / 144);
         let queue_limits = QueueLimits {
@@ -606,8 +778,7 @@ mod tests {
             max_bytes: 16 * 1024,
             max_age: Duration::from_millis(250),
         };
-        let mut healthy = BoundedVideoQueue::new(queue_limits);
-        let mut faulty = BoundedVideoQueue::new(queue_limits);
+        let mut queue = BoundedVideoQueue::new(queue_limits);
         let mut health = TrackHealthBook::new(60);
         let mut healthy_frames = 0u64;
         let mut faulty_frames = 0u64;
@@ -633,7 +804,7 @@ mod tests {
             }
             if (tick * 5) % 12 < 5 {
                 let keyframe = healthy_frames % 120 == 0;
-                healthy.push(healthy_frames, 4096, keyframe, now);
+                queue.push(60, (60, healthy_frames), 4096, keyframe, now);
                 health.record_success(60, Duration::from_millis(2));
                 healthy_frames += 1;
             }
@@ -642,20 +813,21 @@ mod tests {
                     health.record_failure(144, Duration::from_millis(30));
                 } else {
                     let keyframe = faulty_frames % 120 == 0;
-                    faulty.push(faulty_frames, 4096, keyframe, now);
+                    queue.push(144, (144, faulty_frames), 4096, keyframe, now);
                     health.record_success(144, Duration::from_millis(2));
                     faulty_frames += 1;
                 }
             }
-            if (tick * 5) % 24 < 5 {
-                if let Some(_) = healthy.pop_front(now) {
+            if (tick * 5) % 24 < 5
+                && let Some((track_id, _)) = queue.pop_front(now)
+            {
+                if track_id == 60 {
                     if let Some(previous) = healthy_last.replace(now_us) {
                         healthy_intervals.push(now_us - previous);
                     }
                     healthy_presented += 1;
                     healthy_last_present_us = now_us;
-                }
-                if let Some(_) = faulty.pop_front(now) {
+                } else {
                     faulty_last = Some(now_us);
                 }
             }
@@ -664,13 +836,14 @@ mod tests {
         let healthy_health = health.snapshot(60).expect("healthy track report");
         let faulty_health = health.snapshot(144).expect("faulty track report");
         let healthy_p95_us = percentile_95(&mut healthy_intervals);
+        let stats = queue.stats();
         LoadReport {
             healthy_p95_us,
             healthy_last_present_us,
-            healthy_high_frames: healthy.stats().high_water_frames,
-            healthy_high_bytes: healthy.stats().high_water_bytes,
-            faulty_high_frames: faulty.stats().high_water_frames,
-            faulty_high_bytes: faulty.stats().high_water_bytes,
+            healthy_high_frames: stats.high_water_frames,
+            healthy_high_bytes: stats.high_water_bytes,
+            faulty_high_frames: stats.high_water_frames,
+            faulty_high_bytes: stats.high_water_bytes,
             faulty_quarantined: health.is_quarantined(144),
             healthy_failures: healthy_health.failures,
             faulty_failures: faulty_health.failures,
