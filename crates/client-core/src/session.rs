@@ -121,22 +121,14 @@ fn clamp_idle_timeout(timeout: Duration) -> Duration {
     timeout.max(MIN_IDLE_TIMEOUT)
 }
 
-/// Host capability token appended to `AuthResult::host_gpu_name` by hosts that can decode
-/// `ClientCodecCapabilitiesV2`. Clients only send that extended bincode variant after an
-/// accepted `AuthResult` carries this exact token; older hosts without it never receive the new
-/// variant at all and negotiate only the legacy `ClientCodecCapabilities` message.
-const HOST_CAPS_420_V2_CAPABILITY: &str = "caps=420v2";
-
-/// Matches one complete host capability token, separated from adjacent tokens by `;` or whitespace.
-fn host_has_capability(host_gpu_name: &str, capability: &str) -> bool {
-    host_gpu_name
-        .split(|c: char| c == ';' || c.is_whitespace())
-        .any(|token| token == capability)
-}
-
 /// Returns whether the host explicitly supports `ClientCodecCapabilitiesV2`.
+///
+/// Delegates to `prismadesk_proto::host_supports_client_codec_caps_v2`, which matches the shared
+/// [`CLIENT_CODEC_CAPS_V2_MARKER`](prismadesk_proto::CLIENT_CODEC_CAPS_V2_MARKER) token exactly;
+/// older hosts without it never receive the extended bincode variant and negotiate only the legacy
+/// `ClientCodecCapabilities` message.
 fn host_supports_420_v2(host_gpu_name: &str) -> bool {
-    host_has_capability(host_gpu_name, HOST_CAPS_420_V2_CAPABILITY)
+    prismadesk_proto::host_supports_client_codec_caps_v2(host_gpu_name)
 }
 
 /// Returns whether a session with the given liveness and connection state may send outbound
@@ -147,18 +139,11 @@ fn outbound_sends_allowed(running: bool, state: SessionConnectionState) -> bool 
 
 /// Returns whether `host_gpu_name` advertises display reconciliation as a capability token.
 ///
-/// The token is derived from `prismadesk_proto::DISPLAY_RECONCILE_CAPABILITY_SUFFIX` (its
-/// trailing `DisplayReconcileV1` token). Hosts may place additional `;caps=...` markers before
-/// or after the legacy suffix, so the name is split on `;` and whitespace and matched
-/// token-wise instead of requiring the suffix to be at the end of the string.
+/// Delegates to `prismadesk_proto::host_supports_display_reconciliation`, which derives the
+/// `DisplayReconcileV1` token from `prismadesk_proto::DISPLAY_RECONCILE_CAPABILITY_SUFFIX` and
+/// matches it in any position among `;`- or whitespace-separated tokens.
 fn host_supports_display_reconciliation(host_gpu_name: &str) -> bool {
-    let capability = prismadesk_proto::DISPLAY_RECONCILE_CAPABILITY_SUFFIX
-        .rsplit(|c: char| c == ';' || c.is_whitespace())
-        .find(|token| !token.is_empty());
-    let Some(capability) = capability else {
-        return false;
-    };
-    host_has_capability(host_gpu_name, capability)
+    prismadesk_proto::host_supports_display_reconciliation(host_gpu_name)
 }
 
 /// Registers the three session tasks and aborts all of them if a terminal transition already
@@ -423,7 +408,8 @@ impl Default for SessionStats {
 /// Decoder capabilities advertised by the client after session authentication is accepted.
 ///
 /// Every accepted session sends legacy `VideoFeedback::ClientCodecCapabilities` first. When the
-/// accepted `AuthResult` carries the exact [`HOST_CAPS_420_V2_CAPABILITY`] token,
+/// accepted `AuthResult` carries the exact
+/// [`CLIENT_CODEC_CAPS_V2_MARKER`](prismadesk_proto::CLIENT_CODEC_CAPS_V2_MARKER) token,
 /// `ClientCodecCapabilitiesV2` follows it, regardless of H.264 4:2:0 support. Rejected
 /// authentication sends no capabilities.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -2117,7 +2103,8 @@ impl ClientSession {
     /// - `AuthResult`: acceptance moves the session to `Connected`, records `host_gpu_name` (which
     ///   may carry capability suffixes), publishes the optional topology, and queues legacy
     ///   capabilities followed by `ClientCodecCapabilitiesV2` only when `host_gpu_name` contains
-    ///   the exact [`HOST_CAPS_420_V2_CAPABILITY`] token. A rejection during the handshake
+    ///   the exact [`CLIENT_CODEC_CAPS_V2_MARKER`](prismadesk_proto::CLIENT_CODEC_CAPS_V2_MARKER)
+    ///   token. A rejection during the handshake
     ///   moves it to `Failed` with `Authentication rejected: ...`; a rejection after the session
     ///   was authenticated is a host-side termination and moves it to `Failed` with
     ///   `Host terminated the session: ...` instead (for example, host capture or encoder
@@ -2635,9 +2622,8 @@ impl ClientSession {
 
     /// Returns `true` when the host advertised display reconciliation in `AuthResult`.
     ///
-    /// The capability is carried as the `DisplayReconcileV1` token from
-    /// `prismadesk_proto::DISPLAY_RECONCILE_CAPABILITY_SUFFIX`; hosts may append further
-    /// `;caps=...` markers before or after it.
+    /// The capability is carried as `prismadesk_proto::DISPLAY_RECONCILE_CAPABILITY_TOKEN`;
+    /// hosts may place further `;caps=...` markers before or after it.
     pub fn supports_display_reconciliation(&self) -> bool {
         host_supports_display_reconciliation(&self.stats.read().host_gpu_name)
     }
@@ -3692,19 +3678,24 @@ mod tests {
 
         // New marker before the legacy suffix, leaving the suffix at the end.
         let marker_before_suffix = format!(
-            "{gpu};{HOST_CAPS_420_V2_CAPABILITY}{}",
+            "{gpu}{}{}",
+            prismadesk_proto::CLIENT_CODEC_CAPS_V2_MARKER,
             prismadesk_proto::DISPLAY_RECONCILE_CAPABILITY_SUFFIX
         );
         assert!(host_supports_display_reconciliation(&marker_before_suffix));
 
         // New marker after the legacy suffix, so the suffix is no longer at the end.
-        let marker_after_suffix = format!("{old_format};{HOST_CAPS_420_V2_CAPABILITY}");
+        let marker_after_suffix = format!(
+            "{old_format}{}",
+            prismadesk_proto::CLIENT_CODEC_CAPS_V2_MARKER
+        );
         assert!(host_supports_display_reconciliation(&marker_after_suffix));
 
         // Plain GPU names and the V2 marker alone do not advertise display reconciliation.
         assert!(!host_supports_display_reconciliation(gpu));
         assert!(!host_supports_display_reconciliation(&format!(
-            "{gpu};{HOST_CAPS_420_V2_CAPABILITY}"
+            "{gpu}{}",
+            prismadesk_proto::CLIENT_CODEC_CAPS_V2_MARKER
         )));
 
         // Token-boundary check: embedded strings must not match.

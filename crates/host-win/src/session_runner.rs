@@ -801,10 +801,6 @@ fn undecodable_h264_420_reason(track_id: u16, cfg: &NvencSessionConfig) -> Optio
     }
 }
 
-/// Capability suffix appended to `AuthResult.host_gpu_name` advertising that this host
-/// accepts `VideoFeedback::ClientCodecCapabilitiesV2`.
-const CLIENT_CODEC_CAPS_V2_SUFFIX: &str = ";caps=420v2";
-
 /// Maximum wait for the first legacy or V2 codec-capability message after authentication.
 /// Two seconds covers the AuthResult round trip and scheduling delays while bounding the time
 /// before an extremely old or abnormal client falls back to the legacy H.264 4:2:0 defaults.
@@ -840,16 +836,9 @@ enum ClientCodecNegotiationState {
 }
 
 fn host_advertises_client_codec_caps_v2() -> bool {
-    host_gpu_name_with_host_capabilities("").contains(CLIENT_CODEC_CAPS_V2_SUFFIX)
-}
-
-/// Builds the capability-tagged `AuthResult.host_gpu_name` value. The V2 codec marker precedes
-/// `DisplayReconcileV1`, whose suffix must remain last for existing clients that use `ends_with`.
-fn host_gpu_name_with_host_capabilities(gpu_name: &str) -> String {
-    format!(
-        "{gpu_name}{CLIENT_CODEC_CAPS_V2_SUFFIX}{}",
-        prismadesk_proto::DISPLAY_RECONCILE_CAPABILITY_SUFFIX
-    )
+    prismadesk_proto::host_supports_client_codec_caps_v2(&prismadesk_proto::with_host_capabilities(
+        "", true,
+    ))
 }
 
 /// Returns the terminal reason when an explicit controller-supplied `ConfigureVideoTrack`
@@ -2344,8 +2333,9 @@ impl HostSessionEngine {
                 actions.push(SessionOutboundAction::Control(ControlMessage::AuthResult {
                     accepted,
                     reason,
-                    host_gpu_name: host_gpu_name_with_host_capabilities(
+                    host_gpu_name: prismadesk_proto::with_host_capabilities(
                         &self.gpu_profile.adapter_name,
+                        true,
                     ),
                     topology: if accepted {
                         Some(self.virtual_display.topology().clone())
@@ -11613,12 +11603,15 @@ mod tests {
                 _ => None,
             })
             .expect("accepted AuthResult");
-        let expected = format!(
-            "NVIDIA GeForce RTX 5070 Ti{CLIENT_CODEC_CAPS_V2_SUFFIX}{}",
-            prismadesk_proto::DISPLAY_RECONCILE_CAPABILITY_SUFFIX
-        );
+        let expected =
+            prismadesk_proto::with_host_capabilities(&engine.gpu_profile.adapter_name, true);
         assert_eq!(host_gpu_name, expected);
-        assert!(host_gpu_name.contains(CLIENT_CODEC_CAPS_V2_SUFFIX));
+        assert!(prismadesk_proto::host_supports_client_codec_caps_v2(
+            &host_gpu_name
+        ));
+        assert!(prismadesk_proto::host_supports_display_reconciliation(
+            &host_gpu_name
+        ));
         assert!(
             host_gpu_name.ends_with(prismadesk_proto::DISPLAY_RECONCILE_CAPABILITY_SUFFIX),
             "DisplayReconcileV1 must remain the final suffix for existing clients"

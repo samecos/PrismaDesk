@@ -17,12 +17,56 @@ use crate::video::DisplayDescriptor;
 /// unknown enum variant. The exact suffix is `" + DisplayReconcileV1"`.
 pub const DISPLAY_RECONCILE_CAPABILITY_SUFFIX: &str = " + DisplayReconcileV1";
 
+/// Capability token advertising display reconciliation support.
+///
+/// This is the trailing token of [`DISPLAY_RECONCILE_CAPABILITY_SUFFIX`] and is matched exactly
+/// by [`host_supports_display_reconciliation`].
+pub const DISPLAY_RECONCILE_CAPABILITY_TOKEN: &str = "DisplayReconcileV1";
+
+/// Capability marker appended to `AuthResult.host_gpu_name` by hosts that accept
+/// `VideoFeedback::ClientCodecCapabilitiesV2`.
+pub const CLIENT_CODEC_CAPS_V2_MARKER: &str = ";caps=420v2";
+
 /// Appends [`DISPLAY_RECONCILE_CAPABILITY_SUFFIX`] to `gpu_name` to advertise reconciliation
 /// support.
 ///
 /// Returns a newly allocated capability-tagged string suitable for `AuthResult.host_gpu_name`.
 pub fn with_display_reconcile_capability(gpu_name: &str) -> String {
     format!("{gpu_name}{DISPLAY_RECONCILE_CAPABILITY_SUFFIX}")
+}
+
+/// Builds the capability-tagged `AuthResult.host_gpu_name` value.
+///
+/// The [`CLIENT_CODEC_CAPS_V2_MARKER`] token comes first while
+/// [`DISPLAY_RECONCILE_CAPABILITY_SUFFIX`] stays at the very end for older clients that detect
+/// it with `ends_with`. With `display_reconciliation` disabled the result is
+/// `"{gpu_name};caps=420v2"`.
+pub fn with_host_capabilities(gpu_name: &str, display_reconciliation: bool) -> String {
+    let mut tagged = format!("{gpu_name}{CLIENT_CODEC_CAPS_V2_MARKER}");
+    if display_reconciliation {
+        tagged.push_str(DISPLAY_RECONCILE_CAPABILITY_SUFFIX);
+    }
+    tagged
+}
+
+/// Splits `host_gpu_name` into non-empty capability tokens separated by `;` or whitespace.
+pub fn host_capability_tokens(host_gpu_name: &str) -> impl Iterator<Item = &str> {
+    host_gpu_name
+        .split(|c: char| c == ';' || c.is_whitespace())
+        .filter(|token| !token.is_empty())
+}
+
+/// Returns whether `host_gpu_name` carries the exact [`DISPLAY_RECONCILE_CAPABILITY_TOKEN`].
+pub fn host_supports_display_reconciliation(host_gpu_name: &str) -> bool {
+    host_capability_tokens(host_gpu_name).any(|token| token == DISPLAY_RECONCILE_CAPABILITY_TOKEN)
+}
+
+/// Returns whether `host_gpu_name` carries the exact `caps=420v2` capability token.
+pub fn host_supports_client_codec_caps_v2(host_gpu_name: &str) -> bool {
+    let Some(token) = CLIENT_CODEC_CAPS_V2_MARKER.strip_prefix(';') else {
+        return false;
+    };
+    host_capability_tokens(host_gpu_name).any(|candidate| candidate == token)
 }
 
 /// One client's requested member of the complete target display topology.
@@ -344,5 +388,108 @@ mod tests {
         let decoded: VirtualDisplayCommand = decode_bincode(LEGACY_MATCH_CLIENT_DISPLAYS_BINCODE)
             .expect("decode legacy byte baseline");
         assert_eq!(decoded, legacy);
+    }
+
+    #[test]
+    fn host_capability_markers_roundtrip_through_shared_parser() {
+        assert!(DISPLAY_RECONCILE_CAPABILITY_SUFFIX.ends_with(DISPLAY_RECONCILE_CAPABILITY_TOKEN));
+        assert!(
+            host_capability_tokens(DISPLAY_RECONCILE_CAPABILITY_SUFFIX)
+                .any(|token| token == DISPLAY_RECONCILE_CAPABILITY_TOKEN)
+        );
+
+        let gpu = "NVIDIA GeForce RTX 4090";
+        let full = with_host_capabilities(gpu, true);
+        assert_eq!(full, format!("{gpu};caps=420v2 + DisplayReconcileV1"));
+        assert!(full.ends_with(DISPLAY_RECONCILE_CAPABILITY_SUFFIX));
+        assert!(host_supports_display_reconciliation(&full));
+        assert!(host_supports_client_codec_caps_v2(&full));
+
+        // Marker in the opposite order is still recognized by both parsers.
+        let marker_after_suffix = format!("{gpu} + DisplayReconcileV1;caps=420v2");
+        assert!(host_supports_display_reconciliation(&marker_after_suffix));
+        assert!(host_supports_client_codec_caps_v2(&marker_after_suffix));
+
+        // Without display reconciliation only the V2 marker is advertised.
+        let v2_only = with_host_capabilities(gpu, false);
+        assert_eq!(v2_only, format!("{gpu};caps=420v2"));
+        assert!(!host_supports_display_reconciliation(&v2_only));
+        assert!(host_supports_client_codec_caps_v2(&v2_only));
+
+        // Legacy reconciliation-only hosts remain recognized.
+        let legacy = with_display_reconcile_capability(gpu);
+        assert_eq!(legacy, format!("{gpu} + DisplayReconcileV1"));
+        assert!(host_supports_display_reconciliation(&legacy));
+        assert!(!host_supports_client_codec_caps_v2(&legacy));
+
+        // Plain GPU names advertise neither capability.
+        assert!(!host_supports_display_reconciliation(gpu));
+        assert!(!host_supports_client_codec_caps_v2(gpu));
+        assert!(!host_supports_display_reconciliation(""));
+        assert!(!host_supports_client_codec_caps_v2(""));
+    }
+
+    #[test]
+    fn host_capability_parser_rejects_partial_and_embedded_tokens() {
+        let gpu = "NVIDIA GeForce RTX 4090";
+        for capability in [
+            "caps=420v20",
+            "caps=420v2-beta",
+            "420v2",
+            "notcaps=420v2",
+            "caps=420v20;caps=420v2-beta",
+        ] {
+            let tagged = format!("{gpu};{capability}");
+            assert!(
+                !host_supports_client_codec_caps_v2(&tagged),
+                "unexpected V2 match: {tagged}"
+            );
+        }
+        for capability in [
+            "NotDisplayReconcileV1",
+            "DisplayReconcileV10",
+            "DisplayReconcileV1x",
+        ] {
+            let tagged = format!("{gpu};{capability}");
+            assert!(
+                !host_supports_display_reconciliation(&tagged),
+                "unexpected reconciliation match: {tagged}"
+            );
+        }
+        assert!(!host_supports_display_reconciliation(
+            "NVIDIA NotDisplayReconcileV1"
+        ));
+        assert!(!host_supports_display_reconciliation(
+            "NVIDIA DisplayReconcileV10"
+        ));
+        assert!(!host_supports_client_codec_caps_v2(
+            "NVIDIA GeForce RTX 4090 420v2"
+        ));
+    }
+
+    #[test]
+    fn host_capability_parser_handles_spaces_and_semicolons_in_gpu_names() {
+        for gpu in [
+            "NVIDIA GeForce RTX 4090",
+            "AMD Radeon RX 7900 XTX",
+            "Intel(R) UHD Graphics; Secondary Adapter",
+            "GPU; with; semicolons",
+        ] {
+            let full = with_host_capabilities(gpu, true);
+            assert!(full.starts_with(gpu));
+            assert!(full.ends_with(DISPLAY_RECONCILE_CAPABILITY_SUFFIX));
+            assert!(host_supports_display_reconciliation(&full), "{gpu}");
+            assert!(host_supports_client_codec_caps_v2(&full), "{gpu}");
+
+            let v2_only = with_host_capabilities(gpu, false);
+            assert!(v2_only.starts_with(gpu));
+            assert!(!host_supports_display_reconciliation(&v2_only), "{gpu}");
+            assert!(host_supports_client_codec_caps_v2(&v2_only), "{gpu}");
+        }
+
+        let tokens: Vec<&str> =
+            host_capability_tokens("  ;NVIDIA  GeForce;\tcaps=420v2; ").collect();
+        assert_eq!(tokens, vec!["NVIDIA", "GeForce", "caps=420v2"]);
+        assert_eq!(host_capability_tokens(";;  ").count(), 0);
     }
 }
