@@ -10,6 +10,7 @@
 //!
 //! [`capture_next_frame`]: FrameCaptureBackend::capture_next_frame
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crc32fast::Hasher as Crc32Hasher;
@@ -431,6 +432,48 @@ pub struct PhysicalTopologyRefresh {
     pub complete: bool,
 }
 
+/// Stable hardware identity observed for one logical display ID.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PhysicalOutputIdentity {
+    /// High signed part of the adapter LUID.
+    pub adapter_luid_high: i32,
+    /// Low unsigned part of the adapter LUID.
+    pub adapter_luid_low: u32,
+    /// Win32 device name, which remains stable when DXGI ordinals are renumbered.
+    pub device_name: String,
+    /// QDC monitor interface path when available.
+    pub monitor_device_path: Option<String>,
+    /// Monitor ContainerId when available.
+    pub container_id: Option<u128>,
+}
+
+/// One read-only physical observation awaiting an explicit, version-checked binding commit.
+#[derive(Debug, Clone)]
+pub struct PhysicalTopologyObservation {
+    /// OS-enumerated topology at the time of this observation.
+    pub topology: DisplayTopology,
+    /// True only when every enumerated output resolved cleanly.
+    pub complete: bool,
+    /// Backend-unique token identifying the exact candidate snapshot to commit.
+    pub observation_id: u64,
+    /// Stable hardware identities keyed by logical display ID.
+    pub identities: BTreeMap<u32, PhysicalOutputIdentity>,
+    /// Old bindings whose identity changed or disappeared since the last commit.
+    pub changed_display_ids: BTreeSet<u32>,
+}
+
+impl From<PhysicalTopologyRefresh> for PhysicalTopologyObservation {
+    fn from(refresh: PhysicalTopologyRefresh) -> Self {
+        Self {
+            topology: refresh.topology,
+            complete: refresh.complete,
+            observation_id: 0,
+            identities: BTreeMap::new(),
+            changed_display_ids: BTreeSet::new(),
+        }
+    }
+}
+
 /// Abstract frame capture backend implemented by DXGI/WGC on Windows and synthetic 4K pattern generator for tests.
 pub trait FrameCaptureBackend: Send {
     /// Enumerates the current displays and returns the OS topology snapshot.
@@ -448,6 +491,22 @@ pub trait FrameCaptureBackend: Send {
             topology: self.enumerate_displays()?,
             complete: true,
         })
+    }
+
+    /// Observes physical topology without changing capture bindings or advertised session state.
+    fn observe_physical_display_topology(
+        &mut self,
+    ) -> Result<PhysicalTopologyObservation, CaptureError> {
+        Ok(self.refresh_physical_display_topology()?.into())
+    }
+
+    /// Commits the exact candidate identified by an observation token after session confirmation.
+    fn commit_physical_display_observation(
+        &mut self,
+        observation_id: u64,
+    ) -> Result<(), CaptureError> {
+        let _ = observation_id;
+        Ok(())
     }
 
     /// Refreshes the real OS topology after IDD arrival/removal. Synthetic backends may ignore the
@@ -813,8 +872,9 @@ pub mod windows_dxgi {
 
     use super::{
         CaptureError, CaptureTarget, CapturedFrame, CapturedPixelSource, CursorShapeCache,
-        FrameCaptureBackend, IddOsIdentity, PhysicalTopologyRefresh, WgcWindowCaptureConfig,
-        now_us, prismadesk_display_id_from_container_id,
+        FrameCaptureBackend, IddOsIdentity, PhysicalOutputIdentity, PhysicalTopologyObservation,
+        PhysicalTopologyRefresh, WgcWindowCaptureConfig, now_us,
+        prismadesk_display_id_from_container_id,
     };
 
     #[link(name = "user32")]
@@ -1953,6 +2013,12 @@ pub mod windows_dxgi {
         cursor: CursorState,
         /// Cursor updates from pointer-only frames, keyed by display id.
         pending_cursors: BTreeMap<u32, CursorFastUpdate>,
+        /// Next token for a read-only physical observation.
+        next_physical_observation_id: u64,
+        /// Exact candidate snapshot awaiting confirmation by the session control loop.
+        pending_physical_observation: Option<(u64, DisplayTopologySnapshot)>,
+        /// Last visible partial-snapshot warning, rate limited to one per five seconds.
+        last_physical_degradation_warning: Option<std::time::Instant>,
     }
 
     // SAFETY: D3D11 device & immediate context access is serialized via `&mut self` on the capture thread.
@@ -2062,6 +2128,9 @@ pub mod windows_dxgi {
                 wgc_config: None,
                 cursor: CursorState::new(),
                 pending_cursors: BTreeMap::new(),
+                next_physical_observation_id: 0,
+                pending_physical_observation: None,
+                last_physical_degradation_warning: None,
             };
 
             if let Err(err) = backend.bind_dxgi_output(initial_display_id) {
@@ -2628,6 +2697,97 @@ pub mod windows_dxgi {
             snapshot.topology
         }
 
+        /// Emits a visible but rate-limited diagnostic for repeated incomplete observations.
+        fn note_partial_physical_observation(&mut self) {
+            let now = std::time::Instant::now();
+            if self.last_physical_degradation_warning.is_none_or(|last| {
+                now.saturating_duration_since(last) >= std::time::Duration::from_secs(5)
+            }) {
+                self.last_physical_degradation_warning = Some(now);
+                warn!(
+                    "physical DXGI topology remains incomplete; keeping committed capture bindings"
+                );
+            } else {
+                debug!("physical DXGI topology observation is still incomplete");
+            }
+        }
+
+        /// Collects one physical observation without pruning or rebinding any live output.
+        pub fn observe_physical_display_topology(
+            &mut self,
+        ) -> Result<PhysicalTopologyObservation, CaptureError> {
+            let snapshot = self.collect_display_topology_snapshot()?;
+            self.next_physical_observation_id = self.next_physical_observation_id.wrapping_add(1);
+            let observation_id = self.next_physical_observation_id;
+            let identities = snapshot
+                .identities
+                .iter()
+                .map(|(display_id, identity)| {
+                    (
+                        *display_id,
+                        PhysicalOutputIdentity {
+                            adapter_luid_high: identity.adapter_luid.HighPart,
+                            adapter_luid_low: identity.adapter_luid.LowPart,
+                            device_name: identity.device_name.clone(),
+                            monitor_device_path: identity.monitor_device_path.clone(),
+                            container_id: identity.container_id,
+                        },
+                    )
+                })
+                .collect();
+            let committed = self.display_identities.borrow();
+            let changed_display_ids = committed
+                .iter()
+                .filter(|(display_id, old)| snapshot.identities.get(*display_id) != Some(*old))
+                .map(|(display_id, _)| *display_id)
+                .collect();
+            drop(committed);
+            let complete = snapshot.complete;
+            let topology = snapshot.topology.clone();
+            if complete {
+                self.pending_physical_observation = Some((observation_id, snapshot));
+            } else {
+                self.pending_physical_observation = None;
+                self.note_partial_physical_observation();
+            }
+            Ok(PhysicalTopologyObservation {
+                topology,
+                complete,
+                observation_id,
+                identities,
+                changed_display_ids,
+            })
+        }
+
+        /// Atomically installs the exact confirmed observation and releases only stale bindings.
+        pub fn commit_physical_display_observation(
+            &mut self,
+            observation_id: u64,
+        ) -> Result<(), CaptureError> {
+            if self
+                .pending_physical_observation
+                .as_ref()
+                .map(|(candidate, _)| *candidate)
+                != Some(observation_id)
+            {
+                return Err(CaptureError::Platform(format!(
+                    "physical observation {observation_id} is no longer current"
+                )));
+            }
+            let (_, snapshot) = self
+                .pending_physical_observation
+                .take()
+                .expect("candidate presence checked above");
+            retain_current_display_bindings(
+                &mut self.outputs,
+                |output| &output.identity,
+                &mut self.pending_cursors,
+                &snapshot.identities,
+            );
+            self.install_display_topology_snapshot(snapshot);
+            Ok(())
+        }
+
         /// Re-enumerates QDC, monitor ContainerIds and DXGI outputs, dropping duplications whose
         /// stable identity disappeared or changed. Call this after every IDD hotplug/resize.
         pub fn refresh_display_topology(&mut self) -> Result<DisplayTopology, CaptureError> {
@@ -2652,6 +2812,8 @@ pub mod windows_dxgi {
         ) -> Result<PhysicalTopologyRefresh, CaptureError> {
             let snapshot = self.collect_display_topology_snapshot()?;
             if !snapshot.complete {
+                self.pending_physical_observation = None;
+                self.note_partial_physical_observation();
                 return Ok(PhysicalTopologyRefresh {
                     topology: snapshot.topology,
                     complete: false,
@@ -3351,7 +3513,22 @@ pub mod windows_dxgi {
             Ok(self.install_display_topology_snapshot(snapshot))
         }
 
-        /// Forwards to the inherent refresh entry so physical hotplug polling prunes stale
+        /// Collects a candidate without changing live bindings; the standalone host commits it
+        /// only after its second consistent observation.
+        fn observe_physical_display_topology(
+            &mut self,
+        ) -> Result<PhysicalTopologyObservation, CaptureError> {
+            DxgiWgcCaptureBackend::observe_physical_display_topology(self)
+        }
+
+        fn commit_physical_display_observation(
+            &mut self,
+            observation_id: u64,
+        ) -> Result<(), CaptureError> {
+            DxgiWgcCaptureBackend::commit_physical_display_observation(self, observation_id)
+        }
+
+        /// Forwards to the inherent refresh entry so desktop physical hotplug polling prunes stale
         /// bindings while leaving IDD hints and bind backoff state untouched.
         fn refresh_physical_display_topology(
             &mut self,
