@@ -316,6 +316,9 @@ struct TrackState {
     encoder: Box<dyn VideoEncoderBackend>,
     /// Independent capture/encode health and quarantine state.
     health: TrackHealth,
+    /// Set by a media fence until this track actually emits a complete keyframe batch.
+    /// While set, every encode attempt re-requests a keyframe and incomplete output is dropped.
+    recovery_pending: bool,
 }
 
 /// Consecutive capture / encode failures before one track is quarantined.
@@ -1412,6 +1415,7 @@ impl HostSessionEngine {
                     target,
                     encoder,
                     health,
+                    recovery_pending: false,
                 },
             );
         }
@@ -1593,8 +1597,28 @@ impl HostSessionEngine {
         )));
         for track in self.tracks.values_mut() {
             if !track.health.quarantined {
+                track.recovery_pending = true;
                 track.encoder.force_keyframe();
             }
+        }
+    }
+
+    /// Returns true only for a non-empty batch whose relevant substreams are all keyframes.
+    ///
+    /// Dual-NV12 needs both substream 0 and 1 present and keyed before recovery may complete; a
+    /// partial or predicted batch can never be the first decodable frame of the new epoch.
+    fn is_complete_keyframe_recovery_batch(frames: &[EncodedFrameOutput], dual_nv12: bool) -> bool {
+        if frames.is_empty() || !frames.iter().all(|frame| frame.is_keyframe) {
+            return false;
+        }
+        if dual_nv12 {
+            [0u8, 1u8].into_iter().all(|substream_id| {
+                frames
+                    .iter()
+                    .any(|frame| frame.substream_id == substream_id)
+            })
+        } else {
+            true
         }
     }
 
@@ -2771,6 +2795,11 @@ impl HostSessionEngine {
                     let Some(track) = self.tracks.get_mut(&track_id) else {
                         continue;
                     };
+                    if track.recovery_pending {
+                        // Re-arm on every attempt: hardware consumes `force_idr_next` before the
+                        // encode can fail, so a previous failed attempt must not lose the request.
+                        track.encoder.force_keyframe();
+                    }
                     match track.encoder.encode_frame(&frame, false) {
                         Ok(encoded_frames) => {
                             track.health.record_success(started.elapsed());
@@ -2790,11 +2819,29 @@ impl HostSessionEngine {
                                     track_id, display_id, &actual,
                                 ));
                             }
-                            for encoded in encoded_frames {
-                                out.frames.push(TrackFrame {
+                            let dual_nv12 = track.encoder.config().dual_nv12_mode;
+                            if track.recovery_pending
+                                && !Self::is_complete_keyframe_recovery_batch(
+                                    &encoded_frames,
+                                    dual_nv12,
+                                )
+                            {
+                                // Keep recovery pending and drop the batch: predicted or partial
+                                // output cannot serve as the first decodable frame of the new epoch.
+                                debug!(
                                     track_id,
-                                    frame: encoded,
-                                });
+                                    "discarding incomplete keyframe batch while awaiting fence recovery"
+                                );
+                            } else {
+                                if track.recovery_pending {
+                                    track.recovery_pending = false;
+                                }
+                                for encoded in encoded_frames {
+                                    out.frames.push(TrackFrame {
+                                        track_id,
+                                        frame: encoded,
+                                    });
+                                }
                             }
                         }
                         Err(err) => {
@@ -7211,6 +7258,141 @@ mod tests {
         }
     }
 
+    /// Scripted encoder that mirrors hardware keyframe-request consumption.
+    ///
+    /// `force_keyframe` arms a one-shot flag and `encode_frame` consumes it before it can fail.
+    /// Successful batches are keyframes only while the current attempt was forced; the first
+    /// frame is always a keyframe.
+    struct ScriptedRecoveryEncoder {
+        config: NvencSessionConfig,
+        frame_id: u32,
+        force_requested: bool,
+        force_requests: Arc<AtomicU64>,
+        encode_attempts: Arc<AtomicU64>,
+        fail_next_forced: bool,
+        ignore_next_forced: bool,
+        partial_dual_keyframe_once: bool,
+    }
+
+    impl ScriptedRecoveryEncoder {
+        fn new(
+            config: NvencSessionConfig,
+            force_requests: Arc<AtomicU64>,
+            encode_attempts: Arc<AtomicU64>,
+        ) -> Self {
+            Self {
+                config,
+                frame_id: 0,
+                force_requested: false,
+                force_requests,
+                encode_attempts,
+                fail_next_forced: false,
+                ignore_next_forced: false,
+                partial_dual_keyframe_once: false,
+            }
+        }
+
+        fn with_last_frame_id(mut self, frame_id: u32) -> Self {
+            self.frame_id = frame_id;
+            self
+        }
+
+        fn with_fail_next_forced(mut self) -> Self {
+            self.fail_next_forced = true;
+            self
+        }
+
+        fn with_ignore_next_forced(mut self) -> Self {
+            self.ignore_next_forced = true;
+            self
+        }
+
+        fn with_partial_dual_keyframe_once(mut self) -> Self {
+            self.partial_dual_keyframe_once = true;
+            self
+        }
+    }
+
+    impl VideoEncoderBackend for ScriptedRecoveryEncoder {
+        fn config(&self) -> &NvencSessionConfig {
+            &self.config
+        }
+
+        fn force_keyframe(&mut self) {
+            self.force_requested = true;
+            self.force_requests.fetch_add(1, Ordering::Relaxed);
+        }
+
+        fn reconfigure(&mut self, config: NvencSessionConfig) -> Result<(), EncoderError> {
+            self.config = config;
+            Ok(())
+        }
+
+        fn encode_frame(
+            &mut self,
+            frame: &CapturedFrame,
+            force_idr: bool,
+        ) -> Result<Vec<EncodedFrameOutput>, EncoderError> {
+            self.encode_attempts.fetch_add(1, Ordering::Relaxed);
+            let forced = force_idr || std::mem::replace(&mut self.force_requested, false);
+            if forced && self.fail_next_forced {
+                self.fail_next_forced = false;
+                return Err(EncoderError::InvalidConfig(
+                    "scripted non-terminal recovery encode failure".into(),
+                ));
+            }
+            self.frame_id = self.frame_id.saturating_add(1);
+            let frame_id = self.frame_id;
+            let mut primary_keyframe = forced || frame_id == 1;
+            if forced && self.ignore_next_forced {
+                self.ignore_next_forced = false;
+                primary_keyframe = false;
+            }
+            let dual_nv12 = self.config.dual_nv12_mode;
+            let mut substream1_keyframe = primary_keyframe;
+            if dual_nv12 && forced && self.partial_dual_keyframe_once {
+                self.partial_dual_keyframe_once = false;
+                substream1_keyframe = false;
+            }
+            let format_tag = self.config.format_tag();
+            let mut outputs = vec![EncodedFrameOutput {
+                substream_id: 0,
+                frame_id,
+                is_keyframe: primary_keyframe,
+                is_intra_refresh: false,
+                host_encode_us: 1,
+                format_tag,
+                capture_pts_us: frame.capture_timestamp_us,
+                bitstream: vec![0x5A; 8].into(),
+            }];
+            if dual_nv12 {
+                outputs.push(EncodedFrameOutput {
+                    substream_id: 1,
+                    frame_id,
+                    is_keyframe: substream1_keyframe,
+                    is_intra_refresh: false,
+                    host_encode_us: 1,
+                    format_tag,
+                    capture_pts_us: frame.capture_timestamp_us,
+                    bitstream: vec![0x5B; 8].into(),
+                });
+            }
+            Ok(outputs)
+        }
+
+        fn invalidate_reference_frames(
+            &mut self,
+            _damaged_frame_id: u32,
+            _last_good_frame_id: u32,
+        ) -> Result<bool, EncoderError> {
+            Ok(false)
+        }
+
+        fn last_invalidation(&self) -> Option<crate::encode_nvenc::ReferenceInvalidationRecord> {
+            None
+        }
+    }
+
     struct TestTransportPair {
         host: Arc<HybridSessionTransport>,
         client: Arc<HybridSessionTransport>,
@@ -10086,5 +10268,329 @@ mod tests {
             host_gpu_name.ends_with(prismadesk_proto::DISPLAY_RECONCILE_CAPABILITY_SUFFIX),
             "DisplayReconcileV1 must remain the final suffix for existing clients"
         );
+    }
+
+    #[test]
+    fn recovery_keyframe_request_survives_non_terminal_failure_after_track_isolation() {
+        let failing_displays = Arc::new(Mutex::new(std::collections::BTreeSet::new()));
+        let capture_attempts = Arc::new(Mutex::new(BTreeMap::new()));
+        let mut engine =
+            dual_display_engine(Arc::clone(&failing_displays), Arc::clone(&capture_attempts));
+        let priming = engine
+            .capture_and_encode_video_only()
+            .expect("prime initial tracks before installing the scripted encoder");
+        assert!(
+            priming
+                .frames
+                .iter()
+                .any(|frame| frame.track_id == 2 && frame.frame.is_keyframe)
+        );
+        assert!(!engine.tracks[&2].recovery_pending);
+
+        let config1 = engine.track_encoder(1).expect("track 1").config().clone();
+        engine.tracks.get_mut(&1).expect("track 1").encoder = Box::new(TerminalFailureEncoder {
+            config: config1,
+            reason: "simulated terminal isolation for recovery test".into(),
+            terminal_on_reconfigure: false,
+            encode_attempts: Arc::new(AtomicU64::new(0)),
+            reconfigure_attempts: Arc::new(AtomicU64::new(0)),
+        });
+        let config2 = engine.track_encoder(2).expect("track 2").config().clone();
+        let force_requests = Arc::new(AtomicU64::new(0));
+        let encode_attempts = Arc::new(AtomicU64::new(0));
+        engine.tracks.get_mut(&2).expect("track 2").encoder = Box::new(
+            ScriptedRecoveryEncoder::new(
+                config2,
+                Arc::clone(&force_requests),
+                Arc::clone(&encode_attempts),
+            )
+            .with_last_frame_id(1)
+            .with_fail_next_forced(),
+        );
+
+        let before_isolation_epoch = engine.media.current();
+        let isolation = engine
+            .capture_and_encode_video_only()
+            .expect("surviving track keeps the isolation tick alive");
+        assert_eq!(engine.media.current(), before_isolation_epoch + 1);
+        assert!(isolation.frames.iter().all(|frame| frame.track_id != 1));
+        assert!(
+            isolation.frames.iter().all(|frame| frame.frame.is_keyframe),
+            "isolation tick must only retain already-encoded keyframes"
+        );
+        assert!(engine.tracks[&2].recovery_pending);
+        assert_eq!(encode_attempts.load(Ordering::Relaxed), 1);
+        let forces_after_fence = force_requests.load(Ordering::Relaxed);
+        assert!(forces_after_fence >= 1);
+
+        let recovery_epoch = engine.media.current();
+        let failed_attempt = engine
+            .capture_and_encode_video_only()
+            .expect("non-terminal encoder failure is not a session failure");
+        assert!(
+            failed_attempt.frames.is_empty(),
+            "failed force attempt must not emit a frame"
+        );
+        assert!(
+            engine.tracks[&2].recovery_pending,
+            "errors keep recovery pending"
+        );
+        assert_eq!(encode_attempts.load(Ordering::Relaxed), 2);
+        assert!(
+            force_requests.load(Ordering::Relaxed) > forces_after_fence,
+            "each encode attempt must re-request a keyframe"
+        );
+        assert_eq!(engine.media.current(), recovery_epoch);
+
+        let forces_before_retry = force_requests.load(Ordering::Relaxed);
+        let recovered = engine
+            .capture_and_encode_video_only()
+            .expect("retry emits the recovery keyframe");
+        assert_eq!(engine.media.current(), recovery_epoch);
+        assert!(
+            force_requests.load(Ordering::Relaxed) > forces_before_retry,
+            "the retry attempt must request a keyframe again"
+        );
+        let recovery_frame = recovered
+            .frames
+            .iter()
+            .find(|frame| frame.track_id == 2)
+            .expect("surviving track recovery frame");
+        assert!(
+            recovery_frame.frame.is_keyframe,
+            "a predicted frame must not start the new epoch after retry"
+        );
+        assert!(!engine.tracks[&2].recovery_pending);
+        assert_eq!(encode_attempts.load(Ordering::Relaxed), 3);
+
+        let predicted = engine
+            .capture_and_encode_video_only()
+            .expect("post-recovery tick");
+        let predicted_frame = predicted
+            .frames
+            .iter()
+            .find(|frame| frame.track_id == 2)
+            .expect("post-recovery frame");
+        assert!(
+            !predicted_frame.frame.is_keyframe,
+            "predicted frames resume only after recovery completes"
+        );
+    }
+
+    #[test]
+    fn recovery_keyframe_request_survives_non_terminal_failure_after_view_switch() {
+        let failing_displays = Arc::new(Mutex::new(std::collections::BTreeSet::new()));
+        let capture_attempts = Arc::new(Mutex::new(BTreeMap::new()));
+        let mut engine =
+            dual_display_engine(Arc::clone(&failing_displays), Arc::clone(&capture_attempts));
+        let initial = engine
+            .capture_and_encode_video_only()
+            .expect("prime track 2 before the view switch");
+        assert!(
+            initial
+                .frames
+                .iter()
+                .any(|frame| frame.track_id == 2 && frame.frame.is_keyframe)
+        );
+        assert!(!engine.tracks[&2].recovery_pending);
+        let config2 = engine.track_encoder(2).expect("track 2").config().clone();
+        let force_requests = Arc::new(AtomicU64::new(0));
+        let encode_attempts = Arc::new(AtomicU64::new(0));
+        engine.tracks.get_mut(&2).expect("track 2").encoder = Box::new(
+            ScriptedRecoveryEncoder::new(
+                config2,
+                Arc::clone(&force_requests),
+                Arc::clone(&encode_attempts),
+            )
+            .with_last_frame_id(1)
+            .with_fail_next_forced(),
+        );
+
+        let old_cache = engine.retransmit_cache();
+        let before_switch_epoch = engine.media.current();
+        let actions = engine
+            .handle_control_message(ControlMessage::SwitchViewMode(
+                SessionViewMode::FullDesktop {
+                    active_display_ids: vec![1],
+                },
+            ))
+            .expect("switch view");
+        assert!(actions.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::Control(ControlMessage::RemoveVideoTrack { track_id: 1 })
+        )));
+        assert_eq!(engine.track_ids(), vec![2]);
+        assert_eq!(engine.media.current(), before_switch_epoch + 1);
+        assert!(!Arc::ptr_eq(&old_cache, &engine.retransmit_cache()));
+        assert!(engine.tracks[&2].recovery_pending);
+        let forces_after_fence = force_requests.load(Ordering::Relaxed);
+        assert!(forces_after_fence >= 1);
+
+        let recovery_epoch = engine.media.current();
+        let failed_attempt = engine
+            .capture_and_encode_video_only()
+            .expect("non-terminal failure after switch");
+        assert!(failed_attempt.frames.is_empty());
+        assert!(engine.tracks[&2].recovery_pending);
+        assert_eq!(encode_attempts.load(Ordering::Relaxed), 1);
+        assert!(
+            force_requests.load(Ordering::Relaxed) > forces_after_fence,
+            "the first post-switch attempt must re-request a keyframe"
+        );
+        assert_eq!(engine.media.current(), recovery_epoch);
+
+        let forces_before_retry = force_requests.load(Ordering::Relaxed);
+        let recovered = engine
+            .capture_and_encode_video_only()
+            .expect("retry after switch");
+        assert_eq!(engine.media.current(), recovery_epoch);
+        assert!(
+            force_requests.load(Ordering::Relaxed) > forces_before_retry,
+            "the retry attempt must request a keyframe again"
+        );
+        let recovery_frame = recovered
+            .frames
+            .iter()
+            .find(|frame| frame.track_id == 2)
+            .expect("surviving track recovery frame");
+        assert!(
+            recovery_frame.frame.is_keyframe,
+            "a predicted frame must not be emitted as the new epoch start"
+        );
+        assert!(!engine.tracks[&2].recovery_pending);
+        assert_eq!(encode_attempts.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn recovery_discards_predicted_output_until_a_keyframe_arrives() {
+        let failing_displays = Arc::new(Mutex::new(std::collections::BTreeSet::new()));
+        let capture_attempts = Arc::new(Mutex::new(BTreeMap::new()));
+        let mut engine =
+            dual_display_engine(Arc::clone(&failing_displays), Arc::clone(&capture_attempts));
+        engine
+            .capture_and_encode_video_only()
+            .expect("prime track 2 before the view switch");
+        assert!(!engine.tracks[&2].recovery_pending);
+        let config2 = engine.track_encoder(2).expect("track 2").config().clone();
+        let force_requests = Arc::new(AtomicU64::new(0));
+        let encode_attempts = Arc::new(AtomicU64::new(0));
+        engine.tracks.get_mut(&2).expect("track 2").encoder = Box::new(
+            ScriptedRecoveryEncoder::new(
+                config2,
+                Arc::clone(&force_requests),
+                Arc::clone(&encode_attempts),
+            )
+            .with_last_frame_id(1)
+            .with_ignore_next_forced(),
+        );
+        engine
+            .handle_control_message(ControlMessage::SwitchViewMode(
+                SessionViewMode::FullDesktop {
+                    active_display_ids: vec![1],
+                },
+            ))
+            .expect("switch view");
+        assert!(engine.tracks[&2].recovery_pending);
+        let recovery_epoch = engine.media.current();
+
+        let predicted_attempt = engine
+            .capture_and_encode_video_only()
+            .expect("predicted output during recovery is discarded, not fatal");
+        assert!(
+            predicted_attempt.frames.is_empty(),
+            "a predicted frame must not escape as the new epoch start"
+        );
+        assert!(
+            engine.tracks[&2].recovery_pending,
+            "a non-keyframe batch must keep recovery pending"
+        );
+        assert_eq!(engine.media.current(), recovery_epoch);
+
+        let recovered = engine
+            .capture_and_encode_video_only()
+            .expect("next forced attempt produces the keyframe");
+        let recovery_frame = recovered
+            .frames
+            .iter()
+            .find(|frame| frame.track_id == 2)
+            .expect("recovery frame");
+        assert!(recovery_frame.frame.is_keyframe);
+        assert!(!engine.tracks[&2].recovery_pending);
+        assert_eq!(engine.media.current(), recovery_epoch);
+    }
+
+    #[test]
+    fn recovery_requires_both_dual_nv12_substreams_to_be_keyframes() {
+        let failing_displays = Arc::new(Mutex::new(std::collections::BTreeSet::new()));
+        let capture_attempts = Arc::new(Mutex::new(BTreeMap::new()));
+        let mut engine =
+            dual_display_engine(Arc::clone(&failing_displays), Arc::clone(&capture_attempts));
+        let priming = engine
+            .capture_and_encode_video_only()
+            .expect("prime track 2 before the view switch");
+        assert!(
+            priming
+                .frames
+                .iter()
+                .any(|frame| frame.track_id == 2 && frame.frame.is_keyframe)
+        );
+        assert!(!engine.tracks[&2].recovery_pending);
+        let mut config2 = engine.track_encoder(2).expect("track 2").config().clone();
+        config2.chroma = ChromaFormat::Yuv444DualNv12;
+        config2.dual_nv12_mode = true;
+        let force_requests = Arc::new(AtomicU64::new(0));
+        let encode_attempts = Arc::new(AtomicU64::new(0));
+        engine.tracks.get_mut(&2).expect("track 2").encoder = Box::new(
+            ScriptedRecoveryEncoder::new(
+                config2,
+                Arc::clone(&force_requests),
+                Arc::clone(&encode_attempts),
+            )
+            .with_last_frame_id(1)
+            .with_partial_dual_keyframe_once(),
+        );
+
+        engine
+            .handle_control_message(ControlMessage::SwitchViewMode(
+                SessionViewMode::FullDesktop {
+                    active_display_ids: vec![1],
+                },
+            ))
+            .expect("switch view");
+        assert!(engine.tracks[&2].recovery_pending);
+
+        let partial_attempt = engine
+            .capture_and_encode_video_only()
+            .expect("partial dual-NV12 keyframe batch is discarded, not fatal");
+        assert!(
+            partial_attempt.frames.is_empty(),
+            "a partially keyed dual-NV12 batch must not be emitted as the new epoch start"
+        );
+        assert!(
+            engine.tracks[&2].recovery_pending,
+            "both Dual-NV12 substreams must be keyframes before recovery clears"
+        );
+
+        let recovered = engine
+            .capture_and_encode_video_only()
+            .expect("next forced attempt keys both substreams");
+        let track_frames = recovered
+            .frames
+            .iter()
+            .filter(|frame| frame.track_id == 2)
+            .collect::<Vec<_>>();
+        assert_eq!(track_frames.len(), 2);
+        assert!(track_frames.iter().all(|frame| frame.frame.is_keyframe));
+        assert!(
+            track_frames
+                .iter()
+                .any(|frame| frame.frame.substream_id == 0)
+        );
+        assert!(
+            track_frames
+                .iter()
+                .any(|frame| frame.frame.substream_id == 1)
+        );
+        assert!(!engine.tracks[&2].recovery_pending);
     }
 }
