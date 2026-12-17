@@ -29,6 +29,8 @@ mod annexb;
 mod audio_out;
 /// Pure-Rust AV1 OBU parsing and bitstream sanitizers.
 mod av1;
+/// Per-target local clipboard dispatch with policy, size and queue result accounting.
+mod clipboard_dispatch;
 /// Persistent client settings: identity, role mode, password, server and peers.
 mod config;
 /// Multi-track video decoding for the connecting side.
