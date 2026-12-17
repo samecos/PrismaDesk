@@ -1234,14 +1234,15 @@ impl HostBackend for WinBackend {
                     display.is_seamless_sandbox = true;
                 }
             }
-            let actual = virtual_display
+            let validated = virtual_display
                 .try_revalidate_pending_display_mapping_with_capture(&actual, |display_id| {
                     dxgi.reconfigure_target(CaptureTarget::DesktopDisplay { display_id })
                         .map_err(|err| err.to_string())
                 })
                 .map_err(|err| err.to_string())?;
-            virtual_display.commit_display_topology(actual.clone());
-            topo = actual;
+            virtual_display
+                .commit_display_topology_with_observed(&actual, validated.clone());
+            topo = validated;
         }
 
         if let Capture::Gdi(ref mut gdi) = self.capture {

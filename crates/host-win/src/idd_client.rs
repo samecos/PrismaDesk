@@ -60,8 +60,9 @@ pub struct IddControlResponse {
 /// Only [`IddCommandOutcome::Applied`] carries a driver-confirmed result. Callers must not treat
 /// [`IddCommandOutcome::AcceptedUnverified`] or [`IddCommandOutcome::WrittenUnverified`] as
 /// proof that the command ran, that a monitor arrived in the OS topology, or that this session
-/// owns a virtual display. A matching `ok = false` response is [`IddCommandOutcome::Rejected`]:
-/// the driver explicitly denied that exact request, so it is not an unknown-side-effect outcome.
+/// owns a virtual display. A matching `ok = false` response is [`IddCommandOutcome::Rejected`].
+/// Rejection does not prove absence of side effects: a failed resize may already have replaced the
+/// old arrival with a rollback arrival carrying a new OS identity.
 #[derive(Debug, Clone)]
 pub enum IddCommandOutcome {
     /// The request was never written to the pipe (invalid request or pipe open failure).
@@ -75,13 +76,30 @@ pub enum IddCommandOutcome {
     /// failure, timeout, closed pipe, or malformed/stale/mismatched response). Driver-side effects
     /// are unknown because a partial write or a missing reply cannot prove non-delivery.
     WrittenUnverified(String),
-    /// The driver explicitly rejected the request with matching request, operation and display IDs.
+    /// The driver rejected the matching request. The stable error code distinguishes validation
+    /// before execution from failures after an earlier arrival may already have been replaced.
     Rejected(String),
     /// The driver returned a result that matched the request and reported `ok = true`.
     Applied(IddControlResponse),
 }
 
 impl IddCommandOutcome {
+    /// Returns whether a stable rejection code proves the driver rejected the command before any
+    /// monitor-side effect. Unknown or IddCx execution errors deliberately return false.
+    pub(crate) fn is_pre_execution_rejection(&self) -> bool {
+        match self {
+            Self::Rejected(reason) => matches!(
+                reason.as_str(),
+                "invalid_command"
+                    | "request_id_required"
+                    | "adapter_not_ready"
+                    | "invalid_geometry"
+                    | "monitor_limit"
+            ),
+            _ => false,
+        }
+    }
+
     /// Returns true only for a matching driver acknowledgement with `ok = true`.
     pub fn is_confirmed(&self) -> bool {
         matches!(self, Self::Applied(_))

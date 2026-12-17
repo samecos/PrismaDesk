@@ -227,8 +227,8 @@ impl Drop for DisplayModeRestoreGuard {
 /// release session ownership. [`IddCommandPhase::NotSent`] never reached the driver,
 /// [`IddCommandPhase::AcceptedUnverified`] was written to a legacy write-only pipe without any
 /// result channel, and [`IddCommandPhase::WrittenUnverified`] reached a duplex pipe without a
-/// validated matching confirmation. A matching `ok = false` is an explicit rejection and neither
-/// confirms ownership nor implies unknown driver-side effects.
+/// validated matching confirmation. A matching `ok = false` never confirms ownership; its stable
+/// error code determines whether execution-side effects and cleanup remain possible.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum IddCommandPhase {
     /// The request was never written to the IDD control pipe.
@@ -430,30 +430,40 @@ impl VirtualDisplayController {
             .collect()
     }
 
-    /// Commits the same actual generation used by capture, input, and subsequent reconciliation.
+    /// Commits an unfiltered snapshot used as both OS evidence and the advertised topology.
     ///
-    /// Replaces `topology` with the re-enumerated OS snapshot; failed and pending report entries
-    /// are not recalculated here (call `revalidate_pending_display_mapping` first). Driver identities
-    /// whose IDD output is absent are dropped so a later refresh cannot bind a stale target.
+    /// Production capture paths which remove failed or deliberately removed outputs must call
+    /// [`Self::commit_display_topology_with_observed`] instead. This compatibility entry retains the
+    /// existing behavior for GDI and tests where both views are the same input snapshot.
+    pub fn commit_display_topology(&mut self, topology: DisplayTopology) {
+        self.commit_display_topology_with_observed(&topology.clone(), topology);
+    }
+
+    /// Commits separate OS-observation and advertised generations without conflating their meaning.
     ///
-    /// Session ownership follows the committed generation: a confirmed display that appears
-    /// becomes `Appeared`; an appeared/capturable display that is absent degrades to `Confirmed`
-    /// so ownership is retained; and a `RemovalPending` display is released only when its actual
-    /// virtual output disappears.
-    pub fn commit_display_topology(&mut self, mut topology: DisplayTopology) {
-        let present_virtual_ids: BTreeSet<u32> = topology
+    /// `observed` is the unfiltered OS snapshot and is the only source of disappearance evidence for
+    /// `RemovalPending` ownership, pending-create cleanup and stale driver identities. `validated`
+    /// is the capture-filtered view stored for input, client notifications and video tracks. Thus an
+    /// output withheld from advertising remains present for lifecycle purposes until the OS really
+    /// stops enumerating it.
+    pub fn commit_display_topology_with_observed(
+        &mut self,
+        observed: &DisplayTopology,
+        mut validated: DisplayTopology,
+    ) {
+        let present_virtual_ids: BTreeSet<u32> = observed
             .displays
             .iter()
             .filter(|display| display.is_virtual_idd)
             .map(|display| display.display_id)
             .collect();
-        // A real post-remove enumeration confirms cleanup even when the remove reply was lost.
+        // Only the unfiltered OS generation can prove cleanup; the advertising filter cannot.
         self.pending_idd_cleanup.retain(|display_id, cleanup| {
             !cleanup.remove_attempted || present_virtual_ids.contains(display_id)
         });
         // An unconfirmed create is never promoted into the committed topology, even if a delayed
         // OS arrival appears before its teardown remove completes.
-        topology.displays.retain(|display| {
+        validated.displays.retain(|display| {
             !(display.is_virtual_idd && self.pending_idd_cleanup.contains_key(&display.display_id))
         });
         self.idd_identities
@@ -476,7 +486,7 @@ impl VirtualDisplayController {
                 IddOwnershipState::RemovalPending => present,
             }
         });
-        self.topology = topology;
+        self.topology = validated;
     }
 
     /// Ranks one provisional output against one actual OS output, or returns `None` when they
@@ -1467,12 +1477,9 @@ impl VirtualDisplayController {
         }));
         let phase = IddCommandPhase::from_outcome(&outcome);
         if phase != IddCommandPhase::Confirmed {
-            // Only an attempted write with an unknown result needs cleanup. Parameter/open failures
-            // and a fully matching explicit rejection prove that this create was not executed.
-            if matches!(
-                phase,
-                IddCommandPhase::AcceptedUnverified | IddCommandPhase::WrittenUnverified
-            ) {
+            // Validation/open failures with a stable pre-execution error need no cleanup. All
+            // execution-stage rejections and unknown write results may have created a monitor.
+            if phase != IddCommandPhase::NotSent && !outcome.is_pre_execution_rejection() {
                 self.pending_idd_cleanup
                     .insert(display_id, PendingIddCleanup::default());
             }
@@ -1654,8 +1661,9 @@ impl VirtualDisplayController {
     ///
     /// Only a matching `Applied` response updates or removes the stored OS identity. A legacy
     /// write-only pipe (`AcceptedUnverified`) or a write without a validated confirmation
-    /// (`WrittenUnverified`) clears the stale identity and is never confirmed. `NotSent` and an
-    /// explicit `Rejected` leave the previous identity untouched because the command did not run.
+    /// (`WrittenUnverified`) clears the stale identity and is never confirmed. `NotSent` leaves the
+    /// previous identity untouched. A rejected resize/remove may have replaced the arrival during
+    /// rollback, so its old target identity is always discarded.
     fn record_idd_command_outcome(
         &mut self,
         op: &str,
@@ -1678,7 +1686,13 @@ impl VirtualDisplayController {
                 self.idd_identities.remove(&display_id);
                 false
             }
-            IddCommandOutcome::NotSent(_) | IddCommandOutcome::Rejected(_) => false,
+            IddCommandOutcome::Rejected(_) => {
+                if matches!(op, "resize" | "remove") {
+                    self.idd_identities.remove(&display_id);
+                }
+                false
+            }
+            IddCommandOutcome::NotSent(_) => false,
         }
     }
 
@@ -2571,6 +2585,7 @@ mod tests {
             IddCommandOutcome::WrittenUnverified("mismatched request_id".into()),
             IddCommandOutcome::NotSent("pipe unavailable".into()),
             IddCommandOutcome::Rejected("monitor_limit".into()),
+            IddCommandOutcome::Rejected("iddcx_monitor_arrival_failed".into()),
         ];
         for (index, outcome) in outcomes.into_iter().enumerate() {
             controller.forced_idd_outcomes.push_back(outcome);
@@ -2588,18 +2603,18 @@ mod tests {
                 .keys()
                 .copied()
                 .collect::<Vec<_>>(),
-            vec![100, 101, 102],
-            "legacy writes, timeouts and mismatched replies need cleanup; NotSent/Rejected do not"
+            vec![100, 101, 102, 105],
+            "unknown writes and execution-stage rejection need cleanup; pre-execution rejection does not"
         );
 
         controller.shutdown();
-        assert_eq!(command_ids(&log, "remove"), vec![102, 101, 100]);
+        assert_eq!(command_ids(&log, "remove"), vec![105, 102, 101, 100]);
         assert!(!command_ids(&log, "remove").contains(&5));
         assert!(controller.idd_ownership.is_empty());
         controller.shutdown();
         assert_eq!(
             command_ids(&log, "remove"),
-            vec![102, 101, 100],
+            vec![105, 102, 101, 100],
             "explicit shutdown and Drop share one bounded remove attempt"
         );
 
@@ -2610,13 +2625,13 @@ mod tests {
         let created = controller
             .apply_command(create_command())
             .expect("retry succeeds on a fresh id");
-        assert_eq!(created.displays.last().map(|d| d.display_id), Some(105));
+        assert_eq!(created.displays.last().map(|d| d.display_id), Some(106));
         assert_eq!(
-            controller.idd_ownership.get(&105),
+            controller.idd_ownership.get(&106),
             Some(&IddOwnershipState::Confirmed)
         );
         controller.shutdown();
-        assert_eq!(command_ids(&log, "remove"), vec![102, 101, 100, 105]);
+        assert_eq!(command_ids(&log, "remove"), vec![105, 102, 101, 100, 106]);
     }
 
     #[test]
@@ -2660,8 +2675,17 @@ mod tests {
             physical_display(0),
             virtual_display_with_mode(100, 1920, 1080, 60, 100),
         ]);
-        controller.commit_display_topology(delayed);
-        assert!(controller.pending_idd_cleanup.contains_key(&100));
+        let validated = controller
+            .try_revalidate_pending_display_mapping_with_capture(&delayed, |_| {
+                panic!("pending-cleanup output must not reach capture binding")
+            })
+            .unwrap();
+        assert_eq!(validated.displays.len(), 1);
+        controller.commit_display_topology_with_observed(&delayed, validated);
+        assert!(
+            controller.pending_idd_cleanup.contains_key(&100),
+            "the advertising filter must not be mistaken for OS disappearance"
+        );
         assert_eq!(topology_display_ids(&controller), vec![0]);
         controller.shutdown();
         assert_eq!(
@@ -2670,8 +2694,14 @@ mod tests {
             "a failed cleanup remove is not repeated by explicit shutdown plus Drop"
         );
 
-        controller.commit_display_topology(initial);
-        assert!(controller.pending_idd_cleanup.is_empty());
+        let validated = controller
+            .try_revalidate_pending_display_mapping_with_capture(&initial, |_| Ok(()))
+            .unwrap();
+        controller.commit_display_topology_with_observed(&initial, validated);
+        assert!(
+            controller.pending_idd_cleanup.is_empty(),
+            "only an unfiltered snapshot without the ID releases cleanup"
+        );
     }
 
     #[test]
@@ -3159,6 +3189,53 @@ mod tests {
     }
 
     #[test]
+    fn rejected_resize_and_remove_distrust_cached_os_identity() {
+        let mut controller = VirtualDisplayController::new(topology(Vec::new())).with_dry_run(true);
+        for op in ["resize", "remove"] {
+            controller.idd_identities.insert(
+                100,
+                IddControlResponse {
+                    display_id: 100,
+                    has_os_identity: true,
+                    os_target_id: 7,
+                    ..Default::default()
+                },
+            );
+            assert!(!controller.record_idd_command_outcome(
+                op,
+                100,
+                IddCommandOutcome::Rejected("iddcx_monitor_arrival_failed".into()),
+            ));
+            assert!(
+                controller.idd_os_identity(100).is_none(),
+                "{op} rejection may have produced a rollback arrival with a new target"
+            );
+        }
+
+        controller.idd_identities.insert(
+            100,
+            IddControlResponse {
+                display_id: 100,
+                has_os_identity: true,
+                os_target_id: 7,
+                ..Default::default()
+            },
+        );
+        assert!(!controller.record_idd_command_outcome(
+            "resize",
+            100,
+            IddCommandOutcome::NotSent("pipe unavailable".into()),
+        ));
+        assert_eq!(
+            controller
+                .idd_os_identity(100)
+                .map(|identity| identity.os_target_id),
+            Some(7),
+            "NotSent alone still proves the old arrival was untouched"
+        );
+    }
+
+    #[test]
     fn legacy_write_only_outcome_clears_driver_confirmation_and_is_not_confirmed() {
         let mut controller = VirtualDisplayController::new(topology(Vec::new())).with_dry_run(true);
         let response = IddControlResponse {
@@ -3407,13 +3484,33 @@ mod tests {
             Some(&IddOwnershipState::RemovalPending)
         );
 
-        // Ownership waits until the actual output disappears from a committed topology.
-        controller.commit_display_topology(appeared);
+        // Production filtering withholds the removed output, but only the raw OS snapshot is
+        // allowed to prove disappearance and release RemovalPending ownership.
+        let validated = controller
+            .try_revalidate_pending_display_mapping_with_capture(&appeared, |_| {
+                panic!("removed output must not be rebound for advertising")
+            })
+            .unwrap();
+        assert_eq!(
+            validated
+                .displays
+                .iter()
+                .map(|display| display.display_id)
+                .collect::<Vec<_>>(),
+            vec![0]
+        );
+        controller.commit_display_topology_with_observed(&appeared, validated);
         assert_eq!(
             controller.idd_ownership.get(&100),
             Some(&IddOwnershipState::RemovalPending)
         );
-        controller.commit_display_topology(topology(vec![physical_display(0)]));
+        assert_eq!(topology_display_ids(&controller), vec![0]);
+
+        let gone = topology(vec![physical_display(0)]);
+        let validated = controller
+            .try_revalidate_pending_display_mapping_with_capture(&gone, |_| Ok(()))
+            .unwrap();
+        controller.commit_display_topology_with_observed(&gone, validated);
         assert!(controller.idd_ownership.is_empty());
 
         // Once released by disappearance, teardown must not resend a remove command.

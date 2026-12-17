@@ -2066,15 +2066,16 @@ impl HostSessionEngine {
                     // Replace provisional descriptors in the pending report with the actual OS
                     // generation before committing it for input and tracks.
                     let capture = &mut self.capture;
-                    let actual = self
+                    let validated = self
                         .virtual_display
                         .try_revalidate_pending_display_mapping_with_capture(&actual, |display_id| {
                             capture
                                 .reconfigure_target(CaptureTarget::DesktopDisplay { display_id })
                                 .map_err(|err| err.to_string())
                         })?;
-                    self.virtual_display.commit_display_topology(actual.clone());
-                    updated = actual;
+                    self.virtual_display
+                        .commit_display_topology_with_observed(&actual, validated.clone());
+                    updated = validated;
                 }
                 self.input.mapper_mut().update_from_topology(&updated);
                 actions.push(SessionOutboundAction::Control(
