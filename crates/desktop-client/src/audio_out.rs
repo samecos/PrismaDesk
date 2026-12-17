@@ -123,17 +123,45 @@ impl AvSyncClock {
         self.primary_track.store(track_id, Ordering::Relaxed);
         if let Some(&pts) = self.per_track_video_pts.lock().get(&track_id) {
             self.record_video_pts(pts);
+        } else {
+            self.has_video.store(false, Ordering::Release);
+            self.video_pts_us.store(0, Ordering::Release);
         }
     }
 
     /// Drops timestamps for tracks no longer present and promotes a remaining track when needed.
     ///
-    /// The lowest remaining track id becomes the reference. If no track remains, video validity
-    /// is cleared until a new frame arrives instead of leaving audio locked to a stale primary.
+    /// The lowest remaining track id becomes the reference if the current primary was removed.
+    /// If no track remains, video validity is cleared until a new frame arrives.
     pub fn retain_video_tracks(&self, active_track_ids: &[u16]) {
+        self.retain_video_tracks_with_preference(active_track_ids, None);
+    }
+
+    /// Drops removed tracks while keeping the caller's current primary track as the A/V reference.
+    ///
+    /// An active `preferred_track_id` takes priority over the lowest-id fallback, even when it has
+    /// not reported a frame yet. Only a removed or unspecified preference permits another track to
+    /// become the reference.
+    pub fn retain_video_tracks_with_preference(
+        &self,
+        active_track_ids: &[u16],
+        preferred_track_id: Option<u16>,
+    ) {
         let mut tracks = self.per_track_video_pts.lock();
         tracks.retain(|track_id, _| active_track_ids.contains(track_id));
         let primary = self.primary_track.load(Ordering::Relaxed);
+        if let Some(preferred) = preferred_track_id.filter(|id| active_track_ids.contains(id)) {
+            if primary != preferred {
+                self.primary_track.store(preferred, Ordering::Relaxed);
+                self.has_video.store(false, Ordering::Release);
+                if let Some(&pts) = tracks.get(&preferred) {
+                    self.record_video_pts(pts);
+                } else {
+                    self.video_pts_us.store(0, Ordering::Release);
+                }
+            }
+            return;
+        }
         if active_track_ids.contains(&primary) {
             return;
         }
@@ -340,6 +368,8 @@ struct AudioSharedState {
     queued_us_atomic: AtomicU64,
     /// Total number of packets accepted by `push_packet`.
     packets_received: AtomicU64,
+    /// Cumulative receive count at the latest flush, used to suppress the restart warm-up gap.
+    packets_received_at_flush: AtomicU64,
 }
 
 /// Linear-interpolation stereo resampler + A/V drift compensator owned by the audio output thread.
@@ -361,6 +391,9 @@ struct DriftResampler {
     crossfade_from: Option<([f32; 2], u32)>,
     /// Last queue flush observed by this render-thread-owned resampler.
     observed_flush_generation: u64,
+    /// Runs after the first rendered frame to deterministically test cross-thread mute races.
+    #[cfg(test)]
+    test_after_frame_hook: Option<Box<dyn FnOnce()>>,
 }
 
 impl DriftResampler {
@@ -374,6 +407,8 @@ impl DriftResampler {
             last_pts_us: None,
             crossfade_from: None,
             observed_flush_generation: 0,
+            #[cfg(test)]
+            test_after_frame_hook: None,
         }
     }
 
@@ -582,11 +617,33 @@ impl DriftResampler {
             let r = (blended[1] * vol).clamp(-1.0, 1.0);
             *slot = [l, r];
             sum_sq += f64::from(l * l + r * r) * 0.5;
+            #[cfg(test)]
+            if let Some(hook) = self.test_after_frame_hook.take() {
+                hook();
+            }
+        }
+
+        let latest_flush_generation = shared.flush_generation.load(Ordering::Acquire);
+        if latest_flush_generation != flush_generation || shared.muted.load(Ordering::Acquire) {
+            self.observed_flush_generation = latest_flush_generation;
+            self.current = None;
+            self.frac_idx = 0.0;
+            self.prev_sample = [0.0; 2];
+            self.last_out = [0.0; 2];
+            self.last_pts_us = None;
+            self.crossfade_from = None;
+            out.fill([0.0; 2]);
+            shared.rms_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
+            shared
+                .queued_us_atomic
+                .store(self.current_queued_us(shared), Ordering::Relaxed);
+            return;
         }
 
         if had_underrun
             && !shared.muted.load(Ordering::Relaxed)
-            && shared.packets_received.load(Ordering::Relaxed) > 0
+            && shared.packets_received.load(Ordering::Relaxed)
+                > shared.packets_received_at_flush.load(Ordering::Relaxed)
         {
             clock.inc_underrun();
         }
@@ -659,6 +716,7 @@ impl AudioPlayer {
             rms_bits: AtomicU32::new(0.0f32.to_bits()),
             queued_us_atomic: AtomicU64::new(0),
             packets_received: AtomicU64::new(0),
+            packets_received_at_flush: AtomicU64::new(0),
         });
         let stop = Arc::new(AtomicBool::new(false));
 
@@ -759,6 +817,10 @@ impl AudioPlayer {
     /// Invalidates pending audio and asks the render thread to discard its current chunk.
     fn clear_pending(&self) {
         let mut queue = self.shared.queue.lock();
+        self.shared.packets_received_at_flush.store(
+            self.shared.packets_received.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
         self.shared.flush_generation.fetch_add(1, Ordering::AcqRel);
         queue.chunks.clear();
         queue.total_queued_us = 0;
@@ -1284,6 +1346,31 @@ mod tests {
     }
 
     #[test]
+    fn av_sync_clock_follows_and_retains_the_preferred_primary_track() {
+        let clock = AvSyncClock::new();
+        clock.record_track_video_pts(1, 1_000_000);
+        clock.record_track_video_pts(2, 1_100_000);
+        clock.record_track_video_pts(3, 1_200_000);
+
+        clock.set_primary_track(3);
+        assert_eq!(clock.video_pts_us(), Some(1_200_000));
+        clock.retain_video_tracks_with_preference(&[2, 3], Some(3));
+        assert_eq!(clock.video_pts_us(), Some(1_200_000));
+
+        clock.record_track_video_pts(3, 1_300_000);
+        assert_eq!(clock.video_pts_us(), Some(1_300_000));
+        clock.retain_video_tracks_with_preference(&[2], Some(3));
+        assert_eq!(clock.video_pts_us(), Some(1_100_000));
+
+        let pending_primary = AvSyncClock::new();
+        pending_primary.record_track_video_pts(1, 2_000_000);
+        pending_primary.set_primary_track(3);
+        assert_eq!(pending_primary.video_pts_us(), None);
+        pending_primary.record_track_video_pts(3, 2_100_000);
+        assert_eq!(pending_primary.video_pts_us(), Some(2_100_000));
+    }
+
+    #[test]
     fn audio_mute_flushes_pending_and_current_chunks_without_real_endpoint() {
         let clock = AvSyncClock::new();
         let mut player = AudioPlayer::spawn_headless(clock);
@@ -1317,6 +1404,70 @@ mod tests {
         let queue = player.shared.queue.lock();
         assert_eq!(queue.chunks.len(), 1);
         assert_eq!(queue.chunks[0].start_pts_us, 60_100_000);
+    }
+
+    #[test]
+    fn audio_mute_during_render_zeroes_the_entire_in_flight_block() {
+        let clock = AvSyncClock::new();
+        let mut player = AudioPlayer::spawn_headless(clock);
+        player.stop();
+        let player = Arc::new(player);
+        player.push_packet(make_48khz_sine_packet(1, 60_000_000, 440.0, 0.5));
+
+        let mut resampler = DriftResampler::new();
+        let hook_player = Arc::clone(&player);
+        resampler.test_after_frame_hook = Some(Box::new(move || hook_player.set_muted(true)));
+        let mut out = [[0.0; 2]; 16];
+        resampler.render_stereo(&player.shared, &player.clock, 48_000, None, &mut out);
+
+        assert!(player.is_muted());
+        assert!(out.iter().all(|frame| *frame == [0.0; 2]));
+        assert!(resampler.current.is_none());
+        assert_eq!(resampler.last_pts_us, None);
+        assert_eq!(player.clock.underruns(), 0);
+        assert_eq!(player.rms_level(), 0.0);
+    }
+
+    #[test]
+    fn audio_unmute_warmup_skips_underruns_without_resetting_received_total() {
+        let clock = AvSyncClock::new();
+        let mut player = AudioPlayer::spawn_headless(clock);
+        player.stop();
+        let mut resampler = DriftResampler::new();
+        let mut out = [[0.0; 2]; 960];
+
+        player.push_packet(make_48khz_sine_packet(0, 60_000_000, 440.0, 0.5));
+        resampler.render_stereo(&player.shared, &player.clock, 48_000, None, &mut out);
+        assert_eq!(player.clock.underruns(), 1);
+        assert_eq!(player.telemetry().packets_received, 1);
+
+        for cycle in 1..=5u32 {
+            player.set_muted(true);
+            player.set_muted(false);
+            let underruns_before_warmup = player.clock.underruns();
+            let mut warmup = [[0.0; 2]; 16];
+            resampler.render_stereo(
+                &player.shared,
+                &player.clock,
+                48_000,
+                None,
+                &mut warmup,
+            );
+            assert_eq!(player.clock.underruns(), underruns_before_warmup);
+
+            player.push_packet(make_48khz_sine_packet(
+                cycle,
+                60_100_000 + u64::from(cycle) * 10_000,
+                440.0,
+                0.5,
+            ));
+            assert_eq!(player.telemetry().packets_received, u64::from(cycle) + 1);
+            resampler.render_stereo(&player.shared, &player.clock, 48_000, None, &mut out);
+            assert_eq!(player.clock.underruns(), underruns_before_warmup + 1);
+        }
+
+        assert_eq!(player.telemetry().packets_received, 6);
+        assert_eq!(player.clock.underruns(), 6);
     }
 
     fn verify_plus_35ms_skew_convergence(mut player: AudioPlayer, label: &str) {
