@@ -637,8 +637,9 @@ struct Viewer {
     satellites_rx: std_mpsc::Receiver<SequencedSatelliteEvent>,
     /// Whether native satellite windows are currently open for this session.
     satellites_open: bool,
-    /// Subscribed `(track_id, display_id)` set last applied to the satellite windows.
-    satellite_track_displays: Vec<(u16, u32)>,
+    /// Subscribed `(track_id, display_id, decoder_generation)` bindings last applied to the
+    /// satellite windows.
+    satellite_track_displays: Vec<(u16, u32, u64)>,
     /// Last cursor dedup key forwarded to satellite windows, if any.
     last_cursor_key_sent: Option<SatelliteCursorDedupKey>,
     /// Display `surface_id` most recently targeted by the pointer.
@@ -5551,20 +5552,35 @@ fn should_resync_satellites(
             || display_delta.local_changed)
 }
 
+/// Returns the requested `(track_id, decoder_generation)` binding for `display_id`.
+fn track_binding_for_display(
+    track_displays: &[(u16, u32, u64)],
+    display_id: u32,
+) -> (u16, u64) {
+    track_displays
+        .iter()
+        .find(|(_, target_id, _)| *target_id == display_id)
+        .map_or((display_id as u16, 0), |&(track_id, _, generation)| {
+            (track_id, generation)
+        })
+}
+
 /// Minimal satellite-window operations needed to reconcile track sinks with native windows.
 trait SatelliteSyncBackend {
-    /// Returns display IDs whose existing windows will be removed or replaced by the sync.
+    /// Returns display IDs whose existing windows will be removed, replaced or rebound by the
+    /// sync, including displays whose window switches to another track or decoder generation.
     fn displays_to_replace_or_remove(
         &self,
         displays: &[DisplayDescriptor],
         mapping_report: Option<&DisplayMappingReport>,
+        track_displays: &[(u16, u32, u64)],
     ) -> Vec<u32>;
     /// Synchronizes satellite windows with the topology and mapping report.
     fn sync_topology(
         &mut self,
         displays: &[DisplayDescriptor],
         mapping_report: Option<&DisplayMappingReport>,
-        track_displays: &[(u16, u32)],
+        track_displays: &[(u16, u32, u64)],
     ) -> Result<(), String>;
     /// Returns a frame sink for `display_id`'s current window, or `None` when absent.
     fn make_frame_sink(&self, display_id: u32) -> Option<RgbaFrameSink>;
@@ -5575,26 +5591,27 @@ impl SatelliteSyncBackend for SatelliteWindowManager {
         &self,
         displays: &[DisplayDescriptor],
         mapping_report: Option<&DisplayMappingReport>,
+        track_displays: &[(u16, u32, u64)],
     ) -> Vec<u32> {
-        SatelliteWindowManager::displays_to_replace_or_remove(self, displays, mapping_report)
+        SatelliteWindowManager::displays_to_replace_or_remove(
+            self,
+            displays,
+            mapping_report,
+            |display_id| track_binding_for_display(track_displays, display_id),
+        )
     }
 
     fn sync_topology(
         &mut self,
         displays: &[DisplayDescriptor],
         mapping_report: Option<&DisplayMappingReport>,
-        track_displays: &[(u16, u32)],
+        track_displays: &[(u16, u32, u64)],
     ) -> Result<(), String> {
         SatelliteWindowManager::sync_topology(
             self,
             displays,
             mapping_report,
-            |display_id| {
-                track_displays
-                    .iter()
-                    .find(|(_, target_id)| *target_id == display_id)
-                    .map_or(display_id as u16, |(track_id, _)| *track_id)
-            },
+            |display_id| track_binding_for_display(track_displays, display_id),
             true,
         )
     }
@@ -5604,7 +5621,7 @@ impl SatelliteSyncBackend for SatelliteWindowManager {
     }
 }
 
-/// Returns active, configured tracks backed by a live decoder generation.
+/// Returns active, configured tracks paired with their live decoder generation.
 ///
 /// Only these tracks represent real subscriptions; a configured track without a spawned
 /// decoder or a decoder generation whose subscription was removed is excluded.
@@ -5612,19 +5629,20 @@ fn subscribed_track_displays_from(
     active_track_ids: impl IntoIterator<Item = u16>,
     mut display_for_track: impl FnMut(u16) -> Option<u32>,
     mut active_generation: impl FnMut(u16) -> Option<u64>,
-) -> Vec<(u16, u32)> {
+) -> Vec<(u16, u32, u64)> {
     active_track_ids
         .into_iter()
         .filter_map(|track_id| {
             let display_id = display_for_track(track_id)?;
-            active_generation(track_id)?;
-            Some((track_id, display_id))
+            let generation = active_generation(track_id)?;
+            Some((track_id, display_id, generation))
         })
         .collect()
 }
 
-/// Lists the subscribed outputs that currently have a decoder-backed track.
-fn subscribed_track_displays(viewer: &Viewer) -> Vec<(u16, u32)> {
+/// Lists the subscribed outputs that currently have a decoder-backed track, including each
+/// track's live decoder generation so track rebuilds are detected as window binding changes.
+fn subscribed_track_displays(viewer: &Viewer) -> Vec<(u16, u32, u64)> {
     subscribed_track_displays_from(
         viewer.remote.session.active_track_ids(),
         |track_id| {
@@ -5641,22 +5659,25 @@ fn subscribed_track_displays(viewer: &Viewer) -> Vec<(u16, u32)> {
 /// Keeps only display descriptors whose output owns a subscribed, active track.
 fn satellite_displays_for_tracks(
     displays: &[DisplayDescriptor],
-    track_displays: &[(u16, u32)],
+    track_displays: &[(u16, u32, u64)],
 ) -> Vec<DisplayDescriptor> {
     displays
         .iter()
         .filter(|display| {
             track_displays
                 .iter()
-                .any(|(_, target_id)| *target_id == display.display_id)
+                .any(|(_, target_id, _)| *target_id == display.display_id)
         })
         .cloned()
         .collect()
 }
 
 /// Returns whether the subscribed track/display set differs from the last satellite sync.
-fn satellite_track_displays_changed(previous: &[(u16, u32)], current: &[(u16, u32)]) -> bool {
-    let normalize = |entries: &[(u16, u32)]| {
+fn satellite_track_displays_changed(
+    previous: &[(u16, u32, u64)],
+    current: &[(u16, u32, u64)],
+) -> bool {
+    let normalize = |entries: &[(u16, u32, u64)]| {
         let mut entries = entries.to_vec();
         entries.sort_unstable();
         entries.dedup();
@@ -5683,7 +5704,7 @@ fn satellite_track_set_changed(viewer: &Viewer) -> bool {
 /// blocked.
 #[allow(clippy::too_many_arguments)]
 fn satellite_input_ready_from(
-    subscribed_tracks: &[(u16, u32)],
+    subscribed_tracks: &[(u16, u32, u64)],
     arrived: &[u32],
     mut current_track_pts_us: impl FnMut(u16) -> Option<u64>,
     telemetry: Option<SwapChainTelemetry>,
@@ -5700,9 +5721,9 @@ fn satellite_input_ready_from(
     if event_generation != current_generation {
         return false;
     }
-    let Some(&(track_id, _)) = subscribed_tracks
+    let Some(&(track_id, _, _)) = subscribed_tracks
         .iter()
-        .find(|(_, target_id)| *target_id == display_id)
+        .find(|(_, target_id, _)| *target_id == display_id)
     else {
         return false;
     };
@@ -5757,13 +5778,13 @@ fn sync_satellite_windows_with_report(
     backend: &mut impl SatelliteSyncBackend,
     displays: &[DisplayDescriptor],
     mapping_report: Option<&DisplayMappingReport>,
-    track_displays: &[(u16, u32)],
+    track_displays: &[(u16, u32, u64)],
     mut set_sink: impl FnMut(u16, Option<RgbaFrameSink>),
     mut request_keyframe: impl FnMut(u16),
 ) -> Result<(), String> {
     let displays = satellite_displays_for_tracks(displays, track_displays);
-    let replaced_displays = backend.displays_to_replace_or_remove(&displays, mapping_report);
-    for &(track_id, display_id) in track_displays {
+    let replaced_displays = backend.displays_to_replace_or_remove(&displays, mapping_report, track_displays);
+    for &(track_id, display_id, _) in track_displays {
         if replaced_displays.contains(&display_id) {
             set_sink(track_id, None);
         }
@@ -5771,12 +5792,12 @@ fn sync_satellite_windows_with_report(
     let result = backend.sync_topology(&displays, mapping_report, track_displays);
     // Replaced windows start with an empty mailbox; ask the host for a fresh keyframe so they
     // show the current desktop without waiting for the next natural frame.
-    for &(track_id, display_id) in track_displays {
+    for &(track_id, display_id, _) in track_displays {
         if replaced_displays.contains(&display_id) {
             request_keyframe(track_id);
         }
     }
-    for &(track_id, display_id) in track_displays {
+    for &(track_id, display_id, _) in track_displays {
         let sink = backend.make_frame_sink(display_id);
         set_sink(track_id, sink);
     }
@@ -5789,7 +5810,7 @@ fn sync_satellite_windows_with(
     backend: &mut impl SatelliteSyncBackend,
     displays: &[DisplayDescriptor],
     mapping_report: Option<&DisplayMappingReport>,
-    track_displays: &[(u16, u32)],
+    track_displays: &[(u16, u32, u64)],
     set_sink: impl FnMut(u16, Option<RgbaFrameSink>),
     request_keyframe: impl FnMut(u16),
 ) -> Result<(), String> {
@@ -7015,6 +7036,7 @@ mod tests {
                 &self,
                 _displays: &[DisplayDescriptor],
                 _mapping_report: Option<&DisplayMappingReport>,
+                _track_displays: &[(u16, u32, u64)],
             ) -> Vec<u32> {
                 self.replaced.clone()
             }
@@ -7023,7 +7045,7 @@ mod tests {
                 &mut self,
                 _displays: &[DisplayDescriptor],
                 _mapping_report: Option<&DisplayMappingReport>,
-                _track_displays: &[(u16, u32)],
+                _track_displays: &[(u16, u32, u64)],
             ) -> Result<(), String> {
                 self.sync_result.clone()
             }
@@ -7052,7 +7074,7 @@ mod tests {
             hdr_enabled: false,
         };
         let displays = vec![display(10), display(20), display(30), display(40)];
-        let track_displays = [(1u16, 10u32), (2, 20), (3, 30), (4, 40)];
+        let track_displays = [(1u16, 10u32, 1u64), (2, 20, 1), (3, 30, 1), (4, 40, 1)];
         let mut backend = FakeBackend {
             replaced: vec![20, 30],
             open_windows: vec![10, 20, 40],
@@ -7116,6 +7138,7 @@ mod tests {
                 &self,
                 _displays: &[DisplayDescriptor],
                 _mapping_report: Option<&DisplayMappingReport>,
+                _track_displays: &[(u16, u32, u64)],
             ) -> Vec<u32> {
                 self.replaced.clone()
             }
@@ -7123,7 +7146,7 @@ mod tests {
                 &mut self,
                 _displays: &[DisplayDescriptor],
                 _mapping_report: Option<&DisplayMappingReport>,
-                _track_displays: &[(u16, u32)],
+                _track_displays: &[(u16, u32, u64)],
             ) -> Result<(), String> {
                 Ok(())
             }
@@ -7150,7 +7173,7 @@ mod tests {
             hdr_enabled: false,
         };
         let displays = vec![display(10), display(20)];
-        let track_displays = [(1u16, 10u32), (2, 20), (3, 30)];
+        let track_displays = [(1u16, 10u32, 1u64), (2, 20, 1), (3, 30, 1)];
         let mut backend = FakeBackend {
             replaced: vec![10, 30],
             open: vec![10, 20],
@@ -7200,8 +7223,8 @@ mod tests {
         );
         assert_eq!(
             tracks,
-            vec![(1, 10), (3, 30)],
-            "configured tracks without a live decoder generation or an active subscription are excluded"
+            vec![(1, 10, 1), (3, 30, 3)],
+            "configured tracks carry their live decoder generation and exclude missing subscriptions"
         );
     }
 
@@ -7210,7 +7233,7 @@ mod tests {
         struct RecordingBackend {
             open_windows: Vec<u32>,
             synced_displays: Vec<u32>,
-            synced_tracks: Vec<(u16, u32)>,
+            synced_tracks: Vec<(u16, u32, u64)>,
         }
 
         impl SatelliteSyncBackend for RecordingBackend {
@@ -7218,6 +7241,7 @@ mod tests {
                 &self,
                 displays: &[DisplayDescriptor],
                 _mapping_report: Option<&DisplayMappingReport>,
+                _track_displays: &[(u16, u32, u64)],
             ) -> Vec<u32> {
                 self.open_windows
                     .iter()
@@ -7230,7 +7254,7 @@ mod tests {
                 &mut self,
                 displays: &[DisplayDescriptor],
                 _mapping_report: Option<&DisplayMappingReport>,
-                track_displays: &[(u16, u32)],
+                track_displays: &[(u16, u32, u64)],
             ) -> Result<(), String> {
                 self.synced_displays = displays.iter().map(|d| d.display_id).collect();
                 self.synced_tracks = track_displays.to_vec();
@@ -7267,7 +7291,7 @@ mod tests {
             synced_displays: Vec::new(),
             synced_tracks: Vec::new(),
         };
-        let track_displays = [(1u16, 10u32), (2, 20)];
+        let track_displays = [(1u16, 10u32, 1u64), (2, 20, 1)];
         let mut called = Vec::new();
         let result = sync_satellite_windows_with(
             &mut backend,
@@ -7310,18 +7334,25 @@ mod tests {
     fn satellite_track_set_changes_detect_unsubscribe_and_track_replacement() {
         assert!(!satellite_track_displays_changed(&[], &[]));
         assert!(!satellite_track_displays_changed(
-            &[(1, 10), (2, 20)],
-            &[(2, 20), (1, 10)]
+            &[(1, 10, 1), (2, 20, 1)],
+            &[(2, 20, 1), (1, 10, 1)]
         ));
         assert!(satellite_track_displays_changed(
-            &[(1, 10), (2, 20)],
-            &[(1, 10)]
+            &[(1, 10, 1), (2, 20, 1)],
+            &[(1, 10, 1)]
         ));
         assert!(satellite_track_displays_changed(
-            &[(1, 10)],
-            &[(1, 10), (2, 20)]
+            &[(1, 10, 1)],
+            &[(1, 10, 1), (2, 20, 1)]
         ));
-        assert!(satellite_track_displays_changed(&[(1, 10)], &[(2, 10)]));
+        assert!(satellite_track_displays_changed(
+            &[(1, 10, 1)],
+            &[(2, 10, 1)]
+        ));
+        assert!(satellite_track_displays_changed(
+            &[(1, 10, 1)],
+            &[(1, 10, 2)],
+            ));
     }
 
     #[test]
@@ -7334,7 +7365,7 @@ mod tests {
                 last_capture_pts_us,
                 ..Default::default()
             };
-        let subscribed = [(1u16, 10u32), (2, 20)];
+        let subscribed = [(1u16, 10u32, 1u64), (2, 20, 1)];
         let arrived = [10u32, 20];
         let current_pts = |track_id: u16| match track_id {
             1 => Some(500),
@@ -7952,6 +7983,153 @@ mod tests {
         assert_eq!(recovered.presented.total, 1);
         assert_eq!(recovered.presented_history_total, 2);
         assert!(recovered.has_present_receipt);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn reused_satellite_window_rotates_receipts_so_rebuilt_track_does_not_falsely_present() {
+        use crate::satellite_win::{SatelliteDisplaySpec, SatelliteWindowManager, synthetic_monitor};
+        use crate::viewer::EncodedChunk;
+        use crate::viewer::connection_recovery::ConnectionPhase;
+        use crate::viewer::track_metrics::test_sink;
+        use bytes::Bytes;
+        use prismadesk_proto::{ChromaFormat, VideoCodec};
+        use std::sync::mpsc;
+
+        let (tx, _rx) = mpsc::channel();
+        let mut mgr = SatelliteWindowManager::new(tx);
+        let monitor = synthetic_monitor();
+        let spec = |track_id: u16, track_generation: u64| SatelliteDisplaySpec {
+            display_id: 10,
+            track_id,
+            track_generation,
+            name: "DISPLAY10".into(),
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60,
+        };
+        let receipt = |mgr: &SatelliteWindowManager| {
+            mgr.telemetry(10).map(|t| PresentReceipt {
+                generation: t.generation,
+                total: t.frames_presented,
+            })
+        };
+        let push_frame = |sink: &MultiTrackSink| {
+            sink.push_chunk(
+                EncodedChunk {
+                    track_id: 7,
+                    frame_id: 1,
+                    bitstream: Bytes::from_static(&[0]),
+                    aux_chroma_bitstream: None,
+                    width: 640,
+                    height: 480,
+                    is_keyframe: true,
+                    is_intra_refresh: false,
+                    codec: VideoCodec::Hevc,
+                    chroma: ChromaFormat::Yuv420,
+                },
+                100,
+            );
+            sink.note_uploaded(7);
+        };
+
+        // The old track already presented 600 frames in window generation 1.
+        mgr.test_insert_window(spec(42, 1), monitor, 1, 600);
+        let old_receipt = receipt(&mgr).expect("old telemetry");
+        assert_eq!(
+            old_receipt,
+            PresentReceipt {
+                generation: 1,
+                total: 600
+            }
+        );
+        let old_sink = test_sink();
+        push_frame(&old_sink);
+        let base = Instant::now();
+        let mut old_recovery = RecoveryState::new("lan".into(), base);
+        old_recovery.authenticating(base);
+        old_recovery.authenticated(base);
+        assert!(apply_track_output_state(
+            &old_sink,
+            &mut old_recovery,
+            7,
+            true,
+            Some(old_receipt),
+            base,
+        ));
+        assert_eq!(old_recovery.phase(), ConnectionPhase::Displaying);
+
+        // The track is rebuilt with a new decoder generation while the window is reused, so the
+        // manager rotates the window generation and resets the cumulative present count.
+        mgr.test_open_or_update_window_on(spec(42, 2), monitor, false)
+            .expect("reuse window");
+        let reset_receipt = receipt(&mgr).expect("reset telemetry");
+        assert_ne!(reset_receipt.generation, 0);
+        assert_ne!(reset_receipt.generation, old_receipt.generation);
+        assert_eq!(reset_receipt.total, 0);
+
+        // The rebuilt track's first observation must not turn the old window total into a
+        // present receipt or advance first_frame.
+        let new_sink = test_sink();
+        push_frame(&new_sink);
+        let mut recovery = RecoveryState::new("lan".into(), base);
+        recovery.authenticating(base);
+        recovery.authenticated(base);
+        let reset_at = base + Duration::from_millis(16);
+        assert!(!apply_track_output_state(
+            &new_sink,
+            &mut recovery,
+            7,
+            true,
+            Some(reset_receipt),
+            reset_at,
+        ));
+        assert_eq!(recovery.phase(), ConnectionPhase::AwaitingFirstFrame);
+        let awaiting = new_sink
+            .track_metrics_at(7, reset_at)
+            .expect("awaiting metrics");
+        assert_eq!(awaiting.presented_generation, reset_receipt.generation);
+        assert_eq!(awaiting.presented.total, 0);
+        assert_eq!(awaiting.presented_history_total, 0);
+        assert!(awaiting.awaiting_present_receipt());
+
+        // The first present from the rebuilt track counts as exactly one new present.
+        mgr.test_record_present(10, reset_receipt.generation, 500);
+        let first_receipt = receipt(&mgr).expect("first telemetry");
+        assert_eq!(first_receipt.generation, reset_receipt.generation);
+        assert_eq!(first_receipt.total, 1);
+        let presented_at = base + Duration::from_millis(32);
+        assert!(apply_track_output_state(
+            &new_sink,
+            &mut recovery,
+            7,
+            true,
+            Some(first_receipt),
+            presented_at,
+        ));
+        assert_eq!(recovery.phase(), ConnectionPhase::Displaying);
+        let presented = new_sink
+            .track_metrics_at(7, presented_at)
+            .expect("presented metrics");
+        assert_eq!(presented.presented_generation, reset_receipt.generation);
+        assert_eq!(presented.presented.total, 1);
+        assert_eq!(presented.presented_history_total, 1);
+
+        // Re-observing the same receipt does not count old frames again.
+        let repeated_at = presented_at + Duration::from_millis(16);
+        assert!(!apply_track_output_state(
+            &new_sink,
+            &mut recovery,
+            7,
+            true,
+            Some(first_receipt),
+            repeated_at,
+        ));
+        let repeated = new_sink
+            .track_metrics_at(7, repeated_at)
+            .expect("repeated metrics");
+        assert_eq!(repeated.presented.total, 1);
+        assert_eq!(repeated.presented_history_total, 1);
     }
 
     fn privacy_report(

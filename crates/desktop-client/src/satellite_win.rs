@@ -51,6 +51,11 @@ pub struct SatelliteDisplaySpec {
     pub display_id: u32,
     /// Media track carrying this display's video stream.
     pub track_id: u16,
+    /// Decoder generation of the track bound to this window.
+    ///
+    /// Reusing a window for a different track id or decoder generation starts a fresh window
+    /// generation and resets its present receipts.
+    pub track_generation: u64,
     /// Human-readable remote display name from the topology descriptor.
     pub name: String,
     /// Native frame width in pixels, at least 1.
@@ -72,10 +77,11 @@ impl SatelliteDisplaySpec {
 
     /// Builds a spec from a signaling `DisplayDescriptor`, clamping invalid dimensions and refresh
     /// rates to the minimum accepted values (1x1 at 60 Hz).
-    pub fn from_descriptor(desc: &DisplayDescriptor, track_id: u16) -> Self {
+    pub fn from_descriptor(desc: &DisplayDescriptor, track_id: u16, track_generation: u64) -> Self {
         Self {
             display_id: desc.display_id,
             track_id,
+            track_generation,
             name: desc.name.clone(),
             width: desc.width.max(1),
             height: desc.height.max(1),
@@ -609,6 +615,8 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
         capture_pts_us: u64,
         /// Packed RGBA8 pixels, `width * height * 4` bytes; the `Vec` is recycled between frames.
         rgba: Vec<u8>,
+        /// Window generation that enqueued this frame; stale generations are not counted.
+        generation: u64,
     }
 
     /// Control commands queued from the manager thread for the window thread to drain.
@@ -639,10 +647,13 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
         direct_copy_1to1: AtomicBool,
         /// Current borderless-fullscreen state.
         fullscreen: AtomicBool,
-        /// Cumulative number of frames presented; also the sequence number waited on by blocking
-        /// presenters.
+        /// Current window generation, rotated when a reused window switches track bindings.
+        generation: AtomicU64,
+        /// Cumulative number of frames presented since the current window generation started.
         frames_presented: AtomicU64,
-        /// Capture timestamp in microseconds of the last presented frame.
+        /// Monotonic lifetime present sequence waited on by blocking presenters; never reset.
+        present_sequence: AtomicU64,
+        /// Capture timestamp in microseconds of the last presented frame in this generation.
         last_capture_pts_us: AtomicU64,
         /// Set once the window thread has begun teardown; presenters fail fast after this.
         closed: AtomicBool,
@@ -663,6 +674,85 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
         present_lock: std::sync::Mutex<u64>,
         /// Lock-free presentation telemetry.
         telem: SharedTelemetry,
+    }
+
+    impl SharedFrameMailbox {
+        /// Creates a shared mailbox for a window starting at `generation`.
+        fn new(
+            window_width: u32,
+            window_height: u32,
+            borderless_fullscreen: bool,
+            generation: u64,
+        ) -> Self {
+            Self {
+                latest_frame: Mutex::new(None),
+                cmds: Mutex::new(Vec::new()),
+                present_done: std::sync::Condvar::new(),
+                present_lock: std::sync::Mutex::new(0),
+                telem: SharedTelemetry {
+                    window_width: AtomicU32::new(window_width),
+                    window_height: AtomicU32::new(window_height),
+                    frame_width: AtomicU32::new(0),
+                    frame_height: AtomicU32::new(0),
+                    allow_tearing: AtomicBool::new(false),
+                    direct_copy_1to1: AtomicBool::new(false),
+                    fullscreen: AtomicBool::new(borderless_fullscreen),
+                    generation: AtomicU64::new(generation),
+                    frames_presented: AtomicU64::new(0),
+                    present_sequence: AtomicU64::new(0),
+                    last_capture_pts_us: AtomicU64::new(0),
+                    closed: AtomicBool::new(false),
+                },
+            }
+        }
+
+        /// Switches a reused window to `generation` for a new track binding and resets receipts.
+        ///
+        /// Any not-yet-presented frame queued for the previous track is discarded, the receipt
+        /// counters restart from zero, and in-flight presents from the old generation are ignored
+        /// when they commit telemetry because they no longer match the current generation.
+        fn reset_present_receipts(&self, generation: u64) {
+            self.telem.generation.store(generation, Ordering::Release);
+            *self.latest_frame.lock() = None;
+            let _presented = self
+                .present_lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            self.telem.frames_presented.store(0, Ordering::Release);
+            self.telem.last_capture_pts_us.store(0, Ordering::Release);
+        }
+
+        /// Commits presentation telemetry for one frame after it was presented.
+        ///
+        /// Frames from a superseded generation still advance the blocking-presenter sequence so
+        /// waiters wake, but they never increment the current generation's receipt counters.
+        fn record_present(
+            &self,
+            frame_generation: u64,
+            width: u32,
+            height: u32,
+            capture_pts_us: u64,
+            direct_1to1: bool,
+        ) {
+            let mut presented = self
+                .present_lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if self.telem.generation.load(Ordering::Acquire) == frame_generation {
+                self.telem.frame_width.store(width, Ordering::Relaxed);
+                self.telem.frame_height.store(height, Ordering::Relaxed);
+                self.telem.direct_copy_1to1.store(direct_1to1, Ordering::Relaxed);
+                if capture_pts_us > 0 {
+                    self.telem
+                        .last_capture_pts_us
+                        .store(capture_pts_us, Ordering::Relaxed);
+                }
+                self.telem.frames_presented.fetch_add(1, Ordering::AcqRel);
+            }
+            let sequence = self.telem.present_sequence.fetch_add(1, Ordering::AcqRel) + 1;
+            *presented = sequence;
+            self.present_done.notify_all();
+        }
     }
 
     /// Cancellation guard for one in-progress window-thread startup.
@@ -736,8 +826,10 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
     struct SatelliteWindowWorker {
         /// Remote display identifier this worker serves.
         display_id: u32,
-        /// Unique generation of this window instance, carried by telemetry and every event.
-        generation: u64,
+        /// Media track currently bound to this window.
+        track_id: AtomicU32,
+        /// Decoder generation of the track currently bound to this window.
+        track_generation: AtomicU64,
         /// Local monitor identity and geometry this window was placed on; a different monitor
         /// placement respawns it.
         monitor: LocalMonitorRect,
@@ -767,24 +859,14 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
             input_tx: SatelliteEventSender,
         ) -> Result<Self, String> {
             let display_id = spec.display_id;
-            let mailbox = Arc::new(SharedFrameMailbox {
-                latest_frame: Mutex::new(None),
-                cmds: Mutex::new(Vec::new()),
-                present_done: std::sync::Condvar::new(),
-                present_lock: std::sync::Mutex::new(0),
-                telem: SharedTelemetry {
-                    window_width: AtomicU32::new(spec.width),
-                    window_height: AtomicU32::new(spec.height),
-                    frame_width: AtomicU32::new(0),
-                    frame_height: AtomicU32::new(0),
-                    allow_tearing: AtomicBool::new(false),
-                    direct_copy_1to1: AtomicBool::new(false),
-                    fullscreen: AtomicBool::new(borderless_fullscreen),
-                    frames_presented: AtomicU64::new(0),
-                    last_capture_pts_us: AtomicU64::new(0),
-                    closed: AtomicBool::new(false),
-                },
-            });
+            let track_id = spec.track_id;
+            let track_generation = spec.track_generation;
+            let mailbox = Arc::new(SharedFrameMailbox::new(
+                spec.width,
+                spec.height,
+                borderless_fullscreen,
+                generation,
+            ));
             let stop = Arc::new(AtomicBool::new(false));
             let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<isize, String>>(1);
 
@@ -795,7 +877,6 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
                 .spawn(move || {
                     window_thread_main(
                         spec,
-                        generation,
                         monitor,
                         borderless_fullscreen,
                         show_window,
@@ -833,7 +914,8 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
 
             Ok(Self {
                 display_id,
-                generation,
+                track_id: AtomicU32::new(u32::from(track_id)),
+                track_generation: AtomicU64::new(track_generation),
                 monitor,
                 hwnd_raw,
                 mailbox,
@@ -861,9 +943,11 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
         ///
         /// The buffer is copied (and the previous frame's allocation reused when possible), so
         /// `rgba` may be dropped as soon as this returns. Fails fast if the window is closed or
-        /// the buffer is shorter than `width * height * 4` bytes. When `wait_for_present` is
-        /// `true`, blocks until the frame sequence reaches this frame's sequence number, the
-        /// window closes, or a 2 second timeout expires; the timeout is not an error.
+        /// the buffer is shorter than `width * height * 4` bytes. When `expected_generation` is
+        /// present, the frame is silently dropped if the window generation rotated since the sink
+        /// was handed out. When `wait_for_present` is `true`, blocks until the frame sequence
+        /// reaches this frame's sequence number, the window closes, the generation changes, or a
+        /// 2 second timeout expires; the timeout is not an error.
         fn present_rgba_sync(
             &self,
             width: u32,
@@ -871,6 +955,7 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
             rgba: &[u8],
             capture_pts_us: u64,
             wait_for_present: bool,
+            expected_generation: Option<u64>,
         ) -> Result<(), String> {
             let needed = (width as usize)
                 .checked_mul(height as usize)
@@ -890,14 +975,18 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
                 return Err(format!("satellite window #{} is closed", self.display_id));
             }
 
-            let target_seq = self
-                .mailbox
-                .telem
-                .frames_presented
-                .load(Ordering::Acquire)
-                + 1;
+            let generation = self.generation();
+            if expected_generation.is_some_and(|expected| expected != generation) {
+                // A sink handed out for an earlier window or track generation must never feed
+                // the reused window after its generation rotated.
+                return Ok(());
+            }
+            let target_seq = self.mailbox.telem.present_sequence.load(Ordering::Acquire) + 1;
             {
                 let mut slot = self.mailbox.latest_frame.lock();
+                if self.generation() != generation {
+                    return Ok(());
+                }
                 let mut buf = slot
                     .take()
                     .map(|mut old| {
@@ -911,6 +1000,7 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
                     height,
                     capture_pts_us,
                     rgba: buf,
+                    generation,
                 });
             }
             self.wake();
@@ -922,6 +1012,7 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
                     Duration::from_secs(2),
                     |&mut presented| {
                         presented < target_seq
+                            && self.generation() == generation
                             && !self.mailbox.telem.closed.load(Ordering::Acquire)
                     },
                 );
@@ -935,6 +1026,31 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
             self.wake();
         }
 
+        /// Returns the current window generation, which rotates when the window is reused.
+        fn generation(&self) -> u64 {
+            self.mailbox.telem.generation.load(Ordering::Acquire)
+        }
+
+        /// Returns the `(track_id, track_generation)` binding currently attached to this window.
+        fn track_binding(&self) -> (u16, u64) {
+            (
+                self.track_id.load(Ordering::Acquire) as u16,
+                self.track_generation.load(Ordering::Acquire),
+            )
+        }
+
+        /// Updates the track binding tracked for a reused window.
+        fn set_track_binding(&self, track_id: u16, track_generation: u64) {
+            self.track_id.store(u32::from(track_id), Ordering::Release);
+            self.track_generation
+                .store(track_generation, Ordering::Release);
+        }
+
+        /// Rotates a reused window to `generation` and clears its present receipts.
+        fn reset_present_receipts(&self, generation: u64) {
+            self.mailbox.reset_present_receipts(generation);
+        }
+
         /// Returns a consistent-enough snapshot of the window's presentation telemetry.
         ///
         /// Each field is loaded independently with relaxed ordering (acquire for the counters), so
@@ -944,7 +1060,7 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
             let t = &self.mailbox.telem;
             SwapChainTelemetry {
                 display_id: self.display_id,
-                generation: self.generation,
+                generation: self.generation(),
                 window_width: t.window_width.load(Ordering::Relaxed),
                 window_height: t.window_height.load(Ordering::Relaxed),
                 frame_width: t.frame_width.load(Ordering::Relaxed),
@@ -1020,8 +1136,8 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
     struct WndProcState {
         /// Remote display identifier for emitted events and window updates.
         display_id: u32,
-        /// Unique generation of the window instance that owns this state.
-        generation: u64,
+        /// Shared mailbox whose current window generation stamps every emitted event.
+        mailbox: Arc<SharedFrameMailbox>,
         /// Surface identifier sent with input events; always `display_id as u64`.
         surface_id: u64,
         /// Channel delivering input/focus/fullscreen/close events to the desktop client.
@@ -1060,6 +1176,12 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
     }
 
     impl WndProcState {
+        /// Returns the current window generation, which rotates when a reused window switches
+        /// track bindings.
+        fn generation(&self) -> u64 {
+            self.mailbox.telem.generation.load(Ordering::Acquire)
+        }
+
         /// Recomputes the letterboxed video viewport from the client size and current frame size.
         ///
         /// Falls back to the client size for the frame aspect before the first frame arrives.
@@ -1548,7 +1670,6 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
     #[allow(clippy::too_many_arguments)]
     fn window_thread_main(
         mut spec: SatelliteDisplaySpec,
-        generation: u64,
         target_monitor: LocalMonitorRect,
         start_fullscreen: bool,
         show_window: bool,
@@ -1639,7 +1760,7 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
 
         let mut wnd_state = Box::new(WndProcState {
             display_id: spec.display_id,
-            generation,
+            mailbox: Arc::clone(&mailbox),
             surface_id: u64::from(spec.display_id),
             input_tx: input_tx.clone(),
             client_w: init_cw,
@@ -1819,7 +1940,7 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
                     .store(wnd_state.fullscreen, Ordering::Relaxed);
                 input_tx.emit(SatelliteInputEvent::FullscreenToggled {
                     display_id: wnd_state.display_id,
-                    generation: wnd_state.generation,
+                    generation: wnd_state.generation(),
                     fullscreen: wnd_state.fullscreen,
                 });
             }
@@ -1848,33 +1969,13 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
                 }
                 match presenter.upload_and_present(frame.width, frame.height, &frame.rgba) {
                     Ok(direct_1to1) => {
-                        mailbox
-                            .telem
-                            .frame_width
-                            .store(frame.width, Ordering::Relaxed);
-                        mailbox
-                            .telem
-                            .frame_height
-                            .store(frame.height, Ordering::Relaxed);
-                        mailbox
-                            .telem
-                            .direct_copy_1to1
-                            .store(direct_1to1, Ordering::Relaxed);
-                        if frame.capture_pts_us > 0 {
-                            mailbox
-                                .telem
-                                .last_capture_pts_us
-                                .store(frame.capture_pts_us, Ordering::Relaxed);
-                        }
-                        let new_count = mailbox
-                            .telem
-                            .frames_presented
-                            .fetch_add(1, Ordering::AcqRel)
-                            + 1;
-                        if let Ok(mut guard) = mailbox.present_lock.lock() {
-                            *guard = new_count;
-                            mailbox.present_done.notify_all();
-                        }
+                        mailbox.record_present(
+                            frame.generation,
+                            frame.width,
+                            frame.height,
+                            frame.capture_pts_us,
+                            direct_1to1,
+                        );
                     }
                     Err(e) => {
                         warn!(display_id = wnd_state.display_id, %e, "satellite SwapChain present failed");
@@ -2191,7 +2292,7 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
             WM_SETFOCUS => {
                 st.input_tx.emit(SatelliteInputEvent::FocusChanged {
                     display_id: st.display_id,
-                    generation: st.generation,
+                    generation: st.generation(),
                     focused: true,
                 });
                 LRESULT(0)
@@ -2201,7 +2302,7 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
                 st.fullscreen_hotkey_down = false;
                 st.input_tx.emit(SatelliteInputEvent::FocusChanged {
                     display_id: st.display_id,
-                    generation: st.generation,
+                    generation: st.generation(),
                     focused: false,
                 });
                 LRESULT(0)
@@ -2214,7 +2315,7 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
                 {
                     st.input_tx.emit(SatelliteInputEvent::Input {
                         surface_id: st.surface_id,
-                        generation: st.generation,
+                        generation: st.generation(),
                         event: InputEvent::MouseMoveAbsolute {
                             surface_id: st.surface_id,
                             norm_x,
@@ -2265,7 +2366,7 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
                 if let Some((norm_x, norm_y)) = normalize_viewport_point(x, y, st.viewport, true) {
                     st.input_tx.emit(SatelliteInputEvent::Input {
                         surface_id: st.surface_id,
-                        generation: st.generation,
+                        generation: st.generation(),
                         event: InputEvent::MouseMoveAbsolute {
                             surface_id: st.surface_id,
                             norm_x,
@@ -2275,7 +2376,7 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
                 }
                 st.input_tx.emit(SatelliteInputEvent::Input {
                     surface_id: st.surface_id,
-                    generation: st.generation,
+                    generation: st.generation(),
                     event: InputEvent::MouseButton {
                         surface_id: st.surface_id,
                         button,
@@ -2295,7 +2396,7 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
                 };
                 st.input_tx.emit(SatelliteInputEvent::Input {
                     surface_id: st.surface_id,
-                    generation: st.generation,
+                    generation: st.generation(),
                     event: InputEvent::MouseWheel {
                         surface_id: st.surface_id,
                         delta_x,
@@ -2322,7 +2423,7 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
                             if let Some(text) = read_ime_result_string(himc) {
                                 st.input_tx.emit(SatelliteInputEvent::Input {
                                     surface_id: st.surface_id,
-                                    generation: st.generation,
+                                    generation: st.generation(),
                                     event: InputEvent::UnicodeText { text },
                                 });
                             }
@@ -2388,7 +2489,7 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
 
                 st.input_tx.emit(SatelliteInputEvent::Input {
                     surface_id: st.surface_id,
-                    generation: st.generation,
+                    generation: st.generation(),
                     event: InputEvent::KeyboardKey {
                         scancode,
                         vk_code,
@@ -2404,7 +2505,7 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
                 st.close_req = true;
                 st.input_tx.emit(SatelliteInputEvent::WindowClosed {
                     display_id: st.display_id,
-                    generation: st.generation,
+                    generation: st.generation(),
                 });
                 LRESULT(0)
             }
@@ -2508,12 +2609,12 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
         borderless_fullscreen: bool,
     }
 
-    impl<F: Fn(u32) -> u16> super::TopologySyncBackend for SyncAdapter<'_, F> {
+    impl<F: Fn(u32) -> (u16, u64)> super::TopologySyncBackend for SyncAdapter<'_, F> {
         fn window_snapshots(&self) -> Vec<(u32, u64)> {
             self.inner
                 .windows
                 .iter()
-                .map(|(&display_id, worker)| (display_id, worker.generation))
+                .map(|(&display_id, worker)| (display_id, worker.generation()))
                 .collect()
         }
 
@@ -2526,10 +2627,8 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
             display: &DisplayDescriptor,
             monitor: LocalMonitorRect,
         ) -> Result<(), String> {
-            let spec = SatelliteDisplaySpec::from_descriptor(
-                display,
-                (self.track_for_display)(display.display_id),
-            );
+            let (track_id, track_generation) = (self.track_for_display)(display.display_id);
+            let spec = SatelliteDisplaySpec::from_descriptor(display, track_id, track_generation);
             self.inner
                 .open_or_update_window_on(spec, monitor, self.borderless_fullscreen)
         }
@@ -2544,6 +2643,59 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
                 sink_generations: HashMap::new(),
                 next_generation: 0,
                 show_windows: true,
+            }
+        }
+
+        /// Inserts a headless worker for tests so reuse behavior can be exercised without a window.
+        #[cfg(test)]
+        pub fn test_insert_window(
+            &mut self,
+            spec: SatelliteDisplaySpec,
+            monitor: LocalMonitorRect,
+            generation: u64,
+            frames_presented: u64,
+        ) {
+            let mailbox = Arc::new(SharedFrameMailbox::new(
+                spec.width,
+                spec.height,
+                false,
+                generation,
+            ));
+            for _ in 0..frames_presented {
+                mailbox.record_present(generation, spec.width, spec.height, 42, false);
+            }
+            let worker = Arc::new(SatelliteWindowWorker {
+                display_id: spec.display_id,
+                track_id: AtomicU32::new(u32::from(spec.track_id)),
+                track_generation: AtomicU64::new(spec.track_generation),
+                monitor,
+                hwnd_raw: 0,
+                mailbox,
+                stop: Arc::new(AtomicBool::new(true)),
+                join: Mutex::new(None),
+            });
+            self.sink_generations
+                .insert(spec.display_id, Arc::new(AtomicU64::new(generation)));
+            self.windows.insert(spec.display_id, worker);
+            self.next_generation = self.next_generation.max(generation);
+        }
+
+        /// Records a presentation for `display_id` from `frame_generation` without a window thread.
+        #[cfg(test)]
+        pub fn test_record_present(
+            &self,
+            display_id: u32,
+            frame_generation: u64,
+            capture_pts_us: u64,
+        ) {
+            if let Some(worker) = self.windows.get(&display_id) {
+                worker.mailbox.record_present(
+                    frame_generation,
+                    1920,
+                    1080,
+                    capture_pts_us,
+                    false,
+                );
             }
         }
 
@@ -2567,8 +2719,10 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
         ///
         /// `monitor_slot` is resolved against the current local monitors modulo their count.
         /// If an entry exists, is not closed and already occupies the same monitor identity and
-        /// geometry, only the spec/title update is queued; otherwise the stale entry is shut
-        /// down and a new window thread is spawned on the resolved monitor.
+        /// geometry, the window is reused: a changed `(track_id, track_generation)` binding
+        /// rotates its window generation and resets present receipts before the spec/title update
+        /// is queued. Otherwise the stale entry is shut down and a new window thread is spawned
+        /// on the resolved monitor.
         pub fn open_or_update_window(
             &mut self,
             spec: SatelliteDisplaySpec,
@@ -2583,9 +2737,12 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
         /// Creates or updates a satellite window for `spec` on an explicit local monitor.
         ///
         /// If an entry exists, is not closed and already occupies the same monitor identity and
-        /// geometry, only the spec/title update is queued; otherwise the stale entry is shut
-        /// down and a new window thread with a fresh generation is spawned on `monitor` so a
-        /// mapping receipt or local monitor change can rebind open windows.
+        /// geometry, the window is reused. When the requested `(track_id, track_generation)`
+        /// binding differs from the binding the window was serving, the reused window receives a
+        /// fresh nonzero generation, queued old-track frames are dropped and its present receipts
+        /// are reset so cumulative counts never leak into the new track's metrics. Otherwise the
+        /// stale entry is shut down and a new window thread with a fresh generation is spawned on
+        /// `monitor` so a mapping receipt or local monitor change can rebind open windows.
         pub fn open_or_update_window_on(
             &mut self,
             spec: SatelliteDisplaySpec,
@@ -2593,12 +2750,23 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
             borderless_fullscreen: bool,
         ) -> Result<(), String> {
             let requested = monitor.placement();
-            if let Some(existing) = self.windows.get(&spec.display_id) {
+            let requested_binding = (spec.track_id, spec.track_generation);
+            if let Some(existing) = self.windows.get(&spec.display_id).cloned() {
                 if super::should_reuse_window(
                     existing.mailbox.telem.closed.load(Ordering::Acquire),
                     existing.monitor.placement(),
                     requested,
                 ) {
+                    if existing.track_binding() != requested_binding {
+                        let generation = self.allocate_generation();
+                        existing.reset_present_receipts(generation);
+                        existing.set_track_binding(spec.track_id, spec.track_generation);
+                        let current = self
+                            .sink_generations
+                            .entry(spec.display_id)
+                            .or_insert_with(|| Arc::new(AtomicU64::new(0)));
+                        current.store(generation, Ordering::Release);
+                    }
                     existing.send_cmd(WindowCmd::UpdateSpec(spec));
                     return Ok(());
                 }
@@ -2630,7 +2798,7 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
             &mut self,
             displays: &[DisplayDescriptor],
             mapping_report: Option<&DisplayMappingReport>,
-            track_for_display: impl Fn(u32) -> u16,
+            track_for_display: impl Fn(u32) -> (u16, u64),
             borderless_fullscreen: bool,
         ) -> Result<(), String> {
             let monitors = super::planned_satellite_monitors(displays, mapping_report);
@@ -2642,14 +2810,16 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
             super::sync_topology_windows(&mut adapter, displays, &monitors)
         }
 
-        /// Returns display IDs whose existing windows the next `sync_topology` will remove or
-        /// recreate, using the same placement plan as [`super::SatelliteWindowManager::sync_topology`].
+        /// Returns display IDs whose existing windows the next `sync_topology` will remove,
+        /// recreate or rebind to another track or decoder generation, using the same placement
+        /// plan as [`super::SatelliteWindowManager::sync_topology`].
         pub fn displays_to_replace_or_remove(
             &self,
             displays: &[DisplayDescriptor],
             mapping_report: Option<&DisplayMappingReport>,
+            track_for_display: impl Fn(u32) -> (u16, u64),
         ) -> Vec<u32> {
-            let existing: Vec<(u32, super::MonitorPlacement, bool)> = self
+            let existing: Vec<(u32, super::MonitorPlacement, bool, (u16, u64))> = self
                 .windows
                 .iter()
                 .map(|(&display_id, worker)| {
@@ -2657,11 +2827,12 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
                         display_id,
                         worker.monitor.placement(),
                         worker.mailbox.telem.closed.load(Ordering::Acquire),
+                        worker.track_binding(),
                     )
                 })
                 .collect();
             let requested = super::planned_satellite_monitors(displays, mapping_report);
-            super::windows_invalidated_by_sync(&existing, displays, &requested)
+            super::windows_invalidated_by_sync(&existing, displays, &requested, track_for_display)
         }
 
         /// Forwards a frame to the worker for `display_id` without removing it from the map.
@@ -2681,21 +2852,29 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
                 .windows
                 .get(&display_id)
                 .ok_or_else(|| format!("satellite window #{display_id} not open"))?;
-            worker.present_rgba_sync(width, height, rgba, capture_pts_us, wait_for_present)
+            worker.present_rgba_sync(
+                width,
+                height,
+                rgba,
+                capture_pts_us,
+                wait_for_present,
+                None,
+            )
         }
 
         /// Returns a frame sink that asynchronously presents frames to `display_id`'s worker.
         ///
-        /// The sink holds an `Arc` to the worker, keeping it alive (and its window thread
-        /// running) even if the manager drops its map entry, until the sink itself is dropped.
-        /// Returns `None` if no window is open for `display_id`.
+        /// The sink holds an `Arc` to the worker, but closing or replacing a window actively
+        /// stops and joins its thread, so an outstanding sink never keeps the window alive; its
+        /// generation check merely makes stale sinks inert. Returns `None` if no window is open for
+        /// `display_id`.
         pub fn make_frame_sink(&self, display_id: u32) -> Option<RgbaFrameSink> {
             let worker = self.windows.get(&display_id)?.clone();
-            let generation = worker.generation;
+            let generation = worker.generation();
             let current = self.sink_generations.get(&display_id)?.clone();
             Some(Arc::new(move |view: RgbaFrameView<'_>| {
-                // A sink handed out for an earlier window generation must never feed a replaced
-                // window, even before its old worker thread has fully unwound.
+                // A sink handed out for an earlier window or track generation must never feed a
+                // replaced or rebound window, even before its old worker thread has fully unwound.
                 if current.load(Ordering::Acquire) != generation {
                     return;
                 }
@@ -2707,13 +2886,14 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
                     view.rgba,
                     view.capture_pts_us,
                     false,
+                    Some(generation),
                 );
             }))
         }
 
         /// Returns the generation of the window currently mapped to `display_id`, if any.
         pub fn window_generation(&self, display_id: u32) -> Option<u64> {
-            self.windows.get(&display_id).map(|w| w.generation)
+            self.windows.get(&display_id).map(|w| w.generation())
         }
 
         /// Queues a cursor update for the window matching `cursor.surface_id` (cast to `u32`).
@@ -2744,9 +2924,15 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
         ///
         /// Shutdown signals the worker's stop flag directly instead of waiting for outstanding
         /// [`RgbaFrameSink`] references to drop, so replaced or closed windows exit promptly.
+        /// Any sink previously handed out for this display is invalidated at the same time.
         pub fn close_window(&mut self, display_id: u32) {
             if let Some(worker) = self.windows.remove(&display_id) {
                 worker.shutdown();
+            }
+            // Window generations are always nonzero, so storing zero retires every sink that
+            // still holds the closed window's generation while the slot remains reusable.
+            if let Some(current) = self.sink_generations.get(&display_id) {
+                current.store(0, Ordering::Release);
             }
         }
 
@@ -2923,22 +3109,25 @@ fn planned_satellite_monitors(
     plan_satellite_monitors(displays, &monitors, mapping_report)
 }
 
-/// Returns display IDs whose existing satellite windows a sync will remove or recreate.
+/// Returns display IDs whose existing satellite windows a sync will remove, recreate or rebind
+/// to a different track or decoder generation.
 ///
-/// A window is invalidated when its display left the topology, its worker already closed, or
-/// its requested local monitor identity or geometry differs from the monitor it currently
-/// occupies. Displays with no existing window never appear here because they have no sink that
-/// needs clearing.
+/// A window is invalidated when its display left the topology, its worker already closed, its
+/// requested local monitor identity or geometry differs from the monitor it currently occupies,
+/// or its requested `(track_id, track_generation)` binding differs from the existing window.
+/// Displays with no existing window never appear here because they have no sink that needs
+/// clearing.
 fn windows_invalidated_by_sync(
-    existing_windows: &[(u32, MonitorPlacement, bool)],
+    existing_windows: &[(u32, MonitorPlacement, bool, (u16, u64))],
     displays: &[DisplayDescriptor],
     requested_monitors: &[LocalMonitorRect],
+    track_for_display: impl Fn(u32) -> (u16, u64),
 ) -> Vec<u32> {
     let keep: std::collections::HashSet<u32> =
         displays.iter().map(|display| display.display_id).collect();
     let mut invalidated: Vec<u32> = existing_windows
         .iter()
-        .filter_map(|&(display_id, monitor, closed)| {
+        .filter_map(|&(display_id, monitor, closed, bound_track)| {
             if !keep.contains(&display_id) {
                 return Some(display_id);
             }
@@ -2954,7 +3143,10 @@ fn windows_invalidated_by_sync(
             else {
                 return Some(display_id);
             };
-            (!should_reuse_window(closed, monitor, requested)).then_some(display_id)
+            if !should_reuse_window(closed, monitor, requested) {
+                return Some(display_id);
+            }
+            (track_for_display(display_id) != bound_track).then_some(display_id)
         })
         .collect();
     invalidated.sort_unstable();
@@ -2987,6 +3179,43 @@ impl SatelliteWindowManager {
             #[cfg(not(windows))]
             _input_tx: input_tx,
         }
+    }
+
+    /// Inserts a headless worker for tests so reuse behavior can be exercised without a window.
+    #[cfg(all(test, windows))]
+    pub(crate) fn test_insert_window(
+        &mut self,
+        spec: SatelliteDisplaySpec,
+        monitor: LocalMonitorRect,
+        generation: u64,
+        frames_presented: u64,
+    ) {
+        self.inner
+            .test_insert_window(spec, monitor, generation, frames_presented);
+    }
+
+    /// Reuses or updates a test window on an explicit monitor without creating an HWND.
+    #[cfg(all(test, windows))]
+    pub(crate) fn test_open_or_update_window_on(
+        &mut self,
+        spec: SatelliteDisplaySpec,
+        monitor: LocalMonitorRect,
+        borderless_fullscreen: bool,
+    ) -> Result<(), String> {
+        self.inner
+            .open_or_update_window_on(spec, monitor, borderless_fullscreen)
+    }
+
+    /// Records a presentation for `display_id` from `frame_generation` without a window thread.
+    #[cfg(all(test, windows))]
+    pub(crate) fn test_record_present(
+        &self,
+        display_id: u32,
+        frame_generation: u64,
+        capture_pts_us: u64,
+    ) {
+        self.inner
+            .test_record_present(display_id, frame_generation, capture_pts_us);
     }
 
     /// Controls whether newly created satellite windows immediately call `ShowWindow` (defaults to `true`).
@@ -3039,18 +3268,20 @@ impl SatelliteWindowManager {
     /// Synchronizes open satellite windows against a multi-monitor `DisplayDescriptor` list,
     /// spreading windows across all available local physical monitors.
     ///
-    /// Closes any active window whose `display_id` is absent from `displays`, then creates or
-    /// updates one window per descriptor. When `mapping_report` is present, each remote display
-    /// whose applied descriptor matches a report entry is bound to the local monitor whose
-    /// geometry matches the entry's requested client monitor (preferring mapping over slice
-    /// order); unmapped displays take the first unused monitor and wrap modulo the local count.
-    /// Returns the first window-creation error encountered; every window created or replaced by
-    /// this call is closed again before returning so no partial windows are left open.
+    /// Closes any active window whose `display_id` is absent from `displays`, then creates,
+    /// replaces or reuses one window per descriptor. `track_for_display` returns the requested
+    /// `(track_id, track_generation)` binding; reusing a window for a different binding rotates
+    /// its window generation and resets present receipts. When `mapping_report` is present, each
+    /// remote display whose applied descriptor matches a report entry is bound to the local
+    /// monitor whose geometry matches the entry's requested client monitor (preferring mapping
+    /// over slice order); unmapped displays take the first unused monitor and wrap modulo the
+    /// local count. Returns the first window-creation error encountered; every window created or
+    /// replaced by this call is closed again before returning so no partial windows are left open.
     pub fn sync_topology(
         &mut self,
         displays: &[DisplayDescriptor],
         mapping_report: Option<&DisplayMappingReport>,
-        track_for_display: impl Fn(u32) -> u16,
+        track_for_display: impl Fn(u32) -> (u16, u64),
         borderless_fullscreen: bool,
     ) -> Result<(), String> {
         #[cfg(windows)]
@@ -3065,24 +3296,28 @@ impl SatelliteWindowManager {
         }
     }
 
-    /// Returns the display IDs whose existing satellite windows will be closed or recreated by
-    /// the next [`SatelliteWindowManager::sync_topology`] call with the same displays and report.
+    /// Returns the display IDs whose existing satellite windows will be closed, recreated or
+    /// rebound to another track or decoder generation by the next
+    /// [`SatelliteWindowManager::sync_topology`] call with the same displays, report and track
+    /// bindings.
     ///
     /// Callers clear only these displays' RGBA sinks before syncing so replaced window workers
-    /// can shut down, while sinks for reused windows stay bound. Always empty on non-Windows.
+    /// can shut down and rebound windows start from a fresh sink, while sinks for unchanged
+    /// reused windows stay bound. Always empty on non-Windows.
     pub fn displays_to_replace_or_remove(
         &self,
         displays: &[DisplayDescriptor],
         mapping_report: Option<&DisplayMappingReport>,
+        track_for_display: impl Fn(u32) -> (u16, u64),
     ) -> Vec<u32> {
         #[cfg(windows)]
         {
             self.inner
-                .displays_to_replace_or_remove(displays, mapping_report)
+                .displays_to_replace_or_remove(displays, mapping_report, track_for_display)
         }
         #[cfg(not(windows))]
         {
-            let _ = (displays, mapping_report);
+            let _ = (displays, mapping_report, track_for_display);
             Vec::new()
         }
     }
@@ -3630,26 +3865,33 @@ mod tests {
         let m2 = monitor(3, -1920, 0);
         // 10 stays alive on m0; 20 moves from m1 to m0; 30's worker closed; 50 was removed
         // from the topology; 40 has no existing window yet so there is no sink to clear.
+        let unchanged_track = |display_id: u32| (display_id as u16, 1u64);
         let existing = vec![
-            (10, m0.placement(), false),
-            (20, m1.placement(), false),
-            (30, m2.placement(), true),
-            (50, m1.placement(), false),
+            (10, m0.placement(), false, (10, 1)),
+            (20, m1.placement(), false, (20, 1)),
+            (30, m2.placement(), true, (30, 1)),
+            (50, m1.placement(), false, (50, 1)),
         ];
         let requested = vec![m0, m0, m2, m0];
         assert_eq!(
-            windows_invalidated_by_sync(&existing, &displays, &requested),
+            windows_invalidated_by_sync(&existing, &displays, &requested, unchanged_track),
             vec![20, 30, 50]
         );
         assert_eq!(
-            windows_invalidated_by_sync(&[(10, m0.placement(), false)], &displays[..1], &[]),
+            windows_invalidated_by_sync(
+                &[(10, m0.placement(), false, (10, 1))],
+                &displays[..1],
+                &[],
+                unchanged_track
+            ),
             vec![10]
         );
         // Slot reuse compares physical identity and geometry, not just the slot index.
         let only = windows_invalidated_by_sync(
-            &[(10, m0.placement(), false)],
+            &[(10, m0.placement(), false, (10, 1))],
             &displays[..1],
             &[monitor(9, 0, 0)],
+            unchanged_track,
         );
         assert_eq!(
             only,
@@ -3658,22 +3900,109 @@ mod tests {
         );
         assert_eq!(
             windows_invalidated_by_sync(
-                &[(10, m0.placement(), false)],
+                &[(10, m0.placement(), false, (10, 1))],
                 &displays[..1],
                 &[monitor(1, 0, 1080)],
+                unchanged_track,
             ),
             vec![10],
             "a moved monitor must respawn the window"
         );
         assert!(
             windows_invalidated_by_sync(
-                &[(10, m0.placement(), false)],
+                &[(10, m0.placement(), false, (10, 1))],
                 &displays[..1],
                 &[m0],
+                unchanged_track,
             )
             .is_empty(),
             "the same monitor at the same rectangle keeps its window"
         );
+
+        // A reused window whose track id or decoder generation changed is treated as replaced.
+        let existing = vec![(10, m0.placement(), false, (1u16, 7u64))];
+        assert!(windows_invalidated_by_sync(
+            &existing,
+            &displays[..1],
+            &[m0],
+            |_| (1, 7)
+        )
+        .is_empty());
+        assert_eq!(
+            windows_invalidated_by_sync(&existing, &displays[..1], &[m0], |_| (2, 7)),
+            vec![10],
+            "a replaced track id on the same display must clear the sink and request a keyframe"
+        );
+        assert_eq!(
+            windows_invalidated_by_sync(&existing, &displays[..1], &[m0], |_| (1, 8)),
+            vec![10],
+            "a rebuilt decoder generation for the same track id must also invalidate the binding"
+        );
+    }
+
+    #[test]
+    fn reused_window_track_switch_resets_present_receipts_and_ignores_stale_frames() {
+        let (tx, _rx) = mpsc::channel();
+        let mut mgr = SatelliteWindowManager::new(tx);
+        let monitor = synthetic_monitor();
+        let spec = |track_id: u16, track_generation: u64| SatelliteDisplaySpec {
+            display_id: 10,
+            track_id,
+            track_generation,
+            name: "DISPLAY10".into(),
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60,
+        };
+
+        let initial = spec(1, 1);
+        mgr.inner
+            .test_insert_window(initial.clone(), monitor, 1, 600);
+        let before = mgr.telemetry(10).expect("window telemetry");
+        assert_eq!((before.generation, before.frames_presented), (1, 600));
+
+        // The same track id receives a rebuilt decoder generation while the window is reused:
+        // it gets a fresh nonzero generation and its cumulative present count starts at zero.
+        mgr.inner
+            .open_or_update_window_on(spec(1, 2), monitor, false)
+            .expect("reuse window");
+        assert_eq!(mgr.active_display_ids(), vec![10]);
+        let switched = mgr.telemetry(10).expect("reused window telemetry");
+        assert_ne!(switched.generation, 0);
+        assert_ne!(switched.generation, before.generation);
+        assert_eq!(switched.frames_presented, 0);
+        assert_eq!(switched.last_capture_pts_us, 0);
+        assert_eq!(mgr.window_generation(10), Some(switched.generation));
+
+        // An in-flight frame tagged with the old generation cannot enter the new receipt.
+        mgr.inner.test_record_present(10, before.generation, 77);
+        let stale = mgr.telemetry(10).expect("telemetry after stale present");
+        assert_eq!(stale.frames_presented, 0);
+        assert_eq!(stale.last_capture_pts_us, 0);
+
+        // The first present from the new track counts as exactly one frame.
+        mgr.inner.test_record_present(10, switched.generation, 555);
+        let first = mgr.telemetry(10).expect("telemetry after new present");
+        assert_eq!(first.generation, switched.generation);
+        assert_eq!(first.frames_presented, 1);
+        assert_eq!(first.last_capture_pts_us, 555);
+
+        // Re-applying the same binding keeps the generation and count intact.
+        mgr.inner
+            .open_or_update_window_on(spec(1, 2), monitor, false)
+            .expect("reuse window again");
+        let unchanged = mgr.telemetry(10).expect("unchanged telemetry");
+        assert_eq!(unchanged.generation, switched.generation);
+        assert_eq!(unchanged.frames_presented, 1);
+
+        // Replacing the track id on the same display also rotates and resets receipts.
+        mgr.inner
+            .open_or_update_window_on(spec(2, 1), monitor, false)
+            .expect("reuse window for replacement track");
+        let replaced = mgr.telemetry(10).expect("replacement telemetry");
+        assert!(replaced.generation > switched.generation);
+        assert_eq!(replaced.frames_presented, 0);
+        assert_eq!(replaced.last_capture_pts_us, 0);
     }
 
     #[test]
@@ -3853,6 +4182,7 @@ mod tests {
         let spec = SatelliteDisplaySpec {
             display_id: 2,
             track_id: 1,
+            track_generation: 1,
             name: "4K Test Monitor".into(),
             width: 3840,
             height: 2160,
@@ -3906,6 +4236,7 @@ mod tests {
             SatelliteDisplaySpec {
                 display_id: 3,
                 track_id: 2,
+                track_generation: 1,
                 name: "1:1 Direct Copy Test".into(),
                 width: 640,
                 height: 360,
