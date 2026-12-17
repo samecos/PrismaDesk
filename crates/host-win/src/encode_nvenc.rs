@@ -339,7 +339,7 @@ pub struct NvencSessionConfig {
     pub requested_quality_mode: EncodeQualityMode,
     /// Actual quality/rate-control mode after codec and chroma negotiation.
     pub quality_mode: EncodeQualityMode,
-    /// Why the actual mode differs from the requested hardware-lossless mode.
+    /// Why the actual mode differs from the requested quality mode.
     pub degradation_reason: Option<&'static str>,
     /// Encoder width in pixels; even (negotiation clears the low bit).
     pub width: u32,
@@ -641,9 +641,14 @@ impl NvencSessionConfig {
         max_bitrate_kbps: u32,
     ) -> Self {
         let quality_mode = Self::actual_quality_mode(codec, ChromaFormat::Yuv420, requested_mode);
-        let degradation_reason = (quality_mode != requested_mode).then_some(
-            "native HEVC 4:4:4 const-QP-0 lossless is unavailable; using 4:2:0 with low-latency rate control",
-        );
+        let degradation_reason = (quality_mode != requested_mode).then_some(match requested_mode {
+            EncodeQualityMode::VisualLossless444 => {
+                "visual-lossless 4:4:4 requires 4:4:4 chroma; using 4:2:0 with low-latency rate control"
+            }
+            _ => {
+                "native HEVC 4:4:4 const-QP-0 lossless is unavailable; using 4:2:0 with low-latency rate control"
+            }
+        });
         Self {
             codec,
             chroma: ChromaFormat::Yuv420,
@@ -669,22 +674,34 @@ impl NvencSessionConfig {
 
     /// Returns the actual rate-control tier representable by a codec/chroma pair.
     ///
-    /// Only native HEVC 4:4:4 can retain a hardware-lossless request. Dual-NV12 is a lossy
-    /// 4:4:4 reconstruction path, while single-stream 4:2:0 uses the adaptive lossy tier.
+    /// `AdaptiveWan` stays adaptive for every codec/chroma. `VisualLossless444` is retained only
+    /// for native 4:4:4 and Dual-NV12; single-stream 4:2:0 is the adaptive lossy tier for any
+    /// codec. `HardwareLossless` is retained only for native HEVC 4:4:4, while other 4:4:4
+    /// paths report `VisualLossless444` and 4:2:0 reports `AdaptiveWan`.
     pub fn actual_quality_mode(
         codec: VideoCodec,
         chroma: ChromaFormat,
         requested_mode: EncodeQualityMode,
     ) -> EncodeQualityMode {
-        if requested_mode != EncodeQualityMode::HardwareLossless {
-            return requested_mode;
-        }
-        match (codec, chroma) {
-            (VideoCodec::Hevc, ChromaFormat::Yuv444Native) => EncodeQualityMode::HardwareLossless,
-            (_, ChromaFormat::Yuv444Native | ChromaFormat::Yuv444DualNv12) => {
-                EncodeQualityMode::VisualLossless444
-            }
-            _ => EncodeQualityMode::AdaptiveWan,
+        match requested_mode {
+            EncodeQualityMode::AdaptiveWan => EncodeQualityMode::AdaptiveWan,
+            EncodeQualityMode::VisualLossless444 => match chroma {
+                ChromaFormat::Yuv444Native | ChromaFormat::Yuv444DualNv12 => {
+                    EncodeQualityMode::VisualLossless444
+                }
+                ChromaFormat::Yuv420 | ChromaFormat::LosslessDirtyTile => {
+                    EncodeQualityMode::AdaptiveWan
+                }
+            },
+            EncodeQualityMode::HardwareLossless => match (codec, chroma) {
+                (VideoCodec::Hevc, ChromaFormat::Yuv444Native) => {
+                    EncodeQualityMode::HardwareLossless
+                }
+                (_, ChromaFormat::Yuv444Native | ChromaFormat::Yuv444DualNv12) => {
+                    EncodeQualityMode::VisualLossless444
+                }
+                _ => EncodeQualityMode::AdaptiveWan,
+            },
         }
     }
 
@@ -697,8 +714,13 @@ impl NvencSessionConfig {
         // Mirror the preset/tuning/lossless choices made by `negotiate`.
         let quality_mode = Self::actual_quality_mode(track.codec, track.chroma, track.quality_mode);
         let is_lossless = quality_mode == EncodeQualityMode::HardwareLossless;
-        let degradation_reason = (quality_mode != track.quality_mode)
-            .then_some("reported codec/chroma cannot provide HEVC 4:4:4 const-QP-0 lossless");
+        let degradation_reason =
+            (quality_mode != track.quality_mode).then_some(match track.quality_mode {
+                EncodeQualityMode::VisualLossless444 => {
+                    "reported chroma cannot provide visual-lossless 4:4:4; using the adaptive low-latency tier"
+                }
+                _ => "reported codec/chroma cannot provide HEVC 4:4:4 const-QP-0 lossless",
+            });
         let is_444 = track.chroma == ChromaFormat::Yuv444Native;
         let is_dual = track.chroma == ChromaFormat::Yuv444DualNv12;
         Self {
