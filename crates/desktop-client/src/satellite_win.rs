@@ -117,9 +117,30 @@ pub struct SatelliteCursorUpdate {
     pub shape: Option<SatelliteCursorBitmap>,
 }
 
+/// Stable identity plus full rectangle of one local physical monitor.
+///
+/// Two placements compare equal only when the same physical display identity still occupies the
+/// same virtual-desktop rectangle, so a reused slot that now holds another monitor or a moved or
+/// resized monitor is detected and its satellite window respawned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MonitorPlacement {
+    /// Stable hash of the OS device name, or 0 for a synthetic headless monitor.
+    pub device_id: u64,
+    /// Left edge of the monitor rectangle in virtual-screen pixels.
+    pub left: i32,
+    /// Top edge of the monitor rectangle.
+    pub top: i32,
+    /// Monitor width in pixels.
+    pub width: u32,
+    /// Monitor height in pixels.
+    pub height: u32,
+}
+
 /// Local physical monitor geometry discovered via `EnumDisplayMonitors`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LocalMonitorRect {
+    /// Stable hash of the OS device name, or 0 for the synthetic headless monitor.
+    pub device_id: u64,
     /// Left edge of the full monitor rectangle in virtual-screen pixels.
     pub left: i32,
     /// Top edge of the full monitor rectangle in virtual-screen pixels.
@@ -141,6 +162,17 @@ pub struct LocalMonitorRect {
 }
 
 impl LocalMonitorRect {
+    /// Returns the identity and geometry key used to decide whether a window can be reused.
+    pub fn placement(&self) -> MonitorPlacement {
+        MonitorPlacement {
+            device_id: self.device_id,
+            left: self.left,
+            top: self.top,
+            width: self.width(),
+            height: self.height(),
+        }
+    }
+
     /// Returns the full monitor width in pixels, clamped to at least 1.
     pub fn width(&self) -> u32 {
         (self.right - self.left).max(1) as u32
@@ -160,6 +192,24 @@ impl LocalMonitorRect {
     pub fn work_height(&self) -> u32 {
         (self.work_bottom - self.work_top).max(1) as u32
     }
+}
+
+/// Hashes a NUL-terminated UTF-16 OS device name into a stable 64-bit monitor identity.
+///
+/// Uses FNV-1a over the code units before the first NUL so the same physical output keeps
+/// the same identity across enumeration calls even when its rectangle changes.
+pub fn hash_device_name(name: &[u16]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for &unit in name {
+        if unit == 0 {
+            break;
+        }
+        for byte in unit.to_le_bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    hash
 }
 
 /// Events emitted by satellite windows back to the session controller.
@@ -381,7 +431,7 @@ mod imp {
     use windows::Win32::Graphics::Gdi::{
         BI_RGB, BITMAPINFO, BITMAPINFOHEADER, ClientToScreen, CreateBitmap, CreateDIBSection,
         DIB_RGB_COLORS, DeleteObject, EnumDisplayMonitors, GetMonitorInfoW, HDC, HGDIOBJ, HMONITOR,
-        MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+        MONITOR_DEFAULTTONEAREST, MONITORINFO, MONITORINFOEXW, MonitorFromWindow,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::HiDpi::{
@@ -593,8 +643,9 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
         display_id: u32,
         /// Unique generation of this window instance, carried by telemetry and every event.
         generation: u64,
-        /// Local monitor slot this window was spawned on; a different slot respawns it.
-        monitor_slot: usize,
+        /// Local monitor identity and geometry this window was placed on; a different monitor
+        /// placement respawns it.
+        monitor: LocalMonitorRect,
         /// Raw `HWND` value used to post messages from other threads without sending `HWND`
         /// (which is not `Send`). The window is destroyed before the thread exits.
         hwnd_raw: isize,
@@ -615,7 +666,7 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
         fn spawn(
             spec: SatelliteDisplaySpec,
             generation: u64,
-            monitor_slot: usize,
+            monitor: LocalMonitorRect,
             borderless_fullscreen: bool,
             show_window: bool,
             input_tx: SatelliteEventSender,
@@ -650,7 +701,7 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
                     window_thread_main(
                         spec,
                         generation,
-                        monitor_slot,
+                        monitor,
                         borderless_fullscreen,
                         show_window,
                         input_tx,
@@ -688,7 +739,7 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
             Ok(Self {
                 display_id,
                 generation,
-                monitor_slot,
+                monitor,
                 hwnd_raw,
                 mailbox,
                 stop,
@@ -1391,15 +1442,14 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
     /// message and presentation loop until shutdown.
     ///
     /// Sets per-monitor DPI awareness for this thread, registers the shared window class once,
-    /// places the window on `monitor_slot % monitor_count` (or a synthetic 1920x1080 monitor when
-    /// enumeration is empty), initializes the presenter before showing the window, and reports
-    /// the HWND on `ready_tx`. If startup was cancelled or the handshake receiver is gone, the
-    /// thread tears the window down without entering the main loop.
+    /// places the window on `target_monitor`, initializes the presenter before showing the
+    /// window, and reports the HWND on `ready_tx`. If startup was cancelled or the handshake
+    /// receiver is gone, the thread tears the window down without entering the main loop.
     #[allow(clippy::too_many_arguments)]
     fn window_thread_main(
         mut spec: SatelliteDisplaySpec,
         generation: u64,
-        monitor_slot: usize,
+        target_monitor: LocalMonitorRect,
         start_fullscreen: bool,
         show_window: bool,
         input_tx: SatelliteEventSender,
@@ -1441,22 +1491,7 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
             let _ = RegisterClassExW(&wc);
         });
 
-        let monitors = enumerate_local_monitors_win32();
-        let target_mon = if !monitors.is_empty() {
-            monitors[monitor_slot % monitors.len()]
-        } else {
-            LocalMonitorRect {
-                left: 0,
-                top: 0,
-                right: 1920,
-                bottom: 1080,
-                work_left: 0,
-                work_top: 0,
-                work_right: 1920,
-                work_bottom: 1040,
-                is_primary: true,
-            }
-        };
+        let target_mon = target_monitor;
 
         let (style, ex_style, win_x, win_y, outer_w, outer_h, init_cw, init_ch) =
             if start_fullscreen {
@@ -2323,21 +2358,26 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
             lparam: LPARAM,
         ) -> BOOL {
             let list = &mut *(lparam.0 as *mut Vec<LocalMonitorRect>);
-            let mut mi = MONITORINFO {
-                cbSize: mem::size_of::<MONITORINFO>() as u32,
+            let mut mi = MONITORINFOEXW {
+                monitorInfo: MONITORINFO {
+                    cbSize: mem::size_of::<MONITORINFOEXW>() as u32,
+                    ..Default::default()
+                },
                 ..Default::default()
             };
-            if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            if GetMonitorInfoW(hmon, &mut mi.monitorInfo).as_bool() {
+                let info = mi.monitorInfo;
                 list.push(LocalMonitorRect {
-                    left: mi.rcMonitor.left,
-                    top: mi.rcMonitor.top,
-                    right: mi.rcMonitor.right,
-                    bottom: mi.rcMonitor.bottom,
-                    work_left: mi.rcWork.left,
-                    work_top: mi.rcWork.top,
-                    work_right: mi.rcWork.right,
-                    work_bottom: mi.rcWork.bottom,
-                    is_primary: (mi.dwFlags & 1) != 0,
+                    device_id: super::hash_device_name(&mi.szDevice),
+                    left: info.rcMonitor.left,
+                    top: info.rcMonitor.top,
+                    right: info.rcMonitor.right,
+                    bottom: info.rcMonitor.bottom,
+                    work_left: info.rcWork.left,
+                    work_top: info.rcWork.top,
+                    work_right: info.rcWork.right,
+                    work_bottom: info.rcWork.bottom,
+                    is_primary: (info.dwFlags & 1) != 0,
                 });
             }
             BOOL(1)
@@ -2399,14 +2439,14 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
         fn open_or_update_window(
             &mut self,
             display: &DisplayDescriptor,
-            monitor_slot: usize,
+            monitor: LocalMonitorRect,
         ) -> Result<(), String> {
             let spec = SatelliteDisplaySpec::from_descriptor(
                 display,
                 (self.track_for_display)(display.display_id),
             );
             self.inner
-                .open_or_update_window(spec, monitor_slot, self.borderless_fullscreen)
+                .open_or_update_window_on(spec, monitor, self.borderless_fullscreen)
         }
     }
 
@@ -2440,20 +2480,39 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
 
         /// Creates a satellite window for `spec.display_id` or updates it if one is still open.
         ///
-        /// If an entry exists, is not closed and already occupies `monitor_slot`, only the
-        /// spec/title update is queued; otherwise the stale entry is dropped and a new window
-        /// thread is spawned on `monitor_slot` so a mapping receipt can rebind open windows.
+        /// `monitor_slot` is resolved against the current local monitors modulo their count.
+        /// If an entry exists, is not closed and already occupies the same monitor identity and
+        /// geometry, only the spec/title update is queued; otherwise the stale entry is shut
+        /// down and a new window thread is spawned on the resolved monitor.
         pub fn open_or_update_window(
             &mut self,
             spec: SatelliteDisplaySpec,
             monitor_slot: usize,
             borderless_fullscreen: bool,
         ) -> Result<(), String> {
+            let monitors = super::local_monitors();
+            let monitor = super::target_monitor_for_slot(&monitors, monitor_slot);
+            self.open_or_update_window_on(spec, monitor, borderless_fullscreen)
+        }
+
+        /// Creates or updates a satellite window for `spec` on an explicit local monitor.
+        ///
+        /// If an entry exists, is not closed and already occupies the same monitor identity and
+        /// geometry, only the spec/title update is queued; otherwise the stale entry is shut
+        /// down and a new window thread with a fresh generation is spawned on `monitor` so a
+        /// mapping receipt or local monitor change can rebind open windows.
+        pub fn open_or_update_window_on(
+            &mut self,
+            spec: SatelliteDisplaySpec,
+            monitor: LocalMonitorRect,
+            borderless_fullscreen: bool,
+        ) -> Result<(), String> {
+            let requested = monitor.placement();
             if let Some(existing) = self.windows.get(&spec.display_id) {
                 if super::should_reuse_window(
                     existing.mailbox.telem.closed.load(Ordering::Acquire),
-                    existing.monitor_slot,
-                    monitor_slot,
+                    existing.monitor.placement(),
+                    requested,
                 ) {
                     existing.send_cmd(WindowCmd::UpdateSpec(spec));
                     return Ok(());
@@ -2466,7 +2525,7 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
             let worker = Arc::new(SatelliteWindowWorker::spawn(
                 spec.clone(),
                 generation,
-                monitor_slot,
+                monitor,
                 borderless_fullscreen,
                 self.show_windows,
                 self.input_tx.clone(),
@@ -2489,13 +2548,13 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
             track_for_display: impl Fn(u32) -> u16,
             borderless_fullscreen: bool,
         ) -> Result<(), String> {
-            let slots = super::planned_satellite_monitor_slots(displays, mapping_report);
+            let monitors = super::planned_satellite_monitors(displays, mapping_report);
             let mut adapter = SyncAdapter {
                 inner: self,
                 track_for_display,
                 borderless_fullscreen,
             };
-            super::sync_topology_windows(&mut adapter, displays, &slots)
+            super::sync_topology_windows(&mut adapter, displays, &monitors)
         }
 
         /// Returns display IDs whose existing windows the next `sync_topology` will remove or
@@ -2505,19 +2564,19 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
             displays: &[DisplayDescriptor],
             mapping_report: Option<&DisplayMappingReport>,
         ) -> Vec<u32> {
-            let existing: Vec<(u32, usize, bool)> = self
+            let existing: Vec<(u32, super::MonitorPlacement, bool)> = self
                 .windows
                 .iter()
                 .map(|(&display_id, worker)| {
                     (
                         display_id,
-                        worker.monitor_slot,
+                        worker.monitor.placement(),
                         worker.mailbox.telem.closed.load(Ordering::Acquire),
                     )
                 })
                 .collect();
-            let slots = super::planned_satellite_monitor_slots(displays, mapping_report);
-            super::windows_invalidated_by_sync(&existing, displays, &slots)
+            let requested = super::planned_satellite_monitors(displays, mapping_report);
+            super::windows_invalidated_by_sync(&existing, displays, &requested)
         }
 
         /// Forwards a frame to the worker for `display_id` without removing it from the map.
@@ -2636,15 +2695,15 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
 
 /// Returns whether an existing satellite window worker can be reused for a placement request.
 ///
-/// A worker that is still alive on the requested local monitor slot only needs its spec/title
-/// refreshed; a closed worker or one on a different slot must be replaced so the window can be
-/// rebound to the monitor chosen by the newest mapping report.
+/// A worker that is still alive on the same physical monitor identity and geometry only needs
+/// its spec/title refreshed; a closed worker, a different monitor identity, or a moved or
+/// resized monitor must be replaced so the window covers the current monitor.
 fn should_reuse_window(
     existing_closed: bool,
-    existing_monitor_slot: usize,
-    requested_monitor_slot: usize,
+    existing_monitor: MonitorPlacement,
+    requested_monitor: MonitorPlacement,
 ) -> bool {
-    !existing_closed && existing_monitor_slot == requested_monitor_slot
+    !existing_closed && existing_monitor == requested_monitor
 }
 
 /// Window-set operations used by the topology sync loop with rollback.
@@ -2653,11 +2712,11 @@ trait TopologySyncBackend {
     fn window_snapshots(&self) -> Vec<(u32, u64)>;
     /// Closes the window for `display_id`, actively stopping its thread.
     fn close_window(&mut self, display_id: u32);
-    /// Creates or updates the window for `display` on `monitor_slot`.
+    /// Creates or updates the window for `display` on `monitor`.
     fn open_or_update_window(
         &mut self,
         display: &DisplayDescriptor,
-        monitor_slot: usize,
+        monitor: LocalMonitorRect,
     ) -> Result<(), String>;
 }
 
@@ -2669,7 +2728,7 @@ trait TopologySyncBackend {
 fn sync_topology_windows(
     backend: &mut impl TopologySyncBackend,
     displays: &[DisplayDescriptor],
-    requested_slots: &[usize],
+    requested_monitors: &[LocalMonitorRect],
 ) -> Result<(), String> {
     let before: HashMap<u32, u64> = backend.window_snapshots().into_iter().collect();
     let keep: std::collections::HashSet<u32> =
@@ -2683,8 +2742,8 @@ fn sync_topology_windows(
     for display_id in stale {
         backend.close_window(display_id);
     }
-    for (display, &slot) in displays.iter().zip(requested_slots) {
-        if let Err(err) = backend.open_or_update_window(display, slot) {
+    for (display, monitor) in displays.iter().zip(requested_monitors.iter().copied()) {
+        if let Err(err) = backend.open_or_update_window(display, monitor) {
             let mut rollback: Vec<u32> = backend
                 .window_snapshots()
                 .into_iter()
@@ -2702,36 +2761,99 @@ fn sync_topology_windows(
     Ok(())
 }
 
-/// Computes the local-monitor slots a satellite topology sync would assign to `displays`.
-fn planned_satellite_monitor_slots(
+/// Returns the synthetic 1920x1080 fallback monitor used when Win32 enumeration is empty.
+pub fn synthetic_monitor() -> LocalMonitorRect {
+    LocalMonitorRect {
+        device_id: 0,
+        left: 0,
+        top: 0,
+        right: 1920,
+        bottom: 1080,
+        work_left: 0,
+        work_top: 0,
+        work_right: 1920,
+        work_bottom: 1040,
+        is_primary: true,
+    }
+}
+
+/// Enumerates local monitors with a synthetic 1920x1080 fallback when none are reported.
+pub fn local_monitors() -> Vec<LocalMonitorRect> {
+    let mut monitors = SatelliteWindowManager::enumerate_local_monitors();
+    if monitors.is_empty() {
+        monitors.push(synthetic_monitor());
+    }
+    monitors
+}
+
+/// Resolves a monitor slot against `monitors`, wrapping modulo the monitor count.
+///
+/// Falls back to [`synthetic_monitor`] when `monitors` is empty.
+pub fn target_monitor_for_slot(monitors: &[LocalMonitorRect], slot: usize) -> LocalMonitorRect {
+    if monitors.is_empty() {
+        return synthetic_monitor();
+    }
+    monitors[slot % monitors.len()]
+}
+
+/// Maps each display to the concrete local monitor chosen by the slot planner.
+///
+/// Slots are resolved against `monitors` in `(left, top)` order: mapping-report geometry binds a
+/// display to the matching physical monitor, unmapped displays take the next unused monitor and
+/// wrap modulo the local monitor count, and an empty `monitors` list yields the synthetic
+/// monitor for every display.
+pub fn plan_satellite_monitors(
+    displays: &[DisplayDescriptor],
+    monitors: &[LocalMonitorRect],
+    mapping_report: Option<&DisplayMappingReport>,
+) -> Vec<LocalMonitorRect> {
+    let monitors = if monitors.is_empty() {
+        vec![synthetic_monitor()]
+    } else {
+        monitors.to_vec()
+    };
+    let geometry: Vec<(i32, i32, u32, u32)> = monitors
+        .iter()
+        .map(|monitor| {
+            (
+                monitor.left,
+                monitor.top,
+                monitor.width(),
+                monitor.height(),
+            )
+        })
+        .collect();
+    crate::ui::display_switch::satellite_monitor_slots(displays, &geometry, mapping_report)
+        .into_iter()
+        .map(|slot| target_monitor_for_slot(&monitors, slot))
+        .collect()
+}
+
+/// Computes the concrete local monitors a satellite topology sync would assign to `displays`.
+fn planned_satellite_monitors(
     displays: &[DisplayDescriptor],
     mapping_report: Option<&DisplayMappingReport>,
-) -> Vec<usize> {
-    #[cfg(windows)]
-    let local_monitors: Vec<(i32, i32, u32, u32)> = imp::enumerate_local_monitors_win32()
-        .into_iter()
-        .map(|monitor| (monitor.left, monitor.top, monitor.width(), monitor.height()))
-        .collect();
-    #[cfg(not(windows))]
-    let local_monitors: Vec<(i32, i32, u32, u32)> = Vec::new();
-    crate::ui::display_switch::satellite_monitor_slots(displays, &local_monitors, mapping_report)
+) -> Vec<LocalMonitorRect> {
+    let monitors = local_monitors();
+    plan_satellite_monitors(displays, &monitors, mapping_report)
 }
 
 /// Returns display IDs whose existing satellite windows a sync will remove or recreate.
 ///
 /// A window is invalidated when its display left the topology, its worker already closed, or
-/// the requested local-monitor slot differs from the slot it currently occupies. Displays with
-/// no existing window never appear here because they have no sink that needs clearing.
+/// its requested local monitor identity or geometry differs from the monitor it currently
+/// occupies. Displays with no existing window never appear here because they have no sink that
+/// needs clearing.
 fn windows_invalidated_by_sync(
-    existing_windows: &[(u32, usize, bool)],
+    existing_windows: &[(u32, MonitorPlacement, bool)],
     displays: &[DisplayDescriptor],
-    requested_slots: &[usize],
+    requested_monitors: &[LocalMonitorRect],
 ) -> Vec<u32> {
     let keep: std::collections::HashSet<u32> =
         displays.iter().map(|display| display.display_id).collect();
     let mut invalidated: Vec<u32> = existing_windows
         .iter()
-        .filter_map(|&(display_id, monitor_slot, closed)| {
+        .filter_map(|&(display_id, monitor, closed)| {
             if !keep.contains(&display_id) {
                 return Some(display_id);
             }
@@ -2741,11 +2863,13 @@ fn windows_invalidated_by_sync(
             else {
                 return Some(display_id);
             };
-            let requested = requested_slots
+            let Some(requested) = requested_monitors
                 .get(display_index)
-                .copied()
-                .unwrap_or(usize::MAX);
-            (!should_reuse_window(closed, monitor_slot, requested)).then_some(display_id)
+                .map(LocalMonitorRect::placement)
+            else {
+                return Some(display_id);
+            };
+            (!should_reuse_window(closed, monitor, requested)).then_some(display_id)
         })
         .collect();
     invalidated.sort_unstable();
@@ -2804,9 +2928,10 @@ impl SatelliteWindowManager {
 
     /// Spawns or updates a native satellite window for `spec`, placing it on `monitor_slot`.
     ///
-    /// `monitor_slot` is reduced modulo the local monitor count. When `borderless_fullscreen` is
-    /// `true` the new window covers its target monitor without a frame; otherwise it is created
-    /// as a centered overlapped window sized to its work area. On non-Windows platforms this is a
+    /// `monitor_slot` is reduced modulo the local monitor count, falling back to a synthetic
+    /// 1920x1080 monitor when enumeration is empty. When `borderless_fullscreen` is `true` the
+    /// new window covers its target monitor without a frame; otherwise it is created as a
+    /// centered overlapped window sized to its work area. On non-Windows platforms this is a
     /// no-op that returns `Ok(())`.
     pub fn open_or_update_window(
         &mut self,
@@ -3078,7 +3203,7 @@ mod tests {
             fn open_or_update_window(
                 &mut self,
                 display: &DisplayDescriptor,
-                _monitor_slot: usize,
+                _monitor: LocalMonitorRect,
             ) -> Result<(), String> {
                 if self.fail_on == Some(display.display_id) {
                     return Err(format!("display {} failed", display.display_id));
@@ -3120,7 +3245,20 @@ mod tests {
             fail_on: Some(30),
             closed: Vec::new(),
         };
-        let err = sync_topology_windows(&mut backend, &displays, &[0, 1, 0]).unwrap_err();
+        let monitor = |index: usize| LocalMonitorRect {
+            device_id: 10 + index as u64,
+            left: index as i32 * 1920,
+            top: 0,
+            right: (index as i32 + 1) * 1920,
+            bottom: 1080,
+            work_left: index as i32 * 1920,
+            work_top: 0,
+            work_right: (index as i32 + 1) * 1920,
+            work_bottom: 1040,
+            is_primary: index == 0,
+        };
+        let requested = [monitor(0), monitor(1), monitor(0)];
+        let err = sync_topology_windows(&mut backend, &displays, &requested).unwrap_err();
         assert_eq!(err, "display 30 failed");
         assert_eq!(backend.windows, vec![(10, 1)]);
         assert_eq!(backend.closed, vec![50, 20]);
@@ -3133,7 +3271,8 @@ mod tests {
             fail_on: Some(20),
             closed: Vec::new(),
         };
-        let err = sync_topology_windows(&mut backend, &displays[..2], &[0, 1]).unwrap_err();
+        let err =
+            sync_topology_windows(&mut backend, &displays[..2], &requested[..2]).unwrap_err();
         assert_eq!(err, "display 20 failed");
         assert!(backend.windows.is_empty());
         assert_eq!(backend.closed, vec![10]);
@@ -3238,11 +3377,132 @@ mod tests {
     }
 
     #[test]
-    fn existing_satellite_window_is_reused_only_while_alive_on_the_same_monitor_slot() {
-        assert!(should_reuse_window(false, 0, 0));
-        assert!(should_reuse_window(false, 1, 1));
-        assert!(!should_reuse_window(false, 0, 1));
-        assert!(!should_reuse_window(true, 0, 0));
+    fn existing_satellite_window_is_reused_only_while_alive_on_the_same_monitor_placement() {
+        let placement = |device_id: u64, left: i32, top: i32, width: u32, height: u32| {
+            MonitorPlacement {
+                device_id,
+                left,
+                top,
+                width,
+                height,
+            }
+        };
+        let primary = placement(1, 0, 0, 1920, 1080);
+        let secondary = placement(2, 1920, 0, 2560, 1440);
+        assert!(should_reuse_window(false, primary, primary));
+        assert!(should_reuse_window(false, secondary, secondary));
+        assert!(!should_reuse_window(false, primary, secondary));
+        assert!(!should_reuse_window(true, primary, primary));
+        assert!(
+            !should_reuse_window(false, primary, placement(1, 0, 1080, 1920, 1080)),
+            "a monitor moved to a new origin must respawn its window"
+        );
+        assert!(
+            !should_reuse_window(false, primary, placement(1, 0, 0, 2560, 1440)),
+            "a resized monitor must respawn its window"
+        );
+        assert!(
+            !should_reuse_window(false, primary, placement(3, 0, 0, 1920, 1080)),
+            "a different physical monitor reusing the same rectangle must respawn"
+        );
+    }
+
+    #[test]
+    fn plan_satellite_monitors_binds_report_geometry_to_monitor_identity_and_falls_back() {
+        use prismadesk_proto::{
+            ClientMonitorSpec, DisplayMappingEntry, DisplayMappingStatus,
+        };
+
+        let descriptor = |display_id: u32| DisplayDescriptor {
+            display_id,
+            name: format!("DISPLAY{display_id}"),
+            gpu_adapter_name: "test".into(),
+            is_primary: display_id == 102,
+            is_virtual_idd: false,
+            is_seamless_sandbox: false,
+            desktop_x: 0,
+            desktop_y: 0,
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60,
+            dpi_scale_percent: 100,
+            hdr_enabled: false,
+        };
+        let monitor = |device_id: u64, left: i32, width: u32, height: u32| LocalMonitorRect {
+            device_id,
+            left,
+            top: 0,
+            right: left + width as i32,
+            bottom: height as i32,
+            work_left: left,
+            work_top: 0,
+            work_right: left + width as i32,
+            work_bottom: height as i32 - 40,
+            is_primary: left == 0,
+        };
+        let displays = vec![descriptor(102), descriptor(101), descriptor(103)];
+        let monitors = vec![monitor(11, -1920, 1920, 1080), monitor(22, 0, 2560, 1440)];
+
+        // Without a report, displays take monitors by slice order modulo the monitor count.
+        assert_eq!(
+            plan_satellite_monitors(&displays, &monitors, None),
+            vec![monitors[0], monitors[1], monitors[0]]
+        );
+        // A report binds each applied display to the monitor with matching geometry while
+        // preserving the matched monitor identity (device id) for later reuse checks.
+        let spec = |display_index: u32, desktop_x: i32, width: u32, height: u32| {
+            ClientMonitorSpec {
+                display_index,
+                desktop_x,
+                desktop_y: 0,
+                width,
+                height,
+                refresh_hz: 60,
+                dpi_scale_percent: 100,
+                is_primary: display_index == 0,
+            }
+        };
+        let report = DisplayMappingReport {
+            request_id: 17,
+            entries: vec![
+                DisplayMappingEntry {
+                    display_index: 0,
+                    requested: spec(0, -1920, 1920, 1080),
+                    applied: Some(displays[1].clone()),
+                    status: DisplayMappingStatus::Exact,
+                    detail: String::new(),
+                },
+                DisplayMappingEntry {
+                    display_index: 1,
+                    requested: spec(1, 0, 2560, 1440),
+                    applied: Some(displays[0].clone()),
+                    status: DisplayMappingStatus::Degraded,
+                    detail: String::new(),
+                },
+            ],
+        };
+        let planned = plan_satellite_monitors(&displays, &monitors, Some(&report));
+        assert_eq!(planned, vec![monitors[1], monitors[0], monitors[0]]);
+        assert_eq!(planned[0].device_id, 22);
+        assert_eq!(planned[1].device_id, 11);
+
+        // Empty enumeration falls back to the synthetic 1920x1080 monitor and slot wrapping
+        // stays deterministic.
+        assert_eq!(
+            plan_satellite_monitors(&displays, &[], Some(&report)),
+            vec![synthetic_monitor(); 3]
+        );
+        assert_eq!(target_monitor_for_slot(&monitors, 5), monitors[1]);
+        assert_eq!(target_monitor_for_slot(&[], 2), synthetic_monitor());
+
+        // Device-name hashing ignores everything after the first NUL and distinguishes outputs.
+        let name_a: Vec<u16> = "\u{5c}?\u{5c}DISPLAY1".encode_utf16().collect();
+        let name_b: Vec<u16> = "\u{5c}?\u{5c}DISPLAY2".encode_utf16().collect();
+        assert_eq!(hash_device_name(&name_a), hash_device_name(&name_a));
+        assert_ne!(hash_device_name(&name_a), hash_device_name(&name_b));
+        let mut with_tail = name_a.clone();
+        with_tail.extend([0, 0x41]);
+        assert_eq!(hash_device_name(&name_a), hash_device_name(&with_tail));
     }
 
     #[test]
@@ -3268,22 +3528,66 @@ mod tests {
             descriptor(30),
             descriptor(40),
         ];
-        // 10 stays alive on its slot; 20 moves slots; 30's worker closed; 50 was removed from
-        // the topology; 40 has no existing window yet so there is no sink to clear.
+        let monitor = |device_id: u64, left: i32, top: i32| LocalMonitorRect {
+            device_id,
+            left,
+            top,
+            right: left + 1920,
+            bottom: top + 1080,
+            work_left: left,
+            work_top: top,
+            work_right: left + 1920,
+            work_bottom: top + 1040,
+            is_primary: false,
+        };
+        let m0 = monitor(1, 0, 0);
+        let m1 = monitor(2, 1920, 0);
+        let m2 = monitor(3, -1920, 0);
+        // 10 stays alive on m0; 20 moves from m1 to m0; 30's worker closed; 50 was removed
+        // from the topology; 40 has no existing window yet so there is no sink to clear.
         let existing = vec![
-            (10, 0, false),
-            (20, 1, false),
-            (30, 2, true),
-            (50, 1, false),
+            (10, m0.placement(), false),
+            (20, m1.placement(), false),
+            (30, m2.placement(), true),
+            (50, m1.placement(), false),
         ];
-        let requested_slots = vec![0, 0, 2, 0];
+        let requested = vec![m0, m0, m2, m0];
         assert_eq!(
-            windows_invalidated_by_sync(&existing, &displays, &requested_slots),
+            windows_invalidated_by_sync(&existing, &displays, &requested),
             vec![20, 30, 50]
         );
         assert_eq!(
-            windows_invalidated_by_sync(&[(10, 0, false)], &displays[..1], &[]),
+            windows_invalidated_by_sync(&[(10, m0.placement(), false)], &displays[..1], &[]),
             vec![10]
+        );
+        // Slot reuse compares physical identity and geometry, not just the slot index.
+        let only = windows_invalidated_by_sync(
+            &[(10, m0.placement(), false)],
+            &displays[..1],
+            &[monitor(9, 0, 0)],
+        );
+        assert_eq!(
+            only,
+            vec![10],
+            "another monitor at the same rectangle must respawn the window"
+        );
+        assert_eq!(
+            windows_invalidated_by_sync(
+                &[(10, m0.placement(), false)],
+                &displays[..1],
+                &[monitor(1, 0, 1080)],
+            ),
+            vec![10],
+            "a moved monitor must respawn the window"
+        );
+        assert!(
+            windows_invalidated_by_sync(
+                &[(10, m0.placement(), false)],
+                &displays[..1],
+                &[m0],
+            )
+            .is_empty(),
+            "the same monitor at the same rectangle keeps its window"
         );
     }
 

@@ -36,7 +36,7 @@ use prismadesk_net::DeviceIdentity;
 use prismadesk_proto::{
     AudioCodec, ClipboardFormatKind, ClipboardPayload, ClipboardPolicy, ControlMessage,
     DEFAULT_LAN_DISCOVERY_PORT, DisplayDescriptor, DisplayMappingReport, DisplayMappingStatus,
-    HostPowerCommand, InputEvent, ServerClusterConfig, SessionViewMode, TransportTier,
+    HostPowerCommand, InputEvent, ServerClusterConfig, TransportTier,
     VirtualDisplayCommand,
 };
 use tokio::sync::mpsc;
@@ -69,7 +69,8 @@ use crate::viewer::connection_recovery::{
 };
 use crate::viewer::track_metrics::{TrackActivity, redacted_report};
 use crate::viewer::{
-    self, ConnectRequest, MultiTrackSink, RemoteCursorSlot, Route, ViewerSession, ViewerSinks,
+    self, ConnectRequest, DisplayStateDelta, MultiTrackSink, RemoteCursorSlot, Route,
+    ViewerSession, ViewerSinks,
 };
 
 #[path = "cursor_cache.rs"]
@@ -642,8 +643,6 @@ struct Viewer {
     surface_id: u64,
     /// Last ordered preferred display IDs seen in the host topology, used to detect hotplug.
     last_topology_display_ids: Vec<u32>,
-    /// Request id of the last display-mapping report already announced to the operator.
-    last_display_mapping_request_id: u64,
     /// Mirrors only a fully confirmed host privacy state for toolbar selection.
     privacy_mode_active: bool,
     /// Request, acknowledgement, timeout and disconnect state for host privacy mode.
@@ -2193,7 +2192,6 @@ impl DesktopApp {
                         last_cursor_seq_sent: (u64::MAX, 0, 0, 0, false),
                         surface_id: primary_surface,
                         last_topology_display_ids: initial_display_ids,
-                        last_display_mapping_request_id: 0,
                         privacy_mode_active: false,
                         privacy: PrivacyModeState::default(),
                         audio_enabled: self.cfg.audio_enabled,
@@ -2510,6 +2508,7 @@ impl DesktopApp {
         let mut satellite_window_updates: Vec<(SessionId, Vec<u32>)> = Vec::new();
         let all_at_once = self.cfg.multi_screen_all_at_once;
         let switch_now = Instant::now();
+        let local_monitors = SatelliteWindowManager::enumerate_local_monitors();
 
         for (idx, viewer) in self.sessions.iter_mut().enumerate() {
             // One snapshot supplies both the terminal state and its failure detail. The event
@@ -2645,33 +2644,32 @@ impl DesktopApp {
                 }
             }
 
-            let mut mapping_receipt_changed = false;
-            if let Some(report) = viewer.remote.session.display_mapping_report()
-                && viewer.last_display_mapping_request_id != report.request_id
+            let topology_snapshot = viewer.remote.session.topology();
+            let display_delta = viewer
+                .remote
+                .observe_display_state(topology_snapshot.as_ref(), &local_monitors);
+            let mapping_receipt_changed = display_delta.mapping_receipt_changed;
+
+            if mapping_receipt_changed
+                && let Some(report) = viewer.remote.active_display_mapping_report()
             {
-                viewer.last_display_mapping_request_id = report.request_id;
-                mapping_receipt_changed = true;
                 let mapped_ids = viewer.remote.mapped_display_ids().unwrap_or_default();
-                let current_ids = viewer
-                    .remote
-                    .session
-                    .topology()
+                let current_ids = topology_snapshot
+                    .as_ref()
                     .map(|topo| {
-                        let preferred = viewer.remote.preferred_display_ids(&topo);
-                        display_switch::ordered_preferred_ids(&topo, &preferred)
+                        let preferred = viewer.remote.preferred_display_ids(topo);
+                        display_switch::ordered_preferred_ids(topo, &preferred)
                     })
                     .unwrap_or_else(|| mapped_ids.clone());
                 update_topology_display_ids(&mut viewer.last_topology_display_ids, &current_ids);
                 if let MonitorLayoutMode::SingleDisplay(current) = viewer.layout_mode
                     && !mapped_ids.contains(&current)
                 {
-                    let ordered = viewer
-                        .remote
-                        .session
-                        .topology()
+                    let ordered = topology_snapshot
+                        .as_ref()
                         .map(|topo| {
-                            let preferred = viewer.remote.preferred_display_ids(&topo);
-                            display_switch::ordered_preferred_ids(&topo, &preferred)
+                            let preferred = viewer.remote.preferred_display_ids(topo);
+                            display_switch::ordered_preferred_ids(topo, &preferred)
                         })
                         .unwrap_or_else(|| mapped_ids.clone());
                     let target = ordered
@@ -2701,12 +2699,13 @@ impl DesktopApp {
 
             // Follow OS hotplug changes through the same selection entry: a disconnected selected
             // display falls back to the first remaining display, and the wall resubscribes when
-            // the usable display set changes.
-            if let Some(topo) = viewer.remote.session.topology() {
+            // the usable display set changes. Remote topology and local monitor generations are
+            // tracked independently so either can expire the mapping receipt and resync windows.
+            if let Some(topo) = topology_snapshot.as_ref() {
                 viewer.privacy.update_topology(topo.privacy_blank_screen);
                 viewer.privacy_mode_active = viewer.privacy.is_fully_active();
-                let non_sandbox = viewer.remote.preferred_display_ids(&topo);
-                let ordered_usable = display_switch::ordered_preferred_ids(&topo, &non_sandbox);
+                let non_sandbox = viewer.remote.preferred_display_ids(topo);
+                let ordered_usable = display_switch::ordered_preferred_ids(topo, &non_sandbox);
                 let display_ids_changed = update_topology_display_ids(
                     &mut viewer.last_topology_display_ids,
                     &ordered_usable,
@@ -2715,8 +2714,8 @@ impl DesktopApp {
                     viewer.satellites_open && satellite_track_set_changed(viewer);
                 if should_resync_satellites(
                     viewer.satellites_open,
-                    mapping_receipt_changed,
                     display_ids_changed,
+                    display_delta,
                 ) || track_set_changed
                 {
                     let sync_error = sync_satellite_windows(viewer).err();
@@ -2929,11 +2928,7 @@ impl DesktopApp {
                         DisplaySelection::Single(display_id) => {
                             viewer.surface_id = u64::from(display_id);
                             if resubscribe {
-                                let _ = viewer.remote.session.switch_view_mode(
-                                    SessionViewMode::FullDesktop {
-                                        active_display_ids: vec![display_id],
-                                    },
-                                );
+                                let _ = viewer.remote.set_display_subscription(vec![display_id]);
                             }
                         }
                         DisplaySelection::Wall => {
@@ -5439,14 +5434,18 @@ fn selection_label(selection: DisplaySelection) -> String {
     }
 }
 
-/// Returns whether open satellite windows must resynchronize after a mapping receipt or a
-/// usable-display-set change.
+/// Returns whether open satellite windows must resynchronize after a mapping receipt, a
+/// usable-display-set change, or a remote topology / local monitor change.
 fn should_resync_satellites(
     satellites_open: bool,
-    mapping_receipt_changed: bool,
     usable_display_ids_changed: bool,
+    display_delta: DisplayStateDelta,
 ) -> bool {
-    satellites_open && (mapping_receipt_changed || usable_display_ids_changed)
+    satellites_open
+        && (display_delta.mapping_receipt_changed
+            || usable_display_ids_changed
+            || display_delta.remote_changed
+            || display_delta.local_changed)
 }
 
 /// Minimal satellite-window operations needed to reconcile track sinks with native windows.
@@ -5694,7 +5693,7 @@ fn sync_satellite_windows(viewer: &mut Viewer) -> Result<usize, String> {
     };
     let preferred_ids = viewer.remote.preferred_display_ids(&topo);
     let displays = display_switch::ordered_preferred_displays(&topo, &preferred_ids);
-    let mapping_report = viewer.remote.session.display_mapping_report();
+    let mapping_report = viewer.remote.active_display_mapping_report();
     let track_displays = subscribed_track_displays(viewer);
     viewer.satellite_track_displays = track_displays.clone();
     let displays = satellite_displays_for_tracks(&displays, &track_displays);
@@ -5791,17 +5790,18 @@ fn apply_display_selection(
         return None;
     }
     let wait_displays = display_switch::wait_displays_for(target, &ordered_ids);
-    let subscription = display_switch::switch_subscription(target, all_at_once, &ordered_ids);
+    let actual_subscription = viewer.remote.display_subscription();
+    let subscription = display_switch::switch_subscription(
+        target,
+        all_at_once,
+        &ordered_ids,
+        &actual_subscription,
+    );
     let arrived = arrived_display_ids(viewer);
     // Release held keys/buttons on the old display before the host can remove its track.
     release_viewer_holds(viewer, false);
     if let Some(display_ids) = &subscription
-        && let Err(err) = viewer
-            .remote
-            .session
-            .switch_view_mode(SessionViewMode::FullDesktop {
-                active_display_ids: display_ids.clone(),
-            })
+        && let Err(err) = viewer.remote.set_display_subscription(display_ids.clone())
     {
         return Some(format!("切换显示器失败：{err}"));
     }
@@ -7201,7 +7201,12 @@ mod tests {
         assert!(update_topology_display_ids(&mut cached, &[10, 30]));
         assert_eq!(cached, vec![10, 30]);
         assert_eq!(
-            display_switch::switch_subscription(DisplaySelection::Wall, false, &cached),
+            display_switch::switch_subscription(
+                DisplaySelection::Wall,
+                false,
+                &cached,
+                &display_switch::DisplaySubscription::from_active_ids([10, 20]),
+            ),
             Some(vec![10, 30]),
             "replacing B with C at the same display count must produce a new subscription"
         );
@@ -7209,12 +7214,27 @@ mod tests {
 
     #[test]
     fn satellites_resync_when_open_and_mapping_receipt_or_usable_display_ids_change() {
-        assert!(!should_resync_satellites(false, true, false));
-        assert!(!should_resync_satellites(false, false, true));
-        assert!(!should_resync_satellites(true, false, false));
-        assert!(should_resync_satellites(true, true, false));
-        assert!(should_resync_satellites(true, false, true));
-        assert!(should_resync_satellites(true, true, true));
+        let delta = |remote_changed: bool,
+                     local_changed: bool,
+                     mapping_receipt_changed: bool| DisplayStateDelta {
+            remote_changed,
+            local_changed,
+            mapping_receipt_changed,
+        };
+        assert!(!should_resync_satellites(false, false, delta(true, true, true)));
+        assert!(!should_resync_satellites(false, true, delta(false, false, false)));
+        assert!(!should_resync_satellites(true, false, delta(false, false, false)));
+        assert!(should_resync_satellites(true, false, delta(false, false, true)));
+        assert!(should_resync_satellites(true, true, delta(false, false, false)));
+        assert!(should_resync_satellites(true, true, delta(false, false, true)));
+        assert!(
+            should_resync_satellites(true, false, delta(true, false, false)),
+            "a remote topology change must resync even when preferred ids are unchanged"
+        );
+        assert!(
+            should_resync_satellites(true, false, delta(false, true, false)),
+            "a local monitor identity or geometry change must resync even when remote ids match"
+        );
     }
 
     #[test]
@@ -7272,7 +7292,14 @@ mod tests {
             display_switch::satellite_monitor_slots(&before, &local_monitors, None),
             vec![0, 1]
         );
-        assert!(should_resync_satellites(true, true, false));
+        assert!(should_resync_satellites(
+            true,
+            false,
+            DisplayStateDelta {
+                mapping_receipt_changed: true,
+                ..Default::default()
+            }
+        ));
 
         // The receipt arrives after the windows are already open: remote display 20 is mapped
         // to the right-hand primary monitor and display 10 to the left-hand monitor, so both
@@ -7330,7 +7357,15 @@ mod tests {
         assert_eq!(before_ids, vec![20, 10]);
         assert_eq!(after_ids, vec![10, 30]);
         assert!(changed);
-        assert!(should_resync_satellites(true, false, changed));
+        assert!(should_resync_satellites(true, changed, DisplayStateDelta::default()));
+        assert!(should_resync_satellites(
+            true,
+            false,
+            DisplayStateDelta {
+                local_changed: true,
+                ..Default::default()
+            }
+        ));
         let hotplug_displays =
             display_switch::ordered_preferred_displays(&hotplug_topology, &[10, 20, 30]);
         assert_eq!(
