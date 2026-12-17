@@ -14,10 +14,14 @@
 //! Invariants:
 //! - Every OS clipboard access is serialized through one `OpenClipboard` lock with short retry
 //!   backoff, because other Windows processes may hold the clipboard briefly. Read-only paths
-//!   open with a NULL owner; write and restore paths open with a lazy per-thread hidden
-//!   message-only window as the owner, because Microsoft documents that `OpenClipboard(NULL)`
-//!   followed by `EmptyClipboard` sets the clipboard owner to NULL, which makes
-//!   `SetClipboardData` fail.
+//!   open with a NULL owner on the calling thread. Write and restore paths are routed through a
+//!   lazily started, process-wide clipboard owner thread: that thread creates a hidden
+//!   message-only owner window, runs a Win32 message loop, and executes the whole
+//!   open/snapshot/clear/commit/restore/sequence-sample sequence itself. A real owner window is
+//!   required because Microsoft documents that `OpenClipboard(NULL)` followed by
+//!   `EmptyClipboard` sets the clipboard owner to NULL, which makes `SetClipboardData` fail;
+//!   the owner thread pumps messages because Windows delivers owner notifications such as
+//!   `WM_DESTROYCLIPBOARD` to the owner window's thread.
 //! - Writes prepare clipboard format ids and Win32 global-memory blocks before opening or
 //!   emptying the clipboard, so preparation failures preserve the existing clipboard contents.
 //!   One bounded pre-clear snapshot restores readable formats best-effort if the primary
@@ -28,7 +32,9 @@
 //!   it was emptied and a best-effort restore was attempted, or the primary write succeeded.
 //!   After a restore attempt the observation baseline is rebased to the sequence number sampled
 //!   while the clipboard lock was still held, so the restore's own sequence bump is not reported
-//!   as a local copy and later genuine local copies are not suppressed.
+//!   as a local copy and later genuine local copies are not suppressed. If that sample is 0, the
+//!   manager records a pending rebase instead: the next nonzero sequence observed by
+//!   `poll_change` only rebases the baseline and is not reported.
 //! - Payloads larger than [`MAX_CLIPBOARD_SYNC_BYTES`] are rejected with
 //!   [`ClipboardError::PayloadTooLarge`]; raw Win32 clipboard blobs are capped at four times that
 //!   limit before decoding.
@@ -41,6 +47,17 @@
 use prismadesk_proto::{ClipboardFormatKind, ClipboardPayload};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
+
+#[cfg(any(windows, test))]
+use std::collections::VecDeque;
+#[cfg(any(windows, test))]
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(any(windows, test))]
+use std::sync::mpsc;
+#[cfg(any(windows, test))]
+use std::sync::{Arc, Mutex};
+#[cfg(any(windows, test))]
+use std::time::Duration;
 
 /// Maximum clipboard payload size synchronized automatically (16 MiB).
 ///
@@ -68,9 +85,12 @@ const MAX_SNAPSHOT_FORMATS: usize = 256;
 ///
 /// This limit is independent of [`MAX_SNAPSHOT_FORMATS`], which only counts stored entries, so
 /// skipped, unreadable, over-budget, or delayed-render formats cannot keep
-/// `EnumClipboardFormats` running. Every underlying Win32 clipboard call is synchronous and has
-/// no wall-clock guarantee (a format can be rendered on demand by its owner process while the
-/// call blocks), so the snapshot bounds call counts rather than elapsed time.
+/// `EnumClipboardFormats` running. At most this many formats are examined; the enumerator may
+/// be called once more as a look-ahead before the loop notices the exhausted budget, so total
+/// enumeration calls are at most `MAX_SNAPSHOT_ENUMERATIONS + 1`. Every underlying Win32
+/// clipboard call is synchronous and has no wall-clock guarantee (a format can be rendered on
+/// demand by its owner process while the call blocks), so the snapshot bounds call counts
+/// rather than elapsed time.
 #[cfg(any(windows, test))]
 const MAX_SNAPSHOT_ENUMERATIONS: usize = MAX_SNAPSHOT_FORMATS * 2;
 
@@ -177,6 +197,147 @@ where
         format_id = next_format(format_id);
     }
     entries
+}
+
+/// Unit of work executed serially by the clipboard owner thread.
+#[cfg(any(windows, test))]
+type OwnerJob = Box<dyn FnOnce() + Send + 'static>;
+
+/// FIFO request queue shared by callers and the clipboard owner thread.
+///
+/// A caller enqueues one job under a cancellation flag, wakes the owner thread, and waits on its
+/// own reply channel. Only the owner thread runs jobs (through [`OwnerJobQueue::run_pending`]),
+/// one at a time in submission order. The queue mutex is held only while pushing or popping a
+/// job -- never while a job runs and never while a caller waits for its response -- so a caller
+/// blocking on its reply cannot stop the owner thread from draining the queue.
+#[cfg(any(windows, test))]
+struct OwnerJobQueue {
+    pending: Mutex<VecDeque<QueuedOwnerJob>>,
+}
+
+/// One queued job plus the flag that cancels it before it starts.
+#[cfg(any(windows, test))]
+struct QueuedOwnerJob {
+    job: Option<OwnerJob>,
+    cancelled: Arc<AtomicBool>,
+}
+
+#[cfg(any(windows, test))]
+impl OwnerJobQueue {
+    /// Creates an empty queue.
+    fn new() -> Self {
+        Self {
+            pending: Mutex::new(VecDeque::new()),
+        }
+    }
+
+    /// Appends `job` to the queue and returns the flag that cancels it before it starts.
+    fn enqueue<J>(&self, job: J) -> Arc<AtomicBool>
+    where
+        J: FnOnce() + Send + 'static,
+    {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let mut pending = self
+            .pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        pending.push_back(QueuedOwnerJob {
+            job: Some(Box::new(job)),
+            cancelled: Arc::clone(&cancelled),
+        });
+        cancelled
+    }
+
+    /// Runs every queued job in FIFO order until the queue is empty; only the clipboard owner
+    /// thread calls this.
+    ///
+    /// Jobs whose cancellation flag is already set are dropped without running. A panicking job
+    /// is isolated with `catch_unwind` so it cannot kill the owner thread; its reply sender is
+    /// dropped during unwinding, which the waiting caller observes as
+    /// [`OwnerWaitError::Disconnected`].
+    fn run_pending(&self) {
+        loop {
+            let queued = {
+                let mut pending = self
+                    .pending
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                pending.pop_front()
+            };
+            let Some(queued) = queued else { break };
+            if queued.cancelled.load(Ordering::Acquire) {
+                continue;
+            }
+            let Some(job) = queued.job else { continue };
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+        }
+    }
+}
+
+/// Why a request submitted to the clipboard owner thread produced no response.
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OwnerWaitError {
+    /// Waking the owner thread failed; the request was marked cancelled before it could start.
+    WakeFailed,
+    /// The wait budget elapsed before a reply arrived; the request was marked cancelled and is
+    /// skipped if the owner thread has not started it yet.
+    TimedOut,
+    /// The reply channel was dropped without a response, for example because the job panicked.
+    Disconnected,
+}
+
+#[cfg(any(windows, test))]
+impl std::fmt::Display for OwnerWaitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::WakeFailed => f.write_str("failed to wake the clipboard owner thread"),
+            Self::TimedOut => {
+                f.write_str("clipboard owner thread did not reply before the wait deadline")
+            }
+            Self::Disconnected => {
+                f.write_str("clipboard owner thread dropped the request without a reply")
+            }
+        }
+    }
+}
+
+/// Enqueues one job on the clipboard owner queue, wakes the owner thread, and waits up to
+/// `timeout` for the job's response.
+///
+/// `wake` must deliver the owner's wake-up signal (a posted `WM_APP` message in production) and
+/// return `false` on failure. The queue lock is not held while the job runs or while this
+/// function waits. On a failed wake-up or an elapsed timeout the queued job is marked cancelled
+/// so it is skipped if the owner thread has not started it yet; a job that is already running
+/// cannot be interrupted by the caller.
+#[cfg(any(windows, test))]
+fn submit_owner_job<T, J>(
+    queue: &OwnerJobQueue,
+    wake: impl FnOnce() -> bool,
+    timeout: Duration,
+    job: J,
+) -> Result<T, OwnerWaitError>
+where
+    T: Send + 'static,
+    J: FnOnce() -> T + Send + 'static,
+{
+    let (reply_tx, reply_rx) = mpsc::sync_channel::<T>(1);
+    let cancelled = queue.enqueue(move || {
+        let output = job();
+        let _ = reply_tx.send(output);
+    });
+    if !wake() {
+        cancelled.store(true, Ordering::Release);
+        return Err(OwnerWaitError::WakeFailed);
+    }
+    match reply_rx.recv_timeout(timeout) {
+        Ok(output) => Ok(output),
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            cancelled.store(true, Ordering::Release);
+            Err(OwnerWaitError::TimedOut)
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err(OwnerWaitError::Disconnected),
+    }
 }
 
 /// The 8-byte PNG file signature (`\x89PNG\r\n\x1a\n`) checked before accepting or decoding PNG
@@ -1362,6 +1523,10 @@ pub struct WinClipboardManager {
     last_written_seq: Option<u32>,
     /// SHA-256 digest of the last written payload, used to suppress content-identical echoes.
     last_written_hash: Option<[u8; 32]>,
+    /// Set when a restore attempt finished without a usable sequence number (the sample was 0).
+    /// The next nonzero sequence observed by `poll_change` only rebases `last_observed_seq` and
+    /// is not reported, because that change is the restore's own sequence bump.
+    pending_baseline_rebase: bool,
     /// In-memory clipboard stand-in used while `dry_run` is true.
     dry_run_slot: Option<ClipboardPayload>,
     /// Wrapping simulated clipboard sequence number for `dry_run` mode; 0 means "empty".
@@ -1390,6 +1555,7 @@ impl WinClipboardManager {
             last_observed_seq: initial_seq,
             last_written_seq: None,
             last_written_hash: None,
+            pending_baseline_rebase: false,
             dry_run_slot: None,
             dry_run_seq: 0,
         }
@@ -1404,11 +1570,13 @@ impl WinClipboardManager {
     /// Enables or disables `dry_run` mode, forcing it on for non-Windows targets.
     ///
     /// Turning `dry_run` off re-baselines `last_observed_seq` to the current OS sequence number so
-    /// clipboard changes made while dry-run was active are not emitted afterwards.
+    /// clipboard changes made while dry-run was active are not emitted afterwards, and clears
+    /// any pending post-restore rebase because the fresh baseline already covers the clipboard.
     pub fn set_dry_run(&mut self, dry_run: bool) {
         self.dry_run = dry_run || !cfg!(windows);
         if !self.dry_run {
             self.last_observed_seq = Self::os_sequence_number();
+            self.pending_baseline_rebase = false;
         }
     }
 
@@ -1455,10 +1623,12 @@ impl WinClipboardManager {
     /// Rejected payloads preserve the previous clipboard contents. In `dry_run` mode a valid
     /// payload is only stored in memory and the simulated sequence/hash are recorded.
     ///
-    /// On Windows, a write that had to clear the clipboard before failing still returns the
-    /// original error after a best-effort restore, but first rebases the observation baseline to
-    /// the restore's sequence number (see `apply_write_outcome`) so the restored
-    /// contents are not echoed back to the controller as a new local copy.
+    /// On Windows, the prepared write is executed on the process-wide clipboard owner thread and
+    /// this call blocks until that thread replies (bounded by a wait timeout). A write that had
+    /// to clear the clipboard before failing still returns the original error after a best-effort
+    /// restore, but first rebases the observation baseline to the restore's sequence number (see
+    /// `apply_write_outcome`) so the restored contents are not echoed back to the controller as
+    /// a new local copy.
     pub fn write_payload(&mut self, payload: &ClipboardPayload) -> Result<(), ClipboardError> {
         validate_writable_payload(payload)?;
         let digest = hash_clipboard_payload(payload);
@@ -1469,6 +1639,7 @@ impl WinClipboardManager {
             self.last_observed_seq = self.dry_run_seq;
             self.last_written_seq = Some(self.dry_run_seq);
             self.last_written_hash = Some(digest);
+            self.pending_baseline_rebase = false;
             return Ok(());
         }
 
@@ -1488,13 +1659,16 @@ impl WinClipboardManager {
     /// - [`ClipboardWriteOutcome::Written`]: records the post-write sequence number and payload
     ///   digest so `poll_change` skips the write's own echo.
     /// - [`ClipboardWriteOutcome::RestoreAttempted`]: the clipboard was emptied, the primary
-    ///   commit failed, and a best-effort restore ran. The baseline is rebased to the sequence
-    ///   number sampled while the restore still held the clipboard lock, so the restore's own
-    ///   sequence bump is not reported as a local copy. The previous remote-write markers are
-    ///   cleared so a later genuine local copy of the same content is not suppressed by the
-    ///   digest check. The original commit error is returned unchanged.
+    ///   commit failed, and a best-effort restore ran. A nonzero sequence sampled while the
+    ///   restore still held the clipboard lock becomes the new baseline, so the restore's own
+    ///   sequence bump is not reported as a local copy. When that sample is 0 the baseline cannot
+    ///   be rebased yet: `pending_baseline_rebase` is set so the next nonzero sequence observed
+    ///   by `poll_change` only rebases the baseline and is not reported. In both cases the
+    ///   previous remote-write markers are cleared so a later genuine local copy of the same
+    ///   content is not suppressed by the digest check, and the original commit error is returned
+    ///   unchanged.
     /// - [`ClipboardWriteOutcome::Untouched`]: the system clipboard was not modified; the
-    ///   baseline is unchanged and the original error is returned.
+    ///   baseline and any pending rebase are unchanged and the original error is returned.
     #[cfg(any(windows, test))]
     fn apply_write_outcome(
         &mut self,
@@ -1506,17 +1680,23 @@ impl WinClipboardManager {
                 self.last_observed_seq = sequence;
                 self.last_written_seq = Some(sequence);
                 self.last_written_hash = Some(digest);
+                self.pending_baseline_rebase = false;
                 Ok(())
             }
             ClipboardWriteOutcome::RestoreAttempted {
                 error,
                 post_restore_sequence,
             } => {
-                // A zero sequence number means the platform could not report one; keeping the
-                // previous baseline is safer than rebasing to zero, which would let the next
-                // poll report the restored contents as a fresh local copy.
                 if post_restore_sequence != 0 {
                     self.last_observed_seq = post_restore_sequence;
+                    self.pending_baseline_rebase = false;
+                } else {
+                    // GetClipboardSequenceNumber returned 0 after the restore, so the restore's
+                    // sequence bump cannot be folded into the baseline yet. Neither keeping the
+                    // old baseline nor writing 0 would work: both let the next successful poll
+                    // read the restored pre-write contents and report them as a local copy.
+                    // Instead defer the rebase to the next nonzero sequence observation.
+                    self.pending_baseline_rebase = true;
                 }
                 self.last_written_seq = None;
                 self.last_written_hash = None;
@@ -1603,16 +1783,32 @@ impl WinClipboardManager {
     /// Applies one observed clipboard sequence number and lazily read payload to the
     /// echo-suppression state, returning a [`ClipboardChange`] only for genuine local changes.
     ///
-    /// `read_payload` is called only when `sequence` is nonzero, differs from the last observed
-    /// sequence, and is not the sequence recorded for the last successful remote write. Its
-    /// `(formats, payload)` result is then filtered by the payload byte limit and the digest of
-    /// the last remote write.
+    /// `read_payload` is called only when `sequence` is nonzero, no deferred post-restore
+    /// rebase is pending, the sequence differs from the last observed one, and it is not the
+    /// sequence recorded for the last successful remote write. Its `(formats, payload)` result
+    /// is then filtered by the payload byte limit and the digest of the last remote write.
+    ///
+    /// When `pending_baseline_rebase` is set (a restore attempt finished with a zero sequence
+    /// sample), a zero sequence is ignored and the flag stays set; the first nonzero sequence
+    /// that differs from the stale baseline only updates `last_observed_seq`, clears the flag,
+    /// and returns `None` without reading the clipboard, so the restore's own sequence bump is
+    /// not reported as a local copy.
     fn observe_change_at_sequence(
         &mut self,
         sequence: u32,
         read_payload: impl FnOnce() -> Option<(Vec<ClipboardFormatKind>, ClipboardPayload)>,
     ) -> Option<ClipboardChange> {
-        if sequence == 0 || sequence == self.last_observed_seq {
+        if sequence == 0 {
+            return None;
+        }
+        if self.pending_baseline_rebase {
+            if sequence != self.last_observed_seq {
+                self.last_observed_seq = sequence;
+                self.pending_baseline_rebase = false;
+            }
+            return None;
+        }
+        if sequence == self.last_observed_seq {
             return None;
         }
         self.last_observed_seq = sequence;
@@ -1645,13 +1841,19 @@ mod win32_clip {
     //! Windows-only Win32 clipboard backend used by the parent module's `WinClipboardManager`.
     //!
     //! Functions that access clipboard data require the calling thread to hold the clipboard lock
-    //! acquired by `ClipboardLockGuard` with bounded retries. Read-only paths open with a NULL
-    //! owner; write and restore paths open with the calling thread's hidden message-only owner
-    //! window so `EmptyClipboard` + `SetClipboardData` have a real clipboard owner.
+    //! acquired by `ClipboardLockGuard` with bounded retries. Read-only paths run on the calling
+    //! thread and open with a NULL owner. Write and restore paths are submitted to a lazily
+    //! started, process-wide clipboard owner thread: it creates a hidden message-only owner
+    //! window, pumps Win32 messages, and executes the entire prepare/snapshot/clear/commit/
+    //! restore/sequence-sample sequence through `Win32ClipboardSink`, so `EmptyClipboard` +
+    //! `SetClipboardData` always have a real owner window whose thread dispatches owner
+    //! notifications.
 
-    use std::cell::RefCell;
-    use std::sync::OnceLock;
-    use std::time::Duration;
+    use std::cell::Cell;
+    use std::sync::mpsc;
+    use std::sync::{Arc, OnceLock};
+    use std::thread;
+    use std::time::{Duration, Instant};
 
     use prismadesk_proto::{ClipboardFormatKind, ClipboardPayload};
     use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, WPARAM};
@@ -1664,16 +1866,19 @@ mod win32_clip {
         GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, HWND_MESSAGE, RegisterClassExW,
-        WINDOW_EX_STYLE, WINDOW_STYLE, WNDCLASSEXW,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
+        HWND_MESSAGE, MSG, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, PostMessageW,
+        QS_ALLINPUT, RegisterClassExW, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP,
+        WNDCLASSEXW,
     };
     use windows::core::PCWSTR;
 
     use super::{
         ClipboardError, ClipboardSink, ClipboardWriteFormat, ClipboardWriteOutcome,
-        MAX_CLIPBOARD_SYNC_BYTES, PNG_SIGNATURE, SNAPSHOT_BUDGET, cf_dib_to_rgba,
-        encode_rgba_to_png, execute_prepared_write, prepare_clipboard_write,
-        snapshot_formats_within_budget, unwrap_cf_html_fragment,
+        MAX_CLIPBOARD_SYNC_BYTES, OwnerJobQueue, PNG_SIGNATURE, PreparedClipboardWrite,
+        SNAPSHOT_BUDGET, cf_dib_to_rgba, encode_rgba_to_png, execute_prepared_write,
+        prepare_clipboard_write, snapshot_formats_within_budget, submit_owner_job,
+        unwrap_cf_html_fragment,
     };
 
     /// Win32 `CF_DIB` clipboard format id (device-independent bitmap).
@@ -1732,21 +1937,71 @@ mod win32_clip {
         0,
     ];
 
+    /// Custom `WM_APP` message posted to the owner window to run queued write jobs.
+    const CLIPBOARD_RUN_JOBS_MESSAGE: u32 = WM_APP + 0x25;
+    /// Name of the dedicated clipboard owner thread.
+    const CLIPBOARD_OWNER_THREAD_NAME: &str = "prisma-clipboard-owner";
+    /// Maximum time the first caller waits for the owner thread to report its window ready.
+    const OWNER_STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
+    /// Maximum time a caller waits for a queued write job to finish.
+    ///
+    /// Clipboard writes are a bounded snapshot plus a few `SetClipboardData` calls; a reply that
+    /// takes longer means the owner thread is stuck in a synchronous system call (for example a
+    /// delayed-render format owned by another process). Callers stop waiting and cancel their
+    /// job so a stuck owner thread cannot block a host thread forever.
+    const OWNER_REPLY_TIMEOUT: Duration = Duration::from_secs(30);
+
+    /// Process-wide clipboard owner thread state, started lazily on the first write.
+    ///
+    /// The result is cached for the process lifetime: a startup failure (thread spawn, window
+    /// class registration, or owner window creation) is reported to every later write as
+    /// `Untouched(Platform(...))` and never falls back to a NULL clipboard owner.
+    static CLIPBOARD_OWNER: OnceLock<Result<ClipboardOwner, String>> = OnceLock::new();
+
+    /// Handle to the process-wide clipboard owner thread.
+    ///
+    /// `window` is stored as a raw handle value (`isize`) so the value can be shared across
+    /// threads through `OnceLock`; the owner thread alone uses it for clipboard calls, while any
+    /// caller passes it to `PostMessageW` to wake the owner thread. `queue` is shared between
+    /// callers (enqueue) and the owner thread (drain).
+    pub(super) struct ClipboardOwner {
+        pub(super) window: isize,
+        pub(super) queue: Arc<OwnerJobQueue>,
+    }
+
+    thread_local! {
+        /// Owner window handle, set only on the clipboard owner thread.
+        ///
+        /// The window is never destroyed on the normal path: the owner thread runs for the
+        /// lifetime of the process and `DestroyWindow` is legal only on the creating thread.
+        /// Windows destroys the window when the process terminates. Only owner-thread code reads
+        /// this slot, and only to open the clipboard for writing.
+        static OWNER_THREAD_WINDOW: Cell<Option<HWND>> = const { Cell::new(None) };
+    }
+
     /// Window procedure for the hidden clipboard-owner window.
     ///
-    /// Defers every message to `DefWindowProcW`; the window is never shown and exists only so
-    /// `OpenClipboard` can associate writes and restores with a real window of this thread.
+    /// Acknowledges the internal run-jobs wake-up message; the owner thread's message loop
+    /// drains the request queue right after dispatching every message. Clipboard-owner
+    /// notifications (`WM_DESTROYCLIPBOARD`, `WM_RENDERFORMAT`, `WM_RENDERALLFORMATS`) and all
+    /// other messages are deferred to `DefWindowProcW`.
     unsafe extern "system" fn clipboard_owner_wnd_proc(
         hwnd: HWND,
         msg: u32,
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
+        if msg == CLIPBOARD_RUN_JOBS_MESSAGE {
+            return LRESULT(0);
+        }
         // SAFETY: forwarding the exact message arguments received from the window manager.
         unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
     }
 
     /// Registers the clipboard-owner window class once per process.
+    ///
+    /// A failed registration is not retried (it is held by a `OnceLock`); window creation then
+    /// fails and that failure is cached in `CLIPBOARD_OWNER` for the process lifetime.
     fn ensure_clipboard_owner_class_registered() {
         static REGISTERED: OnceLock<()> = OnceLock::new();
         REGISTERED.get_or_init(|| {
@@ -1768,15 +2023,24 @@ mod win32_clip {
         });
     }
 
-    /// Creates a hidden message-only window on the calling thread for use as a clipboard owner.
+    /// Creates the hidden message-only clipboard owner window on the calling thread.
     ///
-    /// The window is never shown and needs no message loop to exist or to own clipboard data.
+    /// A message-only window exists and can own clipboard data without a message loop, but
+    /// Windows delivers clipboard-owner notifications -- including `WM_DESTROYCLIPBOARD`, which
+    /// another process's `EmptyClipboard` sends synchronously to the previous owner -- to this
+    /// window's thread. The window is therefore created only on the dedicated owner thread,
+    /// which pumps messages so those notifications are dispatched promptly.
+    ///
+    /// In Session 0 or a non-interactive window station, `CreateWindowExW` or later clipboard
+    /// access can fail; the failure is reported through the ready channel and cached as an
+    /// `Err` in `CLIPBOARD_OWNER`, so writes return `Untouched(Platform(...))` instead of
+    /// falling back to a NULL clipboard owner. Session 0 behavior is not covered by unit tests.
     fn create_clipboard_owner_window() -> Result<HWND, ClipboardError> {
         ensure_clipboard_owner_class_registered();
         // SAFETY: the class name is a static NUL-terminated UTF-16 string, the instance is a
         // plain module handle, and `HWND_MESSAGE` creates a message-only window that is never
-        // displayed. The window stays alive until `ClipboardOwnerWindow::drop` destroys it on
-        // this same thread.
+        // displayed. The window stays alive until the owner thread destroys it on a message-loop
+        // exit, or Windows destroys it at process exit.
         let created = unsafe {
             let hinstance = GetModuleHandleW(None).unwrap_or_default();
             CreateWindowExW(
@@ -1805,40 +2069,147 @@ mod win32_clip {
         }
     }
 
-    /// Hidden message-only window owned by the thread that created it.
-    struct ClipboardOwnerWindow(HWND);
+    /// Wakes the clipboard owner thread by posting the run-jobs message to its window.
+    ///
+    /// Returns `false` when `PostMessageW` fails, for example because the owner window is gone.
+    fn post_run_jobs_message(window: isize) -> bool {
+        let window = HWND(window as *mut core::ffi::c_void);
+        // SAFETY: `window` is the owner thread's message-only window handle, or an invalid
+        // handle in tests; `PostMessageW` only posts a message and validates the handle itself.
+        unsafe {
+            PostMessageW(
+                Some(window),
+                CLIPBOARD_RUN_JOBS_MESSAGE,
+                WPARAM(0),
+                LPARAM(0),
+            )
+        }
+        .is_ok()
+    }
 
-    impl Drop for ClipboardOwnerWindow {
-        fn drop(&mut self) {
-            // SAFETY: the window was created by `CreateWindowExW` on this thread and
-            // `DestroyWindow` runs on the creating thread when the thread-local owner is
-            // dropped at thread exit.
-            unsafe {
-                let _ = DestroyWindow(self.0);
+    /// Returns the process-wide clipboard owner thread handle, starting it on first use.
+    ///
+    /// Startup (thread spawn, owner window creation) failures are cached for the process
+    /// lifetime and returned as `Err(message)`; callers map them to
+    /// `ClipboardWriteOutcome::Untouched`.
+    fn clipboard_owner() -> Result<&'static ClipboardOwner, String> {
+        match CLIPBOARD_OWNER.get_or_init(start_clipboard_owner_thread) {
+            Ok(owner) => Ok(owner),
+            Err(message) => Err(message.clone()),
+        }
+    }
+
+    /// Spawns the clipboard owner thread and waits (bounded) for its window to become ready.
+    fn start_clipboard_owner_thread() -> Result<ClipboardOwner, String> {
+        let queue = Arc::new(OwnerJobQueue::new());
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<isize, String>>(1);
+        let thread_queue = Arc::clone(&queue);
+        thread::Builder::new()
+            .name(CLIPBOARD_OWNER_THREAD_NAME.into())
+            .spawn(move || clipboard_owner_thread_main(thread_queue, ready_tx))
+            .map_err(|error| format!("failed to spawn clipboard owner thread: {error}"))?;
+        match ready_rx.recv_timeout(OWNER_STARTUP_TIMEOUT) {
+            Ok(Ok(window)) => Ok(ClipboardOwner { window, queue }),
+            Ok(Err(message)) => Err(message),
+            Err(mpsc::RecvTimeoutError::Timeout) => Err(
+                "clipboard owner thread did not report readiness before the startup timeout".into(),
+            ),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                Err("clipboard owner thread exited before reporting readiness".into())
             }
         }
     }
 
-    thread_local! {
-        /// Per-thread clipboard owner window, created lazily on the first write and destroyed
-        /// when the thread exits. The handle is not shared across threads: it must be a window
-        /// of the thread calling `OpenClipboard`, and owner messages are delivered to that
-        /// window's creating thread.
-        static CLIPBOARD_OWNER_WINDOW: RefCell<Option<ClipboardOwnerWindow>> =
-            const { RefCell::new(None) };
+    /// Entry point of the dedicated clipboard owner thread.
+    ///
+    /// Creates the hidden owner window, publishes its handle to the starter, and then runs a
+    /// standard Win32 message loop: `GetMessageW` -> `TranslateMessage` -> `DispatchMessageW`,
+    /// draining queued write jobs after each dispatched message. Clipboard-owner notifications
+    /// such as `WM_DESTROYCLIPBOARD` are therefore handled promptly whenever no job is running.
+    /// The thread lives for the process lifetime; on the normal path it never exits and the
+    /// owner window is never destroyed (Windows destroys it at process exit).
+    fn clipboard_owner_thread_main(
+        queue: Arc<OwnerJobQueue>,
+        ready: mpsc::SyncSender<Result<isize, String>>,
+    ) {
+        ensure_clipboard_owner_class_registered();
+        let window = match create_clipboard_owner_window() {
+            Ok(window) => window,
+            Err(error) => {
+                let _ = ready.send(Err(error.to_string()));
+                return;
+            }
+        };
+        OWNER_THREAD_WINDOW.with(|slot| slot.set(Some(window)));
+        if ready.send(Ok(window.0 as isize)).is_err() {
+            // The starter stopped waiting (startup timeout); do not keep an owner window alive
+            // that no handle can reach. `DestroyWindow` runs on the creating thread.
+            // SAFETY: `window` was created on this thread above.
+            unsafe {
+                let _ = DestroyWindow(window);
+            }
+            return;
+        }
+        let mut message = MSG::default();
+        loop {
+            // SAFETY: standard `GetMessageW` call on the owner window's thread.
+            let result = unsafe { GetMessageW(&mut message, None, 0, 0) };
+            if result.0 <= 0 {
+                break;
+            }
+            // SAFETY: `message` was filled by `GetMessageW` above.
+            unsafe {
+                let _ = TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
+            // A wake-up message (or any other dispatched message) may have made jobs pending.
+            queue.run_pending();
+        }
+        // `GetMessageW` returned 0 (WM_QUIT) or -1 (error): the thread stops pumping, so destroy
+        // the hidden window on its creating thread. Later submissions fail to post to it and are
+        // reported as untouched.
+        // SAFETY: `window` was created on this thread above.
+        unsafe {
+            let _ = DestroyWindow(window);
+        }
     }
 
-    /// Returns the calling thread's hidden clipboard-owner window, creating it on first use.
-    fn clipboard_owner_window() -> Result<HWND, ClipboardError> {
-        CLIPBOARD_OWNER_WINDOW.with(|slot| {
-            let mut slot = slot.borrow_mut();
-            if let Some(owner) = slot.as_ref() {
-                return Ok(owner.0);
+    /// Waits up to `wait_ms` while continuing to dispatch this thread's Win32 messages.
+    ///
+    /// Used between `OpenClipboard` retries on the clipboard owner thread instead of a blocking
+    /// sleep: owner notifications such as `WM_DESTROYCLIPBOARD` sent while the clipboard is busy
+    /// must not be delayed by a sleeping owner thread. Queued messages are drained with
+    /// `PeekMessageW`/`TranslateMessage`/`DispatchMessageW`, and the wait uses
+    /// `MsgWaitForMultipleObjects` with no handles so it wakes on new input or at the deadline.
+    fn pump_messages_for(wait_ms: u64) {
+        let deadline = Instant::now() + Duration::from_millis(wait_ms);
+        loop {
+            let mut message = MSG::default();
+            // SAFETY: standard message drain on the thread that owns the message queue.
+            loop {
+                let has_message =
+                    unsafe { PeekMessageW(&mut message, None, 0, 0, PM_REMOVE) }.as_bool();
+                if !has_message {
+                    break;
+                }
+                // SAFETY: `message` was filled by `PeekMessageW` above.
+                unsafe {
+                    let _ = TranslateMessage(&message);
+                    DispatchMessageW(&message);
+                }
             }
-            let hwnd = create_clipboard_owner_window()?;
-            *slot = Some(ClipboardOwnerWindow(hwnd));
-            Ok(hwnd)
-        })
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let remaining_ms = deadline
+                .saturating_duration_since(now)
+                .as_millis()
+                .min(u32::MAX as u128) as u32;
+            // SAFETY: waiting for messages/input on this thread with no kernel handles.
+            let _ =
+                unsafe { MsgWaitForMultipleObjects(None, false, remaining_ms.max(1), QS_ALLINPUT) };
+        }
     }
 
     /// RAII guard for the thread-owned clipboard lock; closes it on drop.
@@ -1848,39 +2219,54 @@ mod win32_clip {
         /// Opens the clipboard for reading with bounded retries, sleeping 1, 2, 4, 8, 15 and
         /// 25 ms between attempts and making one final attempt afterwards.
         ///
-        /// Blocks the calling thread for up to about 55 ms of sleeps when another process holds
-        /// the clipboard, then returns [`ClipboardError::OpenBusy`] if every attempt fails.
+        /// Read paths run on the calling thread with a NULL owner (`OpenClipboard(None)`), which
+        /// is sufficient for reading and does not become a clipboard owner without
+        /// `EmptyClipboard`. Blocks the calling thread for up to about 55 ms of sleeps when
+        /// another process holds the clipboard, then returns [`ClipboardError::OpenBusy`] if
+        /// every attempt fails.
         fn open_read_with_backoff() -> Result<Self, ClipboardError> {
-            Self::open_with_owner_with_backoff(None)
-        }
-
-        /// Opens the clipboard for writing with the calling thread's hidden owner window.
-        ///
-        /// Microsoft's `OpenClipboard` and `SetClipboardData` documentation states that opening
-        /// with a NULL owner and calling `EmptyClipboard` sets the clipboard owner to NULL,
-        /// which makes `SetClipboardData` fail. Obtaining a real owner window before opening
-        /// keeps every `EmptyClipboard` + `SetClipboardData` pair (primary write and restore)
-        /// associated with a window of this thread. If the window cannot be created the write
-        /// fails with [`ClipboardError::Platform`] before the clipboard is opened or cleared;
-        /// this function never falls back to a NULL owner.
-        fn open_write_with_backoff() -> Result<Self, ClipboardError> {
-            let owner = clipboard_owner_window()?;
-            Self::open_with_owner_with_backoff(Some(owner))
-        }
-
-        /// Retries `OpenClipboard(owner)` with the shared backoff schedule.
-        fn open_with_owner_with_backoff(owner: Option<HWND>) -> Result<Self, ClipboardError> {
             const BACKOFF_MS: [u64; 6] = [1, 2, 4, 8, 15, 25];
             for &wait_ms in &BACKOFF_MS {
-                // SAFETY: `owner` is either NULL or a live window created on this thread by
-                // `clipboard_owner_window`; no pointer arguments are passed.
-                if unsafe { OpenClipboard(owner) }.is_ok() {
+                // SAFETY: `OpenClipboard(None)` has no pointer arguments and no preconditions.
+                if unsafe { OpenClipboard(None) }.is_ok() {
                     return Ok(Self);
                 }
                 std::thread::sleep(Duration::from_millis(wait_ms));
             }
+            // SAFETY: `OpenClipboard(None)` has no pointer arguments and no preconditions.
+            if unsafe { OpenClipboard(None) }.is_ok() {
+                return Ok(Self);
+            }
+            Err(ClipboardError::OpenBusy)
+        }
+
+        /// Opens the clipboard for writing with the clipboard owner thread's hidden window.
+        ///
+        /// Must be called on the clipboard owner thread; any other thread returns
+        /// [`ClipboardError::Platform`] instead of opening with a NULL owner. Microsoft's
+        /// `OpenClipboard` and `SetClipboardData` documentation states that opening with a NULL
+        /// owner and calling `EmptyClipboard` sets the clipboard owner to NULL, which makes
+        /// `SetClipboardData` fail; opening with the owner thread's window keeps every
+        /// `EmptyClipboard` + `SetClipboardData` pair (primary write and restore) associated
+        /// with a real window. Retry waits pump messages (never a blocking sleep) so owner
+        /// notifications are still dispatched while another process holds the clipboard.
+        fn open_write_with_backoff() -> Result<Self, ClipboardError> {
+            let owner = OWNER_THREAD_WINDOW.with(|slot| slot.get()).ok_or_else(|| {
+                ClipboardError::Platform(
+                    "clipboard write path called off the clipboard owner thread".into(),
+                )
+            })?;
+            const BACKOFF_MS: [u64; 6] = [1, 2, 4, 8, 15, 25];
+            for &wait_ms in &BACKOFF_MS {
+                // SAFETY: `owner` is the message-only window created on this thread by
+                // `clipboard_owner_thread_main`; no pointer arguments are passed.
+                if unsafe { OpenClipboard(Some(owner)) }.is_ok() {
+                    return Ok(Self);
+                }
+                pump_messages_for(wait_ms);
+            }
             // SAFETY: same as above.
-            if unsafe { OpenClipboard(owner) }.is_ok() {
+            if unsafe { OpenClipboard(Some(owner)) }.is_ok() {
                 return Ok(Self);
             }
             Err(ClipboardError::OpenBusy)
@@ -2130,11 +2516,14 @@ mod win32_clip {
 
     /// Win32 clipboard sink used by [`write_os_clipboard`].
     ///
-    /// `prepare` resolves format ids and allocates global-memory blocks without opening the
-    /// clipboard. `snapshot` acquires the clipboard lock with bounded backoff and the calling
-    /// thread's hidden owner window, and returns an error before `clear` if either cannot be
-    /// obtained; `clear`, the primary commit, any recovery, and both sequence-number samples
-    /// reuse that owner-window lock to avoid an interleaved clipboard edit.
+    /// Every method runs on the process-wide clipboard owner thread through
+    /// [`submit_prepared_write`], the only thread that holds the owner window. `prepare` resolves
+    /// format ids and allocates global-memory blocks without opening the clipboard. `snapshot`
+    /// acquires the clipboard lock with bounded backoff and the owner thread's hidden owner
+    /// window (pumping messages between retries instead of sleeping), and returns an error before
+    /// `clear` if either cannot be obtained; `clear`, the primary commit, any recovery, and both
+    /// sequence-number samples reuse that owner-window lock to avoid an interleaved clipboard
+    /// edit.
     struct Win32ClipboardSink {
         guard: Option<ClipboardLockGuard>,
     }
@@ -2225,9 +2614,52 @@ mod win32_clip {
     /// existing payload/decoded-image safety limits remain explicit restrictions; this does not
     /// claim support for every valid PNG.
     ///
+    /// Executes `prepared` against the Win32 clipboard sink on the clipboard owner thread.
+    ///
+    /// Must run on the owner thread because [`Win32ClipboardSink`] opens the clipboard with the
+    /// owner thread's window (`OWNER_THREAD_WINDOW`); any other thread fails closed with
+    /// [`ClipboardError::Platform`] instead of opening with a NULL owner.
+    fn run_prepared_write_on_owner(prepared: PreparedClipboardWrite) -> ClipboardWriteOutcome {
+        let mut sink = Win32ClipboardSink::new();
+        execute_prepared_write(&prepared, &mut sink)
+    }
+
+    /// Submits one prepared write to the clipboard owner thread and waits (bounded) for its
+    /// outcome.
+    ///
+    /// `owner` is the cached process-wide owner state. A cached startup failure returns
+    /// [`ClipboardWriteOutcome::Untouched`] without touching the clipboard; a failed wake-up, a
+    /// reply timeout, or a dropped reply channel also maps to `Untouched(Platform(...))` so no
+    /// caller blocks forever on a stuck owner thread. On a failed wake-up or timeout the queued
+    /// job is marked cancelled and skipped if it has not started; a job that is already running
+    /// cannot be interrupted by the caller and its eventual result is discarded.
+    pub(super) fn submit_prepared_write(
+        owner: Result<&ClipboardOwner, String>,
+        prepared: PreparedClipboardWrite,
+    ) -> ClipboardWriteOutcome {
+        let owner = match owner {
+            Ok(owner) => owner,
+            Err(message) => {
+                return ClipboardWriteOutcome::Untouched(ClipboardError::Platform(message));
+            }
+        };
+        let window = owner.window;
+        match submit_owner_job(
+            &owner.queue,
+            || post_run_jobs_message(window),
+            OWNER_REPLY_TIMEOUT,
+            move || run_prepared_write_on_owner(prepared),
+        ) {
+            Ok(outcome) => outcome,
+            Err(error) => ClipboardWriteOutcome::Untouched(ClipboardError::Platform(format!(
+                "clipboard owner thread: {error}"
+            ))),
+        }
+    }
+
     /// After preparation, one bounded snapshot copies readable flat global-memory formats into
-    /// process-owned bytes while holding the clipboard lock opened with the calling thread's
-    /// hidden owner window. The clipboard is then emptied and committed: `PlainText` as
+    /// process-owned bytes while holding the clipboard lock opened with the owner thread's hidden
+    /// owner window. The clipboard is then emptied and committed: `PlainText` as
     /// `CF_UNICODETEXT` (UTF-16LE + NUL); `Html` as `"HTML Format"` plus a plain UTF-16
     /// fallback; `ImagePng` as `"PNG"` plus a synthesized `CF_DIB` when the PNG decodes. A
     /// successful primary commit returns [`ClipboardWriteOutcome::Written`].
@@ -2239,22 +2671,26 @@ mod win32_clip {
     /// number sampled before the lock is released. Recovery failures are logged and never
     /// replace that error.
     ///
-    /// The snapshot is capped at 64 MiB, 256 stored formats, 512 examined formats, and 256 read
-    /// attempts; enumeration stops as soon as any limit is reached. Unreadable formats, formats
-    /// with direct or nested non-flat handles, private/GDI handles, and formats that do not fit
-    /// the remaining budget or limits are skipped and cannot be restored. These Win32 calls are
-    /// synchronous and have no wall-clock guarantee against delayed-render formats. If the
-    /// snapshot cannot open the clipboard (including when the owner window cannot be created),
-    /// the write fails as untouched before clearing. If `EmptyClipboard` itself fails, the
-    /// existing contents stay intact and the outcome is untouched. Fallback preparation and
-    /// `SetClipboardData` failures are ignored and do not trigger recovery.
+    /// The snapshot is capped at 64 MiB, 256 stored formats, 512 examined formats (plus one
+    /// look-ahead enumeration), and 256 read attempts; enumeration stops as soon as any limit is
+    /// reached. Unreadable formats, formats with direct or nested non-flat handles, private/GDI
+    /// handles, and formats that do not fit the remaining budget or limits are skipped and
+    /// cannot be restored. These Win32 calls are synchronous and have no wall-clock guarantee
+    /// against delayed-render formats. If the owner thread cannot start or the snapshot cannot
+    /// open the clipboard, the write fails as untouched before clearing. If `EmptyClipboard`
+    /// itself fails, the existing contents stay intact and the outcome is untouched. Fallback
+    /// preparation and `SetClipboardData` failures are ignored and do not trigger recovery.
+    ///
+    /// The whole write runs on the process-wide clipboard owner thread (see
+    /// [`submit_prepared_write`]); this call blocks until that thread replies, bounded by an
+    /// internal wait timeout. Startup, wake-up, or timeout failures are reported as
+    /// [`ClipboardWriteOutcome::Untouched`] with a [`ClipboardError::Platform`] message.
     pub fn write_os_clipboard(payload: &ClipboardPayload) -> ClipboardWriteOutcome {
         let prepared = match prepare_clipboard_write(payload) {
             Ok(prepared) => prepared,
             Err(error) => return ClipboardWriteOutcome::Untouched(error),
         };
-        let mut sink = Win32ClipboardSink::new();
-        execute_prepared_write(&prepared, &mut sink)
+        submit_prepared_write(clipboard_owner(), prepared)
     }
 
     /// Decodes UTF-16LE clipboard data into a string, stopping at the first NUL code unit.
@@ -3290,6 +3726,7 @@ mod tests {
             last_observed_seq,
             last_written_seq: None,
             last_written_hash: None,
+            pending_baseline_rebase: false,
             dry_run_slot: None,
             dry_run_seq: 0,
         }
@@ -3418,6 +3855,7 @@ mod tests {
         mgr.apply_write_outcome(ClipboardWriteOutcome::Written { sequence: 11 }, digest)
             .expect("a written outcome succeeds");
         assert_eq!(mgr.last_observed_seq, 11);
+        assert!(!mgr.pending_baseline_rebase);
         assert_eq!(mgr.last_written_seq, Some(11));
         assert_eq!(mgr.last_written_hash, Some(digest));
 
@@ -3462,6 +3900,7 @@ mod tests {
             other => panic!("restore must not mask the primary error: {other:?}"),
         }
         assert_eq!(mgr.last_observed_seq, 12);
+        assert!(!mgr.pending_baseline_rebase);
         assert_eq!(mgr.last_written_seq, None);
         assert_eq!(mgr.last_written_hash, None);
 
@@ -3502,6 +3941,7 @@ mod tests {
         .expect_err("the original commit error must be preserved");
 
         assert_eq!(mgr.last_observed_seq, 11);
+        assert!(!mgr.pending_baseline_rebase);
         assert_eq!(mgr.last_written_seq, None);
         assert_eq!(
             mgr.last_written_hash, None,
@@ -3520,7 +3960,92 @@ mod tests {
     }
 
     #[test]
-    fn restore_attempt_with_zero_sequence_keeps_previous_baseline() {
+    fn restore_attempt_with_zero_sequence_defers_rebase_to_next_nonzero_poll() {
+        let mut mgr = manager_with_observed_sequence(10);
+        let err = mgr
+            .apply_write_outcome(
+                ClipboardWriteOutcome::RestoreAttempted {
+                    error: ClipboardError::Platform("fake primary commit failure".into()),
+                    post_restore_sequence: 0,
+                },
+                hash_clipboard_payload(&ClipboardPayload::PlainText("remote attempt".into())),
+            )
+            .expect_err("the original commit error must be preserved");
+        match err {
+            ClipboardError::Platform(message) => {
+                assert_eq!(message, "fake primary commit failure");
+            }
+            other => panic!("restore must not mask the primary error: {other:?}"),
+        }
+        assert_eq!(
+            mgr.last_observed_seq, 10,
+            "an unknown zero sequence must not overwrite the baseline"
+        );
+        assert!(
+            mgr.pending_baseline_rebase,
+            "a zero post-restore sequence must schedule a deferred baseline rebase"
+        );
+        assert_eq!(mgr.last_written_seq, None);
+        assert_eq!(mgr.last_written_hash, None);
+
+        // A zero sequence observed later still carries no information: it is ignored, the
+        // pending rebase stays armed, and the clipboard is not read.
+        let mut zero_reads = 0usize;
+        assert!(
+            mgr.observe_change_at_sequence(0, || {
+                zero_reads += 1;
+                Some(plain_text_read("pre-session secret"))
+            })
+            .is_none(),
+            "a zero sequence must never be reported"
+        );
+        assert_eq!(zero_reads, 0, "a zero sequence must not read the clipboard");
+        assert!(mgr.pending_baseline_rebase);
+        assert_eq!(mgr.last_observed_seq, 10);
+
+        // Re-observing the stale baseline is not a change either: the rebase stays pending.
+        let mut same_reads = 0usize;
+        assert!(
+            mgr.observe_change_at_sequence(10, || {
+                same_reads += 1;
+                Some(plain_text_read("pre-session secret"))
+            })
+            .is_none()
+        );
+        assert_eq!(same_reads, 0);
+        assert!(mgr.pending_baseline_rebase);
+
+        // The first new nonzero sequence after the zero sample only rebases the baseline: it
+        // must not read or report the restored pre-write contents.
+        let mut rebase_reads = 0usize;
+        assert!(
+            mgr.observe_change_at_sequence(11, || {
+                rebase_reads += 1;
+                Some(plain_text_read("pre-session secret"))
+            })
+            .is_none(),
+            "the first nonzero sequence after a zero post-restore sample must not be reported"
+        );
+        assert_eq!(
+            rebase_reads, 0,
+            "the deferred rebase must not read the restored clipboard contents"
+        );
+        assert_eq!(mgr.last_observed_seq, 11);
+        assert!(!mgr.pending_baseline_rebase);
+
+        // From then on a genuine local copy is reported normally.
+        let change = mgr
+            .observe_change_at_sequence(12, || Some(plain_text_read("fresh local copy")))
+            .expect("a genuine local copy after a deferred rebase must be reported");
+        assert_eq!(change.sequence, 12);
+        assert_eq!(
+            change.payload,
+            ClipboardPayload::PlainText("fresh local copy".into())
+        );
+    }
+
+    #[test]
+    fn successful_write_clears_pending_restore_rebase() {
         let mut mgr = manager_with_observed_sequence(10);
         let _ = mgr
             .apply_write_outcome(
@@ -3528,13 +4053,44 @@ mod tests {
                     error: ClipboardError::Platform("fake primary commit failure".into()),
                     post_restore_sequence: 0,
                 },
-                hash_clipboard_payload(&ClipboardPayload::PlainText("remote".into())),
+                hash_clipboard_payload(&ClipboardPayload::PlainText("failed attempt".into())),
             )
             .expect_err("the original commit error must be preserved");
+        assert!(mgr.pending_baseline_rebase);
+
+        // A later successful write knows its own post-write sequence, so a stale pending rebase
+        // must not swallow the next genuine local copy.
+        let remote = ClipboardPayload::PlainText("remote".into());
+        let digest = hash_clipboard_payload(&remote);
+        mgr.apply_write_outcome(ClipboardWriteOutcome::Written { sequence: 12 }, digest)
+            .expect("a written outcome succeeds");
+        assert!(!mgr.pending_baseline_rebase);
+        assert_eq!(mgr.last_observed_seq, 12);
+
+        let change = mgr
+            .observe_change_at_sequence(13, || Some(plain_text_read("fresh local copy")))
+            .expect("a written outcome must clear a pending restore rebase");
+        assert_eq!(change.sequence, 13);
         assert_eq!(
-            mgr.last_observed_seq, 10,
-            "an unknown zero sequence must not overwrite the baseline"
+            change.payload,
+            ClipboardPayload::PlainText("fresh local copy".into())
         );
+
+        // The dry-run write path clears a pending rebase as well.
+        let mut mgr = manager_with_observed_sequence(10);
+        let _ = mgr
+            .apply_write_outcome(
+                ClipboardWriteOutcome::RestoreAttempted {
+                    error: ClipboardError::Platform("fake primary commit failure".into()),
+                    post_restore_sequence: 0,
+                },
+                hash_clipboard_payload(&ClipboardPayload::PlainText("failed attempt".into())),
+            )
+            .expect_err("the original commit error must be preserved");
+        assert!(mgr.pending_baseline_rebase);
+        mgr.write_payload(&ClipboardPayload::PlainText("remote".into()))
+            .expect("dry-run write succeeds");
+        assert!(!mgr.pending_baseline_rebase);
     }
 
     #[test]
@@ -3742,5 +4298,218 @@ mod tests {
         assert_eq!(read_calls, 0);
         assert_eq!(eligibility_checks, MAX_SNAPSHOT_ENUMERATIONS);
         assert_eq!(next_calls, MAX_SNAPSHOT_ENUMERATIONS + 1);
+    }
+
+    #[test]
+    fn owner_job_queue_runs_jobs_serially_in_order_and_returns_responses() {
+        let queue = Arc::new(OwnerJobQueue::new());
+        let (wake_tx, wake_rx) = mpsc::channel::<()>();
+        let owner_queue = Arc::clone(&queue);
+        let owner = std::thread::spawn(move || {
+            while wake_rx.recv().is_ok() {
+                owner_queue.run_pending();
+            }
+        });
+
+        // Four jobs enqueued in a known order before the owner thread is woken must run FIFO,
+        // one at a time, with no overlap.
+        let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let max_active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (order_tx, order_rx) = mpsc::channel::<usize>();
+        for index in 0..4usize {
+            let active = Arc::clone(&active);
+            let max_active = Arc::clone(&max_active);
+            let order_tx = order_tx.clone();
+            queue.enqueue(move || {
+                let now_active = active.fetch_add(1, Ordering::SeqCst) + 1;
+                let _ = max_active.fetch_max(now_active, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(5));
+                order_tx.send(index).expect("record job order");
+                active.fetch_sub(1, Ordering::SeqCst);
+            });
+        }
+        wake_tx.send(()).expect("wake owner thread");
+        let observed: Vec<usize> = (0..4)
+            .map(|_| {
+                order_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("queued job must run")
+            })
+            .collect();
+        assert_eq!(observed, vec![0, 1, 2, 3], "jobs must run in FIFO order");
+        assert_eq!(
+            max_active.load(Ordering::SeqCst),
+            1,
+            "jobs must never overlap on the owner thread"
+        );
+
+        // `submit_owner_job` returns the job's response and wakes the owner exactly once.
+        let wake_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let wake_counter = Arc::clone(&wake_calls);
+        let response = submit_owner_job(
+            &queue,
+            || {
+                wake_counter.fetch_add(1, Ordering::SeqCst);
+                wake_tx.send(()).is_ok()
+            },
+            Duration::from_secs(5),
+            || 42u32,
+        )
+        .expect("owner thread must reply with the job result");
+        assert_eq!(response, 42);
+        assert_eq!(wake_calls.load(Ordering::SeqCst), 1);
+
+        // A second request is served by the same running owner loop.
+        let response = submit_owner_job(
+            &queue,
+            || wake_tx.send(()).is_ok(),
+            Duration::from_secs(5),
+            || 7u32,
+        )
+        .expect("second request must also reply");
+        assert_eq!(response, 7);
+
+        drop(wake_tx);
+        owner
+            .join()
+            .expect("owner loop exits when its wake channel closes");
+    }
+
+    #[test]
+    fn owner_job_queue_skips_jobs_cancelled_by_wake_failure() {
+        let queue = OwnerJobQueue::new();
+        let ran = Arc::new(AtomicBool::new(false));
+        let ran_in_job = Arc::clone(&ran);
+        let result: Result<u32, OwnerWaitError> = submit_owner_job(
+            &queue,
+            || false,
+            Duration::from_secs(1),
+            move || {
+                ran_in_job.store(true, Ordering::SeqCst);
+                99u32
+            },
+        );
+        assert_eq!(result, Err(OwnerWaitError::WakeFailed));
+        assert!(!ran.load(Ordering::SeqCst));
+        queue.run_pending();
+        assert!(
+            !ran.load(Ordering::SeqCst),
+            "a job whose wake-up failed must be skipped instead of running later"
+        );
+    }
+
+    #[test]
+    fn owner_job_wait_times_out_and_cancels_unstarted_job() {
+        let queue = OwnerJobQueue::new();
+        let ran = Arc::new(AtomicBool::new(false));
+        let ran_in_job = Arc::clone(&ran);
+        let started = std::time::Instant::now();
+        let result: Result<u32, OwnerWaitError> = submit_owner_job(
+            &queue,
+            || true,
+            Duration::from_millis(50),
+            move || {
+                ran_in_job.store(true, Ordering::SeqCst);
+                1u32
+            },
+        );
+        let elapsed = started.elapsed();
+        assert_eq!(result, Err(OwnerWaitError::TimedOut));
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "a stuck owner thread must not block the caller indefinitely (waited {elapsed:?})"
+        );
+        queue.run_pending();
+        assert!(
+            !ran.load(Ordering::SeqCst),
+            "a job that timed out before starting must be skipped"
+        );
+    }
+
+    #[test]
+    fn owner_job_panic_is_isolated_and_reported_as_disconnected() {
+        // A panicking job must not stop `run_pending` from running the remaining queued jobs.
+        let queue = OwnerJobQueue::new();
+        queue.enqueue(|| panic!("simulated clipboard job panic"));
+        let ran = Arc::new(AtomicBool::new(false));
+        let ran_in_job = Arc::clone(&ran);
+        queue.enqueue(move || ran_in_job.store(true, Ordering::SeqCst));
+        queue.run_pending();
+        assert!(
+            ran.load(Ordering::SeqCst),
+            "a panic in one job must not stop later queued jobs"
+        );
+
+        // A waiting caller sees a panicking job's dropped reply sender as `Disconnected`.
+        let shared_queue = Arc::new(OwnerJobQueue::new());
+        let (wake_tx, wake_rx) = mpsc::sync_channel::<()>(0);
+        let wake_tx_for_job = wake_tx.clone();
+        let owner_queue = Arc::clone(&shared_queue);
+        let owner = std::thread::spawn(move || {
+            while wake_rx.recv().is_ok() {
+                owner_queue.run_pending();
+            }
+        });
+        let result: Result<u32, OwnerWaitError> = submit_owner_job(
+            &shared_queue,
+            move || wake_tx_for_job.send(()).is_ok(),
+            Duration::from_secs(5),
+            || -> u32 { panic!("simulated clipboard job panic") },
+        );
+        assert_eq!(result, Err(OwnerWaitError::Disconnected));
+        drop(wake_tx);
+        owner
+            .join()
+            .expect("owner thread must survive a panicking job");
+    }
+
+    #[test]
+    fn owner_thread_request_and_outcome_types_are_send() {
+        fn assert_send<T: Send + 'static>() {}
+        assert_send::<PreparedClipboardWrite>();
+        assert_send::<ClipboardWriteOutcome>();
+        assert_send::<ClipboardError>();
+        assert_send::<OwnerJobQueue>();
+        #[cfg(windows)]
+        {
+            assert_send::<win32_clip::ClipboardOwner>();
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unavailable_clipboard_owner_reports_untouched_without_running_the_job() {
+        let prepared = prepare_clipboard_write(&ClipboardPayload::PlainText("remote".into()))
+            .expect("plain text prepares");
+        let outcome = win32_clip::submit_prepared_write(
+            Err("clipboard owner window creation failed: fake".into()),
+            prepared,
+        );
+        match outcome {
+            ClipboardWriteOutcome::Untouched(ClipboardError::Platform(message)) => {
+                assert_eq!(message, "clipboard owner window creation failed: fake");
+            }
+            other => panic!("cached owner startup failure must report Untouched, got {other:?}"),
+        }
+
+        // A failed wake-up (an invalid owner window handle) also reports Untouched. The queue is
+        // never drained by the owner thread, and the cancelled job is not run here, so the real
+        // clipboard is never touched.
+        let prepared = prepare_clipboard_write(&ClipboardPayload::PlainText("remote".into()))
+            .expect("plain text prepares");
+        let invalid_owner = win32_clip::ClipboardOwner {
+            window: 1,
+            queue: Arc::new(OwnerJobQueue::new()),
+        };
+        let outcome = win32_clip::submit_prepared_write(Ok(&invalid_owner), prepared);
+        match outcome {
+            ClipboardWriteOutcome::Untouched(ClipboardError::Platform(message)) => {
+                assert!(
+                    message.contains("wake"),
+                    "unexpected wake-failure message: {message}"
+                );
+            }
+            other => panic!("failed wake-up must report Untouched, got {other:?}"),
+        }
     }
 }
