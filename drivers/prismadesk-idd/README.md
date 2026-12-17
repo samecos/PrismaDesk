@@ -14,22 +14,23 @@
   {"op":"capabilities","request_id":41}
   {"op":"stats","request_id":45,"display_id":100}
   {"op":"create_owned","request_id":42,"display_id":100,"width":2560,"height":1440,"refresh_hz":120,"dpi_scale_percent":100,"hdr":false,"sandbox":false,"owner_token":"example-session-a"}
-  {"op":"resize","request_id":43,"display_id":100,"width":1920,"height":1080,"refresh_hz":60,"dpi_scale_percent":100}
+  {"op":"resize_owned","request_id":43,"display_id":100,"width":1920,"height":1080,"refresh_hz":60,"dpi_scale_percent":100,"owner_token":"example-session-a"}
   {"op":"remove_owned","request_id":44,"display_id":100,"owner_token":"example-session-a"}
   ```
 
-- 每个应答都包含 `request_id`、`op`、`display_id`、`ok`、`error`、`max_monitors` 和 `active_monitors`。成功时 `ok=true` 且 `error=""`；失败时 `ok=false` 且 `error` 是稳定的机器可读错误码。外部 `create` / `create_owned` / `resize` / `remove` / `remove_owned` / `stats` 的 `display_id` 必须是非零无符号 32 位整数；0 仅限驱动内部 headless 引导，不对外开放。`capabilities` 的 `display_id` 可省略（默认 0），显式提供时必须是无符号 32 位整数 0；负数、非数字、错误类型或非零值均在执行前拒绝。
+- 每个应答都包含 `request_id`、`op`、`display_id`、`ok`、`error`、`max_monitors` 和 `active_monitors`。成功时 `ok=true` 且 `error=""`；失败时 `ok=false` 且 `error` 是稳定的机器可读错误码。外部 `create` / `create_owned` / `resize` / `resize_owned` / `remove` / `remove_owned` / `stats` 的 `display_id` 必须是非零无符号 32 位整数；0 仅限驱动内部 headless 引导，不对外开放。`capabilities` 的 `display_id` 可省略（默认 0），显式提供时必须是无符号 32 位整数 0；负数、非数字、错误类型或非零值均在执行前拒绝。
 - `capabilities` 可在创建前查询本适配器的连接器预算和当前数量：
 
   ```json
   {"request_id":41,"op":"capabilities","display_id":0,"ok":true,"error":"","max_monitors":64,"active_monitors":2}
   ```
 
-- 外部创建只支持 `create_owned`，并遵循“仅新增”语义：只要驱动槽位中已经存在相同 `display_id`，就在任何几何修改或 IddCx 调用之前返回 `display_already_exists`；即使几何参数相同也不会覆盖、复用或取得该屏。旧 `create` 返回 `ownership_required`，只有驱动内部 headless 引导可以不携带令牌。需要改变模式时必须显式使用 `resize`。创建只有在 `IddCxMonitorCreate` 和 `IddCxMonitorArrival` 都成功后才返回成功。
+- 外部创建只支持 `create_owned`，并遵循“仅新增”语义：只要驱动槽位中已经存在相同 `display_id`，就在任何几何修改或 IddCx 调用之前返回 `display_already_exists`；即使几何参数相同也不会覆盖、复用或取得该屏。旧 `create` 返回 `ownership_required`，只有驱动内部 headless 引导可以不携带令牌。需要改变模式时必须显式使用 `resize_owned`。创建只有在 `IddCxMonitorCreate` 和 `IddCxMonitorArrival` 都成功后才返回成功；若 arrival 后响应构造抛异常，只要匹配活动槽位仍存在就保留原租约，使未确认创建的补偿删除仍可执行。
 - `create_owned` 必须额外携带 `owner_token`。令牌是 1 到 128 字节的 ASCII 字母、数字、`-`、`_` 组合，代表一次宿主会话租约；驱动把它绑定到新创建的槽位，并在最终删除或设备关闭时清除。令牌用于防止新旧宿主交接时的误删，不是身份认证密钥，也不能替代管道 DACL。
 - `remove_owned` 必须携带与当前槽位完全相同的 `owner_token`；请求缺失或携带非法令牌时在解析阶段返回 `invalid_command`，令牌不匹配返回 `ownership_mismatch`。旧 `remove` 一律返回 `ownership_required`，因为无令牌时驱动无法区分同会话和其他会话的输出。以上拒绝都不会执行 departure。因此创建应答丢失后，旧会话只能用原令牌补偿清理自己的输出，不能凭数字 ID 删除新会话输出。
-- 新旧版本兼容：旧驱动不认识 `create_owned` / `remove_owned`，会返回 `invalid_command`；新版宿主不得回退到可能覆盖或误删的旧 `create` / `remove`。旧宿主对新驱动使用旧 `create` / `remove` 也会得到 `ownership_required`，不会产生无所有权的屏幕或删除权限。旧只写管道没有应答，任何写入仍只算未确认。
-- `resize` 只有在替换后的 `IddCxMonitorArrival` 成功后才返回成功。未知 `display_id` 返回 `display_not_found`：不会按 DXGI 枚举顺序猜测旧屏，也不会隐式把 resize 变成 create。相同模式的 resize 仅更新记录并返回现有身份。
+- 新旧版本兼容：旧驱动不认识 `create_owned` / `resize_owned` / `remove_owned`，会返回 `invalid_command`；新版宿主不得回退到可能覆盖、替换或误删的旧动词。旧宿主对新驱动使用旧 `create` / `resize` / `remove` 也会得到 `ownership_required`。旧解析器可能在解析 `display_id` 前拒绝未知动词，因此新版宿主仅对 request_id 与 owned op 匹配、`display_id=0`、`ok=false`、`error="invalid_command"` 的原始回执归类为 `ownership_protocol_unsupported` 执行前拒绝；其他错误码和非零不匹配 ID 仍按未确认写入处理，不触发补偿删除。旧只写管道没有应答，任何写入仍只算未确认。
+- `resize_owned` 必须携带当前槽位的同一 `owner_token`；旧 `resize` 一律返回 `ownership_required`，错令牌返回 `ownership_mismatch`。授权在配置复制、DPI 更新或任何 IddCx departure 之前完成，因此“模式不变、只改 DPI”也不能绕过租约。只有授权后才执行替换，且只有在替换后的 `IddCxMonitorArrival` 成功时才返回成功；成功或回滚后仍保留原租约。未知 `display_id` 返回 `display_not_found`，不会隐式把 resize 变成 create。
+- 宿主 legacy `MatchClientDisplays` 遇到预存或其他会话的虚拟屏时跳过模式调整，保留原模式并通过警告报告降级；只有本会话拥有的屏才发送 `resize_owned`。这意味着旧客户端不再能借 legacy 匹配改变预存屏模式，但屏幕数量不足时仍可通过 `create_owned` 新建本会话自有屏。
 - 通过上述所有权校验后，`remove_owned` 只有在 `IddCxMonitorDeparture` 成功后才返回成功。按照 [IddCx 对象生命周期](https://learn.microsoft.com/en-us/windows-hardware/drivers/display/iddcx-objects)，departure 调用会销毁 monitor 对象，所以即使返回错误也会清理旧句柄和槽位，但 `ok=false` 表示 OS 移除未获确认；宿主必须重新枚举，不能重试旧对象。
 - 成功的 create/resize 还返回以下可选字段（无可用身份或失败的应答中省略）：
   - `os_adapter_luid_high` / `os_adapter_luid_low` / `os_target_id`：直接来自 `IDARG_OUT_MONITORARRIVAL` 的 `OsAdapterLuid` 和 `OsTargetId`，标识本次 arrival 暴露给 Windows 的显示目标。

@@ -703,8 +703,9 @@ void ClosePipeInstance(PipeInstance& instance)
 /// defaults to 0, but when present it must be a non-negative 64-bit integer. `create` and
 /// `create_owned` require non-negative 32-bit display_id, width, height and refresh_hz, read
 /// optional dpi_scale_percent (100 when absent or not an unsigned integer) and booleans hdr/sandbox
-/// (false when absent or not booleans). Owned create/remove additionally require a valid owner_token.
-/// `resize` requires the same geometry fields and optional dpi_scale_percent. `remove`,
+/// (false when absent or not booleans). Owned create/remove/resize require a valid owner_token.
+/// `resize` and `resize_owned` require the same geometry fields and optional dpi_scale_percent.
+/// `remove`,
 /// `remove_owned` and `stats` require display_id; `capabilities` accepts an
 /// absent display_id or an explicit unsigned 32-bit zero. Unknown fields are parsed and ignored.
 /// Returns false on malformed JSON,
@@ -759,7 +760,7 @@ bool ParseControlLine(const std::string& line, ControlCommand& out)
         }
         return true;
     }
-    if (op == "resize")
+    if (op == "resize" || op == "resize_owned")
     {
         out.kind = ControlCommand::Kind::Resize;
         if (!GetUInt32(fields, "display_id", out.display_id) ||
@@ -772,6 +773,13 @@ bool ParseControlLine(const std::string& line, ControlCommand& out)
         if (!GetUInt32(fields, "dpi_scale_percent", out.dpi_scale_percent))
         {
             out.dpi_scale_percent = 100;
+        }
+        if (op == "resize_owned" &&
+            (!GetString(fields, "owner_token", g_parsedOwnerToken.value) ||
+             !IsValidOwnerToken(g_parsedOwnerToken.value)))
+        {
+            g_parsedOwnerToken.value.clear();
+            return false;
         }
         return true;
     }
@@ -832,11 +840,14 @@ const char* ValidateIddCreateCommand(
     return nullptr;
 }
 
-/// Every external remove requires remove_owned and an exact lease match; legacy remove is denied.
-const char* ValidateIddRemoveCommand(const ControlCommand& command, const std::string& currentOwner)
+/// Validates one owned slot mutation before the caller performs any side effect.
+const char* ValidateIddOwnedMutation(
+    const ControlCommand& command,
+    const std::string& currentOwner,
+    const char* expectedOwnedOp)
 {
     const std::string token = GetIddOwnerToken(command);
-    if (command.op != "remove_owned" || token.empty())
+    if (command.op != expectedOwnedOp || token.empty())
     {
         return "ownership_required";
     }
@@ -845,6 +856,33 @@ const char* ValidateIddRemoveCommand(const ControlCommand& command, const std::s
         return "ownership_mismatch";
     }
     return token == currentOwner ? nullptr : "ownership_mismatch";
+}
+
+/// Every external remove requires remove_owned and an exact lease match; legacy remove is denied.
+const char* ValidateIddRemoveCommand(const ControlCommand& command, const std::string& currentOwner)
+{
+    return ValidateIddOwnedMutation(command, currentOwner, "remove_owned");
+}
+
+/// Every external resize requires resize_owned and an exact lease match, including DPI-only changes.
+const char* ValidateIddResizeCommand(const ControlCommand& command, const std::string& currentOwner)
+{
+    return ValidateIddOwnedMutation(command, currentOwner, "resize_owned");
+}
+
+/// Rolls back a failed create only when no matching active slot survives. The raw callback keeps
+/// this exception-path helper allocation-free and lets offline tests observe the production action.
+void ResolveIddOwnerAfterCreateFailure(
+    bool owned,
+    bool matchingActiveSlot,
+    void* context,
+    std::uint32_t displayId,
+    void (*eraseOwner)(void*, std::uint32_t))
+{
+    if (owned && !matchingActiveSlot && eraseOwner != nullptr)
+    {
+        eraseOwner(context, displayId);
+    }
 }
 
 /// Builds the single-line JSON response, without a trailing newline.

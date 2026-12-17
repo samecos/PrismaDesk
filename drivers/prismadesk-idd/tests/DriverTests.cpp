@@ -16,6 +16,7 @@
 #include <array>
 #include <cstdio>
 #include <cstdlib>
+#include <new>
 #include <thread>
 
 using namespace PrismaDeskIdd;
@@ -25,6 +26,13 @@ using Microsoft::WRL::ComPtr;
 std::string GetIddOwnerToken(const ControlCommand& command);
 const char* ValidateIddCreateCommand(const ControlCommand& command, bool displayExists, bool autoCreated);
 const char* ValidateIddRemoveCommand(const ControlCommand& command, const std::string& currentOwner);
+const char* ValidateIddResizeCommand(const ControlCommand& command, const std::string& currentOwner);
+void ResolveIddOwnerAfterCreateFailure(
+    bool owned,
+    bool matchingActiveSlot,
+    void* context,
+    std::uint32_t displayId,
+    void (*eraseOwner)(void*, std::uint32_t));
 
 /// Test replacement for PrismaIddLog that keeps test output out of the installed driver's log.
 ///
@@ -133,12 +141,123 @@ static void TestOwnershipCommands()
           ValidateIddCreateCommand(cmd, false, false) == nullptr,
           "second session creates after the old slot is gone");
     Check(ParseControlLine(
+              R"({"op":"resize_owned","request_id":59,"display_id":100,"width":2560,"height":1440,"refresh_hz":120,"owner_token":"session-b"})",
+              cmd) &&
+          ValidateIddResizeCommand(cmd, "session-b") == nullptr,
+          "new session resize preserves the new generation lease");
+    Check(ParseControlLine(
               R"({"op":"remove_owned","request_id":60,"display_id":100,"owner_token":"session-a"})",
               cmd),
           "parse delayed duplicate cleanup");
     error = ValidateIddRemoveCommand(cmd, "session-b");
     Check(error != nullptr && std::string(error) == "ownership_mismatch",
           "delayed old-session cleanup cannot delete the new generation");
+}
+
+/// Verifies that both geometry replacement and DPI-only updates require the current session lease.
+static void TestResizeOwnershipCommands()
+{
+    ControlCommand cmd;
+    unsigned departures = 0;
+    unsigned modeWrites = 0;
+    unsigned dpiWrites = 0;
+    auto replaceGeometry = [&](const char* owner) {
+        if (ValidateIddResizeCommand(cmd, owner) != nullptr)
+        {
+            return false;
+        }
+        ++departures;
+        ++modeWrites;
+        return true;
+    };
+    auto updateDpiOnly = [&](const char* owner) {
+        if (ValidateIddResizeCommand(cmd, owner) != nullptr)
+        {
+            return false;
+        }
+        ++dpiWrites;
+        return true;
+    };
+
+    Check(ParseControlLine(
+              R"({"op":"resize","request_id":70,"display_id":100,"width":2560,"height":1440,"refresh_hz":120,"dpi_scale_percent":150})",
+              cmd),
+          "parse legacy resize");
+    Check(!replaceGeometry("session-a") && !updateDpiOnly("session-a"),
+          "legacy resize is rejected for both branches");
+    Check(departures == 0 && modeWrites == 0 && dpiWrites == 0,
+          "legacy resize cannot departure or rewrite another session's slot");
+
+    Check(ParseControlLine(
+              R"({"op":"resize_owned","request_id":71,"display_id":100,"width":2560,"height":1440,"refresh_hz":120,"dpi_scale_percent":150,"owner_token":"session-b"})",
+              cmd),
+          "parse wrong-session resize");
+    Check(!replaceGeometry("session-a") && !updateDpiOnly("session-a"),
+          "wrong lease is rejected for both resize branches");
+    Check(departures == 0 && modeWrites == 0 && dpiWrites == 0,
+          "wrong-session resize cannot departure or rewrite mode and DPI");
+
+    Check(ParseControlLine(
+              R"({"op":"resize_owned","request_id":72,"display_id":100,"width":2560,"height":1440,"refresh_hz":120,"dpi_scale_percent":150,"owner_token":"session-a"})",
+              cmd),
+          "parse owning-session resize");
+    Check(replaceGeometry("session-a") && departures == 1 && modeWrites == 1,
+          "matching lease authorizes geometry replacement");
+    Check(updateDpiOnly("session-a") && dpiWrites == 1,
+          "matching lease authorizes DPI-only updates");
+    Check(!ParseControlLine(
+              R"({"op":"resize_owned","request_id":73,"display_id":100,"width":2560,"height":1440,"refresh_hz":120})",
+              cmd),
+          "resize_owned requires a token");
+}
+
+/// Minimal side table used to observe the production exception-cleanup callback.
+struct TestLeaseState
+{
+    bool present = true;
+    std::uint32_t erasedDisplayId = 0;
+};
+
+/// Test eraser with the same signature as Driver.cpp's side-table adapter.
+static void EraseTestLease(void* context, std::uint32_t displayId)
+{
+    auto* lease = static_cast<TestLeaseState*>(context);
+    lease->present = false;
+    lease->erasedDisplayId = displayId;
+}
+
+/// Injects a post-arrival response-construction failure through the production cleanup helper.
+static void TestPostArrivalResponseException()
+{
+    bool slotActive = false;
+    TestLeaseState lease;
+    try
+    {
+        // Arrival has published the slot before container-id/string response construction.
+        slotActive = true;
+        throw std::bad_alloc();
+    }
+    catch (const std::bad_alloc&)
+    {
+        ResolveIddOwnerAfterCreateFailure(
+            true, slotActive, &lease, 100, &EraseTestLease);
+    }
+    Check(slotActive && lease.present && lease.erasedDisplayId == 0,
+          "post-arrival response failure preserves compensation ownership");
+
+    slotActive = false;
+    lease = TestLeaseState{};
+    try
+    {
+        throw std::bad_alloc();
+    }
+    catch (const std::bad_alloc&)
+    {
+        ResolveIddOwnerAfterCreateFailure(
+            true, slotActive, &lease, 100, &EraseTestLease);
+    }
+    Check(!lease.present && lease.erasedDisplayId == 100,
+          "a create failure without an active slot rolls back its lease");
 }
 
 /// Verifies PumpFrames around the new-frame event and the frame counters.
@@ -434,6 +553,8 @@ int main(int argc, char** argv)
     {
         TestPump();
         TestOwnershipCommands();
+        TestResizeOwnershipCommands();
+        TestPostArrivalResponseException();
         TestControlPipe();
     }
     else

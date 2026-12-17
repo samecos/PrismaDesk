@@ -28,6 +28,13 @@ using namespace Microsoft::WRL;
 std::string GetIddOwnerToken(const ControlCommand& command);
 const char* ValidateIddCreateCommand(const ControlCommand& command, bool displayExists, bool autoCreated);
 const char* ValidateIddRemoveCommand(const ControlCommand& command, const std::string& currentOwner);
+const char* ValidateIddResizeCommand(const ControlCommand& command, const std::string& currentOwner);
+void ResolveIddOwnerAfterCreateFailure(
+    bool owned,
+    bool matchingActiveSlot,
+    void* context,
+    std::uint32_t displayId,
+    void (*eraseOwner)(void*, std::uint32_t));
 
 /// WDF cleanup callback that deletes the IndirectMonitorContext of a monitor object.
 EVT_WDF_OBJECT_CONTEXT_CLEANUP IddMonitorCleanup;
@@ -95,6 +102,12 @@ void EraseMonitorOwner(const IndirectDeviceContext* context, UINT displayId)
 {
     const std::lock_guard<std::mutex> lock(g_monitorOwnersMutex);
     g_monitorOwners.erase({context, displayId});
+}
+
+/// Adapts the control-path failure resolver to this device context's lease side table.
+void EraseMonitorOwnerForControl(void* context, std::uint32_t displayId)
+{
+    EraseMonitorOwner(static_cast<IndirectDeviceContext*>(context), displayId);
 }
 
 /// Forgets all leases owned by a device context during shutdown.
@@ -1410,32 +1423,45 @@ ControlResponse IndirectDeviceContext::HandleCreate(const ControlCommand& comman
         // Allocate the lease before IddCx side effects so a successful arrival is always removable.
         SetMonitorOwner(this, command.display_id, ownerToken);
     }
+    const auto hasActiveCreatedSlot = [&]() {
+        const int slotIndex = FindSlotByDisplayId(command.display_id);
+        return slotIndex >= 0 && m_Slots[slotIndex].HasMonitor &&
+               m_Slots[slotIndex].Monitor != nullptr;
+    };
     try
     {
         response = CreateMonitorInSlot(static_cast<UINT>(freeSlot), config);
     }
     catch (...)
     {
-        if (owned)
-        {
-            EraseMonitorOwner(this, command.display_id);
-        }
+        // Response construction can throw after arrival published the slot. Preserve the lease
+        // whenever that exact monitor survives so unconfirmed-create compensation can remove it.
+        ResolveIddOwnerAfterCreateFailure(
+            owned,
+            hasActiveCreatedSlot(),
+            this,
+            command.display_id,
+            &EraseMonitorOwnerForControl);
         throw;
     }
-    if (owned && !response.ok)
+    if (!response.ok)
     {
-        EraseMonitorOwner(this, command.display_id);
+        ResolveIddOwnerAfterCreateFailure(
+            owned,
+            hasActiveCreatedSlot(),
+            this,
+            command.display_id,
+            &EraseMonitorOwnerForControl);
     }
     return response;
 }
 
-/// Resizes the existing monitor with command.display_id.
+/// Resizes the existing monitor only after resize_owned proves the current session lease.
 ///
 /// Rejects invalid geometry with invalid_geometry and unknown display_id with
-/// display_not_found; it never guesses a monitor from enumeration order or converts a resize
-/// into a create. When width, height and refresh are unchanged, only DpiScalePercent is
-/// updated and the existing identity is returned (or monitor_not_arrived if the monitor has
-/// not arrived). Otherwise ReplaceMonitorInSlot() applies the new mode.
+/// display_not_found. Legacy resize, missing tokens and mismatches are rejected before config
+/// publication or IddCx side effects. DPI-only changes require the same authorization as geometry
+/// replacement. A successful or rolled-back replacement keeps the original lease.
 ControlResponse IndirectDeviceContext::HandleResize(const ControlCommand& command)
 {
     ControlResponse response;
@@ -1458,6 +1484,19 @@ ControlResponse IndirectDeviceContext::HandleResize(const ControlCommand& comman
         // monitor from enumeration order or implicitly turn a mistargeted resize into a create.
         PrismaIddLog("resize rejected: display_id=%u not found", command.display_id);
         response.error = "display_not_found";
+        return response;
+    }
+
+    const std::string currentOwner = GetMonitorOwner(this, command.display_id);
+    if (const char* error = ValidateIddResizeCommand(command, currentOwner))
+    {
+        // Authorize before copying or publishing config, and before either DPI-only updates or
+        // ReplaceMonitorInSlot() can departure the current generation.
+        PrismaIddLog(
+            "resize rejected before execution for display_id=%u: %s",
+            command.display_id,
+            error);
+        response.error = error;
         return response;
     }
 
