@@ -561,36 +561,58 @@ pub fn probe_nvenc_driver_caps(d3d11_device_ptr: *mut c_void) -> Option<NvencDri
         let hevc_10bit = cap(NV_ENC_CODEC_HEVC_GUID, NV_ENC_CAPS_SUPPORT_10BIT_ENCODE);
         let av1_444 = cap(NV_ENC_CODEC_AV1_GUID, NV_ENC_CAPS_SUPPORT_YUV444_ENCODE);
         let encode_guids = query_nvenc_encode_guids(&lib, handle);
-        let probe_420 =
-            |codec: VideoCodec, codec_guid: NvEncGuid, main_profile_guid: NvEncGuid| -> bool {
-                let result = confirm_420_codec_probe(
-                    codec_guid,
-                    main_profile_guid,
-                    || encode_guids.clone(),
-                    |guid| query_nvenc_input_formats(&lib, handle, guid),
-                    |guid, profile_guid| {
-                        initialize_nvenc_420_probe(
-                            &lib,
-                            api,
-                            d3d11_device_ptr,
-                            codec,
-                            guid,
-                            profile_guid,
-                        )
-                    },
-                );
-                match result {
-                    Ok(()) => true,
-                    Err(failure) => {
-                        warn!(
-                            ?codec,
-                            ?failure,
-                            "NVENC 4:2:0 capability probe failed; reporting codec unsupported"
-                        );
-                        false
-                    }
+        // Finish every query on the shared session before any throwaway initialization session is
+        // opened. Destroying the shared handle first keeps the probe's peak concurrent NVENC
+        // session count at one, avoiding false negatives near the driver's per-process session
+        // limit. Input formats are fetched only for GUIDs the driver enumerated and cached so the
+        // per-codec decision order (GUID -> NV12 -> initialize) and failure reporting stay
+        // unchanged.
+        let input_formats_for = |codec_guid: NvEncGuid| match &encode_guids {
+            Ok(guids) if guids.contains(&codec_guid) => {
+                query_nvenc_input_formats(&lib, handle, codec_guid)
+            }
+            Ok(_) => Err(Nvenc420ProbeFailure::CodecGuidMissing),
+            Err(failure) => Err(*failure),
+        };
+        let hevc_input_formats = input_formats_for(NV_ENC_CODEC_HEVC_GUID);
+        let av1_input_formats = input_formats_for(NV_ENC_CODEC_AV1_GUID);
+        // SAFETY: `handle` is the live shared query session opened above; the codec probes below
+        // open their own throwaway sessions only after this handle is destroyed.
+        unsafe { destroy(handle) };
+
+        let probe_420 = |codec: VideoCodec,
+                         codec_guid: NvEncGuid,
+                         main_profile_guid: NvEncGuid,
+                         input_formats: Result<Vec<u32>, Nvenc420ProbeFailure>|
+         -> bool {
+            let result = confirm_420_codec_probe(
+                codec_guid,
+                main_profile_guid,
+                || encode_guids.clone(),
+                |_guid| input_formats,
+                |guid, profile_guid| {
+                    initialize_nvenc_420_probe(
+                        &lib,
+                        api,
+                        d3d11_device_ptr,
+                        codec,
+                        guid,
+                        profile_guid,
+                    )
+                },
+            );
+            match result {
+                Ok(()) => true,
+                Err(failure) => {
+                    warn!(
+                        ?codec,
+                        ?failure,
+                        "NVENC 4:2:0 capability probe failed; reporting codec unsupported"
+                    );
+                    false
                 }
-            };
+            }
+        };
         let caps = NvencDriverCaps {
             hevc_444,
             hevc_lossless,
@@ -600,16 +622,15 @@ pub fn probe_nvenc_driver_caps(d3d11_device_ptr: *mut c_void) -> Option<NvencDri
                 VideoCodec::Hevc,
                 NV_ENC_CODEC_HEVC_GUID,
                 NV_ENC_HEVC_PROFILE_MAIN_GUID,
+                hevc_input_formats,
             ),
             av1_420: probe_420(
                 VideoCodec::Av1,
                 NV_ENC_CODEC_AV1_GUID,
                 NV_ENC_AV1_PROFILE_MAIN_GUID,
+                av1_input_formats,
             ),
         };
-        // SAFETY: Calls an NVENC entry point with the live session handle and pointers to valid
-        // stack parameter blocks created by this encoder.
-        unsafe { destroy(handle) };
         return Some(caps);
     }
     None
@@ -808,9 +829,10 @@ impl NvencSessionConfig {
     /// implies single-stream AV1 or HEVC decoding. Clients that advertise per-codec 4:2:0
     /// capabilities (`supports_420`) instead negotiate the intersection of their declared
     /// decoders and the host's driver-confirmed encoders; an empty intersection falls back to
-    /// H.264 4:2:0 with an explicit degradation reason. Single-stream 4:2:0 profiles remember
-    /// the ordered intersection in `negotiated_420_chain` so a first-frame failure can fall back
-    /// to the next mutually confirmed codec instead of only the fixed H.264 4:2:0 baseline.
+    /// H.264 4:2:0 with an explicit degradation reason. Single-stream 4:2:0 profiles, plus
+    /// native 4:4:4 and Dual-NV12 profiles for V2 clients with per-codec 4:2:0 capabilities,
+    /// remember the ordered intersection in `negotiated_420_chain` so a first-frame failure can
+    /// walk the next mutually confirmed codec instead of only the fixed H.264 4:2:0 baseline.
     pub fn negotiate(
         host_gpu: &GpuCapabilityProfile,
         client: &ClientCodecCaps,
@@ -3133,8 +3155,9 @@ impl VideoEncoderBackend for SyntheticVideoEncoder {
 /// Wraps `encoder` in the production lazy first-frame fallback chain.
 ///
 /// `create` builds each replacement encoder after the lazy first-frame initialization of
-/// `encoder` fails: a negotiated single-stream 4:2:0 profile first walks the mutually confirmed
-/// codecs recorded in `negotiated_420_chain`, and other profiles keep the H.264 4:2:0
+/// `encoder` fails: a configuration with a confirmed 4:2:0 chain (single-stream 4:2:0 and, for
+/// V2 clients, native 4:4:4 or Dual-NV12) first walks the mutually confirmed codecs recorded in
+/// `negotiated_420_chain`; legacy and `from_track_config` profiles keep the fixed H.264 4:2:0
 /// compatibility baseline. Production code reaches the same wrapper through
 /// [`create_best_encoder_checked`]; this constructor lets host-side wrappers and tests exercise
 /// the real fallback with an injected backend and factory.

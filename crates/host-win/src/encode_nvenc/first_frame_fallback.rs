@@ -92,11 +92,12 @@ pub(super) fn once(config: &NvencSessionConfig) -> Option<NvencSessionConfig> {
 /// Adds the first-frame fallback chain to failures that occur during lazy first-frame
 /// initialization.
 ///
-/// A single-stream 4:2:0 profile negotiated from the client/host intersection retries each next
-/// mutually confirmed codec once; other profiles keep the H.264 4:2:0 protocol compatibility
-/// baseline, including clients that sent no capability advertisement. The factory only creates
-/// real hardware backends in production; test factories can inject deterministic backends
-/// without making synthetic production output available.
+/// A configuration with a client/host 4:2:0 intersection (single-stream 4:2:0 and, for V2
+/// clients, native 4:4:4 or Dual-NV12) retries each next mutually confirmed codec once; legacy
+/// profiles without per-codec 4:2:0 capabilities, including clients that sent no capability
+/// advertisement, and `from_track_config` profiles keep the H.264 4:2:0 protocol compatibility
+/// baseline. The factory only creates real hardware backends in production; test factories can
+/// inject deterministic backends without making synthetic production output available.
 pub(super) struct OneShotEncoder<F>
 where
     F: FnMut(NvencSessionConfig) -> Result<Box<dyn VideoEncoderBackend>, EncoderError> + Send,

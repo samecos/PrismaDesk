@@ -2243,3 +2243,71 @@ fn e10_production_eager_orchestration_continues_confirmed_chain_after_lazy_failu
         ]
     );
 }
+
+#[test]
+fn e10_production_eager_multi_hop_create_failures_return_last_error() {
+    let host = GpuCapabilityProfile::rtx_5070_ti();
+    let all_420 = ClientCodecCaps {
+        supports_420: Some(Chroma420Caps {
+            h264: true,
+            hevc: true,
+            av1: true,
+        }),
+        ..ClientCodecCaps::default()
+    };
+    let config = NvencSessionConfig::negotiate(
+        &host,
+        &all_420,
+        EncodeQualityMode::AdaptiveWan,
+        1920,
+        1080,
+        60,
+        40_000,
+    );
+    let chain = config.negotiated_420_chain.clone();
+    assert_eq!(
+        chain,
+        vec![VideoCodec::Av1, VideoCodec::Hevc, VideoCodec::H264]
+    );
+
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let factory_events = events.clone();
+    let create = move |config: NvencSessionConfig| {
+        factory_events
+            .lock()
+            .unwrap()
+            .push(EncoderEvent::Create(config.codec, config.chroma));
+        Err(EncoderError::NvencCall {
+            call: "mockCreate",
+            status: 1,
+            detail: format!("injected {:?} creation failure", config.codec),
+        })
+    };
+
+    let err = create_best_encoder_with_factory(config, false, create)
+        .err()
+        .expect("every eager candidate fails creation");
+    match &err {
+        EncoderError::NvencCall {
+            call,
+            status,
+            detail,
+        } => {
+            assert_eq!(*call, "mockCreate");
+            assert_eq!(*status, 1);
+            assert_eq!(detail, "injected H264 creation failure");
+        }
+        other => panic!("expected the last NvencCall error, got {other:?}"),
+    }
+    assert!(!err.is_terminal());
+    let recorded = events.lock().unwrap();
+    assert_eq!(recorded.len(), chain.len());
+    assert_eq!(
+        *recorded,
+        chain
+            .iter()
+            .map(|&codec| EncoderEvent::Create(codec, ChromaFormat::Yuv420))
+            .collect::<Vec<_>>(),
+        "the factory is called once per chain entry and no encoder session is retained after failure"
+    );
+}
