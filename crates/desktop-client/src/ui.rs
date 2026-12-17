@@ -2831,7 +2831,7 @@ impl DesktopApp {
                     }
                 }
                 while let Some(ready) = slot.take() {
-                    let pts_us = slot.last_capture_pts_us();
+                    let pts_us = ready.capture_pts_us;
                     if pts_us > 0 {
                         viewer
                             .audio_player

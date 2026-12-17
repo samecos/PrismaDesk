@@ -24,12 +24,23 @@ pub(super) fn non_macos(
         None
     } else {
         match decoder_420 {
-            Some(probe) if probe.h264 == DecodeSupport::Unsupported => Some(Chroma420Caps {
-                h264: false,
-                // Only a conclusive `Unsupported` denies a codec; `Unknown` stays conservative.
-                hevc: probe.hevc != DecodeSupport::Unsupported,
-                av1: probe.av1 != DecodeSupport::Unsupported,
-            }),
+            Some(probe) if probe.h264 == DecodeSupport::Unsupported => {
+                let has_confirmed_codec = [probe.hevc, probe.av1]
+                    .into_iter()
+                    .any(|support| support == DecodeSupport::Supported);
+                let declare = |support| match support {
+                    DecodeSupport::Supported => true,
+                    DecodeSupport::Unsupported => false,
+                    // Once another codec is confirmed, do not let an unknown codec win negotiation.
+                    // With no confirmed alternative, preserve the legacy optimistic advertisement.
+                    DecodeSupport::Unknown => !has_confirmed_codec,
+                };
+                Some(Chroma420Caps {
+                    h264: false,
+                    hevc: declare(probe.hevc),
+                    av1: declare(probe.av1),
+                })
+            }
             // H.264 decodable, or the probe is inconclusive: stay on the legacy advertisement.
             _ => None,
         }
@@ -42,9 +53,6 @@ pub(super) fn non_macos(
         max_refresh_hz: max_fps.clamp(15, 360),
         supports_420,
     };
-    // Publish the advertisement to the decoder entry points so they drop any frame the host
-    // sends in a format this client did not declare decodable.
-    crate::decode::publish_declared_caps(caps);
     caps
 }
 
@@ -149,6 +157,38 @@ mod tests {
         let mixed = non_macos(60, false, false, false, probe(Unsupported, Unsupported, Unknown));
         assert_eq!(
             mixed.supports_420,
+            Some(Chroma420Caps {
+                h264: false,
+                hevc: false,
+                av1: true,
+            })
+        );
+
+        // A confirmed codec makes an unknown alternative unsupported on the boolean wire.
+        let confirmed_hevc = non_macos(
+            60,
+            false,
+            false,
+            false,
+            probe(Unsupported, Supported, Unknown),
+        );
+        assert_eq!(
+            confirmed_hevc.supports_420,
+            Some(Chroma420Caps {
+                h264: false,
+                hevc: true,
+                av1: false,
+            })
+        );
+        let confirmed_av1 = non_macos(
+            60,
+            false,
+            false,
+            false,
+            probe(Unsupported, Unknown, Supported),
+        );
+        assert_eq!(
+            confirmed_av1.supports_420,
             Some(Chroma420Caps {
                 h264: false,
                 hevc: false,

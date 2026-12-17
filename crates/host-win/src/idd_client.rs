@@ -17,6 +17,9 @@
 
 use serde::Deserialize;
 
+/// Stable rejection returned only for the baseline driver's unsupported-owned-command envelope.
+pub(crate) const IDD_OWNERSHIP_PROTOCOL_UNSUPPORTED: &str = "ownership_protocol_unsupported";
+
 /// JSON result returned by the PrismaDesk IDD control pipe for a single command.
 ///
 /// Every field is optional in the JSON payload because the struct is `#[serde(default)]`;
@@ -95,6 +98,10 @@ impl IddCommandOutcome {
                     | "adapter_not_ready"
                     | "invalid_geometry"
                     | "monitor_limit"
+                    | "display_already_exists"
+                    | "ownership_required"
+                    | "ownership_mismatch"
+                    | IDD_OWNERSHIP_PROTOCOL_UNSUPPORTED
             ),
             _ => false,
         }
@@ -191,7 +198,7 @@ pub fn parse_control_response(
 /// [`IddCommandOutcome::Rejected`]. Any other response after the write was attempted is
 /// [`IddCommandOutcome::WrittenUnverified`] because the driver may already have acted.
 #[cfg(any(windows, test))]
-fn classify_control_response_line(
+pub(crate) fn classify_control_response_line(
     line: &str,
     expected_request_id: u64,
     expected_op: &str,
@@ -213,6 +220,19 @@ fn classify_control_response_line(
             "stale IDD response: expected request {expected_request_id}, got {}",
             response.request_id
         ));
+    }
+    // Baseline parsers reject an unknown owned op before decoding display_id. Only this exact
+    // envelope proves pre-execution rejection; all other identity mismatches remain unverified.
+    if !response.ok
+        && response.display_id == 0
+        && response.op == expected_op
+        && matches!(
+            expected_op,
+            "create_owned" | "resize_owned" | "remove_owned"
+        )
+        && response.error == "invalid_command"
+    {
+        return IddCommandOutcome::Rejected(IDD_OWNERSHIP_PROTOCOL_UNSUPPORTED.into());
     }
     if let Err(err) = validate_response_identity(&response, expected_op, expected_display_id) {
         return IddCommandOutcome::WrittenUnverified(err);
@@ -518,6 +538,55 @@ mod tests {
         let not_sent = IddCommandOutcome::NotSent("pipe missing".into());
         assert!(!not_sent.is_confirmed());
         assert_eq!(not_sent.unconfirmed_reason(), Some("pipe missing"));
+    }
+
+    #[test]
+    fn baseline_driver_invalid_owned_command_is_pre_execution_rejection() {
+        for op in ["create_owned", "resize_owned", "remove_owned"] {
+            // Baseline 10f8e7f rejects the unknown op before parsing display_id.
+            let line = format!(
+                r#"{{"request_id":42,"op":"{op}","display_id":0,"ok":false,"error":"invalid_command"}}"#
+            );
+            let outcome = classify_control_response_line(&line, 42, op, 100);
+            assert!(
+                matches!(&outcome, IddCommandOutcome::Rejected(reason) if reason == IDD_OWNERSHIP_PROTOCOL_UNSUPPORTED),
+                "{op} must use the narrow unsupported-protocol classification"
+            );
+            assert!(outcome.is_pre_execution_rejection());
+            assert_eq!(
+                outcome.unconfirmed_reason(),
+                Some(IDD_OWNERSHIP_PROTOCOL_UNSUPPORTED)
+            );
+        }
+    }
+
+    #[test]
+    fn unsupported_protocol_compat_rejects_other_ids_errors_and_legacy_ops() {
+        let cases = [
+            (
+                r#"{"request_id":42,"op":"create_owned","display_id":101,"ok":false,"error":"invalid_command"}"#,
+                "create_owned",
+            ),
+            (
+                r#"{"request_id":42,"op":"create_owned","display_id":0,"ok":false,"error":"monitor_limit"}"#,
+                "create_owned",
+            ),
+            (
+                r#"{"request_id":42,"op":"create","display_id":0,"ok":false,"error":"invalid_command"}"#,
+                "create",
+            ),
+            (
+                r#"{"request_id":42,"op":"create_owned","display_id":0,"ok":true,"error":"invalid_command"}"#,
+                "create_owned",
+            ),
+        ];
+        for (line, op) in cases {
+            let outcome = classify_control_response_line(line, 42, op, 100);
+            assert!(
+                matches!(outcome, IddCommandOutcome::WrittenUnverified(_)),
+                "only the exact baseline failure envelope is compatible: {line}"
+            );
+        }
     }
 
     struct PartialThenFailWriter {
