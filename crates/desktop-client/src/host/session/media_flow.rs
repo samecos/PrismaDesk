@@ -507,6 +507,14 @@ impl TrackHealthBook {
         self.tracks.clear();
     }
 
+    /// Records an idle poll without creating an attempt or clearing the real-failure streak.
+    pub fn record_empty_poll(&mut self, track_id: u16, elapsed: Duration) -> TrackHealthSnapshot {
+        let track = self.tracks.entry(track_id).or_default();
+        track.last_capture = Some(elapsed);
+        track.max_capture = track.max_capture.max(elapsed);
+        track.snapshot()
+    }
+
     pub fn record_success(&mut self, track_id: u16, elapsed: Duration) -> TrackHealthSnapshot {
         let track = self.tracks.entry(track_id).or_default();
         track.attempts = track.attempts.saturating_add(1);
@@ -743,6 +751,24 @@ mod tests {
         assert_eq!(healthy.failures, 0);
         assert!(health.is_quarantined(144));
         assert!(!health.is_quarantined(60));
+    }
+
+    #[test]
+    fn s04_real_failure_budget_ignores_empty_polls_until_exact_threshold() {
+        let mut health = TrackHealthBook::new(60);
+        for attempt in 1..=60 {
+            let failure = health.record_failure(9, Duration::from_millis(2));
+            assert_eq!(failure.consecutive_failures, attempt);
+            assert_eq!(failure.quarantined, attempt == 60);
+            let empty = health.record_empty_poll(9, Duration::from_millis(1));
+            assert_eq!(empty.consecutive_failures, attempt);
+            assert_eq!(empty.failures, u64::from(attempt));
+            assert_eq!(empty.attempts, u64::from(attempt));
+            assert_eq!(empty.quarantined, attempt == 60);
+        }
+        let success = health.record_success(9, Duration::from_millis(3));
+        assert_eq!(success.consecutive_failures, 0);
+        assert_eq!(success.attempts, 61);
     }
 
     #[derive(Debug)]

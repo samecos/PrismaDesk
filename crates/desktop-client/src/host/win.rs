@@ -35,7 +35,8 @@ use prismadesk_host::audio_wasapi::{
     AudioCaptureBackend, AudioCaptureConfig, create_best_audio_capturer,
 };
 use prismadesk_host::capture_dxgi_wgc::{
-    CaptureTarget, CursorShapeCache, FrameCaptureBackend, windows_dxgi::DxgiWgcCaptureBackend,
+    CaptureError as DxgiCaptureError, CaptureTarget, CursorShapeCache, FrameCaptureBackend,
+    windows_dxgi::DxgiWgcCaptureBackend,
 };
 use prismadesk_host::clipboard_win::WinClipboardManager;
 use prismadesk_host::encode_nvenc::{
@@ -59,7 +60,10 @@ use windows::Win32::Graphics::Gdi::{
 use windows::core::BOOL;
 use windows::core::{Interface, PCWSTR};
 
-use super::backend::{ClientCaps, EncodedFrame, HostBackend, TrackProfile, format_tag};
+use super::backend::{
+    ClientCaps, EncodedFrame, HostBackend, TrackProfile, VideoCaptureError, format_tag,
+    replacement_next_frame_id,
+};
 use super::win_mf::MfEncoder;
 use crate::annexb::AccessUnitSplitter;
 use crate::decode::find_ffmpeg;
@@ -539,12 +543,14 @@ fn track_profile_from_config(cfg: &NvencSessionConfig) -> TrackProfile {
     }
 }
 
-/// Returns the first frame id a replacement software encoder must use.
-///
-/// `None` means the display had no previous track (start at id 1); otherwise the replacement
-/// continues at the old track last emitted frame id + 1.
-fn replacement_next_frame_id(previous_last_frame_id: Option<u32>) -> u32 {
-    previous_last_frame_id.map_or(1, |last| last.wrapping_add(1))
+/// Preserves DXGI retry backoff as a typed non-attempt instead of flattening it to text.
+fn video_capture_error_from_dxgi(error: DxgiCaptureError) -> VideoCaptureError {
+    match error {
+        DxgiCaptureError::RetryDeferred { reason } => {
+            VideoCaptureError::RetryDeferred(format!("capture retry deferred: {reason}"))
+        }
+        other => VideoCaptureError::Failed(format!("capture: {other}")),
+    }
 }
 
 /// Returns whether the client can decode `codec` in single-stream 4:2:0.
@@ -793,11 +799,92 @@ fn overlay_latest_physical_displays(
     command_topology
 }
 
+/// GDI enumeration ordinals are not IDD ownership identities. Fail closed before any driver call.
+fn check_gdi_virtual_display_permission(
+    topology: &DisplayTopology,
+    command: &VirtualDisplayCommand,
+) -> Result<(), String> {
+    let reject = || {
+        Err("GDI capture has no verified IDD driver identity; virtual-display create/remove/match is forbidden".to_string())
+    };
+    match command {
+        VirtualDisplayCommand::CreateMonitor { .. }
+        | VirtualDisplayCommand::RemoveMonitor { .. }
+        | VirtualDisplayCommand::MatchClientDisplays { .. }
+        | VirtualDisplayCommand::ReconcileClientDisplays { .. } => reject(),
+        VirtualDisplayCommand::ResizeMonitor { display_id, .. }
+            if topology
+                .displays
+                .iter()
+                .any(|display| display.display_id == *display_id && display.is_virtual_idd) =>
+        {
+            reject()
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Runs the real GDI surface creation and BitBlt probe in a testable fixed order.
+fn verify_gdi_capture_with<T, F, C>(
+    context: &mut T,
+    ensure_surface: F,
+    capture: C,
+) -> Result<(), String>
+where
+    F: FnOnce(&mut T) -> Result<(), String>,
+    C: FnOnce(&mut T) -> Result<(), String>,
+{
+    ensure_surface(context)?;
+    capture(context)
+}
+
+fn verify_gdi_display(gdi: &mut GdiCapture, display: &DisplayDescriptor) -> Result<(), String> {
+    verify_gdi_capture_with(
+        gdi,
+        |gdi| {
+            gdi.ensure_surface(
+                display.display_id,
+                display.desktop_x,
+                display.desktop_y,
+                display.width as i32,
+                display.height as i32,
+            )
+        },
+        |gdi| gdi.capture_display(display.display_id).map(|_| ()),
+    )
+}
+
+/// Only OS device names, not generated ordinal labels, are stable enough for GDI matching.
+fn gdi_observation_has_stable_identities(topology: &DisplayTopology) -> bool {
+    let names: BTreeSet<&str> = topology
+        .displays
+        .iter()
+        .map(|display| display.name.as_str())
+        .collect();
+    names.len() == topology.displays.len()
+        && topology.displays.iter().all(|display| {
+            let bytes = display.name.as_bytes();
+            bytes.starts_with(&[b'\\', b'\\']) && bytes.get(2) == Some(&b'.')
+        })
+}
+
+/// Requires a stable-name edge for every expected GDI output; display-id-only matches are invalid.
+fn gdi_observation_matches_expected_identities(
+    expected: &DisplayTopology,
+    actual: &DisplayTopology,
+) -> bool {
+    expected.displays.iter().all(|expected| {
+        !expected.is_virtual_idd
+            && actual.displays.iter().any(|actual| {
+                !actual.is_virtual_idd && !expected.name.is_empty() && actual.name == expected.name
+            })
+    })
+}
+
 impl HostBackend for WinBackend {
-    /// Returns `true`: this backend supports full `ReconcileClientDisplays` requests and
-    /// records a display-mapping report for them.
+    /// Only DXGI has verified IDD identities; GDI must not attract Reconcile requests.
     fn supports_display_reconciliation(&self) -> bool {
-        true
+        matches!(self.capture, Capture::Dxgi(_))
     }
 
     /// Returns the backend name shown on the connecting side.
@@ -1110,18 +1197,18 @@ impl HostBackend for WinBackend {
         &mut self,
         display_id: u32,
         timeout_ms: u32,
-    ) -> Result<Vec<EncodedFrame>, String> {
+    ) -> Result<Vec<EncodedFrame>, VideoCaptureError> {
         let pending_force = self.keyframe_recovery.pending(display_id);
         let submit_force = self.keyframe_recovery.needs_submission(display_id);
         match self.capture {
             Capture::Dxgi(ref mut dxgi) => {
                 if !matches!(self.tracks.get(&display_id), Some(Track::Nvenc(_))) {
-                    return Err(format!("display {display_id} has no encoder"));
+                    return Err(format!("display {display_id} has no encoder").into());
                 }
                 let device = self.d3d11_device;
                 let frame = dxgi
                     .capture_next_frame(CaptureTarget::DesktopDisplay { display_id }, timeout_ms)
-                    .map_err(|e| format!("capture: {e}"))?;
+                    .map_err(video_capture_error_from_dxgi)?;
                 let Some(frame) = frame else {
                     if let Some(cur) = dxgi.take_cursor_update(display_id as u64) {
                         self.latest_cursor.insert(display_id, cur);
@@ -1135,7 +1222,7 @@ impl HostBackend for WinBackend {
                 let started = Instant::now();
                 let step = {
                     let Some(Track::Nvenc(track)) = self.tracks.get_mut(&display_id) else {
-                        return Err(format!("display {display_id} has no encoder"));
+                        return Err(format!("display {display_id} has no encoder").into());
                     };
                     match track
                         .encode_frame(&frame, submit_force, |cfg| create_best_encoder(cfg, device))
@@ -1143,7 +1230,7 @@ impl HostBackend for WinBackend {
                         Ok(step) => step,
                         Err(err) => {
                             self.keyframe_recovery.encode_failed(display_id);
-                            return Err(err);
+                            return Err(err.into());
                         }
                     }
                 };
@@ -1153,7 +1240,8 @@ impl HostBackend for WinBackend {
                         _ => {
                             return Err(format!(
                                 "display {display_id} lost its encoder after first-frame fallback"
-                            ));
+                            )
+                            .into());
                         }
                     };
                     self.profiles.insert(display_id, profile);
@@ -1200,7 +1288,7 @@ impl HostBackend for WinBackend {
                             encoder,
                             pixels,
                         )?,
-                        _ => return Err(format!("display {display_id} has no encoder")),
+                        _ => return Err(format!("display {display_id} has no encoder").into()),
                     }
                 };
                 if let Some(last) = frames.iter().map(|frame| frame.frame_id).max() {
@@ -1343,6 +1431,8 @@ impl HostBackend for WinBackend {
         cmd: VirtualDisplayCommand,
     ) -> Result<DisplayTopology, String> {
         let is_reconcile = matches!(&cmd, VirtualDisplayCommand::ReconcileClientDisplays { .. });
+        let gdi_mapping_requires_identity =
+            is_reconcile || matches!(&cmd, VirtualDisplayCommand::ResizeMonitor { .. });
         let changes_idd_outputs = matches!(
             &cmd,
             VirtualDisplayCommand::CreateMonitor { .. }
@@ -1351,6 +1441,9 @@ impl HostBackend for WinBackend {
                 | VirtualDisplayCommand::MatchClientDisplays { .. }
                 | VirtualDisplayCommand::ReconcileClientDisplays { .. }
         );
+        if matches!(self.capture, Capture::Gdi(_)) {
+            check_gdi_virtual_display_permission(&self.topology, &cmd)?;
+        }
         let virtual_display = self.virtual_display.get_mut();
         let mut topo = virtual_display
             .apply_command(cmd)
@@ -1367,9 +1460,9 @@ impl HostBackend for WinBackend {
             for attempt in 0..10 {
                 match dxgi.refresh_display_topology_with_idd_identities(&identities) {
                     Ok(actual) => {
-                        let outputs_present =
-                            virtual_display.pending_display_mapping_outputs_present(&actual)
-                                && virtual_display.idd_output_ids_match_actual(&actual);
+                        let outputs_present = virtual_display
+                            .pending_display_mapping_outputs_present(&actual)
+                            && virtual_display.idd_output_ids_match_actual(&actual);
                         refreshed = Some(actual);
                         if outputs_present {
                             break;
@@ -1394,14 +1487,15 @@ impl HostBackend for WinBackend {
                 if !is_reconcile {
                     // No output can be considered present or capturable after total refresh failure.
                     // Reuse the standalone/legacy path to reclaim any newly confirmed create now.
-                    let _ = virtual_display.try_revalidate_pending_display_mapping_with_capture(
-                        &DisplayTopology {
-                            displays: Vec::new(),
-                            privacy_blank_screen: false,
-                        },
-                        |_| Ok(()),
-                    )
-                    .map_err(|err| err.to_string())?;
+                    let _ = virtual_display
+                        .try_revalidate_pending_display_mapping_with_capture(
+                            &DisplayTopology {
+                                displays: Vec::new(),
+                                privacy_blank_screen: false,
+                            },
+                            |_| Ok(()),
+                        )
+                        .map_err(|err| err.to_string())?;
                 }
                 return Err(format!(
                     "OS display topology did not stabilize after IDD changes: {last_error}"
@@ -1421,8 +1515,31 @@ impl HostBackend for WinBackend {
                         .map_err(|err| err.to_string())
                 })
                 .map_err(|err| err.to_string())?;
-            virtual_display
-                .commit_display_topology_with_observed(&actual, validated.clone());
+            let final_refresh = match dxgi.refresh_physical_display_topology() {
+                Ok(refresh) => refresh,
+                Err(error) => {
+                    let _ = virtual_display.take_display_mapping_report();
+                    return Err(format!("DXGI final topology verification failed: {error}"));
+                }
+            };
+            let mut final_actual = final_refresh.topology;
+            final_actual.privacy_blank_screen = topo.privacy_blank_screen;
+            for display in &mut final_actual.displays {
+                if topo.displays.iter().any(|previous| {
+                    previous.display_id == display.display_id && previous.is_seamless_sandbox
+                }) {
+                    display.is_seamless_sandbox = true;
+                }
+            }
+            if !final_refresh.complete
+                || final_actual.displays != actual.displays
+                || !virtual_display.pending_display_mapping_outputs_present(&final_actual)
+                || !virtual_display.idd_output_ids_match_actual(&final_actual)
+            {
+                let _ = virtual_display.take_display_mapping_report();
+                return Err("DXGI topology generation changed during batch capture binding".into());
+            }
+            virtual_display.commit_display_topology_with_observed(&final_actual, validated.clone());
             topo = validated;
         }
 
@@ -1430,14 +1547,45 @@ impl HostBackend for WinBackend {
             let mut actual = gdi
                 .refresh_displays()
                 .map_err(|err| format!("GDI display refresh failed: {err}"))?;
-            actual.privacy_blank_screen = topo.privacy_blank_screen;
-            if is_reconcile {
-                // GDI ordinal IDs cannot prove an IDD identity. Revalidate only against outputs
-                // actually enumerated by the capture backend; never append provisional descriptors.
-                virtual_display.revalidate_pending_display_mapping(&actual);
+            let needs_identity = gdi_mapping_requires_identity;
+            if needs_identity
+                && (!gdi_observation_has_stable_identities(&actual)
+                    || !gdi_observation_matches_expected_identities(&topo, &actual))
+            {
+                return Err("GDI outputs lack unique stable OS device identities".into());
             }
-            virtual_display.commit_display_topology(actual.clone());
-            topo = actual;
+            actual.privacy_blank_screen = topo.privacy_blank_screen;
+            let descriptors = actual.clone();
+            let validated = virtual_display
+                .try_revalidate_pending_display_mapping_with_capture(&actual, |display_id| {
+                    let descriptor = descriptors
+                        .displays
+                        .iter()
+                        .find(|display| display.display_id == display_id)
+                        .ok_or_else(|| {
+                            format!("GDI output {display_id} disappeared before capture probe")
+                        })?;
+                    verify_gdi_display(gdi, descriptor)
+                })
+                .map_err(|err| err.to_string())?;
+            let final_actual = gdi
+                .observe_displays()
+                .map_err(|err| format!("GDI topology changed during capture validation: {err}"))?;
+            if final_actual.displays.len() != actual.displays.len()
+                || final_actual
+                    .displays
+                    .iter()
+                    .zip(&actual.displays)
+                    .any(|(next, previous)| next != previous)
+                || (needs_identity && !gdi_observation_has_stable_identities(&final_actual))
+            {
+                let _ = virtual_display.take_display_mapping_report();
+                return Err("GDI topology changed during surface/capture validation".into());
+            }
+            let mut observed = final_actual;
+            observed.privacy_blank_screen = topo.privacy_blank_screen;
+            virtual_display.commit_display_topology_with_observed(&observed, validated.clone());
+            topo = validated;
         }
         let refreshed_from_os = matches!(&self.capture, Capture::Gdi(_))
             || (changes_idd_outputs && !self._dry_run && matches!(&self.capture, Capture::Dxgi(_)));
@@ -2141,9 +2289,9 @@ impl GdiCursorState {
         if self.ever_sent && !moved && !shape_changed && !keepalive_due {
             return None;
         }
-        let update =
-            self.cache
-                .build_update(display_id as u64, rel_x, rel_y, show, pending_shape);
+        let update = self
+            .cache
+            .build_update(display_id as u64, rel_x, rel_y, show, pending_shape);
         self.ever_sent = true;
         self.last_sample = Some((rel_x, rel_y, show));
         self.last_sent_at = Some(Instant::now());
@@ -2304,10 +2452,40 @@ struct GdiCapture {
     surfaces: BTreeMap<u32, GdiMonitorSurface>,
     /// Per-display remote-cursor fast-path state.
     cursor_states: BTreeMap<u32, GdiCursorState>,
+    /// Single global cursor owner; other displays never publish a competing snapshot.
+    active_cursor_display: Option<u32>,
 }
 
 // SAFETY: GDI handles are owned by this value and only used from the media thread.
 unsafe impl Send for GdiCapture {}
+
+/// Chooses the sole global cursor update target for one GDI sampling round.
+fn gdi_cursor_target_display(
+    displays: &[DisplayDescriptor],
+    active: Option<u32>,
+    screen_x: i32,
+    screen_y: i32,
+    visible: bool,
+) -> Option<u32> {
+    displays
+        .iter()
+        .find(|display| {
+            visible
+                && screen_x >= display.desktop_x
+                && screen_y >= display.desktop_y
+                && screen_x < display.desktop_x.saturating_add(display.width as i32)
+                && screen_y < display.desktop_y.saturating_add(display.height as i32)
+        })
+        .map(|display| display.display_id)
+        .or(active.filter(|id| displays.iter().any(|display| display.display_id == *id)))
+        .or_else(|| {
+            displays
+                .iter()
+                .find(|display| display.is_primary)
+                .or_else(|| displays.first())
+                .map(|display| display.display_id)
+        })
+}
 
 impl GdiCapture {
     /// Creates the desktop DC and captures the initial display layout and surfaces.
@@ -2335,6 +2513,7 @@ impl GdiCapture {
                 displays: Vec::new(),
                 surfaces: BTreeMap::new(),
                 cursor_states: BTreeMap::new(),
+                active_cursor_display: None,
             };
             let topo = this.refresh_displays()?;
             if topo.displays.is_empty() {
@@ -2402,6 +2581,12 @@ impl GdiCapture {
             .retain(|display_id, _| physical_ids.contains(display_id));
         self.cursor_states
             .retain(|display_id, _| physical_ids.contains(display_id));
+        if self
+            .active_cursor_display
+            .is_some_and(|id| !physical_ids.contains(&id))
+        {
+            self.active_cursor_display = None;
+        }
         self.displays = displays.clone();
         for descriptor in &displays {
             // Only keep surfaces of displays that already had one (for example an already
@@ -2502,6 +2687,17 @@ impl GdiCapture {
             return None;
         }
         let visible = (info.flags & CURSOR_SHOWING_BIT) != 0 && !info.hcursor.is_null();
+        let target_display = gdi_cursor_target_display(
+            &self.displays,
+            self.active_cursor_display,
+            info.pt_screen_x,
+            info.pt_screen_y,
+            visible,
+        );
+        if target_display != Some(display_id) {
+            return None;
+        }
+        let owner_changed = self.active_cursor_display != Some(display_id);
         let inside = visible
             && info.pt_screen_x >= origin_x
             && info.pt_screen_y >= origin_y
@@ -2509,6 +2705,9 @@ impl GdiCapture {
             && info.pt_screen_y < origin_y.saturating_add(height);
         let handle = info.hcursor as usize;
         let state = self.cursor_states.entry(display_id).or_default();
+        if owner_changed {
+            state.last_sample = None;
+        }
         let shape = if inside && state.needs_shape(handle) {
             // SAFETY: `info.hcursor` came from `GetCursorInfo` on this thread and the helper
             // deletes both GDI bitmaps returned by `GetIconInfo` before returning.
@@ -2516,7 +2715,7 @@ impl GdiCapture {
         } else {
             None
         };
-        state.update(
+        let update = state.update(
             display_id,
             origin_x,
             origin_y,
@@ -2527,7 +2726,11 @@ impl GdiCapture {
             visible,
             handle,
             shape,
-        )
+        );
+        if update.is_some() {
+            self.active_cursor_display = Some(display_id);
+        }
+        update
     }
 
     /// Copies the desktop region of `display_id` into its DIB surface.
@@ -3544,6 +3747,7 @@ mod tests {
             displays: vec![display],
             surfaces: BTreeMap::new(),
             cursor_states: BTreeMap::new(),
+            active_cursor_display: None,
         };
         let mut input = Win32InputInjector::new().with_dry_run(true);
         input.mapper_mut().update_from_topology(&topology);
@@ -3590,11 +3794,152 @@ mod tests {
         let mut backend = gdi_test_backend();
         let err = backend
             .configure_track(0, caps, EncodeQualityMode::AdaptiveWan, 60, 20_000)
-            .expect_err("GDI can only encode H.264 4:2:0 and must refuse a client that cannot decode it");
+            .expect_err(
+                "GDI can only encode H.264 4:2:0 and must refuse a client that cannot decode it",
+            );
         assert_eq!(err, UNDECODABLE_H264_420_REASON);
-        assert!(backend.tracks.is_empty(), "no software encoder may be created");
+        assert!(
+            backend.tracks.is_empty(),
+            "no software encoder may be created"
+        );
         assert!(backend.profiles.is_empty());
         assert!(backend.quality_reports.is_empty());
+    }
+
+    #[test]
+    fn dxgi_retry_deferred_remains_a_typed_non_attempt() {
+        let error = video_capture_error_from_dxgi(DxgiCaptureError::RetryDeferred {
+            reason: "bind backoff".into(),
+        });
+        assert!(error.is_retry_deferred());
+        assert!(error.message().contains("bind backoff"));
+        let real = video_capture_error_from_dxgi(DxgiCaptureError::AccessLost);
+        assert!(!real.is_retry_deferred());
+    }
+
+    #[test]
+    fn gdi_without_driver_identity_cannot_create_or_delete_idd_outputs() {
+        let topology = DisplayTopology {
+            displays: vec![win_test_physical_descriptor(0, true, 0, 64, 64)],
+            privacy_blank_screen: false,
+        };
+        for command in [
+            VirtualDisplayCommand::CreateMonitor {
+                width: 1920,
+                height: 1080,
+                refresh_hz: 60,
+                dpi_scale_percent: 100,
+                hdr: false,
+                for_seamless_sandbox: false,
+            },
+            VirtualDisplayCommand::RemoveMonitor { display_id: 100 },
+            VirtualDisplayCommand::MatchClientDisplays {
+                specs: Vec::new(),
+                restore_on_disconnect: false,
+            },
+            VirtualDisplayCommand::ReconcileClientDisplays {
+                request_id: 1,
+                displays: Vec::new(),
+                restore_on_disconnect: false,
+            },
+        ] {
+            assert!(check_gdi_virtual_display_permission(&topology, &command).is_err());
+        }
+        assert!(
+            check_gdi_virtual_display_permission(
+                &topology,
+                &VirtualDisplayCommand::ResizeMonitor {
+                    display_id: 0,
+                    width: 1280,
+                    height: 720,
+                    refresh_hz: 60,
+                    dpi_scale_percent: 100,
+                },
+            )
+            .is_ok()
+        );
+        assert!(
+            check_gdi_virtual_display_permission(
+                &topology,
+                &VirtualDisplayCommand::SetPrivacyBlankPhysicalMonitors { enabled: true },
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn gdi_mapping_rejects_same_ordinal_with_a_different_stable_identity() {
+        let mut expected_display = win_test_physical_descriptor(0, true, 0, 64, 64);
+        expected_display.name = "stable-a".into();
+        let expected = DisplayTopology {
+            displays: vec![expected_display],
+            privacy_blank_screen: false,
+        };
+        let mut actual_display = win_test_physical_descriptor(0, true, 0, 64, 64);
+        actual_display.name = "stable-b".into();
+        let actual = DisplayTopology {
+            displays: vec![actual_display],
+            privacy_blank_screen: false,
+        };
+        assert!(!gdi_observation_matches_expected_identities(
+            &expected, &actual
+        ));
+        let mut renumbered = actual.clone();
+        renumbered.displays[0].display_id = 9;
+        renumbered.displays[0].name = "stable-a".into();
+        assert!(gdi_observation_matches_expected_identities(
+            &expected,
+            &renumbered
+        ));
+    }
+
+    #[test]
+    fn gdi_success_requires_surface_then_real_capture_probe() {
+        let mut calls = Vec::new();
+        verify_gdi_capture_with(
+            &mut calls,
+            |calls| {
+                calls.push("surface");
+                Ok(())
+            },
+            |calls| {
+                calls.push("capture");
+                Ok(())
+            },
+        )
+        .expect("successful probe");
+        assert_eq!(calls, ["surface", "capture"]);
+
+        calls.clear();
+        let error = verify_gdi_capture_with(
+            &mut calls,
+            |calls| {
+                calls.push("surface");
+                Ok(())
+            },
+            |calls| {
+                calls.push("capture");
+                Err("BitBlt failed".into())
+            },
+        )
+        .expect_err("capture failure must be reported");
+        assert_eq!(error, "BitBlt failed");
+        assert_eq!(calls, ["surface", "capture"]);
+
+        calls.clear();
+        verify_gdi_capture_with(
+            &mut calls,
+            |calls| {
+                calls.push("surface");
+                Err("DIB failed".into())
+            },
+            |calls| {
+                calls.push("capture");
+                Ok(())
+            },
+        )
+        .expect_err("surface failure must stop the probe");
+        assert_eq!(calls, ["surface"]);
     }
 
     #[test]
@@ -3603,6 +3948,32 @@ mod tests {
         assert_eq!(replacement_next_frame_id(Some(0)), 1);
         assert_eq!(replacement_next_frame_id(Some(7)), 8);
         assert_eq!(replacement_next_frame_id(Some(u32::MAX)), 0);
+    }
+
+    #[test]
+    fn gdi_multi_monitor_cursor_sampling_has_exactly_one_global_target() {
+        let left = win_test_physical_descriptor(0, true, 0, 60, 60);
+        let mut right = win_test_physical_descriptor(1, false, 100, 60, 60);
+        right.desktop_x = 100;
+        let displays = vec![left, right];
+        let target = gdi_cursor_target_display(&displays, Some(0), 120, 10, true);
+        assert_eq!(target, Some(1));
+        let emitted: Vec<u32> = displays
+            .iter()
+            .map(|display| display.display_id)
+            .filter(|display_id| target == Some(*display_id))
+            .collect();
+        assert_eq!(emitted, [1], "only the display under the pointer emits");
+        assert_eq!(
+            gdi_cursor_target_display(&displays, Some(0), 80, 10, true),
+            Some(0),
+            "a gap between displays explicitly hides the previous global cursor"
+        );
+        assert_eq!(
+            gdi_cursor_target_display(&displays, Some(1), 120, 10, false),
+            Some(1),
+            "one visibility loss update remains on the previous owner"
+        );
     }
 
     #[test]
@@ -3619,8 +3990,14 @@ mod tests {
         let first = state
             .update(0, 0, 0, 1920, 1080, 10, 20, true, 1, Some(shape.clone()))
             .expect("the first sample emits an update");
-        assert_eq!((first.surface_id, first.x, first.y, first.visible), (0, 10, 20, true));
-        assert!(first.shape.is_some(), "the initial shape payload is sent in full");
+        assert_eq!(
+            (first.surface_id, first.x, first.y, first.visible),
+            (0, 10, 20, true)
+        );
+        assert!(
+            first.shape.is_some(),
+            "the initial shape payload is sent in full"
+        );
         assert!(
             state
                 .update(0, 0, 0, 1920, 1080, 10, 20, true, 1, None)
@@ -3830,6 +4207,7 @@ mod tests {
             displays: vec![physical.clone()],
             surfaces: BTreeMap::new(),
             cursor_states: BTreeMap::new(),
+            active_cursor_display: None,
         };
         let surface = GdiMonitorSurface::new(ptr::null_mut(), 0, 0, 4, 4)
             .expect("create a tiny off-screen DIB surface without touching the desktop");
@@ -3882,7 +4260,10 @@ mod tests {
         assert_eq!(fallback.displays[0].display_id, 0);
         assert_eq!(fallback.displays[0].name, "显示器 1（GDI 抓屏）");
         assert_eq!(
-            (fallback.displays[0].desktop_x, fallback.displays[0].desktop_y),
+            (
+                fallback.displays[0].desktop_x,
+                fallback.displays[0].desktop_y
+            ),
             (-10, 5)
         );
         assert_eq!(
@@ -3949,6 +4330,7 @@ mod tests {
             displays: vec![existing.clone()],
             surfaces: BTreeMap::new(),
             cursor_states: BTreeMap::new(),
+            active_cursor_display: None,
         };
         gdi.surfaces.insert(
             existing.display_id,
