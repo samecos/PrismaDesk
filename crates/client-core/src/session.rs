@@ -16,8 +16,9 @@
 //! `HolePunching`; once a transport path is installed the session starts in `Authenticating`
 //! and moves to `Connected` or `Failed` when `AuthResult` arrives. Direct LAN connections emit
 //! `Authenticating` immediately and then follow the same `AuthResult` transition. `disconnect`
-//! sets `Disconnected`. An authentication rejection marks the session `Failed` but does not
-//! tear down the transport or the background tasks.
+//! sets `Disconnected`. An authentication rejection or host termination marks the session
+//! `Failed`, stops the transport and background tasks, and rejects further outbound sends while
+//! keeping the last stats snapshot as read-only recovery information.
 //!
 //! Once authentication succeeds, the session arms an inbound idle watchdog (default
 //! [`DEFAULT_IDLE_TIMEOUT`], configurable with `set_idle_timeout` and floored at
@@ -118,6 +119,36 @@ pub const MIN_IDLE_TIMEOUT: Duration = Duration::from_secs(2);
 /// Clamps an idle-timeout request to at least [`MIN_IDLE_TIMEOUT`].
 fn clamp_idle_timeout(timeout: Duration) -> Duration {
     timeout.max(MIN_IDLE_TIMEOUT)
+}
+
+/// Host capability marker appended to `AuthResult::host_gpu_name` by hosts that can decode
+/// `ClientCodecCapabilitiesV2`. Clients only send that extended bincode variant after an
+/// accepted `AuthResult` carries this marker; older hosts without it never receive the new
+/// variant at all and negotiate only the legacy `ClientCodecCapabilities` message.
+const HOST_CAPS_420_V2_MARKER: &str = ";caps=420v2";
+
+/// Returns whether a session with the given liveness and connection state may send outbound
+/// control, input, clipboard, or reverse-audio messages.
+fn outbound_sends_allowed(running: bool, state: SessionConnectionState) -> bool {
+    running && state == SessionConnectionState::Connected
+}
+
+/// Returns whether `host_gpu_name` advertises display reconciliation as a capability token.
+///
+/// The token is derived from `prismadesk_proto::DISPLAY_RECONCILE_CAPABILITY_SUFFIX` (its
+/// trailing `DisplayReconcileV1` token). Hosts may place additional `;caps=...` markers before
+/// or after the legacy suffix, so the name is split on `;` and whitespace and matched
+/// token-wise instead of requiring the suffix to be at the end of the string.
+fn host_supports_display_reconciliation(host_gpu_name: &str) -> bool {
+    let capability = prismadesk_proto::DISPLAY_RECONCILE_CAPABILITY_SUFFIX
+        .rsplit(|c: char| c == ';' || c.is_whitespace())
+        .find(|token| !token.is_empty());
+    let Some(capability) = capability else {
+        return false;
+    };
+    host_gpu_name
+        .split(|c: char| c == ';' || c.is_whitespace())
+        .any(|token| token == capability)
 }
 
 /// Pure inbound-liveness tracker used by the controller idle-timeout watchdog.
@@ -315,8 +346,8 @@ pub struct SessionStats {
     pub nacks_sent: u64,
     /// Cumulative reference-frame invalidation feedback counter reported by the demuxer.
     pub rfi_sent: u64,
-    /// Host GPU name from `AuthResult`; may end with
-    /// `prismadesk_proto::DISPLAY_RECONCILE_CAPABILITY_SUFFIX`.
+    /// Host GPU name from `AuthResult`; may carry the display-reconcile
+    /// capability suffix and additional host capability markers.
     pub host_gpu_name: String,
     /// Last host encode duration in milliseconds.
     pub host_encode_ms: f32,
@@ -362,10 +393,11 @@ impl Default for SessionStats {
 
 /// Decoder capabilities advertised by the client during session authentication.
 ///
-/// Sent to the host as `VideoFeedback::ClientCodecCapabilities` (plus
-/// `ClientCodecCapabilitiesV2` when the client cannot decode H.264 4:2:0) immediately after
+/// Sent to the host as the legacy `VideoFeedback::ClientCodecCapabilities` immediately after
 /// `Authenticate` so the host can choose a codec, chroma layout, and refresh rate the client
-/// can decode.
+/// can decode. A client that cannot decode H.264 4:2:0 additionally sends
+/// `ClientCodecCapabilitiesV2` only after an accepted `AuthResult` whose `host_gpu_name` carries
+/// [`HOST_CAPS_420_V2_MARKER`], so older hosts never receive a variant they cannot decode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientCodecCapabilitiesSpec {
     /// Whether the client can hardware-decode HEVC 4:4:4.
@@ -411,29 +443,26 @@ impl ClientCodecCapabilitiesSpec {
         }
     }
 
-    /// Converts these capabilities into the ordered feedback messages sent after `Authenticate`.
+    /// Converts these capabilities into the extended `VideoFeedback::ClientCodecCapabilitiesV2`
+    /// message when the client cannot decode H.264 4:2:0.
     ///
-    /// A client with `supports_420 == None` or `supports_420.h264 == true` sends only the legacy
-    /// `ClientCodecCapabilities` message, keeping compatibility with older hosts. Only a client
-    /// that cannot decode H.264 4:2:0 sends the legacy message followed by
-    /// `ClientCodecCapabilitiesV2`. Trade-off: an older host cannot decode the new bincode
-    /// variant and may drop the message or disconnect the session; such a client could not
-    /// decode the H.264 stream that older host would send anyway.
-    pub fn into_feedback_messages(self) -> Vec<VideoFeedback> {
-        let legacy = self.into_feedback();
+    /// Callers must only send the returned message after an accepted `AuthResult` whose
+    /// `host_gpu_name` contains [`HOST_CAPS_420_V2_MARKER`]. Older hosts only receive the legacy
+    /// `ClientCodecCapabilities` message sent immediately after `Authenticate`, so they can
+    /// never encounter an unknown bincode variant on the reliable control channel.
+    pub fn into_extended_feedback(self) -> Option<VideoFeedback> {
         match self.supports_420 {
-            Some(supports_420) if !supports_420.h264 => vec![
-                legacy,
-                VideoFeedback::ClientCodecCapabilitiesV2 {
+            Some(supports_420) if !supports_420.h264 => {
+                Some(VideoFeedback::ClientCodecCapabilitiesV2 {
                     supports_hevc_444_hw: self.supports_hevc_444_hw,
                     supports_av1_444_hw: self.supports_av1_444_hw,
                     supports_dual_nv12_shader: self.supports_dual_nv12_shader,
                     supports_hdr10: self.supports_hdr10,
                     max_refresh_hz: self.max_refresh_hz,
                     supports_420,
-                },
-            ],
-            _ => vec![legacy],
+                })
+            }
+            _ => None,
         }
     }
 }
@@ -823,8 +852,8 @@ enum OutboundSessionCmd {
 /// Dropping it or calling [`ClientSession::disconnect`] stops the background tasks.
 pub struct ClientSession {
     /// Transport shared with the background tasks until the session ends; taken and dropped
-    /// when the inbound idle watchdog declares the connection lost.
-    transport: Mutex<Option<Arc<HybridSessionTransport>>>,
+    /// on disconnect, idle timeout, or terminal authentication/host failure.
+    transport: Arc<Mutex<Option<Arc<HybridSessionTransport>>>>,
     /// Multi-track video demuxer guarded by a mutex shared by inbound and timer tasks.
     demuxer: Arc<Mutex<MultiTrackVideoDemuxer>>,
     /// Telemetry snapshot updated by the inbound, timer, and control paths.
@@ -859,10 +888,10 @@ pub struct ClientSession {
     idle_timeout: Arc<RwLock<Duration>>,
     /// Gate checked by background tasks; cleared by `disconnect`, `Drop`, and idle timeout.
     running: Arc<AtomicBool>,
-    /// Handles of background tasks, aborted by `disconnect`, `Drop`, and idle timeout.
-    /// The idle watchdog itself is intentionally detached and never stored here so teardown
-    /// can abort every task without aborting the watchdog that requested it.
-    tasks: Mutex<Vec<JoinHandle<()>>>,
+    /// Handles of background tasks, aborted by `disconnect`, `Drop`, idle timeout, and terminal
+    /// failure teardown. The idle watchdog itself is intentionally detached and never stored here
+    /// so teardown can abort every task without aborting the watchdog that requested it.
+    tasks: Arc<Mutex<Vec<JoinHandle<()>>>>,
 }
 
 impl ClientSession {
@@ -1621,13 +1650,13 @@ impl ClientSession {
 
     /// Sends the authentication handshake and starts the session tasks on an installed transport.
     ///
-    /// Immediately sends `ControlMessage::Authenticate` with the derived password proof and
-    /// the codec capability feedback messages (`ClientCodecCapabilities`, plus
-    /// `ClientCodecCapabilitiesV2` for clients without H.264 4:2:0) directly on `transport`
-    /// before any background task
-    /// is spawned, so those two messages precede every queued command. `initial_path` seeds the
+    /// Immediately sends `ControlMessage::Authenticate` and the legacy
+    /// `VideoFeedback::ClientCodecCapabilities` message directly on `transport` before any
+    /// background task is spawned, so they precede every queued command. `initial_path` seeds the
     /// initial transport tier, relay flag, remote endpoint, and RTT in `SessionStats`, and the
-    /// state starts as `Authenticating` until `AuthResult` is handled.
+    /// state starts as `Authenticating` until `AuthResult` is handled. Extended
+    /// `ClientCodecCapabilitiesV2` is queued only after an accepted `AuthResult` carries
+    /// [`HOST_CAPS_420_V2_MARKER`] in `host_gpu_name`, so older hosts never receive it.
     ///
     /// Starts three tasks:
     /// - outbound writer draining `tx_cmd` in FIFO order,
@@ -1636,7 +1665,8 @@ impl ClientSession {
     /// - timer task polling NACK/RFI timeouts every `10 ms`, sending a `Ping` every `1 s`, and
     ///   refreshing HUD telemetry every `500 ms`.
     ///
-    /// `running` gates all three tasks; `disconnect` and `Drop` clear it and abort the handles.
+    /// `running` gates all three tasks; `disconnect`, `Drop`, terminal authentication/host
+    /// failure, and idle timeout clear it and abort the handles.
     ///
     /// `host_pubkey_x25519` is the host X25519 identity key negotiated or verified during setup
     /// (or `None` for an already-established transport); it is stored on the session and exposed
@@ -1684,20 +1714,22 @@ impl ClientSession {
         let idle_watch = Arc::new(Mutex::new(IdleWatch::new(Instant::now())));
         let idle_timeout = Arc::new(RwLock::new(DEFAULT_IDLE_TIMEOUT));
         let (tx_cmd, mut rx_cmd) = mpsc::unbounded_channel::<OutboundSessionCmd>();
+        let transport_slot = Arc::new(Mutex::new(Some(Arc::clone(&transport))));
+        let tasks: Arc<Mutex<Vec<JoinHandle<()>>>> = Arc::new(Mutex::new(Vec::new()));
 
-        // Authenticate and advertise hardware decoder capabilities immediately, directly on the
-        // transport so they are the first control messages ahead of any queued outbound command.
+        // Authenticate and advertise legacy hardware decoder capabilities immediately, directly on
+        // the transport so they are the first control messages ahead of any queued outbound
+        // command. Extended V2 capabilities are sent only after an accepted `AuthResult` carries
+        // the host capability marker, so older hosts never receive an unknown bincode variant.
         let auth_msg = ControlMessage::Authenticate {
             device_id: local_device_id,
             password_proof_sha256: Self::hash_password_proof(&password, session_id),
             requested_mode: view_mode,
         };
         transport.send_control(&auth_msg).await?;
-        for feedback in capabilities.into_feedback_messages() {
-            transport
-                .send_control(&ControlMessage::VideoFeedback(feedback))
-                .await?;
-        }
+        transport
+            .send_control(&ControlMessage::VideoFeedback(capabilities.into_feedback()))
+            .await?;
 
         let demuxer = Arc::new(Mutex::new(MultiTrackVideoDemuxer::new()));
 
@@ -1750,6 +1782,9 @@ impl ClientSession {
         let rx_running = Arc::clone(&running);
         let rx_tx_cmd = tx_cmd.clone();
         let rx_idle_watch = Arc::clone(&idle_watch);
+        let rx_transport_slot = Arc::clone(&transport_slot);
+        let rx_tasks = Arc::clone(&tasks);
+        let rx_capabilities = capabilities;
 
         let inbound_task = tokio::spawn(async move {
             let mut burst_count: u8 = 0;
@@ -1841,7 +1876,23 @@ impl ClientSession {
                                     &rx_sync_clock,
                                     &rx_callbacks,
                                     &rx_idle_watch,
+                                    rx_capabilities,
+                                    &rx_tx_cmd,
                                 );
+                                if rx_stats.read().state == SessionConnectionState::Failed {
+                                    // Terminal authentication/host failure: keep the read-only
+                                    // stats snapshot for recovery, but stop the old transport and
+                                    // every background task so it cannot send or receive again.
+                                    rx_running.store(false, Ordering::SeqCst);
+                                    rx_idle_watch.lock().disarm();
+                                    let _ = rx_transport_slot.lock().take();
+                                    let mut handles = rx_tasks.lock();
+                                    for handle in handles.drain(..) {
+                                        handle.abort();
+                                    }
+                                    drop(handles);
+                                    break;
+                                }
                             }
                         }
                     }
@@ -1921,9 +1972,15 @@ impl ClientSession {
             }
         });
 
+        {
+            let mut handles = tasks.lock();
+            handles.push(outbound_task);
+            handles.push(inbound_task);
+            handles.push(timer_task);
+        }
         let watchdog_running = Arc::clone(&running);
         let session = Arc::new(Self {
-            transport: Mutex::new(Some(transport)),
+            transport: transport_slot,
             demuxer,
             stats,
             seamless,
@@ -1940,7 +1997,7 @@ impl ClientSession {
             idle_watch: Arc::clone(&idle_watch),
             idle_timeout: Arc::clone(&idle_timeout),
             running,
-            tasks: Mutex::new(vec![outbound_task, inbound_task, timer_task]),
+            tasks: Arc::clone(&tasks),
         });
 
         // Detached idle watchdog: never stored in `tasks`, so teardown can abort every stored
@@ -1966,12 +2023,14 @@ impl ClientSession {
     ///
     /// Accepted messages are handled as follows:
     /// - `AuthResult`: acceptance moves the session to `Connected`, records `host_gpu_name` (which
-    ///   may carry the display-reconciliation capability suffix), and publishes the optional
-    ///   topology. A rejection during the handshake moves it to `Failed` with
-    ///   `Authentication rejected: ...`; a rejection after the session was authenticated is a
-    ///   host-side termination and moves it to `Failed` with `Host terminated the session: ...`
-    ///   instead (for example, host capture or encoder failure). The transport and tasks keep
-    ///   running either way.
+    ///   may carry capability suffixes), publishes the optional topology, and queues
+    ///   `ClientCodecCapabilitiesV2` only when `host_gpu_name` contains
+    ///   [`HOST_CAPS_420_V2_MARKER`] and the client needs it. A rejection during the handshake
+    ///   moves it to `Failed` with `Authentication rejected: ...`; a rejection after the session
+    ///   was authenticated is a host-side termination and moves it to `Failed` with
+    ///   `Host terminated the session: ...` instead (for example, host capture or encoder
+    ///   failure). Stats are written before the event fires and the inbound task tears down the
+    ///   transport and background tasks once it observes `Failed`.
     /// - `Pong`: updates `rtt_ms` from the echoed `client_send_us` using the local clock
     ///   (saturating).
     /// - `ConfigureVideoTrack` / `RemoveVideoTrack`: updates stats and the demuxer, then emits the
@@ -2009,6 +2068,8 @@ impl ClientSession {
         media_sync_clock: &Arc<RwLock<Option<(u64, u16, u32, u32)>>>,
         callbacks: &SessionCallbacks,
         idle_watch: &Arc<Mutex<IdleWatch>>,
+        capabilities: ClientCodecCapabilitiesSpec,
+        tx_cmd: &mpsc::UnboundedSender<OutboundSessionCmd>,
     ) {
         // Strict asymmetric protocol firewall: fail-closed allow-list of Host -> Client messages.
         // A malicious or compromised host must not trigger client-side actions by sending
@@ -2037,6 +2098,16 @@ impl ClientSession {
                         let mut st = stats.write();
                         st.state = SessionConnectionState::Connected;
                         st.host_gpu_name = host_gpu_name.clone();
+                    }
+                    // Extended codec capabilities are gated on an explicit host capability marker:
+                    // hosts without it only negotiate the legacy capabilities sent after
+                    // `Authenticate` and can never receive an unknown bincode variant.
+                    if host_gpu_name.contains(HOST_CAPS_420_V2_MARKER)
+                        && let Some(feedback) = capabilities.into_extended_feedback()
+                    {
+                        let _ = tx_cmd.send(OutboundSessionCmd::Control(
+                            ControlMessage::VideoFeedback(feedback),
+                        ));
                     }
                     // Begin inbound liveness monitoring only once the session is established.
                     idle_watch.lock().mark_connected(Instant::now());
@@ -2276,7 +2347,8 @@ impl ClientSession {
     ///
     /// # Errors
     /// Returns [`ClientError::Config`] when policy forbids host-to-client pulls (`Disabled` or
-    /// `ClientToHostOnly`), or [`ClientError::Disconnected`] when the session is not running.
+    /// `ClientToHostOnly`), or [`ClientError::Disconnected`] when the session is not connected
+    /// or running.
     pub fn request_remote_clipboard(&self, format: ClipboardFormatKind) -> Result<(), ClientError> {
         let policy = *self.clipboard_policy.read();
         if matches!(
@@ -2286,6 +2358,9 @@ impl ClientSession {
             return Err(ClientError::Config(
                 "remote clipboard pull is disabled by current ClipboardPolicy".into(),
             ));
+        }
+        if !self.accepts_outbound() {
+            return Err(ClientError::Disconnected);
         }
         // Install the permit before enqueueing the request so a fast reply cannot race it.
         *self.pending_clipboard_pull.lock() = Some(PendingClipboardPull {
@@ -2312,16 +2387,24 @@ impl ClientSession {
         *self.media_sync_clock.read()
     }
 
+    /// Returns `true` only while the session is running and authenticated as `Connected`.
+    fn accepts_outbound(&self) -> bool {
+        outbound_sends_allowed(
+            self.running.load(Ordering::Relaxed),
+            self.stats.read().state,
+        )
+    }
+
     /// Queues a control message for asynchronous delivery to the host.
     ///
     /// The message is ordered behind earlier control messages and audio packets on the same
     /// channel and sent later by the outbound task.
     ///
     /// # Errors
-    /// Returns [`ClientError::Disconnected`] when the session has been stopped or the outbound
-    /// task has exited.
+    /// Returns [`ClientError::Disconnected`] when the session is not `Connected`, has been
+    /// stopped, or the outbound task has exited.
     pub fn send_control(&self, msg: ControlMessage) -> Result<(), ClientError> {
-        if !self.running.load(Ordering::Relaxed) {
+        if !self.accepts_outbound() {
             return Err(ClientError::Disconnected);
         }
         self.tx_cmd
@@ -2334,8 +2417,12 @@ impl ClientSession {
         self.send_control(ControlMessage::InputBatch(vec![ev]))
     }
 
-    /// Queues a batch of input events; an empty batch is a no-op returning `Ok(())`.
+    /// Queues a batch of input events; an empty batch is a no-op returning `Ok(())` on a
+    /// connected session, while non-connected sessions always reject input.
     pub fn send_input_batch(&self, events: Vec<InputEvent>) -> Result<(), ClientError> {
+        if !self.accepts_outbound() {
+            return Err(ClientError::Disconnected);
+        }
         if events.is_empty() {
             return Ok(());
         }
@@ -2348,7 +2435,7 @@ impl ClientSession {
         &self,
         cmd: VirtualDisplayCommand,
     ) -> Result<Arc<OnceLock<Instant>>, ClientError> {
-        if !self.running.load(Ordering::Relaxed) {
+        if !self.accepts_outbound() {
             return Err(ClientError::Disconnected);
         }
         let sent_at = Arc::new(OnceLock::new());
@@ -2426,10 +2513,10 @@ impl ClientSession {
     /// Queues a reverse-audio packet for asynchronous delivery to the host.
     ///
     /// # Errors
-    /// Returns [`ClientError::Disconnected`] when the session has been stopped or the outbound
-    /// task has exited.
+    /// Returns [`ClientError::Disconnected`] when the session is not `Connected`, has been
+    /// stopped, or the outbound task has exited.
     pub fn send_reverse_audio(&self, packet: AudioPacket) -> Result<(), ClientError> {
-        if !self.running.load(Ordering::Relaxed) {
+        if !self.accepts_outbound() {
             return Err(ClientError::Disconnected);
         }
         self.tx_cmd
@@ -2454,13 +2541,11 @@ impl ClientSession {
 
     /// Returns `true` when the host advertised display reconciliation in `AuthResult`.
     ///
-    /// The capability is encoded as a suffix on `host_gpu_name` and detected with
-    /// `prismadesk_proto::DISPLAY_RECONCILE_CAPABILITY_SUFFIX`.
+    /// The capability is carried as the `DisplayReconcileV1` token from
+    /// `prismadesk_proto::DISPLAY_RECONCILE_CAPABILITY_SUFFIX`; hosts may append further
+    /// `;caps=...` markers before or after it.
     pub fn supports_display_reconciliation(&self) -> bool {
-        self.stats
-            .read()
-            .host_gpu_name
-            .ends_with(prismadesk_proto::DISPLAY_RECONCILE_CAPABILITY_SUFFIX)
+        host_supports_display_reconciliation(&self.stats.read().host_gpu_name)
     }
 
     /// Returns the demuxer's configured `VideoTrackConfig` for `track_id`, if present.
@@ -2553,7 +2638,7 @@ impl ClientSession {
 impl Drop for ClientSession {
     fn drop(&mut self) {
         self.running.store(false, Ordering::SeqCst);
-        for handle in self.tasks.get_mut().drain(..) {
+        for handle in self.tasks.lock().drain(..) {
             handle.abort();
         }
     }
@@ -2577,6 +2662,7 @@ mod tests {
             on_ui_event: Some(Arc::new(move |ev| sink.lock().push(ev))),
             ..SessionCallbacks::default()
         };
+        let (tx_cmd, _rx_cmd) = mpsc::unbounded_channel();
         for (wire, active, blank, detailed) in [
             (encode_privacy_curtain_coverage(2, 2), false, true, true), // Hook failure.
             (encode_privacy_curtain_coverage(1, 2), true, false, true),
@@ -2604,6 +2690,8 @@ mod tests {
                 &Arc::default(),
                 &callbacks,
                 &Arc::new(Mutex::new(IdleWatch::new(Instant::now()))),
+                ClientCodecCapabilitiesSpec::default(),
+                &tx_cmd,
             );
             assert_eq!(
                 topology.read().as_ref().unwrap().privacy_blank_screen,
@@ -2766,12 +2854,14 @@ mod tests {
             supports_420: None,
         };
 
-        let none = base.into_feedback_messages();
-        assert_eq!(none.len(), 1);
         assert!(matches!(
-            &none[0],
-            VideoFeedback::ClientCodecCapabilities { max_refresh_hz: 120, .. }
+            base.into_feedback(),
+            VideoFeedback::ClientCodecCapabilities {
+                max_refresh_hz: 120,
+                ..
+            }
         ));
+        assert!(base.into_extended_feedback().is_none());
 
         let h264_true = ClientCodecCapabilitiesSpec {
             supports_420: Some(Chroma420Caps {
@@ -2780,13 +2870,15 @@ mod tests {
                 av1: false,
             }),
             ..base
-        }
-        .into_feedback_messages();
-        assert_eq!(h264_true.len(), 1);
+        };
         assert!(matches!(
-            &h264_true[0],
-            VideoFeedback::ClientCodecCapabilities { max_refresh_hz: 120, .. }
+            h264_true.into_feedback(),
+            VideoFeedback::ClientCodecCapabilities {
+                max_refresh_hz: 120,
+                ..
+            }
         ));
+        assert!(h264_true.into_extended_feedback().is_none());
 
         let hevc_only = ClientCodecCapabilitiesSpec {
             supports_hevc_444_hw: false,
@@ -2802,17 +2894,22 @@ mod tests {
         };
         assert!(matches!(
             hevc_only.into_feedback(),
-            VideoFeedback::ClientCodecCapabilities { max_refresh_hz: 144, .. }
+            VideoFeedback::ClientCodecCapabilities {
+                max_refresh_hz: 144,
+                ..
+            }
         ));
-        let messages = hevc_only.into_feedback_messages();
-        assert_eq!(messages.len(), 2);
+        let legacy = hevc_only.into_feedback();
         assert!(matches!(
-            &messages[0],
-            VideoFeedback::ClientCodecCapabilities { max_refresh_hz: 144, .. }
+            legacy,
+            VideoFeedback::ClientCodecCapabilities {
+                max_refresh_hz: 144,
+                ..
+            }
         ));
         assert_eq!(
-            messages[1],
-            VideoFeedback::ClientCodecCapabilitiesV2 {
+            hevc_only.into_extended_feedback(),
+            Some(VideoFeedback::ClientCodecCapabilitiesV2 {
                 supports_hevc_444_hw: false,
                 supports_av1_444_hw: false,
                 supports_dual_nv12_shader: false,
@@ -2823,7 +2920,7 @@ mod tests {
                     hevc: true,
                     av1: false,
                 },
-            }
+            })
         );
     }
 
@@ -2837,6 +2934,7 @@ mod tests {
                 on_ui_event: Some(Arc::new(move |ev| sink.lock().push(ev))),
                 ..SessionCallbacks::default()
             };
+            let (tx_cmd, _rx_cmd) = mpsc::unbounded_channel();
             ClientSession::handle_inbound_control(
                 message,
                 &Arc::new(Mutex::new(MultiTrackVideoDemuxer::new())),
@@ -2851,6 +2949,8 @@ mod tests {
                 &Arc::default(), // media_sync_clock
                 &callbacks,
                 &Arc::new(Mutex::new(IdleWatch::new(Instant::now()))),
+                ClientCodecCapabilitiesSpec::default(),
+                &tx_cmd,
             );
         };
 
@@ -2962,6 +3062,7 @@ mod tests {
                 })),
                 ..SessionCallbacks::default()
             };
+            let (tx_cmd, _rx_cmd) = mpsc::unbounded_channel();
             ClientSession::handle_inbound_control(
                 ControlMessage::AuthResult {
                     accepted: false,
@@ -2981,6 +3082,8 @@ mod tests {
                 &Arc::default(), // media_sync_clock
                 &callbacks,
                 &Arc::new(Mutex::new(IdleWatch::new(Instant::now()))),
+                ClientCodecCapabilitiesSpec::default(),
+                &tx_cmd,
             );
             let snapshot = stats.read().clone();
             assert_eq!(snapshot.state, SessionConnectionState::Failed);
@@ -3016,5 +3119,156 @@ mod tests {
             "video track 1 (display 0) configuration failed: encoder unavailable",
             "Host terminated the session: video track 1 (display 0) configuration failed: encoder unavailable",
         );
+    }
+
+    #[test]
+    fn extended_codec_capabilities_follow_only_marked_accepted_auth_result() {
+        let capabilities = ClientCodecCapabilitiesSpec {
+            supports_hevc_444_hw: false,
+            supports_av1_444_hw: false,
+            supports_dual_nv12_shader: false,
+            supports_hdr10: false,
+            max_refresh_hz: 144,
+            supports_420: Some(Chroma420Caps {
+                h264: false,
+                hevc: true,
+                av1: false,
+            }),
+        };
+        let send = |accepted: bool,
+                    host_gpu_name: &str,
+                    capabilities: ClientCodecCapabilitiesSpec|
+         -> (SessionStats, Vec<OutboundSessionCmd>) {
+            let stats = Arc::new(RwLock::new(SessionStats {
+                state: SessionConnectionState::Authenticating,
+                ..SessionStats::default()
+            }));
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let sink = Arc::clone(&events);
+            let callbacks = SessionCallbacks {
+                on_ui_event: Some(Arc::new(move |ev| sink.lock().push(ev))),
+                ..SessionCallbacks::default()
+            };
+            let (tx_cmd, mut rx_cmd) = mpsc::unbounded_channel();
+            ClientSession::handle_inbound_control(
+                ControlMessage::AuthResult {
+                    accepted,
+                    reason: if accepted {
+                        String::new()
+                    } else {
+                        "rejected".into()
+                    },
+                    host_gpu_name: host_gpu_name.into(),
+                    topology: None,
+                },
+                &Arc::new(Mutex::new(MultiTrackVideoDemuxer::new())),
+                &stats,
+                &Arc::default(),
+                &Arc::default(),
+                &Arc::default(),
+                &Arc::default(),
+                &Arc::default(),
+                &Arc::default(),
+                &Arc::default(),
+                &Arc::default(),
+                &callbacks,
+                &Arc::new(Mutex::new(IdleWatch::new(Instant::now()))),
+                capabilities,
+                &tx_cmd,
+            );
+            let mut queued = Vec::new();
+            while let Ok(cmd) = rx_cmd.try_recv() {
+                queued.push(cmd);
+            }
+            (stats.read().clone(), queued)
+        };
+
+        // No marker: legacy capabilities only; the host never receives the V2 variant.
+        let (legacy_stats, queued) = send(true, "Test GPU", capabilities);
+        assert_eq!(legacy_stats.state, SessionConnectionState::Connected);
+        assert!(queued.is_empty(), "unmarked host must not receive V2");
+
+        // Rejected auth with the marker must not queue anything.
+        let (rejected_stats, queued) = send(false, "Test GPU;caps=420v2", capabilities);
+        assert_eq!(rejected_stats.state, SessionConnectionState::Failed);
+        assert!(queued.is_empty(), "rejected auth must not queue V2");
+
+        // Marker present: queue exactly the V2 message with the client's values.
+        let (marked_stats, queued) = send(true, "Test GPU;caps=420v2", capabilities);
+        assert_eq!(marked_stats.state, SessionConnectionState::Connected);
+        assert_eq!(queued.len(), 1);
+        assert!(matches!(
+            queued.first(),
+            Some(OutboundSessionCmd::Control(ControlMessage::VideoFeedback(
+                VideoFeedback::ClientCodecCapabilitiesV2 {
+                    supports_420,
+                    max_refresh_hz: 144,
+                    ..
+                }
+            ))) if !supports_420.h264 && supports_420.hevc
+        ));
+
+        // A client that can decode H.264 4:2:0 never sends V2 even with the marker.
+        let h264_capable = ClientCodecCapabilitiesSpec {
+            supports_420: Some(Chroma420Caps {
+                h264: true,
+                hevc: true,
+                av1: false,
+            }),
+            ..capabilities
+        };
+        let (_, queued) = send(true, "Test GPU;caps=420v2", h264_capable);
+        assert!(queued.is_empty());
+    }
+
+    #[test]
+    fn outbound_sends_require_running_connected_session() {
+        assert!(outbound_sends_allowed(
+            true,
+            SessionConnectionState::Connected
+        ));
+        for state in [
+            SessionConnectionState::Disconnected,
+            SessionConnectionState::ProbingNat,
+            SessionConnectionState::Signaling,
+            SessionConnectionState::HolePunching,
+            SessionConnectionState::Authenticating,
+            SessionConnectionState::Failed,
+        ] {
+            assert!(!outbound_sends_allowed(true, state), "{state:?}");
+        }
+        assert!(!outbound_sends_allowed(
+            false,
+            SessionConnectionState::Connected
+        ));
+    }
+
+    #[test]
+    fn display_reconciliation_capability_is_detected_as_a_token_in_any_position() {
+        let gpu = "NVIDIA GeForce RTX 4090";
+        let old_format = prismadesk_proto::with_display_reconcile_capability(gpu);
+        assert!(host_supports_display_reconciliation(&old_format));
+
+        // New marker before the legacy suffix, leaving the suffix at the end.
+        let marker_before_suffix = format!(
+            "{gpu}{HOST_CAPS_420_V2_MARKER}{}",
+            prismadesk_proto::DISPLAY_RECONCILE_CAPABILITY_SUFFIX
+        );
+        assert!(host_supports_display_reconciliation(&marker_before_suffix));
+
+        // New marker after the legacy suffix, so the suffix is no longer at the end.
+        let marker_after_suffix = format!("{old_format}{HOST_CAPS_420_V2_MARKER}");
+        assert!(host_supports_display_reconciliation(&marker_after_suffix));
+
+        // Plain GPU names and the V2 marker alone do not advertise display reconciliation.
+        assert!(!host_supports_display_reconciliation(gpu));
+        assert!(!host_supports_display_reconciliation(&format!(
+            "{gpu}{HOST_CAPS_420_V2_MARKER}"
+        )));
+
+        // Token-boundary check: embedded strings must not match.
+        assert!(!host_supports_display_reconciliation(
+            "NVIDIA NotDisplayReconcileV1"
+        ));
     }
 }

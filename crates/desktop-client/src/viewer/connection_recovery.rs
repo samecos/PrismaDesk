@@ -6,6 +6,9 @@ use std::time::{Duration, Instant};
 
 pub const FIRST_FRAME_GUIDANCE_AFTER: Duration = Duration::from_secs(5);
 pub const MAX_AUTO_RETRIES: u8 = 2;
+/// How long a session must stay in `Displaying` after its first valid frame before the
+/// automatic-retry budget is reset. Re-authenticating without a stable frame keeps the budget.
+pub const RETRY_BUDGET_RESET_AFTER: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnectionPhase {
@@ -86,7 +89,15 @@ impl RecoveryState {
         self.guidance_visible = false;
     }
 
+    /// Records the first valid displayed frame. The automatic-retry budget is intentionally
+    /// kept until the display has stayed stable for [`RETRY_BUDGET_RESET_AFTER`] (see `tick`).
+    ///
+    /// Repeated submissions while already `Displaying` are idempotent so they cannot keep
+    /// pushing back the stable-display timestamp used to reset the retry budget.
     pub fn first_frame(&mut self, now: Instant) {
+        if self.phase == ConnectionPhase::Displaying {
+            return;
+        }
         self.phase = ConnectionPhase::Displaying;
         self.last_live_phase = ConnectionPhase::Displaying;
         self.phase_since = now;
@@ -113,6 +124,12 @@ impl RecoveryState {
     }
 
     pub fn tick(&mut self, now: Instant) -> RecoveryAction {
+        if self.phase == ConnectionPhase::Displaying
+            && self.retries > 0
+            && now.saturating_duration_since(self.phase_since) >= RETRY_BUDGET_RESET_AFTER
+        {
+            self.retries = 0;
+        }
         if self.phase == ConnectionPhase::AwaitingFirstFrame
             && !self.guidance_visible
             && now.saturating_duration_since(self.phase_since) >= FIRST_FRAME_GUIDANCE_AFTER
@@ -138,13 +155,14 @@ impl RecoveryState {
         self.retry_at = None;
     }
 
+    /// Starts an operator-requested retry. The automatic-retry budget is preserved so a manual
+    /// retry cannot be used to escape the bounded retry loop before a stable frame is shown.
     pub fn manual_retry(&mut self, now: Instant) {
         self.phase = ConnectionPhase::Handshaking;
         self.last_live_phase = ConnectionPhase::Handshaking;
         self.phase_since = now;
         self.reason = None;
         self.failure = None;
-        self.retries = 0;
         self.retry_at = None;
         self.guidance_visible = false;
     }
@@ -177,17 +195,23 @@ impl RecoveryState {
 
 pub fn classify_failure(detail: &str) -> FailureClass {
     let lower = detail.to_lowercase();
-    if lower.contains("identity")
+    let trimmed = lower.trim_start();
+    // Explicit host-fault markers take precedence over incidental words such as the DXGI error
+    // `no DXGI output identity could be resolved`, which must never be classified as an auth or
+    // identity rejection. The Chinese marker covers already-rendered host-failure messages.
+    if lower.contains("host capture/encode failed")
+        || trimmed.starts_with("host terminated the session")
+        || lower.contains("（host terminated the session")
+        || lower.contains("宿主采集或编码失败")
+    {
+        FailureClass::HostFailure
+    } else if lower.contains("identity")
         || lower.contains("public key")
         || lower.contains("fingerprint")
         || lower.contains("身份")
         || lower.contains("公钥")
     {
         FailureClass::Identity
-    } else if lower.contains("host capture/encode failed")
-        || lower.starts_with("host terminated the session")
-    {
-        FailureClass::HostFailure
     } else if lower.contains("auth") || lower.contains("password") || lower.contains("密码") {
         FailureClass::Authentication
     } else if lower.contains("decode") || lower.contains("解码") {
@@ -342,7 +366,11 @@ mod tests {
         state.manual_retry(now + Duration::from_secs(61));
         assert_eq!(state.phase(), ConnectionPhase::Handshaking);
         assert_eq!(state.reason(), None);
-        assert_eq!(state.retries(), 0);
+        assert_eq!(
+            state.retries(),
+            MAX_AUTO_RETRIES,
+            "manual retry must keep the automatic-retry budget until a stable frame is shown"
+        );
     }
 
     #[test]
@@ -400,8 +428,11 @@ mod tests {
     fn host_capture_or_encode_failure_is_classified_as_host_failure() {
         let details = [
             "Authentication rejected: host capture/encode failed: encoder initialization failed",
+            "Authentication rejected: host capture/encode failed: no DXGI output identity could be resolved: adapter vanished",
             "Host terminated the session: host capture/encode failed: all video tracks failed",
+            "Host terminated the session: no DXGI output identity could be resolved: monitor offline",
             "Host terminated the session: encoder stopped",
+            "连接失败：宿主采集或编码失败（Host terminated the session: encoder stopped）",
         ];
         for detail in details {
             let class = classify_failure(detail);
@@ -429,8 +460,76 @@ mod tests {
         assert_eq!(auth, FailureClass::Authentication);
         assert!(failure_advice(Some(auth)).contains("密码"));
 
-        let identity = classify_failure("Host terminated the session: host identity mismatch");
+        let identity = classify_failure("host identity public key mismatch");
         assert_eq!(identity, FailureClass::Identity);
+        let identity =
+            classify_failure("连接失败：对方设备身份校验失败（对方可能刚重启或发现信息已过期）");
+        assert_eq!(identity, FailureClass::Identity);
+    }
+
+    #[test]
+    fn retry_budget_survives_reauthentication_and_resets_only_after_stable_first_frame() {
+        let t0 = Instant::now();
+        let mut state = displaying(t0);
+        state.fail(FailureClass::RecoverableNetwork, "offline".into(), t0);
+        assert_eq!(state.retries(), 1);
+        assert_eq!(
+            state.tick(t0 + Duration::from_secs(1)),
+            RecoveryAction::Retry
+        );
+
+        // Authentication succeeding again must not hand out a fresh auto-retry budget.
+        let t1 = t0 + Duration::from_secs(1);
+        state.authenticating(t1);
+        state.authenticated(t1);
+        assert_eq!(state.retries(), 1);
+        state.fail(
+            FailureClass::RecoverableNetwork,
+            "no first frame".into(),
+            t1,
+        );
+        assert_eq!(state.retries(), MAX_AUTO_RETRIES);
+        assert_eq!(
+            state.tick(t1 + Duration::from_secs(2)),
+            RecoveryAction::Retry
+        );
+        let t2 = t1 + Duration::from_secs(2);
+        state.authenticating(t2);
+        state.authenticated(t2);
+        state.fail(
+            FailureClass::RecoverableNetwork,
+            "still no frame".into(),
+            t2,
+        );
+        assert_eq!(state.retries(), MAX_AUTO_RETRIES);
+        assert_eq!(state.retry_at(), None);
+
+        // Manual retry and a first frame alone do not reset the budget either.
+        state.manual_retry(t2 + Duration::from_secs(10));
+        assert_eq!(state.retries(), MAX_AUTO_RETRIES);
+        let t3 = t2 + Duration::from_secs(11);
+        state.authenticating(t3);
+        state.authenticated(t3);
+        state.first_frame(t3);
+        assert_eq!(state.retries(), MAX_AUTO_RETRIES);
+        // Repeated paint submissions during display must not push back the stable timer.
+        state.first_frame(t3 + Duration::from_secs(5));
+        assert_eq!(
+            state.tick(t3 + RETRY_BUDGET_RESET_AFTER - Duration::from_millis(1)),
+            RecoveryAction::None
+        );
+        assert_eq!(state.retries(), MAX_AUTO_RETRIES);
+
+        // Staying in Displaying for the stable window finally resets the budget.
+        assert_eq!(
+            state.tick(t3 + RETRY_BUDGET_RESET_AFTER),
+            RecoveryAction::None
+        );
+        assert_eq!(state.retries(), 0);
+        let t4 = t3 + RETRY_BUDGET_RESET_AFTER;
+        state.fail(FailureClass::RecoverableNetwork, "later loss".into(), t4);
+        assert_eq!(state.retries(), 1);
+        assert!(state.retry_at().is_some());
     }
 
     #[test]
