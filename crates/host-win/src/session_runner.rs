@@ -92,6 +92,10 @@ pub enum HostError {
     /// Every active video track exhausted its independent capture/encode failure budget.
     #[error("host capture/encode failed: {0}")]
     AllVideoTracksFailed(String),
+    /// A critical reliable control message could not be admitted into the reliable queue after
+    /// its bounded retry budget, so the host ended its own session instead of dropping it.
+    #[error("critical control admission failed: {0}")]
+    ControlAdmission(String),
     /// Virtual-display / IDD control error.
     #[error("virtual display error: {0}")]
     VirtualDisplay(#[from] crate::virtual_display::VirtualDisplayError),
@@ -758,14 +762,14 @@ pub struct HostSessionEngine {
     excluded_display_ids: BTreeSet<u32>,
     /// IDs whose creation was initiated by this session, excluding pre-existing IDD outputs.
     owned_virtual_display_ids: BTreeSet<u32>,
-    /// Real IDD commands deferred without touching controller state while enumeration owns capture.
-    /// Bounded by MAX_DEFERRED_IDD_COMMANDS; overflow fails closed.
-    deferred_idd_commands: VecDeque<ControlMessage>,
-    /// Order-sensitive non-IDD control messages (Authenticate, AudioConfig, ConfigureVideoTrack,
-    /// SwitchViewMode and codec feedback) queued behind deferred IDD commands. This FIFO is
-    /// deliberately unbounded: the bounded IDD refresh budget limits how long it can grow, and a
-    /// burst of ordinary control traffic must never fail-close the session.
-    deferred_ordered_control: VecDeque<DeferredControlMessage>,
+    /// Single ordered FIFO for order-sensitive control messages waiting behind an earlier
+    /// deferred command. Entries keep global arrival order; `needs_capture` marks IDD/seamless
+    /// commands that require the capture guard. The queue is bounded: at most
+    /// MAX_DEFERRED_IDD_COMMANDS capture-needing entries, at most
+    /// MAX_DEFERRED_AUTHENTICATE_COMMANDS `Authenticate` entries and at most
+    /// MAX_DEFERRED_CONTROL_COMMANDS entries in total. Coalescible idempotent messages merge in
+    /// place; overflow fails closed instead of growing without bound while capture stays busy.
+    deferred_control: VecDeque<DeferredControlMessage>,
     /// Last visible physical polling degradation warning, rate limited to one per five seconds.
     last_physical_degradation_warning: Option<Instant>,
     /// Shared with the media pipeline so shards are recorded without the engine lock.
@@ -810,6 +814,9 @@ struct MediaGate {
     direct_sends: tokio::sync::RwLock<()>,
     /// Per-track dependency recovery requested by the egress task after logical-frame loss.
     recovery_tracks: Mutex<BTreeSet<u16>>,
+    /// Reason the egress task ended because a critical reliable control message could not be
+    /// admitted after its bounded retry budget. Read by the control loop to end the host session.
+    egress_termination_reason: Mutex<Option<String>>,
 }
 
 impl MediaGate {
@@ -844,6 +851,17 @@ impl MediaGate {
 
     fn take_recovery_request(&self, track_id: u16) -> bool {
         self.recovery_tracks.lock().remove(&track_id)
+    }
+
+    fn record_egress_termination(&self, reason: String) {
+        let mut slot = self.egress_termination_reason.lock();
+        if slot.is_none() {
+            *slot = Some(reason);
+        }
+    }
+
+    fn egress_termination_reason(&self) -> Option<String> {
+        self.egress_termination_reason.lock().clone()
     }
 
     async fn send_if_current<T>(&self, epoch: u64, send: impl Future<Output = T>) -> Option<T> {
@@ -1118,6 +1136,30 @@ fn host_advertises_client_codec_caps_v2() -> bool {
 /// configuration falls outside the intersection of client-declared decoder capabilities and
 /// host encoder capabilities.
 ///
+/// Returns an explicit rejection when an explicit HEVC configuration needs host HEVC 4:2:0
+/// encode support (Dual-NV12 or single-stream 4:2:0) that the NVENC driver did not confirm.
+///
+/// `supports_hevc_420` is a driver-confirmed capability bit and is never inferred from the
+/// adapter name, so a host without it must reject the configuration instead of rebuilding its
+/// encoder. Native HEVC 4:4:4 is governed by the separate `supports_hevc_444` checks.
+fn hevc_420_host_capability_rejection_reason(
+    track_id: u16,
+    track: &VideoTrackConfig,
+    host_gpu: &GpuCapabilityProfile,
+) -> Option<String> {
+    if track.codec != VideoCodec::Hevc || host_gpu.supports_hevc_420 {
+        return None;
+    }
+    let chroma_name = match track.chroma {
+        ChromaFormat::Yuv444DualNv12 => "Dual-NV12",
+        ChromaFormat::Yuv420 => "4:2:0",
+        _ => return None,
+    };
+    Some(format!(
+        "video track {track_id} explicit configuration requests HEVC {chroma_name} but the host GPU does not support HEVC 4:2:0 encoding"
+    ))
+}
+
 /// The check mirrors `NvencSessionConfig::negotiate` for codec, chroma, the Dual-NV12
 /// reconstruction shader and bit depth. Legacy clients that only sent
 /// `ClientCodecCapabilities` keep the historical compatibility rules (H.264 4:2:0 and H.264
@@ -1206,6 +1248,11 @@ fn explicit_video_track_config_rejection_reason(
                     }
                 }
                 VideoCodec::Hevc => {
+                    if !host_gpu.supports_hevc_420 {
+                        return Some(format!(
+                            "video track {track_id} explicit configuration requests HEVC Dual-NV12 but the host GPU does not support HEVC 4:2:0 encoding"
+                        ));
+                    }
                     let client_allows = client.supports_420.is_some_and(|caps| caps.hevc);
                     if !client_allows {
                         return Some(format!(
@@ -1238,6 +1285,11 @@ fn explicit_video_track_config_rejection_reason(
                 }
             }
             VideoCodec::Hevc => {
+                if !host_gpu.supports_hevc_420 {
+                    return Some(format!(
+                        "video track {track_id} explicit configuration requests HEVC 4:2:0 but the host GPU does not support HEVC 4:2:0 encoding"
+                    ));
+                }
                 let client_allows = match client.supports_420 {
                     Some(caps) => caps.hevc,
                     None => client.supports_hevc_444_hw,
@@ -1296,12 +1348,14 @@ fn sanitize_display_mapping_report(
 /// `virtual_display.topology()` is the advertised, capture-validated view and is never enough
 /// by itself to prove controller removal. An owned output is tombstoned only on positive
 /// evidence:
-/// 1. the command explicitly requested `RemoveMonitor` for it and the controller reports the
-///    output absent;
+/// 1. the command explicitly requested `RemoveMonitor` for it, the controller reports the
+///    output absent and the controller released session ownership (a confirmed remove rather
+///    than an unconfirmed `RemovalPending` transition);
 /// 2. the command created it and it disappeared from the controller topology during
 ///    revalidation (reclaimed by `remove_unusable_created_display`);
-/// 3. it was present in the controller topology before the command and is absent from both the
-///    controller topology after the command and a complete (`complete == true`) OS snapshot.
+/// 3. it was present in the controller topology before the command (or remained session-owned
+///    while hidden from the advertised validated view) and is absent from both the controller
+///    topology after the command and a complete (`complete == true`) OS snapshot.
 ///
 /// Every other disappearance from the validated view (temporary capture binding failure,
 /// incomplete OS snapshot, failed refresh) keeps ownership and only withholds the output from
@@ -1311,6 +1365,10 @@ struct IddRemovalEvidence {
     /// Controller virtual IDs after the command and revalidation, snapshotted before the
     /// advertised validated view replaces controller state.
     controller_virtual_ids_after: BTreeSet<u32>,
+    /// Session-owned controller IDs after the command and revalidation. Evidence 1 requires the
+    /// controller to have released ownership (confirmed remove); an unconfirmed remove keeps the
+    /// ID as `RemovalPending` and must not tombstone immediately.
+    controller_owned_ids_after: BTreeSet<u32>,
     /// Display IDs present in a complete OS observation snapshot (`complete == true`);
     /// `None` when the snapshot was incomplete, failed or not taken.
     complete_observed_display_ids: Option<BTreeSet<u32>>,
@@ -1321,6 +1379,22 @@ struct IddRemovalEvidence {
 struct DeferredControlMessage {
     message: ControlMessage,
     auth_peer_source: AuthPeerSource,
+    /// Whether executing this message needs the capture guard (`VirtualDisplay` or
+    /// `SeamlessCommand`). The drain only advances a capture-needing head while capture is free.
+    needs_capture: bool,
+}
+
+/// Coalescing key for deferred idempotent control messages.
+///
+/// Messages sharing a key supersede each other before they can run, so the queue keeps only the
+/// newest content and source at the position of the first queued occurrence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DeferredControlKey {
+    VideoTrack(u16),
+    AudioConfig,
+    SwitchViewMode,
+    ClientCodecCapabilities,
+    ClientCodecCapabilitiesV2,
 }
 
 /// Applies session IDD ownership and ghost-tombstone transitions after one controller command.
@@ -1351,18 +1425,25 @@ fn apply_idd_ownership_transitions(
             excluded_display_ids.insert(*display_id);
         }
     }
-    // Evidence 1: an explicit RemoveMonitor whose controller command succeeded and left the
-    // output absent from the controller topology.
+    // Evidence 1: an explicit RemoveMonitor whose controller command succeeded, released
+    // controller ownership and left the output absent from the controller topology. An
+    // unconfirmed remove stays `RemovalPending` (still controller-owned) and must not tombstone.
     if let Some(display_id) = requested_removal.filter(|display_id| {
         owned_virtual_display_ids.contains(display_id)
             && !evidence.controller_virtual_ids_after.contains(display_id)
+            && !evidence.controller_owned_ids_after.contains(display_id)
     }) {
         excluded_display_ids.insert(display_id);
     }
-    // Evidence 3: present in the controller topology before the command, absent from the
-    // controller topology after it, and confirmed absent by a complete OS observation snapshot.
+    // Evidence 3: present in the controller topology before the command (or still session-owned
+    // while hidden from the advertised validated view), absent from the controller topology after
+    // it, and confirmed absent by a complete OS observation snapshot.
     if let Some(complete_display_ids) = &evidence.complete_observed_display_ids {
-        for display_id in virtual_ids_before {
+        let candidates: BTreeSet<u32> = virtual_ids_before
+            .union(&*owned_virtual_display_ids)
+            .copied()
+            .collect();
+        for display_id in &candidates {
             if owned_virtual_display_ids.contains(display_id)
                 && !evidence.controller_virtual_ids_after.contains(display_id)
                 && !complete_display_ids.contains(display_id)
@@ -1518,11 +1599,16 @@ async fn refresh_physical_topology_off_lock(
     }
 }
 
-/// Maximum deferred IDD controller commands kept while capture enumeration is busy.
-///
-/// Only the IDD command FIFO is bounded and fails closed on overflow; ordinary order-sensitive
-/// control traffic uses the separate unbounded ordered FIFO.
+/// Maximum deferred IDD controller commands kept in the single deferred queue while capture
+/// enumeration is busy. Exceeding it fails closed.
 const MAX_DEFERRED_IDD_COMMANDS: usize = 8;
+
+/// Maximum deferred `Authenticate` commands kept behind earlier deferred control work.
+const MAX_DEFERRED_AUTHENTICATE_COMMANDS: usize = 4;
+
+/// Defensive total cap for the single deferred order-sensitive queue. A burst of non-coalescible
+/// traffic that reaches it fails closed instead of growing without bound while capture is busy.
+const MAX_DEFERRED_CONTROL_COMMANDS: usize = 1024;
 
 /// Returns whether a control message must stay ordered behind deferred IDD commands.
 ///
@@ -1550,13 +1636,34 @@ fn is_order_sensitive_control_message(message: &ControlMessage) -> bool {
 }
 
 /// Returns whether an order-sensitive message is an IDD controller command that needs the
-/// capture guard and belongs in the bounded IDD FIFO. Ordinary order-sensitive messages keep
-/// relative order in the separate unbounded FIFO and never fail-close the session on bursts.
+/// capture guard. Such entries count against MAX_DEFERRED_IDD_COMMANDS in the single queue.
 fn is_idd_control_message(message: &ControlMessage) -> bool {
     matches!(
         message,
         ControlMessage::VirtualDisplay(_) | ControlMessage::SeamlessCommand(_)
     )
+}
+
+/// Returns the state-replacement key for coalescible deferred control messages.
+///
+/// Only messages whose newest instance fully supersedes earlier ones are coalesced: per-track
+/// explicit configuration, audio configuration, view mode switches and codec capability
+/// feedback. Controller commands, seamless commands and `Authenticate` are never coalesced.
+fn deferred_control_coalesce_key(message: &ControlMessage) -> Option<DeferredControlKey> {
+    match message {
+        ControlMessage::ConfigureVideoTrack(config) => {
+            Some(DeferredControlKey::VideoTrack(config.track_id))
+        }
+        ControlMessage::AudioConfig { .. } => Some(DeferredControlKey::AudioConfig),
+        ControlMessage::SwitchViewMode(_) => Some(DeferredControlKey::SwitchViewMode),
+        ControlMessage::VideoFeedback(VideoFeedback::ClientCodecCapabilities { .. }) => {
+            Some(DeferredControlKey::ClientCodecCapabilities)
+        }
+        ControlMessage::VideoFeedback(VideoFeedback::ClientCodecCapabilitiesV2 { .. }) => {
+            Some(DeferredControlKey::ClientCodecCapabilitiesV2)
+        }
+        _ => None,
+    }
 }
 
 /// Virtual IDD outputs present in one controller topology snapshot.
@@ -1586,13 +1693,17 @@ fn virtual_display_changes_idd_outputs(cmd: &VirtualDisplayCommand) -> bool {
 struct IddControllerIds {
     controller_virtual_ids: BTreeSet<u32>,
     controller_created_ids: Vec<u32>,
+    /// Session-owned controller IDs (including hidden and `RemovalPending` outputs).
+    controller_owned_ids: BTreeSet<u32>,
 }
 
 impl IddControllerIds {
     /// Snapshots IDs currently present in the controller topology, plus IDs the controller
-    /// produced during this command. Only controller-confirmed creations establish ownership;
-    /// OS re-enumeration ghosts never enter this set.
+    /// produced during this command, and the controller's session-owned IDs. Only
+    /// controller-confirmed creations establish ownership; OS re-enumeration ghosts never enter
+    /// this set.
     fn snapshot(
+        virtual_display: &VirtualDisplayController,
         virtual_ids_before: &BTreeSet<u32>,
         topology: &DisplayTopology,
         changes_idd_outputs: bool,
@@ -1607,12 +1718,13 @@ impl IddControllerIds {
         } else {
             Vec::new()
         };
+        let controller_owned_ids = virtual_display.session_owned_display_ids();
         Self {
             controller_virtual_ids,
             controller_created_ids,
+            controller_owned_ids,
         }
     }
-
 }
 
 /// How an IDD-producing command completes after controller state has been captured.
@@ -1628,6 +1740,7 @@ struct IddCommandContext {
     virtual_ids_before: BTreeSet<u32>,
     changes_idd_outputs: bool,
     requested_removal: Option<u32>,
+    requested_resize: Option<u32>,
     reconcile_request: Option<(u64, Vec<prismadesk_proto::ClientMonitorSpec>)>,
     is_privacy_cmd: bool,
     completion: IddCompletion,
@@ -1647,6 +1760,10 @@ impl IddCommandContext {
             VirtualDisplayCommand::RemoveMonitor { display_id } => Some(*display_id),
             _ => None,
         };
+        let requested_resize = match cmd {
+            VirtualDisplayCommand::ResizeMonitor { display_id, .. } => Some(*display_id),
+            _ => None,
+        };
         let is_privacy_cmd = matches!(
             cmd,
             VirtualDisplayCommand::SetPrivacyMode { .. }
@@ -1656,6 +1773,7 @@ impl IddCommandContext {
             changes_idd_outputs: virtual_display_changes_idd_outputs(cmd),
             virtual_ids_before,
             requested_removal,
+            requested_resize,
             reconcile_request,
             is_privacy_cmd,
             completion: IddCompletion::VirtualDisplay,
@@ -1667,6 +1785,7 @@ impl IddCommandContext {
             virtual_ids_before,
             changes_idd_outputs: true,
             requested_removal: None,
+            requested_resize: None,
             reconcile_request: None,
             is_privacy_cmd: false,
             completion: IddCompletion::SeamlessSandbox,
@@ -1747,6 +1866,7 @@ fn apply_idd_controller_command(
 ) -> Result<IddControllerUpdate, crate::virtual_display::VirtualDisplayError> {
     let updated = virtual_display.apply_command(cmd)?;
     let controller = IddControllerIds::snapshot(
+        virtual_display,
         &context.virtual_ids_before,
         &updated,
         context.changes_idd_outputs,
@@ -1807,8 +1927,10 @@ fn complete_refreshed_idd_update(
     // Snapshot the controller topology after revalidation (reclaimed created outputs are
     // already gone) and before the commit overwrites it with the advertised validated view.
     let controller_virtual_ids_after = idd_virtual_ids(virtual_display.topology());
+    let controller_owned_ids_after = virtual_display.session_owned_display_ids();
     let evidence = IddRemovalEvidence {
         controller_virtual_ids_after,
+        controller_owned_ids_after,
         complete_observed_display_ids,
     };
     let result = match validation {
@@ -1876,6 +1998,7 @@ fn refresh_provisional_idd_topology(
             );
         let evidence = IddRemovalEvidence {
             controller_virtual_ids_after: idd_virtual_ids(virtual_display.topology()),
+            controller_owned_ids_after: virtual_display.session_owned_display_ids(),
             complete_observed_display_ids: None,
         };
         return match revalidation {
@@ -1949,6 +2072,7 @@ fn prepare_idd_update(
         // topology evidence; no OS observation was taken.
         let evidence = IddRemovalEvidence {
             controller_virtual_ids_after: update.controller.controller_virtual_ids.clone(),
+            controller_owned_ids_after: update.controller.controller_owned_ids.clone(),
             complete_observed_display_ids: None,
         };
         Ok(IddPreparedUpdate {
@@ -2144,14 +2268,21 @@ async fn finish_pending_idd_refreshed_off_lock(
     let mut actions = prelude_actions.take().unwrap_or_default();
     let finish = {
         let mut guard = engine.lock();
-        // The capture guard stayed busy through the whole validation budget. Skip the
-        // empty-topology revalidation so no removal evidence is fabricated from a busy camera.
-        let capture_available = guard.capture.try_lock().is_some();
+        // Path A (validation busy): the capture guard stayed busy through the whole validation
+        // budget. Treat capture uniformly as unavailable instead of sampling `try_lock` one
+        // last time: the last sample would race with a capture user resuming at the budget edge
+        // and decide between "keep the output and stay alive" and "reclaim it and close the
+        // session". Skipping empty-topology revalidation also avoids fabricating removal
+        // evidence from a busy camera, leaving unverified outputs owned in the controller
+        // topology and withheld only from the advertised view. Path B (refresh failed or timed
+        // out in `finish_pending_idd_command_off_lock`) keeps `capture_available = true`
+        // because the capture guard is free there and one empty-topology revalidation must still
+        // reclaim unreported created outputs.
         guard.finish_idd_failure_without_outputs(
             context,
             controller,
             "capture remained busy during IDD target validation".into(),
-            capture_available,
+            false,
         )
     };
     actions.append(&mut finish?);
@@ -2181,10 +2312,13 @@ async fn complete_control_step(
     Ok(actions)
 }
 
-/// Drains the deferred order-sensitive queues as far as capture allows without holding the
-/// engine lock across OS refresh retries or validation. IDD commands drain first; ordinary
-/// order-sensitive messages run only after them and each restores the peer source captured when
-/// it arrived.
+/// Drains the single deferred order-sensitive queue as far as capture allows without holding
+/// the engine lock across OS refresh retries or validation.
+///
+/// Only the queue head is inspected: when the head needs capture and capture is busy, it stays
+/// in place and the drain returns immediately so no later message can overtake it. Otherwise the
+/// head is popped and executed, restoring the peer source observed when it arrived, and the
+/// drain continues in global arrival order.
 async fn retry_deferred_idd_command_off_lock(
     engine: &Arc<Mutex<HostSessionEngine>>,
     capture_handle: &Arc<Mutex<Box<dyn FrameCaptureBackend>>>,
@@ -2194,19 +2328,30 @@ async fn retry_deferred_idd_command_off_lock(
     loop {
         let (step, transitions, audio, requeued) = {
             let mut guard = engine.lock();
-            let Some(command) = guard.deferred_idd_commands.pop_front() else {
+            let Some(front) = guard.deferred_control.front() else {
                 break;
             };
-            let queued_after_pop = guard.deferred_idd_commands.len();
-            let step = guard.apply_control_message_step(command, Instant::now());
+            let needs_capture = front.needs_capture;
+            if needs_capture && guard.capture.try_lock().is_none() {
+                // Capture is still owned by an off-lock enumeration or refresh: keep the head
+                // untouched and stop before any later entry.
+                break;
+            }
+            let deferred = guard
+                .deferred_control
+                .pop_front()
+                .expect("deferred control head exists");
+            guard.set_auth_peer_source(deferred.auth_peer_source);
+            let queued_after_pop = guard.deferred_control.len();
+            let step = guard.apply_control_message_step(deferred.message, Instant::now());
             let transitions = guard.take_pending_audio_transitions();
             let audio = guard.audio_handle();
-            let requeued = guard.deferred_idd_commands.len() > queued_after_pop;
+            let requeued = guard.deferred_control.len() > queued_after_pop;
             if requeued {
-                // Capture stayed busy and the step pushed the command to the back; restore it
-                // to the front to preserve arrival order with the remaining FIFO entries.
-                if let Some(requeued_command) = guard.deferred_idd_commands.pop_back() {
-                    guard.deferred_idd_commands.push_front(requeued_command);
+                // The handler raced with another capture user and deferred the same message to
+                // the back; restore it to the front to preserve global arrival order.
+                if let Some(requeued_message) = guard.deferred_control.pop_back() {
+                    guard.deferred_control.push_front(requeued_message);
                 }
             }
             (step, transitions, audio, requeued)
@@ -2223,29 +2368,6 @@ async fn retry_deferred_idd_command_off_lock(
             .any(|action| matches!(action, SessionOutboundAction::CloseSession))
         {
             return Ok(actions);
-        }
-    }
-    loop {
-        let (step, transitions, audio) = {
-            let mut guard = engine.lock();
-            let Some(deferred) = guard.deferred_ordered_control.pop_front() else {
-                break;
-            };
-            guard.set_auth_peer_source(deferred.auth_peer_source);
-            let step = guard.apply_control_message_step(deferred.message, Instant::now());
-            let transitions = guard.take_pending_audio_transitions();
-            let audio = guard.audio_handle();
-            (step, transitions, audio)
-        };
-        let mut step_actions =
-            complete_control_step(engine, capture_handle, lifecycle, step, transitions, audio)
-                .await?;
-        actions.append(&mut step_actions);
-        if actions
-            .iter()
-            .any(|action| matches!(action, SessionOutboundAction::CloseSession))
-        {
-            break;
         }
     }
     Ok(actions)
@@ -2372,8 +2494,7 @@ impl HostSessionEngine {
             suspended_physical_displays: BTreeSet::new(),
             excluded_display_ids: BTreeSet::new(),
             owned_virtual_display_ids: BTreeSet::new(),
-            deferred_idd_commands: VecDeque::new(),
-            deferred_ordered_control: VecDeque::new(),
+            deferred_control: VecDeque::new(),
             last_physical_degradation_warning: None,
             retransmit_cache,
             virtual_display,
@@ -2463,95 +2584,132 @@ impl HostSessionEngine {
         }
     }
 
-    /// Returns whether any order-sensitive control message is waiting behind capture enumeration.
+    /// Returns whether any order-sensitive control message is waiting in the single deferred
+    /// queue.
     fn has_deferred_control(&self) -> bool {
-        !self.deferred_idd_commands.is_empty() || !self.deferred_ordered_control.is_empty()
+        !self.deferred_control.is_empty()
     }
 
-    /// Queues an order-sensitive control message behind earlier deferred commands: IDD commands
-    /// keep their bounded FIFO, ordinary commands keep FIFO order in the separate unbounded
-    /// queue together with the peer source observed when they arrived.
+    /// Queues an order-sensitive control message behind earlier deferred commands in the single
+    /// ordered FIFO. Coalescible idempotent messages replace an existing entry in place; bounded
+    /// capture-needing, `Authenticate` and total limits fail closed on overflow.
     fn defer_order_sensitive_control(
         &mut self,
         message: ControlMessage,
         auth_peer_source: AuthPeerSource,
     ) -> Vec<SessionOutboundAction> {
-        if is_idd_control_message(&message) {
-            return self.defer_idd_command(message);
+        self.defer_control_message(message, auth_peer_source)
+    }
+
+    /// Single enqueue path for deferred order-sensitive control messages.
+    ///
+    /// The queue preserves global arrival order. A coalescible message replaces the newest
+    /// earlier entry with the same key at its original position, keeping the latest content and
+    /// observed peer source. New entries are checked against the capture-needing,
+    /// `Authenticate` and total caps and fail closed when any cap is reached.
+    fn defer_control_message(
+        &mut self,
+        message: ControlMessage,
+        auth_peer_source: AuthPeerSource,
+    ) -> Vec<SessionOutboundAction> {
+        let needs_capture = is_idd_control_message(&message);
+        if let Some(key) = deferred_control_coalesce_key(&message) {
+            if let Some(existing) = self.deferred_control.iter_mut().find(|deferred| {
+                deferred_control_coalesce_key(&deferred.message) == Some(key.clone())
+            }) {
+                existing.message = message;
+                existing.auth_peer_source = auth_peer_source;
+                existing.needs_capture = needs_capture;
+                debug!(?key, "coalescing deferred order-sensitive control message in place");
+                return Vec::new();
+            }
         }
-        self.deferred_ordered_control
-            .push_back(DeferredControlMessage {
-                message,
-                auth_peer_source,
-            });
-        debug!("deferring order-sensitive control message behind pending IDD command");
+        if matches!(message, ControlMessage::Authenticate { .. }) {
+            let deferred_authenticate = self
+                .deferred_control
+                .iter()
+                .filter(|deferred| matches!(deferred.message, ControlMessage::Authenticate { .. }))
+                .count();
+            if deferred_authenticate >= MAX_DEFERRED_AUTHENTICATE_COMMANDS {
+                return Self::track_backend_failure(format!(
+                    "host capture/encode failed: too many Authenticate commands deferred behind pending control work (limit {MAX_DEFERRED_AUTHENTICATE_COMMANDS})"
+                ));
+            }
+        }
+        if needs_capture {
+            let deferred_idd = self
+                .deferred_control
+                .iter()
+                .filter(|deferred| deferred.needs_capture)
+                .count();
+            if deferred_idd >= MAX_DEFERRED_IDD_COMMANDS {
+                return Self::track_backend_failure(
+                    "host capture/encode failed: too many IDD commands deferred behind topology enumeration"
+                        .into(),
+                );
+            }
+        }
+        if self.deferred_control.len() >= MAX_DEFERRED_CONTROL_COMMANDS {
+            return Self::track_backend_failure(format!(
+                "host capture/encode failed: too many control messages deferred behind pending control work (limit {MAX_DEFERRED_CONTROL_COMMANDS})"
+            ));
+        }
+        self.deferred_control.push_back(DeferredControlMessage {
+            message,
+            auth_peer_source,
+            needs_capture,
+        });
+        debug!("deferring order-sensitive control message behind pending deferred control");
         Vec::new()
     }
 
     /// Retries deferred order-sensitive commands FIFO without ever waiting for capture under the
-    /// engine lock. IDD commands run first and stop at the first one still blocked by capture
-    /// enumeration, leaving ordinary deferred messages queued behind them; ordinary messages then
-    /// run in arrival order with the peer source captured when each was deferred.
+    /// engine lock. Only the queue head is inspected: a capture-needing head stays in place while
+    /// capture is busy so no later entry can overtake it; otherwise the head runs with the peer
+    /// source captured when it arrived.
     fn retry_deferred_idd_command(&mut self) -> Result<Vec<SessionOutboundAction>, HostError> {
         let mut actions = Vec::new();
         loop {
-            let Some(command) = self.deferred_idd_commands.pop_front() else {
+            let Some(front) = self.deferred_control.front() else {
                 break;
             };
-            let queued_after_pop = self.deferred_idd_commands.len();
-            match self.handle_control_message_inner(command, Instant::now()) {
-                Ok(mut command_actions) => {
-                    let requeued = self.deferred_idd_commands.len() > queued_after_pop;
-                    actions.append(&mut command_actions);
-                    if requeued {
-                        // Capture was still busy and the handler appended a fresh copy at the
-                        // back; restore the original command to the front so FIFO arrival order
-                        // is preserved until capture becomes free.
-                        if let Some(requeued_command) = self.deferred_idd_commands.pop_back() {
-                            self.deferred_idd_commands.push_front(requeued_command);
-                        }
-                        return Ok(actions);
-                    }
-                    if actions
-                        .iter()
-                        .any(|action| matches!(action, SessionOutboundAction::CloseSession))
-                    {
-                        return Ok(actions);
-                    }
-                }
-                Err(err) => return Err(err),
+            let needs_capture = front.needs_capture;
+            if needs_capture && self.capture.try_lock().is_none() {
+                // Capture is still busy: leave the head in place and stop the drain.
+                break;
             }
-        }
-        loop {
-            let Some(deferred) = self.deferred_ordered_control.pop_front() else {
-                break;
-            };
+            let deferred = self
+                .deferred_control
+                .pop_front()
+                .expect("deferred control head exists");
             self.set_auth_peer_source(deferred.auth_peer_source);
+            let queued_after_pop = self.deferred_control.len();
             let mut command_actions =
                 self.handle_control_message_inner(deferred.message, Instant::now())?;
             actions.append(&mut command_actions);
+            if self.deferred_control.len() > queued_after_pop {
+                // Capture was still busy when the handler ran and it appended the same message
+                // at the back; restore it to the front to preserve arrival order.
+                if let Some(requeued) = self.deferred_control.pop_back() {
+                    self.deferred_control.push_front(requeued);
+                }
+                return Ok(actions);
+            }
             if actions
                 .iter()
                 .any(|action| matches!(action, SessionOutboundAction::CloseSession))
             {
-                break;
+                return Ok(actions);
             }
         }
         Ok(actions)
     }
 
-    /// Queues an IDD command behind capture enumeration or fails closed when the bounded IDD
-    /// FIFO is full. Ordinary order-sensitive messages never enter this bounded queue.
+    /// Queues an IDD command behind capture enumeration or fails closed when the capture-needing
+    /// budget is full. Shares the single ordered FIFO with ordinary order-sensitive messages.
     fn defer_idd_command(&mut self, message: ControlMessage) -> Vec<SessionOutboundAction> {
-        if self.deferred_idd_commands.len() >= MAX_DEFERRED_IDD_COMMANDS {
-            return Self::track_backend_failure(
-                "host capture/encode failed: too many IDD commands deferred behind topology enumeration"
-                    .into(),
-            );
-        }
-        self.deferred_idd_commands.push_back(message);
-        debug!("deferring IDD command while topology enumeration owns capture");
-        Vec::new()
+        let auth_peer_source = self.auth_peer_source;
+        self.defer_control_message(message, auth_peer_source)
     }
 
     /// Applies session ownership/tombstone transitions and removes excluded outputs from one
@@ -2581,25 +2739,40 @@ impl HostSessionEngine {
     /// Handles a controller-level command failure before any controller state changed.
     ///
     /// `RemoveMonitor` is idempotent: a target that is already absent, is not a virtual display
-    /// or is not owned by this session is ignored without side effects. Other controller errors
-    /// (including invalid `ReconcileClientDisplays` geometry) still fail as before.
+    /// or is not owned by this session is ignored without side effects. `ResizeMonitor` treats
+    /// the same command-level failures (`DisplayNotFound`, `NotVirtualDisplay`,
+    /// `NotOwnedVirtualDisplay`) as a harmless no-op with a log instead of ending the session;
+    /// other resize errors (invalid geometry, driver I/O) keep their existing behavior. Other
+    /// controller errors (including invalid `ReconcileClientDisplays` geometry) still fail as
+    /// before.
     fn finish_idd_controller_failure(
         &mut self,
         context: &IddCommandContext,
         error: crate::virtual_display::VirtualDisplayError,
     ) -> Result<Vec<SessionOutboundAction>, HostError> {
-        if context.requested_removal.is_some()
-            && matches!(
-                &error,
-                crate::virtual_display::VirtualDisplayError::DisplayNotFound(_)
-                    | crate::virtual_display::VirtualDisplayError::NotVirtualDisplay(_)
-                    | crate::virtual_display::VirtualDisplayError::NotOwnedVirtualDisplay(_)
-            )
+        let benign_id_lookup_failure = matches!(
+            &error,
+            crate::virtual_display::VirtualDisplayError::DisplayNotFound(_)
+                | crate::virtual_display::VirtualDisplayError::NotVirtualDisplay(_)
+                | crate::virtual_display::VirtualDisplayError::NotOwnedVirtualDisplay(_)
+        );
+        if let Some(display_id) = context.requested_removal
+            && benign_id_lookup_failure
         {
             warn!(
                 ?error,
-                display_id = ?context.requested_removal,
+                display_id,
                 "ignoring RemoveMonitor for unknown, non-virtual or unowned display"
+            );
+            return Ok(Vec::new());
+        }
+        if let Some(display_id) = context.requested_resize
+            && benign_id_lookup_failure
+        {
+            warn!(
+                ?error,
+                display_id,
+                "ignoring ResizeMonitor target that is unknown, non-virtual or unowned"
             );
             return Ok(Vec::new());
         }
@@ -2873,6 +3046,7 @@ impl HostSessionEngine {
         });
         let evidence = IddRemovalEvidence {
             controller_virtual_ids_after: idd_virtual_ids(self.virtual_display.topology()),
+            controller_owned_ids_after: self.virtual_display.session_owned_display_ids(),
             complete_observed_display_ids: None,
         };
         match revalidation {
@@ -2905,6 +3079,7 @@ impl HostSessionEngine {
             return match applied {
                 Ok(topology) => {
                     let controller = IddControllerIds::snapshot(
+                        &self.virtual_display,
                         &context.virtual_ids_before,
                         &topology,
                         context.changes_idd_outputs,
@@ -3021,6 +3196,7 @@ impl HostSessionEngine {
             let topology = self.virtual_display.topology().clone();
             let context = IddCommandContext::for_seamless_sandbox(virtual_ids_before);
             let controller = IddControllerIds::snapshot(
+                &self.virtual_display,
                 &context.virtual_ids_before,
                 &topology,
                 context.changes_idd_outputs,
@@ -3028,6 +3204,7 @@ impl HostSessionEngine {
             if controller.controller_created_ids.is_empty() {
                 let evidence = IddRemovalEvidence {
                     controller_virtual_ids_after: controller.controller_virtual_ids.clone(),
+                    controller_owned_ids_after: controller.controller_owned_ids.clone(),
                     complete_observed_display_ids: None,
                 };
                 let mut actions = prelude_actions;
@@ -3053,6 +3230,7 @@ impl HostSessionEngine {
             let topology = self.virtual_display.topology().clone();
             let context = IddCommandContext::for_seamless_sandbox(virtual_ids_before);
             let controller = IddControllerIds::snapshot(
+                &self.virtual_display,
                 &context.virtual_ids_before,
                 &topology,
                 context.changes_idd_outputs,
@@ -3101,6 +3279,7 @@ impl HostSessionEngine {
                 None => {
                     let evidence = IddRemovalEvidence {
                         controller_virtual_ids_after: controller.controller_virtual_ids.clone(),
+                        controller_owned_ids_after: controller.controller_owned_ids.clone(),
                         complete_observed_display_ids: None,
                     };
                     actions.extend(self.finish_idd_success(
@@ -3122,6 +3301,7 @@ impl HostSessionEngine {
         let topology = self.virtual_display.topology().clone();
         let context = IddCommandContext::for_seamless_sandbox(virtual_ids_before);
         let controller = IddControllerIds::snapshot(
+            &self.virtual_display,
             &context.virtual_ids_before,
             &topology,
             context.changes_idd_outputs,
@@ -3129,6 +3309,7 @@ impl HostSessionEngine {
         let mut actions = self.process_seamless_events(events, isolate_audio_requested);
         let evidence = IddRemovalEvidence {
             controller_virtual_ids_after: controller.controller_virtual_ids.clone(),
+            controller_owned_ids_after: controller.controller_owned_ids.clone(),
             complete_observed_display_ids: None,
         };
         actions.extend(self.finish_idd_success(&context, &controller, &evidence, topology));
@@ -4195,10 +4376,10 @@ impl HostSessionEngine {
     /// Same as [`Self::handle_control_message`] with an explicit clock for the authentication
     /// throttle, so tests can advance time without sleeping.
     ///
-    /// Ordering rule: before handling any new control message, retry the deferred order-sensitive
-    /// queues. If earlier commands are still blocked and the new message is order-sensitive, enqueue
-    /// it behind them (IDD commands in the bounded IDD FIFO, ordinary commands in the unbounded
-    /// FIFO) instead of letting it overtake them.
+    /// Ordering rule: before handling any new control message, retry the single deferred
+    /// order-sensitive queue. If earlier commands are still blocked and the new message is
+    /// order-sensitive, enqueue (or coalesce) it behind them in that single bounded FIFO instead
+    /// of letting it overtake them.
     pub(crate) fn handle_control_message_at(
         &mut self,
         msg: ControlMessage,
@@ -4400,7 +4581,16 @@ impl HostSessionEngine {
                     &track_cfg,
                     &self.gpu_profile,
                     &self.client_caps,
-                );
+                )
+                .or_else(|| {
+                    // Defense in depth on the reconfigure path: never rebuild the encoder for a
+                    // HEVC 4:2:0 configuration the host GPU is not confirmed to encode.
+                    hevc_420_host_capability_rejection_reason(
+                        track_id,
+                        &track_cfg,
+                        &self.gpu_profile,
+                    )
+                });
                 let mut media_state_changed = false;
                 if let Some(track) = self.tracks.get_mut(&track_id) {
                     if track.health.terminal {
@@ -5822,6 +6012,14 @@ const EGRESS_FLUSH_TIMEOUT: Duration = Duration::from_millis(2000);
 const EGRESS_FLUSH_GRACE: Duration = Duration::from_millis(250);
 /// Poll interval while the egress task waits for unacknowledged reliable control messages.
 const EGRESS_FLUSH_POLL_INTERVAL: Duration = Duration::from_millis(10);
+/// Bounded admission attempts for reliable track configuration (`ConfigureVideoTrack`).
+const TRACK_CONFIG_ADMISSION_ATTEMPTS: u32 = 3;
+/// Delay between failed reliable track configuration admission attempts.
+const TRACK_CONFIG_ADMISSION_RETRY_INTERVAL: Duration = Duration::from_millis(5);
+/// Bounded FIFO admission attempts for critical reliable control messages.
+const CRITICAL_CONTROL_ADMISSION_ATTEMPTS: u32 = 10;
+/// Delay between failed critical reliable control admission attempts.
+const CRITICAL_CONTROL_RETRY_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Outbound item queued for the single egress task.
 enum EgressItem {
@@ -6130,7 +6328,11 @@ struct EgressFlushOutcome {
     acknowledged: bool,
     /// Number of reliable control messages still awaiting acknowledgement.
     pending_control: usize,
-    /// Last `send_control` error observed before the barrier, if any.
+    /// Last reliable-control admission failure observed before the barrier, if any.
+    ///
+    /// Only failures to admit (queue) a reliable control message are recorded here. An initial
+    /// send failure after reliable-queue ownership, unreliable control (Ping/Pong, pure pointer
+    /// move) send failures and video/audio traffic failures never feed this field.
     send_error: Option<String>,
 }
 
@@ -6199,6 +6401,134 @@ impl Drop for PendingEgressFrames {
     }
 }
 
+/// Returns whether losing `message` would leave the peer with stale session or track state.
+///
+/// Mirrors the desktop host's critical set: track removal, every `AuthResult`, topology updates
+/// and mapping reports.
+fn is_critical_control_message(message: &ControlMessage) -> bool {
+    matches!(
+        message,
+        ControlMessage::RemoveVideoTrack { .. }
+            | ControlMessage::AuthResult { .. }
+            | ControlMessage::DisplayTopologyChanged(_)
+            | ControlMessage::DisplayMappingReport(_)
+    )
+}
+
+/// Short message kind used in logs and the host-side session-ending reason.
+fn critical_control_label(message: &ControlMessage) -> &'static str {
+    match message {
+        ControlMessage::RemoveVideoTrack { .. } => "RemoveVideoTrack",
+        ControlMessage::AuthResult {
+            accepted: false, ..
+        } => "rejected AuthResult",
+        ControlMessage::AuthResult { .. } => "AuthResult",
+        ControlMessage::DisplayTopologyChanged(_) => "DisplayTopologyChanged",
+        ControlMessage::DisplayMappingReport(_) => "DisplayMappingReport",
+        _ => "control message",
+    }
+}
+
+/// Returns whether `message` takes the transport's unreliable early-exit path.
+///
+/// Delegates to the transport's own classification (`Ping`/`Pong` liveness, or pure pointer
+/// movement batches) so host and transport cannot disagree.
+fn uses_unreliable_control_path(message: &ControlMessage) -> bool {
+    prismadesk_net::uses_unreliable_control_path(message)
+}
+
+/// Admits one critical reliable control message into the reliable queue, retrying in place.
+///
+/// The egress task waits in FIFO order while retrying (10 attempts, 100 ms apart), preserving
+/// order with later control messages. A message taken by the reliable queue is accepted even
+/// when its initial network send fails, because retransmission then owns delivery. Exhausting
+/// the bounded attempts returns a reason that ends the host-side session (teardown and local
+/// `SessionEnded`) instead of silently dropping the message.
+///
+/// Client visibility boundary: when a critical message (for example `RemoveVideoTrack` or a
+/// rejected `AuthResult`) cannot be queued, nothing about it reaches the peer. The host sends
+/// no close packet; the peer can only learn of host loss through its inbound idle timeout
+/// (10 s by default), and the client enters `Failed` only from that timeout or an
+/// `AuthResult { accepted: false }`. The client treats `recv_event` errors as transient, and a
+/// relay TCP disconnect is treated as transient and fails back to the UDP relay when an active
+/// `RelayTls443` path with a valid relay ticket exists. During that window the peer keeps
+/// rendering its last received frame. Ending the host session must not be read as the peer
+/// having already removed the track.
+async fn admit_critical_control(
+    transport: &HybridSessionTransport,
+    message: &ControlMessage,
+) -> Result<(), String> {
+    let label = critical_control_label(message);
+    let mut last_error = None;
+    for attempt in 1..=CRITICAL_CONTROL_ADMISSION_ATTEMPTS {
+        match transport.admit_control_for_recovery(message).await {
+            Ok(admission) => {
+                if let Err(error) = admission.first_send_result {
+                    debug!(
+                        %error,
+                        control = label,
+                        "critical control initial send failed; reliable queue owns retransmission"
+                    );
+                }
+                return Ok(());
+            }
+            Err(error) => {
+                last_error = Some(error.to_string());
+                if attempt < CRITICAL_CONTROL_ADMISSION_ATTEMPTS {
+                    debug!(
+                        %error,
+                        control = label,
+                        attempt,
+                        "critical control was not admitted yet; retrying in order"
+                    );
+                    tokio::time::sleep(CRITICAL_CONTROL_RETRY_INTERVAL).await;
+                }
+            }
+        }
+    }
+    Err(format!(
+        "failed to queue critical control message {label} after {CRITICAL_CONTROL_ADMISSION_ATTEMPTS} attempts: {}",
+        last_error.unwrap_or_else(|| "reliable control admission failed".into())
+    ))
+}
+
+/// Admits one reliable track configuration message into the reliable queue with bounded retries.
+///
+/// Only an outer admission error (for example a full reliable queue) is retried; an accepted
+/// message is never enqueued twice. An initial-send error after admission is logged at debug
+/// level only because reliable retransmission owns delivery.
+async fn admit_track_configuration(
+    transport: &HybridSessionTransport,
+    message: &ControlMessage,
+) -> Result<(), String> {
+    let mut last_error = None;
+    for attempt in 1..=TRACK_CONFIG_ADMISSION_ATTEMPTS {
+        match transport.admit_control_for_recovery(message).await {
+            Ok(admission) => {
+                if let Err(error) = admission.first_send_result {
+                    debug!(
+                        %error,
+                        "reliable track configuration initial send failed; reliable queue owns retransmission"
+                    );
+                }
+                return Ok(());
+            }
+            Err(error) => {
+                last_error = Some(error.to_string());
+                if attempt < TRACK_CONFIG_ADMISSION_ATTEMPTS {
+                    debug!(
+                        %error,
+                        attempt,
+                        "reliable track configuration was not admitted yet; retrying"
+                    );
+                    tokio::time::sleep(TRACK_CONFIG_ADMISSION_RETRY_INTERVAL).await;
+                }
+            }
+        }
+    }
+    Err(last_error.unwrap_or_else(|| "reliable track configuration admission failed".into()))
+}
+
 fn spawn_egress_task(
     transport: Arc<HybridSessionTransport>,
     media: Arc<MediaGate>,
@@ -6239,31 +6569,75 @@ fn spawn_egress_task(
                     if let Some(track_id) = config_track {
                         // Block both old and new media until this configuration is reliably queued.
                         ready_tracks.remove(&track_id);
-                    }
-                    let mut result = transport.send_control(&msg).await;
-                    let mut attempts = 1;
-                    while result.is_err() && config_track.is_some() && attempts < 3 {
-                        attempts += 1;
-                        tokio::time::sleep(Duration::from_millis(5)).await;
-                        result = transport.send_control(&msg).await;
-                    }
-                    let sent = result.is_ok();
-                    if let Err(err) = result {
-                        warn!(?err, "egress failed to send reliable control message");
-                        last_send_error = Some(err.to_string());
-                    }
-                    if let Some(track_id) = config_track {
-                        if sent {
-                            ready_tracks.insert(track_id);
-                            // A configuration change or a period with failed configuration delivery
-                            // always restarts this track from an independently decodable keyframe.
-                            media.request_recovery(track_id);
-                        } else {
+                        match admit_track_configuration(&transport, &msg).await {
+                            Ok(()) => {
+                                ready_tracks.insert(track_id);
+                                // A configuration change or a period with failed configuration
+                                // delivery always restarts this track from a keyframe.
+                                media.request_recovery(track_id);
+                            }
+                            Err(error) => {
+                                warn!(
+                                    %error,
+                                    track_id,
+                                    "video track configuration was not admitted; isolating track and removing it at the client"
+                                );
+                                last_send_error = Some(error);
+                                // Explicitly terminate the affected track instead of leaving it
+                                // silently blocked forever: keep it out of `ready_tracks` so no
+                                // media escapes, and send `RemoveVideoTrack` over the critical
+                                // path. A later admitted `ConfigureVideoTrack` starts a new track
+                                // lifetime. If the removal itself cannot be queued, egress ends and
+                                // the host session tears down with that reason.
+                                let removal = ControlMessage::RemoveVideoTrack { track_id };
+                                if let Err(reason) =
+                                    admit_critical_control(&transport, &removal).await
+                                {
+                                    warn!(
+                                        %reason,
+                                        track_id,
+                                        "critical RemoveVideoTrack could not be queued; ending host session"
+                                    );
+                                    media.record_egress_termination(reason.clone());
+                                    return Some(reason);
+                                }
+                            }
+                        }
+                    } else if is_critical_control_message(&msg) {
+                        if let Err(reason) = admit_critical_control(&transport, &msg).await {
                             warn!(
-                                track_id,
-                                attempts,
-                                "video track remains blocked after reliable configuration retries"
+                                %reason,
+                                control = critical_control_label(&msg),
+                                "critical control message could not be queued; ending host session"
                             );
+                            media.record_egress_termination(reason.clone());
+                            return Some(reason);
+                        }
+                    } else {
+                        match transport.admit_control_for_recovery(&msg).await {
+                            Ok(admission) => {
+                                if let Err(error) = admission.first_send_result {
+                                    debug!(
+                                        %error,
+                                        "reliable control initial send failed; reliable queue owns retransmission"
+                                    );
+                                }
+                            }
+                            Err(error)
+                                if uses_unreliable_control_path(&msg)
+                                    && matches!(&error, prismadesk_net::NetError::Protocol(_)) =>
+                            {
+                                // Ping/Pong and pure pointer-move batches use the unreliable
+                                // early-exit path. Their send failures are not reliable-control
+                                // admission failures and never feed Flush `send_error`.
+                                if let Err(error) = transport.send_control(&msg).await {
+                                    debug!(%error, "unreliable control send failed");
+                                }
+                            }
+                            Err(error) => {
+                                warn!(%error, "reliable control was not admitted");
+                                last_send_error = Some(error.to_string());
+                            }
                         }
                     }
                 }
@@ -6853,6 +7227,14 @@ async fn run_peer_session(
                 info!(session_id, "all active video tracks failed; ending session");
                 break;
             }
+            if let Some(reason) = media.egress_termination_reason() {
+                warn!(
+                    %reason,
+                    session_id,
+                    "egress stopped after critical control admission failed; ending session"
+                );
+                break;
+            }
             let deferred_epoch = media.current();
             let deferred_actions = retry_deferred_idd_command_off_lock(
                 &engine,
@@ -7091,6 +7473,10 @@ async fn run_peer_session(
                 "all active video tracks exhausted their failure budget".into(),
             ))
         }
+        Ok(()) => match media.egress_termination_reason() {
+            Some(reason) => Err(HostError::ControlAdmission(reason)),
+            None => Ok(()),
+        },
         other => other,
     }
 }
@@ -12359,26 +12745,50 @@ mod tests {
 
     #[tokio::test]
     async fn egress_flush_reports_unacknowledged_control_and_send_error_after_bounded_timeout() {
-        let TestTransportPair { host, .. } =
-            test_transport_pair(0xE107, "flush-host", "flush-client");
+        let TestTransportPair {
+            host,
+            client: _client,
+            client_addr,
+        } = test_transport_pair(0xE107, "flush-host", "flush-client");
+        host.set_direct_peer(client_addr, prismadesk_proto::TransportTier::LanDirect);
+        // Fill the reliable control queue without pumping client ACKs, so the next reliable
+        // admission fails before queueing.
+        for track_id in 0..prismadesk_net::MAX_PENDING_RELIABLE_CONTROL_MESSAGES {
+            host.send_control(&ControlMessage::VideoFeedback(
+                VideoFeedback::RequestKeyframe {
+                    track_id: track_id as u16,
+                },
+            ))
+            .await
+            .expect("fill reliable control queue");
+        }
         let (control_tx, _retransmit_tx, _media_tx, egress_task) = spawn_test_egress_task(&host);
+        let non_critical = ControlMessage::PrivacyModeStatus {
+            active: false,
+            curtain_monitors: 0,
+            physical_input_blocked: false,
+            local_speakers_muted: false,
+        };
+        assert!(!is_critical_control_message(&non_critical));
+        assert!(!uses_unreliable_control_path(&non_critical));
         control_tx
-            .send(EgressItem::Control(ControlMessage::AuthResult {
-                accepted: false,
-                reason: "host capture/encode failed: timeout".into(),
-                host_gpu_name: String::new(),
-                topology: None,
-            }))
-            .expect("queue rejection");
+            .send(EgressItem::Control(non_critical))
+            .expect("queue non-critical reliable control");
         let started = Instant::now();
         let outcome = await_egress_flush(&control_tx, EGRESS_FLUSH_TIMEOUT + EGRESS_FLUSH_GRACE)
             .await
             .expect("egress flush must report an outcome after the bounded wait");
         assert!(!outcome.acknowledged);
-        assert_eq!(outcome.pending_control, 1);
+        assert_eq!(
+            outcome.pending_control,
+            prismadesk_net::MAX_PENDING_RELIABLE_CONTROL_MESSAGES
+        );
         assert!(
-            outcome.send_error.is_some(),
-            "send_control error must be propagated upward: {outcome:?}"
+            outcome
+                .send_error
+                .as_deref()
+                .is_some_and(|error| error.contains("reliable control queue full")),
+            "outer reliable admission error must be propagated upward: {outcome:?}"
         );
         assert!(
             started.elapsed() >= EGRESS_FLUSH_TIMEOUT - Duration::from_millis(100),
@@ -12392,6 +12802,419 @@ mod tests {
         );
         egress_task.abort();
         let _ = egress_task.await;
+    }
+
+    fn non_critical_reliable_control() -> ControlMessage {
+        ControlMessage::PrivacyModeStatus {
+            active: false,
+            curtain_monitors: 0,
+            physical_input_blocked: false,
+            local_speakers_muted: false,
+        }
+    }
+
+    fn track_7_config() -> VideoTrackConfig {
+        VideoTrackConfig {
+            track_id: 7,
+            target_id: 0,
+            codec: VideoCodec::H264,
+            chroma: ChromaFormat::Yuv420,
+            bit_depth: ColorBitDepth::Bit8Sdr,
+            quality_mode: EncodeQualityMode::AdaptiveWan,
+            width: 640,
+            height: 360,
+            target_fps: 60,
+            max_bitrate_kbps: 1_000,
+            intra_refresh: false,
+        }
+    }
+
+    fn track_7_shards() -> Vec<EncodedVideoShard> {
+        packetize_media_tick(&RawMediaTick {
+            frames: vec![TrackFrame {
+                track_id: 7,
+                frame: EncodedFrameOutput {
+                    substream_id: 0,
+                    frame_id: 1,
+                    is_keyframe: true,
+                    is_intra_refresh: false,
+                    host_encode_us: 1,
+                    format_tag: 0,
+                    capture_pts_us: 1,
+                    bitstream: vec![1; 32].into(),
+                },
+            }],
+            ..RawMediaTick::default()
+        })
+        .expect("packetize track 7")
+    }
+
+    async fn fill_reliable_control_queue(host: &HybridSessionTransport) {
+        for track_id in 0..prismadesk_net::MAX_PENDING_RELIABLE_CONTROL_MESSAGES {
+            host.send_control(&ControlMessage::VideoFeedback(
+                VideoFeedback::RequestKeyframe {
+                    track_id: track_id as u16,
+                },
+            ))
+            .await
+            .expect("fill reliable control queue");
+        }
+    }
+
+    #[tokio::test]
+    async fn egress_reliable_non_critical_initial_send_failure_is_not_reported_to_flush() {
+        let TestTransportPair { host, .. } =
+            test_transport_pair(0xE108, "flush-host", "flush-client");
+        assert!(host.active_path().is_none());
+        let (control_tx, _retransmit_tx, _media_tx, egress_task) = spawn_test_egress_task(&host);
+        let message = non_critical_reliable_control();
+        assert!(!is_critical_control_message(&message));
+        assert!(!uses_unreliable_control_path(&message));
+        control_tx
+            .send(EgressItem::Control(message))
+            .expect("queue non-critical reliable control");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while host.pending_reliable_control_count() == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "the reliable queue must own the message even when its initial send fails"
+            );
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert_eq!(host.pending_reliable_control_count(), 1);
+        let outcome = await_egress_flush(&control_tx, EGRESS_FLUSH_TIMEOUT + EGRESS_FLUSH_GRACE)
+            .await
+            .expect("flush outcome");
+        assert!(!outcome.acknowledged);
+        assert_eq!(outcome.pending_control, 1);
+        assert!(
+            outcome.send_error.is_none(),
+            "a queue-owned initial send failure must not be reported to Flush: {:?}",
+            outcome.send_error
+        );
+        assert!(
+            !egress_task.is_finished(),
+            "a queue-owned non-critical control must not end egress"
+        );
+        egress_task.abort();
+        let _ = egress_task.await;
+    }
+
+    #[tokio::test]
+    async fn egress_unreliable_pong_fallback_does_not_feed_flush_send_error() {
+        let TestTransportPair { host, .. } =
+            test_transport_pair(0xE109, "flush-host", "flush-client");
+        assert!(host.active_path().is_none());
+        let (control_tx, _retransmit_tx, _media_tx, egress_task) = spawn_test_egress_task(&host);
+        let pong = ControlMessage::Pong {
+            client_send_us: 1,
+            host_recv_us: 2,
+        };
+        assert!(uses_unreliable_control_path(&pong));
+        assert!(!is_critical_control_message(&pong));
+        control_tx
+            .send(EgressItem::Control(pong))
+            .expect("queue unreliable Pong");
+        let outcome = await_egress_flush(&control_tx, Duration::from_secs(2))
+            .await
+            .expect("flush outcome");
+        assert!(outcome.acknowledged);
+        assert_eq!(outcome.pending_control, 0);
+        assert!(
+            outcome.send_error.is_none(),
+            "an unreliable Pong send failure must not feed Flush send_error: {:?}",
+            outcome.send_error
+        );
+        assert!(!egress_task.is_finished());
+        egress_task.abort();
+        let _ = egress_task.await;
+    }
+
+    #[tokio::test]
+    async fn egress_critical_control_retries_in_order_until_queue_drains() {
+        let TestTransportPair {
+            host,
+            client,
+            client_addr,
+        } = test_transport_pair(0xE10B, "flush-host", "flush-client");
+        host.set_direct_peer(client_addr, prismadesk_proto::TransportTier::LanDirect);
+        fill_reliable_control_queue(&host).await;
+        let media = Arc::new(MediaGate::default());
+        let (control_tx, control_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_retransmit_tx, retransmit_rx) = tokio::sync::mpsc::channel(1);
+        let media_queue = LatestMediaQueue::new(Arc::clone(&media));
+        let egress = spawn_egress_task(
+            Arc::clone(&host),
+            Arc::clone(&media),
+            control_rx,
+            retransmit_rx,
+            Arc::clone(&media_queue),
+        );
+        let (seen_tx, seen_rx) = tokio::sync::oneshot::channel();
+        let client_task = tokio::spawn(async move {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+            loop {
+                if tokio::time::Instant::now() >= deadline {
+                    break;
+                }
+                match tokio::time::timeout(Duration::from_millis(100), client.recv_event()).await {
+                    Ok(Ok(InboundMediaEvent::Control(ControlMessage::RemoveVideoTrack {
+                        track_id: 7,
+                    }))) => {
+                        let _ = seen_tx.send(());
+                        break;
+                    }
+                    Ok(Ok(_)) => {}
+                    Ok(Err(_)) => tokio::time::sleep(Duration::from_millis(1)).await,
+                    Err(_) => {}
+                }
+            }
+        });
+        let host_pump = {
+            let host = Arc::clone(&host);
+            tokio::spawn(async move {
+                loop {
+                    let _ = host.recv_event().await;
+                }
+            })
+        };
+        control_tx
+            .send(EgressItem::Control(ControlMessage::RemoveVideoTrack {
+                track_id: 7,
+            }))
+            .expect("queue critical RemoveVideoTrack");
+        tokio::time::timeout(Duration::from_secs(4), seen_rx)
+            .await
+            .expect("critical control must be admitted after retrying until the queue drains")
+            .expect("client must receive the retried critical message");
+        assert!(
+            media.egress_termination_reason().is_none(),
+            "retry success must not terminate the host session"
+        );
+        assert!(!egress.is_finished());
+        host_pump.abort();
+        let _ = host_pump.await;
+        client_task.abort();
+        let _ = client_task.await;
+        egress.abort();
+        let _ = egress.await;
+    }
+
+    #[tokio::test]
+    async fn egress_critical_control_exhaustion_returns_reason_and_records_termination() {
+        let TestTransportPair {
+            host,
+            client: _client,
+            client_addr,
+        } = test_transport_pair(0xE10C, "flush-host", "flush-client");
+        host.set_direct_peer(client_addr, prismadesk_proto::TransportTier::LanDirect);
+        fill_reliable_control_queue(&host).await;
+        let media = Arc::new(MediaGate::default());
+        let (control_tx, control_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_retransmit_tx, retransmit_rx) = tokio::sync::mpsc::channel(1);
+        let media_queue = LatestMediaQueue::new(Arc::clone(&media));
+        let egress = spawn_egress_task(
+            Arc::clone(&host),
+            Arc::clone(&media),
+            control_rx,
+            retransmit_rx,
+            Arc::clone(&media_queue),
+        );
+        control_tx
+            .send(EgressItem::Control(ControlMessage::RemoveVideoTrack {
+                track_id: 7,
+            }))
+            .expect("queue critical RemoveVideoTrack");
+        let reason = tokio::time::timeout(Duration::from_secs(4), egress)
+            .await
+            .expect("critical admission must be bounded")
+            .expect("egress join")
+            .expect("exhausted critical admission must return an explicit reason");
+        assert!(
+            reason.contains("RemoveVideoTrack")
+                && reason.contains("10 attempts")
+                && reason.contains("reliable control queue full"),
+            "unexpected critical admission reason: {reason:?}"
+        );
+        assert_eq!(
+            media.egress_termination_reason().as_deref(),
+            Some(reason.as_str()),
+            "the shared termination reason must let the control loop end the host session"
+        );
+    }
+
+    #[tokio::test]
+    async fn egress_track_config_admission_failure_isolates_track_and_removes_it() {
+        let TestTransportPair {
+            host,
+            client,
+            client_addr,
+        } = test_transport_pair(0xE10E, "flush-host", "flush-client");
+        host.set_direct_peer(client_addr, prismadesk_proto::TransportTier::LanDirect);
+        fill_reliable_control_queue(&host).await;
+        let media = Arc::new(MediaGate::default());
+        let (control_tx, control_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_retransmit_tx, retransmit_rx) = tokio::sync::mpsc::channel(1);
+        let media_queue = LatestMediaQueue::new(Arc::clone(&media));
+        let egress = spawn_egress_task(
+            Arc::clone(&host),
+            Arc::clone(&media),
+            control_rx,
+            retransmit_rx,
+            Arc::clone(&media_queue),
+        );
+        control_tx
+            .send(EgressItem::Control(ControlMessage::ConfigureVideoTrack(
+                track_7_config(),
+            )))
+            .expect("queue track configuration");
+        media_queue.push(EgressItem::Shards(0, track_7_shards(), Instant::now()));
+        // Let all three track-config admission attempts fail while the queue stays full and the
+        // critical removal enters its in-place retry sleep before ACKs are pumped.
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let (remove_tx, remove_rx) = tokio::sync::oneshot::channel();
+        let client_task = tokio::spawn(async move {
+            let mut saw_video = false;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+            loop {
+                if tokio::time::Instant::now() >= deadline {
+                    break;
+                }
+                match tokio::time::timeout(Duration::from_millis(100), client.recv_event()).await {
+                    Ok(Ok(InboundMediaEvent::Control(ControlMessage::RemoveVideoTrack {
+                        track_id: 7,
+                    }))) => {
+                        let _ = remove_tx.send(saw_video);
+                        break;
+                    }
+                    Ok(Ok(InboundMediaEvent::VideoShard { shard_header, .. }))
+                        if shard_header.track_id == 7 =>
+                    {
+                        saw_video = true;
+                    }
+                    Ok(Ok(_)) => {}
+                    Ok(Err(_)) => tokio::time::sleep(Duration::from_millis(1)).await,
+                    Err(_) => {}
+                }
+            }
+        });
+        let host_pump = {
+            let host = Arc::clone(&host);
+            tokio::spawn(async move {
+                loop {
+                    let _ = host.recv_event().await;
+                }
+            })
+        };
+        let saw_video = tokio::time::timeout(Duration::from_secs(4), remove_rx)
+            .await
+            .expect("rejected track config must send RemoveVideoTrack over the critical path")
+            .expect("client must receive RemoveVideoTrack");
+        assert!(
+            !saw_video,
+            "video from a track whose configuration was never admitted must not escape"
+        );
+        assert!(media.egress_termination_reason().is_none());
+        assert!(!egress.is_finished());
+        host_pump.abort();
+        let _ = host_pump.await;
+        client_task.abort();
+        let _ = client_task.await;
+        egress.abort();
+        let _ = egress.await;
+    }
+
+    #[tokio::test]
+    async fn egress_track_config_initial_send_failure_after_admission_still_ready() {
+        let TestTransportPair {
+            host,
+            client,
+            client_addr,
+        } = test_transport_pair(0xE10F, "flush-host", "flush-client");
+        assert!(host.active_path().is_none());
+        let media = Arc::new(MediaGate::default());
+        let (control_tx, control_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_retransmit_tx, retransmit_rx) = tokio::sync::mpsc::channel(1);
+        let media_queue = LatestMediaQueue::new(Arc::clone(&media));
+        let egress = spawn_egress_task(
+            Arc::clone(&host),
+            Arc::clone(&media),
+            control_rx,
+            retransmit_rx,
+            Arc::clone(&media_queue),
+        );
+        control_tx
+            .send(EgressItem::Control(ControlMessage::ConfigureVideoTrack(
+                track_7_config(),
+            )))
+            .expect("queue track configuration");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while host.pending_reliable_control_count() == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "reliable queue must own the track configuration after admission"
+            );
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert_eq!(
+            host.pending_reliable_control_count(),
+            1,
+            "initial send failure must not duplicate or drop the admitted configuration"
+        );
+        // The initial send failed only because no path was active; the admitted configuration
+        // still marks the track ready and retransmission delivers it once a path exists.
+        host.set_direct_peer(client_addr, prismadesk_proto::TransportTier::LanDirect);
+        media_queue.push(EgressItem::Shards(0, track_7_shards(), Instant::now()));
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let client_task = tokio::spawn(async move {
+            let mut saw_config = false;
+            let mut saw_video = false;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+            while !(saw_config && saw_video) && tokio::time::Instant::now() < deadline {
+                match tokio::time::timeout(Duration::from_millis(100), client.recv_event()).await {
+                    Ok(Ok(InboundMediaEvent::Control(ControlMessage::ConfigureVideoTrack(
+                        config,
+                    )))) if config.track_id == 7 => saw_config = true,
+                    Ok(Ok(InboundMediaEvent::VideoShard { shard_header, .. }))
+                        if shard_header.track_id == 7 =>
+                    {
+                        saw_video = true;
+                    }
+                    Ok(Ok(_)) => {}
+                    Ok(Err(_)) => tokio::time::sleep(Duration::from_millis(1)).await,
+                    Err(_) => {}
+                }
+            }
+            let _ = done_tx.send((saw_config, saw_video));
+        });
+        let host_pump = {
+            let host = Arc::clone(&host);
+            tokio::spawn(async move {
+                loop {
+                    let _ = host.recv_event().await;
+                }
+            })
+        };
+        let (saw_config, saw_video) = tokio::time::timeout(Duration::from_secs(4), done_rx)
+            .await
+            .expect("track config delivery must complete")
+            .expect("client task result");
+        assert!(
+            saw_config,
+            "reliable retransmission must deliver the admitted configuration once a path exists"
+        );
+        assert!(
+            saw_video,
+            "a configuration whose initial send failed after admission must still mark the track ready"
+        );
+        assert!(media.egress_termination_reason().is_none());
+        assert!(!egress.is_finished());
+        host_pump.abort();
+        let _ = host_pump.await;
+        client_task.abort();
+        let _ = client_task.await;
+        egress.abort();
+        let _ = egress.await;
     }
 
     #[test]
@@ -14302,6 +15125,85 @@ mod tests {
     }
 
     #[test]
+    fn e10_explicit_hevc_420_requires_host_capability_bit() {
+        let client = client_caps_v2(true, false, true, false, true, true, false);
+
+        // Host GPU without the driver-confirmed HEVC 4:2:0 bit rejects Dual-NV12.
+        let mut gpu = GpuCapabilityProfile::rtx_5070_ti();
+        gpu.supports_hevc_420 = false;
+        let (engine, track_id, encode_attempts) = single_track_engine_with_caps(gpu, client.clone());
+        let dual = explicit_config_for(
+            &engine,
+            track_id,
+            VideoCodec::Hevc,
+            ChromaFormat::Yuv444DualNv12,
+            ColorBitDepth::Bit8Sdr,
+            EncodeQualityMode::AdaptiveWan,
+        );
+        assert_explicit_config_rejected(
+            engine,
+            track_id,
+            &encode_attempts,
+            dual,
+            &["HEVC Dual-NV12", "host GPU does not support HEVC 4:2:0 encoding"],
+        );
+
+        // Host GPU without the bit rejects single-stream HEVC 4:2:0 as well.
+        let mut gpu = GpuCapabilityProfile::rtx_5070_ti();
+        gpu.supports_hevc_420 = false;
+        let (engine, track_id, encode_attempts) =
+            single_track_engine_with_caps(gpu, client.clone());
+        let single_stream = explicit_config_for(
+            &engine,
+            track_id,
+            VideoCodec::Hevc,
+            ChromaFormat::Yuv420,
+            ColorBitDepth::Bit8Sdr,
+            EncodeQualityMode::AdaptiveWan,
+        );
+        assert_explicit_config_rejected(
+            engine,
+            track_id,
+            &encode_attempts,
+            single_stream,
+            &["HEVC 4:2:0", "host GPU does not support HEVC 4:2:0 encoding"],
+        );
+
+        // With the host bit present, the same explicit HEVC 4:2:0 configuration still succeeds.
+        let gpu = GpuCapabilityProfile::rtx_5070_ti();
+        assert!(gpu.supports_hevc_420);
+        let (mut engine, track_id, _encode_attempts) =
+            single_track_engine_with_caps(gpu, client);
+        let accepted = explicit_config_for(
+            &engine,
+            track_id,
+            VideoCodec::Hevc,
+            ChromaFormat::Yuv420,
+            ColorBitDepth::Bit8Sdr,
+            EncodeQualityMode::AdaptiveWan,
+        );
+        let actions = engine
+            .handle_control_message(ControlMessage::ConfigureVideoTrack(accepted))
+            .expect("explicit HEVC 4:2:0 with host capability must reconfigure");
+        assert!(
+            !actions.iter().any(|action| matches!(
+                action,
+                SessionOutboundAction::Control(ControlMessage::RemoveVideoTrack { .. })
+            )),
+            "supported host bit must not isolate the track: {actions:?}"
+        );
+        assert!(!engine.tracks[&track_id].health.terminal);
+        assert!(!engine.tracks[&track_id].health.quarantined);
+        let configured = engine
+            .track_encoder(track_id)
+            .expect("track")
+            .config()
+            .clone();
+        assert_eq!(configured.codec, VideoCodec::Hevc);
+        assert_eq!(configured.chroma, ChromaFormat::Yuv420);
+    }
+
+    #[test]
     fn e10_explicit_h264_dual_nv12_is_rejected_without_h264_420_decode_capability() {
         let caps = client_caps_v2(false, false, true, false, false, true, false);
         let (engine, track_id, encode_attempts) =
@@ -15382,16 +16284,16 @@ mod tests {
         assert!(actions.is_empty());
         {
             let mut guard = engine.lock();
-            assert_eq!(guard.deferred_idd_commands.len(), 1);
+            assert_eq!(guard.deferred_control.len(), 1);
             assert!(
                 guard
                     .retry_deferred_idd_command()
                     .expect("busy retry returns Ok")
                     .is_empty(),
-                "retrying while capture is still busy must defer again"
+                "retrying while capture is still busy must re-defer"
             );
             assert_eq!(
-                guard.deferred_idd_commands.len(),
+                guard.deferred_control.len(),
                 1,
                 "a deferred command must keep its FIFO position"
             );
@@ -15422,7 +16324,7 @@ mod tests {
             let actions = guard
                 .retry_deferred_idd_command()
                 .expect("deferred IDD command executes once capture is free");
-            assert!(guard.deferred_idd_commands.is_empty());
+            assert!(guard.deferred_control.is_empty());
             assert!(guard.virtual_display.find_display(100).is_some());
             assert!(guard.owned_virtual_display_ids.contains(&100));
             assert!(actions.iter().any(|action| matches!(
@@ -16147,7 +17049,11 @@ mod tests {
             .expect("defer later resize behind the held create");
         assert!(defer_b.is_empty());
         {
-            let deferred: Vec<_> = engine.deferred_idd_commands.iter().collect();
+            let deferred: Vec<_> = engine
+                .deferred_control
+                .iter()
+                .map(|deferred| deferred.message.clone())
+                .collect();
             assert_eq!(deferred.len(), 2);
             assert!(matches!(
                 deferred[0],
@@ -16183,7 +17089,11 @@ mod tests {
             })
         )));
         {
-            let deferred: Vec<_> = engine.deferred_idd_commands.iter().collect();
+            let deferred: Vec<_> = engine
+                .deferred_control
+                .iter()
+                .map(|deferred| deferred.message.clone())
+                .collect();
             assert_eq!(deferred.len(), 2);
             assert!(matches!(
                 deferred[0],
@@ -16253,7 +17163,7 @@ mod tests {
             actions.len() - 1,
             "new order-sensitive traffic must not overtake deferred commands"
         );
-        assert!(engine.deferred_idd_commands.is_empty());
+        assert!(engine.deferred_control.is_empty());
         assert!(engine.owned_virtual_display_ids.contains(&100));
         let display = engine
             .virtual_display
@@ -16336,7 +17246,12 @@ mod tests {
         .expect("defer resize behind create");
         assert!(actions_b.is_empty());
         {
-            let deferred: Vec<_> = engine.lock().deferred_idd_commands.iter().cloned().collect();
+            let deferred: Vec<_> = engine
+                .lock()
+                .deferred_control
+                .iter()
+                .map(|deferred| deferred.message.clone())
+                .collect();
             assert_eq!(deferred.len(), 2);
             assert!(matches!(
                 deferred[0],
@@ -16375,15 +17290,15 @@ mod tests {
         )));
         {
             let guard = engine.lock();
-            assert_eq!(guard.deferred_idd_commands.len(), 2);
+            assert_eq!(guard.deferred_control.len(), 2);
             assert!(matches!(
-                guard.deferred_idd_commands.front(),
+                guard.deferred_control.front().map(|deferred| &deferred.message),
                 Some(ControlMessage::VirtualDisplay(
                     VirtualDisplayCommand::CreateMonitor { .. }
                 ))
             ));
             assert!(matches!(
-                guard.deferred_idd_commands.back(),
+                guard.deferred_control.back().map(|deferred| &deferred.message),
                 Some(ControlMessage::VirtualDisplay(
                     VirtualDisplayCommand::ResizeMonitor {
                         display_id: 100,
@@ -16478,7 +17393,7 @@ mod tests {
         );
         {
             let guard = engine.lock();
-            assert!(guard.deferred_idd_commands.is_empty());
+            assert!(guard.deferred_control.is_empty());
             assert!(guard.owned_virtual_display_ids.contains(&100));
             let display = guard
                 .virtual_display
@@ -16706,6 +17621,7 @@ mod tests {
             &BTreeSet::from([5, 100, 101]),
             &IddRemovalEvidence {
                 controller_virtual_ids_after: BTreeSet::from([5]),
+                controller_owned_ids_after: BTreeSet::from([100]),
                 complete_observed_display_ids: Some(BTreeSet::from([0, 5])),
             },
             &[],
@@ -16725,6 +17641,7 @@ mod tests {
                 &BTreeSet::from([5, 100]),
                 &IddRemovalEvidence {
                     controller_virtual_ids_after: BTreeSet::from([5]),
+                    controller_owned_ids_after: BTreeSet::from([100]),
                     complete_observed_display_ids: complete,
                 },
                 &[],
@@ -16746,6 +17663,7 @@ mod tests {
             &BTreeSet::from([100]),
             &IddRemovalEvidence {
                 controller_virtual_ids_after: BTreeSet::new(),
+                controller_owned_ids_after: BTreeSet::new(),
                 complete_observed_display_ids: None,
             },
             &[],
@@ -16762,6 +17680,7 @@ mod tests {
             &BTreeSet::from([5]),
             &IddRemovalEvidence {
                 controller_virtual_ids_after: BTreeSet::new(),
+                controller_owned_ids_after: BTreeSet::new(),
                 complete_observed_display_ids: None,
             },
             &[],
@@ -16782,6 +17701,7 @@ mod tests {
             &BTreeSet::from([0]),
             &IddRemovalEvidence {
                 controller_virtual_ids_after: BTreeSet::new(),
+                controller_owned_ids_after: BTreeSet::from([100]),
                 complete_observed_display_ids: Some(BTreeSet::from([0])),
             },
             &[100],
@@ -16799,6 +17719,7 @@ mod tests {
             &BTreeSet::new(),
             &IddRemovalEvidence {
                 controller_virtual_ids_after: BTreeSet::from([100]),
+                controller_owned_ids_after: BTreeSet::from([100]),
                 complete_observed_display_ids: None,
             },
             &[100],
@@ -18785,19 +19706,25 @@ mod tests {
         );
         {
             let guard = engine.lock();
-            let deferred: Vec<_> = guard.deferred_idd_commands.iter().cloned().collect();
-            assert_eq!(deferred.len(), 1);
+            let deferred: Vec<_> = guard
+                .deferred_control
+                .iter()
+                .map(|deferred| deferred.message.clone())
+                .collect();
+            assert_eq!(deferred.len(), 2);
             assert!(matches!(
                 deferred[0],
                 ControlMessage::VirtualDisplay(VirtualDisplayCommand::CreateMonitor { .. })
             ));
-            let ordered: Vec<_> = guard
-                .deferred_ordered_control
-                .iter()
-                .map(|deferred| deferred.message.clone())
-                .collect();
-            assert_eq!(ordered.len(), 1);
-            assert!(matches!(ordered[0], ControlMessage::Authenticate { .. }));
+            assert!(matches!(deferred[1], ControlMessage::Authenticate { .. }));
+            assert_eq!(
+                guard
+                    .deferred_control
+                    .back()
+                    .expect("queued Authenticate")
+                    .auth_peer_source,
+                peer
+            );
             assert!(
                 guard.virtual_display.find_display(100).is_none(),
                 "the deferred create must not have executed yet"
@@ -18868,8 +19795,7 @@ mod tests {
         )));
         {
             let guard = engine.lock();
-            assert!(guard.deferred_idd_commands.is_empty());
-            assert!(guard.deferred_ordered_control.is_empty());
+            assert!(guard.deferred_control.is_empty());
             assert!(guard.virtual_display.find_display(100).is_some());
         }
         assert_eq!(
@@ -19093,6 +20019,484 @@ mod tests {
             assert!(guard.virtual_display.find_display(100).is_some());
         }
         lifecycle.abort();
+    }
+
+    struct HiddenOwnedIddFixture {
+        engine: Arc<Mutex<HostSessionEngine>>,
+        refresh_state: Arc<Mutex<ControlledRefreshState>>,
+        lifecycle: AudioLifecycle,
+        capture_handle: Arc<Mutex<Box<dyn FrameCaptureBackend>>>,
+        command_log: Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+    }
+
+    async fn hidden_owned_idd_fixture(session_id: u64) -> HiddenOwnedIddFixture {
+        let initial = DisplayTopology {
+            displays: vec![hotplug_descriptor(0, 0, 0, 640, 480)],
+            privacy_blank_screen: false,
+        };
+        let (mut engine, refresh_state, _entered_rx, _release_tx) =
+            controlled_refresh_engine(initial);
+        authenticate_passwordless_engine(&mut engine, session_id, vec![0]);
+        engine
+            .handle_control_message(deferred_create_message(1280, 720))
+            .expect("synthetic owned monitor");
+        assert!(engine.owned_virtual_display_ids.contains(&100));
+        let command_log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        engine
+            .virtual_display
+            .install_command_log(Arc::clone(&command_log));
+        let mut virtual_100 = hotplug_virtual_descriptor(100, 640, 0, 1280, 720);
+        virtual_100.refresh_hz = 60;
+        virtual_100.dpi_scale_percent = 100;
+        {
+            let mut state = refresh_state.lock();
+            state.topology = DisplayTopology {
+                displays: vec![
+                    hotplug_descriptor(0, 0, 0, 640, 480),
+                    virtual_100,
+                ],
+                privacy_blank_screen: false,
+            };
+            state.complete = true;
+            state.reconfigure_fail_ids = BTreeSet::from([100]);
+        }
+        engine.d3d11_device = Some(std::ptr::null_mut());
+        let capture_handle = engine.capture_handle();
+        let media = Arc::clone(&engine.media);
+        let lifecycle = AudioLifecycle::spawn(Arc::clone(&media));
+        engine.set_audio_lifecycle(lifecycle.clone());
+        let engine = Arc::new(Mutex::new(engine));
+        let actions = process_inbound_control_off_lock(
+            &engine,
+            &capture_handle,
+            &lifecycle,
+            AuthPeerSource::SharedOrUnknown,
+            ControlMessage::VirtualDisplay(VirtualDisplayCommand::ReconcileClientDisplays {
+                request_id: 820,
+                displays: vec![
+                    prismadesk_proto::ClientMonitorSpec {
+                        display_index: 0,
+                        desktop_x: 0,
+                        desktop_y: 0,
+                        width: 640,
+                        height: 480,
+                        refresh_hz: 120,
+                        dpi_scale_percent: 150,
+                        is_primary: true,
+                    },
+                    prismadesk_proto::ClientMonitorSpec {
+                        display_index: 1,
+                        desktop_x: 640,
+                        desktop_y: 0,
+                        width: 1280,
+                        height: 720,
+                        refresh_hz: 60,
+                        dpi_scale_percent: 100,
+                        is_primary: false,
+                    },
+                ],
+                restore_on_disconnect: true,
+            }),
+        )
+        .await
+        .expect("reconcile hiding owned output");
+        assert!(actions.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::Control(ControlMessage::DisplayTopologyChanged(topology))
+                if topology
+                    .displays
+                    .iter()
+                    .all(|display| display.display_id != 100)
+        )));
+        {
+            let guard = engine.lock();
+            assert!(guard.owned_virtual_display_ids.contains(&100));
+            assert!(!guard.excluded_display_ids.contains(&100));
+            assert!(guard.virtual_display.owns_display(100));
+            assert!(
+                guard.virtual_display.find_display(100).is_none(),
+                "owned 100 must be hidden from the advertised topology"
+            );
+        }
+        HiddenOwnedIddFixture {
+            engine,
+            refresh_state,
+            lifecycle,
+            capture_handle,
+            command_log,
+        }
+    }
+
+    fn command_op_ids(entries: &[serde_json::Value], op: &str) -> Vec<u64> {
+        entries
+            .iter()
+            .filter(|entry| entry.get("op").and_then(|value| value.as_str()) == Some(op))
+            .filter_map(|entry| entry.get("display_id").and_then(|value| value.as_u64()))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn e06_hidden_owned_idd_resize_uses_resize_owned_without_terminating_session() {
+        let fixture = hidden_owned_idd_fixture(0xE08B).await;
+        let actions = process_inbound_control_off_lock(
+            &fixture.engine,
+            &fixture.capture_handle,
+            &fixture.lifecycle,
+            AuthPeerSource::SharedOrUnknown,
+            ControlMessage::VirtualDisplay(VirtualDisplayCommand::ResizeMonitor {
+                display_id: 100,
+                width: 800,
+                height: 600,
+                refresh_hz: 60,
+                dpi_scale_percent: 100,
+            }),
+        )
+        .await
+        .expect("hidden owned resize must not terminate the session");
+        assert!(!actions.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::CloseSession
+                | SessionOutboundAction::Control(ControlMessage::AuthResult {
+                    accepted: false,
+                    ..
+                })
+        )));
+        {
+            let guard = fixture.engine.lock();
+            assert!(guard.virtual_display.owns_display(100));
+            assert!(
+                !guard.excluded_display_ids.contains(&100),
+                "resize must not fabricate removal evidence"
+            );
+            assert!(guard.virtual_display.find_display(100).is_none());
+        }
+        let entries = fixture.command_log.lock().expect("command log lock").clone();
+        assert_eq!(command_op_ids(&entries, "resize_owned"), vec![100]);
+        assert!(
+            command_op_ids(&entries, "resize").is_empty(),
+            "hidden owned resize must not use the non-owned resize op"
+        );
+        let resize = entries
+            .iter()
+            .find(|entry| {
+                entry.get("op").and_then(|value| value.as_str()) == Some("resize_owned")
+            })
+            .expect("resize_owned payload");
+        assert_eq!(resize.get("width").and_then(|value| value.as_u64()), Some(800));
+        assert_eq!(resize.get("height").and_then(|value| value.as_u64()), Some(600));
+        assert!(resize.get("owner_token").and_then(|value| value.as_str()).is_some());
+        fixture.lifecycle.abort();
+    }
+
+    #[tokio::test]
+    async fn e06_hidden_owned_idd_remove_uses_remove_owned_tombstones_and_stays_hidden() {
+        let fixture = hidden_owned_idd_fixture(0xE08C).await;
+        let actions = process_inbound_control_off_lock(
+            &fixture.engine,
+            &fixture.capture_handle,
+            &fixture.lifecycle,
+            AuthPeerSource::SharedOrUnknown,
+            ControlMessage::VirtualDisplay(VirtualDisplayCommand::RemoveMonitor {
+                display_id: 100,
+            }),
+        )
+        .await
+        .expect("hidden owned remove");
+        assert!(actions.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::Control(ControlMessage::DisplayTopologyChanged(topology))
+                if topology
+                    .displays
+                    .iter()
+                    .all(|display| display.display_id != 100)
+        )));
+        let entries = fixture.command_log.lock().expect("command log lock").clone();
+        assert_eq!(command_op_ids(&entries, "remove_owned"), vec![100]);
+        {
+            let guard = fixture.engine.lock();
+            assert!(
+                !guard.virtual_display.owns_display(100),
+                "confirmed remove must release controller ownership"
+            );
+            assert!(guard.virtual_display.session_owned_display_ids().is_empty());
+            assert!(
+                guard.excluded_display_ids.contains(&100),
+                "confirmed remove of a hidden owned output must establish a tombstone"
+            );
+            assert!(guard.virtual_display.find_display(100).is_none());
+        }
+
+        // A later successful refresh after the OS output disappears must not re-advertise the
+        // tombstoned ID even when capture binding would succeed again.
+        {
+            let mut state = fixture.refresh_state.lock();
+            state.topology = DisplayTopology {
+                displays: vec![hotplug_descriptor(0, 0, 0, 640, 480)],
+                privacy_blank_screen: false,
+            };
+            state.complete = true;
+            state.reconfigure_fail_ids.clear();
+        }
+        let follow_up = process_inbound_control_off_lock(
+            &fixture.engine,
+            &fixture.capture_handle,
+            &fixture.lifecycle,
+            AuthPeerSource::SharedOrUnknown,
+            ControlMessage::VirtualDisplay(VirtualDisplayCommand::MatchClientDisplays {
+                specs: vec![prismadesk_proto::ClientDisplaySpec {
+                    display_index: 0,
+                    width: 640,
+                    height: 480,
+                    refresh_hz: 120,
+                    dpi_scale_percent: 150,
+                }],
+                restore_on_disconnect: true,
+            }),
+        )
+        .await
+        .expect("follow-up refresh after hidden remove");
+        assert!(follow_up.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::Control(ControlMessage::DisplayTopologyChanged(topology))
+                if topology
+                    .displays
+                    .iter()
+                    .all(|display| display.display_id != 100)
+        )));
+        assert!(!follow_up.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::CloseSession
+        )));
+        assert!(fixture
+            .engine
+            .lock()
+            .excluded_display_ids
+            .contains(&100));
+        fixture.lifecycle.abort();
+    }
+
+    #[tokio::test]
+    async fn e06_hidden_owned_idd_tombstones_only_on_complete_os_absence() {
+        let fixture = hidden_owned_idd_fixture(0xE08D).await;
+        // OS no longer enumerates 100, but the snapshot is incomplete: no tombstone yet.
+        {
+            let mut state = fixture.refresh_state.lock();
+            state.topology = DisplayTopology {
+                displays: vec![hotplug_descriptor(0, 0, 0, 640, 480)],
+                privacy_blank_screen: false,
+            };
+            state.complete = false;
+            state.reconfigure_fail_ids.clear();
+        }
+        let incomplete = process_inbound_control_off_lock(
+            &fixture.engine,
+            &fixture.capture_handle,
+            &fixture.lifecycle,
+            AuthPeerSource::SharedOrUnknown,
+            ControlMessage::VirtualDisplay(VirtualDisplayCommand::MatchClientDisplays {
+                specs: vec![prismadesk_proto::ClientDisplaySpec {
+                    display_index: 0,
+                    width: 640,
+                    height: 480,
+                    refresh_hz: 120,
+                    dpi_scale_percent: 150,
+                }],
+                restore_on_disconnect: true,
+            }),
+        )
+        .await
+        .expect("incomplete OS absence refresh");
+        assert!(incomplete.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::Control(ControlMessage::DisplayTopologyChanged(topology))
+                if topology
+                    .displays
+                    .iter()
+                    .all(|display| display.display_id != 100)
+        )));
+        {
+            let guard = fixture.engine.lock();
+            assert!(
+                !guard.excluded_display_ids.contains(&100),
+                "incomplete OS absence must not tombstone a hidden owned output"
+            );
+            assert!(guard.owned_virtual_display_ids.contains(&100));
+        }
+
+        // The same absence in a complete OS snapshot is positive evidence for the tombstone.
+        fixture.refresh_state.lock().complete = true;
+        let complete = process_inbound_control_off_lock(
+            &fixture.engine,
+            &fixture.capture_handle,
+            &fixture.lifecycle,
+            AuthPeerSource::SharedOrUnknown,
+            ControlMessage::VirtualDisplay(VirtualDisplayCommand::MatchClientDisplays {
+                specs: vec![prismadesk_proto::ClientDisplaySpec {
+                    display_index: 0,
+                    width: 640,
+                    height: 480,
+                    refresh_hz: 120,
+                    dpi_scale_percent: 150,
+                }],
+                restore_on_disconnect: true,
+            }),
+        )
+        .await
+        .expect("complete OS absence refresh");
+        assert!(complete.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::Control(ControlMessage::DisplayTopologyChanged(topology))
+                if topology
+                    .displays
+                    .iter()
+                    .all(|display| display.display_id != 100)
+        )));
+        {
+            let guard = fixture.engine.lock();
+            assert!(
+                guard.excluded_display_ids.contains(&100),
+                "complete OS snapshot without hidden owned output must tombstone it"
+            );
+            assert!(guard.owned_virtual_display_ids.contains(&100));
+        }
+        fixture.lifecycle.abort();
+    }
+
+    #[tokio::test]
+    async fn e06_hidden_owned_idd_unconfirmed_remove_does_not_tombstone_immediately() {
+        let fixture = hidden_owned_idd_fixture(0xE08E).await;
+        fixture
+            .engine
+            .lock()
+            .virtual_display
+            .push_forced_idd_outcome(crate::idd_client::IddCommandOutcome::WrittenUnverified(
+                "remove timeout".into(),
+            ));
+        let actions = process_inbound_control_off_lock(
+            &fixture.engine,
+            &fixture.capture_handle,
+            &fixture.lifecycle,
+            AuthPeerSource::SharedOrUnknown,
+            ControlMessage::VirtualDisplay(VirtualDisplayCommand::RemoveMonitor {
+                display_id: 100,
+            }),
+        )
+        .await
+        .expect("unconfirmed hidden owned remove stays harmless");
+        assert!(!actions.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::CloseSession
+        )));
+        let entries = fixture.command_log.lock().expect("command log lock").clone();
+        assert_eq!(command_op_ids(&entries, "remove_owned"), vec![100]);
+        {
+            let guard = fixture.engine.lock();
+            assert!(
+                !guard.excluded_display_ids.contains(&100),
+                "an unconfirmed remove must keep RemovalPending instead of tombstoning"
+            );
+            assert!(
+                guard.virtual_display.owns_display(100),
+                "controller ownership remains pending until confirmation or disappearance"
+            );
+            assert!(guard.virtual_display.find_display(100).is_none());
+        }
+
+        // Once a complete OS snapshot proves the output disappeared, ownership is released and
+        // the hidden owned ID is tombstoned.
+        {
+            let mut state = fixture.refresh_state.lock();
+            state.topology = DisplayTopology {
+                displays: vec![hotplug_descriptor(0, 0, 0, 640, 480)],
+                privacy_blank_screen: false,
+            };
+            state.complete = true;
+            state.reconfigure_fail_ids.clear();
+        }
+        let absent = process_inbound_control_off_lock(
+            &fixture.engine,
+            &fixture.capture_handle,
+            &fixture.lifecycle,
+            AuthPeerSource::SharedOrUnknown,
+            ControlMessage::VirtualDisplay(VirtualDisplayCommand::MatchClientDisplays {
+                specs: vec![prismadesk_proto::ClientDisplaySpec {
+                    display_index: 0,
+                    width: 640,
+                    height: 480,
+                    refresh_hz: 120,
+                    dpi_scale_percent: 150,
+                }],
+                restore_on_disconnect: true,
+            }),
+        )
+        .await
+        .expect("complete disappearance after unconfirmed remove");
+        assert!(!absent.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::CloseSession
+        )));
+        {
+            let guard = fixture.engine.lock();
+            assert!(!guard.virtual_display.owns_display(100));
+            assert!(guard.excluded_display_ids.contains(&100));
+        }
+        fixture.lifecycle.abort();
+    }
+
+    #[test]
+    fn e06_resize_monitor_unknown_unowned_and_physical_targets_are_harmless() {
+        let initial = DisplayTopology {
+            displays: vec![
+                hotplug_descriptor(0, 0, 0, 640, 480),
+                hotplug_virtual_descriptor(5, 640, 0, 640, 480),
+            ],
+            privacy_blank_screen: false,
+        };
+        let (mut engine, refresh_state, _entered_rx, _release_tx) =
+            controlled_refresh_engine(initial.clone());
+        authenticate_passwordless_engine(&mut engine, 0xE08F, vec![0]);
+        {
+            let mut state = refresh_state.lock();
+            state.topology = initial;
+            state.complete = true;
+        }
+        engine.d3d11_device = Some(std::ptr::null_mut());
+
+        for target in [999_u32, 5] {
+            let actions = engine
+                .handle_control_message(ControlMessage::VirtualDisplay(
+                    VirtualDisplayCommand::ResizeMonitor {
+                        display_id: target,
+                        width: 800,
+                        height: 600,
+                        refresh_hz: 60,
+                        dpi_scale_percent: 100,
+                    },
+                ))
+                .unwrap_or_else(|err| {
+                    panic!("ResizeMonitor({target}) must be a harmless command-level failure: {err:?}")
+                });
+            assert!(actions.is_empty(), "ResizeMonitor({target}) has no side effects: {actions:?}");
+        }
+        let physical = engine
+            .handle_control_message(ControlMessage::VirtualDisplay(
+                VirtualDisplayCommand::ResizeMonitor {
+                    display_id: 0,
+                    width: 1280,
+                    height: 720,
+                    refresh_hz: 60,
+                    dpi_scale_percent: 100,
+                },
+            ))
+            .expect("physical ResizeMonitor keeps existing behavior");
+        assert!(!physical.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::CloseSession
+        )));
+        assert!(engine.excluded_display_ids.is_empty());
+        assert!(engine.owned_virtual_display_ids.is_empty());
+        assert!(engine.virtual_display.find_display(0).is_some());
+        assert!(engine.virtual_display.find_display(5).is_some());
     }
 
     #[tokio::test]
@@ -19399,8 +20803,7 @@ mod tests {
         assert!(deferred.is_empty(), "{deferred:?}");
         {
             let guard = engine.lock();
-            assert_eq!(guard.deferred_idd_commands.len(), 1);
-            assert!(guard.deferred_ordered_control.is_empty());
+            assert_eq!(guard.deferred_control.len(), 1);
         }
         drop(held);
         let actions = process_inbound_control_off_lock(
@@ -19435,8 +20838,7 @@ mod tests {
         )));
         {
             let guard = engine.lock();
-            assert!(guard.deferred_idd_commands.is_empty());
-            assert!(guard.deferred_ordered_control.is_empty());
+            assert!(guard.deferred_control.is_empty());
             assert!(guard.is_authenticated());
         }
         lifecycle.abort();
@@ -19494,16 +20896,42 @@ mod tests {
         .await
         .expect("defer IDD create");
         assert!(deferred_idd.is_empty());
-        for index in 0..20_u32 {
-            let message = match index % 3 {
-                0 => ControlMessage::AudioConfig {
-                    enabled: index % 6 == 0,
+        for index in 0..200_u32 {
+            let message = match index % 5 {
+                0 => ControlMessage::ConfigureVideoTrack({
+                    let mut config = track_cfg.clone();
+                    config.width = track_cfg.width + (index % 7) * 2;
+                    config.max_bitrate_kbps = track_cfg.max_bitrate_kbps + index;
+                    config
+                }),
+                1 => ControlMessage::AudioConfig {
+                    enabled: index % 2 == 0,
                     codec: AudioCodec::PcmI16Lossless,
                     sample_rate_hz: 48_000,
                     channels: 2,
                 },
-                1 => auth_message("burst-client", [index as u8; 32]),
-                _ => ControlMessage::ConfigureVideoTrack(track_cfg.clone()),
+                2 => ControlMessage::SwitchViewMode(SessionViewMode::FullDesktop {
+                    active_display_ids: vec![0],
+                }),
+                3 => ControlMessage::VideoFeedback(VideoFeedback::ClientCodecCapabilities {
+                    supports_hevc_444_hw: true,
+                    supports_av1_444_hw: false,
+                    supports_dual_nv12_shader: true,
+                    supports_hdr10: false,
+                    max_refresh_hz: 120,
+                }),
+                _ => ControlMessage::VideoFeedback(VideoFeedback::ClientCodecCapabilitiesV2 {
+                    supports_hevc_444_hw: true,
+                    supports_av1_444_hw: false,
+                    supports_dual_nv12_shader: true,
+                    supports_hdr10: false,
+                    max_refresh_hz: 120,
+                    supports_420: prismadesk_proto::Chroma420Caps {
+                        h264: true,
+                        hevc: false,
+                        av1: false,
+                    },
+                }),
             };
             let actions = process_inbound_control_off_lock(
                 &engine,
@@ -19526,23 +20954,103 @@ mod tests {
         }
         {
             let guard = engine.lock();
-            assert_eq!(guard.deferred_idd_commands.len(), 1);
-            assert_eq!(guard.deferred_ordered_control.len(), 20);
+            assert_eq!(
+                guard.deferred_control.len(),
+                6,
+                "200 coalescible messages plus one deferred IDD create must collapse to the key count"
+            );
             assert_eq!(
                 guard
-                    .deferred_ordered_control
+                    .deferred_control
+                    .iter()
+                    .filter(|deferred| deferred.needs_capture)
+                    .count(),
+                1,
+                "only the deferred IDD create needs capture"
+            );
+            assert!(matches!(
+                guard
+                    .deferred_control
+                    .front()
+                    .map(|deferred| &deferred.message),
+                Some(ControlMessage::VirtualDisplay(
+                    VirtualDisplayCommand::CreateMonitor { .. }
+                ))
+            ));
+            let track_configs: Vec<_> = guard
+                .deferred_control
+                .iter()
+                .filter_map(|deferred| match &deferred.message {
+                    ControlMessage::ConfigureVideoTrack(config) => Some(config.clone()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                track_configs.len(),
+                1,
+                "same-track ConfigureVideoTrack must coalesce to one entry"
+            );
+            let last_track_index = 195_u32;
+            assert_eq!(
+                track_configs[0].width,
+                track_cfg.width + (last_track_index % 7) * 2,
+                "coalescing must keep the newest track configuration"
+            );
+            assert_eq!(
+                track_configs[0].max_bitrate_kbps,
+                track_cfg.max_bitrate_kbps + last_track_index
+            );
+            assert_eq!(
+                guard
+                    .deferred_control
                     .iter()
                     .filter(|deferred| matches!(
                         deferred.message,
-                        ControlMessage::ConfigureVideoTrack(_)
+                        ControlMessage::AudioConfig { .. }
                     ))
                     .count(),
-                6,
-                "burst must include ConfigureVideoTrack messages"
+                1
+            );
+            assert_eq!(
+                guard
+                    .deferred_control
+                    .iter()
+                    .filter(|deferred| matches!(
+                        deferred.message,
+                        ControlMessage::SwitchViewMode(_)
+                    ))
+                    .count(),
+                1
+            );
+            assert_eq!(
+                guard
+                    .deferred_control
+                    .iter()
+                    .filter(|deferred| matches!(
+                        deferred.message,
+                        ControlMessage::VideoFeedback(
+                            VideoFeedback::ClientCodecCapabilities { .. }
+                        )
+                    ))
+                    .count(),
+                1
+            );
+            assert_eq!(
+                guard
+                    .deferred_control
+                    .iter()
+                    .filter(|deferred| matches!(
+                        deferred.message,
+                        ControlMessage::VideoFeedback(
+                            VideoFeedback::ClientCodecCapabilitiesV2 { .. }
+                        )
+                    ))
+                    .count(),
+                1
             );
             assert!(
                 guard
-                    .deferred_ordered_control
+                    .deferred_control
                     .iter()
                     .all(|deferred| deferred.auth_peer_source == peer),
                 "ordinary deferred entries keep the peer source observed at arrival"
@@ -19550,6 +21058,324 @@ mod tests {
         }
         drop(held);
         lifecycle.abort();
+    }
+
+    fn deferred_create_message(width: u32, height: u32) -> ControlMessage {
+        ControlMessage::VirtualDisplay(VirtualDisplayCommand::CreateMonitor {
+            width,
+            height,
+            refresh_hz: 60,
+            dpi_scale_percent: 100,
+            hdr: false,
+            for_seamless_sandbox: false,
+        })
+    }
+
+    fn deferred_auth_message(device_id: &str, proof: [u8; 32]) -> ControlMessage {
+        ControlMessage::Authenticate {
+            device_id: device_id.into(),
+            password_proof_sha256: proof,
+            requested_mode: SessionViewMode::FullDesktop {
+                active_display_ids: vec![0],
+            },
+        }
+    }
+
+    #[test]
+    fn e06_single_deferred_queue_keeps_idd_ordinary_idd_order() {
+        let initial = DisplayTopology {
+            displays: vec![hotplug_descriptor(0, 0, 0, 640, 480)],
+            privacy_blank_screen: false,
+        };
+        let (mut engine, _) = mutable_topology_engine(initial);
+        authenticate_passwordless_engine(&mut engine, 0xE06F, vec![0]);
+        engine.d3d11_device = Some(std::ptr::null_mut());
+        let capture_handle = engine.capture_handle();
+        let held = capture_handle.lock();
+
+        // A = IDD create, B = ordinary Authenticate, C = IDD create. With capture busy the
+        // single queue must keep A, B, C in arrival order and block all behind A.
+        assert!(
+            engine
+                .handle_control_message(deferred_create_message(1280, 720))
+                .expect("defer A")
+                .is_empty()
+        );
+        assert!(
+            engine
+                .handle_control_message(deferred_auth_message("order-b", [1; 32]))
+                .expect("defer B")
+                .is_empty()
+        );
+        assert!(
+            engine
+                .handle_control_message(deferred_create_message(1024, 768))
+                .expect("defer C")
+                .is_empty()
+        );
+        {
+            let messages: Vec<_> = engine
+                .deferred_control
+                .iter()
+                .map(|deferred| deferred.message.clone())
+                .collect();
+            assert_eq!(messages.len(), 3);
+            assert!(matches!(
+                messages[0],
+                ControlMessage::VirtualDisplay(VirtualDisplayCommand::CreateMonitor { .. })
+            ));
+            assert!(matches!(messages[1], ControlMessage::Authenticate { .. }));
+            assert!(matches!(
+                messages[2],
+                ControlMessage::VirtualDisplay(VirtualDisplayCommand::CreateMonitor { .. })
+            ));
+            assert_eq!(
+                engine
+                    .deferred_control
+                    .iter()
+                    .map(|deferred| deferred.needs_capture)
+                    .collect::<Vec<_>>(),
+                vec![true, false, true]
+            );
+        }
+
+        // While capture stays busy the head stays in place: neither B nor C may run.
+        let ping_while_busy = engine
+            .handle_control_message(ControlMessage::Ping {
+                client_send_us: 0xE06F_01,
+            })
+            .expect("ping while capture busy");
+        assert!(ping_while_busy.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::Control(ControlMessage::Pong {
+                client_send_us: 0xE06F_01,
+                ..
+            })
+        )));
+        assert!(!ping_while_busy.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::Control(
+                ControlMessage::DisplayTopologyChanged(_) | ControlMessage::AuthResult { .. }
+            )
+        )));
+        assert_eq!(engine.deferred_control.len(), 3);
+
+        drop(held);
+        engine.d3d11_device = None;
+        let actions = engine
+            .handle_control_message(ControlMessage::Ping {
+                client_send_us: 0xE06F_02,
+            })
+            .expect("drain A B C in arrival order");
+        let messages: Vec<ControlMessage> = actions
+            .iter()
+            .filter_map(|action| match action {
+                SessionOutboundAction::Control(message) => Some(message.clone()),
+                _ => None,
+            })
+            .collect();
+        let topo_a = messages
+            .iter()
+            .position(|message| {
+                matches!(
+                    message,
+                    ControlMessage::DisplayTopologyChanged(topology)
+                        if topology.displays.iter().any(|d| d.display_id == 100)
+                            && topology.displays.iter().all(|d| d.display_id != 101)
+                )
+            })
+            .expect("A topology before C");
+        let auth_b = messages
+            .iter()
+            .position(|message| {
+                matches!(
+                    message,
+                    ControlMessage::AuthResult {
+                        accepted: true,
+                        topology: Some(topology),
+                        ..
+                    } if topology.displays.iter().any(|d| d.display_id == 100)
+                        && topology.displays.iter().all(|d| d.display_id != 101)
+                )
+            })
+            .expect("B executes after A and before C");
+        let topo_c = messages
+            .iter()
+            .position(|message| {
+                matches!(
+                    message,
+                    ControlMessage::DisplayTopologyChanged(topology)
+                        if topology.displays.iter().any(|d| d.display_id == 101)
+                )
+            })
+            .expect("C topology after A and B");
+        assert!(
+            topo_a < auth_b && auth_b < topo_c,
+            "expected A(100) then B then C(101): {actions:?}"
+        );
+        assert!(engine.deferred_control.is_empty());
+    }
+
+    #[test]
+    fn e06_single_deferred_queue_keeps_mixed_id_ordinary_order() {
+        let initial = DisplayTopology {
+            displays: vec![hotplug_descriptor(0, 0, 0, 640, 480)],
+            privacy_blank_screen: false,
+        };
+        let (mut engine, _) = mutable_topology_engine(initial);
+        authenticate_passwordless_engine(&mut engine, 0xE070, vec![0]);
+        engine.d3d11_device = Some(std::ptr::null_mut());
+        let capture_handle = engine.capture_handle();
+        let held = capture_handle.lock();
+        for message in [
+            deferred_create_message(1280, 720),
+            deferred_auth_message("mixed-b", [2; 32]),
+            deferred_create_message(1024, 768),
+            deferred_auth_message("mixed-d", [3; 32]),
+        ] {
+            let actions = engine
+                .handle_control_message(message)
+                .expect("defer mixed queue entry");
+            assert!(actions.is_empty(), "mixed entry must queue: {actions:?}");
+        }
+        assert_eq!(
+            engine
+                .deferred_control
+                .iter()
+                .map(|deferred| deferred.needs_capture)
+                .collect::<Vec<_>>(),
+            vec![true, false, true, false]
+        );
+        drop(held);
+        engine.d3d11_device = None;
+        let actions = engine
+            .handle_control_message(ControlMessage::Ping {
+                client_send_us: 0xE070,
+            })
+            .expect("drain mixed queue in arrival order");
+        let messages: Vec<ControlMessage> = actions
+            .iter()
+            .filter_map(|action| match action {
+                SessionOutboundAction::Control(message) => Some(message.clone()),
+                _ => None,
+            })
+            .collect();
+        let topo_a = messages
+            .iter()
+            .position(|message| {
+                matches!(
+                    message,
+                    ControlMessage::DisplayTopologyChanged(topology)
+                        if topology.displays.iter().any(|d| d.display_id == 100)
+                            && topology.displays.iter().all(|d| d.display_id != 101)
+                )
+            })
+            .expect("first IDD topology");
+        let auth_b = messages
+            .iter()
+            .position(|message| {
+                matches!(
+                    message,
+                    ControlMessage::AuthResult {
+                        accepted: true,
+                        topology: Some(topology),
+                        ..
+                    } if topology.displays.iter().any(|d| d.display_id == 100)
+                        && topology.displays.iter().all(|d| d.display_id != 101)
+                )
+            })
+            .expect("first ordinary AuthResult");
+        let topo_c = messages
+            .iter()
+            .position(|message| {
+                matches!(
+                    message,
+                    ControlMessage::DisplayTopologyChanged(topology)
+                        if topology.displays.iter().any(|d| d.display_id == 101)
+                )
+            })
+            .expect("second IDD topology");
+        let auth_d = messages
+            .iter()
+            .position(|message| {
+                matches!(
+                    message,
+                    ControlMessage::AuthResult {
+                        accepted: true,
+                        topology: Some(topology),
+                        ..
+                    } if topology.displays.iter().any(|d| d.display_id == 101)
+                )
+            })
+            .expect("second ordinary AuthResult");
+        assert!(
+            topo_a < auth_b && auth_b < topo_c && topo_c < auth_d,
+            "expected IDD, ordinary, IDD, ordinary order: {actions:?}"
+        );
+        assert!(engine.deferred_control.is_empty());
+    }
+
+    #[test]
+    fn e06_deferred_authenticate_limit_fails_closed_at_fifth() {
+        let initial = DisplayTopology {
+            displays: vec![hotplug_descriptor(0, 0, 0, 640, 480)],
+            privacy_blank_screen: false,
+        };
+        let (mut engine, _) = mutable_topology_engine(initial);
+        authenticate_passwordless_engine(&mut engine, 0xE071, vec![0]);
+        engine.d3d11_device = Some(std::ptr::null_mut());
+        let capture_handle = engine.capture_handle();
+        let held = capture_handle.lock();
+        assert!(
+            engine
+                .handle_control_message(deferred_create_message(1280, 720))
+                .expect("defer IDD head")
+                .is_empty()
+        );
+        for index in 0..MAX_DEFERRED_AUTHENTICATE_COMMANDS {
+            let actions = engine
+                .handle_control_message(deferred_auth_message(
+                    &format!("auth-limit-{index}"),
+                    [index as u8; 32],
+                ))
+                .expect("Authenticate within bounded queue");
+            assert!(actions.is_empty(), "Authenticate {index} must queue");
+        }
+        {
+            let guard = &engine;
+            assert_eq!(guard.deferred_control.len(), 1 + MAX_DEFERRED_AUTHENTICATE_COMMANDS);
+            assert_eq!(
+                guard
+                    .deferred_control
+                    .iter()
+                    .filter(|deferred| matches!(deferred.message, ControlMessage::Authenticate { .. }))
+                    .count(),
+                MAX_DEFERRED_AUTHENTICATE_COMMANDS
+            );
+        }
+        let overflow = engine
+            .handle_control_message(deferred_auth_message("auth-limit-overflow", [9; 32]))
+            .expect("overflow still returns outbound actions");
+        assert!(
+            overflow.iter().any(|action| matches!(
+                action,
+                SessionOutboundAction::Control(ControlMessage::AuthResult {
+                    accepted: false,
+                    reason,
+                    ..
+                }) if reason.contains("too many Authenticate commands deferred")
+            )),
+            "fifth deferred Authenticate must fail closed explicitly: {overflow:?}"
+        );
+        assert!(overflow
+            .iter()
+            .any(|action| matches!(action, SessionOutboundAction::CloseSession)));
+        assert_eq!(
+            engine.deferred_control.len(),
+            1 + MAX_DEFERRED_AUTHENTICATE_COMMANDS,
+            "overflowing Authenticate must not be enqueued"
+        );
+        drop(held);
     }
 
     #[tokio::test]
@@ -19625,8 +21451,19 @@ mod tests {
         }
         {
             let guard = engine.lock();
-            assert_eq!(guard.deferred_idd_commands.len(), MAX_DEFERRED_IDD_COMMANDS);
-            assert_eq!(guard.deferred_ordered_control.len(), 3);
+            assert_eq!(
+                guard
+                    .deferred_control
+                    .iter()
+                    .filter(|deferred| deferred.needs_capture)
+                    .count(),
+                MAX_DEFERRED_IDD_COMMANDS
+            );
+            assert_eq!(
+                guard.deferred_control.len(),
+                MAX_DEFERRED_IDD_COMMANDS + 1,
+                "three AudioConfig messages coalesce into one ordinary entry"
+            );
         }
         let overflow = process_inbound_control_off_lock(
             &engine,
@@ -19654,12 +21491,26 @@ mod tests {
         )));
         {
             let guard = engine.lock();
-            assert_eq!(guard.deferred_idd_commands.len(), MAX_DEFERRED_IDD_COMMANDS);
             assert_eq!(
-                guard.deferred_ordered_control.len(),
-                3,
-                "ordinary queue stays intact when the IDD queue overflows"
+                guard
+                    .deferred_control
+                    .iter()
+                    .filter(|deferred| deferred.needs_capture)
+                    .count(),
+                MAX_DEFERRED_IDD_COMMANDS
             );
+            assert_eq!(
+                guard.deferred_control.len(),
+                MAX_DEFERRED_IDD_COMMANDS + 1,
+                "ordinary entry stays intact when the IDD budget overflows"
+            );
+            assert!(matches!(
+                guard
+                    .deferred_control
+                    .get(1)
+                    .map(|deferred| &deferred.message),
+                Some(ControlMessage::AudioConfig { .. })
+            ));
         }
         drop(held);
         lifecycle.abort();
@@ -20059,12 +21910,20 @@ mod tests {
         assert!(queued_auth.is_empty());
         {
             let guard = engine.lock();
-            assert_eq!(guard.deferred_idd_commands.len(), 1);
-            assert_eq!(guard.deferred_ordered_control.len(), 1);
+            assert_eq!(guard.deferred_control.len(), 2);
+            assert!(matches!(
+                guard
+                    .deferred_control
+                    .front()
+                    .map(|deferred| &deferred.message),
+                Some(ControlMessage::VirtualDisplay(
+                    VirtualDisplayCommand::CreateMonitor { .. }
+                ))
+            ));
             assert_eq!(
                 guard
-                    .deferred_ordered_control
-                    .front()
+                    .deferred_control
+                    .back()
                     .expect("queued auth")
                     .auth_peer_source,
                 direct_ip(9)
@@ -20167,8 +22026,7 @@ mod tests {
                 direct_ip(9),
                 "drained authenticate must execute with the source captured at arrival"
             );
-            assert!(guard.deferred_idd_commands.is_empty());
-            assert!(guard.deferred_ordered_control.is_empty());
+            assert!(guard.deferred_control.is_empty());
         }
         lifecycle.abort();
     }
