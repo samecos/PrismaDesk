@@ -707,6 +707,37 @@ pub fn supports_d3d11_dual_nv12() -> bool {
     }
 }
 
+/// Conclusive Media Foundation probe of per-codec 4:2:0 decoder availability.
+///
+/// `None` from [`probe_420_decoders`] means the probe could not run conclusively and callers
+/// must stay conservative (assume H.264 4:2:0 remains decodable).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+pub struct Decoder420Probe {
+    /// Media Foundation can decode H.264 4:2:0.
+    pub h264: bool,
+    /// Media Foundation can decode HEVC 4:2:0.
+    pub hevc: bool,
+    /// Media Foundation can decode AV1 4:2:0.
+    pub av1: bool,
+}
+
+/// Probes the platform decoder for per-codec 4:2:0 support.
+///
+/// Returns `None` when the probe is inconclusive or the platform has no Media Foundation probe
+/// (non-Windows targets).
+#[allow(dead_code)]
+pub fn probe_420_decoders() -> Option<Decoder420Probe> {
+    #[cfg(windows)]
+    {
+        mf::probe_420_decoders()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
 /// Locates the `ffmpeg` executable used as the fallback decoder.
 ///
 /// When `configured` is non-empty only that path is checked, and `None` is returned when it is

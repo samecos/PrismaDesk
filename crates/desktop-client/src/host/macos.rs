@@ -973,14 +973,30 @@ impl HostBackend for MacBackend {
         // Pick HEVC when the peer advertises any 4:4:4-class decode capability (native HEVC/AV1
         // 4:4:4 or the Dual-NV12 shader path); otherwise fall back to H.264 4:2:0 because a
         // Windows client without ffmpeg has no HEVC decoder unless a store extension is installed.
-        // The advertised profile is still 8-bit 4:2:0 regardless of codec.
-        let codec = if caps.supports_hevc_444_hw
-            || caps.supports_av1_444_hw
-            || caps.supports_dual_nv12_shader
-        {
-            VideoCodec::Hevc
-        } else {
-            VideoCodec::H264
+        // Clients that declared per-codec 4:2:0 capabilities use those instead. The advertised
+        // profile is still 8-bit 4:2:0 regardless of codec; VideoToolbox has no AV1 encoder, so an
+        // AV1-only client still receives the H.264 baseline with a warning.
+        let codec = match caps.supports_420 {
+            Some(declared) if declared.hevc => VideoCodec::Hevc,
+            Some(declared) => {
+                if !declared.h264 {
+                    warn!(
+                        ?declared,
+                        "client 4:2:0 decode capabilities match no VideoToolbox encoder; using H.264 4:2:0"
+                    );
+                }
+                VideoCodec::H264
+            }
+            None => {
+                if caps.supports_hevc_444_hw
+                    || caps.supports_av1_444_hw
+                    || caps.supports_dual_nv12_shader
+                {
+                    VideoCodec::Hevc
+                } else {
+                    VideoCodec::H264
+                }
+            }
         };
         let encoder = VtEncoder::new(info.width, info.height, fps, max_bitrate_kbps, codec)?;
 

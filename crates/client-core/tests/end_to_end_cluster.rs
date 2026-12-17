@@ -391,6 +391,7 @@ async fn full_cluster_cold_boot_wake_then_rtx5070ti_444_streaming_virtual_displa
                 supports_dual_nv12_shader: true,
                 supports_hdr10: true,
                 max_refresh_hz: 120,
+                supports_420: None,
             },
             prefer_relay_standby: true,
             expected_host_pubkey: None,

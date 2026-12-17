@@ -351,6 +351,7 @@ mod tests {
                 supports_dual_nv12_shader: dual_nv12_shader,
                 supports_hdr10: false,
                 max_refresh_hz: 60,
+                supports_420: None,
             },
             ClientCaps {
                 supports_hevc_444_hw: hevc_444,
@@ -358,6 +359,7 @@ mod tests {
                 supports_dual_nv12_shader: dual_nv12_shader,
                 supports_hdr10: false,
                 max_refresh_hz: 60,
+                supports_420: None,
             },
         )
     }

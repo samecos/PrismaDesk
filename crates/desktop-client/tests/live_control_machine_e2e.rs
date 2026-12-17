@@ -627,6 +627,7 @@ async fn live_multiscreen_native_resolution_audio_pts_clipboard_privacy_and_simu
         supports_dual_nv12_shader: true,
         supports_hdr10: false,
         max_refresh_hz: 160,
+        supports_420: None,
     };
 
     // Connect Operator simultaneously to BOTH Holder Alpha and Holder Beta!
@@ -1014,6 +1015,7 @@ async fn live_malicious_host_reverse_control_is_rejected_by_asymmetric_firewall(
                 supports_dual_nv12_shader: true,
                 supports_hdr10: false,
                 max_refresh_hz: 160,
+                supports_420: None,
             },
         },
         Arc::new(SeamlessStateStore::new()),
