@@ -696,6 +696,8 @@ pub struct HostSessionEngine {
     gpu_profile: GpuCapabilityProfile,
     /// Latest client codec capabilities from `VideoFeedback::ClientCodecCapabilities` or `ClientCodecCapabilitiesV2`.
     client_caps: ClientCodecCaps,
+    /// Initial capability negotiation barrier, including the bounded post-legacy V2 grace.
+    codec_negotiation: ClientCodecNegotiationState,
     /// Current view mode selected by `Authenticate` or `SwitchViewMode`.
     view_mode: SessionViewMode,
     /// Set when the peer requested unimplemented application capture through `SwitchViewMode`;
@@ -793,6 +795,31 @@ fn undecodable_h264_420_reason(track_id: u16, cfg: &NvencSessionConfig) -> Optio
 /// Capability suffix appended to `AuthResult.host_gpu_name` advertising that this host
 /// accepts `VideoFeedback::ClientCodecCapabilitiesV2`.
 const CLIENT_CODEC_CAPS_V2_SUFFIX: &str = ";caps=420v2";
+
+/// Maximum wait for the first legacy or V2 codec-capability message after authentication.
+/// Two seconds covers the AuthResult round trip and scheduling delays while bounding the time
+/// before an extremely old or abnormal client falls back to the legacy H.264 4:2:0 defaults.
+const CAPS_WAIT: Duration = Duration::from_secs(2);
+
+/// Bounded wait for V2 after legacy capabilities. Existing clients may send legacy first even
+/// when they cannot decode H.264 4:2:0, so legacy feedback alone must never release media.
+const CAPS_V2_GRACE: Duration = Duration::from_millis(500);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClientCodecNegotiationState {
+    /// No bound peer has authenticated; constructor-time encoder validation is still permitted.
+    Inactive,
+    /// Authenticated, but neither capability variant has arrived.
+    WaitingForCapabilities { deadline: Instant },
+    /// Legacy capabilities are applied; V2 must arrive before this one-shot bounded grace expires.
+    WaitingForV2 { deadline: Instant },
+    /// Initial negotiation settled; later capability messages use normal renegotiation.
+    Ready,
+}
+
+fn host_advertises_client_codec_caps_v2() -> bool {
+    host_gpu_name_with_host_capabilities("").contains(CLIENT_CODEC_CAPS_V2_SUFFIX)
+}
 
 /// Builds the capability-tagged `AuthResult.host_gpu_name` value. The V2 codec marker precedes
 /// `DisplayReconcileV1`, whose suffix must remain last for existing clients that use `ends_with`.
@@ -1026,6 +1053,7 @@ impl HostSessionEngine {
             last_audio_seq: 0,
             gpu_profile,
             client_caps: ClientCodecCaps::default(),
+            codec_negotiation: ClientCodecNegotiationState::Inactive,
             view_mode: SessionViewMode::FullDesktop {
                 active_display_ids: initial_display_ids,
             },
@@ -1114,6 +1142,10 @@ impl HostSessionEngine {
         &mut self,
         invalidate_track_changes: bool,
     ) -> Vec<SessionOutboundAction> {
+        if self.waiting_for_client_codec_caps() {
+            debug!("deferring track reconciliation until client codec capabilities settle");
+            return Vec::new();
+        }
         let mut actions = Vec::new();
         let had_tracks = !self.tracks.is_empty();
         let mut media_state_changed = false;
@@ -1506,8 +1538,46 @@ impl HostSessionEngine {
         self.password_verified && self.initial_mode_accepted
     }
 
-    fn can_stream(&self) -> bool {
+    /// Whether the session may run periodic media ticks, including capability-wait timeout ticks.
+    fn media_session_active(&self) -> bool {
         self.is_authenticated() && !self.application_capture_rejected
+    }
+
+    fn waiting_for_client_codec_caps(&self) -> bool {
+        matches!(
+            self.codec_negotiation,
+            ClientCodecNegotiationState::WaitingForCapabilities { .. }
+                | ClientCodecNegotiationState::WaitingForV2 { .. }
+        )
+    }
+
+    fn can_stream(&self) -> bool {
+        self.media_session_active() && !self.waiting_for_client_codec_caps()
+    }
+
+    /// Periodic media-tick entry with an explicit clock for deterministic capability-wait tests.
+    /// No capabilities selects defaults at CAPS_WAIT; applied legacy caps start at CAPS_V2_GRACE.
+    fn poll_client_codec_caps_wait_at(&mut self, now: Instant) -> Vec<SessionOutboundAction> {
+        let deadline = match self.codec_negotiation {
+            ClientCodecNegotiationState::WaitingForCapabilities { deadline }
+            | ClientCodecNegotiationState::WaitingForV2 { deadline } => deadline,
+            ClientCodecNegotiationState::Inactive | ClientCodecNegotiationState::Ready => {
+                return Vec::new();
+            }
+        };
+        if now < deadline {
+            return Vec::new();
+        }
+        let waited_for_v2 = matches!(
+            self.codec_negotiation,
+            ClientCodecNegotiationState::WaitingForV2 { .. }
+        );
+        self.codec_negotiation = ClientCodecNegotiationState::Ready;
+        info!(
+            waited_for_v2,
+            "client codec negotiation wait expired; announcing the currently negotiated tracks"
+        );
+        self.ensure_tracks()
     }
 
     /// Advances the media epoch and swaps in an empty retransmit cache.
@@ -1536,6 +1606,7 @@ impl HostSessionEngine {
     pub fn set_session_id(&mut self, session_id: u64) {
         self.session_id = session_id;
         self.initial_mode_accepted = false;
+        self.codec_negotiation = ClientCodecNegotiationState::Inactive;
     }
 
     /// Returns the bound signaling session ID (`0` when unbound).
@@ -1600,7 +1671,30 @@ impl HostSessionEngine {
         &mut self,
         media: &MediaGate,
         control_tx: &tokio::sync::mpsc::UnboundedSender<EgressItem>,
-    ) -> Result<(u64, Arc<Mutex<OutboundShardRetransmitCache>>, RawMediaTick), HostError> {
+    ) -> Result<
+        (
+            u64,
+            Arc<Mutex<OutboundShardRetransmitCache>>,
+            RawMediaTick,
+            bool,
+        ),
+        HostError,
+    > {
+        let negotiation_epoch = media.current();
+        let negotiation_actions = self.poll_client_codec_caps_wait_at(Instant::now());
+        if negotiation_epoch != media.current() {
+            let _ = control_tx.send(EgressItem::MediaBarrier);
+        }
+        let (_, close_session) = enqueue_control_actions(negotiation_actions, control_tx);
+        if close_session {
+            return Ok((
+                media.current(),
+                self.retransmit_cache(),
+                RawMediaTick::default(),
+                true,
+            ));
+        }
+
         let before_epoch = media.current();
         let result = self.capture_and_encode_video_only();
         if before_epoch != media.current() {
@@ -1611,7 +1705,7 @@ impl HostSessionEngine {
         // any terminal rejection queued after the lock is released.
         self.enqueue_pending_track_configs(control_tx);
         let raw = result?;
-        Ok((media.current(), self.retransmit_cache(), raw))
+        Ok((media.current(), self.retransmit_cache(), raw, false))
     }
 
     /// Allocates the next session-unique track ID without reusing previously removed IDs.
@@ -1964,6 +2058,13 @@ impl HostSessionEngine {
                     }
                 };
                 self.initial_mode_accepted = accepted;
+                self.codec_negotiation = if accepted {
+                    ClientCodecNegotiationState::WaitingForCapabilities {
+                        deadline: now + CAPS_WAIT,
+                    }
+                } else {
+                    ClientCodecNegotiationState::Inactive
+                };
                 // Advertise DisplayReconcileV1 and ClientCodecCapabilitiesV2 in the GPU name field.
                 actions.push(SessionOutboundAction::Control(ControlMessage::AuthResult {
                     accepted,
@@ -1977,9 +2078,9 @@ impl HostSessionEngine {
                         None
                     },
                 }));
-                if accepted {
-                    actions.extend(self.ensure_tracks());
-                } else {
+                // Keep the prebuilt encoders idle and unannounced until either capability variant
+                // arrives or the periodic media tick reaches CAPS_WAIT.
+                if !accepted {
                     if unsupported_mode {
                         actions.extend(self.reject_application_capture());
                     }
@@ -1990,6 +2091,13 @@ impl HostSessionEngine {
             }
             ControlMessage::ConfigureVideoTrack(track_cfg) => {
                 let track_id = track_cfg.track_id;
+                if self.waiting_for_client_codec_caps() {
+                    debug!(
+                        track_id,
+                        "ignoring explicit track configuration while waiting for codec capabilities"
+                    );
+                    return Ok(actions);
+                }
                 let allow_h264_fallback =
                     self.client_caps.supports_420.map_or(true, |caps| caps.h264);
                 let explicit_rejection = explicit_video_track_config_rejection_reason(
@@ -2170,6 +2278,20 @@ impl HostSessionEngine {
                     supports_hdr10,
                     max_refresh_hz,
                 } => {
+                    if matches!(
+                        self.codec_negotiation,
+                        ClientCodecNegotiationState::WaitingForCapabilities { .. }
+                    ) {
+                        self.codec_negotiation = if host_advertises_client_codec_caps_v2() {
+                            ClientCodecNegotiationState::WaitingForV2 {
+                                deadline: now + CAPS_V2_GRACE,
+                            }
+                        } else {
+                            ClientCodecNegotiationState::Ready
+                        };
+                    }
+                    // Duplicate legacy messages during WaitingForV2 are applied without extending
+                    // the original grace deadline. After Ready this is the normal renegotiation path.
                     actions.extend(self.apply_client_codec_caps(ClientCodecCaps {
                         supports_hevc_444_hw,
                         supports_av1_444_hw,
@@ -2187,6 +2309,8 @@ impl HostSessionEngine {
                     max_refresh_hz,
                     supports_420,
                 } => {
+                    // V2 settles either wait state immediately; after Ready this renegotiates.
+                    self.codec_negotiation = ClientCodecNegotiationState::Ready;
                     actions.extend(self.apply_client_codec_caps(ClientCodecCaps {
                         supports_hevc_444_hw,
                         supports_av1_444_hw,
@@ -3891,15 +4015,17 @@ async fn run_peer_session(
                 }
                 let capture_result = {
                     let mut guard = engine.lock();
-                    if !guard.can_stream() {
+                    if !guard.media_session_active() {
                         continue;
                     }
+                    // Waiting for capabilities still runs an empty periodic tick so CAPS_WAIT can
+                    // expire; `can_stream` inside capture keeps all actual media gated.
                     // Enqueue per-track notifications into the control FIFO before releasing the
                     // engine lock, so a concurrent control-thread state change cannot overtake
                     // or reorder them.
                     guard.capture_and_enqueue_video_only(&media, &control_tx)
                 };
-                let (epoch, cache, raw) = match capture_result {
+                let (epoch, cache, raw, close_session) = match capture_result {
                     Ok(tick) => tick,
                     Err(HostError::AllVideoTracksFailed(reason)) => {
                         // Every active track is quarantined: report the terminal failure over the
@@ -3926,6 +4052,15 @@ async fn run_peer_session(
                         continue;
                     }
                 };
+                if close_session {
+                    // A timeout-driven track initialization failure already queued its rejection.
+                    let outcome =
+                        await_egress_flush(&control_tx, EGRESS_FLUSH_TIMEOUT + EGRESS_FLUSH_GRACE)
+                            .await;
+                    log_egress_flush_outcome(&outcome, "capability fallback close flush");
+                    session_terminated.store(true, Ordering::Release);
+                    break;
+                }
 
                 // Small, latency-sensitive items go out directly, before the video burst.
                 for cursor in &raw.cursors {
@@ -4351,6 +4486,308 @@ mod tests {
             password_proof_sha256: proof,
             requested_mode: session_mode(),
         }
+    }
+
+    fn legacy_caps_message() -> ControlMessage {
+        legacy_caps_message_for(&ClientCodecCaps::default())
+    }
+
+    fn legacy_caps_message_for(caps: &ClientCodecCaps) -> ControlMessage {
+        ControlMessage::VideoFeedback(VideoFeedback::ClientCodecCapabilities {
+            supports_hevc_444_hw: caps.supports_hevc_444_hw,
+            supports_av1_444_hw: caps.supports_av1_444_hw,
+            supports_dual_nv12_shader: caps.supports_dual_nv12_shader,
+            supports_hdr10: caps.supports_hdr10,
+            max_refresh_hz: caps.max_refresh_hz,
+        })
+    }
+
+    fn client_caps_message(caps: &ClientCodecCaps) -> ControlMessage {
+        match caps.supports_420 {
+            Some(supports_420) => {
+                ControlMessage::VideoFeedback(VideoFeedback::ClientCodecCapabilitiesV2 {
+                    supports_hevc_444_hw: caps.supports_hevc_444_hw,
+                    supports_av1_444_hw: caps.supports_av1_444_hw,
+                    supports_dual_nv12_shader: caps.supports_dual_nv12_shader,
+                    supports_hdr10: caps.supports_hdr10,
+                    max_refresh_hz: caps.max_refresh_hz,
+                    supports_420,
+                })
+            }
+            None => legacy_caps_message_for(caps),
+        }
+    }
+
+    fn settle_legacy_caps(engine: &mut HostSessionEngine) -> Vec<SessionOutboundAction> {
+        let now = Instant::now();
+        let waiting = engine
+            .handle_control_message_at(legacy_caps_message(), now)
+            .expect("apply legacy codec capabilities");
+        assert!(!waiting.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::Control(ControlMessage::ConfigureVideoTrack(_))
+        )));
+        engine.poll_client_codec_caps_wait_at(now + CAPS_V2_GRACE)
+    }
+
+    #[test]
+    fn e10_authentication_waits_for_capabilities_before_tracks_or_media() {
+        let mut engine = local_auth_engine("", 0xE10C0);
+        let t0 = Instant::now();
+        let actions = engine
+            .handle_control_message_at(auth_message("caps-wait", [0; 32]), t0)
+            .expect("authenticate without capabilities");
+        assert!(actions.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::Control(ControlMessage::AuthResult { accepted: true, .. })
+        )));
+        assert!(!actions.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::Control(ControlMessage::ConfigureVideoTrack(_))
+        )));
+        assert_eq!(
+            engine.codec_negotiation,
+            ClientCodecNegotiationState::WaitingForCapabilities {
+                deadline: t0 + CAPS_WAIT
+            }
+        );
+        let prebuilt_tracks = engine.track_ids();
+        assert!(
+            !prebuilt_tracks.is_empty(),
+            "constructor validation tracks remain internal"
+        );
+        assert!(engine.ensure_tracks().is_empty());
+        assert_eq!(engine.track_ids(), prebuilt_tracks);
+
+        let media = engine
+            .capture_and_encode()
+            .expect("capability wait produces an empty media tick");
+        assert!(media.frames.is_empty());
+        assert!(media.cursors.is_empty());
+        assert!(media.audio.is_none());
+        assert!(media.audio_packets.is_empty());
+
+        let track_id = prebuilt_tracks[0];
+        let before = engine
+            .track_encoder(track_id)
+            .expect("prebuilt track")
+            .config()
+            .clone();
+        let track_cfg = explicit_config_for(
+            &engine,
+            track_id,
+            before.codec,
+            before.chroma,
+            before.bit_depth,
+            before.quality_mode,
+        );
+        let before_epoch = engine.media.current();
+        assert!(
+            engine
+                .handle_control_message_at(
+                    ControlMessage::ConfigureVideoTrack(track_cfg),
+                    t0 + Duration::from_millis(1),
+                )
+                .expect("explicit configuration is gated")
+                .is_empty()
+        );
+        assert_eq!(engine.media.current(), before_epoch);
+        assert_eq!(
+            engine
+                .track_encoder(track_id)
+                .expect("prebuilt track")
+                .config()
+                .target_fps,
+            before.target_fps
+        );
+        let switched = engine
+            .handle_control_message_at(
+                ControlMessage::SwitchViewMode(session_mode()),
+                t0 + Duration::from_millis(2),
+            )
+            .expect("view changes defer track announcements");
+        assert!(!switched.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::Control(ControlMessage::ConfigureVideoTrack(_))
+        )));
+        assert!(engine.take_pending_track_configs().is_empty());
+    }
+
+    #[test]
+    fn e10_legacy_capabilities_wait_for_bounded_v2_grace_before_tracks() {
+        let mut engine = local_auth_engine("", 0xE10C1);
+        let t0 = Instant::now();
+        engine
+            .handle_control_message_at(auth_message("legacy-caps", [0; 32]), t0)
+            .expect("authenticate");
+        let legacy_at = t0 + Duration::from_millis(1);
+        let grace_deadline = legacy_at + CAPS_V2_GRACE;
+        let actions = engine
+            .handle_control_message_at(legacy_caps_message(), legacy_at)
+            .expect("first legacy capabilities");
+        assert!(!actions.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::Control(ControlMessage::ConfigureVideoTrack(_))
+        )));
+        assert_eq!(
+            engine.codec_negotiation,
+            ClientCodecNegotiationState::WaitingForV2 {
+                deadline: grace_deadline
+            }
+        );
+        assert!(
+            engine
+                .capture_and_encode_video_only()
+                .expect("V2 grace media tick")
+                .frames
+                .is_empty()
+        );
+
+        // Repeated legacy feedback may update capabilities but cannot extend the bounded grace.
+        let duplicate = engine
+            .handle_control_message_at(
+                legacy_caps_message(),
+                legacy_at + Duration::from_millis(250),
+            )
+            .expect("duplicate legacy capabilities");
+        assert!(duplicate.is_empty());
+        assert_eq!(
+            engine.codec_negotiation,
+            ClientCodecNegotiationState::WaitingForV2 {
+                deadline: grace_deadline
+            }
+        );
+        assert!(
+            engine
+                .poll_client_codec_caps_wait_at(grace_deadline - Duration::from_millis(1))
+                .is_empty()
+        );
+        assert!(
+            engine
+                .capture_and_encode_video_only()
+                .expect("pre-grace-deadline media tick")
+                .frames
+                .is_empty()
+        );
+
+        let actions = engine.poll_client_codec_caps_wait_at(grace_deadline);
+        assert!(actions.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::Control(ControlMessage::ConfigureVideoTrack(cfg))
+                if cfg.codec == VideoCodec::H264 && cfg.chroma == ChromaFormat::Yuv420
+        )));
+        assert!(!engine.waiting_for_client_codec_caps());
+        let media = engine
+            .capture_and_encode_video_only()
+            .expect("expired V2 grace permits legacy media");
+        assert!(!media.frames.is_empty());
+    }
+
+    #[test]
+    fn e10_legacy_then_v2_within_grace_never_emits_default_h264_media() {
+        let mut engine = local_auth_engine("", 0xE10C2);
+        let t0 = Instant::now();
+        engine
+            .handle_control_message_at(auth_message("v2-only-caps", [0; 32]), t0)
+            .expect("authenticate");
+        assert!(
+            engine
+                .capture_and_encode_video_only()
+                .expect("waiting media tick")
+                .frames
+                .is_empty(),
+            "no default H.264 frame may precede V2"
+        );
+        let legacy_at = t0 + Duration::from_millis(1);
+        let legacy = engine
+            .handle_control_message_at(legacy_caps_message(), legacy_at)
+            .expect("legacy capabilities precede V2");
+        assert!(!legacy.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::Control(ControlMessage::ConfigureVideoTrack(_))
+        )));
+        assert!(
+            engine
+                .capture_and_encode_video_only()
+                .expect("V2 grace remains gated")
+                .frames
+                .is_empty()
+        );
+        let caps = client_caps_v2(true, false, true, false, false, true, false);
+        let actions = engine
+            .handle_control_message_at(
+                client_caps_message(&caps),
+                legacy_at + Duration::from_millis(1),
+            )
+            .expect("V2 arrives inside the post-legacy grace");
+        let track_id = engine.track_ids()[0];
+        let cfg = engine
+            .track_encoder(track_id)
+            .expect("track")
+            .config()
+            .clone();
+        assert_eq!(cfg.codec, VideoCodec::Hevc);
+        assert_eq!(cfg.chroma, ChromaFormat::Yuv444Native);
+        assert!(actions.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::Control(ControlMessage::ConfigureVideoTrack(announced))
+                if announced.codec == VideoCodec::Hevc
+                    && announced.chroma == ChromaFormat::Yuv444Native
+        )));
+        let media = engine
+            .capture_and_encode_video_only()
+            .expect("V2 capabilities permit media");
+        let frame = media
+            .frames
+            .iter()
+            .find(|frame| frame.track_id == track_id)
+            .expect("V2 frame");
+        assert_eq!(frame.frame.format_tag, cfg.format_tag());
+        assert_ne!(
+            frame.frame.format_tag,
+            (2 << 4) | 2,
+            "H.264 4:2:0 is forbidden"
+        );
+    }
+
+    #[test]
+    fn e10_caps_wait_timeout_releases_legacy_defaults_with_explicit_clock() {
+        let mut engine = local_auth_engine("", 0xE10C3);
+        let t0 = Instant::now();
+        engine
+            .handle_control_message_at(auth_message("caps-timeout", [0; 32]), t0)
+            .expect("authenticate");
+        assert!(
+            engine
+                .poll_client_codec_caps_wait_at(t0 + CAPS_WAIT - Duration::from_millis(1))
+                .is_empty()
+        );
+        assert!(
+            engine
+                .capture_and_encode_video_only()
+                .expect("pre-deadline tick")
+                .frames
+                .is_empty()
+        );
+        let actions = engine.poll_client_codec_caps_wait_at(t0 + CAPS_WAIT);
+        assert!(actions.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::Control(ControlMessage::ConfigureVideoTrack(cfg))
+                if cfg.codec == VideoCodec::H264 && cfg.chroma == ChromaFormat::Yuv420
+        )));
+        assert!(!engine.waiting_for_client_codec_caps());
+        assert!(
+            engine
+                .poll_client_codec_caps_wait_at(t0 + CAPS_WAIT * 2)
+                .is_empty()
+        );
+        assert!(
+            !engine
+                .capture_and_encode_video_only()
+                .expect("post-deadline media")
+                .frames
+                .is_empty()
+        );
     }
 
     #[test]
@@ -5021,9 +5458,18 @@ mod tests {
             assert!(tick.video_shards.is_empty() && tick.audio_packets.is_empty());
         }
         let mut engine = local_auth_engine("", 605);
+        let authenticated_at = Instant::now();
         engine
-            .handle_control_message(auth_message("open-peer", [0; 32]))
+            .handle_control_message_at(auth_message("open-peer", [0; 32]), authenticated_at)
             .unwrap();
+        assert!(!engine.can_stream());
+        let waiting = engine.capture_and_encode().unwrap();
+        assert!(waiting.frames.is_empty() && waiting.audio_packets.is_empty());
+        let announced = engine.poll_client_codec_caps_wait_at(authenticated_at + CAPS_WAIT);
+        assert!(announced.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::Control(ControlMessage::ConfigureVideoTrack(_))
+        )));
         assert!(engine.can_stream());
         let tick = engine.capture_and_encode().unwrap();
         assert!(!tick.frames.is_empty() && !tick.audio_packets.is_empty());
@@ -5035,6 +5481,7 @@ mod tests {
         engine
             .handle_control_message(auth_message("peer", [0; 32]))
             .unwrap();
+        settle_legacy_caps(&mut engine);
         let media = Arc::clone(&engine.media);
         let epoch = media.current();
         let cache = engine.retransmit_cache();
@@ -5172,6 +5619,7 @@ mod tests {
             })
             .expect("desktop auth accepted");
         assert!(engine.is_authenticated());
+        settle_legacy_caps(&mut engine);
         assert!(!engine.track_ids().is_empty());
         let baseline = engine.capture_and_encode().expect("baseline media tick");
         assert!(
@@ -5308,6 +5756,7 @@ mod tests {
                 requested_mode: full_desktop_mode(),
             })
             .expect("desktop auth accepted");
+        settle_legacy_caps(&mut engine);
         assert!(!engine.track_ids().is_empty());
 
         // An app window is tracked: application capture is still rejected, not captured as
@@ -5831,6 +6280,17 @@ mod tests {
             )),
             "dual-display authentication must be accepted"
         );
+        let actions = settle_legacy_caps(&mut engine);
+        assert_eq!(
+            actions
+                .iter()
+                .filter(|action| matches!(
+                    action,
+                    SessionOutboundAction::Control(ControlMessage::ConfigureVideoTrack(_))
+                ))
+                .count(),
+            2
+        );
         assert_eq!(engine.track_ids(), vec![1, 2]);
         engine
     }
@@ -6216,6 +6676,7 @@ mod tests {
         engine
             .handle_control_message(auth_message("e10-client", [0; 32]))
             .expect("authenticate synthetic engine");
+        settle_legacy_caps(&mut engine);
         let track_id = engine.track_ids()[0];
         let initial_cfg = NvencSessionConfig::negotiate(
             &engine.gpu_profile,
@@ -6510,6 +6971,7 @@ mod tests {
         engine
             .handle_control_message(auth_message("e10-client", [0; 32]))
             .expect("authenticate synthetic engine");
+        settle_legacy_caps(&mut engine);
         let track_id = engine.track_ids()[0];
         let config = engine
             .track_encoder(track_id)
@@ -6941,6 +7403,7 @@ mod tests {
         engine
             .handle_control_message(auth_message("f06-control-client", [0; 32]))
             .expect("authenticate synthetic engine");
+        settle_legacy_caps(&mut engine);
         let track_id = engine.track_ids()[0];
         let cfg = engine
             .track_encoder(track_id)
@@ -8246,6 +8709,7 @@ mod tests {
         engine
             .handle_control_message(auth_message("e10-scripted", [0; 32]))
             .expect("authenticate scripted engine");
+        settle_legacy_caps(&mut engine);
         let track_id = engine.track_ids()[0];
         (engine, track_id, calls)
     }
@@ -8293,14 +8757,27 @@ mod tests {
         )
         .expect("synthetic single-track engine");
         engine.set_session_id(0xE10F);
-        let actions = engine
+        engine
             .handle_control_message(auth_message("e10-client", [0; 32]))
             .expect("authenticate synthetic single-track engine");
+        let now = Instant::now();
+        engine
+            .handle_control_message_at(legacy_caps_message_for(&client_caps), now)
+            .expect("apply legacy capabilities before V2");
+        let actions = if client_caps.supports_420.is_some() {
+            engine
+                .handle_control_message_at(
+                    client_caps_message(&client_caps),
+                    now + Duration::from_millis(1),
+                )
+                .expect("settle V2 capabilities inside the grace")
+        } else {
+            engine.poll_client_codec_caps_wait_at(now + CAPS_V2_GRACE)
+        };
         assert!(actions.iter().any(|action| matches!(
             action,
             SessionOutboundAction::Control(ControlMessage::ConfigureVideoTrack(_))
         )));
-        engine.client_caps = client_caps;
         let track_id = engine.track_ids()[0];
         let current = engine
             .track_encoder(track_id)
@@ -8551,9 +9028,10 @@ mod tests {
         let old_cache = engine.retransmit_cache();
         let before_epoch = media.current();
         let (control_tx, mut control_rx) = tokio::sync::mpsc::unbounded_channel::<EgressItem>();
-        let (epoch, cache, raw) = engine
+        let (epoch, cache, raw, close_session) = engine
             .capture_and_enqueue_video_only(&media, &control_tx)
             .expect("healthy track keeps the tick alive");
+        assert!(!close_session);
         assert_eq!(epoch, media.current());
         assert_eq!(epoch, before_epoch + 1, "isolation must fence media once");
         assert!(!Arc::ptr_eq(&cache, &old_cache));
@@ -8668,9 +9146,10 @@ mod tests {
         let (_retransmit_tx, retransmit_rx) = tokio::sync::mpsc::channel::<EgressItem>(8);
         let (media_tx, media_rx) = tokio::sync::mpsc::channel::<EgressItem>(8);
 
-        let (old_epoch, old_cache, initial) = engine
+        let (old_epoch, old_cache, initial, close_session) = engine
             .capture_and_enqueue_video_only(&media, &control_tx)
             .expect("initial healthy tick");
+        assert!(!close_session);
         let old_shards = packetize_media_tick(&initial)
             .expect("packetize old frame")
             .into_iter()
@@ -8708,9 +9187,10 @@ mod tests {
             encode_attempts: Arc::new(AtomicU64::new(0)),
             reconfigure_attempts: Arc::new(AtomicU64::new(0)),
         });
-        let (isolated_epoch, isolated_cache, isolated) = engine
+        let (isolated_epoch, isolated_cache, isolated, close_session) = engine
             .capture_and_enqueue_video_only(&media, &control_tx)
             .expect("healthy track survives isolation");
+        assert!(!close_session);
         assert_eq!(isolated_epoch, old_epoch + 1);
         assert!(!Arc::ptr_eq(&old_cache, &isolated_cache));
         let fresh_shards = packetize_media_tick(&isolated)
@@ -8884,11 +9364,24 @@ mod tests {
     }
 
     #[test]
-    fn e10_codec_capability_change_advances_epoch_and_replaces_retransmit_cache() {
+    fn e10_late_v2_after_legacy_grace_renegotiates_and_fences_old_media() {
         let mut engine = local_auth_engine("", 0xE10D);
+        let legacy_at = Instant::now();
         engine
-            .handle_control_message(auth_message("e10-client", [0; 32]))
+            .handle_control_message_at(
+                auth_message("e10-client", [0; 32]),
+                legacy_at - Duration::from_millis(1),
+            )
             .expect("authenticate synthetic engine");
+        let waiting = engine
+            .handle_control_message_at(legacy_caps_message(), legacy_at)
+            .expect("legacy capabilities start V2 grace");
+        assert!(waiting.is_empty());
+        let started = engine.poll_client_codec_caps_wait_at(legacy_at + CAPS_V2_GRACE);
+        assert!(started.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::Control(ControlMessage::ConfigureVideoTrack(_))
+        )));
         let track_id = engine.track_ids()[0];
         let before_cfg = engine
             .track_encoder(track_id)
@@ -8926,8 +9419,8 @@ mod tests {
         ));
 
         let actions = engine
-            .handle_control_message(ControlMessage::VideoFeedback(
-                VideoFeedback::ClientCodecCapabilitiesV2 {
+            .handle_control_message_at(
+                ControlMessage::VideoFeedback(VideoFeedback::ClientCodecCapabilitiesV2 {
                     supports_hevc_444_hw: true,
                     supports_av1_444_hw: false,
                     supports_dual_nv12_shader: true,
@@ -8938,9 +9431,10 @@ mod tests {
                         hevc: true,
                         av1: false,
                     },
-                },
-            ))
-            .expect("codec capability update");
+                }),
+                legacy_at + CAPS_V2_GRACE + Duration::from_millis(100),
+            )
+            .expect("late V2 renegotiates after legacy streaming started");
         let after_cfg = engine
             .track_encoder(track_id)
             .expect("track")
@@ -8981,6 +9475,7 @@ mod tests {
         engine
             .handle_control_message(auth_message("e10-client", [0; 32]))
             .expect("authenticate synthetic engine");
+        settle_legacy_caps(&mut engine);
         let track_id = engine.track_ids()[0];
         let current = engine
             .track_encoder(track_id)
