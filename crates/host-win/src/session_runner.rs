@@ -10231,7 +10231,15 @@ mod tests {
             .clone();
         assert_eq!(after_cfg.codec, VideoCodec::Av1);
         assert_eq!(after_cfg.chroma, ChromaFormat::Yuv444Native);
-        assert_eq!(after_cfg.bit_depth, ColorBitDepth::Bit10Hdr);
+        // The encoder path is 8-bit only, so an explicit HDR request is accepted and downgraded.
+        assert_eq!(after_cfg.bit_depth, ColorBitDepth::Bit8Sdr);
+        assert!(
+            after_cfg
+                .degradation_reason
+                .is_some_and(|reason| reason.contains("HDR10") && reason.contains("8-bit SDR")),
+            "an explicit HDR request must report the 8-bit downgrade: {:?}",
+            after_cfg.degradation_reason
+        );
         assert_eq!(
             engine.media.current(),
             before_epoch + 1,
