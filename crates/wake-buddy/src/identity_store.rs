@@ -235,10 +235,8 @@ pub fn load_or_create(
     }
     let identity = DeviceIdentity::generate();
     let bytes = encode_record(kind, device_id, &identity)?;
-    if write_record(dir, &path, &bytes, true)? {
-        return Ok(identity);
-    }
-    // Another process published the record first; use its identity instead of overwriting it.
+    write_record(dir, &path, &bytes, true)?;
+    // Always adopt the published identity, including when a concurrent creator won the race.
     read_identity(dir, &path, kind, device_id)?.ok_or_else(|| {
         IdentityStoreError::Corrupted("identity record vanished during creation".to_string())
     })
@@ -365,7 +363,7 @@ fn read_identity(
 /// Rewrites a legacy plaintext record using the platform's protected representation.
 fn upgrade_record(dir: &Path, path: &Path, kind: &str, device_id: &str, identity: &DeviceIdentity) {
     let result = encode_record(kind, device_id, identity)
-        .and_then(|bytes| write_record(dir, path, &bytes, false).map(|_| ()));
+        .and_then(|bytes| write_record(dir, path, &bytes, false));
     match result {
         Ok(()) => tracing::info!(
             kind,
@@ -563,74 +561,94 @@ fn write_temp(dir: &Path, path: &Path, bytes: &[u8]) -> Result<PathBuf, Identity
     let mut file = options
         .open(&tmp)
         .map_err(|err| io_err("create temporary identity file in", dir, err))?;
-    if let Err(err) = file.write_all(bytes) {
+    if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        drop(file);
         let _ = fs::remove_file(&tmp);
         return Err(io_err("write temporary identity file", &tmp, err));
     }
-    let _ = file.sync_all();
     Ok(tmp)
 }
 
-/// Publishes a temporary file as a brand-new record without replacing an existing one.
-///
-/// Returns `Ok(true)` when this call created `dest`, or `Ok(false)` when another process or
-/// thread created it first.
-fn publish_new(tmp: &Path, dest: &Path, bytes: &[u8]) -> Result<bool, IdentityStoreError> {
-    match fs::hard_link(tmp, dest) {
-        Ok(()) => Ok(true),
-        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(false),
-        Err(_) => {
-            // Filesystems without hard links: fall back to exclusive creation.
-            let mut options = OpenOptions::new();
-            options.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-            match options.open(dest) {
-                Ok(mut file) => {
-                    file.write_all(bytes)
-                        .map_err(|err| io_err("write", dest, err))?;
-                    let _ = file.sync_all();
-                    Ok(true)
-                }
-                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(false),
-                Err(err) => Err(io_err("create", dest, err)),
-            }
-        }
-    }
-}
-
-/// Writes a record, either creating it exclusively or replacing an existing one atomically.
+/// Publishes only a fully written, synced file from the destination directory. A competing
+/// creator is not an error: load_or_create reads back the winner after publication.
 fn write_record(
     dir: &Path,
     path: &Path,
     bytes: &[u8],
     create_only: bool,
-) -> Result<bool, IdentityStoreError> {
+) -> Result<(), IdentityStoreError> {
     ensure_private_dir(dir)?;
     let tmp = write_temp(dir, path, bytes)?;
-    let result = if create_only {
-        publish_new(&tmp, path, bytes)
-    } else {
-        replace_file(&tmp, path)
-            .map(|()| true)
-            .map_err(|err| io_err("replace", path, err))
-    };
+    let result = publish_file(&tmp, path, create_only);
     let _ = fs::remove_file(&tmp);
-    result
+    result.map_err(|err| io_err("publish", path, err))
 }
 
-/// Atomically replaces `dst` with `src`.
-fn replace_file(src: &Path, dst: &Path) -> io::Result<()> {
-    #[cfg(windows)]
-    {
-        platform::replace_file(src, dst)
+/// MoveFileExW without REPLACE_EXISTING provides atomic no-clobber even without hard links.
+#[cfg(windows)]
+fn publish_file(tmp: &Path, dest: &Path, create_only: bool) -> io::Result<()> {
+    match platform::move_file(tmp, dest, !create_only) {
+        Err(err) if create_only && err.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        result => result,
     }
-    #[cfg(not(windows))]
+}
+
+/// Serialize the existence check and same-directory rename across cooperating processes.
+/// Keep the empty lock file: unlinking it would let two writers lock different inodes. If the
+/// filesystem cannot lock or rename, fail closed rather than exposing a partial identity.
+#[cfg(not(windows))]
+fn publish_file(tmp: &Path, dest: &Path, create_only: bool) -> io::Result<()> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
     {
-        fs::rename(src, dst)
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let lock = options.open(dest.with_extension("lock"))?;
+    lock.lock()?;
+    if create_only {
+        match fs::symlink_metadata(dest) {
+            Ok(_) => return Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+    }
+    fs::rename(tmp, dest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn f02_concurrent_first_publications_adopt_one_complete_record() {
+        let dir = std::env::temp_dir().join(format!(
+            "prismadesk-publish-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let path = identity_path(&dir, "host", "publish-test");
+        let barrier = std::sync::Barrier::new(2);
+        // Bypass STORE_LOCK to exercise the same race as two independent processes.
+        let create = || {
+            let identity = DeviceIdentity::generate();
+            let bytes = encode_record("host", "publish-test", &identity).expect("encode");
+            barrier.wait();
+            write_record(&dir, &path, &bytes, true).expect("atomic publication");
+            read_identity(&dir, &path, "host", "publish-test")
+                .expect("read complete record")
+                .expect("published record")
+                .public_bytes()
+        };
+        std::thread::scope(|scope| {
+            let other = scope.spawn(create);
+            assert!(create() == other.join().expect("other creator"));
+        });
+        let _ = fs::remove_dir_all(dir);
     }
 }
 
@@ -809,8 +827,8 @@ mod platform {
         unsafe { take_output(output) }
     }
 
-    /// Atomically replaces `dst` with `src` using `MoveFileExW`.
-    pub(super) fn replace_file(src: &Path, dst: &Path) -> io::Result<()> {
+    /// Atomically moves a file within one directory, optionally replacing an existing record.
+    pub(super) fn move_file(src: &Path, dst: &Path, replace: bool) -> io::Result<()> {
         use std::os::windows::ffi::OsStrExt;
         let src_wide: Vec<u16> = src
             .as_os_str()
@@ -822,14 +840,12 @@ mod platform {
             .encode_wide()
             .chain(std::iter::once(0))
             .collect();
+        let mut flags = MOVEFILE_WRITE_THROUGH;
+        if replace {
+            flags |= MOVEFILE_REPLACE_EXISTING;
+        }
         // SAFETY: both buffers are valid NUL-terminated UTF-16 strings that outlive the call.
-        let ok = unsafe {
-            MoveFileExW(
-                src_wide.as_ptr(),
-                dst_wide.as_ptr(),
-                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-            )
-        };
+        let ok = unsafe { MoveFileExW(src_wide.as_ptr(), dst_wide.as_ptr(), flags) };
         if ok == 0 {
             Err(io::Error::last_os_error())
         } else {

@@ -222,8 +222,11 @@ typedef void (*PrismaAudioCallback)(
  *                  owner-only file permissions on Unix). The handle starts with no cluster
  *                  configuration, no session and clipboard policy `Bidirectional`.
  * @return A new handle owned by the caller (release with prismadesk_client_destroy()), or NULL
- *         if the persisted identity is corrupt/unreadable (it is never replaced implicitly) or
- *         if the internal Tokio runtime could not be created.
+ *         if the internal Tokio runtime cannot be created or, for a nonblank valid device id,
+ *         the protected identity cannot be loaded or created (including corrupt or mismatched
+ *         records, unavailable storage, permission errors or protection failures). Invalid
+ *         records are not replaced implicitly. NULL is an initialization failure, not evidence
+ *         that the native library is absent.
  * @note Thread-safe. The returned handle is independent of the caller thread. Rotating a lost or
  *       corrupted identity requires an explicit confirmed rotation in the owning tool; server
  *       identity-pin validation remains in force until an operator releases the old pin.
@@ -376,7 +379,9 @@ int32_t prismadesk_client_register_audio_callback(
  * WAN/LAN WoL, local smart-plug webhooks, and signaling dispatch of server methods) using the
  * configured cluster, if any. The signaling wake-controller registration (`{device_id}-wake`)
  * reuses the handle's persisted X25519 identity, so repeated wake requests and rebuilt handles
- * keep the same identity key. Progress is delivered as JSON `UiEvent::WakeProgress` entries
+ * keep the same identity key. Plans with signaling are serialized per device id in this
+ * process, even across handles. A read failure or timeout before a terminal server report
+ * queues a Failed event. Progress is delivered as JSON `UiEvent::WakeProgress` entries
  * through prismadesk_client_poll_ui_event_json(); the event queue holds at most 1024 entries
  * and drops the oldest. Returns immediately after spawning; plan failures are reported as
  * queued progress events.

@@ -22,7 +22,9 @@
 //! process-local fallback identity per requester id; callers that own a persisted identity
 //! should use [`WakeClient::execute_wake_plan_with_identity`] so it also survives restarts.
 
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::{Arc, LazyLock, Weak};
 use std::time::Duration;
 
 use anyhow::{Result as AnyhowResult, anyhow, bail};
@@ -110,6 +112,27 @@ fn fallback_wake_identity(requester_id: &str) -> DeviceIdentity {
         .clone()
 }
 
+/// Only one live registration may own a requester's -wake ID. Share a Tokio mutex across
+/// handles and runtimes without holding the map lock across an await. Keep only weak entries
+/// so cancellation drops the permit and inactive requesters are reclaimed on subsequent use.
+async fn lock_wake_requester(requester_id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+    type Gate = tokio::sync::Mutex<()>;
+    static GATES: LazyLock<parking_lot::Mutex<HashMap<String, Weak<Gate>>>> =
+        LazyLock::new(|| parking_lot::Mutex::new(HashMap::new()));
+    let gate = {
+        let mut gates = GATES.lock();
+        if let Some(active) = gates.get(requester_id).and_then(Weak::upgrade) {
+            active
+        } else {
+            gates.retain(|_, gate| gate.strong_count() != 0);
+            let gate = Arc::new(Gate::new(()));
+            gates.insert(requester_id.to_owned(), Arc::downgrade(&gate));
+            gate
+        }
+    };
+    gate.lock_owned().await
+}
+
 impl WakeClient {
     /// Executes a wake plan and returns every progress event it emitted.
     ///
@@ -160,6 +183,14 @@ impl WakeClient {
         plan: &WakeHostPlan,
         progress_tx: Option<mpsc::UnboundedSender<WakeProgressEvent>>,
     ) -> Vec<WakeProgressEvent> {
+        // Queue the complete plan, including local attempts, until the previous signaling
+        // stream has been dropped. Local-only plans and unrelated requesters never wait.
+        let _guard = match cluster {
+            Some(cfg) if !cfg.signaling_endpoint.trim().is_empty() => {
+                Some(lock_wake_requester(requester_id).await)
+            }
+            _ => None,
+        };
         let request_id: u64 = rand::random();
         let mut events = Vec::new();
 
@@ -343,19 +374,27 @@ impl WakeClient {
                 .await
                 {
                     Ok(()) => {}
-                    Err(err) => emit(
-                        &mut events,
-                        WakeProgressEvent {
-                            request_id,
-                            target_device_id: plan.target_device_id.clone(),
-                            stage: WakeStage::Failed,
-                            detail: format!(
-                                "Signaling server wake dispatch failed ({}): {}",
-                                cfg.signaling_endpoint, err
-                            ),
-                            source: "signaling_server".to_string(),
-                        },
-                    ),
+                    Err(err) => {
+                        // Serverd assigns its own request ID. Preserve it on a disconnect
+                        // after a nonterminal report so observers can close the same stepper.
+                        let request_id = events
+                            .last()
+                            .filter(|event| event.source == "signaling_wake_buddy")
+                            .map_or(request_id, |event| event.request_id);
+                        emit(
+                            &mut events,
+                            WakeProgressEvent {
+                                request_id,
+                                target_device_id: plan.target_device_id.clone(),
+                                stage: WakeStage::Failed,
+                                detail: format!(
+                                    "Signaling server wake dispatch failed ({}): {}",
+                                    cfg.signaling_endpoint, err
+                                ),
+                                source: "signaling_server".to_string(),
+                            },
+                        );
+                    }
                 }
             }
         }
@@ -387,7 +426,8 @@ impl WakeClient {
     /// # Errors
     ///
     /// Returns an error when connecting or registering times out or fails, the server rejects or
-    /// does not acknowledge registration, or writing the wake request fails.
+    /// does not acknowledge registration, writing the wake request fails, or the progress
+    /// stream ends or times out before a terminal report arrives.
     async fn dispatch_via_signaling(
         cluster: &ServerClusterConfig,
         requester_id: &str,
@@ -421,7 +461,12 @@ impl WakeClient {
             host_mac_addrs: Vec::new(),
         };
         let sig_key = cluster.cluster_access_key.as_deref();
-        write_signaling_frame_auto(&mut stream, &reg, sig_key).await?;
+        timeout(
+            Duration::from_secs(3),
+            write_signaling_frame_auto(&mut stream, &reg, sig_key),
+        )
+        .await
+        .map_err(|_| anyhow!("register write timeout"))??;
         match timeout(
             Duration::from_secs(3),
             read_maybe_encrypted_signaling_frame(&mut stream, sig_key),
@@ -433,7 +478,7 @@ impl WakeClient {
             SignalingMessage::RegisterAck {
                 ok: false, message, ..
             } => bail!("signaling rejected wake registration: {message}"),
-            other => bail!("unexpected register response: {other:?}"),
+            _ => bail!("unexpected register response"),
         }
 
         // Strip every SmartPlugWebhook unless its local attempt failed and it was queued for
@@ -450,10 +495,15 @@ impl WakeClient {
             target_device_id: plan.target_device_id.clone(),
             methods: server_methods,
         };
-        write_signaling_frame_auto(&mut stream, &req, sig_key).await?;
+        timeout(
+            Duration::from_secs(3),
+            write_signaling_frame_auto(&mut stream, &req, sig_key),
+        )
+        .await
+        .map_err(|_| anyhow!("wake request write timeout"))??;
 
-        let listen_deadline = tokio::time::Instant::now()
-            + Duration::from_secs(plan.server_listen_secs.clamp(1, 30));
+        let listen_deadline =
+            tokio::time::Instant::now() + Duration::from_secs(plan.server_listen_secs.clamp(1, 30));
 
         while tokio::time::Instant::now() < listen_deadline {
             let remaining = listen_deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -468,7 +518,7 @@ impl WakeClient {
                     target_device_id,
                     stage,
                     detail,
-                })) => {
+                })) if target_device_id == plan.target_device_id => {
                     let ev = WakeProgressEvent {
                         request_id,
                         target_device_id,
@@ -481,15 +531,16 @@ impl WakeClient {
                     }
                     events.push(ev);
                     if matches!(stage, WakeStage::HostServiceOnline | WakeStage::Failed) {
-                        break;
+                        return Ok(());
                     }
                 }
                 Ok(Ok(_)) => continue,
-                Ok(Err(_)) | Err(_) => break,
+                Ok(Err(_)) => bail!("wake progress stream failed before a terminal report"),
+                Err(_) => break,
             }
         }
 
-        Ok(())
+        bail!("wake progress timed out before a terminal report")
     }
 }
 
@@ -1503,6 +1554,57 @@ mod tests {
         assert_eq!(record.public_key_x25519, stored_public);
         server.await.expect("mock registry server task");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn f02_first_upgrade_without_local_record_needs_authenticated_pin_release() {
+        use prismadesk_host::{HostConfig, HostRuntime};
+        use prismadesk_serverd::{ServerConfig, ServerDaemon, signaling::request_pin_release};
+
+        let dir = temp_identity_dir("first-upgrade");
+        let id = "upgrade-host";
+        let key = rand::random::<u128>().to_string();
+        let mut config = ServerConfig::loopback_ephemeral();
+        config.cluster_key = Some(key.clone());
+        let daemon = ServerDaemon::start(config).await.expect("loopback daemon");
+        let registry = daemon.registry();
+        let register = |identity: &DeviceIdentity| {
+            let conn_id = registry.next_conn_id();
+            let (peer, _rx) = registry_peer(
+                id,
+                identity.public_bytes(),
+                conn_id,
+                DeviceRole::WindowsHost,
+            );
+            registry.try_register(peer).map(|()| conn_id)
+        };
+
+        // A pre-upgrade host used a random key and left only a pin on the running server.
+        let old = DeviceIdentity::generate();
+        let old_conn = register(&old).expect("legacy registration");
+        registry.unregister(id, old_conn);
+        assert!(registry.offline_record(id).is_some());
+        assert!(!identity_store::identity_path(&dir, "host", id).exists());
+        let cfg = HostConfig {
+            device_id: id.into(),
+            ..HostConfig::default()
+        };
+        let upgraded = HostRuntime::try_new_with_identity_dir(cfg.clone(), Some(&dir))
+            .expect("create protected identity");
+        assert!(register(upgraded.identity()).is_err());
+        assert!(
+            request_pin_release(daemon.signaling_addr(), id, &key)
+                .await
+                .expect("authenticated operator release")
+        );
+        let restarted = HostRuntime::try_new_with_identity_dir(cfg, Some(&dir))
+            .expect("reuse first-upgrade record");
+        assert!(upgraded.identity().public_bytes() == restarted.identity().public_bytes());
+        register(restarted.identity()).expect("post-release registration");
+        assert!(register(&old).is_err());
+        assert!(register(&DeviceIdentity::generate()).is_err());
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

@@ -88,7 +88,8 @@ struct CliArgs {
     #[arg(long)]
     identity_dir: Option<PathBuf>,
 
-    /// Rotate the persisted host identity after explicit user confirmation.
+    /// Confirm host identity rotation and exit without registering. For a first upgrade,
+    /// release the old pin on serverd instead of rotating an already-created identity.
     #[arg(long, default_value_t = false)]
     rotate_identity: bool,
 
@@ -168,6 +169,21 @@ async fn main() -> Result<()> {
     config.service_mode = args.service_mode;
     config.require_hardware_encoder = args.require_hardware_encoder;
 
+    if args.rotate_identity {
+        HostRuntime::rotate_persisted_identity(&config, args.identity_dir.as_deref())
+            .context("rotate persisted host identity")?;
+        println!(
+            "Rotated the host identity; no registration attempted.\n\
+             1. Verify device ownership and stop any old instances.\n\
+             2. On the server host with PRISMA_CLUSTER_KEY set, run:\n\
+                prismadesk-serverd release-pin --device-id {:?}\n\
+                For a custom signaling port add --server 127.0.0.1:PORT.\n\
+             3. After confirmation, restart this host with the same device ID and identity directory, without --rotate-identity.",
+            config.device_id
+        );
+        return Ok(());
+    }
+
     info!(
         device_id = %config.device_id,
         server = %config.server_addr,
@@ -176,15 +192,6 @@ async fn main() -> Result<()> {
         service_mode = config.service_mode,
         "starting prismadesk-host"
     );
-
-    if args.rotate_identity {
-        HostRuntime::rotate_persisted_identity(&config, args.identity_dir.as_deref())
-            .context("rotate persisted host identity")?;
-        info!(
-            device_id = %config.device_id,
-            "rotated persisted host identity; release any existing server pin before registering the new key"
-        );
-    }
 
     let runtime = HostRuntime::try_new_with_identity_dir(config, args.identity_dir.as_deref())
         .context("load persisted host identity")?;

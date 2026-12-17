@@ -37,6 +37,10 @@
 //! Outbound frames are encrypted once an encrypted inbound frame has been observed, and are
 //! otherwise sent in cleartext (only possible on unkeyed deployments).
 //!
+//! Pin release is a separate, encrypted challenge/response exchange on an unregistered
+//! loopback connection. It is disabled on open clusters. The per-connection challenge prevents
+//! replay of a captured command against a subsequent binding.
+//!
 //! Server-originated messages (`RegisterAck`, `HeartbeatAck`, `PunchCoordinate`,
 //! `PeerOffline`, `BuddyExecuteWol`, `BuddyExecuteWebhook`) are rejected if a client sends them.
 //! The server never sees
@@ -994,6 +998,64 @@ pub fn requires_relay_standby(requester: NatType, host: NatType, prefer_relay: b
     hostile(requester) && hostile(host)
 }
 
+/// Requests a one-time pin release from a running, keyed daemon on the same host.
+///
+/// The operator must first verify device ownership and stop old instances. Both directions
+/// require authenticated encryption with the cluster key, including the acknowledgement.
+/// Returns false if there was no pin. A lost acknowledgement leaves the outcome unknown.
+///
+/// # Errors
+///
+/// Returns an error for invalid arguments, timeout, failed authentication or an old server
+/// that does not support pin release. Never retries a destructive operation automatically.
+pub async fn request_pin_release(
+    server: SocketAddr,
+    device_id: &str,
+    cluster_key: &str,
+) -> Result<bool, SignalingError> {
+    if !server.ip().is_loopback() || device_id.trim().is_empty() || cluster_key.trim().is_empty() {
+        return Err(SignalingError::Protocol(
+            "pin release requires a loopback address, device id and non-empty cluster key".into(),
+        ));
+    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut stream = TcpStream::connect(server).await?;
+        write_encrypted_signaling_frame(
+            &mut stream,
+            &SignalingMessage::BeginPinRelease,
+            cluster_key,
+        )
+        .await?;
+        let (SignalingMessage::PinReleaseChallenge { nonce }, true) =
+            read_maybe_encrypted_signaling_frame_with_flag(&mut stream, Some(cluster_key)).await?
+        else {
+            return Err(SignalingError::Protocol(
+                "invalid pin release challenge".into(),
+            ));
+        };
+        let confirm = SignalingMessage::ReleaseDevicePin {
+            device_id: device_id.to_owned(),
+            nonce,
+        };
+        write_encrypted_signaling_frame(&mut stream, &confirm, cluster_key).await?;
+        match read_maybe_encrypted_signaling_frame_with_flag(&mut stream, Some(cluster_key)).await?
+        {
+            (
+                SignalingMessage::PinReleaseAck {
+                    nonce: echoed,
+                    released,
+                },
+                true,
+            ) if nonce == echoed => Ok(released),
+            _ => Err(SignalingError::Protocol(
+                "invalid pin release acknowledgement".into(),
+            )),
+        }
+    })
+    .await
+    .map_err(|_| SignalingError::Protocol("pin release timed out".into()))?
+}
+
 /// Accept loop for the signaling listener.
 ///
 /// Each accepted connection disables Nagle's algorithm (`TCP_NODELAY`) because signaling frames
@@ -1074,6 +1136,8 @@ struct ConnState {
     conn_id: u64,
     /// Device ID this connection registered as, if any.
     device_id: Option<String>,
+    /// Issued only to an authenticated local operator and consumed by the very next frame.
+    pin_challenge: Option<[u8; 16]>,
     /// TCP address of the peer; reported to clients as `observed_ip`.
     peer_addr: SocketAddr,
     /// Push queue to the connection's writer task.
@@ -1160,6 +1224,7 @@ async fn handle_connection(
     let mut state = ConnState {
         conn_id,
         device_id: None,
+        pin_challenge: None,
         peer_addr,
         tx: tx.clone(),
     };
@@ -1207,7 +1272,7 @@ async fn handle_connection(
             break;
         }
 
-        match handle_message(msg, &mut state, &registry, &relay).await {
+        match handle_message(msg, was_encrypted, &mut state, &registry, &relay).await {
             Ok(ConnAction::Continue) => {}
             Ok(ConnAction::Close) => break,
             Err(err) => {
@@ -1257,11 +1322,54 @@ fn configure_signaling_keepalive(stream: &TcpStream) -> std::io::Result<()> {
 /// closed push queue, and [`SignalingError`] I/O/network errors from WoL dispatch.
 async fn handle_message(
     msg: SignalingMessage,
+    was_encrypted: bool,
     state: &mut ConnState,
     registry: &Arc<PeerRegistry>,
     relay: &Arc<RelayManager>,
 ) -> Result<ConnAction, SignalingError> {
+    let challenge = state.pin_challenge.take();
     match msg {
+        SignalingMessage::BeginPinRelease => {
+            // The framing layer verifies the AEAD tag using registry.cluster_key(). Unlike
+            // ordinary registration, never authorize an open cluster or an existing device.
+            if !was_encrypted
+                || !registry
+                    .cluster_key()
+                    .is_some_and(|key| !key.trim().is_empty())
+                || !state.peer_addr.ip().is_loopback()
+                || state.device_id.is_some()
+            {
+                return Err(SignalingError::Protocol("pin release denied".into()));
+            }
+            let nonce = rand::random();
+            state.pin_challenge = Some(nonce);
+            state
+                .tx
+                .send(SignalingMessage::PinReleaseChallenge { nonce })
+                .await
+                .map_err(|_| SignalingError::Protocol("push channel closed".into()))?;
+            Ok(ConnAction::Continue)
+        }
+        SignalingMessage::ReleaseDevicePin { device_id, nonce } => {
+            if !was_encrypted || challenge != Some(nonce) || device_id.trim().is_empty() {
+                return Err(SignalingError::Protocol(
+                    "invalid pin release confirmation".into(),
+                ));
+            }
+            let released = registry.release_device_pin(&device_id);
+            warn!(
+                observed = %state.peer_addr,
+                device_id = ?device_id,
+                released,
+                "authenticated operator requested device pin release"
+            );
+            state
+                .tx
+                .send(SignalingMessage::PinReleaseAck { nonce, released })
+                .await
+                .map_err(|_| SignalingError::Protocol("push channel closed".into()))?;
+            Ok(ConnAction::Close)
+        }
         SignalingMessage::Register {
             device_id,
             device_name,
@@ -1745,6 +1853,8 @@ async fn handle_message(
 
         // Server-originated messages must never be sent by a client.
         SignalingMessage::RegisterAck { .. }
+        | SignalingMessage::PinReleaseChallenge { .. }
+        | SignalingMessage::PinReleaseAck { .. }
         | SignalingMessage::HeartbeatAck { .. }
         | SignalingMessage::PunchCoordinate { .. }
         | SignalingMessage::PeerOffline { .. }
@@ -2335,6 +2445,100 @@ mod tests {
                     "{host} must fail with a protocol rejection"
                 );
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn pin_release_rejects_open_cleartext_wrong_key_and_replayed_confirmations() {
+        use crate::{ServerConfig, ServerDaemon};
+
+        let key = rand::random::<u128>().to_string();
+        for configured in [None, Some(key.clone())] {
+            let mut config = ServerConfig::loopback_ephemeral();
+            config.cluster_key = configured.clone();
+            let daemon = ServerDaemon::start(config).await.expect("loopback daemon");
+            let addr = daemon.signaling_addr();
+            let registry = daemon.registry();
+            let (peer, _rx) = test_peer("bound", [1; 32], 1);
+            registry.try_register(peer).expect("online binding");
+
+            let mut plain = TcpStream::connect(addr).await.expect("connect");
+            write_signaling_frame(&mut plain, &SignalingMessage::BeginPinRelease)
+                .await
+                .expect("plaintext request");
+            assert!(
+                tokio::time::timeout(
+                    Duration::from_secs(3),
+                    read_maybe_encrypted_signaling_frame_with_flag(
+                        &mut plain,
+                        configured.as_deref()
+                    ),
+                )
+                .await
+                .expect("connection closed")
+                .is_err()
+            );
+            assert!(request_pin_release(addr, "bound", " ").await.is_err());
+            assert!(request_pin_release(addr, "bound", "wrong").await.is_err());
+            assert!(registry.is_online("bound"));
+            if configured.is_none() {
+                daemon.shutdown().await;
+                continue;
+            }
+
+            let mut stream = TcpStream::connect(addr).await.expect("connect");
+            write_encrypted_signaling_frame(&mut stream, &SignalingMessage::BeginPinRelease, &key)
+                .await
+                .expect("request challenge");
+            let (SignalingMessage::PinReleaseChallenge { nonce }, true) =
+                read_maybe_encrypted_signaling_frame_with_flag(&mut stream, Some(&key))
+                    .await
+                    .expect("challenge")
+            else {
+                panic!("expected encrypted challenge");
+            };
+            let confirm = SignalingMessage::ReleaseDevicePin {
+                device_id: "bound".into(),
+                nonce,
+            };
+            write_encrypted_signaling_frame(&mut stream, &confirm, &key)
+                .await
+                .expect("confirm");
+            assert!(matches!(
+                read_maybe_encrypted_signaling_frame_with_flag(&mut stream, Some(&key)).await,
+                Ok((SignalingMessage::PinReleaseAck { released: true, .. }, true))
+            ));
+            assert!(!registry.is_online("bound"));
+            let (new_peer, _rx) = test_peer("bound", [2; 32], 2);
+            registry.try_register(new_peer).expect("new binding");
+            let mut replay = TcpStream::connect(addr).await.expect("reconnect");
+            write_encrypted_signaling_frame(&mut replay, &SignalingMessage::BeginPinRelease, &key)
+                .await
+                .expect("new challenge request");
+            assert!(matches!(
+                read_maybe_encrypted_signaling_frame_with_flag(&mut replay, Some(&key)).await,
+                Ok((SignalingMessage::PinReleaseChallenge { .. }, true))
+            ));
+            write_encrypted_signaling_frame(&mut replay, &confirm, &key)
+                .await
+                .expect("old confirmation");
+            assert!(
+                read_maybe_encrypted_signaling_frame_with_flag(&mut replay, Some(&key))
+                    .await
+                    .is_err()
+            );
+            assert!(registry.is_online("bound"));
+            assert!(
+                request_pin_release(addr, "bound", &key)
+                    .await
+                    .expect("release")
+            );
+            assert!(
+                !request_pin_release(addr, "bound", &key)
+                    .await
+                    .expect("absent")
+            );
+            daemon.shutdown().await;
         }
     }
 

@@ -463,8 +463,8 @@ fn build_client_handle(
 /// is built.
 ///
 /// Returns a heap-allocated handle owned by the caller that must be released with
-/// [`prismadesk_client_destroy`], or `NULL` if the persisted identity is corrupt/unreadable (it
-/// is never replaced implicitly) or the Tokio runtime could not be created.
+/// [`prismadesk_client_destroy`], or `NULL` if the protected identity cannot be loaded or
+/// created, or the Tokio runtime could not be created. Invalid records are not overwritten.
 ///
 /// # Safety
 ///
@@ -1426,7 +1426,7 @@ pub extern "C" fn prismadesk_client_send_clipboard_text(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use prismadesk_proto::WakeMethod;
+    use prismadesk_proto::{WakeMethod, WakeStage};
 
     fn temp_identity_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -1503,13 +1503,15 @@ mod tests {
 
     /// Spawns a mock signaling server that registers into one in-memory `PeerRegistry` and
     /// reports each accepted `Register` frame's `(device_id, public_key_x25519)`.
-    fn start_mock_registry_server() -> (
+    fn start_mock_registry_server(
+        stages: &'static [WakeStage],
+    ) -> (
         std::net::SocketAddr,
         std::sync::mpsc::Receiver<(String, [u8; 32])>,
         std::thread::JoinHandle<()>,
     ) {
         use prismadesk_net::{read_maybe_encrypted_signaling_frame, write_signaling_frame_auto};
-        use prismadesk_proto::{SignalingMessage, WakeStage};
+        use prismadesk_proto::SignalingMessage;
         use prismadesk_serverd::signaling::{PeerRegistry, RegisteredPeer};
 
         let std_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
@@ -1524,7 +1526,8 @@ mod tests {
             runtime.block_on(async move {
                 let listener = tokio::net::TcpListener::from_std(std_listener).expect("listener");
                 let registry = PeerRegistry::new(None);
-                for index in 0..2u64 {
+                for (index, &stage) in stages.iter().enumerate() {
+                    let index = index as u64;
                     let Ok(Ok((mut stream, peer_addr))) =
                         tokio::time::timeout(std::time::Duration::from_secs(10), listener.accept())
                             .await
@@ -1584,13 +1587,26 @@ mod tests {
                             )
                             .await
                         {
+                            if index == 0 {
+                                // Keep the first connection open. A second TCP connection
+                                // here would evict it on a real signaling server.
+                                assert!(
+                                    tokio::time::timeout(
+                                        std::time::Duration::from_millis(150),
+                                        listener.accept()
+                                    )
+                                    .await
+                                    .is_err(),
+                                    "overlapping wake registrations"
+                                );
+                            }
                             let _ = write_signaling_frame_auto(
                                 &mut stream,
                                 &SignalingMessage::WakeProgressReport {
-                                    request_id: 9,
+                                    request_id: 9 + index,
                                     target_device_id: "host-rtx5070ti".to_string(),
-                                    stage: WakeStage::HostServiceOnline,
-                                    detail: "host registered".to_string(),
+                                    stage,
+                                    detail: "mock wake progress".to_string(),
                                 },
                                 None,
                             )
@@ -1609,6 +1625,10 @@ mod tests {
             prismadesk_client_trigger_wake_json(handle, plan_json.as_ptr()),
             PRISMA_OK
         );
+        wait_for_wake(handle)
+    }
+
+    fn wait_for_wake(handle: *mut PrismaClientHandle) -> Vec<String> {
         let mut events = Vec::new();
         for _ in 0..300 {
             let ev_ptr = prismadesk_client_poll_ui_event_json(handle);
@@ -1629,10 +1649,13 @@ mod tests {
         events
     }
 
-    #[test]
-    fn f02_ffi_rebuilt_handle_wakes_twice_with_same_identity() {
-        let dir = temp_identity_dir("wake");
-        let (addr, pubkeys, join) = start_mock_registry_server();
+    fn wake_fixture(
+        addr: std::net::SocketAddr,
+    ) -> (
+        std::net::UdpSocket,
+        CString,
+        impl Fn(*mut PrismaClientHandle),
+    ) {
         let wol_listener = std::net::UdpSocket::bind("127.0.0.1:0").expect("wol socket");
         let wol_port = wol_listener.local_addr().expect("wol addr").port();
         let plan_json = CString::new(
@@ -1650,7 +1673,7 @@ mod tests {
         )
         .expect("cstring");
 
-        let configure = |handle: *mut PrismaClientHandle| {
+        let configure = move |handle: *mut PrismaClientHandle| {
             let cluster = ServerClusterConfig {
                 signaling_endpoint: addr.to_string(),
                 stun_primary: "127.0.0.1:21117".to_string(),
@@ -1666,6 +1689,58 @@ mod tests {
             );
         };
 
+        (wol_listener, plan_json, configure)
+    }
+
+    #[test]
+    fn f02_ffi_concurrent_wakes_finish_and_interrupted_progress_fails() {
+        let dir = temp_identity_dir("concurrent-wake");
+        let (addr, _pubkeys, join) = start_mock_registry_server(&[
+            WakeStage::HostServiceOnline,
+            WakeStage::HostServiceOnline,
+            // The last stream ends after a nonterminal report.
+            WakeStage::MagicPacketSent,
+        ]);
+        let (_wol_listener, plan, configure) = wake_fixture(addr);
+        let handles = [(); 2].map(|()| {
+            let handle =
+                build_client_handle("ffi-parallel".to_string(), true, Some(&dir)).expect("handle");
+            configure(handle);
+            handle
+        });
+        // Both calls return immediately on separate FFI runtimes, before either result.
+        for handle in handles {
+            assert_eq!(
+                prismadesk_client_trigger_wake_json(handle, plan.as_ptr()),
+                PRISMA_OK
+            );
+        }
+        for handle in handles {
+            let events = wait_for_wake(handle);
+            assert!(
+                events
+                    .last()
+                    .is_some_and(|event| event.contains("HostServiceOnline"))
+            );
+        }
+        let interrupted = trigger_wake_and_wait(handles[0], &plan);
+        assert!(interrupted.last().is_some_and(|event| {
+            event.contains("Failed")
+                && event.contains("wake progress stream failed")
+                && event.contains("\"request_id\":11")
+        }));
+        for handle in handles {
+            prismadesk_client_destroy(handle);
+        }
+        join.join().expect("mock server thread");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn f02_ffi_rebuilt_handle_wakes_twice_with_same_identity() {
+        let dir = temp_identity_dir("wake");
+        let (addr, pubkeys, join) = start_mock_registry_server(&[WakeStage::HostServiceOnline; 2]);
+        let (wol_listener, plan_json, configure) = wake_fixture(addr);
         let first = build_client_handle("ffi-wake-device".to_string(), true, Some(&dir))
             .expect("first handle");
         let first_public = unsafe { (*first).identity.public_bytes() };

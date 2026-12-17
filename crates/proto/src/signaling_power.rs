@@ -411,6 +411,28 @@ pub enum SignalingMessage {
         /// When true, the buddy powers the plug off, waits, and then powers it back on.
         power_cycle_if_needed: bool,
     },
+    /// Starts an encrypted, loopback-only operator exchange on an unregistered connection.
+    /// Appended after BuddyExecuteWebhook to preserve all existing bincode discriminants.
+    BeginPinRelease,
+    /// One-use challenge issued by serverd for the next frame on this connection only.
+    PinReleaseChallenge {
+        /// Random challenge preventing reuse of a recorded release command.
+        nonce: [u8; 16],
+    },
+    /// Confirms an operator's request to remove one online binding or offline pin.
+    ReleaseDevicePin {
+        /// Exact device identifier to release.
+        device_id: String,
+        /// The challenge received on this connection.
+        nonce: [u8; 16],
+    },
+    /// Authenticated server response; the operator connection closes after this message.
+    PinReleaseAck {
+        /// Challenge of the acknowledged request.
+        nonce: [u8; 16],
+        /// Whether a binding or pin was present and removed.
+        released: bool,
+    },
 }
 
 /// Progress stages reported while waking a host.
@@ -717,6 +739,29 @@ mod tests {
             webhook_raw[0], 10,
             "BuddyExecuteWebhook must be appended as discriminant 10"
         );
+    }
+
+    #[test]
+    fn pin_release_messages_roundtrip_after_legacy_signaling_variants() {
+        let nonce = [7; 16];
+        let messages = [
+            SignalingMessage::BeginPinRelease,
+            SignalingMessage::PinReleaseChallenge { nonce },
+            SignalingMessage::ReleaseDevicePin {
+                device_id: "test-device".into(),
+                nonce,
+            },
+            SignalingMessage::PinReleaseAck {
+                nonce,
+                released: true,
+            },
+        ];
+        for (index, msg) in messages.iter().enumerate() {
+            let raw = encode_bincode(msg).expect("encode operator message");
+            assert_eq!(raw[0], 11 + index as u8);
+            let decoded: SignalingMessage = decode_bincode(&raw).expect("decode operator message");
+            assert_eq!(&decoded, msg);
+        }
     }
 
     #[test]
