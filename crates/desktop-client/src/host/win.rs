@@ -39,8 +39,8 @@ use prismadesk_host::capture_dxgi_wgc::{
 };
 use prismadesk_host::clipboard_win::WinClipboardManager;
 use prismadesk_host::encode_nvenc::{
-    ClientCodecCaps, GpuCapabilityProfile, NvencSessionConfig, VideoEncoderBackend,
-    create_best_encoder, probe_nvenc_driver_caps,
+    ClientCodecCaps, GpuCapabilityProfile, NvencSessionConfig, create_best_encoder,
+    probe_nvenc_driver_caps,
 };
 use prismadesk_host::input_power::{PowerManager, Win32InputInjector};
 use prismadesk_host::virtual_display::VirtualDisplayController;
@@ -65,6 +65,11 @@ use crate::decode::find_ffmpeg;
 
 mod keyframe_recovery;
 use keyframe_recovery::KeyframeRecovery;
+mod nvenc_track;
+use nvenc_track::NvencTrack;
+/// Session-facing first-frame fallback error marker and predicate.
+#[allow(unused_imports)]
+pub use nvenc_track::{TERMINAL_VIDEO_ENCODE_PREFIX, is_terminal_video_error};
 
 /// Tracks whether host physical monitors are currently blanked by Privacy Mode so reconnects
 /// never accidentally wake the blanked physical panels.
@@ -80,8 +85,9 @@ enum Capture {
 
 /// Per-display encoder kept in the `WinBackend::tracks` map, keyed by `display_id`.
 enum Track {
-    /// NVENC hardware encoder used with the DXGI capture path.
-    Nvenc(Box<dyn VideoEncoderBackend>),
+    /// NVENC hardware encoder used with the DXGI capture path, including first-frame fallback
+    /// state.
+    Nvenc(NvencTrack),
     /// External ffmpeg `libx264` process used when Media Foundation is unavailable.
     Ffmpeg(FfmpegEncoder),
     /// Media Foundation H.264 transform, normally the system software encoder.
@@ -95,6 +101,17 @@ enum SoftwareEncoder {
     Mf,
     /// External ffmpeg x264.
     Ffmpeg,
+}
+
+/// Separates the user's requested quality tier from the tier of the actual encoded bitstream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrackQualityReport {
+    /// Quality tier requested by the controller.
+    pub requested: EncodeQualityMode,
+    /// Quality tier actually used for the negotiated codec and chroma.
+    pub actual: EncodeQualityMode,
+    /// Why the actual tier or compatibility codec differs from the original request.
+    pub degradation_reason: Option<&'static str>,
 }
 
 /// Windows implementation of [`HostBackend`].
@@ -124,6 +141,10 @@ pub struct WinBackend {
     /// Per-display keyframe recovery state. A request stays pending until an encoded output
     /// confirms a keyframe, and fallback requests after failed invalidation are rate-limited.
     keyframe_recovery: KeyframeRecovery,
+    /// Requested and actual quality tiers by `display_id`, including any degradation reason.
+    quality_reports: BTreeMap<u32, TrackQualityReport>,
+    /// Actual negotiated profile by `display_id`, updated by `configure_track` and fallbacks.
+    profiles: BTreeMap<u32, TrackProfile>,
     /// Local mouse / keyboard injector, or a recorder when dry-run input is enabled.
     input: Win32InputInjector,
     /// Local power / SAS command executor, in dry-run mode as set by `PowerManager::new`.
@@ -199,6 +220,8 @@ impl WinBackend {
                 tracks: BTreeMap::new(),
                 latest_cursor: BTreeMap::new(),
                 keyframe_recovery: KeyframeRecovery::new(),
+                quality_reports: BTreeMap::new(),
+                profiles: BTreeMap::new(),
                 input,
                 power,
                 clipboard: WinClipboardManager::new().with_dry_run(dry_run),
@@ -250,6 +273,8 @@ impl WinBackend {
             tracks: BTreeMap::new(),
             latest_cursor: BTreeMap::new(),
             keyframe_recovery: KeyframeRecovery::new(),
+            quality_reports: BTreeMap::new(),
+            profiles: BTreeMap::new(),
             input,
             power,
             clipboard: WinClipboardManager::new().with_dry_run(dry_run),
@@ -258,6 +283,49 @@ impl WinBackend {
             _dry_run: dry_run,
             ffmpeg,
         })
+    }
+
+    /// Returns the requested and actual quality tiers most recently applied to `display_id`.
+    ///
+    /// The requested tier always keeps the controller's original request; every difference from
+    /// the actual tier or codec/chroma carries a degradation reason.
+    #[allow(dead_code)]
+    pub fn quality_report(&self, display_id: u32) -> Option<TrackQualityReport> {
+        self.quality_reports.get(&display_id).copied()
+    }
+
+    /// Returns the actual profile most recently applied to `display_id`, if its track exists.
+    #[allow(dead_code)]
+    pub fn track_profile(&self, display_id: u32) -> Option<TrackProfile> {
+        self.profiles.get(&display_id).copied()
+    }
+
+    /// Takes the profile that must be re-announced via `ConfigureVideoTrack` after the track
+    /// switched to H.264 4:2:0 on its first-frame failure.
+    ///
+    /// Returns `Some` exactly once per successful first-frame fallback. The session layer calls
+    /// this after `capture_and_encode` succeeds and sends `ConfigureVideoTrack` with the returned
+    /// profile so the peer learns the actual codec, chroma and quality tier.
+    #[allow(dead_code)]
+    pub fn take_profile_update(&mut self, display_id: u32) -> Option<TrackProfile> {
+        match self.tracks.get_mut(&display_id) {
+            Some(Track::Nvenc(track)) => track.take_profile_update(),
+            _ => None,
+        }
+    }
+
+    /// Stores a quality report and makes every tier downgrade visible in the host log.
+    fn record_quality_report(&mut self, display_id: u32, report: TrackQualityReport) {
+        if report.actual != report.requested {
+            warn!(
+                display_id,
+                requested_quality = ?report.requested,
+                actual_quality = ?report.actual,
+                reason = report.degradation_reason,
+                "video quality request degraded"
+            );
+        }
+        self.quality_reports.insert(display_id, report);
     }
 
     /// Looks up the descriptor of `display_id` in the current topology.
@@ -386,13 +454,93 @@ fn try_nvenc_path() -> Option<(
     Some((dxgi, gpu, device, topology))
 }
 
+/// Returns the quality tier that the desktop host actually applies to a codec/chroma pair.
+///
+/// Visual-lossless 4:4:4 requires one of the two 4:4:4 reconstruction paths. Every single-stream
+/// 4:2:0 encode is reported as adaptive lossy, regardless of which codec carries it.
+fn actual_quality_mode(
+    codec: VideoCodec,
+    chroma: ChromaFormat,
+    requested: EncodeQualityMode,
+) -> EncodeQualityMode {
+    match requested {
+        EncodeQualityMode::AdaptiveWan => EncodeQualityMode::AdaptiveWan,
+        EncodeQualityMode::VisualLossless444 => match chroma {
+            ChromaFormat::Yuv444Native | ChromaFormat::Yuv444DualNv12 => {
+                EncodeQualityMode::VisualLossless444
+            }
+            _ => EncodeQualityMode::AdaptiveWan,
+        },
+        EncodeQualityMode::HardwareLossless => match (codec, chroma) {
+            (VideoCodec::Hevc, ChromaFormat::Yuv444Native) => EncodeQualityMode::HardwareLossless,
+            (_, ChromaFormat::Yuv444Native | ChromaFormat::Yuv444DualNv12) => {
+                EncodeQualityMode::VisualLossless444
+            }
+            _ => EncodeQualityMode::AdaptiveWan,
+        },
+    }
+}
+
+/// Builds the persisted per-track report without losing the original user request.
+fn track_quality_report(
+    requested: EncodeQualityMode,
+    codec: VideoCodec,
+    chroma: ChromaFormat,
+    negotiated_reason: Option<&'static str>,
+) -> TrackQualityReport {
+    let actual = actual_quality_mode(codec, chroma, requested);
+    let degradation_reason = negotiated_reason.or((actual != requested).then_some(
+        "requested quality tier is unavailable for the actual codec/chroma; using a lower lossy tier",
+    ));
+    TrackQualityReport {
+        requested,
+        actual,
+        degradation_reason,
+    }
+}
+
+/// Applies the desktop host's actual-tier rule before the configuration reaches the encoder.
+fn normalize_actual_quality(mut cfg: NvencSessionConfig) -> NvencSessionConfig {
+    let report = track_quality_report(
+        cfg.requested_quality_mode,
+        cfg.codec,
+        cfg.chroma,
+        cfg.degradation_reason,
+    );
+    cfg.quality_mode = report.actual;
+    cfg.degradation_reason = report.degradation_reason;
+    cfg
+}
+
+/// Builds the announced track profile from the configuration an encoder actually applies.
+fn track_profile_from_config(cfg: &NvencSessionConfig) -> TrackProfile {
+    let report = track_quality_report(
+        cfg.requested_quality_mode,
+        cfg.codec,
+        cfg.chroma,
+        cfg.degradation_reason,
+    );
+    TrackProfile {
+        codec: cfg.codec,
+        chroma: cfg.chroma,
+        bit_depth: cfg.bit_depth,
+        quality_mode: report.actual,
+        width: cfg.width,
+        height: cfg.height,
+        target_fps: cfg.target_fps,
+        max_bitrate_kbps: cfg.max_bitrate_kbps,
+        intra_refresh: cfg.intra_refresh,
+    }
+}
+
 /// Guards the negotiated codec/chroma pair against the client's explicit decode capabilities.
 ///
 /// Native HEVC/AV1 support also covers that codec's 4:2:0 form. Without that explicit codec bit,
 /// the Dual-NV12 shader proves only H.264 substream decoding. Unsupported input falls back to
 /// H.264 Dual-NV12 only when that layout was already selected; otherwise it uses terminal H.264
 /// 4:2:0 (`chroma_format_idc = 1`, dual-NV12 disabled) and records the reason.
-fn baseline_codec(mut cfg: NvencSessionConfig, caps: &ClientCaps) -> NvencSessionConfig {
+fn baseline_codec(cfg: NvencSessionConfig, caps: &ClientCaps) -> NvencSessionConfig {
+    let mut cfg = normalize_actual_quality(cfg);
     let can_decode = match (cfg.codec, cfg.chroma) {
         (VideoCodec::H264, ChromaFormat::Yuv420) => true,
         (VideoCodec::H264, ChromaFormat::Yuv444DualNv12) => caps.supports_dual_nv12_shader,
@@ -429,14 +577,74 @@ fn baseline_codec(mut cfg: NvencSessionConfig, caps: &ClientCaps) -> NvencSessio
         ChromaFormat::Yuv420
     };
     cfg.bit_depth = ColorBitDepth::Bit8Sdr;
-    cfg.quality_mode =
-        NvencSessionConfig::actual_quality_mode(cfg.codec, cfg.chroma, cfg.requested_quality_mode);
+    cfg.quality_mode = actual_quality_mode(cfg.codec, cfg.chroma, cfg.requested_quality_mode);
     cfg.degradation_reason = Some(reason);
     cfg.tuning_info = NvEncTuningInfo::UltraLowLatency;
     cfg.const_qp = None;
     cfg.chroma_format_idc = 1;
     cfg.dual_nv12_mode = use_dual;
     cfg
+}
+
+/// Common keyframe submission boundary for the two GDI software encoders.
+trait SoftwareEncode {
+    /// Submits one keyframe request, restarting the encoder only when its native force operation
+    /// is unavailable.
+    fn submit_keyframe(&mut self) -> Result<(), String>;
+
+    /// Feeds one frame and drains every output that is ready.
+    fn encode(&mut self, pixels: &[u8]) -> Result<Vec<EncodedFrame>, String>;
+}
+
+impl SoftwareEncode for MfEncoder {
+    fn submit_keyframe(&mut self) -> Result<(), String> {
+        // Rebuilding the transform would cost its whole look-ahead again.
+        if let Err(err) = self.force_keyframe() {
+            warn!("encoder cannot force a keyframe ({err}); restarting it");
+            self.restart()?;
+        }
+        Ok(())
+    }
+
+    fn encode(&mut self, pixels: &[u8]) -> Result<Vec<EncodedFrame>, String> {
+        MfEncoder::encode(self, pixels)
+    }
+}
+
+impl SoftwareEncode for FfmpegEncoder {
+    fn submit_keyframe(&mut self) -> Result<(), String> {
+        self.restart()
+    }
+
+    fn encode(&mut self, pixels: &[u8]) -> Result<Vec<EncodedFrame>, String> {
+        FfmpegEncoder::encode(self, pixels)
+    }
+}
+
+/// Submits a pending keyframe at most once, then keeps feeding input until its IDR is drained.
+fn encode_software<E: SoftwareEncode>(
+    recovery: &mut KeyframeRecovery,
+    display_id: u32,
+    encoder: &mut E,
+    pixels: &[u8],
+) -> Result<Vec<EncodedFrame>, String> {
+    if recovery.needs_submission(display_id) {
+        encoder.submit_keyframe()?;
+        recovery.force_submitted(display_id);
+    }
+    let frames = match encoder.encode(pixels) {
+        Ok(frames) => frames,
+        Err(err) => {
+            recovery.encode_failed(display_id);
+            return Err(err);
+        }
+    };
+    if recovery.pending(display_id)
+        && keyframe_recovery::outputs_confirm_keyframe(frames.iter().map(|frame| frame.is_keyframe))
+    {
+        recovery.keyframe_confirmed(display_id);
+    }
+    Ok(frames)
 }
 
 impl HostBackend for WinBackend {
@@ -509,33 +717,40 @@ impl HostBackend for WinBackend {
                 );
                 let cfg = baseline_codec(cfg, &caps);
                 let actual = match self.tracks.get_mut(&display_id) {
-                    Some(Track::Nvenc(encoder)) => {
-                        encoder
-                            .reconfigure(cfg)
-                            .map_err(|e| format!("NVENC reconfigure: {e}"))?;
-                        encoder.config().clone()
+                    Some(Track::Nvenc(track)) => {
+                        track.reconfigure(cfg)?;
+                        track.config().clone()
                     }
                     _ => {
                         let encoder = create_best_encoder(cfg, self.d3d11_device);
                         if !encoder.is_hardware() {
                             return Err("NVENC 硬件编码器创建失败".into());
                         }
-                        let active = encoder.config().clone();
-                        self.tracks.insert(display_id, Track::Nvenc(encoder));
+                        let track = NvencTrack::new(encoder);
+                        let active = track.config().clone();
+                        self.tracks.insert(display_id, Track::Nvenc(track));
                         active
                     }
                 };
+                let quality_report = track_quality_report(
+                    quality,
+                    actual.codec,
+                    actual.chroma,
+                    actual.degradation_reason,
+                );
                 let profile = TrackProfile {
                     codec: actual.codec,
                     chroma: actual.chroma,
                     bit_depth: actual.bit_depth,
-                    quality_mode: actual.quality_mode,
+                    quality_mode: quality_report.actual,
                     width: actual.width,
                     height: actual.height,
                     target_fps: actual.target_fps,
                     max_bitrate_kbps: actual.max_bitrate_kbps,
                     intra_refresh: actual.intra_refresh,
                 };
+                self.profiles.insert(display_id, profile);
+                self.record_quality_report(display_id, quality_report);
                 Ok(profile)
             }
             Capture::Gdi(ref mut gdi) => {
@@ -546,31 +761,20 @@ impl HostBackend for WinBackend {
                     display.width as i32,
                     display.height as i32,
                 )?;
-                let quality_mode = NvencSessionConfig::actual_quality_mode(
-                    VideoCodec::H264,
-                    ChromaFormat::Yuv420,
-                    quality,
-                );
-                if quality_mode != quality {
-                    warn!(
-                        display_id,
-                        requested_quality = ?quality,
-                        actual_quality = ?quality_mode,
-                        reason = "GDI H.264 4:2:0 cannot provide HEVC 4:4:4 const-QP-0 lossless",
-                        "video quality request degraded"
-                    );
-                }
+                let quality_report =
+                    track_quality_report(quality, VideoCodec::H264, ChromaFormat::Yuv420, None);
                 let profile = TrackProfile {
                     codec: VideoCodec::H264,
                     chroma: ChromaFormat::Yuv420,
                     bit_depth: ColorBitDepth::Bit8Sdr,
-                    quality_mode,
+                    quality_mode: quality_report.actual,
                     width: display.width,
                     height: display.height,
                     target_fps,
                     max_bitrate_kbps,
                     intra_refresh: false,
                 };
+                self.profiles.insert(display_id, profile);
                 // Every (re)configuration starts a fresh encoder, whose first frame is an IDR.
                 let track = match self.software {
                     SoftwareEncoder::Mf => Track::Mf(MfEncoder::new(
@@ -595,6 +799,10 @@ impl HostBackend for WinBackend {
                     }
                 };
                 self.tracks.insert(display_id, track);
+                // A fresh software encoder already owes an initial IDR; do not restart it when
+                // SetStreaming immediately asks for a keyframe.
+                self.keyframe_recovery.encoder_started(display_id);
+                self.record_quality_report(display_id, quality_report);
                 Ok(profile)
             }
         }
@@ -605,6 +813,8 @@ impl HostBackend for WinBackend {
     fn close_track(&mut self, display_id: u32) {
         self.tracks.remove(&display_id);
         self.keyframe_recovery.remove(display_id);
+        self.quality_reports.remove(&display_id);
+        self.profiles.remove(&display_id);
         if let Capture::Gdi(ref mut gdi) = self.capture {
             gdi.remove_surface(display_id);
         }
@@ -618,25 +828,32 @@ impl HostBackend for WinBackend {
     /// `timeout_ms`; a timeout with no new frame still moves any pending cursor update into
     /// `latest_cursor` and returns an empty vector. Cursor updates attached to a captured frame
     /// are buffered the same way. `host_encode_us` is the larger of the measured encode time
-    /// and the value reported by the encoder. On the GDI path a keyframe request is forwarded
-    /// to the Media Foundation encoder (restarting it if the transform refuses to force one) or
-    /// restarts the FFmpeg process.
+    /// and the value reported by the encoder. On the GDI path a keyframe request is submitted
+    /// once to Media Foundation (restarting only if the transform refuses to force one) or FFmpeg;
+    /// later polls feed frames and drain asynchronous output until an IDR confirms the request.
+    /// On the DXGI path a first-frame NVENC failure triggers the single H.264 4:2:0 compatibility
+    /// retry (forced IDR, actual profile exposed through `take_profile_update`). If H.264 4:2:0 also
+    /// fails, the returned error starts with [`TERMINAL_VIDEO_ENCODE_PREFIX`] and the track is not
+    /// rebuilt again.
     ///
     /// # Errors
     ///
     /// Returns an error when the display has no encoder, capture times out with an error, or
-    /// the encoder rejects the frame.
+    /// the encoder rejects the frame. A terminal H.264 4:2:0 failure is distinguishable with
+    /// [`is_terminal_video_error`].
     fn capture_and_encode(
         &mut self,
         display_id: u32,
         timeout_ms: u32,
     ) -> Result<Vec<EncodedFrame>, String> {
         let pending_force = self.keyframe_recovery.pending(display_id);
+        let submit_force = self.keyframe_recovery.needs_submission(display_id);
         match self.capture {
             Capture::Dxgi(ref mut dxgi) => {
-                let Some(Track::Nvenc(encoder)) = self.tracks.get_mut(&display_id) else {
+                if !matches!(self.tracks.get(&display_id), Some(Track::Nvenc(_))) {
                     return Err(format!("display {display_id} has no encoder"));
-                };
+                }
+                let device = self.d3d11_device;
                 let frame = dxgi
                     .capture_next_frame(CaptureTarget::DesktopDisplay { display_id }, timeout_ms)
                     .map_err(|e| format!("capture: {e}"))?;
@@ -651,9 +868,36 @@ impl HostBackend for WinBackend {
                     self.latest_cursor.insert(display_id, cur);
                 }
                 let started = Instant::now();
-                let outputs = encoder
-                    .encode_frame(&frame, pending_force)
-                    .map_err(|e| format!("NVENC encode: {e}"))?;
+                let step = {
+                    let Some(Track::Nvenc(track)) = self.tracks.get_mut(&display_id) else {
+                        return Err(format!("display {display_id} has no encoder"));
+                    };
+                    match track
+                        .encode_frame(&frame, submit_force, |cfg| create_best_encoder(cfg, device))
+                    {
+                        Ok(step) => step,
+                        Err(err) => {
+                            self.keyframe_recovery.encode_failed(display_id);
+                            return Err(err);
+                        }
+                    }
+                };
+                if step.fallback_applied {
+                    let (profile, report) = match self.tracks.get(&display_id) {
+                        Some(Track::Nvenc(track)) => (track.profile(), track.quality_report()),
+                        _ => {
+                            return Err(format!(
+                                "display {display_id} lost its encoder after first-frame fallback"
+                            ));
+                        }
+                    };
+                    self.profiles.insert(display_id, profile);
+                    self.record_quality_report(display_id, report);
+                }
+                let outputs = step.outputs;
+                if submit_force {
+                    self.keyframe_recovery.force_submitted(display_id);
+                }
                 let candidate = keyframe_recovery::outputs_confirm_keyframe(
                     outputs.iter().map(|out| out.is_keyframe),
                 );
@@ -677,33 +921,15 @@ impl HostBackend for WinBackend {
             }
             Capture::Gdi(ref mut gdi) => {
                 let pixels = gdi.capture_display(display_id)?;
-                let frames = match self.tracks.get_mut(&display_id) {
+                match self.tracks.get_mut(&display_id) {
                     Some(Track::Mf(encoder)) => {
-                        if pending_force {
-                            // Rebuilding the encoder would cost its whole look-ahead again.
-                            if let Err(err) = encoder.force_keyframe() {
-                                warn!("encoder cannot force a keyframe ({err}); restarting it");
-                                encoder.restart()?;
-                            }
-                        }
-                        encoder.encode(pixels)?
+                        encode_software(&mut self.keyframe_recovery, display_id, encoder, pixels)
                     }
                     Some(Track::Ffmpeg(encoder)) => {
-                        if pending_force {
-                            encoder.restart()?;
-                        }
-                        encoder.encode(pixels)?
+                        encode_software(&mut self.keyframe_recovery, display_id, encoder, pixels)
                     }
-                    _ => return Err(format!("display {display_id} has no encoder")),
-                };
-                if pending_force
-                    && keyframe_recovery::outputs_confirm_keyframe(
-                        frames.iter().map(|frame| frame.is_keyframe),
-                    )
-                {
-                    self.keyframe_recovery.keyframe_confirmed(display_id);
+                    _ => Err(format!("display {display_id} has no encoder")),
                 }
-                Ok(frames)
             }
         }
     }
@@ -747,9 +973,11 @@ impl HostBackend for WinBackend {
             return;
         }
         let outcome = match self.tracks.get_mut(&display_id) {
-            Some(Track::Nvenc(encoder)) => {
-                Some(encoder.invalidate_reference_frames(damaged_frame_id, last_good_frame_id))
-            }
+            Some(Track::Nvenc(track)) => Some(
+                track
+                    .encoder_mut()
+                    .invalidate_reference_frames(damaged_frame_id, last_good_frame_id),
+            ),
             // A software encoder cannot drop a reference; the next frame after a restart is an IDR.
             Some(Track::Ffmpeg(_)) | Some(Track::Mf(_)) | None => None,
         };
@@ -2003,6 +2231,210 @@ impl Drop for FfmpegEncoder {
 mod tests {
     use super::*;
 
+    struct AsyncFakeEncoder {
+        restarts: usize,
+        empty_outputs: usize,
+        initial_idr: bool,
+        queued_idr: bool,
+        fail_once: bool,
+    }
+
+    impl AsyncFakeEncoder {
+        fn delayed(empty_outputs: usize) -> Self {
+            Self {
+                restarts: 0,
+                empty_outputs,
+                initial_idr: false,
+                queued_idr: false,
+                fail_once: false,
+            }
+        }
+
+        fn output(is_keyframe: bool) -> EncodedFrame {
+            EncodedFrame {
+                substream_id: 0,
+                frame_id: 1,
+                is_keyframe,
+                is_intra_refresh: false,
+                host_encode_us: 1,
+                format_tag: format_tag(VideoCodec::H264, ChromaFormat::Yuv420),
+                bitstream: Bytes::from_static(&[0]),
+            }
+        }
+    }
+
+    impl SoftwareEncode for AsyncFakeEncoder {
+        fn submit_keyframe(&mut self) -> Result<(), String> {
+            self.restarts += 1;
+            self.queued_idr = true;
+            Ok(())
+        }
+
+        fn encode(&mut self, _pixels: &[u8]) -> Result<Vec<EncodedFrame>, String> {
+            if self.fail_once {
+                self.fail_once = false;
+                return Err("recoverable test encode failure".into());
+            }
+            if self.empty_outputs > 0 {
+                self.empty_outputs -= 1;
+                return Ok(Vec::new());
+            }
+            let is_keyframe = self.initial_idr || self.queued_idr;
+            self.initial_idr = false;
+            self.queued_idr = false;
+            Ok(vec![Self::output(is_keyframe)])
+        }
+    }
+
+    #[test]
+    fn software_keyframe_request_restarts_async_encoder_only_once() {
+        let mut recovery = KeyframeRecovery::new();
+        let mut encoder = AsyncFakeEncoder::delayed(3);
+        recovery.request_keyframe(0);
+
+        for poll in 0..3 {
+            let frames = encode_software(&mut recovery, 0, &mut encoder, &[]).unwrap();
+            assert!(
+                frames.is_empty(),
+                "poll {poll} unexpectedly produced output"
+            );
+            assert_eq!(
+                encoder.restarts, 1,
+                "poll {poll} restarted the encoder again"
+            );
+            assert!(recovery.pending(0));
+            assert!(!recovery.needs_submission(0));
+        }
+
+        let frames = encode_software(&mut recovery, 0, &mut encoder, &[]).unwrap();
+        assert_eq!(frames.len(), 1);
+        assert!(frames[0].is_keyframe);
+        assert_eq!(encoder.restarts, 1);
+        assert!(!recovery.pending(0));
+
+        let frames = encode_software(&mut recovery, 0, &mut encoder, &[]).unwrap();
+        assert!(!frames[0].is_keyframe);
+        assert_eq!(encoder.restarts, 1);
+    }
+
+    #[test]
+    fn software_keyframe_submission_retries_only_after_encode_failure() {
+        let mut recovery = KeyframeRecovery::new();
+        let mut encoder = AsyncFakeEncoder::delayed(0);
+        encoder.fail_once = true;
+        recovery.request_keyframe(0);
+
+        assert!(encode_software(&mut recovery, 0, &mut encoder, &[]).is_err());
+        assert_eq!(encoder.restarts, 1);
+        assert!(recovery.needs_submission(0));
+
+        let frames = encode_software(&mut recovery, 0, &mut encoder, &[]).unwrap();
+        assert!(frames[0].is_keyframe);
+        assert_eq!(encoder.restarts, 2);
+        assert!(!recovery.pending(0));
+    }
+
+    #[test]
+    fn fresh_software_encoder_uses_initial_idr_without_another_restart() {
+        let mut recovery = KeyframeRecovery::new();
+        let mut encoder = AsyncFakeEncoder::delayed(0);
+        encoder.initial_idr = true;
+        recovery.encoder_started(0);
+        recovery.request_keyframe(0);
+
+        let frames = encode_software(&mut recovery, 0, &mut encoder, &[]).unwrap();
+        assert!(frames[0].is_keyframe);
+        assert_eq!(encoder.restarts, 0);
+        assert!(!recovery.pending(0));
+    }
+
+    #[test]
+    fn visual_lossless_request_on_420_is_adaptive_with_reason() {
+        for codec in [VideoCodec::Hevc, VideoCodec::Av1, VideoCodec::H264] {
+            let report = track_quality_report(
+                EncodeQualityMode::VisualLossless444,
+                codec,
+                ChromaFormat::Yuv420,
+                None,
+            );
+            assert_eq!(report.requested, EncodeQualityMode::VisualLossless444);
+            assert_eq!(report.actual, EncodeQualityMode::AdaptiveWan);
+            assert!(report.degradation_reason.is_some());
+        }
+    }
+
+    #[test]
+    fn actual_quality_rule_covers_adaptive_444_and_hardware_lossless() {
+        let codecs = [VideoCodec::Hevc, VideoCodec::Av1, VideoCodec::H264];
+        let chromas = [
+            ChromaFormat::Yuv444Native,
+            ChromaFormat::Yuv444DualNv12,
+            ChromaFormat::Yuv420,
+            ChromaFormat::LosslessDirtyTile,
+        ];
+        for codec in codecs {
+            for chroma in chromas {
+                assert_eq!(
+                    actual_quality_mode(codec, chroma, EncodeQualityMode::AdaptiveWan),
+                    EncodeQualityMode::AdaptiveWan
+                );
+            }
+            for chroma in [ChromaFormat::Yuv444Native, ChromaFormat::Yuv444DualNv12] {
+                assert_eq!(
+                    actual_quality_mode(codec, chroma, EncodeQualityMode::VisualLossless444),
+                    EncodeQualityMode::VisualLossless444
+                );
+            }
+        }
+
+        assert_eq!(
+            actual_quality_mode(
+                VideoCodec::Hevc,
+                ChromaFormat::Yuv444Native,
+                EncodeQualityMode::HardwareLossless,
+            ),
+            EncodeQualityMode::HardwareLossless
+        );
+        assert_eq!(
+            actual_quality_mode(
+                VideoCodec::H264,
+                ChromaFormat::Yuv444DualNv12,
+                EncodeQualityMode::HardwareLossless,
+            ),
+            EncodeQualityMode::VisualLossless444
+        );
+        assert_eq!(
+            actual_quality_mode(
+                VideoCodec::Hevc,
+                ChromaFormat::Yuv420,
+                EncodeQualityMode::HardwareLossless,
+            ),
+            EncodeQualityMode::AdaptiveWan
+        );
+    }
+
+    #[test]
+    fn old_client_visual_lossless_baseline_reports_actual_adaptive_tier() {
+        let cfg = NvencSessionConfig::negotiate(
+            &GpuCapabilityProfile::rtx_5070_ti(),
+            &ClientCodecCaps::default(),
+            EncodeQualityMode::VisualLossless444,
+            1920,
+            1080,
+            60,
+            20_000,
+        );
+        let actual = baseline_codec(cfg, &ClientCaps::default());
+        assert_eq!(actual.codec, VideoCodec::H264);
+        assert_eq!(actual.chroma, ChromaFormat::Yuv420);
+        assert_eq!(
+            actual.requested_quality_mode,
+            EncodeQualityMode::VisualLossless444
+        );
+        assert_eq!(actual.quality_mode, EncodeQualityMode::AdaptiveWan);
+        assert!(actual.degradation_reason.is_some());
+    }
+
     #[test]
     fn e10_baseline_codec_checks_codec_and_chroma_separately() {
         let client = ClientCaps {
@@ -2069,5 +2501,177 @@ mod tests {
         wake_local_displays();
         assert!(PRIVACY_BLANK_ACTIVE.load(Ordering::Acquire));
         PRIVACY_BLANK_ACTIVE.store(false, Ordering::Release);
+    }
+
+    #[test]
+    fn visual_lossless_444_paths_keep_requested_tier_without_degradation() {
+        for codec in [VideoCodec::Hevc, VideoCodec::Av1, VideoCodec::H264] {
+            for chroma in [ChromaFormat::Yuv444Native, ChromaFormat::Yuv444DualNv12] {
+                let report =
+                    track_quality_report(EncodeQualityMode::VisualLossless444, codec, chroma, None);
+                assert_eq!(report.requested, EncodeQualityMode::VisualLossless444);
+                assert_eq!(report.actual, EncodeQualityMode::VisualLossless444);
+                assert!(report.degradation_reason.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn adaptive_wan_request_stays_adaptive_for_every_codec_and_chroma() {
+        for codec in [VideoCodec::Hevc, VideoCodec::Av1, VideoCodec::H264] {
+            for chroma in [
+                ChromaFormat::Yuv444Native,
+                ChromaFormat::Yuv444DualNv12,
+                ChromaFormat::Yuv420,
+                ChromaFormat::LosslessDirtyTile,
+            ] {
+                let report =
+                    track_quality_report(EncodeQualityMode::AdaptiveWan, codec, chroma, None);
+                assert_eq!(report.requested, EncodeQualityMode::AdaptiveWan);
+                assert_eq!(report.actual, EncodeQualityMode::AdaptiveWan);
+                assert!(report.degradation_reason.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn normalize_actual_quality_downgrades_420_configs_for_all_codecs() {
+        let host = GpuCapabilityProfile::rtx_5070_ti();
+        let client = ClientCodecCaps {
+            supports_hevc_444_hw: true,
+            supports_av1_444_hw: true,
+            supports_dual_nv12_shader: false,
+            supports_hdr10: false,
+            max_refresh_hz: 60,
+        };
+        for codec in [VideoCodec::Hevc, VideoCodec::Av1, VideoCodec::H264] {
+            let mut legacy = NvencSessionConfig::negotiate(
+                &host,
+                &client,
+                EncodeQualityMode::VisualLossless444,
+                1920,
+                1080,
+                60,
+                20_000,
+            );
+            // Simulate an encoder configuration that still carries the request on a 4:2:0 stream.
+            legacy.codec = codec;
+            legacy.chroma = ChromaFormat::Yuv420;
+            legacy.dual_nv12_mode = false;
+            legacy.chroma_format_idc = 1;
+            legacy.quality_mode = EncodeQualityMode::VisualLossless444;
+            legacy.degradation_reason = None;
+
+            let normalized = normalize_actual_quality(legacy);
+            assert_eq!(normalized.codec, codec);
+            assert_eq!(normalized.chroma, ChromaFormat::Yuv420);
+            assert_eq!(
+                normalized.requested_quality_mode,
+                EncodeQualityMode::VisualLossless444
+            );
+            assert_eq!(normalized.quality_mode, EncodeQualityMode::AdaptiveWan);
+            assert!(normalized.degradation_reason.is_some());
+            let profile = track_profile_from_config(&normalized);
+            assert_eq!(profile.quality_mode, EncodeQualityMode::AdaptiveWan);
+        }
+    }
+
+    #[test]
+    fn negotiated_444_and_dual_nv12_profiles_stay_visual_lossless() {
+        let host = GpuCapabilityProfile::rtx_5070_ti();
+        let native_caps = ClientCaps {
+            supports_hevc_444_hw: true,
+            supports_av1_444_hw: true,
+            supports_dual_nv12_shader: false,
+            supports_hdr10: false,
+            max_refresh_hz: 60,
+        };
+        let native = baseline_codec(
+            NvencSessionConfig::negotiate(
+                &host,
+                &ClientCodecCaps {
+                    supports_hevc_444_hw: true,
+                    supports_av1_444_hw: true,
+                    supports_dual_nv12_shader: false,
+                    supports_hdr10: false,
+                    max_refresh_hz: 60,
+                },
+                EncodeQualityMode::VisualLossless444,
+                1920,
+                1080,
+                60,
+                20_000,
+            ),
+            &native_caps,
+        );
+        assert_eq!(native.chroma, ChromaFormat::Yuv444Native);
+        assert_eq!(
+            native.requested_quality_mode,
+            EncodeQualityMode::VisualLossless444
+        );
+        assert_eq!(native.quality_mode, EncodeQualityMode::VisualLossless444);
+        assert_eq!(
+            track_profile_from_config(&native).quality_mode,
+            EncodeQualityMode::VisualLossless444
+        );
+
+        let dual_caps = ClientCaps {
+            supports_hevc_444_hw: false,
+            supports_av1_444_hw: false,
+            supports_dual_nv12_shader: true,
+            supports_hdr10: false,
+            max_refresh_hz: 60,
+        };
+        let dual = baseline_codec(
+            NvencSessionConfig::negotiate(
+                &host,
+                &ClientCodecCaps {
+                    supports_hevc_444_hw: false,
+                    supports_av1_444_hw: false,
+                    supports_dual_nv12_shader: true,
+                    supports_hdr10: false,
+                    max_refresh_hz: 60,
+                },
+                EncodeQualityMode::VisualLossless444,
+                1920,
+                1080,
+                60,
+                20_000,
+            ),
+            &dual_caps,
+        );
+        assert_eq!(dual.codec, VideoCodec::H264);
+        assert_eq!(dual.chroma, ChromaFormat::Yuv444DualNv12);
+        assert_eq!(dual.quality_mode, EncodeQualityMode::VisualLossless444);
+        assert_eq!(
+            track_profile_from_config(&dual).quality_mode,
+            EncodeQualityMode::VisualLossless444
+        );
+    }
+
+    #[test]
+    fn old_client_hardware_lossless_baseline_reports_adaptive_tier() {
+        let cfg = NvencSessionConfig::negotiate(
+            &GpuCapabilityProfile::rtx_5070_ti(),
+            &ClientCodecCaps::default(),
+            EncodeQualityMode::HardwareLossless,
+            1920,
+            1080,
+            60,
+            20_000,
+        );
+        let actual = baseline_codec(cfg, &ClientCaps::default());
+        assert_eq!(actual.codec, VideoCodec::H264);
+        assert_eq!(actual.chroma, ChromaFormat::Yuv420);
+        assert_eq!(
+            actual.requested_quality_mode,
+            EncodeQualityMode::HardwareLossless
+        );
+        assert_eq!(actual.quality_mode, EncodeQualityMode::AdaptiveWan);
+        assert!(actual.degradation_reason.is_some());
+        let profile = track_profile_from_config(&actual);
+        assert_eq!(profile.quality_mode, EncodeQualityMode::AdaptiveWan);
+        assert_eq!(profile.codec, VideoCodec::H264);
+        assert_eq!(profile.chroma, ChromaFormat::Yuv420);
     }
 }
