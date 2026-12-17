@@ -704,7 +704,8 @@ impl HostSessionEngine {
     ///
     /// # Errors
     ///
-    /// Returns an error when the capture backend cannot enumerate displays during initialization.
+    /// Returns an error when the capture backend cannot enumerate displays or an initial track
+    /// cannot create its required encoder during initialization.
     pub fn new(
         config: HostConfig,
         capture: Box<dyn FrameCaptureBackend>,
@@ -772,7 +773,17 @@ impl HostSessionEngine {
             clipboard,
             last_clipboard: None,
         };
-        engine.ensure_tracks();
+        let initial_actions = engine.ensure_tracks();
+        if let Some(reason) = initial_actions.into_iter().find_map(|action| match action {
+            SessionOutboundAction::Control(ControlMessage::AuthResult {
+                accepted: false,
+                reason,
+                ..
+            }) => Some(reason),
+            _ => None,
+        }) {
+            return Err(HostError::Encoder(EncoderError::InvalidConfig(reason)));
+        }
         Ok(engine)
     }
 
@@ -2463,6 +2474,24 @@ impl PeerLiveness {
 ///
 /// Returns an error when the transport race fails, the host engine cannot be initialized,
 /// hardware encoding is required but no hardware track exists, or control handling fails.
+async fn deliver_engine_initialization_failure(
+    transport: &HybridSessionTransport,
+    error: &HostError,
+) {
+    let reason = error.to_string();
+    let rejection = ControlMessage::AuthResult {
+        accepted: false,
+        reason,
+        host_gpu_name: String::new(),
+        topology: None,
+    };
+    // The egress pipeline has not started yet, so awaiting this reliable send flushes the only
+    // outbound item before the caller drops the transport and closes the session.
+    if let Err(send_error) = transport.send_control(&rejection).await {
+        warn!("failed to deliver engine initialization rejection: {send_error}");
+    }
+}
+
 async fn run_peer_session(
     config: HostConfig,
     session_id: u64,
@@ -2503,15 +2532,24 @@ async fn run_peer_session(
     // Ownership is claimed only after authentication so an unauthenticated peer cannot preempt
     // a live session.
     let mut ownership_claimed = false;
-    let mut initial_engine = HostSessionEngine::new_platform_best(config)?;
-    // Production sessions never stream synthetic test payloads even when the legacy config flag
-    // `require_hardware_encoder` is false: new_platform_best already refuses a missing hardware
-    // encoder and this guard keeps every active track hardware-backed.
-    if !initial_engine.all_tracks_hardware() {
-        return Err(HostError::Encoder(EncoderError::InvalidConfig(
-            "hardware NVENC encoder required but unavailable".into(),
-        )));
-    }
+    let initialized = HostSessionEngine::new_platform_best(config).and_then(|engine| {
+        // Production sessions never stream synthetic test payloads even when the legacy config
+        // flag is false: every active track must remain hardware-backed.
+        if engine.all_tracks_hardware() {
+            Ok(engine)
+        } else {
+            Err(HostError::Encoder(EncoderError::InvalidConfig(
+                "hardware NVENC encoder required but unavailable".into(),
+            )))
+        }
+    });
+    let mut initial_engine = match initialized {
+        Ok(engine) => engine,
+        Err(error) => {
+            deliver_engine_initialization_failure(&transport, &error).await;
+            return Err(error);
+        }
+    };
     initial_engine.set_session_id(session_id);
     let media = Arc::clone(&initial_engine.media);
     let engine = Arc::new(Mutex::new(initial_engine));
@@ -4113,6 +4151,102 @@ mod tests {
             .capture_and_encode()
             .expect("tick after destroyed window");
         assert!(tick.frames.is_empty() && tick.audio_packets.is_empty());
+    }
+
+    #[tokio::test]
+    async fn f06_encoder_init_failure_reaches_client_without_synthetic_media() {
+        let session_id = 0xF06A;
+        let client_key = DeviceIdentity::generate();
+        let host_key = DeviceIdentity::generate();
+        let client_socket = Arc::new(HybridSessionTransport::bind_any_ipv4(0).unwrap());
+        let host_socket = Arc::new(HybridSessionTransport::bind_any_ipv4(0).unwrap());
+        let client_addr = SocketAddr::new(
+            Ipv4Addr::LOCALHOST.into(),
+            client_socket.local_addr().unwrap().port(),
+        );
+        let client_cipher = Arc::new(
+            SessionCipher::from_ecdh(&client_key, &host_key.public_bytes(), session_id, true)
+                .unwrap(),
+        );
+        let host_cipher = Arc::new(
+            SessionCipher::from_ecdh(&host_key, &client_key.public_bytes(), session_id, false)
+                .unwrap(),
+        );
+        let client = Arc::new(HybridSessionTransport::new(
+            client_socket,
+            session_id,
+            "f06-client",
+            client_cipher,
+            1,
+        ));
+        let host = Arc::new(HybridSessionTransport::new(
+            host_socket,
+            session_id,
+            "f06-host",
+            host_cipher,
+            1,
+        ));
+        host.set_direct_peer(client_addr, prismadesk_proto::TransportTier::LanDirect);
+
+        // Use the real constructor with capture enumeration succeeding and a production device
+        // marker. The checked encoder factory must reject the missing device instead of creating
+        // its synthetic test encoder.
+        let capture = Box::new(SyntheticTestCaptureBackend::new(
+            640,
+            360,
+            "NVIDIA GeForce RTX 5070 Ti",
+        ));
+        let audio = Box::new(VirtualSilentAudioCapturer::new(
+            AudioCaptureConfig::default(),
+        ));
+        let initialized = HostSessionEngine::new(
+            HostConfig::default(),
+            capture,
+            audio,
+            GpuCapabilityProfile::rtx_5070_ti(),
+            Some(std::ptr::null_mut()),
+        );
+        let init_error = match initialized {
+            Ok(engine) => panic!(
+                "production initialization unexpectedly created tracks {:?} (hardware={})",
+                engine.track_ids(),
+                engine.all_tracks_hardware()
+            ),
+            Err(error) => error,
+        };
+        let expected_reason = init_error.to_string();
+        assert!(
+            expected_reason.contains("video track 0 hardware encoder unavailable"),
+            "constructor must preserve the concrete track failure: {expected_reason}"
+        );
+
+        deliver_engine_initialization_failure(&host, &init_error).await;
+        let event = tokio::time::timeout(Duration::from_secs(2), client.recv_event())
+            .await
+            .expect("client must receive the initialization rejection")
+            .expect("receive rejection");
+        match event {
+            InboundMediaEvent::Control(ControlMessage::AuthResult {
+                accepted: false,
+                reason,
+                ..
+            }) => assert_eq!(reason, expected_reason),
+            other => panic!("expected a concrete AuthResult rejection, got {other:?}"),
+        }
+
+        // A retransmitted reliable rejection is valid, but no synthetic video or other media may
+        // follow the failed constructor.
+        loop {
+            match tokio::time::timeout(Duration::from_millis(50), client.recv_event()).await {
+                Err(_) => break,
+                Ok(Ok(InboundMediaEvent::Control(ControlMessage::AuthResult {
+                    accepted: false,
+                    ..
+                }))) => {}
+                Ok(Ok(other)) => panic!("unexpected event after initialization failure: {other:?}"),
+                Ok(Err(error)) => panic!("receive after initialization failure failed: {error}"),
+            }
+        }
     }
 
     fn temp_identity_dir(name: &str) -> std::path::PathBuf {
