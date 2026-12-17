@@ -2237,6 +2237,79 @@ mod tests {
     }
 
     #[test]
+    fn partial_identity_snapshot_keeps_healthy_entry_and_fails_unresolved_output() {
+        let initial = topology(vec![
+            physical_display(0),
+            preexisting_virtual_display(100, false),
+        ]);
+        let mut controller = VirtualDisplayController::new(initial).with_dry_run(true);
+        let requested = vec![
+            prismadesk_proto::ClientMonitorSpec {
+                display_index: 0,
+                desktop_x: 0,
+                desktop_y: 0,
+                width: 1920,
+                height: 1080,
+                refresh_hz: 60,
+                dpi_scale_percent: 100,
+                is_primary: true,
+            },
+            prismadesk_proto::ClientMonitorSpec {
+                display_index: 1,
+                desktop_x: 1920,
+                desktop_y: 0,
+                width: 1920,
+                height: 1080,
+                refresh_hz: 60,
+                dpi_scale_percent: 100,
+                is_primary: false,
+            },
+        ];
+        controller
+            .apply_command(VirtualDisplayCommand::ReconcileClientDisplays {
+                request_id: 81,
+                displays: requested,
+                restore_on_disconnect: true,
+            })
+            .unwrap();
+
+        // Enumeration skipped the IDD output whose identity could not be resolved, leaving only
+        // the healthy physical output in the real snapshot.
+        let healthy = controller
+            .topology()
+            .displays
+            .iter()
+            .find(|display| display.display_id == 0)
+            .cloned()
+            .expect("physical display 0");
+        let actual = topology(vec![healthy]);
+        let mut checked = Vec::new();
+        controller.revalidate_pending_display_mapping_with_capture(&actual, |display_id| {
+            checked.push(display_id);
+            if display_id == 0 {
+                Ok(())
+            } else {
+                Err("unexpected capture bind for unresolved output".to_string())
+            }
+        });
+        let report = controller.take_display_mapping_report().unwrap();
+
+        assert_eq!(checked, vec![0]);
+        assert_eq!(report.entries[0].status, DisplayMappingStatus::Exact);
+        assert_eq!(
+            report.entries[0].applied.as_ref().map(|d| d.display_id),
+            Some(0)
+        );
+        assert_eq!(report.entries[1].status, DisplayMappingStatus::Failed);
+        assert!(report.entries[1].applied.is_none());
+        assert!(
+            report.entries[1]
+                .detail
+                .contains("absent after OS topology re-enumeration")
+        );
+    }
+
+    #[test]
     fn idd_command_request_ids_are_nonzero_unique_and_skip_zero_on_wrap() {
         let mut controller = VirtualDisplayController::new(topology(Vec::new())).with_dry_run(true);
         assert_eq!(controller.allocate_idd_command_request_id(), 1);
