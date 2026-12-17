@@ -325,6 +325,11 @@ pub struct SessionStats {
     /// Number of inbound control messages rejected by the asymmetric firewall.
     #[serde(default)]
     pub rejected_reverse_commands: u64,
+    /// Failure detail published in the same stats write that moves `state` to `Failed`:
+    /// `Authentication rejected: ...` during the handshake, or
+    /// `Host terminated the session: ...` after authentication.
+    #[serde(default)]
+    pub last_failure_detail: Option<String>,
 }
 
 impl Default for SessionStats {
@@ -350,6 +355,7 @@ impl Default for SessionStats {
             host_encode_ms: 0.0,
             network_transit_ms: 0.0,
             rejected_reverse_commands: 0,
+            last_failure_detail: None,
         }
     }
 }
@@ -2043,20 +2049,21 @@ impl ClientSession {
                         callbacks.emit_ui(UiEvent::DisplayTopologyChanged { topology: t });
                     }
                 } else {
-                    let was_authenticated = {
+                    let detail = {
                         let mut st = stats.write();
                         let was_authenticated = st.state == SessionConnectionState::Connected;
-                        st.state = SessionConnectionState::Failed;
-                        was_authenticated
-                    };
-                    idle_watch.lock().disarm();
-                    let detail = if was_authenticated {
                         // A rejection after authentication is a host-side termination (for
                         // example, capture or encoder failure), not a password rejection.
-                        format!("Host terminated the session: {reason}")
-                    } else {
-                        format!("Authentication rejected: {reason}")
+                        let detail = if was_authenticated {
+                            format!("Host terminated the session: {reason}")
+                        } else {
+                            format!("Authentication rejected: {reason}")
+                        };
+                        st.state = SessionConnectionState::Failed;
+                        st.last_failure_detail = Some(detail.clone());
+                        detail
                     };
+                    idle_watch.lock().disarm();
                     callbacks.emit_ui(UiEvent::ConnectionStateChanged {
                         state: SessionConnectionState::Failed,
                         detail,
@@ -2516,15 +2523,16 @@ impl ClientSession {
         // unwind and drop their clones, `HybridSessionTransport::drop` aborts TCP relay tasks,
         // the UDP socket closes, and unacknowledged reliable-control entries are freed.
         let _ = self.transport.lock().take();
-        let snapshot = {
-            let mut st = self.stats.write();
-            st.state = SessionConnectionState::Failed;
-            st.clone()
-        };
         let detail = format!(
             "Connection lost: no inbound activity for {:.1}s (idle timeout)",
             idle_timeout.as_secs_f64()
         );
+        let snapshot = {
+            let mut st = self.stats.write();
+            st.state = SessionConnectionState::Failed;
+            st.last_failure_detail = Some(detail.clone());
+            st.clone()
+        };
         warn!(
             session_id = snapshot.session_id,
             idle_timeout_secs = idle_timeout.as_secs_f64(),
@@ -2861,7 +2869,12 @@ mod tests {
             &handshake_stats,
             &handshake_events,
         );
-        assert_eq!(handshake_stats.read().state, SessionConnectionState::Failed);
+        let handshake_snapshot = handshake_stats.read().clone();
+        assert_eq!(handshake_snapshot.state, SessionConnectionState::Failed);
+        assert_eq!(
+            handshake_snapshot.last_failure_detail.as_deref(),
+            Some("Authentication rejected: invalid access password")
+        );
         match handshake_events.lock().pop().expect("rejection event") {
             UiEvent::ConnectionStateChanged { state, detail } => {
                 assert_eq!(state, SessionConnectionState::Failed);
@@ -2889,6 +2902,7 @@ mod tests {
             session_stats.read().state,
             SessionConnectionState::Connected
         );
+        assert_eq!(session_stats.read().last_failure_detail, None);
         send(
             ControlMessage::AuthResult {
                 accepted: false,
@@ -2899,7 +2913,14 @@ mod tests {
             &session_stats,
             &session_events,
         );
-        assert_eq!(session_stats.read().state, SessionConnectionState::Failed);
+        let session_snapshot = session_stats.read().clone();
+        assert_eq!(session_snapshot.state, SessionConnectionState::Failed);
+        assert_eq!(
+            session_snapshot.last_failure_detail.as_deref(),
+            Some(
+                "Host terminated the session: host capture/encode failed: encoder initialization failed"
+            )
+        );
         match session_events.lock().pop().expect("termination event") {
             UiEvent::ConnectionStateChanged { state, detail } => {
                 assert_eq!(state, SessionConnectionState::Failed);
@@ -2917,5 +2938,83 @@ mod tests {
                 ..
             }
         )));
+    }
+
+    #[test]
+    fn auth_failure_publishes_detail_before_emitting_failed_event() {
+        let run = |pre_authenticated: bool, reason: &str, expected_detail: &str| {
+            let stats = Arc::new(RwLock::new(SessionStats {
+                state: if pre_authenticated {
+                    SessionConnectionState::Connected
+                } else {
+                    SessionConnectionState::Authenticating
+                },
+                ..SessionStats::default()
+            }));
+            let observed = Arc::new(Mutex::new(Vec::new()));
+            let callback_stats = Arc::clone(&stats);
+            let callback_observed = Arc::clone(&observed);
+            let callbacks = SessionCallbacks {
+                on_ui_event: Some(Arc::new(move |ev| {
+                    callback_observed
+                        .lock()
+                        .push((callback_stats.read().clone(), ev));
+                })),
+                ..SessionCallbacks::default()
+            };
+            ClientSession::handle_inbound_control(
+                ControlMessage::AuthResult {
+                    accepted: false,
+                    reason: reason.into(),
+                    host_gpu_name: String::new(),
+                    topology: None,
+                },
+                &Arc::new(Mutex::new(MultiTrackVideoDemuxer::new())),
+                &stats,
+                &Arc::default(), // seamless
+                &Arc::default(), // topology
+                &Arc::default(), // display_mapping
+                &Arc::default(), // clipboard_policy
+                &Arc::default(), // pending_clipboard_pull
+                &Arc::default(), // rejected_reverse_commands
+                &Arc::default(), // rejected_clipboard_payloads
+                &Arc::default(), // media_sync_clock
+                &callbacks,
+                &Arc::new(Mutex::new(IdleWatch::new(Instant::now()))),
+            );
+            let snapshot = stats.read().clone();
+            assert_eq!(snapshot.state, SessionConnectionState::Failed);
+            assert_eq!(
+                snapshot.last_failure_detail.as_deref(),
+                Some(expected_detail)
+            );
+            let events = observed.lock();
+            assert_eq!(events.len(), 1);
+            let (state_at_event, event) = &events[0];
+            assert_eq!(state_at_event.state, SessionConnectionState::Failed);
+            assert_eq!(
+                state_at_event.last_failure_detail.as_deref(),
+                Some(expected_detail),
+                "failure detail must be visible before the Failed event fires"
+            );
+            match event {
+                UiEvent::ConnectionStateChanged { state, detail } => {
+                    assert_eq!(*state, SessionConnectionState::Failed);
+                    assert_eq!(detail, expected_detail);
+                }
+                other => panic!("unexpected event: {other:?}"),
+            }
+        };
+
+        run(
+            false,
+            "host capture/encode failed: encoder initialization failed",
+            "Authentication rejected: host capture/encode failed: encoder initialization failed",
+        );
+        run(
+            true,
+            "video track 1 (display 0) configuration failed: encoder unavailable",
+            "Host terminated the session: video track 1 (display 0) configuration failed: encoder unavailable",
+        );
     }
 }
