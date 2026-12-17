@@ -399,22 +399,27 @@ impl FrameSlot {
     /// `capture_pts_us` all `0`.
     #[allow(dead_code)]
     pub fn publish(&self, frame: DecodedFrame) {
-        let ready = frame.into_ready();
-        if let Some(sink) = self.sink.lock().clone() {
-            sink(RgbaFrameView {
-                track_id: 0,
-                frame_id: 0,
-                capture_pts_us: 0,
-                width: ready.width,
-                height: ready.height,
-                rgba: color32_as_rgba(ready.image.pixels()),
-            });
-        }
-        *self.frame.lock() = Some(ready);
-        self.decoded.fetch_add(1, Ordering::Relaxed);
-        if let Some(repaint) = &self.repaint {
-            repaint();
-        }
+        self.publish_with_meta(0, 0, 0, frame);
+    }
+
+    /// Converts `frame` and publishes it with stream metadata.
+    ///
+    /// A nonzero `capture_pts_us` updates the latest capture timestamp; zero leaves it unchanged.
+    /// The optional sink observes the supplied metadata before the newest frame replaces the old.
+    #[allow(dead_code)]
+    pub fn publish_with_meta(
+        &self,
+        track_id: u16,
+        frame_id: u32,
+        capture_pts_us: u64,
+        frame: DecodedFrame,
+    ) {
+        self.publish_ready_with_meta(
+            track_id,
+            frame_id,
+            capture_pts_us,
+            frame.into_ready(),
+        );
     }
 
     /// Publishes an already-aligned `RGBA8` (`Vec<egui::Color32>`) buffer in O(1) with zero copies
@@ -439,22 +444,33 @@ impl FrameSlot {
         height: u32,
         pixels: Vec<egui::Color32>,
     ) {
-        if capture_pts_us > 0 {
-            self.last_capture_pts_us
-                .store(capture_pts_us, Ordering::Relaxed);
-        }
         let ready = ReadyFrame {
             width,
             height,
             image: egui::ColorImage::new([width as usize, height as usize], pixels),
         };
+        self.publish_ready_with_meta(track_id, frame_id, capture_pts_us, ready);
+    }
+
+    /// Shared publication path for converted and already-aligned frames.
+    fn publish_ready_with_meta(
+        &self,
+        track_id: u16,
+        frame_id: u32,
+        capture_pts_us: u64,
+        ready: ReadyFrame,
+    ) {
+        if capture_pts_us > 0 {
+            self.last_capture_pts_us
+                .store(capture_pts_us, Ordering::Relaxed);
+        }
         if let Some(sink) = self.sink.lock().clone() {
             sink(RgbaFrameView {
                 track_id,
                 frame_id,
                 capture_pts_us,
-                width,
-                height,
+                width: ready.width,
+                height: ready.height,
                 rgba: color32_as_rgba(ready.image.pixels()),
             });
         }
@@ -1252,5 +1268,57 @@ mod tests {
         assert!(gate.accepts(&chunk(VideoCodec::H264, ChromaFormat::Yuv420)));
         assert!(gate.accepts(&chunk(VideoCodec::Av1, ChromaFormat::Yuv444Native)));
         assert_eq!(gate.dropped(), 0);
+    }
+
+    #[test]
+    fn publish_with_meta_forwards_ids_and_zero_pts_never_updates_the_clock() {
+        let slot = FrameSlot::new(None);
+        let views = Arc::new(Mutex::new(Vec::new()));
+        let sink_views = Arc::clone(&views);
+        slot.set_rgba_sink(Some(Arc::new(move |view| {
+            sink_views.lock().push((
+                view.track_id,
+                view.frame_id,
+                view.capture_pts_us,
+                view.rgba.to_vec(),
+            ));
+        })));
+        slot.record_pts_hint(9, 90, 777);
+
+        assert_eq!(slot.lookup_pts_hint(9, 91), 0, "a miss returns unknown");
+        slot.publish_with_meta(
+            9,
+            91,
+            0,
+            DecodedFrame::bgra(1, 1, vec![1, 2, 3, 255]),
+        );
+        assert_eq!(slot.last_capture_pts_us(), 0);
+
+        let matched_pts = slot.lookup_pts_hint(9, 90);
+        assert_eq!(matched_pts, 777, "a miss leaves other hints intact");
+        slot.publish_with_meta(
+            9,
+            90,
+            matched_pts,
+            DecodedFrame::bgra(1, 1, vec![4, 5, 6, 255]),
+        );
+        assert_eq!(slot.last_capture_pts_us(), 777);
+        slot.publish_with_meta(
+            9,
+            92,
+            0,
+            DecodedFrame::rgba(1, 1, vec![7, 8, 9, 255]),
+        );
+        assert_eq!(slot.last_capture_pts_us(), 777);
+
+        let views = views.lock();
+        assert_eq!(views.len(), 3);
+        assert_eq!(views[0].0, 9);
+        assert_eq!(views[0].1, 91);
+        assert_eq!(views[0].2, 0);
+        assert_eq!(views[0].3, vec![3, 2, 1, 255]);
+        assert_eq!((views[1].0, views[1].1, views[1].2), (9, 90, 777));
+        assert_eq!((views[2].0, views[2].1, views[2].2), (9, 92, 0));
+        assert_eq!(slot.decoded(), 3);
     }
 }

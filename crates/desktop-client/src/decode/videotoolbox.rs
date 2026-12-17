@@ -1073,6 +1073,7 @@ pub fn run(
         let Some(pri_dec) = primary.as_mut() else {
             continue;
         };
+        let capture_pts_us = slot.lookup_pts_hint(chunk.track_id, chunk.frame_id);
 
         if is_dual {
             let Some(aux_dec) = aux.as_mut() else {
@@ -1105,7 +1106,14 @@ pub fn run(
                                 pf,
                             );
                             slot.record_decode_us(started.elapsed().as_micros() as u32);
-                            slot.publish_color32(chunk.width, chunk.height, pixels);
+                            slot.publish_color32_with_meta(
+                                chunk.track_id,
+                                chunk.frame_id,
+                                capture_pts_us,
+                                chunk.width,
+                                chunk.height,
+                                pixels,
+                            );
                         }
                         Err(err) => {
                             warn!("Metal Dual-NV12 conversion failed: {err}");
@@ -1150,7 +1158,14 @@ pub fn run(
                                 fourcc_label(pf_code),
                             );
                             slot.record_decode_us(started.elapsed().as_micros() as u32);
-                            slot.publish_color32(chunk.width, chunk.height, pixels);
+                            slot.publish_color32_with_meta(
+                                chunk.track_id,
+                                chunk.frame_id,
+                                capture_pts_us,
+                                chunk.width,
+                                chunk.height,
+                                pixels,
+                            );
                         }
                         Err(err) => {
                             warn!("Metal CSC failed ({err}); falling back to 32BGRA VT session");
@@ -1161,7 +1176,12 @@ pub fn run(
                     }
                 } else if let Some(frame) = unsafe { copy_bgra_cpu(&img, chunk.width, chunk.height) } {
                     slot.record_decode_us(started.elapsed().as_micros() as u32);
-                    slot.publish(frame);
+                    slot.publish_with_meta(
+                        chunk.track_id,
+                        chunk.frame_id,
+                        capture_pts_us,
+                        frame,
+                    );
                 }
             }
             Ok(None) => {}
