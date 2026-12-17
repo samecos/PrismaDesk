@@ -696,14 +696,15 @@ async fn run_inner(
                     Ok(ev) => Recv::Event(ev),
                     Err(err) => Recv::Failed(err),
                 },
-                DatagramSource::Fed(rx) => match rx.recv().await {
-                    Some((raw, src)) => match transport.handle_raw_datagram(&raw, src).await {
-                        Ok(Some(ev)) => Recv::Event(ev),
-                        Ok(None) => Recv::Idle,
+                DatagramSource::Fed(rx) => {
+                    use prismadesk_net::FedReceive;
+                    match transport.recv_fed_event(rx).await {
+                        Ok(FedReceive::Event(ev)) => Recv::Event(ev),
+                        Ok(FedReceive::Idle) => Recv::Idle,
+                        Ok(FedReceive::Closed) => Recv::Closed,
                         Err(err) => Recv::Failed(err),
-                    },
-                    None => Recv::Closed,
-                },
+                    }
+                }
             }
         };
 
