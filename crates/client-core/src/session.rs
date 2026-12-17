@@ -45,7 +45,10 @@
 //!
 //! Outbound commands and reverse audio are queued on an unbounded FIFO channel and written by
 //! the outbound task; `send_control` returns once the command is queued, not once it is sent.
-//! The inbound task processes transport events one at a time in receive order, yields after 64
+//! The unbounded queue is a known limitation: a slow transport can accumulate queued sends
+//! without backpressure, and bounding it would need an explicit overflow policy that never
+//! silently drops control messages. The inbound task processes transport events one at a time
+//! in receive order, yields after 64
 //! events so bursts cannot starve other tasks, and invokes user callbacks synchronously.
 //! Shared state uses `parking_lot` locks; callbacks must be `Send + Sync` and should not block.
 //!
@@ -80,7 +83,7 @@ use thiserror::Error;
 use tokio::net::{TcpStream, lookup_host};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
-use tokio::time::{interval, timeout};
+use tokio::time::{MissedTickBehavior, interval, timeout};
 use tracing::{debug, info, warn};
 
 use crate::seamless_state::{SeamlessStateStore, SeamlessUiNotification};
@@ -872,6 +875,10 @@ struct PendingClipboardPull {
 ///
 /// Sent through an unbounded FIFO channel so callers never block; the outbound task preserves
 /// submission order across control messages and reverse audio packets.
+///
+/// Known limitation: the queue is unbounded. A slow transport plus a burst of outbound sends
+/// can grow memory without backpressure. Bounding it requires an explicit overflow policy for
+/// control messages (they must never be silently dropped), which is not implemented here.
 enum OutboundSessionCmd {
     /// Control-channel message to send to the host.
     Control(ControlMessage),
@@ -883,11 +890,35 @@ enum OutboundSessionCmd {
     Audio(AudioPacket),
 }
 
+/// Recovery retry cadence for the outbound writer's persistent keyframe-request state.
 const KEYFRAME_RECOVERY_RETRY_INTERVAL: Duration = Duration::from_millis(100);
+/// Maximum number of tracks one recovery round may touch.
+///
+/// A round handles at most this many pending tracks (at most twice as many transport admission
+/// awaits), then returns to the outbound `select!` so queued ordinary commands get another
+/// chance to be consumed before the next round.
+const KEYFRAME_RECOVERY_MAX_TRACKS_PER_ROUND: usize = 2;
+
+/// Per-track recovery lifecycle and formal binding state.
+///
+/// A track seen only through media shards (no `ConfigureVideoTrack` yet) uses the implicit
+/// generation `0` without an entry here. A compatible configuration binds that lifecycle and
+/// emits `VideoTrackConfigured` once; removing the track invalidates the lifecycle so late
+/// decoder callbacks cannot register recovery until the id is reconfigured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrackRecoveryLifecycle {
+    /// The current lifecycle is formally bound; `generation` changes on stream restart or id
+    /// reuse after removal.
+    Bound { generation: u64 },
+    /// The track was removed; its lifecycle is invalid until a new configuration revives the id.
+    Removed,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PendingKeyframeRecovery {
     request_id: u64,
+    /// Track lifecycle generation captured when this request was queued.
+    generation: u64,
     damaged_frame_id: u32,
     last_good_frame_id: u32,
     invalidate_admitted: bool,
@@ -897,28 +928,122 @@ struct PendingKeyframeRecovery {
 #[derive(Default)]
 struct KeyframeRecoveryState {
     next_request_id: u64,
+    next_generation: u64,
+    /// Per-track lifecycle state; absent tracks use implicit generation 0 and are unbound.
+    lifecycles: BTreeMap<u16, TrackRecoveryLifecycle>,
     by_track: BTreeMap<u16, PendingKeyframeRecovery>,
+    /// Last track served by a recovery round; the next round resumes after this id.
+    round_robin_cursor: Option<u16>,
 }
 
+impl KeyframeRecoveryState {
+    /// Allocates a fresh, non-zero lifecycle generation.
+    fn allocate_generation(&mut self) -> u64 {
+        self.next_generation = self.next_generation.wrapping_add(1);
+        if self.next_generation == 0 {
+            self.next_generation = 1;
+        }
+        self.next_generation
+    }
+
+    /// Returns the live lifecycle generation for `track_id`, or `None` when the track was
+    /// removed and has not been reconfigured yet.
+    fn live_generation(&self, track_id: u16) -> Option<u64> {
+        match self.lifecycles.get(&track_id) {
+            None => Some(0),
+            Some(TrackRecoveryLifecycle::Bound { generation }) => Some(*generation),
+            Some(TrackRecoveryLifecycle::Removed) => None,
+        }
+    }
+
+    /// Starts a new lifecycle generation for `track_id`, invalidating pending recovery from the
+    /// previous lifecycle and optionally queueing a fresh pair for the new generation.
+    fn begin_lifecycle(&mut self, track_id: u16, recovery: Option<(u32, u32)>) -> u64 {
+        let generation = self.allocate_generation();
+        self.lifecycles
+            .insert(track_id, TrackRecoveryLifecycle::Bound { generation });
+        self.by_track.remove(&track_id);
+        if let Some((damaged_frame_id, last_good_frame_id)) = recovery {
+            self.insert_recovery(track_id, generation, damaged_frame_id, last_good_frame_id);
+        }
+        generation
+    }
+
+    /// Records a compatible takeover in the current lifecycle, returning `true` only for the
+    /// first binding of that lifecycle. Exact duplicate announcements after binding return
+    /// `false` and keep the generation unchanged.
+    fn bind_first_compatible_takeover(&mut self, track_id: u16) -> bool {
+        match self.lifecycles.get(&track_id).copied() {
+            None => {
+                // Media-first track: bind implicit generation 0 while preserving any recovery
+                // progress queued before the configuration arrived.
+                self.lifecycles
+                    .insert(track_id, TrackRecoveryLifecycle::Bound { generation: 0 });
+                true
+            }
+            Some(TrackRecoveryLifecycle::Bound { .. }) => false,
+            Some(TrackRecoveryLifecycle::Removed) => {
+                // Defensive: a registered configuration must not leave the track marked
+                // removed; revive it as a fresh bound lifecycle.
+                self.begin_lifecycle(track_id, None);
+                true
+            }
+        }
+    }
+
+    /// Inserts a recovery need, preserving request identity and per-half admission progress
+    /// when the same unfinished need is registered again in the same lifecycle generation.
+    fn insert_recovery(
+        &mut self,
+        track_id: u16,
+        generation: u64,
+        damaged_frame_id: u32,
+        last_good_frame_id: u32,
+    ) {
+        if let Some(existing) = self.by_track.get(&track_id)
+            && existing.generation == generation
+            && existing.damaged_frame_id == damaged_frame_id
+            && existing.last_good_frame_id == last_good_frame_id
+            && !(existing.invalidate_admitted && existing.keyframe_admitted)
+        {
+            return;
+        }
+        self.next_request_id = self.next_request_id.wrapping_add(1);
+        let request_id = self.next_request_id;
+        self.by_track.insert(
+            track_id,
+            PendingKeyframeRecovery {
+                request_id,
+                generation,
+                damaged_frame_id,
+                last_good_frame_id,
+                invalidate_admitted: false,
+                keyframe_admitted: false,
+            },
+        );
+    }
+}
+
+/// Queues or coalesces a recovery need for a live track lifecycle.
+///
+/// Returns `false` without registering anything when the track was removed and not yet
+/// reconfigured, so late decoder callbacks from the removed generation cannot resurrect it.
 fn queue_keyframe_recovery(
     state: &Arc<Mutex<KeyframeRecoveryState>>,
     track_id: u16,
     damaged_frame_id: u32,
     last_good_frame_id: u32,
-) {
-    let mut state = state.lock();
-    state.next_request_id = state.next_request_id.wrapping_add(1);
-    let request_id = state.next_request_id;
-    state.by_track.insert(
-        track_id,
-        PendingKeyframeRecovery {
-            request_id,
-            damaged_frame_id,
-            last_good_frame_id,
-            invalidate_admitted: false,
-            keyframe_admitted: false,
-        },
-    );
+) -> bool {
+    let mut guard = state.lock();
+    let Some(generation) = guard.live_generation(track_id) else {
+        debug!(
+            track_id,
+            "ignored keyframe recovery for a removed track lifecycle"
+        );
+        return false;
+    };
+    guard.insert_recovery(track_id, generation, damaged_frame_id, last_good_frame_id);
+    true
 }
 
 fn keyframe_recovery_messages(
@@ -976,76 +1101,168 @@ impl OutboundTransport for Arc<HybridSessionTransport> {
     }
 }
 
+/// Returns whether `snapshot` still matches the live pending request for `track_id`.
+///
+/// Identity is the `(request_id, generation)` pair: a replacement request receives a new
+/// `request_id`, and a configuration restart or removal/reconfiguration changes `generation`.
+fn recovery_request_is_current(
+    state: &KeyframeRecoveryState,
+    track_id: u16,
+    snapshot: PendingKeyframeRecovery,
+) -> bool {
+    state.by_track.get(&track_id).is_some_and(|current| {
+        current.request_id == snapshot.request_id && current.generation == snapshot.generation
+    })
+}
+
+/// Attempts at most one bounded recovery round.
+///
+/// The round selects up to [`KEYFRAME_RECOVERY_MAX_TRACKS_PER_ROUND`] pending tracks, starting
+/// after the rotating cursor so a slow or persistently failing track cannot monopolize every
+/// round. For each selected track, both half-admissions re-verify under the state lock that the
+/// snapshot still matches the live `(request_id, generation)` before calling the transport:
+/// - A request removed or replaced before its first admission is skipped when its identity no
+///   longer matches at the verification point. A removal that lands after the verification and
+///   before the transport enqueues the message cannot withdraw it.
+/// - An invalidation already accepted by the transport cannot be withdrawn; it is recorded only
+///   against that exact identity and never attributed to a replacement request. Its
+///   not-yet-admitted keyframe half is skipped once the identity no longer matches.
+///
+/// Transport boundary: admission is awaited on the same outbound task as ordinary FIFO
+/// commands. `HybridSessionTransport::admit_control_for_recovery` may flush pending reliable
+/// retransmissions before enqueueing, and on the TCP-443 relay path it awaits capacity in the
+/// bounded relay writer channel. While that await is pending, ordinary FIFO commands are not
+/// consumed. Tokio's default `select!` polls both branches and does not deterministically
+/// starve either one; between bounded rounds the writer returns to the `select!`. This bounds
+/// recovery's own work per round and rotates tracks, but it does not claim ordinary controls
+/// never wait behind a slow transport admission.
 async fn flush_keyframe_recoveries<T: OutboundTransport>(
     transport: &T,
     state: &Arc<Mutex<KeyframeRecoveryState>>,
 ) {
-    let requests: Vec<(u16, PendingKeyframeRecovery)> = state
-        .lock()
-        .by_track
-        .iter()
-        .map(|(track_id, request)| (*track_id, *request))
-        .collect();
-    for (track_id, mut request) in requests {
-        let [invalidate, keyframe] = keyframe_recovery_messages(track_id, request);
-        if !request.invalidate_admitted {
+    let requests: Vec<(u16, PendingKeyframeRecovery)> = {
+        let mut guard = state.lock();
+        if guard.by_track.is_empty() {
+            return;
+        }
+        let track_ids: Vec<u16> = guard.by_track.keys().copied().collect();
+        let start = match guard.round_robin_cursor {
+            Some(cursor) => track_ids.partition_point(|&id| id <= cursor) % track_ids.len(),
+            None => 0,
+        };
+        let count = track_ids.len().min(KEYFRAME_RECOVERY_MAX_TRACKS_PER_ROUND);
+        let mut round = Vec::with_capacity(count);
+        for offset in 0..count {
+            let track_id = track_ids[(start + offset) % track_ids.len()];
+            if let Some(request) = guard.by_track.get(&track_id) {
+                round.push((track_id, *request));
+            }
+        }
+        guard.round_robin_cursor = Some(track_ids[(start + count - 1) % track_ids.len()]);
+        round
+    };
+    for (track_id, snapshot) in requests {
+        let [invalidate, keyframe] = keyframe_recovery_messages(track_id, snapshot);
+        // Half one: verify request identity and live admission state before awaiting.
+        let need_invalidate = {
+            let guard = state.lock();
+            match guard.by_track.get(&track_id) {
+                Some(current) if recovery_request_is_current(&guard, track_id, snapshot) => {
+                    Some(!current.invalidate_admitted)
+                }
+                _ => None,
+            }
+        };
+        let Some(need_invalidate) = need_invalidate else {
+            continue;
+        };
+        if need_invalidate {
             match transport.admit_control_for_recovery(invalidate).await {
                 Ok(_) => {
-                    // Any Ok proves admission, including an initial send error owned by retransmit.
-                    request.invalidate_admitted = true;
-                    let mut state = state.lock();
-                    if let Some(current) = state.by_track.get_mut(&track_id)
-                        && current.request_id == request.request_id
+                    // Any Ok proves admission, including an initial send error owned by
+                    // retransmit. Record it only while the same request identity is live; a
+                    // message the transport already accepted cannot be withdrawn if the request
+                    // was removed or replaced during the await.
+                    let mut guard = state.lock();
+                    if let Some(current) = guard.by_track.get_mut(&track_id)
+                        && current.request_id == snapshot.request_id
+                        && current.generation == snapshot.generation
                     {
                         current.invalidate_admitted = true;
                     }
                 }
                 Err(err) => {
-                    warn!(track_id, "keyframe recovery invalidation admission failed: {err}");
+                    warn!(
+                        track_id,
+                        "keyframe recovery invalidation admission failed: {err}"
+                    );
                     continue;
                 }
             }
         }
-        if state
-            .lock()
-            .by_track
-            .get(&track_id)
-            .is_none_or(|current| current.request_id != request.request_id)
-        {
+        // Half two: verify identity again after the first await so a request removed,
+        // reconfigured or replaced during that await does not receive its stale keyframe half.
+        // A removal that lands after this verification and before the transport enqueues the
+        // message still cannot withdraw it.
+        let need_keyframe = {
+            let guard = state.lock();
+            match guard.by_track.get(&track_id) {
+                Some(current) if recovery_request_is_current(&guard, track_id, snapshot) => {
+                    Some(!current.keyframe_admitted)
+                }
+                _ => None,
+            }
+        };
+        let Some(need_keyframe) = need_keyframe else {
             continue;
-        }
-        if !request.keyframe_admitted {
+        };
+        if need_keyframe {
             match transport.admit_control_for_recovery(keyframe).await {
                 Ok(_) => {
-                    request.keyframe_admitted = true;
-                    let mut state = state.lock();
-                    if let Some(current) = state.by_track.get_mut(&track_id)
-                        && current.request_id == request.request_id
+                    let mut guard = state.lock();
+                    if let Some(current) = guard.by_track.get_mut(&track_id)
+                        && current.request_id == snapshot.request_id
+                        && current.generation == snapshot.generation
                     {
                         current.keyframe_admitted = true;
                     }
                 }
                 Err(err) => {
-                    // Only RequestKeyframe remains pending; the admitted invalidation is not repeated.
-                    warn!(track_id, "keyframe recovery request admission failed: {err}");
+                    // Only RequestKeyframe remains pending; the admitted invalidation is not
+                    // repeated on later rounds.
+                    warn!(
+                        track_id,
+                        "keyframe recovery request admission failed: {err}"
+                    );
                     continue;
                 }
             }
         }
-        if request.invalidate_admitted && request.keyframe_admitted {
-            let mut state = state.lock();
-            if state
-                .by_track
-                .get(&track_id)
-                .is_some_and(|current| current.request_id == request.request_id)
-            {
-                state.by_track.remove(&track_id);
-            }
+        let mut guard = state.lock();
+        if let Some(current) = guard.by_track.get(&track_id)
+            && current.request_id == snapshot.request_id
+            && current.generation == snapshot.generation
+            && current.invalidate_admitted
+            && current.keyframe_admitted
+        {
+            guard.by_track.remove(&track_id);
         }
     }
 }
 
-
+/// Serializes ordinary outbound traffic on one FIFO and interleaves persistent keyframe recovery.
+///
+/// `recovery_retry` uses [`MissedTickBehavior::Skip`] so a slow round cannot accumulate overdue
+/// ticks and fire them in a burst. Each tick performs one bounded round (at most
+/// [`KEYFRAME_RECOVERY_MAX_TRACKS_PER_ROUND`] tracks; see [`flush_keyframe_recoveries`]) and
+/// returns to `tokio::select!` between rounds so queued ordinary commands can be consumed.
+///
+/// This is not a hard real-time guarantee: each recovery admission is awaited on this same task,
+/// so ordinary FIFO commands wait while the transport blocks inside `admit_control_for_recovery`
+/// (for example retransmit flushing or TCP-443 relay writer capacity). Tokio's default `select!`
+/// polls ready branches without deterministic starvation of either branch; the bounded per-round
+/// work and rotation limit how long recovery itself can monopolize the loop, but a slow
+/// transport admission can still delay ordinary control.
 async fn run_outbound_writer<T: OutboundTransport>(
     transport: T,
     mut rx_cmd: mpsc::UnboundedReceiver<OutboundSessionCmd>,
@@ -1053,6 +1270,7 @@ async fn run_outbound_writer<T: OutboundTransport>(
     running: Arc<AtomicBool>,
 ) {
     let mut recovery_retry = interval(KEYFRAME_RECOVERY_RETRY_INTERVAL);
+    recovery_retry.set_missed_tick_behavior(MissedTickBehavior::Skip);
     while running.load(Ordering::Relaxed) {
         tokio::select! {
             maybe_cmd = rx_cmd.recv() => {
@@ -1087,7 +1305,6 @@ async fn run_outbound_writer<T: OutboundTransport>(
                 }
             }
             _ = recovery_retry.tick() => {
-                // Recovery is attempted at most once per track per fixed tick, never after ordinary traffic.
                 flush_keyframe_recoveries(&transport, &recovery_state).await;
             }
         }
@@ -1997,6 +2214,10 @@ impl ClientSession {
         let running = Arc::new(AtomicBool::new(true));
         let idle_watch = Arc::new(Mutex::new(IdleWatch::new(Instant::now())));
         let idle_timeout = Arc::new(RwLock::new(DEFAULT_IDLE_TIMEOUT));
+        // Known limitation: the ordinary outbound FIFO is unbounded so synchronous callers
+        // never block and control events are never silently dropped; a stalled transport can
+        // accumulate queued sends without backpressure. A bounded queue would need an explicit
+        // non-dropping overflow policy, which is intentionally out of scope.
         let (tx_cmd, rx_cmd) = mpsc::unbounded_channel::<OutboundSessionCmd>();
         let transport_slot = Arc::new(Mutex::new(Some(Arc::clone(&transport))));
         let tasks: Arc<Mutex<Vec<JoinHandle<()>>>> = Arc::new(Mutex::new(Vec::new()));
@@ -2304,8 +2525,11 @@ impl ClientSession {
     ///   transport and background tasks once it observes `Failed`.
     /// - `Pong`: updates `rtt_ms` from the echoed `client_send_us` using the local clock
     ///   (saturating).
-    /// - `ConfigureVideoTrack` / `RemoveVideoTrack`: updates stats and the demuxer, then emits the
-    ///   corresponding UI event.
+    /// - `ConfigureVideoTrack` / `RemoveVideoTrack`: updates stats and the demuxer, maintains the
+    ///   per-track recovery lifecycle, then emits the corresponding UI event. The first compatible
+    ///   takeover of a track lifecycle emits `VideoTrackConfigured` once; exact duplicate
+    ///   announcements stay silent without advancing the lifecycle. Removal invalidates the
+    ///   lifecycle before deleting pending recovery so stale decoder callbacks cannot re-register.
     /// - `DisplayTopologyChanged` / `PrivacyModeStatus`: updates cached topology (privacy also
     ///   flips `privacy_blank_screen` when a topology is cached) and emits the UI event.
     /// - `DisplayMappingReport`: applies and emits only when `request_id` is at least the stored
@@ -2426,20 +2650,57 @@ impl ClientSession {
                     st.active_chroma = cfg.chroma;
                 }
                 let track_id = cfg.track_id;
-                match demuxer.lock().configure_track(cfg) {
-                    TrackConfigurationUpdate::Unchanged => {}
+                // Capture `update` in its own statement so the demuxer lock guard is released
+                // before matching, registering recovery, or emitting UI events. UI callbacks may
+                // synchronously re-enter `track_config` / `active_track_ids`, which lock the same
+                // non-reentrant demuxer mutex.
+                let update = demuxer.lock().configure_track(cfg);
+                match update {
+                    TrackConfigurationUpdate::Unchanged => {
+                        // `configure_track` also returns `Unchanged` for an over-capacity track it
+                        // refuses to register; only a registered track is a compatible takeover or
+                        // duplicate announcement.
+                        let registered = demuxer.lock().track_config(track_id).is_some();
+                        if registered {
+                            let first_binding = keyframe_recovery
+                                .lock()
+                                .bind_first_compatible_takeover(track_id);
+                            if first_binding {
+                                // The first compatible takeover binds the retained decoder
+                                // lifecycle once; exact duplicate announcements stay silent and
+                                // keep their generation.
+                                callbacks.emit_ui(UiEvent::VideoTrackConfigured { track_id });
+                            }
+                        }
+                    }
                     TrackConfigurationUpdate::Started => {
+                        // A new lifecycle generation starts; any recovery from an older use of
+                        // this track id is stale and cannot be admitted.
+                        keyframe_recovery.lock().begin_lifecycle(track_id, None);
                         callbacks.emit_ui(UiEvent::VideoTrackConfigured { track_id });
                     }
                     TrackConfigurationUpdate::Restarted => {
-                        // Queue persistently until both recovery messages are admitted by transport.
-                        queue_keyframe_recovery(keyframe_recovery, track_id, 0, 0);
+                        // A configuration change starts a new lifecycle generation, discarding
+                        // old half-admitted progress and queueing a fresh pair persistently until
+                        // both recovery messages are admitted by the transport.
+                        keyframe_recovery
+                            .lock()
+                            .begin_lifecycle(track_id, Some((0, 0)));
                         callbacks.emit_ui(UiEvent::VideoTrackConfigured { track_id });
                     }
                 }
             }
             ControlMessage::RemoveVideoTrack { track_id } => {
-                keyframe_recovery.lock().by_track.remove(&track_id);
+                {
+                    let mut recovery = keyframe_recovery.lock();
+                    // Invalidate the lifecycle before dropping the pending record, both under one
+                    // lock, so a late decoder callback racing with removal cannot re-register
+                    // recovery for the removed track until a new configuration revives the id.
+                    recovery
+                        .lifecycles
+                        .insert(track_id, TrackRecoveryLifecycle::Removed);
+                    recovery.by_track.remove(&track_id);
+                }
                 demuxer.lock().remove_track(track_id);
                 callbacks.emit_ui(UiEvent::VideoTrackRemoved { track_id });
             }
@@ -2783,6 +3044,11 @@ impl ClientSession {
     }
 
     /// Queues a persistent keyframe recovery pair, retried until both messages are admitted.
+    ///
+    /// A request for a track whose lifecycle was invalidated by `RemoveVideoTrack` is ignored
+    /// until a new configuration revives that track id, so late decoder callbacks cannot
+    /// re-register recovery for a removed track. Re-registering the same unfinished need within
+    /// one lifecycle generation preserves request identity and any half already admitted.
     pub fn request_keyframe_recovery(
         &self,
         track_id: u16,
@@ -2947,8 +3213,23 @@ struct MockOutboundState {
     accepting: bool,
     fail_admissions: std::collections::VecDeque<bool>,
     first_send_failures: std::collections::VecDeque<bool>,
+    reject_tracks: std::collections::BTreeSet<u16>,
     attempts: Vec<ControlMessage>,
     accepted: Vec<ControlMessage>,
+}
+
+/// Returns the video track targeted by a recovery feedback message, if any.
+fn recovery_message_track_id(message: &ControlMessage) -> Option<u16> {
+    match message {
+        ControlMessage::VideoFeedback(VideoFeedback::InvalidateReferenceFrame {
+            track_id,
+            ..
+        })
+        | ControlMessage::VideoFeedback(VideoFeedback::RequestKeyframe { track_id }) => {
+            Some(*track_id)
+        }
+        _ => None,
+    }
 }
 
 #[derive(Clone, Default)]
@@ -2960,7 +3241,10 @@ impl MockOutboundTransport {
     fn admit_message(&self, msg: ControlMessage) -> Result<ControlAdmission, NetError> {
         let mut state = self.state.lock();
         state.attempts.push(msg.clone());
-        let rejected = !state.accepting || state.fail_admissions.pop_front().unwrap_or(false);
+        let rejected = !state.accepting
+            || recovery_message_track_id(&msg)
+                .is_some_and(|track_id| state.reject_tracks.contains(&track_id))
+            || state.fail_admissions.pop_front().unwrap_or(false);
         if rejected {
             return Err(NetError::Protocol("reliable control queue full".into()));
         }
@@ -2997,6 +3281,78 @@ impl OutboundTransport for MockOutboundTransport {
     }
 }
 
+/// Test transport whose `gate_attempt`-th recovery admission (1-based) waits for a permit before
+/// accepting. Every other admission is accepted immediately.
+#[derive(Clone)]
+struct GatedOutboundTransport {
+    state: Arc<Mutex<MockOutboundState>>,
+    gate: Arc<tokio::sync::Semaphore>,
+    gate_attempt: usize,
+}
+
+impl GatedOutboundTransport {
+    fn new(gate_attempt: usize) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(MockOutboundState {
+                accepting: true,
+                ..MockOutboundState::default()
+            })),
+            gate: Arc::new(tokio::sync::Semaphore::new(0)),
+            gate_attempt,
+        }
+    }
+
+    fn attempts(&self) -> Vec<ControlMessage> {
+        self.state.lock().attempts.clone()
+    }
+
+    fn accepted(&self) -> Vec<ControlMessage> {
+        self.state.lock().accepted.clone()
+    }
+}
+
+impl OutboundTransport for GatedOutboundTransport {
+    fn send_control_owned(
+        &self,
+        _msg: ControlMessage,
+    ) -> impl std::future::Future<Output = Result<(), NetError>> + Send {
+        async { Ok(()) }
+    }
+
+    fn admit_control_for_recovery(
+        &self,
+        msg: ControlMessage,
+    ) -> impl std::future::Future<Output = Result<ControlAdmission, NetError>> + Send {
+        let state = Arc::clone(&self.state);
+        let gate = Arc::clone(&self.gate);
+        let gate_attempt = self.gate_attempt;
+        async move {
+            let attempt = {
+                let mut state = state.lock();
+                state.attempts.push(msg.clone());
+                state.attempts.len()
+            };
+            if attempt == gate_attempt {
+                let _permit = gate.acquire().await;
+            }
+            let mut state = state.lock();
+            if !state.accepting {
+                return Err(NetError::Protocol("gated admission rejected".into()));
+            }
+            state.accepted.push(msg);
+            Ok(ControlAdmission {
+                first_send_result: Ok(()),
+            })
+        }
+    }
+
+    fn send_audio_owned(
+        &self,
+        _packet: AudioPacket,
+    ) -> impl std::future::Future<Output = Result<(), NetError>> + Send {
+        async { Ok(()) }
+    }
+}
 
 async fn wait_for_recovery_completion(
     recovery: &Arc<Mutex<KeyframeRecoveryState>>,
@@ -3015,6 +3371,53 @@ async fn wait_for_recovery_completion(
     })
     .await
     .expect("timed out waiting for persistent keyframe recovery");
+}
+
+async fn wait_for_condition(mut condition: impl FnMut() -> bool, what: &str) {
+    timeout(Duration::from_secs(2), async {
+        while !condition() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+}
+
+fn event_recorder() -> (SessionCallbacks, Arc<Mutex<Vec<UiEvent>>>) {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&events);
+    let callbacks = SessionCallbacks {
+        on_ui_event: Some(Arc::new(move |event| sink.lock().push(event))),
+        ..SessionCallbacks::default()
+    };
+    (callbacks, events)
+}
+
+fn dispatch_inbound_control(
+    message: ControlMessage,
+    demuxer: &Arc<Mutex<MultiTrackVideoDemuxer>>,
+    keyframe_recovery: &Arc<Mutex<KeyframeRecoveryState>>,
+    callbacks: &SessionCallbacks,
+) {
+    let (tx_cmd, _rx_cmd) = mpsc::unbounded_channel();
+    ClientSession::handle_inbound_control(
+        message,
+        demuxer,
+        &Arc::default(), // stats
+        &Arc::default(), // seamless
+        &Arc::default(), // topology
+        &Arc::default(), // display_mapping
+        &Arc::default(), // clipboard_policy
+        &Arc::default(), // pending_clipboard_pull
+        &Arc::default(), // rejected_reverse_commands
+        &Arc::default(), // rejected_clipboard_payloads
+        &Arc::default(), // media_sync_clock
+        keyframe_recovery,
+        callbacks,
+        &Arc::new(Mutex::new(IdleWatch::new(Instant::now()))),
+        ClientCodecCapabilitiesSpec::default(),
+        &tx_cmd,
+    );
 }
 
 
@@ -3573,6 +3976,619 @@ async fn wait_for_recovery_completion(
         let pending = keyframe_recovery.lock();
         assert_eq!(pending.by_track.len(), 1);
         assert!(pending.by_track[&7].request_id > old_request_id);
+    }
+
+    fn test_track_config(track_id: u16) -> prismadesk_proto::VideoTrackConfig {
+        use prismadesk_proto::{ColorBitDepth, EncodeQualityMode, VideoTrackConfig};
+        VideoTrackConfig {
+            track_id,
+            target_id: u64::from(track_id) * 10,
+            codec: VideoCodec::Hevc,
+            chroma: ChromaFormat::Yuv444Native,
+            bit_depth: ColorBitDepth::Bit8Sdr,
+            quality_mode: EncodeQualityMode::VisualLossless444,
+            width: 1920,
+            height: 1080,
+            target_fps: 60,
+            max_bitrate_kbps: 20_000,
+            intra_refresh: false,
+        }
+    }
+
+    #[test]
+    fn configure_video_track_releases_demuxer_lock_before_ui_callback() {
+        let demuxer = Arc::new(Mutex::new(MultiTrackVideoDemuxer::new()));
+        let callback_demuxer = Arc::clone(&demuxer);
+        let checks = Arc::new(Mutex::new(Vec::new()));
+        let checks_sink = Arc::clone(&checks);
+        let callbacks = SessionCallbacks {
+            on_ui_event: Some(Arc::new(move |event| {
+                let UiEvent::VideoTrackConfigured { track_id } = event else {
+                    return;
+                };
+                // Public readers (`track_config` / `active_track_ids`) take the same
+                // non-reentrant demuxer mutex. try_lock turns a still-held lock into an immediate
+                // test failure instead of hanging the test thread in a reentrant deadlock.
+                let guard = callback_demuxer
+                    .try_lock()
+                    .expect("demuxer lock must be released before UI callbacks run");
+                let active = guard.active_track_ids();
+                let config_present = guard.track_config(track_id).is_some();
+                drop(guard);
+                checks_sink.lock().push((active, config_present));
+            })),
+            ..SessionCallbacks::default()
+        };
+        let recovery = Arc::new(Mutex::new(KeyframeRecoveryState::default()));
+        dispatch_inbound_control(
+            ControlMessage::ConfigureVideoTrack(test_track_config(7)),
+            &demuxer,
+            &recovery,
+            &callbacks,
+        );
+        let checks = checks.lock();
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].0, vec![7]);
+        assert!(checks[0].1);
+    }
+
+    #[test]
+    fn first_compatible_takeover_notifies_once_and_duplicates_stay_silent() {
+        use crate::video_pipeline::encode_format_tag;
+        use prismadesk_net::FecVideoPacketizer;
+
+        let demuxer = Arc::new(Mutex::new(MultiTrackVideoDemuxer::new()));
+        // Media arrives before its reliable configuration and is delivered with the demuxer's
+        // unconfigured default dimensions, creating the implicit generation 0 lifecycle.
+        let packetizer = FecVideoPacketizer::new(0);
+        let shards = packetizer
+            .packetize_frame(
+                7,
+                0,
+                1,
+                true,
+                false,
+                700,
+                encode_format_tag(VideoCodec::Hevc, ChromaFormat::Yuv444Native),
+                &[0x11; 128],
+            )
+            .expect("packetize media-first frame");
+        {
+            let mut guard = demuxer.lock();
+            let mut delivered = 0;
+            for shard in shards {
+                delivered += guard
+                    .push_shard(1000, 1800, shard.header, shard.payload)
+                    .expect("push media-first shard")
+                    .frames
+                    .len();
+            }
+            assert_eq!(delivered, 1);
+            assert!(guard.track_config(7).is_none());
+        }
+        let (callbacks, events) = event_recorder();
+        let recovery = Arc::new(Mutex::new(KeyframeRecoveryState::default()));
+        // A decoder callback may already have queued recovery in generation 0; the compatible
+        // takeover must keep that pending request intact.
+        assert!(queue_keyframe_recovery(&recovery, 7, 12, 0));
+        let pending_before = *recovery
+            .lock()
+            .by_track
+            .get(&7)
+            .expect("media-first pending");
+        let config = test_track_config(7);
+
+        dispatch_inbound_control(
+            ControlMessage::ConfigureVideoTrack(config.clone()),
+            &demuxer,
+            &recovery,
+            &callbacks,
+        );
+        assert_eq!(
+            events.lock().len(),
+            1,
+            "first compatible takeover notifies once"
+        );
+        {
+            let guard = recovery.lock();
+            assert_eq!(
+                guard.lifecycles.get(&7),
+                Some(&TrackRecoveryLifecycle::Bound { generation: 0 })
+            );
+            let pending = guard.by_track.get(&7).expect("pending preserved");
+            assert_eq!(pending.request_id, pending_before.request_id);
+            assert_eq!(pending.generation, 0);
+        }
+
+        // Exact duplicates stay silent and keep the bound generation.
+        dispatch_inbound_control(
+            ControlMessage::ConfigureVideoTrack(config.clone()),
+            &demuxer,
+            &recovery,
+            &callbacks,
+        );
+        dispatch_inbound_control(
+            ControlMessage::ConfigureVideoTrack(config.clone()),
+            &demuxer,
+            &recovery,
+            &callbacks,
+        );
+        assert_eq!(
+            events.lock().len(),
+            1,
+            "duplicate announcements must not notify"
+        );
+
+        // Half-admitted recovery progress from the old lifecycle must not survive a restart.
+        recovery
+            .lock()
+            .by_track
+            .get_mut(&7)
+            .expect("pending before restart")
+            .invalidate_admitted = true;
+        let changed = prismadesk_proto::VideoTrackConfig {
+            target_id: 71,
+            ..config
+        };
+        dispatch_inbound_control(
+            ControlMessage::ConfigureVideoTrack(changed.clone()),
+            &demuxer,
+            &recovery,
+            &callbacks,
+        );
+        assert_eq!(events.lock().len(), 2, "restart notifies a new generation");
+        {
+            let guard = recovery.lock();
+            assert!(matches!(
+                guard.lifecycles.get(&7),
+                Some(TrackRecoveryLifecycle::Bound { generation }) if *generation != 0
+            ));
+            let pending = guard.by_track.get(&7).expect("restart queues recovery");
+            assert_ne!(pending.generation, pending_before.generation);
+            assert_ne!(pending.request_id, pending_before.request_id);
+            assert!(
+                !pending.invalidate_admitted,
+                "new generation starts unadmitted"
+            );
+            assert!(!pending.keyframe_admitted);
+        }
+        dispatch_inbound_control(
+            ControlMessage::ConfigureVideoTrack(changed),
+            &demuxer,
+            &recovery,
+            &callbacks,
+        );
+        assert_eq!(
+            events.lock().len(),
+            2,
+            "duplicate changed announcement stays silent"
+        );
+    }
+
+    #[test]
+    fn removed_track_rejects_late_recovery_until_reconfigured() {
+        let demuxer = Arc::new(Mutex::new(MultiTrackVideoDemuxer::new()));
+        let (callbacks, events) = event_recorder();
+        let recovery = Arc::new(Mutex::new(KeyframeRecoveryState::default()));
+        let config = test_track_config(7);
+        dispatch_inbound_control(
+            ControlMessage::ConfigureVideoTrack(config.clone()),
+            &demuxer,
+            &recovery,
+            &callbacks,
+        );
+        assert!(queue_keyframe_recovery(&recovery, 7, 44, 0));
+        let (first_generation, first_request_id) = {
+            let mut guard = recovery.lock();
+            let pending = guard.by_track.get_mut(&7).expect("pending recovery");
+            pending.invalidate_admitted = true;
+            (pending.generation, pending.request_id)
+        };
+
+        dispatch_inbound_control(
+            ControlMessage::RemoveVideoTrack { track_id: 7 },
+            &demuxer,
+            &recovery,
+            &callbacks,
+        );
+        assert!(recovery.lock().by_track.is_empty());
+        assert_eq!(
+            recovery.lock().lifecycles.get(&7),
+            Some(&TrackRecoveryLifecycle::Removed)
+        );
+        // Late decoder callbacks must not re-register recovery for a removed lifecycle.
+        assert!(!queue_keyframe_recovery(&recovery, 7, 44, 0));
+        assert!(!queue_keyframe_recovery(&recovery, 7, 99, 0));
+        assert!(recovery.lock().by_track.is_empty());
+        assert_eq!(
+            events
+                .lock()
+                .iter()
+                .filter(|event| matches!(event, UiEvent::VideoTrackRemoved { track_id: 7 }))
+                .count(),
+            1
+        );
+
+        // Reconfiguring the reused id revives it with a distinct generation and clean state.
+        let reused = prismadesk_proto::VideoTrackConfig {
+            target_id: 80,
+            ..config
+        };
+        dispatch_inbound_control(
+            ControlMessage::ConfigureVideoTrack(reused),
+            &demuxer,
+            &recovery,
+            &callbacks,
+        );
+        {
+            let guard = recovery.lock();
+            assert!(matches!(
+                guard.lifecycles.get(&7),
+                Some(TrackRecoveryLifecycle::Bound { generation }) if *generation != first_generation
+            ));
+            assert!(
+                guard.by_track.is_empty(),
+                "configuration start does not revive old pending"
+            );
+        }
+        assert!(queue_keyframe_recovery(&recovery, 7, 44, 0));
+        {
+            let guard = recovery.lock();
+            let pending = guard.by_track.get(&7).expect("new lifecycle pending");
+            assert_ne!(pending.generation, first_generation);
+            assert_ne!(pending.request_id, first_request_id);
+            assert!(!pending.invalidate_admitted);
+            assert!(!pending.keyframe_admitted);
+        }
+    }
+
+    #[test]
+    fn repeated_same_recovery_need_preserves_half_admission_progress() {
+        let recovery = Arc::new(Mutex::new(KeyframeRecoveryState::default()));
+        assert!(queue_keyframe_recovery(&recovery, 7, 44, 9));
+        let first_request_id = {
+            let mut guard = recovery.lock();
+            let pending = guard.by_track.get_mut(&7).expect("pending");
+            pending.invalidate_admitted = true;
+            pending.request_id
+        };
+        // Re-registering the identical unfinished need keeps identity and the admitted half.
+        assert!(queue_keyframe_recovery(&recovery, 7, 44, 9));
+        {
+            let guard = recovery.lock();
+            let pending = guard.by_track.get(&7).expect("pending");
+            assert_eq!(pending.request_id, first_request_id);
+            assert!(pending.invalidate_admitted);
+            assert!(!pending.keyframe_admitted);
+        }
+        // A different damaged frame is a genuinely new generation of recovery.
+        assert!(queue_keyframe_recovery(&recovery, 7, 45, 9));
+        {
+            let guard = recovery.lock();
+            let pending = guard.by_track.get(&7).expect("pending");
+            assert_ne!(pending.request_id, first_request_id);
+            assert!(!pending.invalidate_admitted);
+            assert!(!pending.keyframe_admitted);
+        }
+    }
+
+    #[tokio::test]
+    async fn outbound_preserves_half_admitted_progress_across_reregistration() {
+        let transport = MockOutboundTransport::default();
+        transport.state.lock().accepting = true;
+        let recovery = Arc::new(Mutex::new(KeyframeRecoveryState::default()));
+        assert!(queue_keyframe_recovery(&recovery, 7, 44, 0));
+        let first_request_id = {
+            let mut guard = recovery.lock();
+            let pending = guard.by_track.get_mut(&7).expect("pending");
+            pending.invalidate_admitted = true;
+            pending.request_id
+        };
+        // Re-register the same unfinished need before the writer admits its second half.
+        assert!(queue_keyframe_recovery(&recovery, 7, 44, 0));
+        {
+            let guard = recovery.lock();
+            let pending = guard.by_track.get(&7).expect("pending");
+            assert_eq!(pending.request_id, first_request_id);
+            assert!(pending.invalidate_admitted);
+        }
+        let running = Arc::new(AtomicBool::new(true));
+        let (tx_cmd, rx_cmd) = mpsc::unbounded_channel();
+        let writer = tokio::spawn(run_outbound_writer(
+            transport.clone(),
+            rx_cmd,
+            Arc::clone(&recovery),
+            Arc::clone(&running),
+        ));
+        wait_for_recovery_completion(&recovery, &transport, 1).await;
+        running.store(false, Ordering::Relaxed);
+        drop(tx_cmd);
+        writer.await.expect("outbound writer");
+
+        let state = transport.state.lock();
+        assert_eq!(
+            state.attempts.len(),
+            1,
+            "the admitted invalidation must not repeat"
+        );
+        assert_eq!(state.accepted.len(), 1);
+        assert!(matches!(
+            state.accepted[0],
+            ControlMessage::VideoFeedback(VideoFeedback::RequestKeyframe { track_id: 7 })
+        ));
+    }
+
+    #[tokio::test]
+    async fn recovery_round_is_bounded_and_round_robins_past_a_failing_track() {
+        let transport = MockOutboundTransport::default();
+        {
+            let mut state = transport.state.lock();
+            state.accepting = true;
+            state.reject_tracks.insert(1);
+        }
+        let recovery = Arc::new(Mutex::new(KeyframeRecoveryState::default()));
+        for track_id in [1u16, 2, 3] {
+            assert!(queue_keyframe_recovery(
+                &recovery,
+                track_id,
+                10 + u32::from(track_id),
+                0
+            ));
+        }
+
+        // Round one touches at most KEYFRAME_RECOVERY_MAX_TRACKS_PER_ROUND tracks (1 and 2).
+        flush_keyframe_recoveries(&transport, &recovery).await;
+        {
+            let state = transport.state.lock();
+            assert!(
+                state.attempts.len() <= KEYFRAME_RECOVERY_MAX_TRACKS_PER_ROUND * 2,
+                "a round performs bounded admission work"
+            );
+            assert_eq!(
+                state.attempts.len(),
+                3,
+                "track 1 fails its first half; track 2 uses two"
+            );
+            assert!(
+                state
+                    .accepted
+                    .iter()
+                    .all(|message| recovery_message_track_id(message) != Some(3)),
+                "track 3 must wait for the next round"
+            );
+            assert_eq!(
+                state
+                    .accepted
+                    .iter()
+                    .filter(|message| recovery_message_track_id(message) == Some(2))
+                    .count(),
+                2
+            );
+        }
+        {
+            let guard = recovery.lock();
+            let pending: Vec<u16> = guard.by_track.keys().copied().collect();
+            assert_eq!(pending, vec![1, 3]);
+            assert_eq!(guard.round_robin_cursor, Some(2));
+        }
+
+        // Round two resumes after track 2, so track 3 is served while track 1 keeps failing.
+        flush_keyframe_recoveries(&transport, &recovery).await;
+        {
+            let state = transport.state.lock();
+            assert_eq!(
+                state.attempts.len(),
+                6,
+                "round two retries track 1 once and completes track 3"
+            );
+            assert!(
+                state
+                    .accepted
+                    .iter()
+                    .all(|message| recovery_message_track_id(message) != Some(1))
+            );
+            assert_eq!(
+                state
+                    .accepted
+                    .iter()
+                    .filter(|message| recovery_message_track_id(message) == Some(3))
+                    .count(),
+                2
+            );
+        }
+        {
+            let guard = recovery.lock();
+            let pending: Vec<u16> = guard.by_track.keys().copied().collect();
+            assert_eq!(pending, vec![1]);
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_snapshot_is_skipped_after_removal_while_earlier_track_admission_awaits() {
+        let transport = GatedOutboundTransport::new(1);
+        let recovery = Arc::new(Mutex::new(KeyframeRecoveryState::default()));
+        assert!(queue_keyframe_recovery(&recovery, 1, 11, 0));
+        assert!(queue_keyframe_recovery(&recovery, 7, 44, 0));
+        let demuxer = Arc::new(Mutex::new(MultiTrackVideoDemuxer::new()));
+        let callbacks = SessionCallbacks::default();
+        let running = Arc::new(AtomicBool::new(true));
+        let (tx_cmd, rx_cmd) = mpsc::unbounded_channel();
+        let writer = tokio::spawn(run_outbound_writer(
+            transport.clone(),
+            rx_cmd,
+            Arc::clone(&recovery),
+            Arc::clone(&running),
+        ));
+        wait_for_condition(
+            || transport.attempts().len() == 1,
+            "track 1 admission to enter gate",
+        )
+        .await;
+        // Remove track 7 while track 1's invalidation admission is awaited in the same round.
+        dispatch_inbound_control(
+            ControlMessage::RemoveVideoTrack { track_id: 7 },
+            &demuxer,
+            &recovery,
+            &callbacks,
+        );
+        transport.gate.add_permits(1);
+        wait_for_condition(
+            || recovery.lock().by_track.is_empty(),
+            "track 1 recovery completion",
+        )
+        .await;
+        // Give later retry ticks a chance to expose any stale track 7 admission.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        running.store(false, Ordering::Relaxed);
+        drop(tx_cmd);
+        writer.await.expect("outbound writer");
+
+        let attempts = transport.attempts();
+        assert_eq!(
+            attempts.len(),
+            2,
+            "the removed track snapshot is never admitted"
+        );
+        assert!(
+            attempts
+                .iter()
+                .all(|message| recovery_message_track_id(message) == Some(1))
+        );
+        let accepted = transport.accepted();
+        assert_eq!(accepted.len(), 2);
+        assert!(matches!(
+            accepted[0],
+            ControlMessage::VideoFeedback(VideoFeedback::InvalidateReferenceFrame {
+                track_id: 1,
+                damaged_frame_id: 11,
+                ..
+            })
+        ));
+        assert!(matches!(
+            accepted[1],
+            ControlMessage::VideoFeedback(VideoFeedback::RequestKeyframe { track_id: 1 })
+        ));
+    }
+
+    #[tokio::test]
+    async fn removed_track_skips_unadmitted_keyframe_half_after_invalidation_is_accepted() {
+        let transport = GatedOutboundTransport::new(1);
+        let recovery = Arc::new(Mutex::new(KeyframeRecoveryState::default()));
+        assert!(queue_keyframe_recovery(&recovery, 7, 44, 0));
+        let demuxer = Arc::new(Mutex::new(MultiTrackVideoDemuxer::new()));
+        let callbacks = SessionCallbacks::default();
+        let running = Arc::new(AtomicBool::new(true));
+        let (tx_cmd, rx_cmd) = mpsc::unbounded_channel();
+        let writer = tokio::spawn(run_outbound_writer(
+            transport.clone(),
+            rx_cmd,
+            Arc::clone(&recovery),
+            Arc::clone(&running),
+        ));
+        wait_for_condition(
+            || transport.attempts().len() == 1,
+            "invalidation admission to enter gate",
+        )
+        .await;
+        // The invalidation is already inside the transport when removal arrives; that message
+        // cannot be withdrawn, but its unadmitted keyframe half must not be sent.
+        dispatch_inbound_control(
+            ControlMessage::RemoveVideoTrack { track_id: 7 },
+            &demuxer,
+            &recovery,
+            &callbacks,
+        );
+        transport.gate.add_permits(1);
+        wait_for_condition(
+            || transport.accepted().len() == 1,
+            "in-flight invalidation acceptance",
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        running.store(false, Ordering::Relaxed);
+        drop(tx_cmd);
+        writer.await.expect("outbound writer");
+
+        let attempts = transport.attempts();
+        assert_eq!(attempts.len(), 1, "the unadmitted keyframe half is skipped");
+        let accepted = transport.accepted();
+        assert_eq!(
+            accepted.len(),
+            1,
+            "only the in-flight invalidation was accepted"
+        );
+        assert!(matches!(
+            accepted[0],
+            ControlMessage::VideoFeedback(VideoFeedback::InvalidateReferenceFrame {
+                track_id: 7,
+                damaged_frame_id: 44,
+                ..
+            })
+        ));
+        assert!(recovery.lock().by_track.is_empty());
+    }
+
+    #[tokio::test]
+    async fn replacement_during_admission_skips_stale_snapshot_and_admits_only_new_need() {
+        let transport = GatedOutboundTransport::new(1);
+        let recovery = Arc::new(Mutex::new(KeyframeRecoveryState::default()));
+        assert!(queue_keyframe_recovery(&recovery, 1, 11, 0));
+        assert!(queue_keyframe_recovery(&recovery, 7, 44, 0));
+        let running = Arc::new(AtomicBool::new(true));
+        let (tx_cmd, rx_cmd) = mpsc::unbounded_channel();
+        let writer = tokio::spawn(run_outbound_writer(
+            transport.clone(),
+            rx_cmd,
+            Arc::clone(&recovery),
+            Arc::clone(&running),
+        ));
+        wait_for_condition(
+            || transport.attempts().len() == 1,
+            "track 1 admission to enter gate",
+        )
+        .await;
+        // Replace track 7's pending need while the earlier track's snapshot is still in flight.
+        assert!(queue_keyframe_recovery(&recovery, 7, 200, 0));
+        transport.gate.add_permits(1);
+        wait_for_condition(
+            || recovery.lock().by_track.is_empty(),
+            "all recoveries complete",
+        )
+        .await;
+        running.store(false, Ordering::Relaxed);
+        drop(tx_cmd);
+        writer.await.expect("outbound writer");
+
+        let accepted = transport.accepted();
+        assert_eq!(accepted.len(), 4);
+        assert!(
+            !accepted.iter().any(|message| matches!(
+                message,
+                ControlMessage::VideoFeedback(VideoFeedback::InvalidateReferenceFrame {
+                    track_id: 7,
+                    damaged_frame_id: 44,
+                    ..
+                })
+            )),
+            "the stale replacement snapshot must never be admitted"
+        );
+        let track_seven: Vec<&ControlMessage> = accepted
+            .iter()
+            .filter(|message| recovery_message_track_id(message) == Some(7))
+            .collect();
+        assert_eq!(track_seven.len(), 2);
+        assert!(matches!(
+            track_seven[0],
+            ControlMessage::VideoFeedback(VideoFeedback::InvalidateReferenceFrame {
+                track_id: 7,
+                damaged_frame_id: 200,
+                last_good_frame_id: 0,
+            })
+        ));
+        assert!(matches!(
+            track_seven[1],
+            ControlMessage::VideoFeedback(VideoFeedback::RequestKeyframe { track_id: 7 })
+        ));
     }
 
     #[test]
