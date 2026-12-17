@@ -2027,3 +2027,219 @@ fn e10_eager_chain_terminates_at_confirmed_tail() {
     assert!(reconfigure.is_terminal());
     assert_eq!(events.lock().unwrap().len(), event_count);
 }
+
+#[test]
+fn e10_config_equality_ignores_fallback_cursor_but_compares_real_fields() {
+    let host = GpuCapabilityProfile::rtx_5070_ti();
+    let all_420 = ClientCodecCaps {
+        supports_420: Some(Chroma420Caps {
+            h264: true,
+            hevc: true,
+            av1: true,
+        }),
+        ..ClientCodecCaps::default()
+    };
+    let config = NvencSessionConfig::negotiate(
+        &host,
+        &all_420,
+        EncodeQualityMode::AdaptiveWan,
+        1920,
+        1080,
+        60,
+        40_000,
+    );
+    assert_eq!(
+        config.negotiated_420_chain,
+        vec![VideoCodec::Av1, VideoCodec::Hevc, VideoCodec::H264]
+    );
+    assert_eq!(config.negotiated_420_next_index, 0);
+
+    let mut advanced = config.clone();
+    advanced.negotiated_420_next_index = 2;
+    assert_eq!(
+        config, advanced,
+        "moving the private fallback cursor is progress, not a configuration change"
+    );
+    assert_eq!(
+        advanced, config,
+        "configuration equality must stay symmetric when only the cursor differs"
+    );
+    assert!(
+        !(config != advanced),
+        "a cursor-only change must not be detected as a configuration change"
+    );
+
+    let assert_differs = |label: &str, mutate: &dyn Fn(&mut NvencSessionConfig)| {
+        let mut changed = config.clone();
+        mutate(&mut changed);
+        assert_ne!(
+            config, changed,
+            "{label} must participate in configuration equality"
+        );
+        assert_ne!(changed, config, "{label} inequality must stay symmetric");
+    };
+    assert_differs("codec", &|c| {
+        c.codec = if c.codec == VideoCodec::Av1 {
+            VideoCodec::Hevc
+        } else {
+            VideoCodec::Av1
+        }
+    });
+    assert_differs("chroma", &|c| c.chroma = ChromaFormat::Yuv444DualNv12);
+    assert_differs("bit_depth", &|c| c.bit_depth = ColorBitDepth::Bit10Hdr);
+    assert_differs("requested_quality_mode", &|c| {
+        c.requested_quality_mode = EncodeQualityMode::HardwareLossless
+    });
+    assert_differs("quality_mode", &|c| {
+        c.quality_mode = EncodeQualityMode::VisualLossless444
+    });
+    assert_differs("degradation_reason", &|c| {
+        c.degradation_reason = Some("changed degradation reason")
+    });
+    assert_differs("width", &|c| c.width += 2);
+    assert_differs("height", &|c| c.height += 2);
+    assert_differs("target_fps", &|c| c.target_fps += 1);
+    assert_differs("max_bitrate_kbps", &|c| c.max_bitrate_kbps += 1);
+    assert_differs("preset", &|c| {
+        c.preset = if c.preset == NvEncPresetTier::P1 {
+            NvEncPresetTier::P2
+        } else {
+            NvEncPresetTier::P1
+        }
+    });
+    assert_differs("tuning_info", &|c| {
+        c.tuning_info = if c.tuning_info == NvEncTuningInfo::UltraLowLatency {
+            NvEncTuningInfo::Lossless
+        } else {
+            NvEncTuningInfo::UltraLowLatency
+        }
+    });
+    assert_differs("chroma_format_idc", &|c| {
+        c.chroma_format_idc = if c.chroma_format_idc == 1 { 3 } else { 1 }
+    });
+    assert_differs("const_qp", &|c| {
+        c.const_qp = if c.const_qp.is_none() { Some(0) } else { None }
+    });
+    assert_differs("zero_reorder_delay", &|c| {
+        c.zero_reorder_delay = !c.zero_reorder_delay
+    });
+    assert_differs("intra_refresh", &|c| c.intra_refresh = !c.intra_refresh);
+    assert_differs("intra_refresh_period_frames", &|c| {
+        c.intra_refresh_period_frames += 1
+    });
+    assert_differs("intra_refresh_duration_frames", &|c| {
+        c.intra_refresh_duration_frames += 1
+    });
+    assert_differs("dual_nv12_mode", &|c| c.dual_nv12_mode = !c.dual_nv12_mode);
+    assert_differs("allow_h264_fallback", &|c| {
+        c.allow_h264_fallback = !c.allow_h264_fallback
+    });
+    assert_differs("negotiated_420_chain", &|c| {
+        c.negotiated_420_chain.push(VideoCodec::Av1)
+    });
+}
+
+#[test]
+fn e10_production_eager_orchestration_continues_confirmed_chain_after_lazy_failure() {
+    let host = GpuCapabilityProfile::rtx_5070_ti();
+    let all_420 = ClientCodecCaps {
+        supports_420: Some(Chroma420Caps {
+            h264: true,
+            hevc: true,
+            av1: true,
+        }),
+        ..ClientCodecCaps::default()
+    };
+    let config = NvencSessionConfig::negotiate(
+        &host,
+        &all_420,
+        EncodeQualityMode::AdaptiveWan,
+        1920,
+        1080,
+        60,
+        40_000,
+    );
+    assert_eq!(
+        config.negotiated_420_chain,
+        vec![VideoCodec::Av1, VideoCodec::Hevc, VideoCodec::H264]
+    );
+
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let factory_events = events.clone();
+    let create = move |config: NvencSessionConfig| {
+        factory_events
+            .lock()
+            .unwrap()
+            .push(EncoderEvent::Create(config.codec, config.chroma));
+        match config.codec {
+            // The negotiated AV1 4:2:0 profile fails eagerly before any frame is encoded.
+            VideoCodec::Av1 => Err(EncoderError::NvencCall {
+                call: "mockCreate",
+                status: 1,
+                detail: "injected AV1 4:2:0 creation failure".into(),
+            }),
+            // HEVC opens eagerly but fails its lazy first-frame initialization.
+            VideoCodec::Hevc => Ok(
+                Box::new(MockEncoder::new(config, true, factory_events.clone()))
+                    as Box<dyn VideoEncoderBackend>,
+            ),
+            // The next confirmed chain candidate is created lazily after the HEVC first-frame
+            // failure and produces the frame.
+            VideoCodec::H264 => Ok(
+                Box::new(MockEncoder::new(config, false, factory_events.clone()))
+                    as Box<dyn VideoEncoderBackend>,
+            ),
+        }
+    };
+
+    // The same eager orchestration helper that `create_best_encoder_checked` calls with the real
+    // NVENC/D3D11 factory wraps the eagerly created HEVC fallback in the lazy first-frame chain.
+    let mut encoder = create_best_encoder_with_factory(config, false, create)
+        .expect("the eager HEVC fallback opens after AV1 creation fails");
+    assert_eq!(encoder.config().codec, VideoCodec::Hevc);
+    assert_eq!(encoder.config().chroma, ChromaFormat::Yuv420);
+
+    let outputs = encoder
+        .encode_frame(&test_frame(), false)
+        .expect("the lazy HEVC failure must continue along the confirmed chain to H.264 4:2:0");
+    assert_eq!(outputs.len(), 1);
+    assert!(outputs[0].is_keyframe);
+    assert_eq!(outputs[0].frame_id, 1);
+    assert_eq!(encoder.last_frame_id(), 1);
+    assert_eq!(encoder.config().codec, VideoCodec::H264);
+    assert_eq!(encoder.config().chroma, ChromaFormat::Yuv420);
+    let announced = encoder
+        .take_fallback_config()
+        .expect("only the candidate that produced the frame is announced");
+    assert_eq!(announced.codec, VideoCodec::H264);
+    assert_eq!(announced.chroma, ChromaFormat::Yuv420);
+    assert!(encoder.take_fallback_config().is_none());
+
+    let second = encoder
+        .encode_frame(&test_frame(), false)
+        .expect("subsequent frames stay on the confirmed H.264 4:2:0 encoder");
+    assert_eq!(second.len(), 1);
+    assert_eq!(second[0].frame_id, 2);
+    assert!(!second[0].is_keyframe);
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec![
+            EncoderEvent::Create(VideoCodec::Av1, ChromaFormat::Yuv420),
+            EncoderEvent::Create(VideoCodec::Hevc, ChromaFormat::Yuv420),
+            EncoderEvent::Encode {
+                codec: VideoCodec::Hevc,
+                force_idr: false,
+            },
+            EncoderEvent::Create(VideoCodec::H264, ChromaFormat::Yuv420),
+            EncoderEvent::ForceKeyframe(VideoCodec::H264),
+            EncoderEvent::Encode {
+                codec: VideoCodec::H264,
+                force_idr: true,
+            },
+            EncoderEvent::Encode {
+                codec: VideoCodec::H264,
+                force_idr: false,
+            },
+        ]
+    );
+}

@@ -672,7 +672,10 @@ impl Default for ClientCodecCaps {
 }
 
 /// Complete low-latency NVENC/Dual-NV12 encoder session configuration.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Equality compares every stream configuration field and deliberately ignores the private
+/// fallback cursor, so moving the cursor is never mistaken for a configuration change.
+#[derive(Debug, Clone)]
 pub struct NvencSessionConfig {
     /// Video codec negotiated for this track.
     pub codec: VideoCodec,
@@ -736,6 +739,62 @@ pub struct NvencSessionConfig {
     /// confirmed candidates. Ignored while the chain is empty.
     negotiated_420_next_index: usize,
 }
+
+impl PartialEq for NvencSessionConfig {
+    fn eq(&self, other: &Self) -> bool {
+        // Destructure every field so adding a configuration field without deciding whether it
+        // participates in equality is a compile error. `negotiated_420_next_index` is internal
+        // fallback progress, not stream configuration: `reconfigure` and host lanes compare
+        // configurations with `==`, so advancing the cursor must not look like a change.
+        let Self {
+            codec,
+            chroma,
+            bit_depth,
+            requested_quality_mode,
+            quality_mode,
+            degradation_reason,
+            width,
+            height,
+            target_fps,
+            max_bitrate_kbps,
+            preset,
+            tuning_info,
+            chroma_format_idc,
+            const_qp,
+            zero_reorder_delay,
+            intra_refresh,
+            intra_refresh_period_frames,
+            intra_refresh_duration_frames,
+            dual_nv12_mode,
+            allow_h264_fallback,
+            negotiated_420_chain,
+            negotiated_420_next_index: _,
+        } = self;
+        *codec == other.codec
+            && *chroma == other.chroma
+            && *bit_depth == other.bit_depth
+            && *requested_quality_mode == other.requested_quality_mode
+            && *quality_mode == other.quality_mode
+            && *degradation_reason == other.degradation_reason
+            && *width == other.width
+            && *height == other.height
+            && *target_fps == other.target_fps
+            && *max_bitrate_kbps == other.max_bitrate_kbps
+            && *preset == other.preset
+            && *tuning_info == other.tuning_info
+            && *chroma_format_idc == other.chroma_format_idc
+            && *const_qp == other.const_qp
+            && *zero_reorder_delay == other.zero_reorder_delay
+            && *intra_refresh == other.intra_refresh
+            && *intra_refresh_period_frames == other.intra_refresh_period_frames
+            && *intra_refresh_duration_frames == other.intra_refresh_duration_frames
+            && *dual_nv12_mode == other.dual_nv12_mode
+            && *allow_h264_fallback == other.allow_h264_fallback
+            && *negotiated_420_chain == other.negotiated_420_chain
+    }
+}
+
+impl Eq for NvencSessionConfig {}
 
 impl NvencSessionConfig {
     /// Negotiates the optimal hardware codec, chroma pipeline, preset, and latency parameters
@@ -3098,28 +3157,21 @@ where
 /// The synthetic test encoder (deterministic test bitstreams, NOT decodable video) is only
 /// returned when `allow_synthetic_test` is explicitly true. Production callers receive a concrete
 /// `EncoderError` instead of a synthetic payload generator.
-pub fn create_best_encoder_checked(
+/// Runs the production eager creation and fallback orchestration with the supplied factory.
+///
+/// Production [`create_best_encoder_checked`] calls this with the real NVENC/D3D11 factory.
+/// Splitting out the factory lets tests drive the exact same eager fallback loop and lazy
+/// first-frame wrapper with deterministic in-memory backends.
+fn create_best_encoder_with_factory<F>(
     config: NvencSessionConfig,
-    d3d11_device_ptr: *mut c_void,
     allow_synthetic_test: bool,
-) -> Result<Box<dyn VideoEncoderBackend>, EncoderError> {
-    if d3d11_device_ptr.is_null() {
-        if allow_synthetic_test {
-            warn!("no D3D11 device available; using the explicit synthetic test encoder");
-            return Ok(Box::new(SyntheticVideoEncoder::new(config)));
-        }
-        return Err(EncoderError::NvencLibraryUnavailable(
-            "hardware NVENC encoder unavailable: no D3D11 device".into(),
-        ));
-    }
-
-    // Capture the pointer as an integer so the factory remains Send; it is used only on the track's
-    // encoder thread, matching NvencHardwareEncoder's existing thread-affinity contract.
-    let device = d3d11_device_ptr as usize;
-    let create = move |config| {
-        NvencHardwareEncoder::try_create(config, device as *mut c_void)
-            .map(|encoder| Box::new(encoder) as Box<dyn VideoEncoderBackend>)
-    };
+    mut create: F,
+) -> Result<Box<dyn VideoEncoderBackend>, EncoderError>
+where
+    F: FnMut(NvencSessionConfig) -> Result<Box<dyn VideoEncoderBackend>, EncoderError>
+        + Send
+        + 'static,
+{
     match create(config.clone()) {
         Ok(encoder) => Ok(Box::new(first_frame_fallback::OneShotEncoder::new(
             encoder, create, false,
@@ -3162,6 +3214,31 @@ pub fn create_best_encoder_checked(
             }
         }
     }
+}
+
+pub fn create_best_encoder_checked(
+    config: NvencSessionConfig,
+    d3d11_device_ptr: *mut c_void,
+    allow_synthetic_test: bool,
+) -> Result<Box<dyn VideoEncoderBackend>, EncoderError> {
+    if d3d11_device_ptr.is_null() {
+        if allow_synthetic_test {
+            warn!("no D3D11 device available; using the explicit synthetic test encoder");
+            return Ok(Box::new(SyntheticVideoEncoder::new(config)));
+        }
+        return Err(EncoderError::NvencLibraryUnavailable(
+            "hardware NVENC encoder unavailable: no D3D11 device".into(),
+        ));
+    }
+
+    // Capture the pointer as an integer so the factory remains Send; it is used only on the track's
+    // encoder thread, matching NvencHardwareEncoder's existing thread-affinity contract.
+    let device = d3d11_device_ptr as usize;
+    let create = move |config| {
+        NvencHardwareEncoder::try_create(config, device as *mut c_void)
+            .map(|encoder| Box::new(encoder) as Box<dyn VideoEncoderBackend>)
+    };
+    create_best_encoder_with_factory(config, allow_synthetic_test, create)
 }
 
 /// Selects the hardware NVENC encoder when `nvEncodeAPI64.dll` and a D3D11 device are available.
