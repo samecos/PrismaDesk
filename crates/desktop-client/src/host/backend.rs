@@ -331,6 +331,7 @@ impl ForcedKeyframeTracker {
     }
 
     /// Returns the current lifecycle state.
+    #[cfg(test)]
     pub(crate) fn state(&self) -> KeyframeRequestState {
         self.state
     }
@@ -402,6 +403,7 @@ impl ForcedKeyframeTracker {
 
     /// Observes a batch of encoder outputs; returns `true` when any of them confirmed the
     /// request.
+    #[cfg(test)]
     pub(crate) fn observe_outputs(&mut self, keyframes: impl IntoIterator<Item = bool>) -> bool {
         let mut confirmed = false;
         for is_keyframe in keyframes {
