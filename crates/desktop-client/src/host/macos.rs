@@ -27,6 +27,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{c_char, c_int, c_void};
 use std::ptr::{self, NonNull};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc as std_mpsc;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
@@ -41,12 +42,13 @@ use objc2_core_foundation::{
     CFBoolean, CFDictionary, CFNumber, CFNumberType, CFRetained, CFString, CFType, CGPoint, CGRect,
 };
 use objc2_core_graphics::{
-    CGDirectDisplayID, CGDisplayBounds, CGDisplayCopyDisplayMode, CGDisplayMode, CGDisplayPixelsHigh,
-    CGDisplayPixelsWide, CGEvent, CGEventFlags, CGEventTapLocation, CGEventType, CGKeyCode,
-    CGMainDisplayID, CGMouseButton, CGScrollEventUnit,
+    CGDirectDisplayID, CGDisplayBounds, CGDisplayCopyDisplayMode, CGDisplayMode,
+    CGDisplayPixelsHigh, CGDisplayPixelsWide, CGEvent, CGEventFlags, CGEventTapLocation,
+    CGEventType, CGKeyCode, CGMainDisplayID, CGMouseButton, CGScrollEventUnit,
 };
 use objc2_core_media::{
-    CMFormatDescription, CMSampleBuffer, CMTime, CMVideoFormatDescriptionGetH264ParameterSetAtIndex,
+    CMFormatDescription, CMSampleBuffer, CMTime,
+    CMVideoFormatDescriptionGetH264ParameterSetAtIndex,
     CMVideoFormatDescriptionGetHEVCParameterSetAtIndex, kCMVideoCodecType_H264,
     kCMVideoCodecType_HEVC,
 };
@@ -57,8 +59,8 @@ use objc2_core_video::{
 };
 use objc2_foundation::{NSArray, NSError};
 use objc2_screen_capture_kit::{
-    SCContentFilter, SCDisplay, SCShareableContent, SCStream, SCStreamConfiguration, SCStreamDelegate,
-    SCStreamOutput, SCStreamOutputType, SCWindow,
+    SCContentFilter, SCDisplay, SCShareableContent, SCStream, SCStreamConfiguration,
+    SCStreamDelegate, SCStreamOutput, SCStreamOutputType, SCWindow,
 };
 use objc2_video_toolbox::{
     VTCompressionSession, VTEncodeInfoFlags, VTSessionSetProperty,
@@ -77,7 +79,8 @@ use tracing::{info, warn};
 
 use super::backend::{
     CaptureLifecycle, CaptureStartOutcome, ClientCaps, EncodedFrame, HostBackend, TrackProfile,
-    classify_start_wait, format_tag, is_terminal_capture_error,
+    VideoCaptureError, classify_start_wait, format_tag, is_terminal_capture_error,
+    replacement_next_frame_id,
 };
 use crate::annexb::{avcc_is_keyframe, avcc_to_annex_b};
 
@@ -333,8 +336,10 @@ struct EncoderCtx {
     /// Channel delivering finished Annex-B frames from the VideoToolbox callback thread to the
     /// media thread.
     tx: std_mpsc::Sender<EncodedFrame>,
-    /// Next frame id assigned by the callback (starts at 1 and wraps on overflow).
+    /// Next frame id assigned by the callback (inherited across same-track replacements).
     next_frame_id: u32,
+    /// Last successfully emitted frame id, shared atomically with the media thread.
+    last_frame_id: Arc<AtomicU32>,
     /// Codec of the session, used by the callback to parse AVCC and parameter sets.
     codec: VideoCodec,
 }
@@ -347,6 +352,8 @@ struct VtEncoder {
     ctx: *mut EncoderCtx,
     /// Receiver for frames sent by the callback.
     frames: std_mpsc::Receiver<EncodedFrame>,
+    /// Last successful callback output, retained when this encoder is replaced.
+    last_frame_id: Arc<AtomicU32>,
 }
 
 impl VtEncoder {
@@ -367,11 +374,14 @@ impl VtEncoder {
         fps: u16,
         kbps: u32,
         codec: VideoCodec,
+        first_frame_id: u32,
     ) -> Result<Self, String> {
         let (tx, frames) = std_mpsc::channel();
+        let last_frame_id = Arc::new(AtomicU32::new(first_frame_id.wrapping_sub(1)));
         let ctx = Box::into_raw(Box::new(EncoderCtx {
             tx,
-            next_frame_id: 1,
+            next_frame_id: first_frame_id,
+            last_frame_id: Arc::clone(&last_frame_id),
             codec,
         }));
         let cm_codec = match codec {
@@ -409,7 +419,11 @@ impl VtEncoder {
         // property key; property-set failures are intentionally ignored for color tags.
         unsafe {
             set_bool(&session, kVTCompressionPropertyKey_RealTime, true);
-            set_bool(&session, kVTCompressionPropertyKey_AllowFrameReordering, false);
+            set_bool(
+                &session,
+                kVTCompressionPropertyKey_AllowFrameReordering,
+                false,
+            );
             if codec == VideoCodec::Hevc {
                 VTSessionSetProperty(
                     &session,
@@ -422,7 +436,11 @@ impl VtEncoder {
                 kVTCompressionPropertyKey_AverageBitRate,
                 (kbps as i32).saturating_mul(1000),
             );
-            set_i32(&session, kVTCompressionPropertyKey_ExpectedFrameRate, fps as i32);
+            set_i32(
+                &session,
+                kVTCompressionPropertyKey_ExpectedFrameRate,
+                fps as i32,
+            );
             set_i32(
                 &session,
                 kVTCompressionPropertyKey_MaxKeyFrameInterval,
@@ -444,7 +462,17 @@ impl VtEncoder {
                 Some(kCVImageBufferYCbCrMatrix_ITU_R_709_2.as_ref()),
             );
         }
-        Ok(Self { session, ctx, frames })
+        Ok(Self {
+            session,
+            ctx,
+            frames,
+            last_frame_id,
+        })
+    }
+
+    /// Returns the last frame successfully emitted by the callback.
+    fn last_frame_id(&self) -> u32 {
+        self.last_frame_id.load(Ordering::Acquire)
     }
 
     /// Submits `image` to the compression session with timestamp `pts` and `duration`,
@@ -514,7 +542,11 @@ unsafe fn set_bool(session: &VTCompressionSession, key: &CFString, value: bool) 
 ///
 /// `session` must be a live `VTCompressionSession` and `key` a valid property key.
 unsafe fn set_i32(session: &VTCompressionSession, key: &CFString, value: i32) {
-    if let Some(number) = CFNumber::new(None, CFNumberType::SInt32Type, (&value as *const i32).cast()) {
+    if let Some(number) = CFNumber::new(
+        None,
+        CFNumberType::SInt32Type,
+        (&value as *const i32).cast(),
+    ) {
         VTSessionSetProperty(session, key, Some(&*number));
     }
 }
@@ -545,6 +577,7 @@ unsafe extern "C-unwind" fn vt_encode_callback(
     ctx.next_frame_id = ctx.next_frame_id.wrapping_add(1);
     // SAFETY: `sample` is a valid sample buffer and the codec matches the session's format.
     if let Some(frame) = unsafe { annex_b_frame(sample, frame_id, ctx.codec) } {
+        ctx.last_frame_id.store(frame_id, Ordering::Release);
         let _ = ctx.tx.send(frame);
     }
 }
@@ -582,9 +615,7 @@ unsafe fn annex_b_frame(
     let is_keyframe = avcc_is_keyframe(avcc, codec);
 
     let mut out = BytesMut::with_capacity(avcc.len() + 256);
-    if is_keyframe
-        && let Some(description) = sample.format_description()
-    {
+    if is_keyframe && let Some(description) = sample.format_description() {
         let sets = match codec {
             // SAFETY: `description` is a live format description owned by the sample buffer.
             VideoCodec::Hevc => unsafe { hevc_parameter_sets(&description) },
@@ -715,22 +746,26 @@ unsafe fn hevc_parameter_sets(description: &CMFormatDescription) -> Vec<Vec<u8>>
 /// Recording permission), returns a null content object, or does not answer within 10 seconds.
 fn shareable_content() -> Result<Retained<SCShareableContent>, String> {
     let (tx, rx) = std_mpsc::channel();
-    let handler = RcBlock::new(move |content: *mut SCShareableContent, error: *mut NSError| {
-        let result = if content.is_null() {
-            let reason = if error.is_null() {
-                "未知错误".to_string()
+    let handler = RcBlock::new(
+        move |content: *mut SCShareableContent, error: *mut NSError| {
+            let result = if content.is_null() {
+                let reason = if error.is_null() {
+                    "未知错误".to_string()
+                } else {
+                    // SAFETY: `error` was checked non-null and is valid for this callback.
+                    unsafe { (*error).to_string() }
+                };
+                Err(format!(
+                    "无法获取屏幕内容（需要在系统设置里授予“屏幕录制”权限）：{reason}"
+                ))
             } else {
-                // SAFETY: `error` was checked non-null and is valid for this callback.
-                unsafe { (*error).to_string() }
+                // SAFETY: `content` was checked non-null; `retain` returns a +1 reference owned by
+                // the returned `Retained`.
+                unsafe { Retained::retain(content) }.ok_or_else(|| "屏幕内容为空".to_string())
             };
-            Err(format!("无法获取屏幕内容（需要在系统设置里授予“屏幕录制”权限）：{reason}"))
-        } else {
-            // SAFETY: `content` was checked non-null; `retain` returns a +1 reference owned by
-            // the returned `Retained`.
-            unsafe { Retained::retain(content) }.ok_or_else(|| "屏幕内容为空".to_string())
-        };
-        let _ = tx.send(result);
-    });
+            let _ = tx.send(result);
+        },
+    );
     // SAFETY: the completion handler block is valid for the call; ScreenCaptureKit retains it and
     // invokes it asynchronously on its own queue.
     unsafe {
@@ -784,12 +819,24 @@ impl MacBackend {
                     let ph = CGDisplayMode::pixel_height(Some(&mode)) as u32;
                     let hz = CGDisplayMode::refresh_rate(Some(&mode)).round() as u16;
                     (
-                        if pw >= 16 { pw } else { CGDisplayPixelsWide(id) as u32 },
-                        if ph >= 16 { ph } else { CGDisplayPixelsHigh(id) as u32 },
+                        if pw >= 16 {
+                            pw
+                        } else {
+                            CGDisplayPixelsWide(id) as u32
+                        },
+                        if ph >= 16 {
+                            ph
+                        } else {
+                            CGDisplayPixelsHigh(id) as u32
+                        },
                         if hz >= 30 { hz } else { 60 },
                     )
                 }
-                None => (CGDisplayPixelsWide(id) as u32, CGDisplayPixelsHigh(id) as u32, 60),
+                None => (
+                    CGDisplayPixelsWide(id) as u32,
+                    CGDisplayPixelsHigh(id) as u32,
+                    60,
+                ),
             };
             // HEVC / H.264 4:2:0 needs even dimensions.
             let width = raw_w & !1;
@@ -841,7 +888,10 @@ impl MacBackend {
             .or_else(|| displays.first())
             .map(|d| d.bounds.origin)
             .unwrap_or(CGPoint::ZERO);
-        info!(displays = displays.len(), "host backend: ScreenCaptureKit + VideoToolbox");
+        info!(
+            displays = displays.len(),
+            "host backend: ScreenCaptureKit + VideoToolbox"
+        );
         Ok(Self {
             displays,
             topology,
@@ -1054,7 +1104,19 @@ impl HostBackend for MacBackend {
                 "video quality request degraded on macOS 4:2:0 track"
             );
         }
-        let encoder = VtEncoder::new(info.width, info.height, fps, max_bitrate_kbps, codec)?;
+        let next_frame_id = replacement_next_frame_id(
+            self.tracks
+                .get(&display_id)
+                .map(|track| track.encoder.last_frame_id()),
+        );
+        let encoder = VtEncoder::new(
+            info.width,
+            info.height,
+            fps,
+            max_bitrate_kbps,
+            codec,
+            next_frame_id,
+        )?;
 
         let latest: LatestFrame = Arc::new(StdMutex::new(None));
         let error: ErrorSlot = Arc::new(StdMutex::new(CaptureLifecycle::default()));
@@ -1185,7 +1247,7 @@ impl HostBackend for MacBackend {
         &mut self,
         display_id: u32,
         _timeout_ms: u32,
-    ) -> Result<Vec<EncodedFrame>, String> {
+    ) -> Result<Vec<EncodedFrame>, VideoCaptureError> {
         // Capture is callback-driven, so no wait is performed here and `_timeout_ms` is unused.
         let track = self
             .tracks
@@ -1199,7 +1261,12 @@ impl HostBackend for MacBackend {
         {
             return Err(err);
         }
-        let Some(image) = track.latest.lock().ok().and_then(|mut latest| latest.take()) else {
+        let Some(image) = track
+            .latest
+            .lock()
+            .ok()
+            .and_then(|mut latest| latest.take())
+        else {
             return Ok(Vec::new());
         };
         // SAFETY: constructs `CMTime` values from the frame counter and a non-zero timescale
@@ -1232,7 +1299,12 @@ impl HostBackend for MacBackend {
         }
     }
 
-    fn invalidate_reference(&mut self, display_id: u32, _damaged_frame_id: u32, _last_good_frame_id: u32) {
+    fn invalidate_reference(
+        &mut self,
+        display_id: u32,
+        _damaged_frame_id: u32,
+        _last_good_frame_id: u32,
+    ) {
         // VideoToolbox has no reference invalidation; the next frame is sent as a keyframe.
         self.force_keyframe(display_id);
     }
@@ -1255,7 +1327,9 @@ impl HostBackend for MacBackend {
                     );
                     self.post_mouse(self.drag_or_move_event(), self.drag_or_move_button());
                 }
-                InputEvent::MouseButton { button, pressed, .. } => {
+                InputEvent::MouseButton {
+                    button, pressed, ..
+                } => {
                     match (button, *pressed) {
                         (MouseButton::Left, true) => self.left_button_down = true,
                         (MouseButton::Left, false) => self.left_button_down = false,
@@ -1269,10 +1343,18 @@ impl HostBackend for MacBackend {
                         (MouseButton::Forward, false) => self.forward_button_down = false,
                     }
                     let (event_type, cg_button) = match (button, pressed) {
-                        (MouseButton::Left, true) => (CGEventType::LeftMouseDown, CGMouseButton::Left),
-                        (MouseButton::Left, false) => (CGEventType::LeftMouseUp, CGMouseButton::Left),
-                        (MouseButton::Right, true) => (CGEventType::RightMouseDown, CGMouseButton::Right),
-                        (MouseButton::Right, false) => (CGEventType::RightMouseUp, CGMouseButton::Right),
+                        (MouseButton::Left, true) => {
+                            (CGEventType::LeftMouseDown, CGMouseButton::Left)
+                        }
+                        (MouseButton::Left, false) => {
+                            (CGEventType::LeftMouseUp, CGMouseButton::Left)
+                        }
+                        (MouseButton::Right, true) => {
+                            (CGEventType::RightMouseDown, CGMouseButton::Right)
+                        }
+                        (MouseButton::Right, false) => {
+                            (CGEventType::RightMouseUp, CGMouseButton::Right)
+                        }
                         (_, true) => (CGEventType::OtherMouseDown, CGMouseButton::Center),
                         (_, false) => (CGEventType::OtherMouseUp, CGMouseButton::Center),
                     };
@@ -1417,7 +1499,10 @@ mod tests {
         let mut seen = std::collections::HashSet::new();
         for vk in (0x41..=0x5A).chain(0x30..=0x39).chain(0x70..=0x7B) {
             let (code, _) = mac_keycode(vk).expect("mapped");
-            assert!(seen.insert(code), "key code {code} used twice for vk {vk:#x}");
+            assert!(
+                seen.insert(code),
+                "key code {code} used twice for vk {vk:#x}"
+            );
         }
         assert_eq!(mac_keycode(0x41).unwrap().0, 0); // A
         assert_eq!(mac_keycode(0x5A).unwrap().0, 6); // Z
