@@ -1294,6 +1294,24 @@ impl NvencSession {
 // SAFETY: NVENC handles are only used through `&mut self` on the host's encode path.
 unsafe impl Send for NvencHardwareEncoder {}
 
+/// Failure from [`NvencHardwareEncoder::encode_one`], remembering whether `nvEncEncodePicture`
+/// already accepted the frame before a later step failed.
+struct EncodeOneError {
+    /// Underlying error reported to the caller.
+    error: EncoderError,
+    /// Whether `nvEncEncodePicture` succeeded before the failure.
+    picture_submitted: bool,
+}
+
+impl From<EncoderError> for EncodeOneError {
+    fn from(error: EncoderError) -> Self {
+        Self {
+            error,
+            picture_submitted: false,
+        }
+    }
+}
+
 impl NvencHardwareEncoder {
     /// Rejects a driver-unsupported codec without changing the negotiated codec or chroma.
     fn validate_driver_codec(
@@ -2088,8 +2106,8 @@ impl NvencHardwareEncoder {
     /// a `Bytes` buffer and unlocked before returning (empty when the driver reports size 0).
     ///
     /// # Errors
-    /// Returns `NotInitialized` for missing entry points or `NvencCall` when `nvEncEncodePicture`
-    /// or `nvEncLockBitstream` fails.
+    /// Returns an [`EncodeOneError`] wrapping `NotInitialized` for missing entry points or
+    /// `NvencCall` when `nvEncEncodePicture` or `nvEncLockBitstream` fails.
     fn encode_one(
         &self,
         slot: usize,
@@ -2098,7 +2116,7 @@ impl NvencHardwareEncoder {
         timestamp_us: u64,
         force_idr: bool,
         format: NvEncBufferFormat,
-    ) -> Result<(Bytes, u32, u32), EncoderError> {
+    ) -> Result<(Bytes, u32, u32), EncodeOneError> {
         let session = self.sessions.get(slot).expect("session exists");
         let handle = session.handle;
         let bitstream_buffer = session.bitstream_buffer;
@@ -2140,12 +2158,7 @@ impl NvencHardwareEncoder {
         // stack parameter blocks created by this encoder.
         let st = unsafe { encode_picture(handle, &mut pic) };
         if st != NvEncStatus::Success as u32 {
-            return Err(Self::call_failed(
-                &self.lib,
-                handle,
-                "nvEncEncodePicture",
-                st,
-            ));
+            return Err(Self::call_failed(&self.lib, handle, "nvEncEncodePicture", st).into());
         }
 
         let mut lock = NvEncLockBitstream::new(api);
@@ -2155,12 +2168,10 @@ impl NvencHardwareEncoder {
         // stack parameter blocks created by this encoder.
         let st = unsafe { lock_bitstream(handle, &mut lock) };
         if st != NvEncStatus::Success as u32 {
-            return Err(Self::call_failed(
-                &self.lib,
-                handle,
-                "nvEncLockBitstream",
-                st,
-            ));
+            return Err(EncodeOneError {
+                error: Self::call_failed(&self.lib, handle, "nvEncLockBitstream", st),
+                picture_submitted: true,
+            });
         }
         let size = lock.bitstream_size_in_bytes as usize;
         let bitstream = if size == 0 || lock.bitstream_buffer_ptr.is_null() {
@@ -2269,18 +2280,20 @@ impl NvencHardwareEncoder {
                     force_idr,
                     format,
                 ),
-                Err(err) => Err(err),
+                Err(err) => Err(err.into()),
             };
             let (bitstream, picture_type, frame_avg_qp) = match encoded {
                 Ok(encoded) => encoded,
                 Err(err) => {
-                    if !outputs.is_empty() {
+                    if err.picture_submitted || !outputs.is_empty() {
                         // The driver may have retained a reference to a partial frame that was
-                        // never returned or sent. Reuse its wire id only with independently
+                        // never returned or sent: either a later substream failed after partial
+                        // output or `nvEncEncodePicture` accepted a substream before
+                        // `nvEncLockBitstream` failed. Reuse its wire id only with independently
                         // decodable IDR output on every affected session.
                         self.force_idr_next = true;
                     }
-                    return Err(err);
+                    return Err(err.error);
                 }
             };
             debug!(

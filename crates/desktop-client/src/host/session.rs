@@ -51,8 +51,6 @@ const AUTH_TIMEOUT: Duration = Duration::from_secs(25);
 const CAPABILITY_NEGOTIATION_TIMEOUT: Duration = Duration::from_secs(2);
 /// Legacy capability feedback gets a bounded window for the client's following V2 message.
 const CAPABILITY_V2_GRACE: Duration = Duration::from_millis(500);
-/// Desktop-host capability marker consumed by clients before choosing legacy or V2 feedback.
-const CHROMA_420_V2_CAPABILITY: &str = ";caps=420v2";
 /// Interval of the session loop's housekeeping tick: authentication timeout, backend-failure
 /// check and streaming-ownership check.
 const STREAM_CHECK_INTERVAL: Duration = Duration::from_millis(200);
@@ -444,12 +442,7 @@ struct BackendInfo {
 /// Advertises V2 decoder feedback first while preserving the legacy reconciliation suffix at the
 /// very end for clients that detect it with ends_with.
 fn advertised_host_gpu_name(info: &BackendInfo) -> String {
-    let with_v2 = format!("{}{CHROMA_420_V2_CAPABILITY}", info.name);
-    if info.supports_display_reconciliation {
-        prismadesk_proto::with_display_reconcile_capability(&with_v2)
-    } else {
-        with_v2
-    }
+    prismadesk_proto::with_host_capabilities(&info.name, info.supports_display_reconciliation)
 }
 
 type PrivacyComponents = (bool, u32, bool, bool);
@@ -4265,7 +4258,12 @@ mod tests {
                 ..
             } => {
                 assert!(accepted);
-                assert!(host_gpu_name.contains(CHROMA_420_V2_CAPABILITY));
+                assert!(prismadesk_proto::host_supports_client_codec_caps_v2(
+                    &host_gpu_name
+                ));
+                assert!(prismadesk_proto::host_supports_display_reconciliation(
+                    &host_gpu_name
+                ));
                 assert!(
                     host_gpu_name.ends_with(prismadesk_proto::DISPLAY_RECONCILE_CAPABILITY_SUFFIX),
                     "reconciliation suffix must remain last: {host_gpu_name}"
@@ -7646,5 +7644,61 @@ mod tests {
             )),
             "peer must receive the explicit rejection: {messages:?}"
         );
+    }
+
+    #[test]
+    fn desktop_host_auth_result_gpu_name_satisfies_client_capability_contract() {
+        // The desktop host stamps AuthResult.host_gpu_name through advertised_host_gpu_name.
+        // Client-core delegates its capability checks to these shared proto parsers.
+        for name in ["NVIDIA GeForce RTX 4090", "Test Backend; Studio"] {
+            let mut info = f05_info();
+            info.name = name.into();
+            info.supports_display_reconciliation = true;
+            let advertised = advertised_host_gpu_name(&info);
+            assert_eq!(
+                advertised,
+                prismadesk_proto::with_host_capabilities(name, true)
+            );
+            assert!(advertised.ends_with(prismadesk_proto::DISPLAY_RECONCILE_CAPABILITY_SUFFIX));
+            assert!(prismadesk_proto::host_supports_display_reconciliation(
+                &advertised
+            ));
+            assert!(prismadesk_proto::host_supports_client_codec_caps_v2(
+                &advertised
+            ));
+
+            info.supports_display_reconciliation = false;
+            let advertised = advertised_host_gpu_name(&info);
+            assert_eq!(
+                advertised,
+                prismadesk_proto::with_host_capabilities(name, false)
+            );
+            assert!(!prismadesk_proto::host_supports_display_reconciliation(
+                &advertised
+            ));
+            assert!(prismadesk_proto::host_supports_client_codec_caps_v2(
+                &advertised
+            ));
+        }
+
+        // Legacy hosts that only carry the reconciliation suffix are still recognized.
+        let info = f05_info();
+        let legacy = prismadesk_proto::with_display_reconcile_capability(&info.name);
+        assert_eq!(legacy, format!("{} + DisplayReconcileV1", info.name));
+        assert!(prismadesk_proto::host_supports_display_reconciliation(
+            &legacy
+        ));
+        assert!(!prismadesk_proto::host_supports_client_codec_caps_v2(
+            &legacy
+        ));
+
+        // Similar-V2 strings must not trigger V2 feedback.
+        for suffix in [";caps=420v20", ";caps=420v2-beta", ";420v2"] {
+            let tagged = format!("{}{}", info.name, suffix);
+            assert!(
+                !prismadesk_proto::host_supports_client_codec_caps_v2(&tagged),
+                "{tagged}"
+            );
+        }
     }
 }
