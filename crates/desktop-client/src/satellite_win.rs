@@ -507,6 +507,8 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
     struct SatelliteWindowWorker {
         /// Remote display identifier this worker serves.
         display_id: u32,
+        /// Local monitor slot this window was spawned on; a different slot respawns it.
+        monitor_slot: usize,
         /// Raw `HWND` value used to post messages from other threads without sending `HWND`
         /// (which is not `Send`). The window is destroyed before the thread exits.
         hwnd_raw: isize,
@@ -577,6 +579,7 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
 
             Ok(Self {
                 display_id,
+                monitor_slot,
                 hwnd_raw,
                 mailbox,
                 stop,
@@ -2240,8 +2243,9 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
 
         /// Creates a satellite window for `spec.display_id` or updates it if one is still open.
         ///
-        /// If an entry exists and is not closed, only the spec/title update is queued; otherwise
-        /// the stale entry is dropped and a new window thread is spawned on `monitor_slot`.
+        /// If an entry exists, is not closed and already occupies `monitor_slot`, only the
+        /// spec/title update is queued; otherwise the stale entry is dropped and a new window
+        /// thread is spawned on `monitor_slot` so a mapping receipt can rebind open windows.
         pub fn open_or_update_window(
             &mut self,
             spec: SatelliteDisplaySpec,
@@ -2249,7 +2253,11 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
             borderless_fullscreen: bool,
         ) -> Result<(), String> {
             if let Some(existing) = self.windows.get(&spec.display_id) {
-                if !existing.mailbox.telem.closed.load(Ordering::Acquire) {
+                if super::should_reuse_window(
+                    existing.mailbox.telem.closed.load(Ordering::Acquire),
+                    existing.monitor_slot,
+                    monitor_slot,
+                ) {
                     existing.send_cmd(WindowCmd::UpdateSpec(spec));
                     return Ok(());
                 }
@@ -2369,6 +2377,19 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
             ids
         }
     }
+}
+
+/// Returns whether an existing satellite window worker can be reused for a placement request.
+///
+/// A worker that is still alive on the requested local monitor slot only needs its spec/title
+/// refreshed; a closed worker or one on a different slot must be replaced so the window can be
+/// rebound to the monitor chosen by the newest mapping report.
+fn should_reuse_window(
+    existing_closed: bool,
+    existing_monitor_slot: usize,
+    requested_monitor_slot: usize,
+) -> bool {
+    !existing_closed && existing_monitor_slot == requested_monitor_slot
 }
 
 /// Manages one native Win32 D3D11 Flip-Model SwapChain satellite window per remote display.
@@ -2696,6 +2717,14 @@ mod tests {
             drain(),
             vec![(0, ctrl(20)), (0, focus(20, false)), (1, focus(10, true))]
         );
+    }
+
+    #[test]
+    fn existing_satellite_window_is_reused_only_while_alive_on_the_same_monitor_slot() {
+        assert!(should_reuse_window(false, 0, 0));
+        assert!(should_reuse_window(false, 1, 1));
+        assert!(!should_reuse_window(false, 0, 1));
+        assert!(!should_reuse_window(true, 0, 0));
     }
 
     #[test]
