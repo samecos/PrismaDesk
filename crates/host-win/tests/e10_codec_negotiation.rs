@@ -494,3 +494,84 @@ fn e10_from_track_config_keeps_h264_fallback_enabled() {
         }
     }
 }
+
+#[test]
+fn e10_known_undecodable_only_flags_h264_420_for_clients_that_refused_it() {
+    let no_common = Some(Chroma420Caps {
+        h264: false,
+        hevc: false,
+        av1: false,
+    });
+    let refused = negotiate(
+        ClientProfile {
+            name: "no common 420",
+            hevc_444: false,
+            av1_444: false,
+            dual_nv12: false,
+            supports_420: no_common,
+        },
+        EncodeQualityMode::AdaptiveWan,
+    );
+    assert_eq!(refused.codec, VideoCodec::H264);
+    assert_eq!(refused.chroma, ChromaFormat::Yuv420);
+    assert!(!refused.allow_h264_fallback);
+    assert!(refused.is_known_undecodable());
+
+    // AV1-only clients cannot receive the H.264 stream when the host lacks an AV1 4:2:0 encoder.
+    let pascal = GpuCapabilityProfile::detect_from_adapter_name("NVIDIA GeForce GTX 1080");
+    let av1_only = NvencSessionConfig::negotiate(
+        &pascal,
+        &ClientCodecCaps {
+            supports_420: Some(Chroma420Caps {
+                h264: false,
+                hevc: false,
+                av1: true,
+            }),
+            ..ClientCodecCaps::default()
+        },
+        EncodeQualityMode::AdaptiveWan,
+        1920,
+        1080,
+        60,
+        40_000,
+    );
+    assert_eq!(av1_only.codec, VideoCodec::H264);
+    assert_eq!(av1_only.chroma, ChromaFormat::Yuv420);
+    assert!(av1_only.is_known_undecodable());
+
+    // Legacy clients and clients that only refused non-H.264 codecs are unaffected.
+    let legacy = negotiate(
+        ClientProfile {
+            name: "legacy",
+            hevc_444: false,
+            av1_444: false,
+            dual_nv12: false,
+            supports_420: None,
+        },
+        EncodeQualityMode::AdaptiveWan,
+    );
+    assert_eq!(legacy.codec, VideoCodec::H264);
+    assert_eq!(legacy.chroma, ChromaFormat::Yuv420);
+    assert!(legacy.allow_h264_fallback);
+    assert!(!legacy.is_known_undecodable());
+
+    let hevc_only = Some(Chroma420Caps {
+        h264: false,
+        hevc: true,
+        av1: false,
+    });
+    let hevc = negotiate(
+        ClientProfile {
+            name: "HEVC 420 only",
+            hevc_444: false,
+            av1_444: false,
+            dual_nv12: false,
+            supports_420: hevc_only,
+        },
+        EncodeQualityMode::AdaptiveWan,
+    );
+    assert_eq!(hevc.codec, VideoCodec::Hevc);
+    assert_eq!(hevc.chroma, ChromaFormat::Yuv420);
+    assert!(!hevc.allow_h264_fallback);
+    assert!(!hevc.is_known_undecodable());
+}

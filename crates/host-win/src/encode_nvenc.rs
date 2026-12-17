@@ -682,6 +682,18 @@ impl NvencSessionConfig {
         config
     }
 
+    /// Returns true when the client explicitly declared it cannot decode the only stream this
+    /// configuration would produce: H.264 4:2:0 with `allow_h264_fallback == false` (the client
+    /// advertised per-codec 4:2:0 capabilities with `h264 == false` and no common 4:2:0 codec was
+    /// found). Hosts must reject such a track with an explicit error instead of streaming video
+    /// the client cannot decode. Legacy clients without 4:2:0 capability advertisement, and
+    /// clients that only refused non-H.264 codecs, are never reported here.
+    pub fn is_known_undecodable(&self) -> bool {
+        !self.allow_h264_fallback
+            && self.codec == VideoCodec::H264
+            && self.chroma == ChromaFormat::Yuv420
+    }
+
     /// Returns whether the host encoder can produce `codec` in 4:2:0.
     fn host_can_encode_420(host_gpu: &GpuCapabilityProfile, codec: VideoCodec) -> bool {
         match codec {
@@ -2581,6 +2593,27 @@ impl VideoEncoderBackend for SyntheticVideoEncoder {
     fn last_invalidation(&self) -> Option<ReferenceInvalidationRecord> {
         self.last_invalidation
     }
+}
+
+/// Wraps `encoder` in the production one-shot lazy first-frame H.264 4:2:0 compatibility
+/// fallback.
+///
+/// `create` builds the single replacement encoder after the lazy first-frame initialization of
+/// `encoder` fails. Production code reaches the same wrapper through
+/// [`create_best_encoder_checked`]; this constructor lets host-side wrappers and tests exercise
+/// the real fallback with an injected backend and factory.
+pub fn wrap_with_first_frame_fallback<F>(
+    encoder: Box<dyn VideoEncoderBackend>,
+    create: F,
+) -> Box<dyn VideoEncoderBackend>
+where
+    F: FnMut(NvencSessionConfig) -> Result<Box<dyn VideoEncoderBackend>, EncoderError>
+        + Send
+        + 'static,
+{
+    Box::new(first_frame_fallback::OneShotEncoder::new(
+        encoder, create, false,
+    ))
 }
 
 /// Selects the hardware NVENC encoder when `nvEncodeAPI64.dll` and a D3D11 device are available.
