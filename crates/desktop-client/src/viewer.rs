@@ -38,6 +38,9 @@ use prismadesk_proto::{
     VideoFeedback, VirtualDisplayCommand,
 };
 
+pub(crate) mod connection_recovery;
+pub(crate) mod track_metrics;
+
 use crate::config::AppConfig;
 use crate::decode::{Decoder, FrameSlot, KeyframeCallback};
 
@@ -193,6 +196,8 @@ struct TrackSink {
     meta: TrackMetadata,
     /// Arrival timestamps within the trailing one-second FPS window.
     recent_arrivals: VecDeque<Instant>,
+    /// Independent receive, decode, upload and paint-submit accounting.
+    metrics: track_metrics::TrackMetrics,
 }
 
 /// Concurrent multi-track video sink: automatically spawns and feeds a dedicated `Decoder` +
@@ -328,9 +333,11 @@ impl MultiTrackSink {
                         aux_chroma_frames: 0,
                     },
                     recent_arrivals: VecDeque::with_capacity(256),
+                    metrics: track_metrics::TrackMetrics::default(),
                 }
             });
 
+            sink.metrics.note_received(now);
             sink.recent_arrivals.push_back(now);
             let cutoff = now.checked_sub(Duration::from_secs(1)).unwrap_or(now);
             while sink.recent_arrivals.front().is_some_and(|&t| t < cutoff) {
@@ -367,16 +374,56 @@ impl MultiTrackSink {
 
     /// Snapshot of `(track_id, TrackMetadata, Arc<FrameSlot>)` for every active track.
     pub fn track_snapshots(&self) -> Vec<(u16, TrackMetadata, Arc<FrameSlot>)> {
-        self.tracks
-            .lock()
-            .iter()
-            .map(|(&tid, sink)| (tid, sink.meta.clone(), Arc::clone(&sink.slot)))
+        let now = Instant::now();
+        let mut tracks = self.tracks.lock();
+        tracks
+            .iter_mut()
+            .map(|(&tid, sink)| {
+                sink.meta.fps = sink.metrics.snapshot(now).received.fps;
+                (tid, sink.meta.clone(), Arc::clone(&sink.slot))
+            })
             .collect()
     }
 
     /// Returns a snapshot of one track's metadata, or `None` if the track has no frames yet.
+    #[cfg(test)]
     pub fn track_metadata(&self, track_id: u16) -> Option<TrackMetadata> {
-        self.tracks.lock().get(&track_id).map(|s| s.meta.clone())
+        let now = Instant::now();
+        self.tracks.lock().get_mut(&track_id).map(|sink| {
+            sink.meta.fps = sink.metrics.snapshot(now).received.fps;
+            sink.meta.clone()
+        })
+    }
+
+    /// Samples all four stages independently; a quiet track's trailing rates expire to zero.
+    pub fn track_metrics(&self, track_id: u16) -> Option<track_metrics::TrackMetricsSnapshot> {
+        let now = Instant::now();
+        self.tracks
+            .lock()
+            .get_mut(&track_id)
+            .map(|sink| sink.metrics.snapshot(now))
+    }
+
+    /// Records the decoder's cumulative publish counter without inferring decode from arrival.
+    pub fn observe_decoded(&self, track_id: u16, total: u64) {
+        if let Some(sink) = self.tracks.lock().get_mut(&track_id) {
+            sink.metrics.observe_decoded(total, Instant::now());
+        }
+    }
+
+    /// Records a completed texture upload for one track.
+    pub fn note_uploaded(&self, track_id: u16) {
+        if let Some(sink) = self.tracks.lock().get_mut(&track_id) {
+            sink.metrics.note_uploaded(Instant::now());
+        }
+    }
+
+    /// Records a new frame's first paint submission, returning false for an old-texture repaint.
+    pub fn note_submitted(&self, track_id: u16) -> bool {
+        self.tracks
+            .lock()
+            .get_mut(&track_id)
+            .is_some_and(|sink| sink.metrics.note_submitted(Instant::now()))
     }
 
     /// Returns the decoded-frame slot for one active track (used by tests).
@@ -748,6 +795,10 @@ pub struct ViewerSession {
     /// `capture_pts_us` of the most recently delivered audio packet.
     #[allow(dead_code)]
     pub audio_last_pts_us: Arc<AtomicU64>,
+    /// Persistent phase, failure and bounded retry policy for this viewer.
+    pub recovery: connection_recovery::RecoveryState,
+    /// Last route and credentials retained solely for explicit or policy-approved reconnects.
+    retry_request: ConnectRequest,
 }
 
 /// Returns the applied display IDs from a reconciliation report in client layout order.
@@ -768,6 +819,17 @@ pub fn display_ids_from_mapping_report(report: &DisplayMappingReport) -> Vec<u32
 }
 
 impl ViewerSession {
+    /// Clones the last route for a reconnect; a successful retry creates a fresh session.
+    pub fn retry_request(&self) -> ConnectRequest {
+        self.retry_request.clone()
+    }
+
+    /// Drops queued media so a failed session cannot replay old input-adjacent clipboard data.
+    pub fn clear_pending_media(&self) {
+        self.clipboard_inbox.lock().clear();
+        while self.audio_rx.lock().try_recv().is_ok() {}
+    }
+
     /// Drains all newly received remote clipboard payloads queued from `UiEvent::ClipboardReceived`.
     pub fn drain_clipboard(&self) -> Vec<ClipboardPayload> {
         let mut guard = self.clipboard_inbox.lock();
@@ -914,6 +976,7 @@ pub async fn connect(
     request: ConnectRequest,
     sinks: ViewerSinks,
 ) -> Result<ViewerSession, String> {
+    let retry_request = request.clone();
     let capabilities = capabilities(
         cfg.max_fps,
         crate::decode::find_ffmpeg(&cfg.ffmpeg).is_some(),
@@ -1028,6 +1091,12 @@ pub async fn connect(
         channels: 2,
     });
 
+    let mut recovery = connection_recovery::RecoveryState::new(
+        retry_request.route.describe(),
+        Instant::now(),
+    );
+    recovery.authenticating(Instant::now());
+    recovery.authenticated(Instant::now());
     let viewer_session = ViewerSession {
         session,
         tracks,
@@ -1038,6 +1107,8 @@ pub async fn connect(
         audio_packets_received,
         audio_packets_dropped,
         audio_last_pts_us,
+        recovery,
+        retry_request,
     };
 
     if !cfg.multi_screen_all_at_once {
