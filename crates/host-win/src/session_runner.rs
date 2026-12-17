@@ -873,6 +873,12 @@ impl HostSessionEngine {
             }) => Some(reason),
             _ => None,
         }) {
+            // The wire rejection already carries the host-failure prefix; keep the stored
+            // encoder detail free of a duplicate prefix when initialization failure is delivered.
+            let reason = reason
+                .strip_prefix("host capture/encode failed: ")
+                .unwrap_or(&reason)
+                .to_owned();
             return Err(HostError::Encoder(EncoderError::InvalidConfig(reason)));
         }
         Ok(engine)
@@ -962,12 +968,19 @@ impl HostSessionEngine {
             }
         };
 
-        // Drop tracks whose display is no longer active (dropping the encoder closes its session).
+        // Drop active tracks whose display is no longer wanted (dropping the encoder closes its
+        // session). Terminal and quarantined tracks are already isolated and were removed at the
+        // client when they became isolated: stale cleanup skips them so it never repeats
+        // `RemoveVideoTrack` and preserves their permanent isolation state.
         let wanted: Vec<u32> = desired.iter().map(|(id, _)| *id).collect();
         let stale: Vec<u16> = self
             .tracks
             .iter()
-            .filter(|(_, track)| !wanted.contains(&track.display_id))
+            .filter(|(_, track)| {
+                !wanted.contains(&track.display_id)
+                    && !track.health.terminal
+                    && !track.health.quarantined
+            })
             .map(|(id, _)| *id)
             .collect();
         for track_id in stale {
@@ -996,6 +1009,7 @@ impl HostSessionEngine {
                 let curr_cfg = track.encoder.config();
                 if curr_cfg.width != disp.width || curr_cfg.height != disp.height {
                     // A new track configuration is an explicit opportunity to retry a quarantined backend.
+                    let was_quarantined = track.health.quarantined;
                     let resized_cfg = NvencSessionConfig::negotiate(
                         &self.gpu_profile,
                         &self.client_caps,
@@ -1016,9 +1030,20 @@ impl HostSessionEngine {
                                 display_id,
                                 "video track quarantined after terminal encoder reconfigure failure: {detail}"
                             );
-                            actions.push(SessionOutboundAction::Control(
-                                ControlMessage::RemoveVideoTrack { track_id },
-                            ));
+                            if !was_quarantined {
+                                actions.push(SessionOutboundAction::Control(
+                                    ControlMessage::RemoveVideoTrack { track_id },
+                                ));
+                            }
+                            continue;
+                        }
+                        if was_quarantined {
+                            // Retrying an isolated track must not take down healthy tracks or the session.
+                            warn!(
+                                track_id,
+                                display_id,
+                                "video track reconfigure failed while quarantined; keeping track isolated: {err}"
+                            );
                             continue;
                         }
                         tracing::error!(
@@ -1036,8 +1061,16 @@ impl HostSessionEngine {
                             display_id,
                             "reconfigured video track is not backed by the hardware NVENC encoder"
                         );
+                        if was_quarantined {
+                            warn!(
+                                track_id,
+                                display_id,
+                                "isolated video track is not hardware-encoded after reconfigure; keeping it isolated"
+                            );
+                            continue;
+                        }
                         return Self::track_backend_failure(format!(
-                            "video track {track_id} is not hardware-encoded after reconfigure"
+                            "host capture/encode failed: video track {track_id} is not hardware-encoded after reconfigure"
                         ));
                     }
                     if let Some(reason) =
@@ -1047,9 +1080,11 @@ impl HostSessionEngine {
                             .health
                             .record_terminal_failure(Duration::ZERO, &reason);
                         warn!(track_id, display_id, "{reason}");
-                        actions.push(SessionOutboundAction::Control(
-                            ControlMessage::RemoveVideoTrack { track_id },
-                        ));
+                        if !was_quarantined {
+                            actions.push(SessionOutboundAction::Control(
+                                ControlMessage::RemoveVideoTrack { track_id },
+                            ));
+                        }
                         continue;
                     }
                     track.health = TrackHealth::default();
@@ -1081,15 +1116,16 @@ impl HostSessionEngine {
                 Ok(encoder) if allow_synthetic_test || encoder.is_hardware() => encoder,
                 Ok(encoder) => {
                     let reason = format!(
-                        "video track {display_id} encoder {} is not hardware-encoded",
+                        "host capture/encode failed: video track {display_id} encoder {} is not hardware-encoded",
                         encoder.backend_name()
                     );
                     tracing::error!(track_id, display_id, "{reason}");
                     return Self::track_backend_failure(reason);
                 }
                 Err(err) => {
-                    let reason =
-                        format!("video track {display_id} hardware encoder unavailable: {err}");
+                    let reason = format!(
+                        "host capture/encode failed: video track {display_id} hardware encoder unavailable: {err}"
+                    );
                     tracing::error!(track_id, display_id, "{reason}");
                     return Self::track_backend_failure(reason);
                 }
@@ -1185,8 +1221,15 @@ impl HostSessionEngine {
     }
 
     /// Builds the outbound actions that fail a session with a concrete encoder error instead of
-    /// streaming a non-decodable synthetic test bitstream.
+    /// streaming a non-decodable synthetic test bitstream. Every host-failure termination reason
+    /// carries the `host capture/encode failed: ` prefix clients use to distinguish host faults
+    /// from authentication rejections.
     fn track_backend_failure(reason: String) -> Vec<SessionOutboundAction> {
+        let reason = if reason.starts_with("host capture/encode failed: ") {
+            reason
+        } else {
+            format!("host capture/encode failed: {reason}")
+        };
         vec![
             SessionOutboundAction::Control(ControlMessage::AuthResult {
                 accepted: false,
@@ -1424,8 +1467,8 @@ impl HostSessionEngine {
 
     /// Stores the newest client decoder capabilities and renegotiates every live track.
     ///
-    /// Terminal tracks are skipped; other tracks are reconfigured and their profiles are
-    /// re-announced through `ensure_tracks`.
+    /// Terminal and quarantined tracks are skipped; other tracks are reconfigured and their
+    /// profiles are re-announced through `ensure_tracks`.
     fn apply_client_codec_caps(
         &mut self,
         caps: ClientCodecCaps,
@@ -1435,11 +1478,14 @@ impl HostSessionEngine {
         // Apply the new capabilities to every existing track and re-announce the resulting
         // configuration so the client learns the new codec and chroma.
         let track_ids: Vec<u16> = self.tracks.keys().copied().collect();
+        // Terminal and quarantined tracks stay isolated: a capability update must not
+        // reconfigure an already-isolated track or turn a reconfigure failure into a
+        // session-wide rejection that would also stop healthy tracks.
         for track_id in track_ids {
-            if self.tracks[&track_id].health.terminal {
+            if self.tracks[&track_id].health.terminal || self.tracks[&track_id].health.quarantined {
                 debug!(
                     track_id,
-                    "skipping codec renegotiation for a terminal video track"
+                    "skipping codec renegotiation for a terminal or quarantined video track"
                 );
                 continue;
             }
@@ -1683,35 +1729,54 @@ impl HostSessionEngine {
                 }
             }
             ControlMessage::ConfigureVideoTrack(track_cfg) => {
-                if let Some(track) = self.tracks.get_mut(&track_cfg.track_id) {
+                let track_id = track_cfg.track_id;
+                let allow_h264_fallback =
+                    self.client_caps.supports_420.map_or(true, |caps| caps.h264);
+                if let Some(track) = self.tracks.get_mut(&track_id) {
                     if track.health.terminal {
                         debug!(
-                            track_id = track_cfg.track_id,
+                            track_id,
                             "ignoring ConfigureVideoTrack for a terminal video track"
                         );
                     } else {
-                        let nvenc_cfg = NvencSessionConfig::from_track_config(&track_cfg);
+                        let was_quarantined = track.health.quarantined;
+                        let mut nvenc_cfg = NvencSessionConfig::from_track_config(&track_cfg);
+                        // `from_track_config` cannot know the client decoder profile; enforce the
+                        // negotiated H.264 capability so an explicit H.264 4:2:0 command cannot
+                        // bypass the undecodable-stream guard.
+                        nvenc_cfg.allow_h264_fallback = allow_h264_fallback;
                         match track.encoder.reconfigure(nvenc_cfg) {
                             Ok(()) => {
                                 info!(
-                                    track_id = track_cfg.track_id,
+                                    track_id,
                                     codec = ?track_cfg.codec,
                                     chroma = ?track_cfg.chroma,
                                     quality = ?track_cfg.quality_mode,
                                     "reconfigured video track encoder"
                                 );
-                                if let Some(reason) = undecodable_h264_420_reason(
-                                    track_cfg.track_id,
-                                    track.encoder.config(),
-                                ) {
+                                if let Some(reason) =
+                                    undecodable_h264_420_reason(track_id, track.encoder.config())
+                                {
                                     track
                                         .health
                                         .record_terminal_failure(Duration::ZERO, &reason);
-                                    warn!(track_id = track_cfg.track_id, "{reason}");
+                                    warn!(track_id, "{reason}");
+                                    if !was_quarantined {
+                                        actions.push(SessionOutboundAction::Control(
+                                            ControlMessage::RemoveVideoTrack { track_id },
+                                        ));
+                                    }
+                                } else if was_quarantined {
+                                    // Explicit `ConfigureVideoTrack` is the retry opportunity for
+                                    // a quarantined track: a successful reconfigure lifts the
+                                    // quarantine and re-announces the track's actual configuration.
+                                    track.health = TrackHealth::default();
                                     actions.push(SessionOutboundAction::Control(
-                                        ControlMessage::RemoveVideoTrack {
-                                            track_id: track_cfg.track_id,
-                                        },
+                                        Self::video_track_config_message(
+                                            track_id,
+                                            track.display_id,
+                                            track.encoder.config(),
+                                        ),
                                     ));
                                 }
                             }
@@ -1721,30 +1786,35 @@ impl HostSessionEngine {
                                     .health
                                     .record_terminal_failure(Duration::ZERO, &detail);
                                 warn!(
-                                    track_id = track_cfg.track_id,
+                                    track_id,
                                     "video track quarantined after terminal encoder reconfigure failure: {detail}"
                                 );
-                                actions.push(SessionOutboundAction::Control(
-                                    ControlMessage::RemoveVideoTrack {
-                                        track_id: track_cfg.track_id,
-                                    },
-                                ));
+                                if !was_quarantined {
+                                    actions.push(SessionOutboundAction::Control(
+                                        ControlMessage::RemoveVideoTrack { track_id },
+                                    ));
+                                }
+                            }
+                            Err(err) if was_quarantined => {
+                                // A quarantined track whose explicit reconfigure fails stays
+                                // isolated: only that track is affected and the session plus healthy
+                                // tracks keep running. The client already received its removal.
+                                warn!(
+                                    track_id,
+                                    "video track reconfigure failed while quarantined; keeping track isolated: {err}"
+                                );
                             }
                             Err(err) => {
-                                tracing::error!(
-                                    track_id = track_cfg.track_id,
-                                    "video track reconfigure failed: {err}"
-                                );
+                                tracing::error!(track_id, "video track reconfigure failed: {err}");
                                 return Ok(Self::track_backend_failure(format!(
-                                    "host capture/encode failed: video track {} reconfigure failed: {err}",
-                                    track_cfg.track_id
+                                    "host capture/encode failed: video track {track_id} reconfigure failed: {err}"
                                 )));
                             }
                         }
                     }
                 } else {
                     debug!(
-                        track_id = track_cfg.track_id,
+                        track_id,
                         "ignoring ConfigureVideoTrack for an unknown track"
                     );
                 }
@@ -2895,6 +2965,10 @@ const RECV_ERROR_STREAK_TIMEOUT: Duration = Duration::from_secs(3);
 /// Pause between receive errors, so a dead peer cannot spin a core on a sticky socket error.
 const RECV_ERROR_BACKOFF: Duration = Duration::from_millis(50);
 
+/// Short pause between consecutive receive errors while draining inbound ACKs during an egress
+/// flush, so a sticky socket error cannot spin the task hot for the whole flush timeout.
+const FLUSH_RECV_ERROR_BACKOFF: Duration = Duration::from_millis(10);
+
 /// Bookkeeping that decides when the peer of a session is gone. No I/O, so the exit rules can be
 /// unit-tested; `run_peer_session` owns one and stops its control loop when it says so.
 #[derive(Debug)]
@@ -3272,6 +3346,8 @@ async fn flush_egress_pumping_inbound(
     }
     let deadline = tokio::time::Instant::now() + timeout;
     let mut recv = Box::pin(transport.recv_event());
+    let mut consecutive_errors: u32 = 0;
+    let mut backing_off = false;
     loop {
         tokio::select! {
             biased;
@@ -3291,21 +3367,33 @@ async fn flush_egress_pumping_inbound(
                 );
                 return None;
             }
-            event = recv.as_mut() => {
+            event = recv.as_mut(), if !backing_off => {
                 match event {
-                    Ok(event) => debug!(
-                        ?event,
-                        "draining inbound event while flushing session termination reply"
-                    ),
-                    Err(err) => {
+                    Ok(event) => {
+                        consecutive_errors = 0;
                         debug!(
+                            ?event,
+                            "draining inbound event while flushing session termination reply"
+                        );
+                        recv = Box::pin(transport.recv_event());
+                    }
+                    Err(err) => {
+                        consecutive_errors = consecutive_errors.saturating_add(1);
+                        backing_off = true;
+                        debug!(
+                            consecutive_errors,
                             "ignoring inbound receive error while flushing session termination reply: {err}"
                         );
                     }
                 }
             }
+            // Consecutive receive errors back off briefly instead of rebuilding and retrying
+            // immediately in a hot loop; the flush outcome and deadline still win immediately.
+            _ = tokio::time::sleep(FLUSH_RECV_ERROR_BACKOFF), if backing_off => {
+                backing_off = false;
+                recv = Box::pin(transport.recv_event());
+            }
         }
-        recv = Box::pin(transport.recv_event());
     }
 }
 
@@ -6982,6 +7070,593 @@ mod tests {
             "flush must stay bounded, elapsed {:?}",
             started.elapsed()
         );
+        egress_task.abort();
+        let _ = egress_task.await;
+    }
+
+    #[test]
+    fn f06_host_failure_prefix_on_ensure_tracks_errors() {
+        // The shared helper enforces the host-failure prefix without double-prefixing.
+        let actions = HostSessionEngine::track_backend_failure("simulated detail".into());
+        match actions.as_slice() {
+            [
+                SessionOutboundAction::Control(ControlMessage::AuthResult {
+                    accepted: false,
+                    reason,
+                    ..
+                }),
+                SessionOutboundAction::CloseSession,
+            ] => assert_eq!(reason, "host capture/encode failed: simulated detail"),
+            other => panic!("expected rejection and close, got {other:?}"),
+        }
+        let already = HostSessionEngine::track_backend_failure(
+            "host capture/encode failed: already prefixed".into(),
+        );
+        match already.as_slice() {
+            [
+                SessionOutboundAction::Control(ControlMessage::AuthResult {
+                    accepted: false,
+                    reason,
+                    ..
+                }),
+                ..,
+            ] => assert_eq!(reason, "host capture/encode failed: already prefixed"),
+            other => panic!("expected prefixed rejection, got {other:?}"),
+        }
+
+        // Hardware check after resize.
+        let mut engine =
+            HostSessionEngine::new_synthetic_rtx5070ti(HostConfig::default(), 640, 360)
+                .expect("synthetic engine");
+        engine.d3d11_device = Some(std::ptr::null_mut());
+        let mut topology = engine.virtual_display.topology().clone();
+        topology.displays[0].width = 800;
+        topology.displays[0].height = 600;
+        engine.virtual_display.commit_display_topology(topology);
+        let actions = engine.ensure_tracks();
+        match actions.as_slice() {
+            [
+                SessionOutboundAction::Control(ControlMessage::AuthResult {
+                    accepted: false,
+                    reason,
+                    ..
+                }),
+                SessionOutboundAction::CloseSession,
+            ] => {
+                assert!(
+                    reason.starts_with("host capture/encode failed: "),
+                    "{reason}"
+                );
+                assert!(
+                    reason.contains("not hardware-encoded after reconfigure"),
+                    "{reason}"
+                );
+            }
+            other => panic!("expected hardware-encoded failure, got {other:?}"),
+        }
+
+        // Hardware encoder unavailable on creation.
+        let mut engine =
+            HostSessionEngine::new_synthetic_rtx5070ti(HostConfig::default(), 640, 360)
+                .expect("synthetic engine");
+        engine.tracks.clear();
+        engine.d3d11_device = Some(std::ptr::null_mut());
+        let actions = engine.ensure_tracks();
+        match actions.as_slice() {
+            [
+                SessionOutboundAction::Control(ControlMessage::AuthResult {
+                    accepted: false,
+                    reason,
+                    ..
+                }),
+                SessionOutboundAction::CloseSession,
+            ] => {
+                assert!(
+                    reason.starts_with("host capture/encode failed: "),
+                    "{reason}"
+                );
+                assert!(reason.contains("hardware encoder unavailable"), "{reason}");
+            }
+            other => panic!("expected hardware failure, got {other:?}"),
+        }
+
+        // Initialization failures keep exactly one prefix when delivered to the client.
+        let capture = Box::new(SyntheticTestCaptureBackend::new(
+            640,
+            360,
+            "NVIDIA GeForce RTX 5070 Ti",
+        ));
+        let audio = Box::new(VirtualSilentAudioCapturer::new(
+            AudioCaptureConfig::default(),
+        ));
+        let init_error = HostSessionEngine::new(
+            HostConfig::default(),
+            capture,
+            audio,
+            GpuCapabilityProfile::rtx_5070_ti(),
+            Some(std::ptr::null_mut()),
+        )
+        .err()
+        .expect("missing encoder device must fail initialization");
+        let rendered = init_error.to_string();
+        assert!(
+            rendered.contains("video track 0 hardware encoder unavailable"),
+            "{rendered}"
+        );
+        assert!(
+            !rendered.contains("host capture/encode failed: "),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn e10_configure_video_track_h264_420_is_isolated_for_client_without_h264_decoder() {
+        use prismadesk_proto::{Chroma420Caps, ChromaFormat, VideoCodec};
+
+        let session_id = 0xE109;
+        let mut engine = local_auth_engine("", session_id);
+        engine
+            .handle_control_message(auth_message("e10-configure-h264", [0; 32]))
+            .expect("authenticate synthetic engine");
+        let track_id = engine.track_ids()[0];
+        engine
+            .handle_control_message(ControlMessage::VideoFeedback(
+                VideoFeedback::ClientCodecCapabilitiesV2 {
+                    supports_hevc_444_hw: false,
+                    supports_av1_444_hw: false,
+                    supports_dual_nv12_shader: false,
+                    supports_hdr10: false,
+                    max_refresh_hz: 120,
+                    supports_420: Chroma420Caps {
+                        h264: false,
+                        hevc: true,
+                        av1: false,
+                    },
+                },
+            ))
+            .expect("capability update with HEVC 4:2:0 fallback");
+        let current = engine
+            .track_encoder(track_id)
+            .expect("track")
+            .config()
+            .clone();
+        assert_eq!(current.codec, VideoCodec::Hevc);
+        assert_eq!(current.chroma, ChromaFormat::Yuv420);
+        assert!(!current.allow_h264_fallback);
+        let encode_attempts = Arc::new(AtomicU64::new(0));
+        engine.tracks.get_mut(&track_id).expect("track").encoder = Box::new(ConfigurableEncoder {
+            config: current.clone(),
+            encode_attempts: Arc::clone(&encode_attempts),
+            frame_id: 0,
+        });
+        let track_cfg = prismadesk_proto::VideoTrackConfig {
+            track_id,
+            target_id: engine.tracks[&track_id].display_id as u64,
+            codec: VideoCodec::H264,
+            chroma: ChromaFormat::Yuv420,
+            bit_depth: current.bit_depth,
+            quality_mode: EncodeQualityMode::AdaptiveWan,
+            width: current.width,
+            height: current.height,
+            target_fps: current.target_fps,
+            max_bitrate_kbps: current.max_bitrate_kbps,
+            intra_refresh: current.intra_refresh,
+        };
+        let actions = engine
+            .handle_control_message(ControlMessage::ConfigureVideoTrack(track_cfg))
+            .expect("undecodable explicit configuration stays a per-track failure");
+        assert!(
+            actions.iter().any(|action| matches!(
+                action,
+                SessionOutboundAction::Control(ControlMessage::RemoveVideoTrack { track_id: removed })
+                    if *removed == track_id
+            )),
+            "undecodable track must be removed, got {actions:?}"
+        );
+        assert!(
+            !actions.iter().any(|action| matches!(
+                action,
+                SessionOutboundAction::Control(ControlMessage::ConfigureVideoTrack(_))
+                    | SessionOutboundAction::Control(ControlMessage::AuthResult {
+                        accepted: false,
+                        ..
+                    })
+                    | SessionOutboundAction::CloseSession
+            )),
+            "undecodable configuration must not announce or terminate the session: {actions:?}"
+        );
+        let health = &engine.tracks[&track_id].health;
+        assert!(health.terminal && health.quarantined);
+        assert!(
+            health
+                .last_error
+                .as_deref()
+                .is_some_and(|error| error.contains("H.264 4:2:0"))
+        );
+        match engine.capture_and_encode_video_only() {
+            Err(HostError::AllVideoTracksFailed(detail)) => {
+                assert!(detail.contains("H.264 4:2:0"), "missing reason: {detail}");
+            }
+            other => panic!("expected AllVideoTracksFailed, got {other:?}"),
+        }
+        assert_eq!(
+            encode_attempts.load(Ordering::Relaxed),
+            0,
+            "an undecodable explicit H.264 4:2:0 track must not encode any frame"
+        );
+    }
+
+    #[test]
+    fn s04_stale_cleanup_does_not_repeat_removal_for_terminal_and_quarantined_tracks() {
+        // Terminal stale track.
+        let failing_displays = Arc::new(Mutex::new(std::collections::BTreeSet::new()));
+        let capture_attempts = Arc::new(Mutex::new(BTreeMap::new()));
+        let mut engine =
+            dual_display_engine(Arc::clone(&failing_displays), Arc::clone(&capture_attempts));
+        let config1 = engine.track_encoder(1).expect("track 1").config().clone();
+        engine.tracks.get_mut(&1).expect("track 1").encoder = Box::new(TerminalFailureEncoder {
+            config: config1,
+            reason: "simulated terminal failure".into(),
+            terminal_on_reconfigure: false,
+            encode_attempts: Arc::new(AtomicU64::new(0)),
+            reconfigure_attempts: Arc::new(AtomicU64::new(0)),
+        });
+        let raw = engine
+            .capture_and_encode_video_only()
+            .expect("healthy track keeps the tick alive");
+        assert!(raw.frames.iter().any(|frame| frame.track_id == 2));
+        assert!(matches!(
+            engine.take_pending_track_configs().as_slice(),
+            [ControlMessage::RemoveVideoTrack { track_id: 1 }]
+        ));
+        engine.view_mode = SessionViewMode::FullDesktop {
+            active_display_ids: vec![1],
+        };
+        let actions = engine.ensure_tracks();
+        assert!(
+            !actions.iter().any(|action| matches!(
+                action,
+                SessionOutboundAction::Control(ControlMessage::RemoveVideoTrack { track_id: 1 })
+            )),
+            "terminal stale track must not be removed twice: {actions:?}"
+        );
+        assert!(
+            engine.tracks[&1].health.terminal && engine.tracks[&1].health.quarantined,
+            "stale terminal track must keep its permanent isolation state"
+        );
+        assert!(actions.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::Control(ControlMessage::ConfigureVideoTrack(cfg))
+                if cfg.track_id == 2
+        )));
+
+        // Budget-quarantined stale track.
+        let failing_displays = Arc::new(Mutex::new(std::collections::BTreeSet::new()));
+        let capture_attempts = Arc::new(Mutex::new(BTreeMap::new()));
+        let mut engine =
+            dual_display_engine(Arc::clone(&failing_displays), Arc::clone(&capture_attempts));
+        let config1 = engine.track_encoder(1).expect("track 1").config().clone();
+        engine.tracks.get_mut(&1).expect("track 1").encoder = Box::new(TimedOutEncoder {
+            config: config1,
+            attempts: Arc::new(AtomicU64::new(0)),
+        });
+        for tick in 1..=u64::from(MAX_MEDIA_FAILURES) {
+            let raw = engine
+                .capture_and_encode_video_only()
+                .expect("healthy track keeps the tick alive");
+            assert!(
+                raw.frames.iter().any(|frame| frame.track_id == 2),
+                "tick {tick}: healthy track must keep emitting frames"
+            );
+        }
+        assert!(matches!(
+            engine.take_pending_track_configs().as_slice(),
+            [ControlMessage::RemoveVideoTrack { track_id: 1 }]
+        ));
+        assert!(
+            engine.tracks[&1].health.quarantined && !engine.tracks[&1].health.terminal,
+            "track 1 must be budget-quarantined"
+        );
+        engine.view_mode = SessionViewMode::FullDesktop {
+            active_display_ids: vec![1],
+        };
+        let actions = engine.ensure_tracks();
+        let actions: Vec<_> = actions
+            .into_iter()
+            .filter(|action| {
+                !matches!(
+                    action,
+                    SessionOutboundAction::Control(ControlMessage::ConfigureVideoTrack(cfg))
+                        if cfg.track_id == 2
+                )
+            })
+            .collect();
+        assert!(
+            !actions.iter().any(|action| matches!(
+                action,
+                SessionOutboundAction::Control(ControlMessage::RemoveVideoTrack { track_id: 1 })
+            )),
+            "quarantined stale track must not be removed twice: {actions:?}"
+        );
+        assert!(
+            !actions.iter().any(|action| matches!(
+                action,
+                SessionOutboundAction::Control(ControlMessage::ConfigureVideoTrack(cfg))
+                    if cfg.track_id == 1
+            )),
+            "quarantined stale track must not be re-announced: {actions:?}"
+        );
+        assert!(
+            engine.tracks[&1].health.quarantined && !engine.tracks[&1].health.terminal,
+            "stale quarantined track must keep its isolation state"
+        );
+    }
+
+    #[test]
+    fn s04_codec_capability_update_skips_quarantined_track_without_terminating_session() {
+        let failing_displays = Arc::new(Mutex::new(std::collections::BTreeSet::new()));
+        let capture_attempts = Arc::new(Mutex::new(BTreeMap::new()));
+        let mut engine =
+            dual_display_engine(Arc::clone(&failing_displays), Arc::clone(&capture_attempts));
+        let config1 = engine.track_encoder(1).expect("track 1").config().clone();
+        engine.tracks.get_mut(&1).expect("track 1").encoder = Box::new(TimedOutEncoder {
+            config: config1.clone(),
+            attempts: Arc::new(AtomicU64::new(0)),
+        });
+        for _ in 0..MAX_MEDIA_FAILURES {
+            engine
+                .capture_and_encode_video_only()
+                .expect("healthy track keeps the tick alive");
+        }
+        assert!(matches!(
+            engine.take_pending_track_configs().as_slice(),
+            [ControlMessage::RemoveVideoTrack { track_id: 1 }]
+        ));
+        engine.tracks.get_mut(&1).expect("track 1").encoder =
+            Box::new(NonTerminalReconfigureFailureEncoder { config: config1 });
+        let actions = engine
+            .handle_control_message(ControlMessage::VideoFeedback(
+                VideoFeedback::ClientCodecCapabilitiesV2 {
+                    supports_hevc_444_hw: false,
+                    supports_av1_444_hw: false,
+                    supports_dual_nv12_shader: false,
+                    supports_hdr10: false,
+                    max_refresh_hz: 120,
+                    supports_420: prismadesk_proto::Chroma420Caps {
+                        h264: true,
+                        hevc: false,
+                        av1: false,
+                    },
+                },
+            ))
+            .expect("capability update must not fail the session");
+        assert!(
+            !actions.iter().any(|action| matches!(
+                action,
+                SessionOutboundAction::Control(ControlMessage::AuthResult {
+                    accepted: false,
+                    ..
+                }) | SessionOutboundAction::CloseSession
+                    | SessionOutboundAction::Control(ControlMessage::RemoveVideoTrack {
+                        track_id: 1
+                    })
+            )),
+            "quarantined track must not terminate or re-notify the session: {actions:?}"
+        );
+        assert!(actions.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::Control(ControlMessage::ConfigureVideoTrack(cfg))
+                if cfg.track_id == 2
+        )));
+        assert!(
+            engine.tracks[&1].health.quarantined && !engine.tracks[&1].health.terminal,
+            "quarantined track must stay isolated"
+        );
+        let raw = engine
+            .capture_and_encode_video_only()
+            .expect("healthy track continues after capability update");
+        assert!(raw.frames.iter().any(|frame| frame.track_id == 2));
+        assert!(raw.frames.iter().all(|frame| frame.track_id != 1));
+    }
+
+    #[test]
+    fn s04_control_configure_video_track_on_quarantined_track_retries_or_stays_isolated() {
+        // A successful explicit reconfigure lifts the quarantine and re-announces the track.
+        let failing_displays = Arc::new(Mutex::new(std::collections::BTreeSet::new()));
+        let capture_attempts = Arc::new(Mutex::new(BTreeMap::new()));
+        let mut engine =
+            dual_display_engine(Arc::clone(&failing_displays), Arc::clone(&capture_attempts));
+        let config1 = engine.track_encoder(1).expect("track 1").config().clone();
+        engine.tracks.get_mut(&1).expect("track 1").encoder = Box::new(TimedOutEncoder {
+            config: config1.clone(),
+            attempts: Arc::new(AtomicU64::new(0)),
+        });
+        for _ in 0..MAX_MEDIA_FAILURES {
+            engine
+                .capture_and_encode_video_only()
+                .expect("healthy track keeps the tick alive");
+        }
+        assert!(matches!(
+            engine.take_pending_track_configs().as_slice(),
+            [ControlMessage::RemoveVideoTrack { track_id: 1 }]
+        ));
+        assert!(
+            engine.tracks[&1].health.quarantined && !engine.tracks[&1].health.terminal,
+            "track 1 must be budget-quarantined"
+        );
+        let encode_attempts = Arc::new(AtomicU64::new(0));
+        engine.tracks.get_mut(&1).expect("track 1").encoder = Box::new(ConfigurableEncoder {
+            config: config1.clone(),
+            encode_attempts: Arc::clone(&encode_attempts),
+            frame_id: 0,
+        });
+        let track_cfg = prismadesk_proto::VideoTrackConfig {
+            track_id: 1,
+            target_id: engine.tracks[&1].display_id as u64,
+            codec: config1.codec,
+            chroma: config1.chroma,
+            bit_depth: config1.bit_depth,
+            quality_mode: config1.quality_mode,
+            width: config1.width,
+            height: config1.height,
+            target_fps: config1.target_fps,
+            max_bitrate_kbps: config1.max_bitrate_kbps,
+            intra_refresh: config1.intra_refresh,
+        };
+        let actions = engine
+            .handle_control_message(ControlMessage::ConfigureVideoTrack(track_cfg.clone()))
+            .expect("explicit reconfigure of a quarantined track must not fail the session");
+        assert!(
+            actions.iter().any(|action| matches!(
+                action,
+                SessionOutboundAction::Control(ControlMessage::ConfigureVideoTrack(cfg))
+                    if cfg.track_id == 1
+            )),
+            "successful explicit reconfigure must re-announce the track: {actions:?}"
+        );
+        assert!(
+            !actions.iter().any(|action| matches!(
+                action,
+                SessionOutboundAction::Control(ControlMessage::AuthResult {
+                    accepted: false,
+                    ..
+                }) | SessionOutboundAction::CloseSession
+                    | SessionOutboundAction::Control(ControlMessage::RemoveVideoTrack { .. })
+            )),
+            "successful retry must not terminate or remove tracks: {actions:?}"
+        );
+        let health = &engine.tracks[&1].health;
+        assert!(health.consecutive_failures == 0 && health.last_error.is_none());
+        assert!(!health.quarantined && !health.terminal);
+        let raw = engine
+            .capture_and_encode_video_only()
+            .expect("recovered track and healthy track keep streaming");
+        assert!(raw.frames.iter().any(|frame| frame.track_id == 1));
+        assert!(raw.frames.iter().any(|frame| frame.track_id == 2));
+        assert_eq!(encode_attempts.load(Ordering::Relaxed), 1);
+
+        // A failed explicit reconfigure keeps the track isolated and leaves the session alive.
+        let failing_displays = Arc::new(Mutex::new(std::collections::BTreeSet::new()));
+        let capture_attempts = Arc::new(Mutex::new(BTreeMap::new()));
+        let mut engine =
+            dual_display_engine(Arc::clone(&failing_displays), Arc::clone(&capture_attempts));
+        let config1 = engine.track_encoder(1).expect("track 1").config().clone();
+        engine.tracks.get_mut(&1).expect("track 1").encoder = Box::new(TimedOutEncoder {
+            config: config1.clone(),
+            attempts: Arc::new(AtomicU64::new(0)),
+        });
+        for _ in 0..MAX_MEDIA_FAILURES {
+            engine
+                .capture_and_encode_video_only()
+                .expect("healthy track keeps the tick alive");
+        }
+        let _ = engine.take_pending_track_configs();
+        let previous_error = engine.tracks[&1].health.last_error.clone();
+        engine.tracks.get_mut(&1).expect("track 1").encoder =
+            Box::new(NonTerminalReconfigureFailureEncoder {
+                config: config1.clone(),
+            });
+        let actions = engine
+            .handle_control_message(ControlMessage::ConfigureVideoTrack(track_cfg))
+            .expect("failed retry of a quarantined track must not fail the session");
+        assert!(
+            !actions.iter().any(|action| matches!(
+                action,
+                SessionOutboundAction::Control(ControlMessage::AuthResult {
+                    accepted: false,
+                    ..
+                }) | SessionOutboundAction::CloseSession
+                    | SessionOutboundAction::Control(ControlMessage::RemoveVideoTrack { .. })
+            )),
+            "failed retry must keep the track isolated without terminating: {actions:?}"
+        );
+        assert!(
+            actions.is_empty(),
+            "failed retry must not announce or re-notify the isolated track: {actions:?}"
+        );
+        let health = &engine.tracks[&1].health;
+        assert!(health.quarantined && !health.terminal);
+        assert_eq!(health.last_error, previous_error);
+        let raw = engine
+            .capture_and_encode_video_only()
+            .expect("healthy track keeps streaming after failed retry");
+        assert!(raw.frames.iter().any(|frame| frame.track_id == 2));
+        assert!(raw.frames.iter().all(|frame| frame.track_id != 1));
+    }
+
+    #[tokio::test]
+    async fn f06_flush_egress_pumping_inbound_backs_off_after_recv_errors() {
+        assert!(FLUSH_RECV_ERROR_BACKOFF >= Duration::from_millis(5));
+        assert!(FLUSH_RECV_ERROR_BACKOFF <= Duration::from_millis(20));
+
+        let TestTransportPair {
+            host,
+            client,
+            client_addr,
+        } = test_transport_pair(0xE108, "flush-host", "flush-client");
+        host.set_direct_peer(client_addr, prismadesk_proto::TransportTier::LanDirect);
+        let (control_tx, _retransmit_tx, _media_tx, egress_task) = spawn_test_egress_task(&host);
+        // Queue malformed encrypted control datagrams so recv_event() returns errors while pumping.
+        let malformed = {
+            let header = prismadesk_proto::WireHeader::new(
+                prismadesk_proto::ChannelKind::Control,
+                prismadesk_proto::WireHeader::FLAG_ENCRYPTED,
+                0xE108,
+                77,
+                0,
+            );
+            let mut bytes = header.to_bytes().to_vec();
+            bytes.extend_from_slice(&[0xA5; 48]);
+            bytes
+        };
+        let host_addr = host.socket().local_addr().expect("host socket addr");
+        let host_addr = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), host_addr.port());
+        let raw = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("raw udp socket");
+        for _ in 0..4 {
+            raw.send_to(&malformed, host_addr)
+                .await
+                .expect("send malformed datagram");
+        }
+        let reason = "host capture/encode failed: simulated flush recv error";
+        control_tx
+            .send(EgressItem::Control(ControlMessage::AuthResult {
+                accepted: false,
+                reason: reason.into(),
+                host_gpu_name: String::new(),
+                topology: None,
+            }))
+            .expect("queue rejection");
+        let client_recv = async {
+            tokio::time::timeout(Duration::from_secs(2), client.recv_event())
+                .await
+                .expect("client must receive the rejection despite recv errors")
+                .expect("receive rejection")
+        };
+        let (outcome, event) = tokio::join!(
+            flush_egress_pumping_inbound(
+                &host,
+                &control_tx,
+                EGRESS_FLUSH_TIMEOUT + EGRESS_FLUSH_GRACE
+            ),
+            client_recv
+        );
+        let outcome = outcome.expect("flush must report an outcome");
+        assert!(
+            outcome.acknowledged,
+            "flush must still wait for the reliable ACK: {outcome:?}"
+        );
+        assert_eq!(outcome.pending_control, 0);
+        assert!(outcome.send_error.is_none());
+        match event {
+            InboundMediaEvent::Control(ControlMessage::AuthResult {
+                accepted: false,
+                reason: received,
+                ..
+            }) => assert_eq!(received, reason),
+            other => panic!("expected rejection, got {other:?}"),
+        }
         egress_task.abort();
         let _ = egress_task.await;
     }

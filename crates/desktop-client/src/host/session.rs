@@ -1136,6 +1136,13 @@ fn reject_with_reason(
     ctl_tx: &mpsc::UnboundedSender<ControlMessage>,
     reason: String,
 ) -> SessionFailure {
+    // Clients distinguish host capture/encode faults from authentication rejections by this
+    // prefix, so every host termination reason emitted here carries it exactly once.
+    let reason = if reason.starts_with("host capture/encode failed: ") {
+        reason
+    } else {
+        format!("host capture/encode failed: {reason}")
+    };
     warn!("rejecting session: {reason}");
     let _ = ctl_tx.send(ControlMessage::AuthResult {
         accepted: false,
@@ -1996,7 +2003,12 @@ fn media_loop(
                 };
                 let _ = reply.send(result);
             }
-            Ok(MediaCmd::Close { display_id }) => backend.close_track(display_id),
+            Ok(MediaCmd::Close { display_id }) => {
+                backend.close_track(display_id);
+                // The display is no longer active in this session: discard its old failure
+                // entries so an all-track rejection only lists currently tracked failures.
+                failed_tracks.retain(|_, (failed_display, _)| *failed_display != display_id);
+            }
             Ok(MediaCmd::ForceKeyframe { display_id }) => backend.force_keyframe(display_id),
             Ok(MediaCmd::SetStreaming {
                 on,
@@ -4578,5 +4590,141 @@ mod tests {
         let closed = EgressFlush { tx: closed_tx };
         assert!(!closed.flush_blocking(Duration::from_secs(2)));
         assert!(!closed.flush_async(Duration::from_secs(2)).await);
+    }
+
+    async fn assert_sync_tracks_rejection_prefixed(
+        media_tx: std_mpsc::Sender<MediaCmd>,
+        expected_detail: &str,
+        session_id: u64,
+    ) {
+        let info = f05_info();
+        let (params, _) = test_params(session_id, "Secret99");
+        let mut state = test_state(
+            &info,
+            direct_ip(50),
+            Arc::new(Mutex::new(AuthThrottle::new())),
+        );
+        state.view_mode = f05_desktop_mode();
+        let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel();
+        let failure = sync_tracks(&mut state, &params.settings, &media_tx, &ctl_tx)
+            .await
+            .expect_err("sync_tracks must reject when track configuration fails");
+        assert!(failure.rejection_queued);
+        assert!(
+            failure.reason.starts_with("host capture/encode failed: "),
+            "rejection reason must carry the host failure prefix: {}",
+            failure.reason
+        );
+        assert!(
+            failure.reason.contains(expected_detail),
+            "rejection reason must keep the concrete detail: {}",
+            failure.reason
+        );
+        match ctl_rx.try_recv() {
+            Ok(ControlMessage::AuthResult {
+                accepted: false,
+                reason,
+                ..
+            }) => {
+                assert_eq!(reason, failure.reason);
+                assert!(reason.starts_with("host capture/encode failed: "));
+            }
+            other => panic!("expected rejected AuthResult, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn f06_sync_tracks_closed_media_channel_rejection_has_host_failure_prefix() {
+        let (media_tx, media_rx) = std_mpsc::channel::<MediaCmd>();
+        drop(media_rx);
+        assert_sync_tracks_rejection_prefixed(
+            media_tx,
+            "media thread stopped while configuring video track 1 (display 0)",
+            0xE10D1,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn f06_sync_tracks_configure_error_rejection_has_host_failure_prefix() {
+        let (media_tx, media_rx) = std_mpsc::channel::<MediaCmd>();
+        let thread = std::thread::spawn(move || {
+            if let Ok(MediaCmd::Configure { reply, .. }) = media_rx.recv() {
+                let _ = reply.send(Err("simulated encoder reconfigure failure".into()));
+            }
+        });
+        assert_sync_tracks_rejection_prefixed(
+            media_tx,
+            "simulated encoder reconfigure failure",
+            0xE10D2,
+        )
+        .await;
+        thread.join().expect("fake media reply thread");
+    }
+
+    #[tokio::test]
+    async fn f06_sync_tracks_dropped_configure_reply_rejection_has_host_failure_prefix() {
+        let (media_tx, media_rx) = std_mpsc::channel::<MediaCmd>();
+        let thread = std::thread::spawn(move || {
+            if let Ok(MediaCmd::Configure { reply, .. }) = media_rx.recv() {
+                drop(reply);
+            }
+        });
+        assert_sync_tracks_rejection_prefixed(
+            media_tx,
+            "media thread stopped before replying for video track 1 (display 0)",
+            0xE10D3,
+        )
+        .await;
+        thread.join().expect("fake media drop thread");
+    }
+
+    #[tokio::test]
+    async fn s04_closed_display_failures_are_dropped_from_all_track_summary() {
+        let state = Arc::new(Mutex::new({
+            let mut state =
+                FakeMediaBackendState::new(e10_profile(VideoCodec::H264, ChromaFormat::Yuv420));
+            state.terminal_displays.insert(1);
+            state.failing_displays.insert(0);
+            state
+        }));
+        let mut media = FakeMediaLoop::start(Arc::clone(&state)).await;
+        media.configure(0).await;
+        media.configure(1).await;
+        media.set_streaming_at_fps(vec![(1, 0), (2, 1)], 360);
+
+        let control = next_control(&mut media).await;
+        match control {
+            ControlMessage::RemoveVideoTrack { track_id } => assert_eq!(track_id, 2),
+            other => panic!("expected RemoveVideoTrack for terminal track, got {other:?}"),
+        }
+        // Closing a display discards its old failure entry before the last track fails.
+        media
+            .media_tx
+            .send(MediaCmd::Close { display_id: 1 })
+            .expect("media command channel open");
+        let control = next_control(&mut media).await;
+        match control {
+            ControlMessage::AuthResult {
+                accepted: false,
+                reason,
+                ..
+            } => {
+                assert!(
+                    reason.starts_with("host capture/encode failed: "),
+                    "rejection must carry the host failure prefix: {reason}"
+                );
+                assert!(
+                    reason.contains("track 1 (display 0): simulated capture failure on display 0"),
+                    "active failing track must stay in the summary: {reason}"
+                );
+                assert!(
+                    !reason.contains("track 2") && !reason.contains("display 1"),
+                    "closed display failure must not leak into the summary: {reason}"
+                );
+            }
+            other => panic!("expected rejected AuthResult, got {other:?}"),
+        }
+        ack_flush_barrier(&mut media).await;
     }
 }
