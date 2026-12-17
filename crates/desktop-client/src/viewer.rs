@@ -1067,6 +1067,19 @@ pub async fn connect(
     request: ConnectRequest,
     sinks: ViewerSinks,
 ) -> Result<ViewerSession, String> {
+    connect_with_recovery(cfg, identity, request, sinks, None).await
+}
+
+/// Like [`connect`], but carries a previous failed attempt's recovery state (including its
+/// automatic-retry budget) into this attempt. Authentication success keeps the budget; it only
+/// resets after a valid first frame stays stable (see `RecoveryState::tick`).
+pub(crate) async fn connect_with_recovery(
+    cfg: &AppConfig,
+    identity: &DeviceIdentity,
+    request: ConnectRequest,
+    sinks: ViewerSinks,
+    carried_recovery: Option<connection_recovery::RecoveryState>,
+) -> Result<ViewerSession, String> {
     let mut retry_request = request.clone();
     let capabilities = capabilities(
         cfg.max_fps,
@@ -1205,12 +1218,21 @@ pub async fn connect(
         channels: 2,
     });
 
-    let mut recovery = connection_recovery::RecoveryState::new(
-        retry_request.route.describe(),
-        Instant::now(),
-    );
-    recovery.authenticating(Instant::now());
-    recovery.authenticated(Instant::now());
+    let now = Instant::now();
+    let recovery = match carried_recovery {
+        Some(mut recovery) => {
+            recovery.authenticating(now);
+            recovery.authenticated(now);
+            recovery
+        }
+        None => {
+            let mut recovery =
+                connection_recovery::RecoveryState::new(retry_request.route.describe(), now);
+            recovery.authenticating(now);
+            recovery.authenticated(now);
+            recovery
+        }
+    };
     let viewer_session = ViewerSession {
         session,
         tracks,
@@ -1321,17 +1343,20 @@ pub fn build_callbacks(
 /// user-facing message.
 ///
 /// Host capture/encoder failures and other host terminations share the host-failure text;
-/// actual password rejections keep the password hint, identity failures keep the existing
-/// handshake message, and every other class shows the concrete failure detail.
+/// actual password rejections keep the password hint, identity failures show their dedicated
+/// identity/pinning message without the password hint, and every other class shows the concrete
+/// failure detail.
 fn describe_handshake_failure(detail: &str) -> String {
     match connection_recovery::classify_failure(detail) {
         connection_recovery::FailureClass::HostFailure => {
             format!("连接失败：宿主采集或编码失败（{detail}）")
         }
-        connection_recovery::FailureClass::Authentication
-        | connection_recovery::FailureClass::Identity => {
+        connection_recovery::FailureClass::Authentication => {
             "连接失败：对方拒绝了访问密码（请核对对方设备页显示的访问密码）或会话已结束".to_string()
         }
+        connection_recovery::FailureClass::Identity => format!(
+            "连接失败：对方设备身份校验异常（主机身份或钉扎公钥不匹配，请核对设备与钉扎公钥；{detail}）"
+        ),
         _ => format!("连接失败：{detail}"),
     }
 }
@@ -1801,9 +1826,30 @@ mod tests {
             connection_recovery::FailureClass::Identity
         );
         let rendered = describe_handshake_failure(identity);
+        assert!(rendered.contains("身份校验异常"), "{rendered}");
+        assert!(rendered.contains(identity), "{rendered}");
+        assert!(
+            !rendered.contains("访问密码"),
+            "identity failures must not show the password hint: {rendered}"
+        );
         assert_eq!(
-            rendered, "连接失败：对方拒绝了访问密码（请核对对方设备页显示的访问密码）或会话已结束",
-            "identity failures keep the existing handshake message"
+            connection_recovery::classify_failure(&rendered),
+            connection_recovery::FailureClass::Identity,
+            "rendered identity message must keep its classification for the UI"
+        );
+    }
+
+    #[test]
+    fn dxgi_identity_word_in_host_failure_is_not_explained_as_identity_or_password() {
+        let detail = "Authentication rejected: host capture/encode failed: no DXGI output identity could be resolved: adapter lost";
+        let rendered = describe_handshake_failure(detail);
+        assert!(rendered.contains("宿主采集或编码失败"), "{rendered}");
+        assert!(!rendered.contains("访问密码"), "{rendered}");
+        assert!(!rendered.contains("身份校验异常"), "{rendered}");
+        assert_eq!(
+            connection_recovery::classify_failure(&rendered),
+            connection_recovery::FailureClass::HostFailure,
+            "rendered host-failure message must keep its classification for the UI"
         );
     }
 }

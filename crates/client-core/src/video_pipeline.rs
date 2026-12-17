@@ -18,7 +18,7 @@
 //! [`MultiTrackVideoDemuxer::push_shard`], drives timer-based feedback with
 //! [`MultiTrackVideoDemuxer::poll_timeouts`], and supplies monotonic `Instant` values.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -351,6 +351,9 @@ fn build_selective_nack(
 pub struct MultiTrackVideoDemuxer {
     /// Registered tracks keyed by `track_id`.
     tracks: BTreeMap<u16, TrackPipelineState>,
+    /// Removed IDs whose late shards are rejected until explicit reconfiguration. The `u16` key
+    /// space bounds this set to 65,536 entries regardless of how long the demuxer lives.
+    tombstoned_tracks: BTreeSet<u16>,
     /// Elapsed time before an incomplete substream triggers a Selective NACK.
     nack_timeout: Duration,
     /// Elapsed time before an incomplete substream is abandoned with an RFI.
@@ -389,6 +392,7 @@ impl MultiTrackVideoDemuxer {
     pub fn new() -> Self {
         Self {
             tracks: BTreeMap::new(),
+            tombstoned_tracks: BTreeSet::new(),
             nack_timeout: Duration::from_millis(12),
             rfi_timeout: Duration::from_millis(45),
             // Dual-NV12 substreams arrive one after another; a large 4:4:4 keyframe can span
@@ -428,6 +432,9 @@ impl MultiTrackVideoDemuxer {
         if !self.tracks.contains_key(&config.track_id) && self.tracks.len() >= MAX_VIDEO_TRACKS {
             return;
         }
+        // Reliable control ordering makes this explicit configuration the only operation that
+        // revives a removed ID. An ignored over-capacity configuration returns before this point.
+        self.tombstoned_tracks.remove(&config.track_id);
         let state = self
             .tracks
             .entry(config.track_id)
@@ -435,11 +442,13 @@ impl MultiTrackVideoDemuxer {
         state.config = Some(config);
     }
 
-    /// Removes a track and drops all of its in-flight reassembly and pairing state.
+    /// Removes a track, drops its reassembly state, and rejects late shards until reconfiguration.
     ///
-    /// No feedback is generated for dropped frames; removing an unknown `track_id` is a no-op.
+    /// No feedback is generated for dropped frames. Tombstoning an unknown ID also prevents
+    /// unsolicited shards from creating unconfigured state before an explicit configuration.
     pub fn remove_track(&mut self, track_id: u16) {
         self.tracks.remove(&track_id);
+        self.tombstoned_tracks.insert(track_id);
     }
 
     /// Returns the `track_id` values of all registered tracks, in ascending order.
@@ -469,7 +478,8 @@ impl MultiTrackVideoDemuxer {
     ///
     /// # Errors
     ///
-    /// Returns `NetError::Protocol` when a shard targets a new `track_id` while
+    /// Shards for tombstoned IDs return an empty output without creating track state. Otherwise,
+    /// returns `NetError::Protocol` when a shard targets a new `track_id` while
     /// [`MAX_VIDEO_TRACKS`] tracks are already registered, and propagates errors from the FEC
     /// assembler (malformed shard layout or failed erasure recovery).
     pub fn push_shard(
@@ -479,6 +489,9 @@ impl MultiTrackVideoDemuxer {
         header: VideoShardHeader,
         payload: Bytes,
     ) -> Result<VideoPipelineOutput, NetError> {
+        if self.tombstoned_tracks.contains(&header.track_id) {
+            return Ok(VideoPipelineOutput::default());
+        }
         if !self.tracks.contains_key(&header.track_id) && self.tracks.len() >= MAX_VIDEO_TRACKS {
             return Err(NetError::Protocol(format!(
                 "maximum concurrent video tracks ({MAX_VIDEO_TRACKS}) exceeded; rejecting track {}",
@@ -958,5 +971,144 @@ impl MultiTrackVideoDemuxer {
                 track.assembler.buffered_shard_bytes(),
             )
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use prismadesk_net::FecVideoPacketizer;
+    use prismadesk_proto::{ColorBitDepth, EncodeQualityMode};
+
+    fn native_config(track_id: u16) -> VideoTrackConfig {
+        VideoTrackConfig {
+            track_id,
+            target_id: u64::from(track_id),
+            codec: VideoCodec::Hevc,
+            chroma: ChromaFormat::Yuv444Native,
+            bit_depth: ColorBitDepth::Bit8Sdr,
+            quality_mode: EncodeQualityMode::VisualLossless444,
+            width: 1920,
+            height: 1080,
+            target_fps: 60,
+            max_bitrate_kbps: 20_000,
+            intra_refresh: false,
+        }
+    }
+
+    fn push_frame(
+        demuxer: &mut MultiTrackVideoDemuxer,
+        packetizer: &FecVideoPacketizer,
+        track_id: u16,
+        frame_id: u32,
+        payload: &[u8],
+    ) -> Vec<AssembledVideoFrame> {
+        let shards = packetizer
+            .packetize_frame(
+                track_id,
+                0,
+                frame_id,
+                true,
+                false,
+                700,
+                encode_format_tag(VideoCodec::Hevc, ChromaFormat::Yuv444Native),
+                payload,
+            )
+            .expect("packetize native frame");
+        let mut frames = Vec::new();
+        for shard in shards {
+            let out = demuxer
+                .push_shard(1000, 1800, shard.header, shard.payload)
+                .expect("push native shard");
+            frames.extend(out.frames);
+        }
+        frames
+    }
+
+    #[test]
+    fn removed_track_rejects_late_shards_until_explicit_reconfigure() {
+        let mut demuxer = MultiTrackVideoDemuxer::new();
+        let packetizer = FecVideoPacketizer::new(0);
+        demuxer.configure_track(native_config(7));
+        demuxer.configure_track(native_config(8));
+        assert_eq!(
+            push_frame(&mut demuxer, &packetizer, 7, 1, &[0x11; 128]).len(),
+            1
+        );
+        assert_eq!(
+            push_frame(&mut demuxer, &packetizer, 8, 1, &[0x22; 128]).len(),
+            1
+        );
+
+        // Leave frame 2 incomplete, then model its already-transmitted shards arriving after Remove.
+        let old_shards = packetizer
+            .packetize_frame(
+                7,
+                0,
+                2,
+                true,
+                false,
+                700,
+                encode_format_tag(VideoCodec::Hevc, ChromaFormat::Yuv444Native),
+                &[0x55; 4000],
+            )
+            .expect("packetize old multi-shard frame");
+        assert!(old_shards.len() > 1);
+        let first = demuxer
+            .push_shard(
+                1000,
+                1800,
+                old_shards[0].header,
+                old_shards[0].payload.clone(),
+            )
+            .expect("push first old shard");
+        assert!(first.frames.is_empty());
+        demuxer.remove_track(7);
+
+        for shard in &old_shards {
+            let late = demuxer
+                .push_shard(1000, 1800, shard.header, shard.payload.clone())
+                .expect("late tombstoned shard is ignored");
+            assert!(late.frames.is_empty());
+            assert!(late.feedback.is_empty());
+        }
+        assert!(!demuxer.active_track_ids().contains(&7));
+        assert!(demuxer.track_config(7).is_none());
+        assert!(demuxer.assembler_memory_stats(7).is_none());
+        assert!(demuxer.tombstoned_tracks.contains(&7));
+        assert_eq!(demuxer.telemetry_snapshot().frames_delivered, 2);
+
+        // The never-removed configured track continues normal delivery while track 7 is fenced.
+        assert_eq!(
+            push_frame(&mut demuxer, &packetizer, 8, 2, &[0x88; 128]).len(),
+            1
+        );
+
+        demuxer.configure_track(VideoTrackConfig {
+            target_id: 70,
+            width: 1280,
+            height: 720,
+            ..native_config(7)
+        });
+        assert!(!demuxer.tombstoned_tracks.contains(&7));
+        let recovered = push_frame(&mut demuxer, &packetizer, 7, 3, &[0x99; 128]);
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].track_id, 7);
+        assert_eq!(recovered[0].frame_id, 3);
+        assert_eq!(recovered[0].width, 1280);
+        assert_eq!(recovered[0].primary_bitstream.as_ref(), &[0x99; 128]);
+        assert_eq!(demuxer.telemetry_snapshot().frames_delivered, 4);
+    }
+
+    #[test]
+    fn never_removed_unconfigured_track_still_accepts_shards() {
+        let mut demuxer = MultiTrackVideoDemuxer::new();
+        let packetizer = FecVideoPacketizer::new(0);
+        let frames = push_frame(&mut demuxer, &packetizer, 9, 1, &[0x33; 128]);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].track_id, 9);
+        assert!(demuxer.active_track_ids().contains(&9));
+        assert!(demuxer.track_config(9).is_none());
+        assert!(!demuxer.tombstoned_tracks.contains(&9));
     }
 }

@@ -588,6 +588,8 @@ impl PrivacyModeState {
 struct Viewer {
     /// Stable session identifier used to keep input targeting independent of tab indices.
     session_id: SessionId,
+    /// Target device and logical attempt key this session was created from.
+    recovery_key: RecoveryKey,
     /// Underlying session with its video tracks, audio packets, clipboard queue and cursor slot.
     remote: ViewerSession,
     /// Cached remote cursor texture and the shape hash it was uploaded for.
@@ -666,14 +668,173 @@ fn request_privacy_mode(viewer: &mut Viewer) {
     }
 }
 
-/// Identifies the configured manual peer whose first-use TOFU pin is awaiting capture after a
-/// successful connection.
-#[derive(Debug, Clone)]
+/// Identifies the target host of one connection attempt (device id plus resolved endpoint).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct PeerTarget {
+    /// Cluster device id or direct-LAN host device id.
+    device_id: String,
+    /// Signaling endpoint for cluster routes, or direct socket address for LAN routes.
+    endpoint: String,
+}
+
+impl PeerTarget {
+    /// Derives the target key from a request route.
+    fn from_route(route: &Route) -> Self {
+        match route {
+            Route::Lan {
+                addr,
+                host_device_id,
+                ..
+            } => Self {
+                device_id: host_device_id.clone(),
+                endpoint: addr.to_string(),
+            },
+            Route::Cluster { cluster, device_id } => Self {
+                device_id: device_id.clone(),
+                endpoint: cluster.signaling_endpoint.clone(),
+            },
+        }
+    }
+}
+
+/// Unique key for one logical connection attempt: target device plus monotonic attempt token.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct RecoveryKey {
+    target: PeerTarget,
+    attempt_id: u64,
+}
+
+impl RecoveryKey {
+    fn new(route: &Route, attempt_id: u64) -> Self {
+        Self {
+            target: PeerTarget::from_route(route),
+            attempt_id,
+        }
+    }
+}
+
+/// Identifies the configured manual peer whose first-use TOFU pin is awaiting capture after the
+/// exact connection attempt that started it succeeds.
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct ManualPinTarget {
     /// Target host device id from the manual peer entry.
     device_id: String,
     /// Signaling override stored on the peer (empty = locally configured server).
     signaling: String,
+    /// Resolved signaling endpoint that the attempt actually dialed.
+    signaling_endpoint: String,
+}
+
+/// Returns true when a manual pin target matches the exact cluster route of an attempt.
+fn manual_pin_target_matches_route(target: &ManualPinTarget, route: &Route) -> bool {
+    match route {
+        Route::Cluster { cluster, device_id } => {
+            !target.device_id.is_empty()
+                && !target.signaling_endpoint.is_empty()
+                && device_id == &target.device_id
+                && cluster.signaling_endpoint == target.signaling_endpoint
+        }
+        Route::Lan { .. } => false,
+    }
+}
+
+/// Returns true only when the succeeded session belongs to the manual pin target's device and
+/// the request's cluster route matches the target device id and signaling endpoint.
+fn manual_pin_session_matches(
+    target: &ManualPinTarget,
+    request_route: &Route,
+    session_target_device_id: &str,
+) -> bool {
+    !session_target_device_id.is_empty()
+        && session_target_device_id == target.device_id
+        && manual_pin_target_matches_route(target, request_route)
+}
+
+/// Attempt-token bindings for manual-peer first-use TOFU pins.
+///
+/// Each target is bound to one queued attempt token and removed on failure or completion, so a
+/// later successful attempt for another host can never consume it.
+#[derive(Debug, Default)]
+struct PendingPinAttempts {
+    targets: BTreeMap<u64, ManualPinTarget>,
+}
+
+impl PendingPinAttempts {
+    fn register(&mut self, attempt_id: u64, target: ManualPinTarget) {
+        self.targets.insert(attempt_id, target);
+    }
+
+    fn clear(&mut self, attempt_id: u64) {
+        self.targets.remove(&attempt_id);
+    }
+
+    fn complete(
+        &mut self,
+        attempt_id: u64,
+        echoed: Option<&ManualPinTarget>,
+    ) -> Option<ManualPinTarget> {
+        let target = self.targets.remove(&attempt_id)?;
+        (echoed == Some(&target)).then_some(target)
+    }
+}
+
+/// Consumes the one-shot pin target for a completed attempt only when the attempt token, key
+/// target (device id + endpoint), echoed target, request route, and session target device id
+/// all match.
+fn resolve_completed_pin_target(
+    pending: &mut PendingPinAttempts,
+    key: &RecoveryKey,
+    echoed: Option<&ManualPinTarget>,
+    request_route: &Route,
+    session_target_device_id: &str,
+) -> Option<ManualPinTarget> {
+    let target = pending.complete(key.attempt_id, echoed)?;
+    (key.target.device_id == target.device_id
+        && key.target.endpoint == target.signaling_endpoint
+        && manual_pin_session_matches(&target, request_route, session_target_device_id))
+    .then_some(target)
+}
+
+/// One connection attempt dispatched to the background worker.
+struct QueuedConnect {
+    /// Logical attempt key (target + monotonic attempt id), echoed back in worker events.
+    key: RecoveryKey,
+    /// Request parameters for this attempt.
+    request: ConnectRequest,
+    /// First-use TOFU target bound to this attempt token, if any.
+    pin_target: Option<ManualPinTarget>,
+    /// Previous recovery state for a retry of this attempt (None for a fresh attempt).
+    carried_recovery: Option<RecoveryState>,
+}
+
+/// Label of the worker attempt currently in flight.
+struct ConnectingAttempt {
+    label: String,
+}
+
+/// Recovery state retained for one failed connection attempt that has no live viewer.
+struct ConnectionRecovery {
+    request: ConnectRequest,
+    recovery: RecoveryState,
+    /// True while the worker is currently executing a retry for this entry.
+    in_flight: bool,
+}
+
+/// Operator action requested from one row of the recovery panel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RecoveryPanelAction {
+    /// Retries a retained recovery entry using its preserved attempt key and retry budget.
+    RetryEntry(RecoveryKey),
+    /// Cancels a scheduled automatic retry on a retained recovery entry.
+    CancelEntry(RecoveryKey),
+    /// Dismisses a retained recovery entry and clears any pending first-use pin for its attempt.
+    DismissEntry(RecoveryKey),
+    /// Moves a disconnected live session into the worker for a manual retry.
+    RetrySession(usize),
+    /// Cancels a disconnected live session's scheduled automatic retry in place.
+    CancelSession(usize),
+    /// Disconnects and removes a disconnected live session.
+    CloseSession(usize),
 }
 
 /// Result sent by the background connection task to the UI thread.
@@ -686,17 +847,25 @@ enum WorkerEvent {
         label: String,
         /// Human-readable route description captured before connecting.
         route: String,
+        /// Attempt key echoed from the queued worker request.
+        key: RecoveryKey,
+        /// First-use TOFU target echoed from the queued attempt, if any.
+        pin_target: Option<ManualPinTarget>,
     },
     /// A connection attempt failed; retain its route for manual or bounded automatic recovery.
     Failed {
         error: String,
         request: ConnectRequest,
+        /// Attempt key echoed from the queued worker request.
+        key: RecoveryKey,
     },
 }
 
 /// Adapts one connected viewer's live clipboard policy and underlying client session to the
 /// pure per-target clipboard dispatcher.
 struct SessionClipboardTarget<'a> {
+    /// Index in `DesktopApp::sessions` used to route paste-key events to the same session.
+    session_idx: usize,
     /// Policy chosen in the live remote toolbar for this session.
     policy: ClipboardPolicy,
     /// Underlying session whose checked `send_clipboard` enforces policy and size limits.
@@ -712,6 +881,9 @@ impl ClipboardTarget for SessionClipboardTarget<'_> {
         &self,
         payload: ClipboardPayload,
     ) -> Result<(), prismadesk_client_core::ClientError> {
+        if self.session.stats().state != SessionConnectionState::Connected {
+            return Err(prismadesk_client_core::ClientError::Disconnected);
+        }
         // Keep the session's firewall policy in sync with the toolbar selection before the
         // checked send so a policy changed in this frame cannot leave a stale permit window.
         self.session.set_clipboard_policy(self.policy);
@@ -754,19 +926,20 @@ pub struct DesktopApp {
     /// Simultaneous Broadcast Mode (`Ctrl+Alt+Shift+B`): dispatches keyboard, chords, IME, and
     /// clipboard paste across ALL connected sessions in parallel.
     broadcast_input: bool,
-    /// Label of the in-flight connection attempt, shown while the worker connects.
-    connecting: Option<String>,
-    /// Last failed/in-flight retry request and its persistent phase, reason and backoff.
-    connection_recovery: Option<(ConnectRequest, RecoveryState)>,
-    /// Manual peer metadata captured when a manual connection is queued; consumed on success to
-    /// persist the first-use host public key pin, or cleared on failure.
-    pending_manual_pin: Option<ManualPinTarget>,
+    /// Label and key of the in-flight connection attempt, shown while the worker connects.
+    connecting: Option<ConnectingAttempt>,
+    /// Independent recovery states keyed by target device and logical connection attempt.
+    connection_recoveries: BTreeMap<RecoveryKey, ConnectionRecovery>,
+    /// First-use TOFU targets bound to specific queued attempt tokens.
+    pending_pin_attempts: PendingPinAttempts,
+    /// Monotonic allocator for per-attempt recovery tokens.
+    next_attempt_id: u64,
     /// Most recent status or error banner.
     notice: Option<Notice>,
     /// Currently selected top-level page.
     page: Page,
-    /// Channel carrying `(ConnectRequest, config snapshot)` to the background worker.
-    cmd_tx: mpsc::UnboundedSender<(ConnectRequest, AppConfig)>,
+    /// Channel carrying `(QueuedConnect, config snapshot)` to the background worker.
+    cmd_tx: mpsc::UnboundedSender<(QueuedConnect, AppConfig)>,
     /// Channel receiving completed connection attempts from the background worker.
     evt_rx: std_mpsc::Receiver<WorkerEvent>,
     /// Input fields for adding a manual cross-network peer on the devices page.
@@ -819,7 +992,7 @@ impl DesktopApp {
             .build()
             .expect("tokio runtime");
 
-        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<(ConnectRequest, AppConfig)>();
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<(QueuedConnect, AppConfig)>();
         let (evt_tx, evt_rx) = std_mpsc::channel::<WorkerEvent>();
         // One long-lived task owns all blocking connect attempts in FIFO order; the UI never
         // blocks on networking and receives results as `WorkerEvent` values on `evt_rx`.
@@ -827,7 +1000,13 @@ impl DesktopApp {
             let identity = identity.clone();
             let ctx = ctx.clone();
             runtime.spawn(async move {
-                while let Some((request, live_cfg)) = cmd_rx.recv().await {
+                while let Some((queued, live_cfg)) = cmd_rx.recv().await {
+                    let QueuedConnect {
+                        key,
+                        request,
+                        pin_target,
+                        carried_recovery,
+                    } = queued;
                     let ffmpeg = find_ffmpeg(&live_cfg.ffmpeg);
                     let repaint_ctx = ctx.clone();
                     let repaint_cb: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
@@ -842,7 +1021,7 @@ impl DesktopApp {
                     let label = request.label.clone();
                     let route = request.route.describe();
                     let retry_request = request.clone();
-                    let result = viewer::connect(
+                    let result = viewer::connect_with_recovery(
                         &live_cfg,
                         &identity,
                         request,
@@ -851,19 +1030,17 @@ impl DesktopApp {
                             events,
                             cursor: Some(cursor_slot),
                         },
+                        carried_recovery,
                     )
                     .await;
-                    let event = match result {
-                        Ok(remote) => WorkerEvent::Connected {
-                            remote,
-                            label,
-                            route,
-                        },
-                        Err(err) => WorkerEvent::Failed {
-                            error: err,
-                            request: retry_request,
-                        },
-                    };
+                    let event = Self::worker_event_from_connect_result(
+                        result,
+                        label,
+                        route,
+                        retry_request,
+                        key,
+                        pin_target,
+                    );
                     let _ = evt_tx.send(event);
                     ctx.request_repaint();
                 }
@@ -888,8 +1065,9 @@ impl DesktopApp {
             input_targets: InputTargetState::new(),
             broadcast_input: false,
             connecting: None,
-            connection_recovery: None,
-            pending_manual_pin: None,
+            connection_recoveries: BTreeMap::new(),
+            pending_pin_attempts: PendingPinAttempts::default(),
+            next_attempt_id: 1,
             notice: None,
             page: Page::Devices,
             cmd_tx,
@@ -1114,11 +1292,14 @@ impl DesktopApp {
         } else {
             peer.name.clone()
         };
+        // The first-use pin target travels with this exact attempt; it is cleared on failure and
+        // only consumed when the successful session matches this attempt's device and endpoint.
         let pin_target = ManualPinTarget {
             device_id: peer.device_id.clone(),
             signaling: peer.signaling.clone(),
+            signaling_endpoint: cluster.signaling_endpoint.clone(),
         };
-        if self.start_connect(ConnectRequest {
+        let request = ConnectRequest {
             route: Route::Cluster {
                 cluster,
                 device_id: peer.device_id,
@@ -1126,19 +1307,32 @@ impl DesktopApp {
             password: self.outgoing_password(),
             label,
             pinned_host_pubkey,
-        }) {
-            self.pending_manual_pin = Some(pin_target);
-        }
+        };
+        self.start_connect_with_pin(request, Some(pin_target));
     }
 
-    /// Records the first negotiated host public key for the manual peer that just connected.
+    /// Records the first negotiated host public key for a manual peer only when the successful
+    /// session provably belongs to the exact attempt token and target bound to that peer.
     ///
-    /// Runs only when the connection was queued by [`Self::connect_to_manual_peer`], the
-    /// matching configured peer still has an empty pin, and the session exposed a host key.
-    /// Existing pins are never overwritten; save failures surface as an error notice without
-    /// affecting the established session.
-    fn pin_manual_peer_if_first_connect(&mut self, remote: &ViewerSession) {
-        let Some(target) = self.pending_manual_pin.take() else {
+    /// The attempt token, echoed target, request route (device id + signaling endpoint), and
+    /// session target device id must all match; the configured peer still has to exist with an
+    /// empty pin. Existing pins are never overwritten; save failures surface as an error notice
+    /// without affecting the established session.
+    fn pin_manual_peer_if_first_connect(
+        &mut self,
+        key: &RecoveryKey,
+        echoed_target: Option<&ManualPinTarget>,
+        remote: &ViewerSession,
+    ) {
+        let request = remote.retry_request();
+        let stats = remote.session.stats();
+        let Some(target) = resolve_completed_pin_target(
+            &mut self.pending_pin_attempts,
+            key,
+            echoed_target,
+            &request.route,
+            &stats.target_device_id,
+        ) else {
             return;
         };
         let Some(index) = self.cfg.manual_peers.iter().position(|peer| {
@@ -1146,6 +1340,14 @@ impl DesktopApp {
         }) else {
             return;
         };
+        let peer_signaling = (!self.cfg.manual_peers[index].signaling.trim().is_empty())
+            .then(|| self.cfg.manual_peers[index].signaling.as_str());
+        let Some(cluster) = self.cluster_for(peer_signaling) else {
+            return;
+        };
+        if cluster.signaling_endpoint != target.signaling_endpoint {
+            return;
+        }
         if self.cfg.manual_peers[index].has_pinned_host_pubkey() {
             return;
         }
@@ -1180,33 +1382,122 @@ impl DesktopApp {
         self.connect_password.trim().to_string()
     }
 
-    /// Queues a connection request for the background worker, returning whether it was queued.
+    /// Queues a fresh connection request for the background worker, returning whether it was
+    /// queued.
     ///
-    /// Ignores the request while another attempt is in flight. Before queuing it clears any
-    /// previous manual-peer pin target, releases any captured modifiers so they cannot stick on
-    /// an existing remote host, then records the request label for the progress indicator. A
-    /// closed worker channel becomes an error notice.
+    /// Ignores the request while another attempt is in flight. Each queued attempt receives a
+    /// fresh token, target+attempt recovery key, and optional first-use TOFU binding.
     fn start_connect(&mut self, request: ConnectRequest) -> bool {
+        self.start_connect_with_pin(request, None)
+    }
+
+    /// Queues a fresh connection attempt with an optional first-use TOFU target bound to the new
+    /// attempt token.
+    fn start_connect_with_pin(
+        &mut self,
+        request: ConnectRequest,
+        pin_target: Option<ManualPinTarget>,
+    ) -> bool {
         if self.connecting.is_some() {
             return false;
         }
-        self.pending_manual_pin = None;
+        let attempt_id = self.next_attempt_id;
+        self.next_attempt_id = self.next_attempt_id.wrapping_add(1).max(1);
+        let key = RecoveryKey::new(&request.route, attempt_id);
+        self.queue_connect(QueuedConnect {
+            key,
+            request,
+            pin_target,
+            carried_recovery: None,
+        })
+    }
+
+    /// Sends one prepared attempt to the worker, binding any manual pin target to its attempt
+    /// token only when the target matches the exact route.
+    fn queue_connect(&mut self, mut queued: QueuedConnect) -> bool {
+        if self.connecting.is_some() {
+            return false;
+        }
         self.release_captured_modifiers();
-        self.connecting = Some(request.label.clone());
-        if self.cmd_tx.send((request, self.cfg.clone())).is_err() {
+        let attempt_id = queued.key.attempt_id;
+        if let Some(target) = &queued.pin_target {
+            if manual_pin_target_matches_route(target, &queued.request.route) {
+                self.pending_pin_attempts
+                    .register(attempt_id, target.clone());
+            } else {
+                queued.pin_target = None;
+            }
+        }
+        let label = queued.request.label.clone();
+        self.connecting = Some(ConnectingAttempt { label });
+        if self.cmd_tx.send((queued, self.cfg.clone())).is_err() {
             self.connecting = None;
+            self.pending_pin_attempts.clear(attempt_id);
             self.notify("连接线程不可用", true);
             return false;
         }
         true
     }
 
-    /// Queues a retry without losing the manual peer's first-use TOFU context.
-    fn start_recovery_connect(&mut self, request: ConnectRequest) -> bool {
-        let pending_pin = self.pending_manual_pin.take();
-        let queued = self.start_connect(request);
-        self.pending_manual_pin = pending_pin;
-        queued
+    /// Dispatches one retained recovery entry to the worker using its original attempt key and
+    /// carried recovery state (including the automatic-retry budget).
+    fn dispatch_recovery_entry(&mut self, key: &RecoveryKey) -> bool {
+        if self.connecting.is_some() {
+            return false;
+        }
+        let Some(entry) = self.connection_recoveries.get(key) else {
+            return false;
+        };
+        if entry.in_flight {
+            return false;
+        }
+        let queued = QueuedConnect {
+            key: key.clone(),
+            request: entry.request.clone(),
+            pin_target: None,
+            carried_recovery: Some(entry.recovery.clone()),
+        };
+        if !self.queue_connect(queued) {
+            if let Some(entry) = self.connection_recoveries.get_mut(key) {
+                entry
+                    .recovery
+                    .fail(FailureClass::Other, "连接线程不可用".into(), Instant::now());
+            }
+            return false;
+        }
+        if let Some(entry) = self.connection_recoveries.get_mut(key) {
+            entry.in_flight = true;
+        }
+        true
+    }
+
+    /// Dispatches at most one retained recovery entry whose backoff elapsed, independent of
+    /// other recovery entries or connected sessions.
+    fn retry_due_recovery_entry(&mut self, now: Instant) {
+        if self.connecting.is_some() {
+            return;
+        }
+        let due = self.connection_recoveries.iter().find_map(|(key, entry)| {
+            if entry.in_flight {
+                return None;
+            }
+            let mut probe = entry.recovery.clone();
+            (probe.tick(now) == RecoveryAction::Retry).then(|| (key.clone(), probe))
+        });
+        let Some((key, ticked)) = due else {
+            return;
+        };
+        let label = self
+            .connection_recoveries
+            .get(&key)
+            .map(|entry| entry.request.label.clone())
+            .unwrap_or_default();
+        if let Some(entry) = self.connection_recoveries.get_mut(&key) {
+            entry.recovery = ticked;
+        }
+        if self.dispatch_recovery_entry(&key) {
+            self.notify(format!("网络恢复后正在重连 {label}"), false);
+        }
     }
 
     /// Releases held inputs and modifiers on every session and uncaptures them.
@@ -1305,7 +1596,12 @@ impl DesktopApp {
         let new_active = self.input_targets.remove_session(removed_id);
         if self.sessions.is_empty() {
             self.active_session_idx = 0;
-            if self.page == Page::Remote {
+            // Keep the remote page reachable while retained recovery entries exist so the
+            // operator can still retry or dismiss them after the last session closes.
+            if self.page == Page::Remote
+                && self.connection_recoveries.is_empty()
+                && self.connecting.is_none()
+            {
                 self.page = Page::Devices;
             }
             // Never leave the operator inside a chrome-less fullscreen with no session.
@@ -1325,7 +1621,10 @@ impl DesktopApp {
         }
         self.input_targets.clear_sessions();
         self.active_session_idx = 0;
-        if self.page == Page::Remote {
+        if self.page == Page::Remote
+            && self.connection_recoveries.is_empty()
+            && self.connecting.is_none()
+        {
             self.page = Page::Devices;
         }
         self.set_fullscreen(false);
@@ -1367,13 +1666,14 @@ impl DesktopApp {
     }
 
     fn dispatch_input_batch(&mut self, active_idx: usize, broadcast: bool, batch: &[InputEvent]) {
+        let states = self.session_states();
         let paused: Vec<bool> = self
             .sessions
             .iter()
             .map(|viewer| viewer.display_switch.is_input_paused())
             .collect();
-        dispatch_input_to_sinks(
-            self.sessions.len(),
+        dispatch_input_to_connected_sinks(
+            &states,
             active_idx,
             broadcast,
             batch,
@@ -1386,6 +1686,14 @@ impl DesktopApp {
                 }
             },
         );
+    }
+
+    /// Returns the current connection state of every session in tab order.
+    fn session_states(&self) -> Vec<SessionConnectionState> {
+        self.sessions
+            .iter()
+            .map(|viewer| viewer.remote.session.stats().state)
+            .collect()
     }
 
     /// Keeps `active_session_idx` aligned with the stable active session identifier.
@@ -1461,11 +1769,15 @@ impl DesktopApp {
             InputRoute::Paused => {}
             InputRoute::Broadcast => {
                 for v in &self.sessions {
-                    let _ = v.remote.session.send_control(msg.clone());
+                    if v.remote.session.stats().state == SessionConnectionState::Connected {
+                        let _ = v.remote.session.send_control(msg.clone());
+                    }
                 }
             }
             InputRoute::Single(id) => {
-                if let Some(v) = self.sessions.iter().find(|v| v.session_id == id) {
+                if let Some(v) = self.sessions.iter().find(|v| v.session_id == id)
+                    && v.remote.session.stats().state == SessionConnectionState::Connected
+                {
                     let _ = v.remote.session.send_control(msg);
                 }
             }
@@ -1482,47 +1794,61 @@ impl DesktopApp {
         }
     }
 
-    /// Builds per-target clipboard adapters for every connected session in tab order.
+    /// Builds per-target clipboard adapters for connected sessions in tab order, retaining each
+    /// target's session index for paste-key routing.
     fn clipboard_targets(&self) -> Vec<SessionClipboardTarget<'_>> {
-        self.sessions
-            .iter()
-            .map(|viewer| SessionClipboardTarget {
-                policy: viewer.clipboard_policy,
-                session: &viewer.remote.session,
+        let states = self.session_states();
+        connected_session_indices(&states)
+            .into_iter()
+            .filter_map(|idx| {
+                let viewer = self.sessions.get(idx)?;
+                Some(SessionClipboardTarget {
+                    session_idx: idx,
+                    policy: viewer.clipboard_policy,
+                    session: &viewer.remote.session,
+                })
             })
             .collect()
     }
 
-    /// Resolves which sessions receive a manual local clipboard push or paste.
+    /// Resolves which connected sessions receive a manual local clipboard push or paste.
     ///
     /// Broadcast mode targets every connected session; otherwise only the focused session
     /// (focused satellite window or the active tab), and nothing while focus is unknown.
     fn clipboard_scope(&self) -> ClipboardDispatchScope {
+        let states = self.session_states();
         match self.target_route() {
             InputRoute::Paused => ClipboardDispatchScope::None,
             InputRoute::Broadcast => ClipboardDispatchScope::All,
             InputRoute::Single(id) => self
                 .sessions
                 .iter()
-                .position(|v| v.session_id == id)
+                .enumerate()
+                .filter(|(idx, _)| {
+                    states.get(*idx).copied() == Some(SessionConnectionState::Connected)
+                })
+                .position(|(_, viewer)| viewer.session_id == id)
                 .map_or(ClipboardDispatchScope::None, ClipboardDispatchScope::Active),
         }
     }
 
-    /// Returns whether at least one session inside `scope` may receive a manual local-clipboard
-    /// push (its policy is not `Off`).
+    /// Returns whether at least one connected session inside `scope` may receive a manual
+    /// local-clipboard push (its policy is not `Off`).
     ///
     /// The toolbar button uses this so a broadcast push is not hidden behind an `Off` active tab
     /// while other sessions are still allowed; per-target policy is enforced again on dispatch.
     fn clipboard_push_has_allowed_target(&self, scope: ClipboardDispatchScope) -> bool {
+        let states = self.session_states();
+        let connected = connected_session_indices(&states);
         match scope {
-            ClipboardDispatchScope::All => self
-                .sessions
-                .iter()
-                .any(|v| v.clipboard_policy != ClipboardPolicy::Disabled),
-            ClipboardDispatchScope::Active(idx) => self
-                .sessions
+            ClipboardDispatchScope::All => connected.iter().any(|idx| {
+                self.sessions
+                    .get(*idx)
+                    .is_some_and(|v| v.clipboard_policy != ClipboardPolicy::Disabled)
+            }),
+            ClipboardDispatchScope::Active(idx) => connected
                 .get(idx)
+                .and_then(|session_idx| self.sessions.get(*session_idx))
                 .is_some_and(|v| v.clipboard_policy != ClipboardPolicy::Disabled),
             ClipboardDispatchScope::None => false,
         }
@@ -1536,7 +1862,11 @@ impl DesktopApp {
     /// `read_os_clipboard_text` and finally `last_local_clipboard`. The notice reports only the
     /// number of sessions that actually queued the payload and is an error when none did.
     fn push_local_clipboard_to_targets(&mut self) {
-        if self.sessions.is_empty() {
+        if !self
+            .session_states()
+            .contains(&SessionConnectionState::Connected)
+        {
+            self.notify("当前没有已连接的远程会话", true);
             return;
         }
         let scope = self.clipboard_scope();
@@ -1691,6 +2021,56 @@ impl DesktopApp {
         }
     }
 
+    /// Converts a completed worker connection into exactly one result event.
+    fn worker_event_from_connect_result(
+        result: Result<ViewerSession, String>,
+        label: String,
+        route: String,
+        request: ConnectRequest,
+        key: RecoveryKey,
+        pin_target: Option<ManualPinTarget>,
+    ) -> WorkerEvent {
+        match result {
+            Ok(remote) => WorkerEvent::Connected {
+                remote,
+                label,
+                route,
+                key,
+                pin_target,
+            },
+            Err(error) => WorkerEvent::Failed {
+                error,
+                request,
+                key,
+            },
+        }
+    }
+
+    /// Clears UI state owned by one failed connection attempt.
+    fn clear_failed_attempt_state(
+        connecting: &mut Option<ConnectingAttempt>,
+        pending_pins: &mut PendingPinAttempts,
+        key: &RecoveryKey,
+    ) {
+        *connecting = None;
+        pending_pins.clear(key.attempt_id);
+    }
+
+    /// Returns whether a successful attempt replaces an old terminal session for the same target.
+    fn should_close_replaced_session(
+        session_target: &PeerTarget,
+        connected_target: &PeerTarget,
+        recovery_phase: ConnectionPhase,
+        session_state: SessionConnectionState,
+    ) -> bool {
+        session_target == connected_target
+            && (recovery_phase == ConnectionPhase::Disconnected
+                || matches!(
+                    session_state,
+                    SessionConnectionState::Disconnected | SessionConnectionState::Failed
+                ))
+    }
+
     /// Drains worker results, refreshes peers and keeps every active remote session & track current.
     ///
     /// Runs once per UI frame from `eframe::App::ui`. It also syncs the low-level chord grabber,
@@ -1699,17 +2079,42 @@ impl DesktopApp {
     /// retains failed sessions for diagnostics and bounded/manual recovery.
     fn poll(&mut self) {
         while let Ok(event) = self.evt_rx.try_recv() {
-            self.connecting = None;
             match event {
                 WorkerEvent::Connected {
                     remote,
                     label,
                     route,
+                    key,
+                    pin_target,
                 } => {
-                    self.connection_recovery = None;
+                    self.connecting = None;
+                    // A successful attempt supersedes every retained recovery entry for the same
+                    // target, while other targets keep their independent recovery states.
+                    self.connection_recoveries
+                        .retain(|entry_key, _| entry_key.target != key.target);
+                    // A fresh success also supersedes terminal viewers for the same target. Close
+                    // them before inserting the new viewer so their old retry cannot create a
+                    // duplicate; healthy same-target multi-sessions and other targets stay intact.
+                    let replaced_sessions: Vec<usize> = self
+                        .sessions
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(idx, viewer)| {
+                            Self::should_close_replaced_session(
+                                &viewer.recovery_key.target,
+                                &key.target,
+                                viewer.remote.recovery.phase(),
+                                viewer.remote.session.stats().state,
+                            )
+                            .then_some(idx)
+                        })
+                        .collect();
+                    for idx in replaced_sessions.into_iter().rev() {
+                        self.disconnect_session(idx);
+                    }
                     // TOFU: persist the first negotiated host key for this manual peer before
                     // the session is moved into the viewer list (failure only shows a notice).
-                    self.pin_manual_peer_if_first_connect(&remote);
+                    self.pin_manual_peer_if_first_connect(&key, pin_target.as_ref(), &remote);
                     let topology = remote.session.topology();
                     let initial_single_id = topology
                         .as_ref()
@@ -1739,6 +2144,7 @@ impl DesktopApp {
                     let satellites = SatelliteWindowManager::new(sat_tx);
                     self.sessions.push(Viewer {
                         session_id,
+                        recovery_key: key,
                         remote,
                         cursor_texture: None,
                         label,
@@ -1777,24 +2183,38 @@ impl DesktopApp {
                         .unwrap_or_else(|| self.sessions.len().saturating_sub(1));
                     self.page = Page::Remote;
                 }
-                WorkerEvent::Failed { error, request } => {
+                WorkerEvent::Failed {
+                    error,
+                    request,
+                    key,
+                } => {
+                    // A failed attempt invalidates only its own first-use pin binding; another
+                    // target's pending attempt token is untouched.
+                    Self::clear_failed_attempt_state(
+                        &mut self.connecting,
+                        &mut self.pending_pin_attempts,
+                        &key,
+                    );
                     let now = Instant::now();
                     let route = request.route.describe();
                     let mut recovery = self
-                        .connection_recovery
-                        .take()
-                        .and_then(|(previous, state)| {
-                            (previous.label == request.label
-                                && previous.route.describe() == route)
-                                .then_some(state)
-                        })
+                        .connection_recoveries
+                        .remove(&key)
+                        .map(|entry| entry.recovery)
                         .unwrap_or_else(|| RecoveryState::new(route, now));
                     let failure = classify_failure(&error);
                     if failure == FailureClass::Authentication {
                         recovery.authenticating(now);
                     }
                     recovery.fail(failure, error.clone(), now);
-                    self.connection_recovery = Some((request, recovery));
+                    self.connection_recoveries.insert(
+                        key.clone(),
+                        ConnectionRecovery {
+                            request,
+                            recovery,
+                            in_flight: false,
+                        },
+                    );
                     if self.sessions.is_empty() {
                         self.page = Page::Remote;
                     }
@@ -1803,18 +2223,9 @@ impl DesktopApp {
             }
         }
 
-        // A retry stays pending across worker failures so its two-attempt budget is not reset.
-        if self.connecting.is_none() {
-            let retry = self.connection_recovery.as_mut().and_then(|(request, recovery)| {
-                (recovery.tick(Instant::now()) == RecoveryAction::Retry).then(|| request.clone())
-            });
-            if let Some(request) = retry {
-                let label = request.label.clone();
-                if self.start_recovery_connect(request) {
-                    self.notify(format!("网络恢复后正在重连 {label}"), false);
-                }
-            }
-        }
+        // Every retained recovery entry ticks independently, so one target's pending retry or
+        // failure never blocks another session or connection attempt.
+        self.retry_due_recovery_entry(Instant::now());
 
         // Throttle discovery/host status polling to twice per second; also pick up the Windows
         // service transitioning between running and stopped without a restart.
@@ -1856,7 +2267,7 @@ impl DesktopApp {
 
         let ppp = self.ctx.pixels_per_point().max(1.0);
         let mut retry_sessions: Vec<usize> = Vec::new();
-        let auto_retry_available = self.connecting.is_none() && self.connection_recovery.is_none();
+        let auto_retry_available = self.connecting.is_none();
         let mut accepted_remote_clipboards: Vec<ClipboardPayload> = Vec::new();
 
         // Process one ordered snapshot before routing grabbed chords. A key-down must reach
@@ -1949,6 +2360,7 @@ impl DesktopApp {
                     }
                     OperatorHotkeyAction::PullRemoteClipboard => {
                         if let Some(v) = self.sessions.get_mut(self.active_session_idx)
+                            && v.remote.session.stats().state == SessionConnectionState::Connected
                             && v.clipboard_policy != ClipboardPolicy::Disabled
                         {
                             v.allow_next_clipboard_pull = true;
@@ -2038,28 +2450,31 @@ impl DesktopApp {
         let switch_now = Instant::now();
 
         for (idx, viewer) in self.sessions.iter_mut().enumerate() {
+            // One snapshot supplies both the terminal state and its failure detail. The event
+            // queue is only a compatibility fallback for a session that failed without a stats
+            // detail, and then only `Failed` state events are considered.
+            let snapshot = viewer.remote.session.stats();
             if matches!(
-                viewer.remote.session.stats().state,
+                snapshot.state,
                 SessionConnectionState::Disconnected | SessionConnectionState::Failed
             ) {
                 if viewer.remote.recovery.phase() != ConnectionPhase::Disconnected {
-                    let detail = viewer
-                        .remote
-                        .events
-                        .lock()
-                        .iter()
-                        .rev()
-                        .find_map(|event| match event {
-                            UiEvent::ConnectionStateChanged { detail, .. } => Some(detail.clone()),
-                            _ => None,
-                        })
-                        .unwrap_or_else(|| "连接已断开".into());
+                    let detail = {
+                        let events = viewer.remote.events.lock();
+                        disconnect_detail_from_snapshot(
+                            snapshot.last_failure_detail.as_deref(),
+                            events.as_slice(),
+                        )
+                    };
                     viewer.remote.recovery.fail(
                         classify_failure(&detail),
                         detail.clone(),
                         Instant::now(),
                     );
                     viewer.remote.clear_pending_media();
+                    // Drop stale hit-test rectangles so raw input cannot capture clicks or keys
+                    // over a failed session while recovery controls are on screen.
+                    viewer.track_rects.clear();
                     release_viewer_input(viewer, true);
                     mapping_notices.push((
                         format!("{}：{}", viewer.label, humanize_disconnect_reason(&detail)),
@@ -2463,7 +2878,12 @@ impl DesktopApp {
                 }
             }
 
-            if viewer.remote.recovery.phase() == ConnectionPhase::AwaitingFirstFrame {
+            if matches!(
+                viewer.remote.recovery.phase(),
+                ConnectionPhase::AwaitingFirstFrame | ConnectionPhase::Displaying
+            ) {
+                // In `Displaying`, ticking resets the automatic-retry budget only after the
+                // first valid frame has stayed stable for the required interval.
                 let _ = viewer.remote.recovery.tick(Instant::now());
             }
         }
@@ -2484,14 +2904,24 @@ impl DesktopApp {
             }
         }
 
-        // Only the claimed attempt is removed and rebuilt; other failed sessions keep their deadline.
+        // Only the claimed attempt is removed and rebuilt; other failed sessions keep their
+        // deadline and retained recovery entries remain untouched.
         if let Some(idx) = retry_sessions.first().copied() {
             let request = self.sessions[idx].remote.retry_request();
             let recovery = self.sessions[idx].remote.recovery.clone();
+            let key = self.sessions[idx].recovery_key.clone();
             let label = request.label.clone();
-            self.connection_recovery = Some((request.clone(), recovery));
+            self.pending_pin_attempts.clear(key.attempt_id);
+            self.connection_recoveries.insert(
+                key.clone(),
+                ConnectionRecovery {
+                    request,
+                    recovery,
+                    in_flight: false,
+                },
+            );
             self.disconnect_session(idx);
-            if self.start_recovery_connect(request) {
+            if self.dispatch_recovery_entry(&key) {
                 self.notify(format!("正在按退避策略重连 {label}"), false);
             }
         }
@@ -2530,12 +2960,13 @@ impl DesktopApp {
             ui.add_space(8.0);
             ui.selectable_value(&mut self.page, Page::Devices, "设备");
             ui.selectable_value(&mut self.page, Page::Settings, "设置");
-            if !self.sessions.is_empty() {
-                ui.selectable_value(
-                    &mut self.page,
-                    Page::Remote,
-                    format!("远程桌面 ({})", self.sessions.len()),
-                );
+            if !self.sessions.is_empty() || !self.connection_recoveries.is_empty() {
+                let remote_label = if self.sessions.is_empty() {
+                    format!("连接恢复 ({})", self.connection_recoveries.len())
+                } else {
+                    format!("远程桌面 ({})", self.sessions.len())
+                };
+                ui.selectable_value(&mut self.page, Page::Remote, remote_label);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let incoming = if !self.cfg.is_hosting_enabled() {
@@ -2577,15 +3008,24 @@ impl DesktopApp {
             };
             ui.colored_label(color, &notice.text);
         }
-        if let Some(label) = &self.connecting {
+        if let Some(attempt) = &self.connecting {
             ui.colored_label(
                 egui::Color32::from_rgb(240, 200, 120),
-                format!("正在连接 {label} …"),
+                format!("正在连接 {} …", attempt.label),
             );
         }
-        if !self.sessions.is_empty() && self.page != Page::Remote {
+        if (!self.sessions.is_empty() || !self.connection_recoveries.is_empty())
+            && self.page != Page::Remote
+        {
+            let summary = match (self.sessions.len(), self.connection_recoveries.len()) {
+                (0, recoveries) => format!("当前有 {recoveries} 个待恢复连接"),
+                (sessions, 0) => format!("当前已连接 {sessions} 台远程主机"),
+                (sessions, recoveries) => {
+                    format!("当前已连接 {sessions} 台远程主机 · {recoveries} 个待恢复连接")
+                }
+            };
             ui.horizontal(|ui| {
-                ui.label(format!("当前已连接 {} 台远程主机", self.sessions.len()));
+                ui.label(summary);
                 if ui.button("返回远程桌面驾驶舱").clicked() {
                     self.page = Page::Remote;
                 }
@@ -3282,20 +3722,42 @@ impl DesktopApp {
         }
     }
 
-    /// Draws the remote-control page for the active session.
+    /// Renders every retained recovery entry and every disconnected live session, independent
+    /// of the active tab or the total session count.
     ///
-    /// Rows 1–3 hold session tabs and broadcast toggle, telemetry and layout/scale controls, and
-    /// host actions (privacy mode, resolution matching, satellite windows, audio, clipboard and
-    /// system chords). The remainder is the Multi-Screen Wall canvas: it computes tile
-    /// placements, updates `track_rects` for pointer hit-testing and paints each decoded track
-    /// texture, the remote cursor and the per-screen status badge.
-    fn remote_page(&mut self, ui: &mut egui::Ui) {
-        if self.sessions.is_empty() {
-            let mut retry = false;
-            let mut cancel_auto = false;
-            let mut dismiss = false;
-            if let Some((_, recovery)) = &self.connection_recovery {
-                ui.heading("连接需要恢复");
+    /// Returns the first operator action clicked in this frame so the caller can apply it after
+    /// the immutable UI pass. Retry actions are disabled while another connection attempt is in
+    /// flight, while cancellation remains available for each scheduled automatic retry.
+    fn recovery_panel(&self, ui: &mut egui::Ui) -> Option<RecoveryPanelAction> {
+        let phases: Vec<ConnectionPhase> = self
+            .sessions
+            .iter()
+            .map(|viewer| viewer.remote.recovery.phase())
+            .collect();
+        let disconnected = disconnected_session_indices(&phases);
+        if !recovery_controls_visible(self.connection_recoveries.len(), disconnected.len()) {
+            return None;
+        }
+        let mut action = None;
+        let connecting_busy = self.connecting.is_some();
+        ui.group(|ui| {
+            ui.heading("连接恢复");
+            for (key, entry) in &self.connection_recoveries {
+                ui.separator();
+                let recovery = &entry.recovery;
+                let label = if entry.request.label.trim().is_empty() {
+                    key.target.device_id.clone()
+                } else {
+                    entry.request.label.clone()
+                };
+                ui.horizontal(|ui| {
+                    ui.strong(&label);
+                    ui.label(format!("· 目标 {}", key.target.device_id));
+                    ui.label(format!("· 端点 {}", key.target.endpoint));
+                    if entry.in_flight {
+                        ui.colored_label(egui::Color32::from_rgb(240, 200, 120), "正在重连…");
+                    }
+                });
                 ui.label(format!(
                     "阶段：{:?}（断开前 {:?}） · 上次路由：{}",
                     recovery.phase(),
@@ -3303,10 +3765,7 @@ impl DesktopApp {
                     recovery.route()
                 ));
                 if let Some(reason) = recovery.reason() {
-                    ui.colored_label(
-                        egui::Color32::LIGHT_RED,
-                        humanize_disconnect_reason(reason),
-                    );
+                    ui.colored_label(egui::Color32::LIGHT_RED, humanize_disconnect_reason(reason));
                 }
                 ui.label(failure_advice(recovery.failure()));
                 if let Some(deadline) = recovery.retry_at() {
@@ -3316,64 +3775,40 @@ impl DesktopApp {
                         deadline.saturating_duration_since(Instant::now()).as_secs()
                     ));
                 }
-                if recovery.phase() == ConnectionPhase::Disconnected {
+                if recovery.phase() == ConnectionPhase::Disconnected && !entry.in_flight {
                     ui.horizontal(|ui| {
-                        if ui.button("手动重连").clicked() {
-                            retry = true;
+                        if ui
+                            .add_enabled(!connecting_busy, egui::Button::new("手动重连"))
+                            .clicked()
+                        {
+                            action = Some(RecoveryPanelAction::RetryEntry(key.clone()));
                         }
-                        if recovery.retry_at().is_some() && ui.button("取消自动重试").clicked() {
-                            cancel_auto = true;
+                        if can_cancel_auto_retry(recovery.retry_at())
+                            && ui.button("取消自动重试").clicked()
+                        {
+                            action = Some(RecoveryPanelAction::CancelEntry(key.clone()));
                         }
                         if ui.button("关闭恢复提示").clicked() {
-                            dismiss = true;
+                            action = Some(RecoveryPanelAction::DismissEntry(key.clone()));
                         }
                     });
                 }
-            } else {
-                ui.label("当前没有远程连接");
             }
-            if retry {
-                if let Some((request, mut recovery)) = self.connection_recovery.take() {
-                    recovery.manual_retry(Instant::now());
-                    let queued = request.clone();
-                    self.connection_recovery = Some((request, recovery));
-                    self.start_recovery_connect(queued);
-                }
-            }
-            if cancel_auto {
-                if let Some((_, recovery)) = &mut self.connection_recovery {
-                    recovery.cancel();
-                }
-            }
-            if dismiss {
-                self.connection_recovery = None;
-                self.pending_manual_pin = None;
-                self.page = Page::Devices;
-            }
-            return;
-        }
-        self.sync_active_session_idx();
-
-        if self.sessions[self.active_session_idx].remote.recovery.phase()
-            == ConnectionPhase::Disconnected
-        {
-            let mut retry = false;
-            let mut cancel_auto = false;
-            let mut close = false;
-            {
-                let viewer = &self.sessions[self.active_session_idx];
+            for idx in disconnected {
+                let viewer = &self.sessions[idx];
                 let recovery = &viewer.remote.recovery;
-                ui.heading(format!("{} 已断开", viewer.label));
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.strong(&viewer.label);
+                    ui.label("· 会话已断开（只读恢复信息）");
+                });
                 ui.label(format!(
                     "断开前阶段：{:?} · 上次路由：{}",
                     recovery.last_live_phase(),
                     recovery.route()
                 ));
                 if let Some(reason) = recovery.reason() {
-                    ui.colored_label(
-                        egui::Color32::LIGHT_RED,
-                        humanize_disconnect_reason(reason),
-                    );
+                    ui.colored_label(egui::Color32::LIGHT_RED, humanize_disconnect_reason(reason));
                 }
                 ui.label(failure_advice(recovery.failure()));
                 if let Some(deadline) = recovery.retry_at() {
@@ -3384,46 +3819,141 @@ impl DesktopApp {
                     ));
                 }
                 ui.horizontal(|ui| {
-                    if ui.button("手动重连").clicked() {
-                        retry = true;
+                    if ui
+                        .add_enabled(!connecting_busy, egui::Button::new("手动重连"))
+                        .clicked()
+                    {
+                        action = Some(RecoveryPanelAction::RetrySession(idx));
                     }
-                    if recovery.retry_at().is_some() && ui.button("取消自动重试").clicked() {
-                        cancel_auto = true;
+                    if can_cancel_auto_retry(recovery.retry_at())
+                        && ui.button("取消自动重试").clicked()
+                    {
+                        action = Some(RecoveryPanelAction::CancelSession(idx));
                     }
                     if ui.button("断开并关闭").clicked() {
-                        close = true;
+                        action = Some(RecoveryPanelAction::CloseSession(idx));
                     }
                 });
             }
-            if cancel_auto {
-                self.sessions[self.active_session_idx]
-                    .remote
-                    .recovery
-                    .cancel();
+        });
+        action
+    }
+
+    /// Applies one recovery-panel action after the immutable UI pass.
+    fn apply_recovery_action(&mut self, action: RecoveryPanelAction) {
+        match action {
+            RecoveryPanelAction::RetryEntry(key) => {
+                if self.connecting.is_some() {
+                    return;
+                }
+                let ready = match self.connection_recoveries.get_mut(&key) {
+                    Some(entry)
+                        if !entry.in_flight
+                            && entry.recovery.phase() == ConnectionPhase::Disconnected =>
+                    {
+                        entry.recovery.manual_retry(Instant::now());
+                        true
+                    }
+                    _ => false,
+                };
+                if ready {
+                    self.dispatch_recovery_entry(&key);
+                }
             }
-            if close {
-                self.disconnect_session(self.active_session_idx);
-                return;
+            RecoveryPanelAction::CancelEntry(key) => {
+                if let Some(entry) = self.connection_recoveries.get_mut(&key) {
+                    entry.recovery.cancel();
+                }
             }
-            if retry {
-                let idx = self.active_session_idx;
-                let request = self.sessions[idx].remote.retry_request();
-                let mut recovery = self.sessions[idx].remote.recovery.clone();
+            RecoveryPanelAction::DismissEntry(key) => {
+                self.pending_pin_attempts.clear(key.attempt_id);
+                self.connection_recoveries.remove(&key);
+                if self.page == Page::Remote
+                    && self.sessions.is_empty()
+                    && self.connection_recoveries.is_empty()
+                    && self.connecting.is_none()
+                {
+                    self.page = Page::Devices;
+                }
+            }
+            RecoveryPanelAction::RetrySession(idx) => {
+                if self.connecting.is_some() {
+                    return;
+                }
+                let Some(viewer) = self.sessions.get(idx) else {
+                    return;
+                };
+                if viewer.remote.recovery.phase() != ConnectionPhase::Disconnected {
+                    return;
+                }
+                let key = viewer.recovery_key.clone();
+                let request = viewer.remote.retry_request();
+                let mut recovery = viewer.remote.recovery.clone();
                 recovery.manual_retry(Instant::now());
-                self.connection_recovery = Some((request.clone(), recovery));
+                let label = request.label.clone();
+                self.pending_pin_attempts.clear(key.attempt_id);
+                self.connection_recoveries.insert(
+                    key.clone(),
+                    ConnectionRecovery {
+                        request,
+                        recovery,
+                        in_flight: false,
+                    },
+                );
                 self.disconnect_session(idx);
-                self.start_recovery_connect(request);
+                if self.dispatch_recovery_entry(&key) {
+                    self.notify(format!("正在重连 {label}"), false);
+                }
+            }
+            RecoveryPanelAction::CancelSession(idx) => {
+                if let Some(viewer) = self.sessions.get_mut(idx) {
+                    viewer.remote.recovery.cancel();
+                }
+            }
+            RecoveryPanelAction::CloseSession(idx) => {
+                self.disconnect_session(idx);
+            }
+        }
+    }
+
+    /// Draws the remote-control page for the active session.
+    ///
+    /// A recovery panel is rendered first for every retained recovery entry and disconnected
+    /// session, so recovery controls stay reachable regardless of the active tab or session
+    /// count. Rows 1–3 hold session tabs and broadcast toggle, telemetry and layout/scale
+    /// controls, and host actions (privacy mode, resolution matching, satellite windows, audio,
+    /// clipboard and system chords). The remainder is the Multi-Screen Wall canvas: it computes
+    /// tile placements, updates `track_rects` for pointer hit-testing and paints each decoded
+    /// track texture, the remote cursor and the per-screen status badge.
+    fn remote_page(&mut self, ui: &mut egui::Ui) {
+        if let Some(action) = self.recovery_panel(ui) {
+            self.apply_recovery_action(action);
+            return;
+        }
+        if self.sessions.is_empty() {
+            if self.connection_recoveries.is_empty() && self.connecting.is_none() {
+                ui.label("当前没有远程连接");
             }
             return;
         }
-        // Gate the manual push button by the whole current scope, not only the active tab, so a
-        // broadcast push stays available while other sessions are not `Off`.
-        let push_clip_enabled = self.clipboard_push_has_allowed_target(self.clipboard_scope());
+        self.sync_active_session_idx();
 
         // Fullscreen immersive mode: skip all three fixed control rows (and the global top bar,
-        // hidden by `ui`) so the Multi-Screen Wall canvas owns 100% of the window pixels.
+        // hidden by `ui`) so the Multi-Screen Wall canvas owns 100% of the window pixels. A
+        // disconnected active session shows its recovery message instead of a stale canvas.
         if self.immersive_active() {
-            self.remote_canvas(ui);
+            if self.sessions[self.active_session_idx]
+                .remote
+                .recovery
+                .phase()
+                == ConnectionPhase::Disconnected
+            {
+                ui.label(
+                    "当前会话已断开，可在上方「连接恢复」面板中手动重连或关闭（Ctrl+Alt+Shift+F 退出全屏）。",
+                );
+            } else {
+                self.remote_canvas(ui);
+            }
             return;
         }
 
@@ -3504,6 +4034,22 @@ impl DesktopApp {
                 return;
             }
         }
+        if self.sessions.is_empty() {
+            return;
+        }
+        self.sync_active_session_idx();
+        if self.sessions[self.active_session_idx]
+            .remote
+            .recovery
+            .phase()
+            == ConnectionPhase::Disconnected
+        {
+            ui.label("当前选中的会话已断开；可在上方「连接恢复」面板中手动重连或关闭。");
+            return;
+        }
+        // Gate the manual push button by the whole current scope, not only the active tab, so a
+        // broadcast push stays available while other sessions are not `Off`.
+        let push_clip_enabled = self.clipboard_push_has_allowed_target(self.clipboard_scope());
 
         // Row 2: Active Session Telemetry, Route E2EE Badge, Layout Selector (All Screens Wall vs 1..N)
         let mut disconnect_active = false;
@@ -4487,20 +5033,10 @@ impl eframe::App for DesktopApp {
             active.pointer = pointer;
         }
 
-        // Send exact per-screen pointer events to the active session, suppressing new input
-        // while that session's display switch is pending but keeping release events deliverable.
+        // Send exact per-screen pointer events to the active session only while that session
+        // is `Connected`; failed or disconnected sessions never receive pointer or release events.
         if !pointer_events.is_empty() {
-            let active = &mut self.sessions[self.active_session_idx];
-            let batch = input_batch_for_display_switch(
-                &pointer_events,
-                active.display_switch.is_input_paused(),
-            );
-            if !batch.is_empty() {
-                active.held_inputs.observe_batch(&batch);
-                if let Err(err) = active.remote.session.send_input_batch(batch.into_owned()) {
-                    warn!("pointer input not sent: {err}");
-                }
-            }
+            self.dispatch_input_batch(self.active_session_idx, false, &pointer_events);
         }
 
         // Handle OS paste (`Ctrl+V` / `Cmd+V`): push clipboard text through each target's
@@ -4508,14 +5044,20 @@ impl eframe::App for DesktopApp {
         for text in pasted_texts {
             self.last_local_clipboard = text.clone();
             let scope = self.clipboard_scope();
-            let result = {
+            // `clipboard_targets` is already filtered to connected sessions, so paste key
+            // indices refer to that filtered list; map them back to real session indices before
+            // dispatching through the connected-only input gate.
+            let paste_session_indices: Vec<usize> = {
                 let targets = self.clipboard_targets();
-                dispatch_local_clipboard(
+                let connected_sessions: Vec<usize> =
+                    targets.iter().map(|target| target.session_idx).collect();
+                let result = dispatch_local_clipboard(
                     &targets,
                     scope,
                     ClipboardOrigin::Paste,
                     &ClipboardPayload::PlainText(text),
-                )
+                );
+                paste_key_session_indices(&connected_sessions, paste_key_targets(&result))
             };
             let Some(v_key) = input::win32_key(egui::Key::V) else {
                 continue;
@@ -4534,10 +5076,8 @@ impl eframe::App for DesktopApp {
                     is_extended: v_key.extended,
                 },
             ];
-            for &idx in paste_key_targets(&result) {
-                if idx < self.sessions.len() {
-                    self.dispatch_input_batch(idx, false, &v_events);
-                }
+            for idx in paste_session_indices {
+                self.dispatch_input_batch(idx, false, &v_events);
             }
         }
 
@@ -4597,6 +5137,7 @@ fn input_batch_for_display_switch(
 /// `broadcast` is true `send_fn` is called for every session in ascending index order, otherwise
 /// only for `active_idx` when it is in range. A paused target receives only release events and
 /// empty filtered batches are dropped. Does nothing for an empty batch or zero sessions.
+#[cfg(test)]
 pub fn dispatch_input_to_sinks(
     session_count: usize,
     active_idx: usize,
@@ -4619,6 +5160,79 @@ pub fn dispatch_input_to_sinks(
             deliver(idx, batch);
         }
     } else if active_idx < session_count {
+        deliver(active_idx, batch);
+    }
+}
+
+/// Returns session indices whose state is `Connected`; only these sessions may receive
+/// outbound input or clipboard traffic from the UI.
+fn connected_session_indices(states: &[SessionConnectionState]) -> Vec<usize> {
+    states
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, state)| (*state == SessionConnectionState::Connected).then_some(idx))
+        .collect()
+}
+
+/// Maps paste-key target indices (which index the connected-only clipboard target list) back
+/// to real session indices. Out-of-range or non-connected indices are dropped.
+fn paste_key_session_indices(connected_sessions: &[usize], paste_targets: &[usize]) -> Vec<usize> {
+    paste_targets
+        .iter()
+        .filter_map(|&idx| connected_sessions.get(idx).copied())
+        .collect()
+}
+
+/// Returns session indices whose recovery state is `Disconnected`; these sessions stay in the
+/// tab list with read-only recovery information and must remain controllable from the panel.
+fn disconnected_session_indices(phases: &[ConnectionPhase]) -> Vec<usize> {
+    phases
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, phase)| (*phase == ConnectionPhase::Disconnected).then_some(idx))
+        .collect()
+}
+
+/// Returns whether the recovery panel must be rendered independently of how many live sessions
+/// remain. Entries and disconnected sessions are shown even while another session is active.
+fn recovery_controls_visible(recovery_entries: usize, disconnected_sessions: usize) -> bool {
+    recovery_entries > 0 || disconnected_sessions > 0
+}
+
+/// Returns whether an automatic retry is currently scheduled and can be cancelled by the
+/// operator through the recovery panel.
+fn can_cancel_auto_retry(retry_at: Option<Instant>) -> bool {
+    retry_at.is_some()
+}
+
+/// Dispatches an input batch only to sessions currently in `Connected`, in addition to each
+/// target's display-switch pause filter. Failed or disconnected sessions never receive new
+/// input or release events from the UI layer.
+fn dispatch_input_to_connected_sinks(
+    states: &[SessionConnectionState],
+    active_idx: usize,
+    broadcast: bool,
+    batch: &[InputEvent],
+    mut is_paused: impl FnMut(usize) -> bool,
+    mut send_fn: impl FnMut(usize, &[InputEvent]),
+) {
+    if batch.is_empty() || states.is_empty() {
+        return;
+    }
+    let mut deliver = |idx: usize, batch: &[InputEvent]| {
+        if states.get(idx).copied() != Some(SessionConnectionState::Connected) {
+            return;
+        }
+        let filtered = input_batch_for_display_switch(batch, is_paused(idx));
+        if !filtered.is_empty() {
+            send_fn(idx, filtered.as_ref());
+        }
+    };
+    if broadcast {
+        for idx in 0..states.len() {
+            deliver(idx, batch);
+        }
+    } else if active_idx < states.len() {
         deliver(active_idx, batch);
     }
 }
@@ -4680,9 +5294,15 @@ fn release_viewer_input(viewer: &mut Viewer, force: bool) {
 /// Send held-key/button and modifier releases without changing capture ownership.
 fn release_viewer_holds(viewer: &mut Viewer, force: bool) {
     let had_held = !viewer.held_inputs.is_empty();
-    let mut held_batch = viewer.held_inputs.release_all();
     let mut should_release = force || viewer.captured || had_held;
+    let mut held_batch = viewer.held_inputs.release_all();
     let session = Arc::clone(&viewer.remote.session);
+    if session.stats().state != SessionConnectionState::Connected {
+        // Failed or disconnected sessions retain only read-only recovery information; clear
+        // local capture ownership without dispatching release traffic through the old session.
+        viewer.captured = false;
+        return;
+    }
     uncapture_with_release(&mut should_release, |mod_batch| {
         let mut out = if had_held {
             std::mem::take(&mut held_batch)
@@ -5275,6 +5895,32 @@ fn read_os_clipboard_text() -> Option<String> {
     {
         None
     }
+}
+
+/// Resolves a failed session's disconnect detail from the same `session.stats()` snapshot
+/// (`last_failure_detail`) that carried the terminal state.
+///
+/// The UI event log is consulted only as a compatibility fallback when the snapshot has no
+/// detail, and only `Failed` state events are accepted so a stale `Connected` or other
+/// transition message can never be shown as the disconnect reason.
+fn disconnect_detail_from_snapshot(
+    snapshot_detail: Option<&str>,
+    events: &[UiEvent],
+) -> String {
+    if let Some(detail) = snapshot_detail.map(str::trim).filter(|detail| !detail.is_empty()) {
+        return detail.to_string();
+    }
+    events
+        .iter()
+        .rev()
+        .find_map(|event| match event {
+            UiEvent::ConnectionStateChanged {
+                state: SessionConnectionState::Failed,
+                detail,
+            } if !detail.trim().is_empty() => Some(detail.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| "连接已断开".into())
 }
 
 /// Translates low-level Windows capture disconnect codes into actionable user guidance.
@@ -6389,5 +7035,527 @@ mod tests {
 
         let rgba = DecodedFrame::rgba(2, 1, vec![3, 2, 1, 255, 30, 20, 10, 255]).into_ready();
         assert_eq!(&rgba.image.as_raw()[0..8], &[3, 2, 1, 255, 30, 20, 10, 255]);
+    }
+
+    fn test_cluster_route(device_id: &str, signaling_endpoint: &str) -> Route {
+        Route::Cluster {
+            cluster: ServerClusterConfig {
+                signaling_endpoint: signaling_endpoint.to_string(),
+                stun_primary: "stun.example:21117".into(),
+                stun_secondary: "stun.example:21118".into(),
+                relay_nodes: Vec::new(),
+                cluster_access_key: None,
+            },
+            device_id: device_id.to_string(),
+        }
+    }
+
+    fn test_manual_pin(
+        device_id: &str,
+        signaling: &str,
+        signaling_endpoint: &str,
+    ) -> ManualPinTarget {
+        ManualPinTarget {
+            device_id: device_id.to_string(),
+            signaling: signaling.to_string(),
+            signaling_endpoint: signaling_endpoint.to_string(),
+        }
+    }
+
+    #[test]
+    fn first_use_pin_is_bound_to_attempt_target_and_cleared_on_failure() {
+        let endpoint = "sig.example:21116";
+        let target_a = test_manual_pin("host-a", "", endpoint);
+        let target_b = test_manual_pin("host-b", "", endpoint);
+        let route_a = test_cluster_route("host-a", endpoint);
+        let route_b = test_cluster_route("host-b", endpoint);
+        let key_a = RecoveryKey::new(&route_a, 1);
+        let key_b = RecoveryKey::new(&route_b, 2);
+
+        // A is registered then fails before B starts; only A's attempt token is cleared, so an
+        // interleaved reconnect for B can never consume or pin A's target.
+        let mut pending = PendingPinAttempts::default();
+        pending.register(key_a.attempt_id, target_a.clone());
+        pending.clear(key_a.attempt_id);
+        pending.register(key_b.attempt_id, target_b.clone());
+        assert_eq!(
+            resolve_completed_pin_target(&mut pending, &key_a, Some(&target_a), &route_a, "host-a"),
+            None,
+            "a failed attempt's token must never resolve to a pin target"
+        );
+        assert_eq!(
+            resolve_completed_pin_target(&mut pending, &key_b, Some(&target_b), &route_b, "host-b"),
+            Some(target_b.clone()),
+            "B's successful completion must still resolve to B's own target"
+        );
+
+        // A target echoed under B's token (A/B interleaving bug) is rejected and consumes B.
+        let mut mismatched_echo = PendingPinAttempts::default();
+        mismatched_echo.register(key_b.attempt_id, target_b.clone());
+        assert_eq!(
+            resolve_completed_pin_target(
+                &mut mismatched_echo,
+                &key_b,
+                Some(&target_a),
+                &route_b,
+                "host-b"
+            ),
+            None
+        );
+
+        // Matching the attempt id alone is not enough: the event key target must also identify B.
+        let mut forged_key = PendingPinAttempts::default();
+        forged_key.register(key_b.attempt_id, target_b.clone());
+        let wrong_key = RecoveryKey {
+            target: PeerTarget {
+                device_id: "host-a".into(),
+                endpoint: endpoint.into(),
+            },
+            attempt_id: key_b.attempt_id,
+        };
+        assert_eq!(
+            resolve_completed_pin_target(
+                &mut forged_key,
+                &wrong_key,
+                Some(&target_b),
+                &route_b,
+                "host-b"
+            ),
+            None
+        );
+
+        // Every identity dimension must match: route device id, signaling endpoint, and the
+        // session's reported target device id.
+        assert!(manual_pin_target_matches_route(&target_b, &route_b));
+        assert!(!manual_pin_session_matches(&target_b, &route_a, "host-b"));
+        assert!(!manual_pin_session_matches(
+            &target_b,
+            &test_cluster_route("host-b", "other.example:21116"),
+            "host-b"
+        ));
+        assert!(!manual_pin_session_matches(&target_b, &route_b, "host-a"));
+        assert!(!manual_pin_session_matches(&target_b, &route_b, ""));
+
+        // A failed B attempt clears its pending target; a stale success cannot pin afterwards.
+        let mut failed_b = PendingPinAttempts::default();
+        failed_b.register(key_b.attempt_id, target_b.clone());
+        failed_b.clear(key_b.attempt_id);
+        assert_eq!(
+            resolve_completed_pin_target(
+                &mut failed_b,
+                &key_b,
+                Some(&target_b),
+                &route_b,
+                "host-b"
+            ),
+            None
+        );
+
+        // A successful token is one-shot and cannot be reused by a later completion.
+        let mut success_b = PendingPinAttempts::default();
+        success_b.register(key_b.attempt_id, target_b.clone());
+        assert_eq!(
+            resolve_completed_pin_target(
+                &mut success_b,
+                &key_b,
+                Some(&target_b),
+                &route_b,
+                "host-b"
+            ),
+            Some(target_b.clone())
+        );
+        assert_eq!(
+            resolve_completed_pin_target(
+                &mut success_b,
+                &key_b,
+                Some(&target_b),
+                &route_b,
+                "host-b"
+            ),
+            None
+        );
+        assert_ne!(key_a.target, key_b.target);
+    }
+
+    #[test]
+    fn fast_failure_produces_worker_failed_and_clears_only_its_attempt_state() {
+        let route_a = test_cluster_route("host-a", "sig.example:21116");
+        let route_b = test_cluster_route("host-b", "sig.example:21116");
+        let key_a = RecoveryKey::new(&route_a, 1);
+        let key_b = RecoveryKey::new(&route_b, 2);
+        let request = ConnectRequest {
+            route: route_a,
+            password: String::new(),
+            label: "host-a".into(),
+            pinned_host_pubkey: None,
+        };
+        let result: Result<ViewerSession, String> =
+            Err("连接失败：宿主采集或编码失败（encoder initialization failed）".into());
+        let event = DesktopApp::worker_event_from_connect_result(
+            result,
+            "host-a".into(),
+            "cluster route".into(),
+            request,
+            key_a.clone(),
+            None,
+        );
+
+        let mut connecting = Some(ConnectingAttempt {
+            label: "host-a".into(),
+        });
+        let mut pending = PendingPinAttempts::default();
+        pending.register(
+            key_a.attempt_id,
+            test_manual_pin("host-a", "", "sig.example:21116"),
+        );
+        pending.register(
+            key_b.attempt_id,
+            test_manual_pin("host-b", "", "sig.example:21116"),
+        );
+        match event {
+            WorkerEvent::Failed {
+                error,
+                request,
+                key,
+            } => {
+                assert!(error.contains("encoder initialization failed"));
+                assert_eq!(request.label, "host-a");
+                assert_eq!(key, key_a);
+                DesktopApp::clear_failed_attempt_state(&mut connecting, &mut pending, &key);
+            }
+            WorkerEvent::Connected { .. } => panic!("fast failure must not emit Connected"),
+        }
+        assert!(connecting.is_none());
+        assert!(!pending.targets.contains_key(&key_a.attempt_id));
+        assert!(pending.targets.contains_key(&key_b.attempt_id));
+    }
+
+    #[test]
+    fn successful_attempt_replaces_only_same_target_terminal_sessions() {
+        let route_a = test_cluster_route("host-a", "sig.example:21116");
+        let route_b = test_cluster_route("host-b", "sig.example:21116");
+        let old_a = RecoveryKey::new(&route_a, 1);
+        let new_a = RecoveryKey::new(&route_a, 2);
+        let old_b = RecoveryKey::new(&route_b, 3);
+
+        for (phase, state) in [
+            (
+                ConnectionPhase::Disconnected,
+                SessionConnectionState::Connected,
+            ),
+            (
+                ConnectionPhase::Displaying,
+                SessionConnectionState::Disconnected,
+            ),
+            (
+                ConnectionPhase::AwaitingFirstFrame,
+                SessionConnectionState::Failed,
+            ),
+        ] {
+            assert!(DesktopApp::should_close_replaced_session(
+                &old_a.target,
+                &new_a.target,
+                phase,
+                state,
+            ));
+        }
+        assert!(!DesktopApp::should_close_replaced_session(
+            &old_a.target,
+            &new_a.target,
+            ConnectionPhase::Displaying,
+            SessionConnectionState::Connected,
+        ));
+        assert!(!DesktopApp::should_close_replaced_session(
+            &old_b.target,
+            &new_a.target,
+            ConnectionPhase::Disconnected,
+            SessionConnectionState::Failed,
+        ));
+    }
+
+    #[test]
+    fn recovery_state_is_independent_per_target_and_attempt_and_resets_after_stable_frame() {
+        let route_a = test_cluster_route("host-a", "sig.example:21116");
+        let route_b = test_cluster_route("host-b", "sig.example:21116");
+        let key_a1 = RecoveryKey::new(&route_a, 1);
+        let key_a2 = RecoveryKey::new(&route_a, 2);
+        let key_b1 = RecoveryKey::new(&route_b, 1);
+        assert_ne!(key_a1, key_a2);
+        assert_ne!(key_a1, key_b1);
+        assert_ne!(key_a2, key_b1);
+
+        let now = Instant::now();
+        let mut recoveries: BTreeMap<RecoveryKey, RecoveryState> = BTreeMap::new();
+        for (key, route) in [
+            (&key_a1, &route_a),
+            (&key_a2, &route_a),
+            (&key_b1, &route_b),
+        ] {
+            let mut state = RecoveryState::new(route.describe(), now);
+            state.authenticated(now);
+            state.first_frame(now);
+            recoveries.insert(key.clone(), state);
+        }
+
+        // A1 fails once; only A1 schedules a retry while A2 (same target, new attempt) and B1
+        // keep their own independent state.
+        {
+            let a1 = recoveries.get_mut(&key_a1).expect("A1 state");
+            a1.fail(FailureClass::RecoverableNetwork, "offline".into(), now);
+            assert_eq!(a1.retries(), 1);
+            assert_eq!(a1.retry_at(), Some(now + Duration::from_secs(1)));
+        }
+        assert_eq!(recoveries[&key_a2].retries(), 0);
+        assert_eq!(recoveries[&key_a2].retry_at(), None);
+        assert_eq!(recoveries[&key_b1].retries(), 0);
+        assert_eq!(recoveries[&key_b1].retry_at(), None);
+
+        // Only A1 ticks to a retry; re-authenticating without a first frame keeps its budget.
+        let retry_at = now + Duration::from_secs(1);
+        assert_eq!(
+            recoveries
+                .get_mut(&key_a1)
+                .expect("A1 state")
+                .tick(retry_at),
+            RecoveryAction::Retry
+        );
+        assert_eq!(
+            recoveries
+                .get_mut(&key_a2)
+                .expect("A2 state")
+                .tick(retry_at),
+            RecoveryAction::None
+        );
+        {
+            let a1 = recoveries.get_mut(&key_a1).expect("A1 state");
+            a1.authenticating(retry_at);
+            a1.authenticated(retry_at);
+            assert_eq!(a1.phase(), ConnectionPhase::AwaitingFirstFrame);
+            a1.fail(
+                FailureClass::RecoverableNetwork,
+                "no first frame".into(),
+                retry_at,
+            );
+            assert_eq!(a1.retries(), 2);
+            assert_eq!(a1.retry_at(), Some(retry_at + Duration::from_secs(2)));
+        }
+        let second_retry = retry_at + Duration::from_secs(2);
+        {
+            let a1 = recoveries.get_mut(&key_a1).expect("A1 state");
+            assert_eq!(a1.tick(second_retry), RecoveryAction::Retry);
+            a1.authenticating(second_retry);
+            a1.authenticated(second_retry);
+            a1.fail(
+                FailureClass::RecoverableNetwork,
+                "still no frame".into(),
+                second_retry,
+            );
+            assert_eq!(a1.retries(), 2);
+            assert_eq!(a1.retry_at(), None);
+            a1.manual_retry(second_retry);
+            assert_eq!(a1.retries(), 2);
+            a1.authenticating(second_retry);
+            a1.authenticated(second_retry);
+            a1.first_frame(second_retry);
+            assert_eq!(
+                a1.retries(),
+                2,
+                "first frame alone must not reset the budget"
+            );
+            assert_eq!(
+                a1.tick(second_retry + Duration::from_secs(9)),
+                RecoveryAction::None
+            );
+            assert_eq!(a1.retries(), 2);
+            assert_eq!(
+                a1.tick(second_retry + Duration::from_secs(10)),
+                RecoveryAction::None
+            );
+            assert_eq!(a1.retries(), 0, "stable display resets the retry budget");
+        }
+        assert_eq!(recoveries[&key_a2].retries(), 0);
+        assert_eq!(recoveries[&key_b1].retries(), 0);
+    }
+
+    #[test]
+    fn multi_session_recovery_controls_stay_reachable_and_cancellable() {
+        let phases = [
+            ConnectionPhase::Displaying,
+            ConnectionPhase::Disconnected,
+            ConnectionPhase::AwaitingFirstFrame,
+            ConnectionPhase::Disconnected,
+        ];
+        let disconnected = disconnected_session_indices(&phases);
+        assert_eq!(disconnected, vec![1, 3]);
+        // Recovery UI visibility depends on entries and disconnected sessions, never on the
+        // session list being empty.
+        assert!(recovery_controls_visible(0, disconnected.len()));
+        assert!(recovery_controls_visible(1, 0));
+        assert!(!recovery_controls_visible(0, 0));
+
+        let now = Instant::now();
+        let mut state = RecoveryState::new("sig.example:21116".into(), now);
+        state.authenticated(now);
+        state.fail(FailureClass::RecoverableNetwork, "offline".into(), now);
+        assert!(can_cancel_auto_retry(state.retry_at()));
+        state.cancel();
+        assert!(!can_cancel_auto_retry(state.retry_at()));
+        assert_eq!(
+            state.tick(now + Duration::from_secs(60)),
+            RecoveryAction::None
+        );
+        assert_eq!(state.phase(), ConnectionPhase::Disconnected);
+        // Manual recovery stays available after cancelling the automatic retry.
+        state.manual_retry(now + Duration::from_secs(61));
+        assert_eq!(state.phase(), ConnectionPhase::Handshaking);
+    }
+
+    #[test]
+    fn chinese_failure_text_keeps_host_identity_and_password_classification_consistent() {
+        let host = "连接失败：宿主采集或编码失败（Host terminated the session: no DXGI output identity could be resolved: adapter lost）";
+        assert_eq!(classify_failure(host), FailureClass::HostFailure);
+        assert!(failure_advice(Some(FailureClass::HostFailure)).contains("编码器"));
+
+        let identity = "连接失败：对方设备身份校验异常（主机身份或钉扎公钥不匹配，请核对设备与钉扎公钥；host identity public key mismatch）";
+        assert_eq!(classify_failure(identity), FailureClass::Identity);
+        assert!(!identity.contains("访问密码"));
+        assert!(failure_advice(Some(FailureClass::Identity)).contains("身份"));
+
+        let auth = "连接失败：对方拒绝了访问密码（请核对对方设备页显示的访问密码）或会话已结束";
+        assert_eq!(classify_failure(auth), FailureClass::Authentication);
+        assert!(failure_advice(Some(FailureClass::Authentication)).contains("密码"));
+
+        // The DXGI error text contains the word identity but is still a host failure.
+        let raw_host = "Authentication rejected: host capture/encode failed: no DXGI output identity could be resolved";
+        assert_eq!(classify_failure(raw_host), FailureClass::HostFailure);
+    }
+
+    #[test]
+    fn disconnect_detail_uses_same_stats_snapshot_and_only_falls_back_to_failed_events() {
+        let events = vec![
+            UiEvent::ConnectionStateChanged {
+                state: SessionConnectionState::Failed,
+                detail: "old failed detail".into(),
+            },
+            UiEvent::ConnectionStateChanged {
+                state: SessionConnectionState::Failed,
+                detail: "newest failed fallback detail".into(),
+            },
+            UiEvent::ConnectionStateChanged {
+                state: SessionConnectionState::Connected,
+                detail: "Authenticated on host GPU: late connected detail".into(),
+            },
+        ];
+        assert_eq!(
+            disconnect_detail_from_snapshot(Some("snapshot failure detail"), &events),
+            "snapshot failure detail"
+        );
+        assert_eq!(
+            disconnect_detail_from_snapshot(None, &events),
+            "newest failed fallback detail"
+        );
+
+        let non_failed_events = vec![
+            UiEvent::ConnectionStateChanged {
+                state: SessionConnectionState::Connected,
+                detail: "Authenticated on host GPU".into(),
+            },
+            UiEvent::ConnectionStateChanged {
+                state: SessionConnectionState::Disconnected,
+                detail: "clean disconnect".into(),
+            },
+        ];
+        assert_eq!(
+            disconnect_detail_from_snapshot(Some("   "), &non_failed_events),
+            "连接已断开"
+        );
+
+        let blank_failed = vec![UiEvent::ConnectionStateChanged {
+            state: SessionConnectionState::Failed,
+            detail: "  ".into(),
+        }];
+        assert_eq!(
+            disconnect_detail_from_snapshot(None, &blank_failed),
+            "连接已断开"
+        );
+    }
+
+    #[test]
+    fn ui_input_and_clipboard_dispatch_exclude_failed_or_disconnected_sessions() {
+        let states = [
+            SessionConnectionState::Connected,
+            SessionConnectionState::Failed,
+            SessionConnectionState::Connected,
+            SessionConnectionState::Disconnected,
+        ];
+        assert_eq!(connected_session_indices(&states), vec![0, 2]);
+
+        let key_down = InputEvent::KeyboardKey {
+            scancode: 0x1E,
+            vk_code: 0x41,
+            pressed: true,
+            is_extended: false,
+        };
+        let key_up = InputEvent::KeyboardKey {
+            scancode: 0x1E,
+            vk_code: 0x41,
+            pressed: false,
+            is_extended: false,
+        };
+        let batch = vec![key_down.clone(), key_up.clone(), InputEvent::ReleaseAllKeys];
+
+        // The active session is Failed: not even release events may be dispatched to it.
+        let mut received: Vec<Vec<InputEvent>> = vec![Vec::new(); states.len()];
+        dispatch_input_to_connected_sinks(
+            &states,
+            1,
+            false,
+            &batch,
+            |_| false,
+            |idx, events| received[idx].extend_from_slice(events),
+        );
+        assert!(received.iter().all(|events| events.is_empty()));
+
+        // Broadcast reaches only Connected sessions and ignores Failed/Disconnected slots.
+        let mut received: Vec<Vec<InputEvent>> = vec![Vec::new(); states.len()];
+        dispatch_input_to_connected_sinks(
+            &states,
+            0,
+            true,
+            &batch,
+            |_| false,
+            |idx, events| received[idx].extend_from_slice(events),
+        );
+        assert_eq!(received[0], batch);
+        assert!(received[1].is_empty());
+        assert_eq!(received[2], batch);
+        assert!(received[3].is_empty());
+
+        // Display-switch pause filtering still applies to connected sessions only.
+        let mut received: Vec<Vec<InputEvent>> = vec![Vec::new(); states.len()];
+        dispatch_input_to_connected_sinks(
+            &states,
+            2,
+            false,
+            &batch,
+            |idx| idx == 2,
+            |idx, events| received[idx].extend_from_slice(events),
+        );
+        assert!(received[0].is_empty());
+        assert!(received[1].is_empty());
+        assert_eq!(
+            received[2],
+            vec![key_up.clone(), InputEvent::ReleaseAllKeys]
+        );
+        assert!(received[3].is_empty());
+
+        // Clipboard targets are built from connected indices; paste-key indices from the
+        // filtered target list map back to the real session indices (skipping failed slots).
+        let connected = connected_session_indices(&states);
+        assert_eq!(paste_key_session_indices(&connected, &[0, 1]), vec![0, 2]);
+        assert_eq!(
+            paste_key_session_indices(&connected, &[2, 99]),
+            Vec::<usize>::new()
+        );
     }
 }
