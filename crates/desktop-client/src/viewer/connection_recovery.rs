@@ -176,7 +176,12 @@ impl RecoveryState {
 
 pub fn classify_failure(detail: &str) -> FailureClass {
     let lower = detail.to_lowercase();
-    if lower.contains("identity") || lower.contains("public key") || lower.contains("fingerprint") {
+    if lower.contains("identity")
+        || lower.contains("public key")
+        || lower.contains("fingerprint")
+        || lower.contains("身份")
+        || lower.contains("公钥")
+    {
         FailureClass::Identity
     } else if lower.contains("auth") || lower.contains("password") || lower.contains("密码") {
         FailureClass::Authentication
@@ -381,6 +386,19 @@ mod tests {
             FailureClass::Identity
         );
         assert_eq!(classify_failure("user exit"), FailureClass::UserExit);
+    }
+
+    #[test]
+    fn lan_identity_mismatch_chinese_message_is_an_identity_failure() {
+        let detail =
+            "连接失败：对方设备身份校验失败（对方可能刚重启或发现信息已过期，请稍后重试）。";
+        let class = classify_failure(detail);
+        assert_eq!(class, FailureClass::Identity);
+        assert!(failure_advice(Some(class)).contains("主机身份异常"));
+        assert_ne!(
+            failure_advice(Some(class)),
+            failure_advice(Some(FailureClass::Other))
+        );
     }
 
     #[test]
