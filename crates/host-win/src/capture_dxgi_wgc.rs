@@ -34,6 +34,12 @@ pub enum CaptureError {
         "DXGI output duplication lost (mode change or UAC desktop switch); re-acquire required"
     )]
     AccessLost,
+    /// A previous bind failure is still in its retry backoff; no new bind attempt was made.
+    #[error("capture retry deferred: {reason}")]
+    RetryDeferred {
+        /// Concrete bind failure that started the active backoff window.
+        reason: String,
+    },
     /// Win32 or COM call failure or an unresolved display identity; carries the formatted message.
     #[error("Win32 / COM error: {0}")]
     Platform(String),
@@ -1862,10 +1868,12 @@ pub mod windows_dxgi {
     impl OutputFailure {
         /// Builds the concrete error returned on every tick while this bind backoff is active.
         fn retry_error(&self, display_id: u32) -> CaptureError {
-            CaptureError::Platform(format!(
-                "DXGI output bind for display {display_id} is backing off after: {}",
-                self.last_error
-            ))
+            CaptureError::RetryDeferred {
+                reason: format!(
+                    "DXGI output bind for display {display_id} is backing off after: {}",
+                    self.last_error
+                ),
+            }
         }
     }
 
@@ -3171,7 +3179,12 @@ pub mod windows_dxgi {
                     "DuplicateOutput(display 0, \\.\\DISPLAY1): DXGI_ERROR_NOT_CURRENTLY_AVAILABLE"
                         .into(),
             };
-            let message = failure.retry_error(0).to_string();
+            let error = failure.retry_error(0);
+            assert!(
+                matches!(&error, CaptureError::RetryDeferred { .. }),
+                "backoff ticks must be distinguishable from real bind failures"
+            );
+            let message = error.to_string();
             assert!(message.contains("DuplicateOutput(display 0"), "{message}");
             assert!(
                 message.contains("DXGI_ERROR_NOT_CURRENTLY_AVAILABLE"),

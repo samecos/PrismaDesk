@@ -59,7 +59,9 @@ use tracing::{debug, info, warn};
 use crate::audio_wasapi::{
     AudioCaptureBackend, AudioCaptureConfig, VirtualSilentAudioCapturer, create_best_audio_capturer,
 };
-use crate::capture_dxgi_wgc::{CaptureTarget, FrameCaptureBackend, SyntheticTestCaptureBackend};
+use crate::capture_dxgi_wgc::{
+    CaptureError, CaptureTarget, FrameCaptureBackend, SyntheticTestCaptureBackend,
+};
 use crate::clipboard_win::{ClipboardError, WinClipboardManager};
 use crate::control_banner::{ControlBannerGuard, show_control_banner};
 use crate::encode_nvenc::{
@@ -792,12 +794,12 @@ fn undecodable_h264_420_reason(track_id: u16, cfg: &NvencSessionConfig) -> Optio
 /// accepts `VideoFeedback::ClientCodecCapabilitiesV2`.
 const CLIENT_CODEC_CAPS_V2_SUFFIX: &str = ";caps=420v2";
 
-/// Builds the capability-tagged `AuthResult.host_gpu_name` value: the adapter name with the
-/// existing `DisplayReconcileV1` suffix followed by the V2 codec-capability suffix.
+/// Builds the capability-tagged `AuthResult.host_gpu_name` value. The V2 codec marker precedes
+/// `DisplayReconcileV1`, whose suffix must remain last for existing clients that use `ends_with`.
 fn host_gpu_name_with_host_capabilities(gpu_name: &str) -> String {
     format!(
-        "{}{CLIENT_CODEC_CAPS_V2_SUFFIX}",
-        prismadesk_proto::with_display_reconcile_capability(gpu_name)
+        "{gpu_name}{CLIENT_CODEC_CAPS_V2_SUFFIX}{}",
+        prismadesk_proto::DISPLAY_RECONCILE_CAPABILITY_SUFFIX
     )
 }
 
@@ -1599,7 +1601,12 @@ impl HostSessionEngine {
         media: &MediaGate,
         control_tx: &tokio::sync::mpsc::UnboundedSender<EgressItem>,
     ) -> Result<(u64, Arc<Mutex<OutboundShardRetransmitCache>>, RawMediaTick), HostError> {
+        let before_epoch = media.current();
         let result = self.capture_and_encode_video_only();
+        if before_epoch != media.current() {
+            // Drain any direct send that started under the revoked epoch before delivering Remove.
+            let _ = control_tx.send(EgressItem::MediaBarrier);
+        }
         // Also flush notifications on the terminal error path so removal notifications precede
         // any terminal rejection queued after the lock is released.
         self.enqueue_pending_track_configs(control_tx);
@@ -1723,6 +1730,9 @@ impl HostSessionEngine {
         caps: ClientCodecCaps,
     ) -> Result<Vec<SessionOutboundAction>, HostError> {
         self.client_caps = caps;
+        // Fence old media before the first encoder can change so every exit path, including a
+        // partial multi-track reconfigure failure, advances the epoch and replaces the cache once.
+        self.invalidate_media_state();
         let mut actions = Vec::new();
         // Apply the new capabilities to every existing track and re-announce the resulting
         // configuration so the client learns the new codec and chroma.
@@ -1795,8 +1805,6 @@ impl HostSessionEngine {
                 }
             }
         }
-        // Codec/chroma renegotiation makes queued frames and cached shards stale.
-        self.invalidate_media_state();
         actions.extend(self.ensure_tracks_with_invalidation(false));
         Ok(actions)
     }
@@ -2690,6 +2698,13 @@ impl HostSessionEngine {
                         out.cursors.push(cursor);
                     }
                 }
+                Err(err @ CaptureError::RetryDeferred { .. }) => {
+                    debug!(
+                        track_id,
+                        error = %err,
+                        "capture bind retry deferred without a new bind attempt"
+                    );
+                }
                 Err(err) => {
                     if let Some(track) = self.tracks.get_mut(&track_id) {
                         if Self::record_media_failure(
@@ -2706,6 +2721,11 @@ impl HostSessionEngine {
             }
         }
 
+        // Removing a track also revokes every previously queued frame and cached shard. Do this
+        // under the caller's engine lock before its removal notification enters the control FIFO.
+        if !newly_terminal_tracks.is_empty() {
+            self.invalidate_media_state();
+        }
         // Isolated tracks are removed at the client on the reliable control FIFO so it does not
         // keep showing a frozen track or receive later announcements for it.
         for track_id in newly_terminal_tracks {
@@ -6858,6 +6878,63 @@ mod tests {
     }
 
     #[test]
+    fn e10_multitrack_codec_capability_failure_fences_partial_reconfigure_once() {
+        let failing_displays = Arc::new(Mutex::new(std::collections::BTreeSet::new()));
+        let capture_attempts = Arc::new(Mutex::new(BTreeMap::new()));
+        let mut engine = dual_display_engine(failing_displays, capture_attempts);
+        assert_eq!(engine.track_ids(), vec![1, 2]);
+        assert_eq!(
+            engine.track_encoder(1).expect("track 1").config().codec,
+            VideoCodec::H264
+        );
+        let second_config = engine.track_encoder(2).expect("track 2").config().clone();
+        engine.tracks.get_mut(&2).expect("track 2").encoder =
+            Box::new(NonTerminalReconfigureFailureEncoder {
+                config: second_config,
+            });
+        let before_epoch = engine.media.current();
+        let old_cache = engine.retransmit_cache();
+
+        let actions = engine
+            .handle_control_message(ControlMessage::VideoFeedback(
+                VideoFeedback::ClientCodecCapabilitiesV2 {
+                    supports_hevc_444_hw: true,
+                    supports_av1_444_hw: false,
+                    supports_dual_nv12_shader: true,
+                    supports_hdr10: false,
+                    max_refresh_hz: 120,
+                    supports_420: prismadesk_proto::Chroma420Caps {
+                        h264: false,
+                        hevc: true,
+                        av1: false,
+                    },
+                },
+            ))
+            .expect("a later track's non-terminal failure is reported as actions");
+
+        assert_eq!(
+            engine.track_encoder(1).expect("track 1").config().codec,
+            VideoCodec::Hevc,
+            "the first track must reconfigure before the second track fails"
+        );
+        assert_eq!(
+            engine.media.current(),
+            before_epoch + 1,
+            "partial reconfigure failure must still fence media exactly once"
+        );
+        assert!(!Arc::ptr_eq(&old_cache, &engine.retransmit_cache()));
+        assert!(actions.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::Control(ControlMessage::AuthResult {
+                accepted: false,
+                reason,
+                ..
+            }) if reason.contains("video track 2 reconfigure failed")
+                && reason.contains("simulated reconfigure failure")
+        )));
+    }
+
+    #[test]
     fn f06_control_configure_video_track_reconfigure_failure_rejects_session_with_reason() {
         let session_id = 0xF062;
         let mut engine = local_auth_engine("", session_id);
@@ -8093,10 +8170,12 @@ mod tests {
         inner: SyntheticTestCaptureBackend,
         result: ScriptedCaptureResult,
         calls: Arc<AtomicU64>,
+        deferred_ticks_remaining: u32,
     }
 
     enum ScriptedCaptureResult {
         PlatformError(String),
+        BindFailureWithBackoff { reason: String, deferred_ticks: u32 },
         NoFrame,
     }
 
@@ -8114,6 +8193,20 @@ mod tests {
             match &self.result {
                 ScriptedCaptureResult::PlatformError(reason) => {
                     Err(CaptureError::Platform(reason.clone()))
+                }
+                ScriptedCaptureResult::BindFailureWithBackoff {
+                    reason,
+                    deferred_ticks,
+                } => {
+                    if self.deferred_ticks_remaining > 0 {
+                        self.deferred_ticks_remaining -= 1;
+                        Err(CaptureError::RetryDeferred {
+                            reason: format!("bind retry deferred after: {reason}"),
+                        })
+                    } else {
+                        self.deferred_ticks_remaining = *deferred_ticks;
+                        Err(CaptureError::Platform(reason.clone()))
+                    }
                 }
                 ScriptedCaptureResult::NoFrame => Ok(None),
             }
@@ -8133,6 +8226,7 @@ mod tests {
             inner: SyntheticTestCaptureBackend::new(640, 360, gpu.adapter_name.clone()),
             result,
             calls: Arc::clone(&calls),
+            deferred_ticks_remaining: 0,
         });
         let mut engine = HostSessionEngine::new(
             HostConfig {
@@ -8356,6 +8450,69 @@ mod tests {
     }
 
     #[test]
+    fn e10_capture_backend_bind_retry_deferrals_do_not_spend_failure_budget() {
+        const DEFERRED_TICKS: u32 = 31;
+        let bind_reason = "DuplicateOutput(display 0): DXGI_ERROR_NOT_CURRENTLY_AVAILABLE";
+        let (mut engine, track_id, calls) =
+            scripted_single_track_engine(ScriptedCaptureResult::BindFailureWithBackoff {
+                reason: bind_reason.into(),
+                deferred_ticks: DEFERRED_TICKS,
+            });
+
+        for real_attempt in 1..MAX_MEDIA_FAILURES {
+            let raw = engine
+                .capture_and_encode_video_only()
+                .unwrap_or_else(|err| {
+                    panic!("real attempt {real_attempt} must stay below budget: {err}")
+                });
+            assert!(raw.frames.is_empty());
+            let health = &engine.tracks[&track_id].health;
+            assert_eq!(health.consecutive_failures, real_attempt);
+            assert_eq!(health.failures, u64::from(real_attempt));
+            assert_eq!(health.attempts, u64::from(real_attempt));
+            assert!(!health.quarantined && !health.terminal);
+
+            for _ in 0..DEFERRED_TICKS {
+                let raw = engine
+                    .capture_and_encode_video_only()
+                    .expect("retry deferral is not another failed bind attempt");
+                assert!(raw.frames.is_empty());
+                let health = &engine.tracks[&track_id].health;
+                assert_eq!(health.consecutive_failures, real_attempt);
+                assert_eq!(health.failures, u64::from(real_attempt));
+                assert_eq!(health.attempts, u64::from(real_attempt));
+                assert!(!health.quarantined && !health.terminal);
+            }
+        }
+
+        let calls_before_final = u64::from(MAX_MEDIA_FAILURES - 1) * u64::from(DEFERRED_TICKS + 1);
+        assert!(calls_before_final > u64::from(MAX_MEDIA_FAILURES));
+        assert_eq!(calls.load(Ordering::Relaxed), calls_before_final);
+        assert!(engine.take_pending_track_configs().is_empty());
+        assert!(!engine.tracks[&track_id].health.quarantined);
+
+        match engine.capture_and_encode_video_only() {
+            Err(HostError::AllVideoTracksFailed(detail)) => {
+                assert!(detail.contains("DuplicateOutput(display 0"), "{detail}");
+                assert!(
+                    detail.contains("DXGI_ERROR_NOT_CURRENTLY_AVAILABLE"),
+                    "{detail}"
+                );
+            }
+            other => panic!("the 60th real bind failure must exhaust the budget, got {other:?}"),
+        }
+        let health = &engine.tracks[&track_id].health;
+        assert_eq!(health.consecutive_failures, MAX_MEDIA_FAILURES);
+        assert_eq!(health.failures, u64::from(MAX_MEDIA_FAILURES));
+        assert!(health.quarantined && !health.terminal);
+        assert!(matches!(
+            engine.take_pending_track_configs().as_slice(),
+            [ControlMessage::RemoveVideoTrack { track_id: removed }] if *removed == track_id
+        ));
+        assert_eq!(calls.load(Ordering::Relaxed), calls_before_final + 1);
+    }
+
+    #[test]
     fn e10_capture_backend_no_new_frame_does_not_spend_failure_budget() {
         let (mut engine, track_id, calls) =
             scripted_single_track_engine(ScriptedCaptureResult::NoFrame);
@@ -8392,12 +8549,14 @@ mod tests {
 
         let media = Arc::clone(&engine.media);
         let old_cache = engine.retransmit_cache();
+        let before_epoch = media.current();
         let (control_tx, mut control_rx) = tokio::sync::mpsc::unbounded_channel::<EgressItem>();
         let (epoch, cache, raw) = engine
             .capture_and_enqueue_video_only(&media, &control_tx)
             .expect("healthy track keeps the tick alive");
         assert_eq!(epoch, media.current());
-        assert!(Arc::ptr_eq(&cache, &old_cache));
+        assert_eq!(epoch, before_epoch + 1, "isolation must fence media once");
+        assert!(!Arc::ptr_eq(&cache, &old_cache));
         assert!(raw.frames.iter().any(|frame| frame.track_id == 2));
         assert!(raw.frames.iter().all(|frame| frame.track_id != 1));
         assert!(
@@ -8409,9 +8568,14 @@ mod tests {
         while let Ok(item) = control_rx.try_recv() {
             items.push(item);
         }
-        assert_eq!(items.len(), 1, "only the terminal removal is queued");
+        assert_eq!(
+            items.len(),
+            2,
+            "a media barrier and the terminal removal are queued"
+        );
+        assert!(matches!(&items[0], EgressItem::MediaBarrier));
         assert!(matches!(
-            &items[0],
+            &items[1],
             EgressItem::Control(ControlMessage::RemoveVideoTrack { track_id: 1 })
         ));
 
@@ -8492,6 +8656,142 @@ mod tests {
             new_display_zero_tracks[0], 1,
             "removed track ID 1 must not be reused"
         );
+    }
+
+    #[tokio::test]
+    async fn e10_track_isolation_fences_queued_shards_before_remove() {
+        let failing_displays = Arc::new(Mutex::new(std::collections::BTreeSet::new()));
+        let capture_attempts = Arc::new(Mutex::new(BTreeMap::new()));
+        let mut engine = dual_display_engine(failing_displays, capture_attempts);
+        let media = Arc::clone(&engine.media);
+        let (control_tx, control_rx) = tokio::sync::mpsc::unbounded_channel::<EgressItem>();
+        let (_retransmit_tx, retransmit_rx) = tokio::sync::mpsc::channel::<EgressItem>(8);
+        let (media_tx, media_rx) = tokio::sync::mpsc::channel::<EgressItem>(8);
+
+        let (old_epoch, old_cache, initial) = engine
+            .capture_and_enqueue_video_only(&media, &control_tx)
+            .expect("initial healthy tick");
+        let old_shards = packetize_media_tick(&initial)
+            .expect("packetize old frame")
+            .into_iter()
+            .filter(|shard| shard.header.track_id == 1)
+            .collect::<Vec<_>>();
+        assert!(!old_shards.is_empty());
+        let old_track = old_shards[0].header.track_id;
+        let old_frame = old_shards[0].header.frame_id;
+        let old_shard = old_shards[0].header.shard_index;
+        old_cache.lock().record_all(old_shards.clone());
+        media_tx
+            .send(EgressItem::Shards(old_epoch, old_shards, Instant::now()))
+            .await
+            .expect("queue old track shards");
+        let stale_nack = || {
+            ControlMessage::VideoFeedback(VideoFeedback::SelectiveNack {
+                track_id: old_track,
+                frame_id: old_frame,
+                missing_shards: vec![old_shard],
+            })
+        };
+        assert!(matches!(
+            engine
+                .handle_control_message(stale_nack())
+                .expect("old cache is initially live")
+                .as_slice(),
+            [SessionOutboundAction::RetransmitShard(_)]
+        ));
+
+        let config1 = engine.track_encoder(1).expect("track 1").config().clone();
+        engine.tracks.get_mut(&1).expect("track 1").encoder = Box::new(TerminalFailureEncoder {
+            config: config1,
+            reason: "simulated terminal isolation with queued media".into(),
+            terminal_on_reconfigure: false,
+            encode_attempts: Arc::new(AtomicU64::new(0)),
+            reconfigure_attempts: Arc::new(AtomicU64::new(0)),
+        });
+        let (isolated_epoch, isolated_cache, isolated) = engine
+            .capture_and_enqueue_video_only(&media, &control_tx)
+            .expect("healthy track survives isolation");
+        assert_eq!(isolated_epoch, old_epoch + 1);
+        assert!(!Arc::ptr_eq(&old_cache, &isolated_cache));
+        let fresh_shards = packetize_media_tick(&isolated)
+            .expect("packetize healthy survivor")
+            .into_iter()
+            .filter(|shard| shard.header.track_id == 2)
+            .collect::<Vec<_>>();
+        assert!(!fresh_shards.is_empty());
+        isolated_cache.lock().record_all(fresh_shards.clone());
+        media_tx
+            .send(EgressItem::Shards(
+                isolated_epoch,
+                fresh_shards,
+                Instant::now(),
+            ))
+            .await
+            .expect("queue fresh survivor shards behind stale shards");
+
+        let TestTransportPair {
+            host,
+            client,
+            client_addr,
+        } = test_transport_pair(0xE10F, "isolation-host", "isolation-client");
+        host.set_direct_peer(client_addr, prismadesk_proto::TransportTier::LanDirect);
+        let egress_task = spawn_egress_task(
+            Arc::clone(&host),
+            Arc::clone(&media),
+            control_rx,
+            retransmit_rx,
+            media_rx,
+        );
+        let mut client_tracks = std::collections::BTreeSet::from([1_u16, 2_u16]);
+        let mut saw_remove = false;
+        let mut saw_fresh_survivor = false;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match client.recv_event().await.expect("receive host event") {
+                    InboundMediaEvent::Control(ControlMessage::RemoveVideoTrack {
+                        track_id: 1,
+                    }) => {
+                        saw_remove = true;
+                        client_tracks.remove(&1);
+                    }
+                    InboundMediaEvent::VideoShard { shard_header, .. } => {
+                        let track_id = shard_header.track_id;
+                        if !client_tracks.contains(&track_id) {
+                            client_tracks.insert(track_id);
+                        }
+                        assert!(
+                            !(saw_remove && track_id == 1),
+                            "a stale shard recreated the removed client track"
+                        );
+                        if track_id == 2 {
+                            assert!(
+                                saw_remove,
+                                "Remove must precede the fresh survivor sentinel"
+                            );
+                            saw_fresh_survivor = true;
+                            break;
+                        }
+                    }
+                    other => panic!("unexpected event during isolation egress: {other:?}"),
+                }
+            }
+        })
+        .await
+        .expect("Remove and the fresh survivor sentinel must arrive");
+        assert!(saw_remove && saw_fresh_survivor);
+        assert!(
+            !client_tracks.contains(&1),
+            "the removed track must stay absent after all queued media is drained"
+        );
+        assert!(
+            engine
+                .handle_control_message(stale_nack())
+                .expect("stale NACK after isolation")
+                .is_empty(),
+            "the old retransmit cache must be fenced too"
+        );
+        egress_task.abort();
+        let _ = egress_task.await;
     }
 
     #[tokio::test]
@@ -9171,11 +9471,14 @@ mod tests {
             })
             .expect("accepted AuthResult");
         let expected = format!(
-            "{};caps=420v2",
-            prismadesk_proto::with_display_reconcile_capability("NVIDIA GeForce RTX 5070 Ti")
+            "NVIDIA GeForce RTX 5070 Ti{CLIENT_CODEC_CAPS_V2_SUFFIX}{}",
+            prismadesk_proto::DISPLAY_RECONCILE_CAPABILITY_SUFFIX
         );
         assert_eq!(host_gpu_name, expected);
-        assert!(host_gpu_name.contains("DisplayReconcileV1"));
-        assert!(host_gpu_name.ends_with(";caps=420v2"));
+        assert!(host_gpu_name.contains(CLIENT_CODEC_CAPS_V2_SUFFIX));
+        assert!(
+            host_gpu_name.ends_with(prismadesk_proto::DISPLAY_RECONCILE_CAPABILITY_SUFFIX),
+            "DisplayReconcileV1 must remain the final suffix for existing clients"
+        );
     }
 }
