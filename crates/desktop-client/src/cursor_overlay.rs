@@ -26,9 +26,9 @@ pub fn hide_local_cursor(
 
 /// Computes the destination rectangle of a remote cursor bitmap inside `tile_image_rect`.
 ///
-/// The hotspot is subtracted in remote surface pixels before scaling, so the hotspot lands on the
-/// same remote pixel at every tile position and scale; the cursor bitmap never shrinks below its
-/// logical size at the current pixels-per-point.
+/// The hotspot is scaled by the final bitmap-to-shape ratio, so it lands on the scaled cursor
+/// position even when the bitmap is clamped to its minimum logical size at the current
+/// pixels-per-point.
 #[allow(clippy::too_many_arguments)]
 pub fn cursor_image_rect(
     tile_image_rect: egui::Rect,
@@ -52,11 +52,23 @@ pub fn cursor_image_rect(
     } else {
         0.0
     };
-    let pos_x = tile_image_rect.min.x + (cursor_x as f32 - hotspot_x as f32) * scale_x;
-    let pos_y = tile_image_rect.min.y + (cursor_y as f32 - hotspot_y as f32) * scale_y;
     let ppp = ppp.max(1.0);
     let cur_w = (shape_width as f32 * scale_x).max(shape_width as f32 / ppp);
     let cur_h = (shape_height as f32 * scale_y).max(shape_height as f32 / ppp);
+    let bitmap_scale_x = if shape_width > 0 {
+        cur_w / shape_width as f32
+    } else {
+        0.0
+    };
+    let bitmap_scale_y = if shape_height > 0 {
+        cur_h / shape_height as f32
+    } else {
+        0.0
+    };
+    let pos_x =
+        tile_image_rect.min.x + cursor_x as f32 * scale_x - hotspot_x as f32 * bitmap_scale_x;
+    let pos_y =
+        tile_image_rect.min.y + cursor_y as f32 * scale_y - hotspot_y as f32 * bitmap_scale_y;
     egui::Rect::from_min_size(egui::pos2(pos_x, pos_y), egui::vec2(cur_w, cur_h))
 }
 
@@ -98,18 +110,40 @@ mod tests {
         // Downscaled 4K tile at a non-zero origin on another screen.
         let tile_b = egui::Rect::from_min_size(egui::pos2(1000.0, 200.0), egui::vec2(960.0, 540.0));
         let rect_b = cursor_image_rect(tile_b, 3840, 2160, 1000, 600, 32, 32, 10, 20, 1.0);
-        assert!((rect_b.min.x - 1247.5).abs() < 0.001);
-        assert!((rect_b.min.y - 345.0).abs() < 0.001);
+        assert!((rect_b.min.x - 1240.0).abs() < 0.001);
+        assert!((rect_b.min.y - 330.0).abs() < 0.001);
         // Never smaller than the logical 32pt shape on a 1x display.
         assert!((rect_b.width() - 32.0).abs() < 0.001);
         assert!((rect_b.height() - 32.0).abs() < 0.001);
 
         // At 2x DPI the logical minimum halves, matching the HiDPI layout.
         let rect_b_hidpi = cursor_image_rect(tile_b, 3840, 2160, 1000, 600, 32, 32, 10, 20, 2.0);
+        assert!((rect_b_hidpi.min.x - 1245.0).abs() < 0.001);
+        assert!((rect_b_hidpi.min.y - 340.0).abs() < 0.001);
         assert!((rect_b_hidpi.width() - 16.0).abs() < 0.001);
+        assert!((rect_b_hidpi.height() - 16.0).abs() < 0.001);
 
         // Hotspot crossing the left edge moves the cursor rect outside the tile so it is skipped.
         let outside = cursor_image_rect(tile_a, 1920, 1080, -40, -40, 32, 32, 0, 0, 1.0);
         assert!(!tile_a.intersects(outside));
+    }
+
+    #[test]
+    fn cursor_rect_preserves_asymmetric_hotspot_when_bitmap_size_is_clamped() {
+        let tile = egui::Rect::from_min_size(egui::pos2(1000.0, 200.0), egui::vec2(960.0, 540.0));
+        let rect = cursor_image_rect(tile, 3840, 2160, 1000, 600, 32, 32, 24, 8, 1.0);
+
+        // The 0.25 remote scale would produce an 8x8 bitmap, so the 32pt minimum clamps both axes.
+        assert!((rect.width() - 32.0).abs() < 0.001);
+        assert!((rect.height() - 32.0).abs() < 0.001);
+        assert!((rect.min.x - 1226.0).abs() < 0.001);
+        assert!((rect.min.y - 342.0).abs() < 0.001);
+
+        let painted_hotspot = egui::pos2(
+            rect.min.x + 24.0 * rect.width() / 32.0,
+            rect.min.y + 8.0 * rect.height() / 32.0,
+        );
+        assert!((painted_hotspot.x - 1250.0).abs() < 0.001);
+        assert!((painted_hotspot.y - 350.0).abs() < 0.001);
     }
 }
