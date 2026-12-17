@@ -19,6 +19,7 @@ enum EncoderEvent {
 struct MockEncoder {
     config: NvencSessionConfig,
     fail_next_encode: bool,
+    fail_after_reconfigure: bool,
     forced: bool,
     frame_counter: u32,
     events: Arc<Mutex<Vec<EncoderEvent>>>,
@@ -33,10 +34,16 @@ impl MockEncoder {
         Self {
             config,
             fail_next_encode,
+            fail_after_reconfigure: false,
             forced: false,
             frame_counter: 0,
             events,
         }
+    }
+
+    fn failing_after_reconfigure(mut self) -> Self {
+        self.fail_after_reconfigure = true;
+        self
     }
 }
 
@@ -67,6 +74,9 @@ impl VideoEncoderBackend for MockEncoder {
 
     fn reconfigure(&mut self, config: NvencSessionConfig) -> Result<(), EncoderError> {
         self.config = config;
+        if self.fail_after_reconfigure {
+            self.fail_next_encode = true;
+        }
         Ok(())
     }
 
@@ -213,6 +223,21 @@ fn legacy_hevc_420_config() -> NvencSessionConfig {
     )
 }
 
+fn hevc_444_config() -> NvencSessionConfig {
+    NvencSessionConfig::negotiate(
+        &GpuCapabilityProfile::rtx_5070_ti(),
+        &ClientCodecCaps {
+            supports_hevc_444_hw: true,
+            ..ClientCodecCaps::default()
+        },
+        EncodeQualityMode::VisualLossless444,
+        1920,
+        1080,
+        60,
+        40_000,
+    )
+}
+
 #[test]
 fn e10_create_h264_rejection_has_no_cross_codec_candidate() {
     let config = h264_420_config();
@@ -302,7 +327,10 @@ fn e10_terminal_h264_retry_failure_is_sticky() {
     assert!(first.is_terminal());
     assert_eq!(encoder.config().codec, VideoCodec::H264);
     assert_eq!(encoder.config().chroma, ChromaFormat::Yuv420);
-    assert!(encoder.take_fallback_config().is_some());
+    assert!(
+        encoder.take_fallback_config().is_none(),
+        "entering the terminal state must clear the pending fallback configuration"
+    );
     let event_count = events.lock().unwrap().len();
 
     let second = encoder
@@ -397,6 +425,151 @@ fn e10_hevc_420_only_client_first_frame_failure_is_terminal_without_h264_fallbac
         events.lock().unwrap().len(),
         1,
         "no call may rebuild or re-encode"
+    );
+}
+
+#[test]
+fn e10_reconfigure_after_fallback_grants_a_fresh_single_retry() {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let initial = MockEncoder::new(av1_444_config(), true, events.clone());
+    let factory_events = events.clone();
+    let create = move |config: NvencSessionConfig| {
+        factory_events
+            .lock()
+            .unwrap()
+            .push(EncoderEvent::Create(config.codec, config.chroma));
+        Ok(Box::new(
+            MockEncoder::new(config, false, factory_events.clone()).failing_after_reconfigure(),
+        ) as Box<dyn VideoEncoderBackend>)
+    };
+    let mut encoder = first_frame_fallback::OneShotEncoder::new(Box::new(initial), create, false);
+
+    let first = encoder
+        .encode_frame(&test_frame(), false)
+        .expect("the first configuration uses its single H.264 4:2:0 retry");
+    assert_eq!(first.len(), 1);
+    assert_eq!(encoder.config().codec, VideoCodec::H264);
+    assert_eq!(encoder.config().chroma, ChromaFormat::Yuv420);
+    assert!(encoder.take_fallback_config().is_some());
+
+    let new_config = hevc_444_config();
+    assert_eq!(new_config.codec, VideoCodec::Hevc);
+    assert_eq!(new_config.chroma, ChromaFormat::Yuv444Native);
+    assert!(new_config.allow_h264_fallback);
+    encoder
+        .reconfigure(new_config)
+        .expect("a non-terminal track accepts a new configuration");
+
+    let second = encoder
+        .encode_frame(&test_frame(), false)
+        .expect("the new configuration gets its own single H.264 4:2:0 retry");
+    assert_eq!(second.len(), 1);
+    assert!(second[0].is_keyframe);
+    assert_eq!(encoder.config().codec, VideoCodec::H264);
+    assert_eq!(encoder.config().chroma, ChromaFormat::Yuv420);
+    assert!(encoder.take_fallback_config().is_some());
+    assert!(encoder.take_fallback_config().is_none());
+
+    let third = encoder
+        .encode_frame(&test_frame(), false)
+        .expect("the replacement encoder keeps encoding");
+    assert_eq!(third.len(), 1);
+
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec![
+            EncoderEvent::Encode {
+                codec: VideoCodec::Av1,
+                force_idr: false,
+            },
+            EncoderEvent::Create(VideoCodec::H264, ChromaFormat::Yuv420),
+            EncoderEvent::ForceKeyframe(VideoCodec::H264),
+            EncoderEvent::Encode {
+                codec: VideoCodec::H264,
+                force_idr: true,
+            },
+            EncoderEvent::Encode {
+                codec: VideoCodec::Hevc,
+                force_idr: false,
+            },
+            EncoderEvent::Create(VideoCodec::H264, ChromaFormat::Yuv420),
+            EncoderEvent::ForceKeyframe(VideoCodec::H264),
+            EncoderEvent::Encode {
+                codec: VideoCodec::H264,
+                force_idr: true,
+            },
+            EncoderEvent::Encode {
+                codec: VideoCodec::H264,
+                force_idr: false,
+            },
+        ]
+    );
+}
+
+#[test]
+fn e10_reconfigure_after_eager_fallback_grants_a_fresh_single_retry() {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let initial =
+        MockEncoder::new(h264_420_config(), false, events.clone()).failing_after_reconfigure();
+    let factory_events = events.clone();
+    let create = move |config: NvencSessionConfig| {
+        factory_events
+            .lock()
+            .unwrap()
+            .push(EncoderEvent::Create(config.codec, config.chroma));
+        Ok(Box::new(
+            MockEncoder::new(config, false, factory_events.clone()).failing_after_reconfigure(),
+        ) as Box<dyn VideoEncoderBackend>)
+    };
+    // retry_used == true mirrors a track created through the eager H.264 4:2:0 fallback path.
+    let mut encoder = first_frame_fallback::OneShotEncoder::new(Box::new(initial), create, true);
+
+    let first = encoder
+        .encode_frame(&test_frame(), false)
+        .expect("the eagerly created H.264 4:2:0 encoder produces the first frame");
+    assert_eq!(first.len(), 1);
+    assert!(encoder.take_fallback_config().is_none());
+
+    encoder
+        .reconfigure(av1_444_config())
+        .expect("a non-terminal track accepts a new configuration");
+
+    let retried = encoder
+        .encode_frame(&test_frame(), false)
+        .expect("the reconfigured track gets a fresh H.264 4:2:0 retry");
+    assert_eq!(retried.len(), 1);
+    assert!(retried[0].is_keyframe);
+    assert_eq!(encoder.config().codec, VideoCodec::H264);
+    assert_eq!(encoder.config().chroma, ChromaFormat::Yuv420);
+    assert!(encoder.take_fallback_config().is_some());
+
+    let third = encoder
+        .encode_frame(&test_frame(), false)
+        .expect("the replacement encoder keeps encoding");
+    assert_eq!(third.len(), 1);
+
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec![
+            EncoderEvent::Encode {
+                codec: VideoCodec::H264,
+                force_idr: false,
+            },
+            EncoderEvent::Encode {
+                codec: VideoCodec::Av1,
+                force_idr: false,
+            },
+            EncoderEvent::Create(VideoCodec::H264, ChromaFormat::Yuv420),
+            EncoderEvent::ForceKeyframe(VideoCodec::H264),
+            EncoderEvent::Encode {
+                codec: VideoCodec::H264,
+                force_idr: true,
+            },
+            EncoderEvent::Encode {
+                codec: VideoCodec::H264,
+                force_idr: false,
+            },
+        ]
     );
 }
 

@@ -83,13 +83,22 @@ impl NvencTrack {
 
     /// Applies a controller-driven configuration and re-arms the single first-frame retry.
     ///
+    /// Terminal tracks stay terminal: a terminal encoder error is returned with
+    /// [`TERMINAL_VIDEO_ENCODE_PREFIX`] so the session layer stops only this track.
+    ///
     /// # Errors
     ///
-    /// Returns the encoder reconfiguration error.
+    /// Returns the encoder reconfiguration error, or the terminal track error once terminal.
     pub(crate) fn reconfigure(&mut self, cfg: NvencSessionConfig) -> Result<(), String> {
-        self.encoder
-            .reconfigure(cfg)
-            .map_err(|err| format!("NVENC reconfigure: {err}"))?;
+        if let Some(error) = &self.terminal_error {
+            return Err(error.clone());
+        }
+        if let Err(err) = self.encoder.reconfigure(cfg) {
+            if err.is_terminal() {
+                return Err(self.enter_terminal(format!("NVENC reconfigure: {err}")));
+            }
+            return Err(format!("NVENC reconfigure: {err}"));
+        }
         self.awaiting_first_frame = true;
         self.fallback_attempted = false;
         self.terminal_error = None;
@@ -305,6 +314,8 @@ mod tests {
         force_keyframe_calls: usize,
         reconfigure_calls: usize,
         failures_left: usize,
+        terminal_reconfigure: bool,
+        reject_reconfigure: bool,
     }
 
     struct FakeEncoder {
@@ -342,7 +353,19 @@ mod tests {
         }
 
         fn reconfigure(&mut self, config: NvencSessionConfig) -> Result<(), EncoderError> {
-            self.calls.lock().unwrap().reconfigure_calls += 1;
+            let mut calls = self.calls.lock().unwrap();
+            calls.reconfigure_calls += 1;
+            if calls.terminal_reconfigure {
+                return Err(EncoderError::TerminalEncoder {
+                    reason: "injected terminal reconfigure".into(),
+                });
+            }
+            if calls.reject_reconfigure {
+                return Err(EncoderError::InvalidConfig(
+                    "injected invalid reconfigure".into(),
+                ));
+            }
+            drop(calls);
             self.cfg = config;
             Ok(())
         }
@@ -1139,5 +1162,231 @@ mod tests {
             .expect_err("terminal state must stay failed");
         assert_eq!(again, error);
         assert_eq!(calls.lock().unwrap().encode_calls, 0);
+    }
+
+    #[test]
+    fn reconfigured_inner_one_shot_gets_a_fresh_single_fallback_budget() {
+        let initial_cfg = av1_444_config();
+        assert!(initial_cfg.allow_h264_fallback);
+
+        let original_calls = Arc::new(Mutex::new(FakeCalls {
+            failures_left: 1,
+            ..FakeCalls::default()
+        }));
+        let replacement_calls = Arc::new(Mutex::new(FakeCalls::default()));
+        let factory_calls = Arc::new(Mutex::new(Vec::<NvencSessionConfig>::new()));
+        let create = {
+            let factory_calls = factory_calls.clone();
+            let replacement_calls = replacement_calls.clone();
+            move |cfg: NvencSessionConfig| -> Result<Box<dyn VideoEncoderBackend>, EncoderError> {
+                factory_calls.lock().unwrap().push(cfg.clone());
+                Ok(Box::new(FakeEncoder::new(cfg, replacement_calls.clone())))
+            }
+        };
+        let inner = wrap_with_first_frame_fallback(
+            Box::new(FakeEncoder::new(initial_cfg.clone(), original_calls.clone())),
+            create,
+        );
+        let mut track = NvencTrack::new(inner);
+
+        let first = track
+            .encode_frame(&frame(), false, |_| {
+                panic!("the inner encoder owns the fallback")
+            })
+            .expect("the initial configuration uses its single H.264 4:2:0 retry");
+        assert!(first.fallback_applied);
+        assert_eq!(factory_calls.lock().unwrap().len(), 1);
+        assert_eq!(original_calls.lock().unwrap().encode_calls, 1);
+        assert_eq!(replacement_calls.lock().unwrap().encode_calls, 1);
+        assert!(track.take_profile_update().is_some());
+
+        let new_cfg = hevc_444_config();
+        assert_eq!(new_cfg.codec, VideoCodec::Hevc);
+        assert_eq!(new_cfg.chroma, ChromaFormat::Yuv444Native);
+        assert!(new_cfg.allow_h264_fallback);
+        track
+            .reconfigure(new_cfg)
+            .expect("a non-terminal track accepts a new configuration");
+        assert!(track.take_profile_update().is_none());
+
+        // The new configuration's first frame fails; it must get exactly one fresh H.264 4:2:0
+        // retry instead of failing terminally on the spent inner budget.
+        replacement_calls.lock().unwrap().failures_left = 1;
+        let retried = track
+            .encode_frame(&frame(), false, |_| {
+                panic!("the inner encoder owns the re-armed fallback")
+            })
+            .expect("the reconfigured track gets a fresh single H.264 4:2:0 retry");
+        assert!(retried.fallback_applied);
+        assert_eq!(retried.outputs.len(), 1);
+        assert!(retried.outputs[0].is_keyframe);
+        assert_eq!(
+            retried.outputs[0].format_tag,
+            format_tag(VideoCodec::H264, ChromaFormat::Yuv420)
+        );
+        {
+            let created = factory_calls.lock().unwrap();
+            assert_eq!(created.len(), 2);
+            assert_eq!(created[1].codec, VideoCodec::H264);
+            assert_eq!(created[1].chroma, ChromaFormat::Yuv420);
+        }
+        {
+            let calls = replacement_calls.lock().unwrap();
+            assert_eq!(calls.encode_calls, 3);
+            assert_eq!(calls.forced_ids, vec![true, false, true]);
+            assert_eq!(calls.force_keyframe_calls, 2);
+        }
+        let profile = track
+            .take_profile_update()
+            .expect("the fresh fallback profile must be re-announced");
+        assert_eq!(profile.codec, VideoCodec::H264);
+        assert_eq!(profile.chroma, ChromaFormat::Yuv420);
+        assert!(track.take_profile_update().is_none());
+
+        let next = track
+            .encode_frame(&frame(), false, |_| {
+                panic!("no second rebuild may happen")
+            })
+            .expect("the replacement encoder keeps encoding");
+        assert!(!next.fallback_applied);
+        assert_eq!(factory_calls.lock().unwrap().len(), 2);
+        assert_eq!(replacement_calls.lock().unwrap().encode_calls, 4);
+    }
+
+    #[test]
+    fn terminal_inner_one_shot_stays_terminal_through_desktop_reconfigure() {
+        let initial_cfg = av1_444_config();
+        let original_calls = Arc::new(Mutex::new(FakeCalls {
+            failures_left: 1,
+            ..FakeCalls::default()
+        }));
+        let replacement_calls = Arc::new(Mutex::new(FakeCalls {
+            failures_left: 1,
+            ..FakeCalls::default()
+        }));
+        let factory_calls = Arc::new(Mutex::new(0usize));
+        let create = {
+            let factory_calls = factory_calls.clone();
+            let replacement_calls = replacement_calls.clone();
+            move |cfg: NvencSessionConfig| -> Result<Box<dyn VideoEncoderBackend>, EncoderError> {
+                *factory_calls.lock().unwrap() += 1;
+                Ok(Box::new(FakeEncoder::new(cfg, replacement_calls.clone())))
+            }
+        };
+        let inner = wrap_with_first_frame_fallback(
+            Box::new(FakeEncoder::new(initial_cfg, original_calls.clone())),
+            create,
+        );
+        let mut track = NvencTrack::new(inner);
+
+        let error = track
+            .encode_frame(&frame(), false, |_| {
+                panic!("the inner encoder owns the fallback")
+            })
+            .expect_err("the failed H.264 4:2:0 retry is terminal");
+        assert!(is_terminal_video_error(&error), "unexpected error: {error}");
+        assert_eq!(*factory_calls.lock().unwrap(), 1);
+
+        let reconfigure = track
+            .reconfigure(hevc_444_config())
+            .expect_err("a terminal encoder track must not be revived by reconfigure");
+        assert!(
+            is_terminal_video_error(&reconfigure),
+            "unexpected error: {reconfigure}"
+        );
+        assert!(reconfigure.starts_with(TERMINAL_VIDEO_ENCODE_PREFIX));
+        assert_eq!(reconfigure, error);
+
+        for _ in 0..2 {
+            let again = track
+                .encode_frame(&frame(), false, |_| {
+                    panic!("terminal track must not rebuild")
+                })
+                .expect_err("terminal state must stay failed");
+            assert_eq!(again, error);
+        }
+        assert_eq!(*factory_calls.lock().unwrap(), 1);
+        assert_eq!(original_calls.lock().unwrap().encode_calls, 1);
+        assert_eq!(replacement_calls.lock().unwrap().encode_calls, 1);
+        assert!(track.take_profile_update().is_none());
+    }
+
+    #[test]
+    fn reconfigure_terminal_error_from_encoder_keeps_terminal_prefix_and_sticks() {
+        let cfg = av1_444_config();
+        let calls = Arc::new(Mutex::new(FakeCalls {
+            terminal_reconfigure: true,
+            ..FakeCalls::default()
+        }));
+        let mut track = NvencTrack::new(Box::new(FakeEncoder::new(cfg, calls.clone())));
+
+        let error = track
+            .reconfigure(hevc_444_config())
+            .expect_err("a terminal reconfigure error must be reported");
+        assert!(
+            error.starts_with(TERMINAL_VIDEO_ENCODE_PREFIX),
+            "unexpected error: {error}"
+        );
+        assert!(is_terminal_video_error(&error));
+        assert!(
+            error.contains("NVENC reconfigure"),
+            "unexpected error: {error}"
+        );
+        assert!(
+            error.contains("injected terminal reconfigure"),
+            "unexpected error: {error}"
+        );
+        assert_eq!(calls.lock().unwrap().reconfigure_calls, 1);
+
+        for _ in 0..2 {
+            let again = track
+                .encode_frame(&frame(), false, |_| {
+                    panic!("terminal track must not rebuild")
+                })
+                .expect_err("terminal state must stay failed");
+            assert_eq!(again, error);
+        }
+        assert_eq!(calls.lock().unwrap().encode_calls, 0);
+        let reconfigure_again = track
+            .reconfigure(hevc_444_config())
+            .expect_err("terminal tracks reject later reconfiguration");
+        assert_eq!(reconfigure_again, error);
+        assert_eq!(calls.lock().unwrap().reconfigure_calls, 1);
+    }
+
+    #[test]
+    fn reconfigure_non_terminal_error_stays_a_plain_track_error() {
+        let cfg = hevc_444_config();
+        let calls = Arc::new(Mutex::new(FakeCalls {
+            reject_reconfigure: true,
+            ..FakeCalls::default()
+        }));
+        let mut track = NvencTrack::new(Box::new(FakeEncoder::new(cfg, calls.clone())));
+
+        let error = track
+            .reconfigure(av1_444_config())
+            .expect_err("the rejected reconfigure must be reported");
+        assert!(
+            !is_terminal_video_error(&error),
+            "unexpected error: {error}"
+        );
+        assert!(
+            error.starts_with("NVENC reconfigure:"),
+            "unexpected error: {error}"
+        );
+        assert!(
+            error.contains("injected invalid reconfigure"),
+            "unexpected error: {error}"
+        );
+        assert_eq!(calls.lock().unwrap().reconfigure_calls, 1);
+
+        let step = track
+            .encode_frame(&frame(), false, |_| {
+                panic!("a rejected reconfigure must not rebuild")
+            })
+            .expect("a non-terminal reconfigure error does not make the track terminal");
+        assert!(!step.fallback_applied);
+        assert_eq!(calls.lock().unwrap().encode_calls, 1);
+        assert_eq!(track.config().codec, VideoCodec::Hevc);
     }
 }
