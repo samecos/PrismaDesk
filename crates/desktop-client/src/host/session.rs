@@ -92,11 +92,8 @@ const TRACK_CONTROL_SEND_FAILURE_PREFIX: &str = "reliable track configuration se
 const CRITICAL_CONTROL_ADMISSION_ATTEMPTS: u32 = 10;
 const CRITICAL_CONTROL_RETRY_INTERVAL: Duration = Duration::from_millis(100);
 /// Bound each host video queue by frame count, payload bytes and local queueing age.
-const HOST_VIDEO_QUEUE_LIMITS: media_flow::QueueLimits = media_flow::QueueLimits {
-    max_frames: 4,
-    max_bytes: 64 * 1024 * 1024,
-    max_age: Duration::from_millis(100),
-};
+/// The definition lives in `media_flow` so the ten-minute simulation uses the same limits.
+const HOST_VIDEO_QUEUE_LIMITS: media_flow::QueueLimits = media_flow::HOST_VIDEO_QUEUE_LIMITS;
 /// Audio is loss-tolerant; reliable control remains on its own unbounded FIFO.
 const AUDIO_QUEUE_CAPACITY: usize = 32;
 const CURSOR_QUEUE_CAPACITY: usize = 2;
@@ -582,6 +579,22 @@ struct MediaGateState {
     announced_removals: BTreeSet<u16>,
 }
 
+/// Test-only observation of one completed media-loop poll for acceptance measurements.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy)]
+struct TrackPollObservation {
+    track_id: u16,
+    planned_at: Instant,
+    started_at: Instant,
+    result: media_flow::CaptureResult,
+    health: media_flow::TrackHealthSnapshot,
+    quarantined_now: Option<media_flow::TrackQuarantineReason>,
+}
+
+/// Test-only shared buffer receiving media-loop poll observations.
+#[cfg(test)]
+type TrackProbe = Arc<Mutex<Vec<TrackPollObservation>>>;
+
 /// Central fence between the control loop, media thread and egress task.
 ///
 /// One mutex protects the media epoch, profile generations, track lifetime tokens, retransmit
@@ -596,6 +609,9 @@ struct MediaGate {
     /// Wakes tests waiting for the first failed critical control admission attempt.
     #[cfg(test)]
     critical_admission_failure_notify: tokio::sync::Notify,
+    /// Per-poll observations for acceptance tests; `None` outside tests.
+    #[cfg(test)]
+    track_probe: Mutex<Option<TrackProbe>>,
 }
 
 impl MediaGate {
@@ -620,6 +636,8 @@ impl MediaGate {
             critical_admission_failures: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             critical_admission_failure_notify: tokio::sync::Notify::new(),
+            #[cfg(test)]
+            track_probe: Mutex::new(None),
         }
     }
 
@@ -637,6 +655,20 @@ impl MediaGate {
     /// the control loop can never both announce removal of the same track.
     fn mark_track_removal_announced(&self, track_id: u16) -> bool {
         self.state.lock().announced_removals.insert(track_id)
+    }
+
+    /// Installs the test-only poll observation probe.
+    #[cfg(test)]
+    fn set_track_probe(&self, probe: TrackProbe) {
+        *self.track_probe.lock() = Some(probe);
+    }
+
+    /// Records one completed media-loop poll for tests; omitted from production builds.
+    #[cfg(test)]
+    fn record_track_poll(&self, observation: TrackPollObservation) {
+        if let Some(probe) = self.track_probe.lock().as_ref() {
+            probe.lock().push(observation);
+        }
     }
 
     /// Records a failed critical control admission attempt; only tests observe this signal.
@@ -3999,10 +4031,12 @@ struct ActiveTrack {
 /// plus `Clipboard`. While not streaming it wakes every 200 ms to process commands. Multiple
 /// tracks share the per-tick capture wait budget so every stream gets a bounded non-zero wait
 /// without an idle monitor stalling the loop for the whole period. Each track's wait timeout,
-/// latency budget and cooldown are decided by [`media_flow::TrackScheduler`] from injected time;
-/// a poll that exceeds its budget cools down for at least 32 ticks and 500 ms, resumes behind a
-/// forced keyframe, and three consecutive overruns quarantine the track without changing the
-/// independent failure-budget accounting.
+/// latency budget, cooldown and slow-track isolation are decided by
+/// [`media_flow::TrackScheduler`] from injected time. A poll past its budget cools for at least
+/// 32 ticks and 500 ms (scaled by its observed duration), resumes behind a forced keyframe and is
+/// reported `Slow`; a slow producer that still yields frames is never quarantined. Isolation
+/// requires consecutive overruns without admitted output or a single call past the hard cap, and
+/// never changes the independent failure-budget accounting.
 ///
 /// Each track has an independent failure budget and capture-time / failure-rate report. A failing
 /// track is quarantined without stopping healthy tracks and reported to the control layer and the
@@ -4271,6 +4305,8 @@ fn media_loop<S: ControlSend + Send + 'static>(
             streaming = false;
         }
         if streaming && Instant::now() >= next_tick {
+            #[cfg(test)]
+            let tick_planned_at = next_tick;
             next_tick = Instant::now() + period;
             let capture_pts_us = session_epoch.elapsed().as_micros() as u64;
 
@@ -4464,9 +4500,7 @@ fn media_loop<S: ControlSend + Send + 'static>(
                             capture_elapsed,
                         );
                         log_slow_track_poll(&report, track_id, display_id, &plan, capture_elapsed);
-                        if report.quarantined_now
-                            == Some(media_flow::TrackQuarantineReason::Overruns)
-                        {
+                        if report.quarantined_now.is_some() {
                             quarantined.push(TrackFailure {
                                 epoch: tick_epoch,
                                 track_id,
@@ -4480,6 +4514,15 @@ fn media_loop<S: ControlSend + Send + 'static>(
                                 ),
                             });
                         }
+                        #[cfg(test)]
+                        media.record_track_poll(TrackPollObservation {
+                            track_id,
+                            planned_at: tick_planned_at,
+                            started_at: capture_started,
+                            result: outcome,
+                            health: report.health,
+                            quarantined_now: report.quarantined_now,
+                        });
                     }
                     Err(err) => {
                         if err.is_retry_deferred() {
@@ -4498,9 +4541,7 @@ fn media_loop<S: ControlSend + Send + 'static>(
                                 &plan,
                                 capture_elapsed,
                             );
-                            if report.quarantined_now
-                                == Some(media_flow::TrackQuarantineReason::Overruns)
-                            {
+                            if report.quarantined_now.is_some() {
                                 quarantined.push(TrackFailure {
                                     epoch: tick_epoch,
                                     track_id,
@@ -4514,12 +4555,21 @@ fn media_loop<S: ControlSend + Send + 'static>(
                                     ),
                                 });
                             }
+                            #[cfg(test)]
+                            media.record_track_poll(TrackPollObservation {
+                                track_id,
+                                planned_at: tick_planned_at,
+                                started_at: capture_started,
+                                result: media_flow::CaptureResult::RetryDeferred,
+                                health: report.health,
+                                quarantined_now: report.quarantined_now,
+                            });
                             debug!(track_id, display_id, error = %err, "capture bind retry deferred; not consuming failure budget");
                             continue;
                         }
                         let err = err.into_message();
                         if backend.is_terminal_video_error(&err) {
-                            let _ = track_scheduler.record_result(
+                            let report = track_scheduler.record_result(
                                 track_id,
                                 capture_finished,
                                 period,
@@ -4527,6 +4577,16 @@ fn media_loop<S: ControlSend + Send + 'static>(
                                 media_flow::CaptureResult::Terminal,
                                 capture_elapsed,
                             );
+                            let _ = report;
+                            #[cfg(test)]
+                            media.record_track_poll(TrackPollObservation {
+                                track_id,
+                                planned_at: tick_planned_at,
+                                started_at: capture_started,
+                                result: media_flow::CaptureResult::Terminal,
+                                health: report.health,
+                                quarantined_now: report.quarantined_now,
+                            });
                             terminal_stopped.push(TrackFailure {
                                 epoch: tick_epoch,
                                 track_id,
@@ -4568,7 +4628,8 @@ fn media_loop<S: ControlSend + Send + 'static>(
                             if let Some(trigger) = report.quarantined_now {
                                 let error = match trigger {
                                     media_flow::TrackQuarantineReason::Failures => err,
-                                    media_flow::TrackQuarantineReason::Overruns => format!(
+                                    media_flow::TrackQuarantineReason::Overruns
+                                    | media_flow::TrackQuarantineReason::Blocking => format!(
                                         "{}; last capture error: {err}",
                                         media_flow::overrun_quarantine_message(
                                             &report,
@@ -4586,6 +4647,15 @@ fn media_loop<S: ControlSend + Send + 'static>(
                                     error,
                                 });
                             }
+                            #[cfg(test)]
+                            media.record_track_poll(TrackPollObservation {
+                                track_id,
+                                planned_at: tick_planned_at,
+                                started_at: capture_started,
+                                result: media_flow::CaptureResult::Failure,
+                                health: report.health,
+                                quarantined_now: report.quarantined_now,
+                            });
                         }
                     }
                 }
@@ -4605,6 +4675,7 @@ fn media_loop<S: ControlSend + Send + 'static>(
                     }
                     failed_tracks.insert(track_id, failure);
                     tracks.retain(|candidate| candidate.track_id != track_id);
+                    track_scheduler.forget_track(track_id);
                     failed_this_tick.push(track_id);
                 } else {
                     debug!(
@@ -4632,7 +4703,7 @@ fn media_loop<S: ControlSend + Send + 'static>(
                     terminal_displays.insert(display_id);
                     failed_tracks.insert(track_id, failure);
                     tracks.retain(|candidate| candidate.track_id != track_id);
-                    track_scheduler.clear_schedule(track_id);
+                    track_scheduler.forget_track(track_id);
                     failed_this_tick.push(track_id);
                 } else {
                     debug!(
@@ -4709,7 +4780,7 @@ fn log_slow_track_poll(
             elapsed_ms = elapsed.as_millis(),
             budget_ms = plan.budget.as_millis(),
             overruns,
-            consecutive_overruns = report.health.consecutive_overruns,
+            consecutive_no_output_overruns = report.health.consecutive_no_output_overruns,
             cooldown_ms = report.health.cooldown_remaining.as_millis(),
             "capture/encode exceeded per-track latency budget; cooling down"
         );
@@ -4765,6 +4836,7 @@ fn now_us() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use super::media_flow::{TrackHealthState, TrackQuarantineReason};
     use super::*;
     use std::net::Ipv4Addr;
 
@@ -6548,6 +6620,10 @@ mod tests {
         capture_delay: BTreeMap<u32, Duration>,
         /// Display ids passed to force_keyframe, in call order.
         force_keyframe_calls: Vec<u32>,
+        /// Fixed keyframe cadence for synthetic frames (1 = every frame is a keyframe).
+        keyframe_period: u32,
+        /// Displays whose next emitted frame must be a keyframe after `force_keyframe`.
+        force_keyframe_pending: BTreeSet<u32>,
         terminal_displays: BTreeSet<u32>,
         /// Display -> capture call count at which it starts returning a terminal encode error.
         terminal_after_captures: BTreeMap<u32, usize>,
@@ -6585,6 +6661,8 @@ mod tests {
                 capture_calls: Vec::new(),
                 capture_delay: BTreeMap::new(),
                 force_keyframe_calls: Vec::new(),
+                keyframe_period: 1,
+                force_keyframe_pending: BTreeSet::new(),
                 terminal_displays: BTreeSet::new(),
                 terminal_after_captures: BTreeMap::new(),
                 failing_displays: BTreeSet::new(),
@@ -6788,12 +6866,16 @@ mod tests {
                     .expect("fallback test must configure a fallback profile");
                 state.pending_profile_updates.insert(display_id, profile);
             }
+            let forced_keyframe = state.force_keyframe_pending.remove(&display_id);
+            let keyframe_period = usize::try_from(state.keyframe_period.max(1)).unwrap_or(1);
+            let is_keyframe =
+                forced_keyframe || (display_calls.saturating_sub(1)) % keyframe_period == 0;
             state.next_frame_id = state.next_frame_id.saturating_add(1);
             let frame_id = state.next_frame_id;
             let mut frames = vec![EncodedFrame {
                 substream_id: 0,
                 frame_id,
-                is_keyframe: true,
+                is_keyframe,
                 is_intra_refresh: false,
                 host_encode_us: 100,
                 format_tag: format_tag(VideoCodec::H264, ChromaFormat::Yuv420),
@@ -6819,7 +6901,9 @@ mod tests {
         }
 
         fn force_keyframe(&mut self, display_id: u32) {
-            self.state.lock().force_keyframe_calls.push(display_id);
+            let mut state = self.state.lock();
+            state.force_keyframe_calls.push(display_id);
+            state.force_keyframe_pending.insert(display_id);
         }
 
         fn invalidate_reference(
@@ -6848,6 +6932,7 @@ mod tests {
         ctl_rx: mpsc::UnboundedReceiver<ControlMessage>,
         shard_rx: media_flow::AsyncVideoReceiver<QueuedVideoBatch>,
         media: Arc<MediaGate>,
+        track_probe: TrackProbe,
         thread: Option<std::thread::JoinHandle<()>>,
     }
 
@@ -6869,6 +6954,8 @@ mod tests {
             let (audio_tx, _audio_rx) = mpsc::channel(AUDIO_QUEUE_CAPACITY);
             let (ctl_tx, ctl_rx) = mpsc::unbounded_channel();
             let media = Arc::new(MediaGate::with_video_queue(video_queue_invalidator));
+            let track_probe: TrackProbe = Arc::new(Mutex::new(Vec::new()));
+            media.set_track_probe(Arc::clone(&track_probe));
             let (init_tx, init_rx) = oneshot::channel();
             let factory: BackendFactory = {
                 let state = Arc::clone(&state);
@@ -6896,6 +6983,7 @@ mod tests {
                 ctl_rx,
                 shard_rx,
                 media,
+                track_probe,
                 thread: Some(thread),
             }
         }
@@ -6954,14 +7042,18 @@ mod tests {
                 })
                 .expect("media command channel open");
         }
-    }
 
-    impl Drop for FakeMediaLoop {
-        fn drop(&mut self) {
+        fn shutdown(&mut self) {
             let _ = self.media_tx.send(MediaCmd::Shutdown);
             if let Some(thread) = self.thread.take() {
                 let _ = thread.join();
             }
+        }
+    }
+
+    impl Drop for FakeMediaLoop {
+        fn drop(&mut self) {
+            self.shutdown();
         }
     }
 
@@ -7697,35 +7789,91 @@ mod tests {
         assert!(!media.media.has_all_tracks_failed());
     }
 
+    const REALTIME_RUN: Duration = Duration::from_millis(2200);
+    const REALTIME_SLOW_DELAY: Duration = Duration::from_millis(30);
+    // Both thresholds sit above the measured baseline jitter (Windows timer granularity is
+    // about 17 ms) and below one injected slow block (about 30 ms). They must not sit exactly
+    // on the injected delay: the OS timer may wake a few microseconds early and a tick that
+    // starts exactly on schedule adds no lateness on top of the slow block.
+    /// A healthy poll start delayed more than this is a scheduling stall caused by another track.
+    const REALTIME_START_DELAY_THRESHOLD_US: u64 = 25_000;
+    /// A healthy poll interval longer than this is a stretched interval caused by a blocking poll.
+    const REALTIME_POLL_INTERVAL_THRESHOLD_US: u64 = 25_000;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum RealtimeMode {
+        Baseline,
+        SlowProducer,
+        SlowFailure,
+    }
+
+    impl RealtimeMode {
+        fn label(self) -> &'static str {
+            match self {
+                Self::Baseline => "baseline",
+                Self::SlowProducer => "slow_producer",
+                Self::SlowFailure => "slow_failure",
+            }
+        }
+    }
+
     #[derive(Debug)]
     struct RealtimeLoadReport {
-        healthy_p95_us: u64,
+        mode: &'static str,
+        duration_ms: u128,
+        healthy_polls: usize,
+        healthy_output_polls: usize,
+        healthy_capture_calls: usize,
         healthy_batches: usize,
         healthy_last_batch_ms: u128,
+        healthy_start_delay_p99_us: u64,
+        healthy_start_delay_max_us: u64,
+        healthy_start_delay_over_threshold: usize,
+        healthy_poll_interval_p99_us: u64,
+        healthy_poll_interval_max_us: u64,
+        healthy_poll_interval_over_threshold: usize,
+        healthy_state: Option<TrackHealthState>,
+        healthy_quarantined: usize,
         slow_capture_calls: usize,
-        healthy_capture_calls: usize,
         slow_force_keyframe_calls: usize,
         healthy_force_keyframe_calls: usize,
+        slow_state: Option<TrackHealthState>,
+        slow_quarantine_reason: Option<TrackQuarantineReason>,
+        slow_quarantined_observed: bool,
+        slow_overruns: u64,
+        slow_attempts: u64,
+        slow_failures: u64,
+        slow_consecutive_failures: u32,
+        slow_consecutive_no_output_overruns: u32,
         slow_quarantined: bool,
-        healthy_quarantined: usize,
         quarantine_error: Option<String>,
         removed_slow_track: bool,
     }
 
-    fn percentile_95_us(values: &mut [u64]) -> u64 {
+    fn percentile_us(values: &mut [u64], percent: usize) -> u64 {
+        // Empty slices happen when the run records fewer than two healthy polls; never underflow.
+        if values.is_empty() {
+            return 0;
+        }
         values.sort_unstable();
-        values[(values.len() - 1) * 95 / 100]
+        values[(values.len() - 1) * percent / 100]
     }
 
-    async fn run_realtime_media_load(
-        slow_delay: Option<Duration>,
-        duration: Duration,
-    ) -> RealtimeLoadReport {
+    async fn run_realtime_media_load(mode: RealtimeMode, duration: Duration) -> RealtimeLoadReport {
         let state = Arc::new(Mutex::new({
             let mut state =
                 FakeMediaBackendState::new(e10_profile(VideoCodec::H264, ChromaFormat::Yuv420));
-            if let Some(delay) = slow_delay {
-                state.capture_delay.insert(0, delay);
+            // Exercise non-keyframe sequences with a fixed keyframe period in acceptance runs.
+            state.keyframe_period = 24;
+            match mode {
+                RealtimeMode::Baseline => {}
+                RealtimeMode::SlowProducer => {
+                    state.capture_delay.insert(0, REALTIME_SLOW_DELAY);
+                }
+                RealtimeMode::SlowFailure => {
+                    state.capture_delay.insert(0, REALTIME_SLOW_DELAY);
+                    state.failing_displays.insert(0);
+                }
             }
             state
         }));
@@ -7736,8 +7884,6 @@ mod tests {
 
         let started = Instant::now();
         let deadline = started + duration;
-        let mut healthy_intervals_us = Vec::new();
-        let mut healthy_last: Option<u64> = None;
         let mut healthy_batches = 0usize;
         let mut healthy_last_batch_us = 0u64;
         loop {
@@ -7748,18 +7894,84 @@ mod tests {
             match tokio::time::timeout(remaining, media.shard_rx.recv()).await {
                 Ok(Some(batch)) => {
                     if batch.shards.iter().any(|shard| shard.header.track_id == 2) {
-                        let now_us = started.elapsed().as_micros() as u64;
-                        if let Some(previous) = healthy_last.replace(now_us) {
-                            healthy_intervals_us.push(now_us - previous);
-                        }
                         healthy_batches += 1;
-                        healthy_last_batch_us = now_us;
+                        healthy_last_batch_us = started.elapsed().as_micros() as u64;
                     }
                 }
                 Ok(None) | Err(_) => break,
             }
         }
-        let healthy_p95_us = percentile_95_us(&mut healthy_intervals_us);
+        // Stop the media loop before sampling probes and backend counters so both snapshots
+        // describe the same completed ticks; otherwise a tick finishing between the two reads
+        // makes the backend call counts drift ahead of the recorded observations.
+        media.shutdown();
+        let observations = media.track_probe.lock().clone();
+        let healthy_observations: Vec<&TrackPollObservation> = observations
+            .iter()
+            .filter(|observation| observation.track_id == 2)
+            .collect();
+        let slow_observations: Vec<&TrackPollObservation> = observations
+            .iter()
+            .filter(|observation| observation.track_id == 1)
+            .collect();
+        let healthy_output_polls = healthy_observations
+            .iter()
+            .filter(|observation| observation.result == media_flow::CaptureResult::Output)
+            .count();
+        let mut healthy_start_delays_us: Vec<u64> = healthy_observations
+            .iter()
+            .map(|observation| {
+                observation
+                    .started_at
+                    .saturating_duration_since(observation.planned_at)
+                    .as_micros() as u64
+            })
+            .collect();
+        let mut healthy_poll_intervals_us: Vec<u64> = healthy_observations
+            .windows(2)
+            .map(|pair| {
+                pair[1]
+                    .started_at
+                    .saturating_duration_since(pair[0].started_at)
+                    .as_micros() as u64
+            })
+            .collect();
+        let healthy_start_delay_over_threshold = healthy_start_delays_us
+            .iter()
+            .filter(|delay| **delay > REALTIME_START_DELAY_THRESHOLD_US)
+            .count();
+        let healthy_poll_interval_over_threshold = healthy_poll_intervals_us
+            .iter()
+            .filter(|interval| **interval > REALTIME_POLL_INTERVAL_THRESHOLD_US)
+            .count();
+        let healthy_start_delay_p99_us = percentile_us(&mut healthy_start_delays_us, 99);
+        let healthy_start_delay_max_us = healthy_start_delays_us.last().copied().unwrap_or(0);
+        let healthy_poll_interval_p99_us = percentile_us(&mut healthy_poll_intervals_us, 99);
+        let healthy_poll_interval_max_us = healthy_poll_intervals_us.last().copied().unwrap_or(0);
+        let healthy_state = healthy_observations
+            .last()
+            .map(|observation| observation.health.state);
+        let slow_latest = slow_observations
+            .last()
+            .map(|observation| observation.health);
+        let slow_state = slow_latest.map(|health| health.state);
+        let slow_quarantine_reason = slow_latest
+            .and_then(|health| health.quarantine_reason)
+            .or_else(|| {
+                slow_observations
+                    .iter()
+                    .rev()
+                    .find_map(|observation| observation.quarantined_now)
+            });
+        let slow_quarantined_observed = slow_observations
+            .iter()
+            .any(|observation| observation.health.quarantined);
+        let slow_overruns = slow_latest.map_or(0, |health| health.overruns);
+        let slow_attempts = slow_latest.map_or(0, |health| health.attempts);
+        let slow_failures = slow_latest.map_or(0, |health| health.failures);
+        let slow_consecutive_failures = slow_latest.map_or(0, |health| health.consecutive_failures);
+        let slow_consecutive_no_output_overruns =
+            slow_latest.map_or(0, |health| health.consecutive_no_output_overruns);
         let snapshot = state.lock();
         let slow_capture_calls = snapshot
             .capture_calls
@@ -7803,110 +8015,277 @@ mod tests {
             });
         drop(media);
         RealtimeLoadReport {
-            healthy_p95_us,
+            mode: mode.label(),
+            duration_ms: duration.as_millis(),
+            healthy_polls: healthy_observations.len(),
+            healthy_output_polls,
+            healthy_capture_calls,
             healthy_batches,
             healthy_last_batch_ms: u128::from(healthy_last_batch_us) / 1_000,
+            healthy_start_delay_p99_us,
+            healthy_start_delay_max_us,
+            healthy_start_delay_over_threshold,
+            healthy_poll_interval_p99_us,
+            healthy_poll_interval_max_us,
+            healthy_poll_interval_over_threshold,
+            healthy_state,
+            healthy_quarantined,
             slow_capture_calls,
-            healthy_capture_calls,
             slow_force_keyframe_calls,
             healthy_force_keyframe_calls,
+            slow_state,
+            slow_quarantine_reason,
+            slow_quarantined_observed,
+            slow_overruns,
+            slow_attempts,
+            slow_failures,
+            slow_consecutive_failures,
+            slow_consecutive_no_output_overruns,
             slow_quarantined,
-            healthy_quarantined,
             quarantine_error,
             removed_slow_track,
         }
     }
 
     #[tokio::test]
-    async fn s04_realtime_slow_track_is_throttled_and_isolated_while_healthy_track_streams() {
-        const RUN: Duration = Duration::from_millis(1800);
-        let baseline = run_realtime_media_load(None, RUN).await;
-        let injected = run_realtime_media_load(Some(Duration::from_millis(30)), RUN).await;
+    async fn s04_realtime_load_cools_slow_producers_and_isolates_timeout_while_healthy_track_streams()
+     {
+        let baseline = run_realtime_media_load(RealtimeMode::Baseline, REALTIME_RUN).await;
+        let slow_producer = run_realtime_media_load(RealtimeMode::SlowProducer, REALTIME_RUN).await;
+        let slow_failure = run_realtime_media_load(RealtimeMode::SlowFailure, REALTIME_RUN).await;
+        let duration_ms = REALTIME_RUN.as_millis();
+        // Tick-rate-relative floor instead of a fixed count: require at least 30 polls per second
+        // of the measured window for every healthy/continuous track.
+        let min_ticks = (duration_ms / 1_000 * 30) as usize;
 
         assert!(
-            baseline.healthy_capture_calls >= 100,
+            baseline.healthy_polls >= min_ticks,
             "baseline healthy track must poll continuously: {baseline:?}"
         );
         assert!(
-            baseline.slow_capture_calls >= 100,
+            baseline.healthy_capture_calls >= min_ticks,
+            "baseline healthy track must capture continuously: {baseline:?}"
+        );
+        assert!(
+            baseline.slow_capture_calls >= min_ticks,
             "baseline slow-display track must poll continuously: {baseline:?}"
         );
+        assert_eq!(baseline.mode, "baseline");
         assert_eq!(baseline.healthy_quarantined, 0);
         assert!(!baseline.slow_quarantined);
+        assert_eq!(baseline.slow_state, Some(TrackHealthState::Healthy));
+        assert_eq!(baseline.healthy_state, Some(TrackHealthState::Healthy));
+        assert_eq!(baseline.slow_overruns, 0);
+        assert!(baseline.healthy_start_delay_p99_us <= REALTIME_START_DELAY_THRESHOLD_US);
+        assert!(baseline.healthy_start_delay_max_us <= 60_000);
+        assert!(baseline.healthy_poll_interval_p99_us <= REALTIME_POLL_INTERVAL_THRESHOLD_US);
+        assert!(baseline.healthy_poll_interval_max_us <= 60_000);
+        assert!(baseline.healthy_start_delay_over_threshold <= 2);
+        assert!(baseline.healthy_poll_interval_over_threshold <= 2);
 
-        // At 144 Hz with two tracks the wait timeout is 1 ms and the budget is 17 ms, so a 30 ms
-        // capture blocks the media thread and overruns. Cooldown is max(32 ticks, 500 ms) and the
-        // slow budget quarantines the track after 3 consecutive overruns. Without cooldown the same
-        // 1.8 s window would poll ~50+ times; polling is bounded to the budgeted cooldown windows.
+        // Slow but producing track: every 30 ms poll returns frames, overruns the 17 ms budget
+        // and is cooled for max(32 ticks, 500 ms) without ever being quarantined.
+        let max_slow_polls = (duration_ms / 500) as usize + 3;
         assert!(
-            (2..=3).contains(&injected.slow_capture_calls),
-            "slow track polls must be bounded by cooldown/overrun budget: {injected:?}"
+            (2..=max_slow_polls).contains(&slow_producer.slow_capture_calls),
+            "slow producer polls must be bounded by cooldown windows: {slow_producer:?}"
         );
         assert!(
-            injected.slow_capture_calls * 20 <= baseline.slow_capture_calls,
-            "slow track must be throttled far below the healthy poll rate: {injected:?} vs {baseline:?}"
+            slow_producer.slow_capture_calls * 10 <= baseline.slow_capture_calls,
+            "slow producer must be throttled far below the healthy poll rate: {slow_producer:?} vs {baseline:?}"
         );
+        assert!(!slow_producer.slow_quarantined, "{slow_producer:?}");
         assert!(
-            injected.slow_quarantined,
-            "persistently slow track must be isolated: {injected:?}"
+            !slow_producer.slow_quarantined_observed,
+            "{slow_producer:?}"
         );
-        assert_eq!(injected.healthy_quarantined, 0);
-        assert!(
-            injected
-                .quarantine_error
-                .as_deref()
-                .is_some_and(|error| error.contains("latency budget")),
-            "slow quarantine must carry an explicit latency-budget reason: {injected:?}"
-        );
-        assert!(injected.removed_slow_track);
-        // Configure and SetStreaming each request one keyframe; every resume after cooldown
-        // requests another before the slow track is polled again.
-        assert!(
-            injected.slow_force_keyframe_calls >= baseline.slow_force_keyframe_calls + 1,
-            "cooldown resume must force a keyframe before polling: {injected:?} vs {baseline:?}"
+        assert_eq!(slow_producer.healthy_quarantined, 0);
+        assert!(!slow_producer.removed_slow_track);
+        assert_eq!(slow_producer.slow_state, Some(TrackHealthState::Slow));
+        assert_eq!(slow_producer.slow_quarantine_reason, None);
+        assert_eq!(slow_producer.slow_failures, 0);
+        assert_eq!(slow_producer.slow_consecutive_failures, 0);
+        assert_eq!(slow_producer.slow_consecutive_no_output_overruns, 0);
+        assert_eq!(
+            slow_producer.slow_overruns,
+            slow_producer.slow_capture_calls as u64
         );
         assert_eq!(
-            injected.healthy_force_keyframe_calls,
-            baseline.healthy_force_keyframe_calls
+            slow_producer.slow_attempts,
+            slow_producer.slow_capture_calls as u64
+        );
+        assert!(
+            slow_producer.slow_force_keyframe_calls
+                >= baseline.slow_force_keyframe_calls + slow_producer.slow_capture_calls - 1,
+            "every cooldown resume must force a keyframe before polling: {slow_producer:?} vs {baseline:?}"
+        );
+        assert_eq!(slow_producer.healthy_state, Some(TrackHealthState::Healthy));
+        assert!(
+            slow_producer.healthy_polls * 100 >= baseline.healthy_polls * 85,
+            "healthy track must keep being polled: {slow_producer:?} vs {baseline:?}"
+        );
+        assert!(
+            slow_producer.healthy_batches * 100 >= baseline.healthy_batches * 80,
+            "healthy track must keep emitting frames: {slow_producer:?} vs {baseline:?}"
+        );
+        assert!(slow_producer.healthy_batches >= min_ticks);
+        assert!(
+            slow_producer.healthy_last_batch_ms + 300 >= duration_ms,
+            "healthy track must still present near the end of the run: {slow_producer:?}"
+        );
+        assert!(
+            slow_producer.healthy_start_delay_p99_us <= 90_000,
+            "healthy scheduling delay p99 must stay bounded by one slow block plus jitter: {slow_producer:?}"
+        );
+        assert!(
+            slow_producer.healthy_start_delay_max_us <= 150_000,
+            "healthy scheduling delay max must stay bounded by one slow block plus jitter: {slow_producer:?}"
+        );
+        assert!(
+            slow_producer.healthy_start_delay_over_threshold >= slow_producer.slow_capture_calls,
+            "each slow poll must delay a healthy poll start: {slow_producer:?}"
+        );
+        assert!(
+            slow_producer.healthy_start_delay_over_threshold
+                <= slow_producer.slow_capture_calls + 2,
+            "healthy scheduling stalls must be bounded by the throttled slow polls: {slow_producer:?}"
+        );
+        assert!(slow_producer.healthy_poll_interval_p99_us <= 90_000);
+        assert!(slow_producer.healthy_poll_interval_max_us <= 150_000);
+        assert!(
+            slow_producer.healthy_poll_interval_over_threshold
+                >= slow_producer.slow_capture_calls.saturating_sub(1),
+            "each slow poll must stretch a healthy poll interval: {slow_producer:?}"
+        );
+        assert!(
+            slow_producer.healthy_poll_interval_over_threshold
+                <= slow_producer.slow_capture_calls + 2,
+            "stretched healthy intervals must be bounded by the throttled slow polls: {slow_producer:?}"
         );
 
-        // The healthy track keeps streaming throughout the run and after slow isolation.
+        // Pure timeout without output: three consecutive overruns quarantine the slow track with
+        // an explicit latency-budget reason while the healthy track keeps streaming.
         assert!(
-            injected.healthy_capture_calls >= baseline.healthy_capture_calls / 2,
-            "healthy track must keep being polled: {injected:?} vs {baseline:?}"
+            slow_failure.slow_quarantined,
+            "persistently timed-out track must be isolated: {slow_failure:?}"
+        );
+        assert_eq!(slow_failure.slow_capture_calls, 3, "{slow_failure:?}");
+        assert_eq!(slow_failure.slow_state, Some(TrackHealthState::Quarantined));
+        assert_eq!(
+            slow_failure.slow_quarantine_reason,
+            Some(TrackQuarantineReason::Overruns)
+        );
+        assert_eq!(slow_failure.slow_overruns, 3);
+        assert_eq!(slow_failure.slow_attempts, 3);
+        assert_eq!(slow_failure.slow_failures, 3);
+        assert_eq!(slow_failure.slow_consecutive_failures, 3);
+        assert_eq!(slow_failure.slow_consecutive_no_output_overruns, 3);
+        assert!(slow_failure.slow_quarantined_observed);
+        assert!(
+            slow_failure
+                .quarantine_error
+                .as_deref()
+                .is_some_and(
+                    |error| error.contains("latency budget") && error.contains("without output")
+                ),
+            "slow quarantine must carry an explicit latency-budget reason: {slow_failure:?}"
+        );
+        assert!(slow_failure.removed_slow_track);
+        assert!(slow_failure.slow_force_keyframe_calls >= baseline.slow_force_keyframe_calls + 2);
+        assert_eq!(slow_failure.healthy_quarantined, 0);
+        assert_eq!(slow_failure.healthy_state, Some(TrackHealthState::Healthy));
+        assert!(
+            slow_failure.healthy_polls * 100 >= baseline.healthy_polls * 80,
+            "healthy track must keep being polled after slow isolation: {slow_failure:?} vs {baseline:?}"
+        );
+        assert!(slow_failure.healthy_batches >= min_ticks);
+        assert!(
+            slow_failure.healthy_last_batch_ms + 300 >= duration_ms,
+            "healthy track must still present near the end of the run: {slow_failure:?}"
+        );
+        assert!(slow_failure.healthy_start_delay_p99_us <= 90_000);
+        assert!(slow_failure.healthy_start_delay_max_us <= 150_000);
+        assert!(
+            slow_failure.healthy_start_delay_over_threshold >= slow_failure.slow_capture_calls,
+            "each timed-out poll must delay a healthy poll start: {slow_failure:?}"
         );
         assert!(
-            injected.healthy_batches >= 80,
-            "healthy track must keep emitting frames: {injected:?}"
+            slow_failure.healthy_start_delay_over_threshold <= slow_failure.slow_capture_calls + 2
         );
+        assert!(slow_failure.healthy_poll_interval_p99_us <= 90_000);
+        assert!(slow_failure.healthy_poll_interval_max_us <= 150_000);
         assert!(
-            injected.healthy_last_batch_ms >= 1400,
-            "healthy track must still present near the end of the run: {injected:?}"
+            slow_failure.healthy_poll_interval_over_threshold
+                <= slow_failure.slow_capture_calls + 2
         );
 
-        // The real-time threshold is deliberately looser than the deterministic 20% target because
-        // OS timer jitter dominates here; the ten-minute simulation enforces the exact 20%.
-        assert!(
-            injected.healthy_p95_us * 100 <= baseline.healthy_p95_us * 150,
-            "realtime healthy p95 degraded beyond 50%: baseline={}us injected={}us",
-            baseline.healthy_p95_us,
-            injected.healthy_p95_us
+        println!(
+            "S04 realtime baseline: duration_ms={} healthy_polls={} healthy_output_polls={} healthy_batches={} last_batch_ms={} start_delay_p99_us={} start_delay_max_us={} start_delay_over={} interval_p99_us={} interval_max_us={} interval_over={} slow_polls={} slow_state={:?} healthy_force_keyframes={} slow_force_keyframes={}",
+            baseline.duration_ms,
+            baseline.healthy_polls,
+            baseline.healthy_output_polls,
+            baseline.healthy_batches,
+            baseline.healthy_last_batch_ms,
+            baseline.healthy_start_delay_p99_us,
+            baseline.healthy_start_delay_max_us,
+            baseline.healthy_start_delay_over_threshold,
+            baseline.healthy_poll_interval_p99_us,
+            baseline.healthy_poll_interval_max_us,
+            baseline.healthy_poll_interval_over_threshold,
+            baseline.slow_capture_calls,
+            baseline.slow_state,
+            baseline.healthy_force_keyframe_calls,
+            baseline.slow_force_keyframe_calls,
         );
         println!(
-            "S04 realtime=1800ms baseline_p95_us={} injected_p95_us={} baseline_healthy_batches={} injected_healthy_batches={} baseline_slow_polls={} injected_slow_polls={} baseline_healthy_polls={} injected_healthy_polls={} injected_slow_force_keyframes={} baseline_slow_force_keyframes={} slow_quarantined={} removed={} last_batch_ms={}",
-            baseline.healthy_p95_us,
-            injected.healthy_p95_us,
-            baseline.healthy_batches,
-            injected.healthy_batches,
-            baseline.slow_capture_calls,
-            injected.slow_capture_calls,
-            baseline.healthy_capture_calls,
-            injected.healthy_capture_calls,
-            injected.slow_force_keyframe_calls,
-            baseline.slow_force_keyframe_calls,
-            injected.slow_quarantined,
-            injected.removed_slow_track,
-            injected.healthy_last_batch_ms,
+            "S04 realtime slow_producer: duration_ms={} healthy_polls={} healthy_output_polls={} healthy_batches={} last_batch_ms={} start_delay_p99_us={} start_delay_max_us={} start_delay_over={} interval_p99_us={} interval_max_us={} interval_over={} slow_polls={} slow_state={:?} slow_reason={:?} slow_overruns={} slow_attempts={} slow_failures={} slow_streak={} slow_quarantined={} slow_removed={} slow_force_keyframes={} healthy_force_keyframes={}",
+            slow_producer.duration_ms,
+            slow_producer.healthy_polls,
+            slow_producer.healthy_output_polls,
+            slow_producer.healthy_batches,
+            slow_producer.healthy_last_batch_ms,
+            slow_producer.healthy_start_delay_p99_us,
+            slow_producer.healthy_start_delay_max_us,
+            slow_producer.healthy_start_delay_over_threshold,
+            slow_producer.healthy_poll_interval_p99_us,
+            slow_producer.healthy_poll_interval_max_us,
+            slow_producer.healthy_poll_interval_over_threshold,
+            slow_producer.slow_capture_calls,
+            slow_producer.slow_state,
+            slow_producer.slow_quarantine_reason,
+            slow_producer.slow_overruns,
+            slow_producer.slow_attempts,
+            slow_producer.slow_failures,
+            slow_producer.slow_consecutive_no_output_overruns,
+            slow_producer.slow_quarantined,
+            slow_producer.removed_slow_track,
+            slow_producer.slow_force_keyframe_calls,
+            slow_producer.healthy_force_keyframe_calls,
+        );
+        println!(
+            "S04 realtime slow_failure: duration_ms={} healthy_polls={} healthy_output_polls={} healthy_batches={} last_batch_ms={} start_delay_p99_us={} start_delay_max_us={} start_delay_over={} interval_p99_us={} interval_max_us={} interval_over={} slow_polls={} slow_state={:?} slow_reason={:?} slow_overruns={} slow_attempts={} slow_failures={} slow_streak={} slow_quarantined={} slow_removed={} slow_force_keyframes={} healthy_force_keyframes={}",
+            slow_failure.duration_ms,
+            slow_failure.healthy_polls,
+            slow_failure.healthy_output_polls,
+            slow_failure.healthy_batches,
+            slow_failure.healthy_last_batch_ms,
+            slow_failure.healthy_start_delay_p99_us,
+            slow_failure.healthy_start_delay_max_us,
+            slow_failure.healthy_start_delay_over_threshold,
+            slow_failure.healthy_poll_interval_p99_us,
+            slow_failure.healthy_poll_interval_max_us,
+            slow_failure.healthy_poll_interval_over_threshold,
+            slow_failure.slow_capture_calls,
+            slow_failure.slow_state,
+            slow_failure.slow_quarantine_reason,
+            slow_failure.slow_overruns,
+            slow_failure.slow_attempts,
+            slow_failure.slow_failures,
+            slow_failure.slow_consecutive_no_output_overruns,
+            slow_failure.slow_quarantined,
+            slow_failure.removed_slow_track,
+            slow_failure.slow_force_keyframe_calls,
+            slow_failure.healthy_force_keyframe_calls,
         );
     }
 
