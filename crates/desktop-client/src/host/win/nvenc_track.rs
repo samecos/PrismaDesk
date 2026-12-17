@@ -76,6 +76,11 @@ impl NvencTrack {
         self.encoder.config()
     }
 
+    /// Latest 1-based frame id emitted by the active encoder (`0` before the first frame).
+    pub(crate) fn last_frame_id(&self) -> u32 {
+        self.encoder.last_frame_id()
+    }
+
     /// Returns the active encoder for operations outside the first-frame fallback.
     pub(crate) fn encoder_mut(&mut self) -> &mut dyn VideoEncoderBackend {
         self.encoder.as_mut()
@@ -247,12 +252,15 @@ impl NvencTrack {
             reason = fallback.degradation_reason,
             "first NVENC frame failed; retrying once with H.264 4:2:0"
         );
+        // Continue frame ids from the replaced encoder so the peer never sees a gap.
+        let next_frame_id = self.encoder.last_frame_id().wrapping_add(1);
         let mut replacement = create_encoder(fallback);
         if !replacement.is_hardware() {
             return Err(self.enter_terminal(format!(
                 "H.264 4:2:0 encoder unavailable after first-frame failure: {first_err}"
             )));
         }
+        replacement.set_next_frame_id(next_frame_id);
         replacement.force_keyframe();
         match replacement.encode_frame(frame, true) {
             Ok(outputs) => {
@@ -314,6 +322,7 @@ mod tests {
         force_keyframe_calls: usize,
         reconfigure_calls: usize,
         failures_left: usize,
+        partial_failures_left: usize,
         terminal_reconfigure: bool,
         reject_reconfigure: bool,
     }
@@ -322,6 +331,8 @@ mod tests {
         cfg: NvencSessionConfig,
         hardware: bool,
         calls: Arc<Mutex<FakeCalls>>,
+        next_frame_id: u32,
+        last_emitted_frame_id: u32,
     }
 
     impl FakeEncoder {
@@ -330,6 +341,8 @@ mod tests {
                 cfg,
                 hardware: true,
                 calls,
+                next_frame_id: 1,
+                last_emitted_frame_id: 0,
             }
         }
 
@@ -370,11 +383,23 @@ mod tests {
             Ok(())
         }
 
+        fn last_frame_id(&self) -> u32 {
+            self.last_emitted_frame_id
+        }
+
+        fn set_next_frame_id(&mut self, next_frame_id: u32) {
+            self.next_frame_id = next_frame_id;
+            self.last_emitted_frame_id = next_frame_id.wrapping_sub(1);
+        }
+
         fn encode_frame(
             &mut self,
             _frame: &CapturedFrame,
             force_idr: bool,
         ) -> Result<Vec<EncodedFrameOutput>, EncoderError> {
+            // Reserve the attempt id before the failure point, mirroring lazy NVENC startup.
+            let frame_id = self.last_emitted_frame_id.wrapping_add(1);
+            self.next_frame_id = frame_id;
             let mut calls = self.calls.lock().unwrap();
             calls.encode_calls += 1;
             calls.forced_ids.push(force_idr);
@@ -382,9 +407,19 @@ mod tests {
                 calls.failures_left -= 1;
                 return Err(EncoderError::NotInitialized);
             }
+            if calls.partial_failures_left > 0 {
+                calls.partial_failures_left -= 1;
+                return Err(EncoderError::NvencCall {
+                    call: "fakeSecondSubstream",
+                    status: 1,
+                    detail: "injected unreturned partial output".into(),
+                });
+            }
+            self.last_emitted_frame_id = frame_id;
+            self.next_frame_id = frame_id.wrapping_add(1);
             Ok(vec![EncodedFrameOutput {
                 substream_id: 0,
-                frame_id: 1,
+                frame_id,
                 is_keyframe: force_idr,
                 is_intra_refresh: false,
                 host_encode_us: 10,
@@ -501,6 +536,7 @@ mod tests {
             .expect("the single H.264 4:2:0 retry must succeed");
         assert!(step.fallback_applied);
         assert_eq!(step.outputs.len(), 1);
+        assert_eq!(step.outputs[0].frame_id, 1);
         assert!(step.outputs[0].is_keyframe, "the retry must force an IDR");
 
         // Original encoder was attempted exactly once and never reconfigured.
@@ -1388,5 +1424,55 @@ mod tests {
         assert!(!step.fallback_applied);
         assert_eq!(calls.lock().unwrap().encode_calls, 1);
         assert_eq!(track.config().codec, VideoCodec::Hevc);
+    }
+
+    #[test]
+    fn fallback_replacement_continues_frame_ids_from_the_old_encoder() {
+        let initial_cfg = hevc_444_config();
+        let calls = Arc::new(Mutex::new(FakeCalls::default()));
+        let mut track =
+            NvencTrack::new(Box::new(FakeEncoder::new(initial_cfg.clone(), calls.clone())));
+
+        let first = track
+            .encode_frame(&frame(), false, |_| {
+                panic!("healthy track must not rebuild")
+            })
+            .expect("the first frame succeeds");
+        assert_eq!(first.outputs[0].frame_id, 1);
+        assert!(!first.fallback_applied);
+
+        // Reconfigure re-arms first-frame handling while keeping the old frame counter.
+        track
+            .reconfigure(initial_cfg)
+            .expect("a non-terminal track accepts a reconfigure");
+        calls.lock().unwrap().partial_failures_left = 1;
+
+        let replacement_calls = Arc::new(Mutex::new(FakeCalls::default()));
+        let factory = {
+            let replacement_calls = replacement_calls.clone();
+            move |cfg: NvencSessionConfig| -> Box<dyn VideoEncoderBackend> {
+                Box::new(FakeEncoder::new(cfg, replacement_calls.clone()))
+            }
+        };
+        let step = track
+            .encode_frame(&frame(), false, factory)
+            .expect("the single H.264 retry succeeds");
+        assert!(step.fallback_applied);
+        assert_eq!(
+            step.outputs[0].frame_id, 2,
+            "an unreturned partial attempt must not consume a wire frame id"
+        );
+        assert!(
+            step.outputs[0].is_keyframe,
+            "the replacement must restart the reference chain with IDR"
+        );
+
+        let next = track
+            .encode_frame(&frame(), false, |_| {
+                panic!("no second rebuild may happen")
+            })
+            .expect("the replacement keeps encoding");
+        assert_eq!(next.outputs[0].frame_id, 3);
+        assert_eq!(replacement_calls.lock().unwrap().encode_calls, 2);
     }
 }

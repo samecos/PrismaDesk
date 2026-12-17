@@ -150,7 +150,12 @@ mod tests {
         assert_eq!(cfg_av1.codec, VideoCodec::Av1);
         assert_eq!(cfg_av1.chroma, ChromaFormat::Yuv444Native);
         assert_eq!(cfg_av1.chroma_format_idc, 3);
-        assert_eq!(cfg_av1.bit_depth, ColorBitDepth::Bit10Hdr);
+        assert_eq!(cfg_av1.bit_depth, ColorBitDepth::Bit8Sdr);
+        assert!(
+            cfg_av1
+                .degradation_reason
+                .is_some_and(|reason| { reason.contains("HDR10") && reason.contains("8-bit SDR") })
+        );
         assert_eq!(cfg_av1.tuning_info, NvEncTuningInfo::UltraLowLatency);
         assert!(cfg_av1.zero_reorder_delay);
         assert!(cfg_av1.intra_refresh);

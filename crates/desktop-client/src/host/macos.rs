@@ -7,8 +7,12 @@
 //!
 //! Compiled only on macOS (`#[cfg(target_os = "macos")]` in `host::mod`). Each configured
 //! `display_id` owns one `Track` with an `SCStream` and a `VtEncoder`. Output is always 8-bit SDR
-//! 4:2:0 (`ChromaFormat::Yuv420`, `ColorBitDepth::Bit8Sdr`): HEVC when the peer advertises HEVC /
-//! AV1 4:4:4 or Dual-NV12 support, otherwise H.264 (VideoToolbox has no AV1 encoder on this path).
+//! 4:2:0 (`ChromaFormat::Yuv420`, `ColorBitDepth::Bit8Sdr`) and reports
+//! `EncodeQualityMode::AdaptiveWan`. Legacy clients without a V2 4:2:0 advertisement are sent
+//! HEVC only when they advertise native HEVC 4:4:4 hardware decode (`supports_hevc_444_hw`),
+//! otherwise H.264. Clients with V2 4:2:0 capabilities are honoured by their explicit bits; a
+//! client that declared H.264 4:2:0 undecodable without an HEVC alternative is rejected
+//! (VideoToolbox has no AV1 encoder on this path).
 //!
 //! Entry point: `MacBackend::new`, created on the session's media thread through
 //! `host::create_backend`. Screen capture requires the Screen Recording permission and input
@@ -153,6 +157,57 @@ impl Modifiers {
     }
 }
 
+/// Requested and actual quality report recorded for one macOS 4:2:0 track.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MacQualityReport {
+    /// Quality tier requested by the controller.
+    pub requested: EncodeQualityMode,
+    /// Quality tier reported to the peer.
+    pub actual: EncodeQualityMode,
+    /// Why the reported tier differs from the request, if it does.
+    pub degradation_reason: Option<&'static str>,
+}
+
+/// Picks the codec for a macOS 4:2:0 track from the peer capabilities.
+///
+/// Legacy clients (no V2 `supports_420` advertisement) infer HEVC only from
+/// `supports_hevc_444_hw`; AV1 4:4:4 or the Dual-NV12 shader alone never imply HEVC decoding.
+/// V2 clients use their explicit per-codec bits and the H.264 4:2:0 choice is checked against
+/// that declaration so an H.264-undecodable client is rejected explicitly.
+fn select_420_codec(caps: &ClientCaps) -> Result<VideoCodec, String> {
+    match caps.supports_420 {
+        Some(declared) => {
+            if declared.hevc {
+                Ok(VideoCodec::Hevc)
+            } else if declared.h264 {
+                Ok(VideoCodec::H264)
+            } else {
+                Err(format!(
+                    "client declared H.264 4:2:0 undecodable and VideoToolbox has no common 4:2:0 codec: {declared:?}"
+                ))
+            }
+        }
+        None if caps.supports_hevc_444_hw => Ok(VideoCodec::Hevc),
+        None => Ok(VideoCodec::H264),
+    }
+}
+
+/// Builds the recorded quality report for one macOS 4:2:0 track.
+///
+/// VideoToolbox output on this path is always 8-bit 4:2:0, so the reported tier is unified to
+/// `AdaptiveWan`; the original request and any downgrade reason are recorded separately.
+fn mac_quality_report(requested: EncodeQualityMode) -> MacQualityReport {
+    let actual = EncodeQualityMode::AdaptiveWan;
+    let degradation_reason = (actual != requested).then_some(
+        "macOS VideoToolbox encodes 8-bit 4:2:0; reporting the adaptive tier for a non-adaptive quality request",
+    );
+    MacQualityReport {
+        requested,
+        actual,
+        degradation_reason,
+    }
+}
+
 /// macOS `HostBackend` implementation backed by ScreenCaptureKit and VideoToolbox.
 pub struct MacBackend {
     /// Shareable displays discovered at construction; pointer coordinates resolve through it.
@@ -161,6 +216,8 @@ pub struct MacBackend {
     topology: DisplayTopology,
     /// Active encoders keyed by `display_id` (one `SCStream` per display).
     tracks: BTreeMap<u32, Track>,
+    /// Requested and actual quality tiers recorded by `display_id`.
+    quality_reports: BTreeMap<u32, MacQualityReport>,
     /// Number of input events passed to `inject_input` so far.
     injected: u64,
     /// Last pointer position in global points, updated by mouse-move events and used for button
@@ -682,6 +739,15 @@ fn shareable_content() -> Result<Retained<SCShareableContent>, String> {
 }
 
 impl MacBackend {
+    /// Returns the recorded quality report for `display_id`, if its track is active.
+    ///
+    /// The peer-facing profile always reports `AdaptiveWan`; this keeps the controller's
+    /// requested tier and any degradation reason available for diagnostics and tests.
+    #[allow(dead_code)]
+    pub fn quality_report(&self, display_id: u32) -> Option<MacQualityReport> {
+        self.quality_reports.get(&display_id).copied()
+    }
+
     /// Discovers shareable displays through ScreenCaptureKit and builds the backend.
     ///
     /// Each display's pixel size comes from its `CGDisplayMode` (falling back to
@@ -774,6 +840,7 @@ impl MacBackend {
             displays,
             topology,
             tracks: BTreeMap::new(),
+            quality_reports: BTreeMap::new(),
             injected: 0,
             last_point,
             modifiers: Modifiers::default(),
@@ -970,32 +1037,17 @@ impl HostBackend for MacBackend {
             .find(|d| d.id == display_id)
             .ok_or_else(|| format!("没有显示器 {display_id}"))?;
         let fps = target_fps.clamp(15, 120);
-        // Pick HEVC when the peer advertises any 4:4:4-class decode capability (native HEVC/AV1
-        // 4:4:4 or the Dual-NV12 shader path); otherwise fall back to H.264 4:2:0 because a
-        // Windows client without ffmpeg has no HEVC decoder unless a store extension is installed.
-        // Clients that declared per-codec 4:2:0 capabilities use those instead. The advertised
-        // profile is still 8-bit 4:2:0 regardless of codec; VideoToolbox has no AV1 encoder, so a
-        // client that declared H.264 4:2:0 undecodable and has no VideoToolbox-encodable 4:2:0
-        // codec in common is rejected instead of receiving an undecodable H.264 stream.
-        let codec = match caps.supports_420 {
-            Some(declared) if declared.hevc => VideoCodec::Hevc,
-            Some(declared) if declared.h264 => VideoCodec::H264,
-            Some(declared) => {
-                return Err(format!(
-                    "client declared H.264 4:2:0 undecodable and VideoToolbox has no common 4:2:0 codec: {declared:?}"
-                ));
-            }
-            None => {
-                if caps.supports_hevc_444_hw
-                    || caps.supports_av1_444_hw
-                    || caps.supports_dual_nv12_shader
-                {
-                    VideoCodec::Hevc
-                } else {
-                    VideoCodec::H264
-                }
-            }
-        };
+        let codec = select_420_codec(&caps)?;
+        let quality_report = mac_quality_report(quality);
+        if quality_report.actual != quality_report.requested {
+            warn!(
+                display_id,
+                requested_quality = ?quality_report.requested,
+                actual_quality = ?quality_report.actual,
+                reason = quality_report.degradation_reason,
+                "video quality request degraded on macOS 4:2:0 track"
+            );
+        }
         let encoder = VtEncoder::new(info.width, info.height, fps, max_bitrate_kbps, codec)?;
 
         let latest: LatestFrame = Arc::new(StdMutex::new(None));
@@ -1069,13 +1121,16 @@ impl HostBackend for MacBackend {
             codec,
             chroma: ChromaFormat::Yuv420,
             bit_depth: ColorBitDepth::Bit8Sdr,
-            quality_mode: quality,
+            // macOS always produces 8-bit 4:2:0 on this path; report the unified adaptive tier
+            // and keep the requested tier plus degradation reason in `quality_reports`.
+            quality_mode: quality_report.actual,
             width: info.width,
             height: info.height,
             target_fps: fps,
             max_bitrate_kbps,
             intra_refresh: false,
         };
+        self.quality_reports.insert(display_id, quality_report);
         self.tracks.insert(
             display_id,
             Track {
@@ -1093,6 +1148,7 @@ impl HostBackend for MacBackend {
     }
 
     fn close_track(&mut self, display_id: u32) {
+        self.quality_reports.remove(&display_id);
         if let Some(track) = self.tracks.remove(&display_id) {
             // SAFETY: `track.stream` is a live stream owned by this track; a `None` completion
             // handler is allowed.
@@ -1337,5 +1393,95 @@ mod tests {
         assert!(matches!(mac_keycode(0xA0).unwrap().1, ModifierKey::Shift));
         assert!(matches!(mac_keycode(0x5B).unwrap().1, ModifierKey::Command));
         assert!(mac_keycode(0x07).is_none());
+    }
+
+    use prismadesk_proto::Chroma420Caps;
+
+    fn caps_with_420(supports_420: Option<Chroma420Caps>) -> ClientCaps {
+        ClientCaps {
+            supports_420,
+            ..ClientCaps::default()
+        }
+    }
+
+    #[test]
+    fn legacy_capabilities_only_infer_hevc_from_supports_hevc_444_hw() {
+        assert_eq!(
+            select_420_codec(&ClientCaps::default()).expect("legacy default picks H.264"),
+            VideoCodec::H264
+        );
+        let av1_only = ClientCaps {
+            supports_av1_444_hw: true,
+            ..ClientCaps::default()
+        };
+        assert_eq!(
+            select_420_codec(&av1_only).expect("AV1 4:4:4 alone does not imply HEVC"),
+            VideoCodec::H264
+        );
+        let dual_only = ClientCaps {
+            supports_dual_nv12_shader: true,
+            ..ClientCaps::default()
+        };
+        assert_eq!(
+            select_420_codec(&dual_only).expect("Dual-NV12 alone does not imply HEVC"),
+            VideoCodec::H264
+        );
+        let hevc = ClientCaps {
+            supports_hevc_444_hw: true,
+            ..ClientCaps::default()
+        };
+        assert_eq!(
+            select_420_codec(&hevc).expect("legacy HEVC 4:4:4 implies HEVC 4:2:0"),
+            VideoCodec::Hevc
+        );
+    }
+
+    #[test]
+    fn v2_420_capabilities_choose_explicitly_and_reject_h264_undecodable_clients() {
+        let hevc = caps_with_420(Some(Chroma420Caps {
+            h264: false,
+            hevc: true,
+            av1: false,
+        }));
+        assert_eq!(
+            select_420_codec(&hevc).expect("HEVC declared decodable"),
+            VideoCodec::Hevc
+        );
+
+        let h264 = caps_with_420(Some(Chroma420Caps {
+            h264: true,
+            hevc: false,
+            av1: true,
+        }));
+        assert_eq!(
+            select_420_codec(&h264).expect("H.264 declared decodable"),
+            VideoCodec::H264
+        );
+
+        let none = caps_with_420(Some(Chroma420Caps {
+            h264: false,
+            hevc: false,
+            av1: true,
+        }));
+        let err = select_420_codec(&none).expect_err("no common VideoToolbox 4:2:0 codec");
+        assert!(err.contains("H.264 4:2:0"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn mac_quality_report_records_requested_actual_and_degradation_reason() {
+        let adaptive = mac_quality_report(EncodeQualityMode::AdaptiveWan);
+        assert_eq!(adaptive.requested, EncodeQualityMode::AdaptiveWan);
+        assert_eq!(adaptive.actual, EncodeQualityMode::AdaptiveWan);
+        assert_eq!(adaptive.degradation_reason, None);
+
+        for requested in [
+            EncodeQualityMode::HardwareLossless,
+            EncodeQualityMode::VisualLossless444,
+        ] {
+            let report = mac_quality_report(requested);
+            assert_eq!(report.requested, requested);
+            assert_eq!(report.actual, EncodeQualityMode::AdaptiveWan);
+            assert!(report.degradation_reason.is_some());
+        }
     }
 }

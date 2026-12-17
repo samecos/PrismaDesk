@@ -27,18 +27,19 @@ pub mod videotoolbox;
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use parking_lot::Mutex;
-use prismadesk_proto::{ChromaFormat, VideoCodec};
-#[cfg(windows)]
+use parking_lot::{Mutex, RwLock};
+use prismadesk_client_core::ClientCodecCapabilitiesSpec;
+use prismadesk_proto::{Chroma420Caps, ChromaFormat, VideoCodec};
 use tracing::warn;
 
+use crate::host::backend::format_tag;
 use crate::viewer::EncodedChunk;
 
 /// Extended encoded frame descriptor carrying optional Dual-NV12 auxiliary chroma bitstream and
@@ -707,25 +708,39 @@ pub fn supports_d3d11_dual_nv12() -> bool {
     }
 }
 
-/// Conclusive Media Foundation probe of per-codec 4:2:0 decoder availability.
+/// Three-state result of probing one codec's 4:2:0 decoder support.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum DecodeSupport {
+    /// A usable decoder was found and activated.
+    Supported,
+    /// Enumeration succeeded and conclusively found no decoder.
+    Unsupported,
+    /// Probing failed (enumeration, activation, or platform initialisation failure); the result
+    /// is inconclusive and must be treated conservatively.
+    Unknown,
+}
+
+/// Media Foundation probe of per-codec 4:2:0 decoder availability.
 ///
-/// `None` from [`probe_420_decoders`] means the probe could not run conclusively and callers
-/// must stay conservative (assume H.264 4:2:0 remains decodable).
+/// Each codec carries its own three-state result. `None` from [`probe_420_decoders`] still means
+/// the platform has no probe (non-Windows), and callers must stay conservative there too.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(dead_code)]
 pub struct Decoder420Probe {
-    /// Media Foundation can decode H.264 4:2:0.
-    pub h264: bool,
-    /// Media Foundation can decode HEVC 4:2:0.
-    pub hevc: bool,
-    /// Media Foundation can decode AV1 4:2:0.
-    pub av1: bool,
+    /// Media Foundation H.264 4:2:0 decode support.
+    pub h264: DecodeSupport,
+    /// Media Foundation HEVC 4:2:0 decode support.
+    pub hevc: DecodeSupport,
+    /// Media Foundation AV1 4:2:0 decode support.
+    pub av1: DecodeSupport,
 }
 
 /// Probes the platform decoder for per-codec 4:2:0 support.
 ///
-/// Returns `None` when the probe is inconclusive or the platform has no Media Foundation probe
-/// (non-Windows targets).
+/// Returns `None` on targets without a Media Foundation probe (non-Windows). On Windows every
+/// codec has an explicit [`DecodeSupport`] state; transient failures stay [`DecodeSupport::Unknown`]
+/// and are not cached.
 #[allow(dead_code)]
 pub fn probe_420_decoders() -> Option<Decoder420Probe> {
     #[cfg(windows)]
@@ -735,6 +750,272 @@ pub fn probe_420_decoders() -> Option<Decoder420Probe> {
     #[cfg(not(windows))]
     {
         None
+    }
+}
+
+/// Decode-side snapshot of the capabilities this client advertised to the host.
+///
+/// Mirrors the host negotiator's view of the same bits, so the decode gate drops exactly the
+/// formats the host could have been told this client cannot decode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeclaredDecodeCaps {
+    /// Whether the client declared native HEVC 4:4:4 hardware decode.
+    supports_hevc_444_hw: bool,
+    /// Whether the client declared native AV1 4:4:4 hardware decode.
+    supports_av1_444_hw: bool,
+    /// Whether the client declared GPU Dual-NV12 reconstruction.
+    supports_dual_nv12_shader: bool,
+    /// Explicit V2 per-codec 4:2:0 bits; `None` for the legacy advertisement.
+    supports_420: Option<Chroma420Caps>,
+}
+
+impl DeclaredDecodeCaps {
+    /// Builds the decode-side snapshot from a capability advertisement.
+    pub fn from_spec(spec: ClientCodecCapabilitiesSpec) -> Self {
+        Self {
+            supports_hevc_444_hw: spec.supports_hevc_444_hw,
+            supports_av1_444_hw: spec.supports_av1_444_hw,
+            supports_dual_nv12_shader: spec.supports_dual_nv12_shader,
+            supports_420: spec.supports_420,
+        }
+    }
+
+    /// Whether the client declared `codec` decodable in single-stream 4:2:0.
+    ///
+    /// Legacy clients (no V2 advertisement) infer HEVC/AV1 4:2:0 from their native 4:4:4 bits,
+    /// exactly like the host backend.
+    fn decodes_420(&self, codec: VideoCodec) -> bool {
+        match self.supports_420 {
+            Some(declared) => match codec {
+                VideoCodec::H264 => declared.h264,
+                VideoCodec::Hevc => declared.hevc,
+                VideoCodec::Av1 => declared.av1,
+            },
+            None => match codec {
+                VideoCodec::H264 => true,
+                VideoCodec::Hevc => self.supports_hevc_444_hw,
+                VideoCodec::Av1 => self.supports_av1_444_hw,
+            },
+        }
+    }
+
+    /// Whether the client declared it can decode `(codec, chroma)`.
+    fn allows(&self, codec: VideoCodec, chroma: ChromaFormat) -> bool {
+        match (codec, chroma) {
+            (VideoCodec::H264, ChromaFormat::Yuv420) => self.decodes_420(VideoCodec::H264),
+            (VideoCodec::Hevc, ChromaFormat::Yuv420) => self.decodes_420(VideoCodec::Hevc),
+            (VideoCodec::Av1, ChromaFormat::Yuv420) => self.decodes_420(VideoCodec::Av1),
+            (VideoCodec::Hevc, ChromaFormat::Yuv444Native) => self.supports_hevc_444_hw,
+            (VideoCodec::Av1, ChromaFormat::Yuv444Native) => self.supports_av1_444_hw,
+            (
+                codec @ (VideoCodec::H264 | VideoCodec::Hevc | VideoCodec::Av1),
+                ChromaFormat::Yuv444DualNv12,
+            ) => self.supports_dual_nv12_shader && self.decodes_420(codec),
+            _ => false,
+        }
+    }
+
+    /// Whether the client declared it can decode the wire format encoded as `format_tag`.
+    ///
+    /// The high nibble is the codec (`0 = HEVC`, `1 = AV1`, `2 = H.264`) and the low nibble the
+    /// chroma pipeline (`0 = Native`, `1 = Dual-NV12`, `2 = 4:2:0`, `3 = LosslessDirtyTile`), as
+    /// pinned by `host::backend::format_tag`. Unknown nibbles are rejected conservatively.
+    pub fn allows_format_tag(&self, format_tag: u16) -> bool {
+        let codec = match format_tag >> 4 {
+            0 => VideoCodec::Hevc,
+            1 => VideoCodec::Av1,
+            2 => VideoCodec::H264,
+            _ => return false,
+        };
+        let chroma = match format_tag & 0x0f {
+            0 => ChromaFormat::Yuv444Native,
+            1 => ChromaFormat::Yuv444DualNv12,
+            2 => ChromaFormat::Yuv420,
+            3 => ChromaFormat::LosslessDirtyTile,
+            _ => return false,
+        };
+        self.allows(codec, chroma)
+    }
+}
+
+/// Capabilities last published by [`publish_declared_caps`]; `None` until the viewer advertises
+/// them, in which case the decode gate is permissive and preserves the pre-gate behaviour.
+static DECLARED_DECODE_CAPS: OnceLock<RwLock<Option<DeclaredDecodeCaps>>> = OnceLock::new();
+
+/// Publishes the capability advertisement this client is about to send to the host so the
+/// decoder entry points can enforce it locally.
+pub fn publish_declared_caps(spec: ClientCodecCapabilitiesSpec) {
+    let caps = DeclaredDecodeCaps::from_spec(spec);
+    *DECLARED_DECODE_CAPS
+        .get_or_init(|| RwLock::new(None))
+        .write() = Some(caps);
+}
+
+/// Returns the last published decode capability snapshot, if any.
+fn declared_decode_caps() -> Option<DeclaredDecodeCaps> {
+    DECLARED_DECODE_CAPS.get().and_then(|lock| *lock.read())
+}
+
+/// Minimum interval between warnings about frames dropped by a [`DecodeGate`].
+pub const DROPPED_FORMAT_WARN_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Drops encoded frames whose `(codec, chroma)` format was not declared decodable.
+///
+/// Dropping happens before any decoder session is created, so an incompatible format neither
+/// allocates a decoder nor terminates the decode thread. The gate re-checks every frame, so
+/// once a track is reconfigured to a decodable format the same decoder loop resumes decoding.
+#[derive(Debug)]
+pub struct DecodeGate {
+    /// Capabilities advertised by the viewer; `None` allows every format.
+    declared: Option<DeclaredDecodeCaps>,
+    /// Total frames rejected by this gate.
+    dropped: u64,
+    /// Number of warnings emitted so far (rate-limited by `warn_interval`).
+    warnings: u64,
+    /// When the most recent warning was emitted.
+    last_warn: Option<Instant>,
+    /// Minimum interval between warnings; zero warns on every dropped frame.
+    warn_interval: Duration,
+}
+
+impl DecodeGate {
+    /// Creates a gate from the capabilities last published by the viewer.
+    pub fn from_declared() -> Self {
+        Self::new(declared_decode_caps(), DROPPED_FORMAT_WARN_INTERVAL)
+    }
+
+    /// Creates a gate with explicit capabilities and warning interval.
+    fn new(declared: Option<DeclaredDecodeCaps>, warn_interval: Duration) -> Self {
+        Self {
+            declared,
+            dropped: 0,
+            warnings: 0,
+            last_warn: None,
+            warn_interval,
+        }
+    }
+
+    /// Creates the legacy permissive gate used before a connection publishes its capabilities.
+    pub(crate) fn permissive() -> Self {
+        Self::new(None, DROPPED_FORMAT_WARN_INTERVAL)
+    }
+
+    /// Replaces the advertised snapshot used by this gate.
+    pub(crate) fn set_declared(&mut self, spec: ClientCodecCapabilitiesSpec) {
+        self.declared = Some(DeclaredDecodeCaps::from_spec(spec));
+    }
+
+    /// Returns `true` when `chunk` may be handed to the decoder.
+    pub fn accepts(&mut self, chunk: &EncodedChunk) -> bool {
+        self.accepts_with_format_tag(chunk, format_tag(chunk.codec, chunk.chroma))
+    }
+
+    /// Returns `true` when the original wire `format_tag` is declared decodable.
+    ///
+    /// The viewer passes the unmodified shard tag here so tolerant legacy parsing cannot turn an
+    /// unknown nibble into a supported codec that bypasses this gate. Direct decoder callers
+    /// without a wire tag retain the historical enum-derived check through `accepts`. Drops are
+    /// counted and warned at the same rate regardless of which entry point rejected the frame.
+    pub fn accepts_with_format_tag(&mut self, chunk: &EncodedChunk, tag: u16) -> bool {
+        let Some(declared) = self.declared else {
+            return true;
+        };
+        if declared.allows_format_tag(tag) {
+            return true;
+        }
+        self.reject(chunk, tag)
+    }
+
+    /// Validates both original tags of a Dual-NV12 pair and requires matching codec/chroma.
+    /// Without a declaration this retains the legacy tolerant pairing behavior.
+    pub fn accepts_dual_with_format_tags(
+        &mut self,
+        chunk: &EncodedChunk,
+        primary_tag: u16,
+        aux_tag: u16,
+    ) -> bool {
+        let Some(declared) = self.declared else {
+            return true;
+        };
+        let primary_allowed = declared.allows_format_tag(primary_tag);
+        let aux_allowed = declared.allows_format_tag(aux_tag);
+        if chunk.chroma == ChromaFormat::Yuv444DualNv12
+            && primary_tag == aux_tag
+            && primary_allowed
+            && aux_allowed
+        {
+            return true;
+        }
+        self.reject(chunk, if primary_allowed { aux_tag } else { primary_tag })
+    }
+
+    /// Counts and reports a rejected frame, returning `false` for the call site.
+    fn reject(&mut self, chunk: &EncodedChunk, tag: u16) -> bool {
+        self.dropped = self.dropped.saturating_add(1);
+        let due = self
+            .last_warn
+            .is_none_or(|at| at.elapsed() >= self.warn_interval);
+        if due {
+            self.last_warn = Some(Instant::now());
+            self.warnings = self.warnings.saturating_add(1);
+            let tag_hex = format!("0x{tag:02x}");
+            warn!(
+                track_id = chunk.track_id,
+                frame_id = chunk.frame_id,
+                codec = ?chunk.codec,
+                chroma = ?chunk.chroma,
+                format_tag = %tag_hex,
+                dropped_frames = self.dropped,
+                "dropping encoded frame in a format the client declared undecodable; waiting for a compatible stream"
+            );
+        }
+        false
+    }
+
+    /// Number of frames dropped so far.
+    #[cfg(test)]
+    fn dropped(&self) -> u64 {
+        self.dropped
+    }
+
+    /// Number of warnings emitted so far.
+    #[cfg(test)]
+    fn warnings(&self) -> u64 {
+        self.warnings
+    }
+}
+
+/// Outcome of [`recv_allowed`].
+#[derive(Debug)]
+pub enum RecvOutcome {
+    /// Next frame whose format the client declared decodable.
+    Chunk(EncodedChunk),
+    /// The decoder stop flag was set.
+    Stopped,
+    /// The sender side of the channel was dropped.
+    Disconnected,
+}
+
+/// Waits for the next encoded chunk that passes `gate`.
+///
+/// Polls the receiver with [`RECV_POLL`] so the stop flag is observed within that interval.
+/// Chunks rejected by the gate are discarded in place, keeping the decoder thread alive for a
+/// later reconfiguration to a decodable format.
+pub fn recv_allowed(
+    rx: &Receiver<EncodedChunk>,
+    stop: &AtomicBool,
+    gate: &mut DecodeGate,
+) -> RecvOutcome {
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return RecvOutcome::Stopped;
+        }
+        match rx.recv_timeout(RECV_POLL) {
+            Ok(chunk) if gate.accepts(&chunk) => return RecvOutcome::Chunk(chunk),
+            Ok(_) => continue,
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => return RecvOutcome::Disconnected,
+        }
     }
 }
 
@@ -831,5 +1112,187 @@ mod tests {
         assert!(slot.error().is_none());
         slot.set_error("boom");
         assert_eq!(slot.error().as_deref(), Some("boom"));
+    }
+
+    fn chunk(codec: VideoCodec, chroma: ChromaFormat) -> EncodedChunk {
+        EncodedChunk {
+            track_id: 1,
+            frame_id: 1,
+            bitstream: Bytes::from_static(&[0, 0, 0, 1, 0x40, 0x01]),
+            aux_chroma_bitstream: None,
+            width: 64,
+            height: 64,
+            is_keyframe: true,
+            is_intra_refresh: false,
+            codec,
+            chroma,
+        }
+    }
+
+    fn declared(
+        supports_hevc_444_hw: bool,
+        supports_av1_444_hw: bool,
+        supports_dual_nv12_shader: bool,
+        supports_420: Option<Chroma420Caps>,
+    ) -> Option<DeclaredDecodeCaps> {
+        Some(DeclaredDecodeCaps::from_spec(ClientCodecCapabilitiesSpec {
+            supports_hevc_444_hw,
+            supports_av1_444_hw,
+            supports_dual_nv12_shader,
+            supports_hdr10: false,
+            max_refresh_hz: 120,
+            supports_420,
+        }))
+    }
+
+    #[test]
+    fn decode_gate_matches_declared_formats_by_wire_format_tag() {
+        let legacy = declared(false, false, false, None).expect("declared");
+        assert!(legacy.allows_format_tag(format_tag(VideoCodec::H264, ChromaFormat::Yuv420)));
+        assert!(!legacy.allows_format_tag(format_tag(VideoCodec::Hevc, ChromaFormat::Yuv420)));
+        assert!(!legacy.allows_format_tag(format_tag(VideoCodec::Av1, ChromaFormat::Yuv420)));
+        assert!(!legacy.allows_format_tag(format_tag(VideoCodec::Hevc, ChromaFormat::Yuv444Native)));
+        assert!(!legacy.allows_format_tag(0x20)); // H.264 native 4:4:4 is never advertised
+        assert!(!legacy.allows_format_tag(0x21)); // Dual-NV12 needs the shader bit
+        assert!(!legacy.allows_format_tag(0xff)); // unknown codec/chroma nibbles
+
+        let legacy_dual = declared(false, false, true, None).expect("declared");
+        assert!(legacy_dual.allows_format_tag(0x21)); // H.264 Dual-NV12
+        assert!(legacy_dual.allows_format_tag(0x22)); // H.264 4:2:0 always remains decodable
+        assert!(!legacy_dual.allows_format_tag(0x01)); // HEVC Dual-NV12 needs HEVC 4:2:0
+        assert!(!legacy_dual.allows_format_tag(0x11)); // AV1 Dual-NV12 needs AV1 4:2:0
+
+        let legacy_hevc = declared(true, false, false, None).expect("declared");
+        assert!(legacy_hevc.allows_format_tag(0x02)); // HEVC 4:2:0 inferred from 4:4:4
+        assert!(legacy_hevc.allows_format_tag(0x00)); // HEVC native 4:4:4
+        assert!(!legacy_hevc.allows_format_tag(0x12)); // AV1 4:2:0 stays unsupported
+
+        let v2_hevc = declared(
+            false,
+            false,
+            false,
+            Some(Chroma420Caps {
+                h264: false,
+                hevc: true,
+                av1: false,
+            }),
+        )
+        .expect("declared");
+        assert!(v2_hevc.allows_format_tag(0x02));
+        assert!(!v2_hevc.allows_format_tag(0x22));
+        assert!(!v2_hevc.allows_format_tag(0x12));
+        assert!(!v2_hevc.allows_format_tag(0x20)); // H.264 native 4:4:4 is never advertised
+        assert!(!v2_hevc.allows_format_tag(0x00));
+    }
+
+    #[test]
+    fn decode_gate_drops_undecodable_frames_keeps_the_loop_alive_and_resumes_after_reconfiguration() {
+        let caps = declared(
+            false,
+            false,
+            false,
+            Some(Chroma420Caps {
+                h264: false,
+                hevc: true,
+                av1: false,
+            }),
+        );
+        let mut gate = DecodeGate::new(caps, DROPPED_FORMAT_WARN_INTERVAL);
+        let (tx, rx) = mpsc::channel();
+        let stop = AtomicBool::new(false);
+
+        tx.send(chunk(VideoCodec::H264, ChromaFormat::Yuv420)).unwrap();
+        tx.send(chunk(VideoCodec::Av1, ChromaFormat::Yuv420)).unwrap();
+        tx.send(chunk(VideoCodec::Hevc, ChromaFormat::Yuv420)).unwrap();
+
+        match recv_allowed(&rx, &stop, &mut gate) {
+            RecvOutcome::Chunk(got) => {
+                assert_eq!(got.codec, VideoCodec::Hevc);
+                assert_eq!(got.chroma, ChromaFormat::Yuv420);
+            }
+            _ => panic!("the first decodable frame must be delivered"),
+        }
+        assert_eq!(gate.dropped(), 2, "undecodable frames must be discarded");
+        assert_eq!(gate.warnings(), 1, "drops are reported by one rate-limited warning");
+
+        // Undecodable frames keep being dropped without exiting the decoder thread, and once the
+        // track is reconfigured to a decodable format the same loop resumes decoding.
+        tx.send(chunk(VideoCodec::Av1, ChromaFormat::Yuv420)).unwrap();
+        tx.send(chunk(VideoCodec::Hevc, ChromaFormat::Yuv420)).unwrap();
+        match recv_allowed(&rx, &stop, &mut gate) {
+            RecvOutcome::Chunk(got) => assert_eq!(got.codec, VideoCodec::Hevc),
+            _ => panic!("decoding must resume once an allowed format arrives"),
+        }
+        assert_eq!(gate.dropped(), 3);
+        assert_eq!(gate.warnings(), 1, "a second drop within the interval must not warn again");
+
+        drop(tx);
+        assert!(matches!(
+            recv_allowed(&rx, &stop, &mut gate),
+            RecvOutcome::Disconnected
+        ));
+    }
+
+    #[test]
+    fn decode_gate_emits_rate_limited_warnings_and_honours_stop() {
+        let caps = declared(
+            false,
+            false,
+            false,
+            Some(Chroma420Caps {
+                h264: false,
+                hevc: false,
+                av1: false,
+            }),
+        );
+        let mut gate = DecodeGate::new(caps, Duration::ZERO);
+        for _ in 0..3 {
+            assert!(!gate.accepts(&chunk(VideoCodec::H264, ChromaFormat::Yuv420)));
+        }
+        assert_eq!(gate.dropped(), 3);
+        assert_eq!(gate.warnings(), 3, "zero interval allows every drop to warn");
+
+        let (tx, rx) = mpsc::channel();
+        tx.send(chunk(VideoCodec::H264, ChromaFormat::Yuv420)).unwrap();
+        let stop = AtomicBool::new(true);
+        assert!(matches!(
+            recv_allowed(&rx, &stop, &mut gate),
+            RecvOutcome::Stopped
+        ));
+    }
+
+    #[test]
+    fn decode_gate_rejects_an_unknown_original_tag_instead_of_its_h264_alias() {
+        let caps = declared(false, false, false, None);
+        let mut gate = DecodeGate::new(caps, DROPPED_FORMAT_WARN_INTERVAL);
+        let aliased = chunk(VideoCodec::H264, ChromaFormat::Yuv420);
+        assert!(!gate.accepts_with_format_tag(&aliased, 0x32));
+        assert_eq!(gate.dropped(), 1);
+        assert!(gate.accepts_with_format_tag(&aliased, 0x22));
+
+        let mut legacy = DecodeGate::new(None, DROPPED_FORMAT_WARN_INTERVAL);
+        assert!(legacy.accepts_with_format_tag(&aliased, 0x32));
+    }
+
+    #[test]
+    fn decode_gate_requires_matching_declared_dual_nv12_raw_tags() {
+        let caps = declared(true, false, true, None);
+        let mut gate = DecodeGate::new(caps, DROPPED_FORMAT_WARN_INTERVAL);
+        let dual = chunk(VideoCodec::H264, ChromaFormat::Yuv444DualNv12);
+        assert!(gate.accepts_dual_with_format_tags(&dual, 0x21, 0x21));
+        assert!(!gate.accepts_dual_with_format_tags(&dual, 0x21, 0x32));
+        assert!(!gate.accepts_dual_with_format_tags(&dual, 0x21, 0x01));
+        assert_eq!(gate.dropped(), 2);
+
+        let mut legacy = DecodeGate::new(None, DROPPED_FORMAT_WARN_INTERVAL);
+        assert!(legacy.accepts_dual_with_format_tags(&dual, 0x21, 0x32));
+    }
+
+    #[test]
+    fn decode_gate_without_a_declaration_allows_every_format() {
+        let mut gate = DecodeGate::new(None, DROPPED_FORMAT_WARN_INTERVAL);
+        assert!(gate.accepts(&chunk(VideoCodec::H264, ChromaFormat::Yuv420)));
+        assert!(gate.accepts(&chunk(VideoCodec::Av1, ChromaFormat::Yuv444Native)));
+        assert_eq!(gate.dropped(), 0);
     }
 }

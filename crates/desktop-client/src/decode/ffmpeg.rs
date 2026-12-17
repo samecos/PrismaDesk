@@ -20,14 +20,14 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::atomic::AtomicBool;
+use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 use prismadesk_proto::VideoCodec;
 use tracing::{info, warn};
 
-use super::{FrameSlot, RECV_POLL};
+use super::{DecodeGate, FrameSlot, RecvOutcome, recv_allowed};
 use crate::av1;
 use crate::viewer::EncodedChunk;
 
@@ -303,8 +303,10 @@ impl Drop for Session {
 ///
 /// Sets an error in `slot` and returns immediately when no FFmpeg executable was found. If
 /// `primed` is supplied (for example the newest keyframe preserved by a failed Media Foundation
-/// session) it is fed before the loop so the process starts from a decodable picture. The loop
-/// polls the receiver with `RECV_POLL` so the stop flag is observed within that interval.
+/// session) it is fed before the loop so the process starts from a decodable picture. Frames
+/// whose format the client did not declare decodable are dropped before reaching the process.
+/// The loop polls the receiver with [`super::RECV_POLL`] so the stop flag is observed within
+/// that interval.
 pub fn run(
     rx: Receiver<EncodedChunk>,
     slot: Arc<FrameSlot>,
@@ -316,6 +318,7 @@ pub fn run(
         slot.set_error("未找到 ffmpeg：请安装后加入 PATH，或在设置里填写路径");
         return;
     };
+    let mut gate = DecodeGate::from_declared();
     let mut session = Session {
         ffmpeg,
         slot,
@@ -323,21 +326,19 @@ pub fn run(
         av1_scratch: Vec::new(),
     };
     if let Some(first) = primed
+        && gate.accepts(&first)
         && !session.feed(first)
     {
         return;
     }
     loop {
-        if stop.load(Ordering::Relaxed) {
-            break;
-        }
-        let chunk = match rx.recv_timeout(RECV_POLL) {
-            Ok(chunk) => chunk,
-            Err(RecvTimeoutError::Timeout) => continue,
-            Err(RecvTimeoutError::Disconnected) => break,
-        };
-        if !session.feed(chunk) {
-            break;
+        match recv_allowed(&rx, &stop, &mut gate) {
+            RecvOutcome::Chunk(chunk) => {
+                if !session.feed(chunk) {
+                    break;
+                }
+            }
+            RecvOutcome::Stopped | RecvOutcome::Disconnected => break,
         }
     }
 }

@@ -44,7 +44,7 @@ mod media_flow;
 pub(crate) mod track_metrics;
 
 use crate::config::AppConfig;
-use crate::decode::{Decoder, FrameSlot, KeyframeCallback};
+use crate::decode::{DecodeGate, Decoder, FrameSlot, KeyframeCallback};
 
 /// How long to wait for the host to answer `Authenticate` before giving up.
 const AUTH_WAIT: Duration = Duration::from_secs(10);
@@ -282,6 +282,8 @@ pub struct MultiTrackSink {
     spawner: TrackDecoderSpawner,
     /// Session keyframe/RFI recovery callback, attached after the session connects.
     keyframe_cb: Arc<Mutex<Option<KeyframeCallback>>>,
+    /// Session-local gate that sees the original shard tag before decoder creation.
+    decode_gate: Mutex<DecodeGate>,
 }
 
 impl MultiTrackSink {
@@ -313,6 +315,7 @@ impl MultiTrackSink {
             removed_tracks: Mutex::new(BTreeSet::new()),
             spawner,
             keyframe_cb,
+            decode_gate: Mutex::new(DecodeGate::permissive()),
         })
     }
 
@@ -324,7 +327,13 @@ impl MultiTrackSink {
             removed_tracks: Mutex::new(BTreeSet::new()),
             spawner,
             keyframe_cb: Arc::new(Mutex::new(None)),
+            decode_gate: Mutex::new(DecodeGate::permissive()),
         })
+    }
+
+    /// Installs this connection's advertised decode formats before its first frame is routed.
+    pub fn set_decode_capabilities(&self, spec: ClientCodecCapabilitiesSpec) {
+        self.decode_gate.lock().set_declared(spec);
     }
 
     /// Attaches the session's keyframe/RFI recovery callback once `ClientSession` is established.
@@ -356,6 +365,18 @@ impl MultiTrackSink {
             codec: frame.codec,
             chroma: frame.chroma,
         };
+        let accepted = {
+            let mut gate = self.decode_gate.lock();
+            match frame.aux_format_tag {
+                Some(aux_tag) => {
+                    gate.accepts_dual_with_format_tags(&chunk, frame.format_tag, aux_tag)
+                }
+                None => gate.accepts_with_format_tag(&chunk, frame.format_tag),
+            }
+        };
+        if !accepted {
+            return;
+        }
         self.push_chunk(chunk, pts_us);
     }
 
@@ -1017,7 +1038,7 @@ pub fn capabilities(max_fps: u16, has_ffmpeg: bool) -> ClientCodecCapabilitiesSp
             !force_dual && (crate::decode::videotoolbox::supports_hevc_444_hw() || has_ffmpeg);
         let av1_444 = !force_dual && crate::decode::videotoolbox::supports_av1_444_hw();
         let dual_nv12 = crate::decode::videotoolbox::supports_metal_dual_nv12();
-        ClientCodecCapabilitiesSpec {
+        let caps = ClientCodecCapabilitiesSpec {
             supports_hevc_444_hw: hevc_444,
             supports_av1_444_hw: av1_444,
             supports_dual_nv12_shader: dual_nv12,
@@ -1025,7 +1046,9 @@ pub fn capabilities(max_fps: u16, has_ffmpeg: bool) -> ClientCodecCapabilitiesSp
             max_refresh_hz: max_fps.clamp(15, 360),
             // VideoToolbox (or FFmpeg) decodes H.264 4:2:0 on macOS.
             supports_420: None,
-        }
+        };
+        crate::decode::publish_declared_caps(caps);
+        caps
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -1085,6 +1108,7 @@ pub(crate) async fn connect_with_recovery(
         cfg.max_fps,
         crate::decode::find_ffmpeg(&cfg.ffmpeg).is_some(),
     );
+    sinks.tracks.set_decode_capabilities(capabilities);
     let view_mode = SessionViewMode::FullDesktop {
         active_display_ids: Vec::new(),
     };
@@ -1549,6 +1573,218 @@ mod tests {
         );
     }
 
+    fn assemble_raw_format_frame(
+        track_id: u16,
+        configured: bool,
+        format_tag: u16,
+    ) -> AssembledVideoFrame {
+        let mut demuxer = prismadesk_client_core::MultiTrackVideoDemuxer::new();
+        if configured {
+            demuxer.configure_track(prismadesk_proto::VideoTrackConfig {
+                track_id,
+                target_id: u64::from(track_id),
+                codec: VideoCodec::Hevc,
+                chroma: ChromaFormat::Yuv420,
+                bit_depth: prismadesk_proto::ColorBitDepth::Bit8Sdr,
+                quality_mode: prismadesk_proto::EncodeQualityMode::AdaptiveWan,
+                width: 640,
+                height: 480,
+                target_fps: 60,
+                max_bitrate_kbps: 4_000,
+                intra_refresh: false,
+            });
+        }
+        let shards = prismadesk_net::FecVideoPacketizer::new(0)
+            .packetize_frame(
+                track_id,
+                0,
+                1,
+                true,
+                false,
+                7,
+                format_tag,
+                &[0, 0, 0, 1, 0x65],
+            )
+            .expect("packetize one raw-tagged frame");
+        let mut frames = Vec::new();
+        for shard in shards {
+            frames.extend(
+                demuxer
+                    .push_shard(100, 120, shard.header, shard.payload)
+                    .expect("assemble raw-tagged frame")
+                    .frames,
+            );
+        }
+        assert_eq!(frames.len(), 1);
+        frames.remove(0)
+    }
+
+    fn sink_with_decoder_observer() -> (
+        Arc<MultiTrackSink>,
+        Arc<std::sync::atomic::AtomicUsize>,
+        Arc<Mutex<Vec<std_mpsc::Receiver<EncodedChunk>>>>,
+    ) {
+        let spawns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let receivers = Arc::new(Mutex::new(Vec::new()));
+        let sink = MultiTrackSink::with_spawner({
+            let spawns = Arc::clone(&spawns);
+            let receivers = Arc::clone(&receivers);
+            Arc::new(move |_track_id| {
+                spawns.fetch_add(1, Ordering::Relaxed);
+                let (tx, rx) = std_mpsc::channel::<EncodedChunk>();
+                receivers.lock().push(rx);
+                (TrackFrameSender::unbounded(tx), FrameSlot::new(None), None)
+            })
+        });
+        (sink, spawns, receivers)
+    }
+
+    fn assemble_raw_dual_format_frame(
+        track_id: u16,
+        primary_tag: u16,
+        aux_tag: u16,
+        aux_first: bool,
+    ) -> AssembledVideoFrame {
+        let packetizer = prismadesk_net::FecVideoPacketizer::new(0);
+        let primary = packetizer
+            .packetize_frame(track_id, 0, 1, true, false, 7, primary_tag, &[1, 2, 3])
+            .expect("packetize Dual-NV12 primary");
+        let auxiliary = packetizer
+            .packetize_frame(track_id, 1, 1, true, false, 8, aux_tag, &[4, 5, 6])
+            .expect("packetize Dual-NV12 auxiliary");
+        let shards: Vec<_> = if aux_first {
+            auxiliary.into_iter().chain(primary).collect()
+        } else {
+            primary.into_iter().chain(auxiliary).collect()
+        };
+        let mut demuxer = prismadesk_client_core::MultiTrackVideoDemuxer::new();
+        let mut frames = Vec::new();
+        for (index, shard) in shards.into_iter().enumerate() {
+            frames.extend(
+                demuxer
+                    .push_shard(100, 120 + index as u32, shard.header, shard.payload)
+                    .expect("assemble Dual-NV12 pair")
+                    .frames,
+            );
+        }
+        assert_eq!(frames.len(), 1);
+        frames.remove(0)
+    }
+
+    #[test]
+    fn raw_shard_format_tag_is_gated_before_tolerant_codec_mapping() {
+        let declared = ClientCodecCapabilitiesSpec {
+            supports_hevc_444_hw: false,
+            supports_av1_444_hw: false,
+            supports_dual_nv12_shader: false,
+            supports_hdr10: false,
+            max_refresh_hz: 60,
+            supports_420: Some(prismadesk_proto::Chroma420Caps {
+                h264: true,
+                hevc: false,
+                av1: false,
+            }),
+        };
+        let (sink, spawns, receivers) = sink_with_decoder_observer();
+        sink.set_decode_capabilities(declared);
+
+        // An unconfigured track tolerantly maps 0x32 to H.264 4:2:0, but the declared gate must
+        // reject the original unknown codec nibble before a decoder can be constructed.
+        let unknown = assemble_raw_format_frame(9, false, 0x32);
+        assert_eq!(unknown.format_tag, 0x32);
+        assert_eq!(unknown.codec, VideoCodec::H264);
+        assert_eq!(unknown.chroma, ChromaFormat::Yuv420);
+        sink.push_assembled_frame(&unknown);
+        assert_eq!(spawns.load(Ordering::Relaxed), 0);
+        assert!(sink.track_ids().is_empty());
+
+        // Configured tracks retain their existing valid-tag path.
+        let known = assemble_raw_format_frame(10, true, 0x22);
+        sink.push_assembled_frame(&known);
+        assert_eq!(spawns.load(Ordering::Relaxed), 1);
+        let chunk = receivers.lock()[0].try_recv().expect("known H.264 chunk");
+        assert_eq!(chunk.codec, VideoCodec::H264);
+        assert_eq!(chunk.chroma, ChromaFormat::Yuv420);
+
+        // Raw validation also applies after configuration; no second decoder is created.
+        let configured_unknown = assemble_raw_format_frame(11, true, 0x32);
+        sink.push_assembled_frame(&configured_unknown);
+        assert_eq!(spawns.load(Ordering::Relaxed), 1);
+        assert!(!sink.track_ids().contains(&11));
+
+        // Without an advertisement, preserve both the tolerant unconfigured mapping and the
+        // configured-track fallback used by legacy peers.
+        let (legacy, legacy_spawns, legacy_receivers) = sink_with_decoder_observer();
+        let legacy_unknown = assemble_raw_format_frame(21, false, 0x32);
+        legacy.push_assembled_frame(&legacy_unknown);
+        assert_eq!(legacy_spawns.load(Ordering::Relaxed), 1);
+        let chunk = legacy_receivers.lock()[0]
+            .try_recv()
+            .expect("legacy tolerant chunk");
+        assert_eq!(chunk.codec, VideoCodec::H264);
+        assert_eq!(chunk.chroma, ChromaFormat::Yuv420);
+
+        let configured_legacy = assemble_raw_format_frame(22, true, 0x32);
+        legacy.push_assembled_frame(&configured_legacy);
+        assert_eq!(legacy_spawns.load(Ordering::Relaxed), 2);
+        let chunk = legacy_receivers.lock()[1]
+            .try_recv()
+            .expect("legacy configured fallback chunk");
+        assert_eq!(chunk.codec, VideoCodec::Hevc);
+        assert_eq!(chunk.chroma, ChromaFormat::Yuv420);
+    }
+
+    #[test]
+    fn dual_nv12_aux_raw_tag_is_gated_in_both_arrival_orders() {
+        let declared = ClientCodecCapabilitiesSpec {
+            supports_hevc_444_hw: true,
+            supports_av1_444_hw: false,
+            supports_dual_nv12_shader: true,
+            supports_hdr10: false,
+            max_refresh_hz: 60,
+            supports_420: None,
+        };
+        let (sink, spawns, receivers) = sink_with_decoder_observer();
+        sink.set_decode_capabilities(declared);
+
+        for (index, aux_first) in [false, true].into_iter().enumerate() {
+            let track_id = 30 + index as u16;
+            let frame = assemble_raw_dual_format_frame(track_id, 0x21, 0x32, aux_first);
+            assert_eq!(frame.format_tag, 0x21);
+            assert_eq!(frame.aux_format_tag, Some(0x32));
+            sink.push_assembled_frame(&frame);
+            assert_eq!(spawns.load(Ordering::Relaxed), 0);
+            assert!(!sink.track_ids().contains(&track_id));
+        }
+
+        // Both tags are individually decodable here, but different Dual codecs are invalid.
+        let mismatched = assemble_raw_dual_format_frame(32, 0x21, 0x01, false);
+        sink.push_assembled_frame(&mismatched);
+        assert_eq!(spawns.load(Ordering::Relaxed), 0);
+
+        let normal = assemble_raw_dual_format_frame(33, 0x21, 0x21, true);
+        sink.push_assembled_frame(&normal);
+        assert_eq!(spawns.load(Ordering::Relaxed), 1);
+        let chunk = receivers.lock()[0]
+            .try_recv()
+            .expect("normal Dual-NV12 chunk");
+        assert_eq!(chunk.chroma, ChromaFormat::Yuv444DualNv12);
+        assert!(chunk.aux_chroma_bitstream.is_some());
+
+        // No declaration preserves tolerant pairing for either arrival order.
+        let (legacy, legacy_spawns, legacy_receivers) = sink_with_decoder_observer();
+        for (index, aux_first) in [false, true].into_iter().enumerate() {
+            let frame = assemble_raw_dual_format_frame(40 + index as u16, 0x21, 0x32, aux_first);
+            legacy.push_assembled_frame(&frame);
+            assert_eq!(legacy_spawns.load(Ordering::Relaxed), index + 1);
+            let chunk = legacy_receivers.lock()[index]
+                .try_recv()
+                .expect("legacy tolerant Dual-NV12 chunk");
+            assert_eq!(chunk.chroma, ChromaFormat::Yuv444DualNv12);
+            assert!(chunk.aux_chroma_bitstream.is_some());
+        }
+    }
+
     #[test]
     fn capabilities_reflect_platform_hardware_and_360hz_ceiling() {
         let caps = capabilities(60, true);
@@ -1630,6 +1866,14 @@ mod tests {
                     frame_id,
                     codec: VideoCodec::Hevc,
                     chroma: ChromaFormat::Yuv444DualNv12,
+                    format_tag: crate::host::backend::format_tag(
+                        VideoCodec::Hevc,
+                        ChromaFormat::Yuv444DualNv12,
+                    ),
+                    aux_format_tag: Some(crate::host::backend::format_tag(
+                        VideoCodec::Hevc,
+                        ChromaFormat::Yuv444DualNv12,
+                    )),
                     width: 3840,
                     height: 2160,
                     is_keyframe: frame_id == 1,

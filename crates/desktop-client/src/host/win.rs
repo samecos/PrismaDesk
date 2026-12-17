@@ -35,7 +35,7 @@ use prismadesk_host::audio_wasapi::{
     AudioCaptureBackend, AudioCaptureConfig, create_best_audio_capturer,
 };
 use prismadesk_host::capture_dxgi_wgc::{
-    CaptureTarget, FrameCaptureBackend, windows_dxgi::DxgiWgcCaptureBackend,
+    CaptureTarget, CursorShapeCache, FrameCaptureBackend, windows_dxgi::DxgiWgcCaptureBackend,
 };
 use prismadesk_host::clipboard_win::WinClipboardManager;
 use prismadesk_host::encode_nvenc::{
@@ -46,8 +46,9 @@ use prismadesk_host::input_power::{PowerManager, Win32InputInjector};
 use prismadesk_host::virtual_display::VirtualDisplayController;
 use prismadesk_proto::{
     AudioCodec, AudioPacket, ChromaFormat, ClipboardFormatKind, ClipboardPayload, ColorBitDepth,
-    CursorFastUpdate, DisplayDescriptor, DisplayMappingReport, DisplayTopology, EncodeQualityMode,
-    HostPowerCommand, InputEvent, VideoCodec, VirtualDisplayCommand,
+    CursorFastUpdate, CursorPixelFormat, CursorShapePayload, DisplayDescriptor,
+    DisplayMappingReport, DisplayTopology, EncodeQualityMode, HostPowerCommand, InputEvent,
+    VideoCodec, VirtualDisplayCommand,
 };
 use tracing::{info, warn};
 use windows::Win32::Foundation::{LPARAM, RECT};
@@ -145,6 +146,9 @@ pub struct WinBackend {
     quality_reports: BTreeMap<u32, TrackQualityReport>,
     /// Actual negotiated profile by `display_id`, updated by `configure_track` and fallbacks.
     profiles: BTreeMap<u32, TrackProfile>,
+    /// Last frame id emitted by each GDI software track. `MfEncoder` does not expose its
+    /// private counter, so the backend tracks emitted ids to keep replacements continuous.
+    gdi_last_frame_ids: BTreeMap<u32, u32>,
     /// Local mouse / keyboard injector, or a recorder when dry-run input is enabled.
     input: Win32InputInjector,
     /// Local power / SAS command executor, in dry-run mode as set by `PowerManager::new`.
@@ -222,6 +226,7 @@ impl WinBackend {
                 keyframe_recovery: KeyframeRecovery::new(),
                 quality_reports: BTreeMap::new(),
                 profiles: BTreeMap::new(),
+                gdi_last_frame_ids: BTreeMap::new(),
                 input,
                 power,
                 clipboard: WinClipboardManager::new().with_dry_run(dry_run),
@@ -275,6 +280,7 @@ impl WinBackend {
             keyframe_recovery: KeyframeRecovery::new(),
             quality_reports: BTreeMap::new(),
             profiles: BTreeMap::new(),
+            gdi_last_frame_ids: BTreeMap::new(),
             input,
             power,
             clipboard: WinClipboardManager::new().with_dry_run(dry_run),
@@ -530,6 +536,14 @@ fn track_profile_from_config(cfg: &NvencSessionConfig) -> TrackProfile {
         max_bitrate_kbps: cfg.max_bitrate_kbps,
         intra_refresh: cfg.intra_refresh,
     }
+}
+
+/// Returns the first frame id a replacement software encoder must use.
+///
+/// `None` means the display had no previous track (start at id 1); otherwise the replacement
+/// continues at the old track last emitted frame id + 1.
+fn replacement_next_frame_id(previous_last_frame_id: Option<u32>) -> u32 {
+    previous_last_frame_id.map_or(1, |last| last.wrapping_add(1))
 }
 
 /// Returns whether the client can decode `codec` in single-stream 4:2:0.
@@ -850,6 +864,11 @@ impl HostBackend for WinBackend {
                 Ok(profile)
             }
             Capture::Gdi(ref mut gdi) => {
+                // The GDI fallback always produces H.264 4:2:0. Refuse a client that declared
+                // H.264 4:2:0 undecodable before touching the surface or creating an encoder.
+                if !client_decodes_420(&caps, VideoCodec::H264) {
+                    return Err(UNDECODABLE_H264_420_REASON.to_string());
+                }
                 gdi.ensure_surface(
                     display_id,
                     display.desktop_x,
@@ -871,6 +890,14 @@ impl HostBackend for WinBackend {
                     intra_refresh: false,
                 };
                 self.profiles.insert(display_id, profile);
+                // A replacement software encoder continues from the old track last frame id + 1.
+                let previous_last_frame_id = match self.tracks.get(&display_id) {
+                    Some(Track::Ffmpeg(encoder)) => Some(encoder.last_frame_id()),
+                    Some(Track::Mf(_)) => self.gdi_last_frame_ids.get(&display_id).copied(),
+                    Some(Track::Nvenc(track)) => Some(track.last_frame_id()),
+                    None => None,
+                };
+                let next_frame_id = replacement_next_frame_id(previous_last_frame_id);
                 // Every (re)configuration starts a fresh encoder, whose first frame is an IDR.
                 let track = match self.software {
                     SoftwareEncoder::Mf => Track::Mf(MfEncoder::new(
@@ -878,20 +905,22 @@ impl HostBackend for WinBackend {
                         display.height,
                         target_fps,
                         max_bitrate_kbps,
-                        1,
+                        next_frame_id,
                     )?),
                     SoftwareEncoder::Ffmpeg => {
                         let ffmpeg = self
                             .ffmpeg
                             .clone()
                             .ok_or_else(|| "软件编码需要 ffmpeg".to_string())?;
-                        Track::Ffmpeg(FfmpegEncoder::spawn(
+                        let mut encoder = FfmpegEncoder::spawn(
                             ffmpeg,
                             display.width,
                             display.height,
                             target_fps,
                             max_bitrate_kbps,
-                        )?)
+                        )?;
+                        encoder.set_next_frame_id(next_frame_id);
+                        Track::Ffmpeg(encoder)
                     }
                 };
                 self.tracks.insert(display_id, track);
@@ -911,6 +940,7 @@ impl HostBackend for WinBackend {
         self.keyframe_recovery.remove(display_id);
         self.quality_reports.remove(&display_id);
         self.profiles.remove(&display_id);
+        self.gdi_last_frame_ids.remove(&display_id);
         if let Capture::Gdi(ref mut gdi) = self.capture {
             gdi.remove_surface(display_id);
         }
@@ -1016,16 +1046,28 @@ impl HostBackend for WinBackend {
                 Ok(frames)
             }
             Capture::Gdi(ref mut gdi) => {
-                let pixels = gdi.capture_display(display_id)?;
-                match self.tracks.get_mut(&display_id) {
-                    Some(Track::Mf(encoder)) => {
-                        encode_software(&mut self.keyframe_recovery, display_id, encoder, pixels)
+                let frames = {
+                    let pixels = gdi.capture_display(display_id)?;
+                    match self.tracks.get_mut(&display_id) {
+                        Some(Track::Mf(encoder)) => encode_software(
+                            &mut self.keyframe_recovery,
+                            display_id,
+                            encoder,
+                            pixels,
+                        )?,
+                        Some(Track::Ffmpeg(encoder)) => encode_software(
+                            &mut self.keyframe_recovery,
+                            display_id,
+                            encoder,
+                            pixels,
+                        )?,
+                        _ => return Err(format!("display {display_id} has no encoder")),
                     }
-                    Some(Track::Ffmpeg(encoder)) => {
-                        encode_software(&mut self.keyframe_recovery, display_id, encoder, pixels)
-                    }
-                    _ => Err(format!("display {display_id} has no encoder")),
+                };
+                if let Some(last) = frames.iter().map(|frame| frame.frame_id).max() {
+                    self.gdi_last_frame_ids.insert(display_id, last);
                 }
+                Ok(frames)
             }
         }
     }
@@ -1041,15 +1083,15 @@ impl HostBackend for WinBackend {
     /// Takes the newest fast-path cursor update for `display_id`, if any.
     ///
     /// A cursor update buffered with a captured frame wins over the DXGI backend's own queue.
-    /// The GDI path composites the cursor directly into each captured frame, so it has no
-    /// separate fast-path update and returns `None` here.
+    /// The GDI path never composites the cursor into the video frame; it reads the live Win32
+    /// cursor on demand so the remote cursor overlay is the single pointer source.
     fn take_cursor(&mut self, display_id: u32) -> Option<CursorFastUpdate> {
         if let Some(cur) = self.latest_cursor.remove(&display_id) {
             return Some(cur);
         }
         match self.capture {
             Capture::Dxgi(ref mut dxgi) => dxgi.take_cursor_update(display_id as u64),
-            Capture::Gdi(_) => None,
+            Capture::Gdi(ref mut gdi) => gdi.take_cursor_update(display_id),
         }
     }
 
@@ -1414,10 +1456,7 @@ const MONITORINFOF_PRIMARY_FLAG: u32 = 1;
 const DPI_AWARENESS_PER_MONITOR_V2: isize = -4;
 /// `CURSORINFO::flags` bit 0: the cursor is showing.
 const CURSOR_SHOWING_BIT: u32 = 0x0001;
-/// `DrawIconEx` flag: draw the icon/cursor with its mask and colour image (normal compositing).
-const DI_NORMAL: u32 = 0x0003;
-
-/// Mirrors the Win32 `CURSORINFO` layout for the GDI fallback cursor overlay.
+/// Mirrors the Win32 `CURSORINFO` layout used to read the live cursor pointer.
 #[repr(C)]
 struct CursorInfoRaw {
     cb_size: u32,
@@ -1437,6 +1476,18 @@ struct IconInfoRaw {
     hbm_color: *mut c_void,
 }
 
+/// Mirrors the Win32 `BITMAP` layout filled by `GetObjectW` for cursor bitmaps.
+#[repr(C)]
+struct BitmapRaw {
+    bm_type: i32,
+    bm_width: i32,
+    bm_height: i32,
+    bm_width_bytes: i32,
+    bm_planes: u16,
+    bm_bits_pixel: u16,
+    bm_bits: *mut c_void,
+}
+
 // Win32 functions imported directly here so the GDI fallback does not depend on extra wrapper
 // modules; handles and desktop names are passed as raw pointer-sized values.
 #[link(name = "user32")]
@@ -1450,17 +1501,6 @@ unsafe extern "system" {
     fn CloseDesktop(desktop: *mut c_void) -> i32;
     fn GetCursorInfo(info: *mut CursorInfoRaw) -> i32;
     fn GetIconInfo(cursor: *mut c_void, info: *mut IconInfoRaw) -> i32;
-    fn DrawIconEx(
-        hdc: *mut c_void,
-        x_left: i32,
-        y_top: i32,
-        hicon: *mut c_void,
-        cx_width: i32,
-        cy_width: i32,
-        istep: u32,
-        hbr_flicker_free: *mut c_void,
-        di_flags: u32,
-    ) -> i32;
 }
 
 #[link(name = "gdi32")]
@@ -1485,6 +1525,16 @@ unsafe extern "system" {
         x1: i32,
         y1: i32,
         rop: u32,
+    ) -> i32;
+    fn GetObjectW(object: *mut c_void, size: i32, out: *mut c_void) -> i32;
+    fn GetDIBits(
+        hdc: *mut c_void,
+        hbitmap: *mut c_void,
+        start: u32,
+        lines: u32,
+        bits: *mut c_void,
+        info: *mut BitmapInfo,
+        usage: u32,
     ) -> i32;
     fn DeleteObject(object: *mut c_void) -> i32;
     fn DeleteDC(hdc: *mut c_void) -> i32;
@@ -1743,6 +1793,247 @@ fn enumerate_physical_gdi_monitors() -> Vec<RawEnumMonitor> {
     monitors
 }
 
+/// Per-display cursor fast-path state for the GDI fallback.
+///
+/// Tracks the last emitted pointer sample, shape hash and keepalive time, and uses
+/// [`CursorShapeCache`] to omit repeated cursor bitmaps while refreshing them periodically.
+struct GdiCursorState {
+    /// Shape hash cache shared with the fast-path wire payload.
+    cache: CursorShapeCache,
+    /// Last emitted `(relative x, relative y, visible)` sample.
+    last_sample: Option<(i32, i32, bool)>,
+    /// Hash of the last extracted cursor shape.
+    last_shape_hash: Option<u64>,
+    /// Raw `HCURSOR` value whose bitmap was last extracted.
+    last_cursor_handle: usize,
+    /// True once a shape payload was handed to the cache.
+    shape_ever_sent: bool,
+    /// True once any update was emitted for this display.
+    ever_sent: bool,
+    /// When the last update was emitted, for the 4 Hz keepalive.
+    last_sent_at: Option<Instant>,
+}
+
+impl Default for GdiCursorState {
+    fn default() -> Self {
+        Self {
+            cache: CursorShapeCache::new(),
+            last_sample: None,
+            last_shape_hash: None,
+            last_cursor_handle: 0,
+            shape_ever_sent: false,
+            ever_sent: false,
+            last_sent_at: None,
+        }
+    }
+}
+
+impl GdiCursorState {
+    /// Low-rate keepalive matching the DXGI cursor fast path (4 Hz).
+    const KEEPALIVE_INTERVAL: Duration = Duration::from_millis(250);
+
+    /// Returns `true` when the cursor bitmap must be extracted for `handle`.
+    fn needs_shape(&self, handle: usize) -> bool {
+        !self.shape_ever_sent || self.last_cursor_handle != handle
+    }
+
+    /// Builds the next fast-path cursor update, if one is due.
+    ///
+    /// `screen_x` and `screen_y` are desktop coordinates; the emitted update carries
+    /// coordinates relative to the display origin. `shape` is `Some` only when a fresh bitmap
+    /// extraction was requested with [`Self::needs_shape`].
+    #[allow(clippy::too_many_arguments)]
+    fn update(
+        &mut self,
+        display_id: u32,
+        origin_x: i32,
+        origin_y: i32,
+        width: i32,
+        height: i32,
+        screen_x: i32,
+        screen_y: i32,
+        visible: bool,
+        handle: usize,
+        shape: Option<CursorShapePayload>,
+    ) -> Option<CursorFastUpdate> {
+        let rel_x = screen_x.saturating_sub(origin_x);
+        let rel_y = screen_y.saturating_sub(origin_y);
+        let show = visible
+            && screen_x >= origin_x
+            && screen_y >= origin_y
+            && screen_x < origin_x.saturating_add(width)
+            && screen_y < origin_y.saturating_add(height);
+        let mut shape_changed = false;
+        let mut pending_shape = None;
+        if show {
+            if let Some(shape) = shape {
+                let hash = CursorShapeCache::hash_shape(&shape);
+                shape_changed = self.last_shape_hash != Some(hash);
+                self.last_shape_hash = Some(hash);
+                self.shape_ever_sent = true;
+                self.last_cursor_handle = handle;
+                pending_shape = Some(shape);
+            }
+        }
+        let moved = self.last_sample != Some((rel_x, rel_y, show));
+        let keepalive_due = self.ever_sent
+            && self
+                .last_sent_at
+                .is_none_or(|sent| sent.elapsed() >= Self::KEEPALIVE_INTERVAL);
+        if self.ever_sent && !moved && !shape_changed && !keepalive_due {
+            return None;
+        }
+        let update =
+            self.cache
+                .build_update(display_id as u64, rel_x, rel_y, show, pending_shape);
+        self.ever_sent = true;
+        self.last_sample = Some((rel_x, rel_y, show));
+        self.last_sent_at = Some(Instant::now());
+        Some(update)
+    }
+}
+
+/// Extracts an `HCURSOR` bitmap into the wire cursor shape format via `GetIconInfo` and
+/// `GetDIBits`.
+///
+/// Color cursors become `Rgba8` (icon alpha with the AND mask applied); monochrome cursors keep
+/// their raw AND/XOR mask rows as `MonochromeAndXor`.
+///
+/// # Safety
+///
+/// `cursor` must be a valid live `HCURSOR` handle obtained from `GetCursorInfo` on the calling
+/// thread. The function owns and deletes the two GDI bitmaps returned by `GetIconInfo`.
+unsafe fn read_cursor_icon_shape(cursor: *mut c_void) -> Option<CursorShapePayload> {
+    unsafe {
+        let mut icon = IconInfoRaw {
+            f_icon: 0,
+            x_hotspot: 0,
+            y_hotspot: 0,
+            hbm_mask: ptr::null_mut(),
+            hbm_color: ptr::null_mut(),
+        };
+        if GetIconInfo(cursor, &mut icon) == 0 {
+            return None;
+        }
+        let has_color = !icon.hbm_color.is_null();
+        let source = if has_color {
+            icon.hbm_color
+        } else {
+            icon.hbm_mask
+        };
+        let mut bm = BitmapRaw {
+            bm_type: 0,
+            bm_width: 0,
+            bm_height: 0,
+            bm_width_bytes: 0,
+            bm_planes: 0,
+            bm_bits_pixel: 0,
+            bm_bits: ptr::null_mut(),
+        };
+        let got = GetObjectW(
+            source,
+            std::mem::size_of::<BitmapRaw>() as i32,
+            (&mut bm as *mut BitmapRaw).cast::<c_void>(),
+        ) != 0;
+        let mut result = None;
+        if got && bm.bm_width > 0 && bm.bm_height > 0 {
+            let width = bm.bm_width as u32;
+            let rows = bm.bm_height as u32;
+            let hdc = CreateCompatibleDC(ptr::null_mut());
+            if !hdc.is_null() {
+                let mut bmi = BitmapInfo {
+                    header: BitmapInfoHeader {
+                        size: std::mem::size_of::<BitmapInfoHeader>() as u32,
+                        width: width as i32,
+                        height: -(rows as i32),
+                        planes: 1,
+                        bit_count: 32,
+                        compression: BI_RGB,
+                        size_image: 0,
+                        x_pels_per_meter: 0,
+                        y_pels_per_meter: 0,
+                        clr_used: 0,
+                        clr_important: 0,
+                    },
+                    colors: [0],
+                };
+                let mut color = vec![0u8; (width * rows * 4) as usize];
+                let color_lines = if has_color {
+                    GetDIBits(
+                        hdc,
+                        icon.hbm_color,
+                        0,
+                        rows,
+                        color.as_mut_ptr().cast::<c_void>(),
+                        &mut bmi,
+                        DIB_RGB_COLORS,
+                    )
+                } else {
+                    0
+                };
+                bmi.header.bit_count = 1;
+                let mask_stride = width.div_ceil(32) * 4;
+                let mut mask = vec![0u8; (mask_stride * rows) as usize];
+                let mask_lines = GetDIBits(
+                    hdc,
+                    icon.hbm_mask,
+                    0,
+                    rows,
+                    mask.as_mut_ptr().cast::<c_void>(),
+                    &mut bmi,
+                    DIB_RGB_COLORS,
+                );
+                if has_color && color_lines > 0 && mask_lines > 0 {
+                    let mut rgba = Vec::with_capacity((width * rows * 4) as usize);
+                    for y in 0..rows {
+                        for x in 0..width {
+                            let i = ((y * width + x) * 4) as usize;
+                            let mask_bit =
+                                (mask[(y * mask_stride + x / 8) as usize] >> (7 - (x % 8))) & 1;
+                            let alpha = color[i + 3];
+                            if alpha == 0 && mask_bit == 0 {
+                                rgba.extend_from_slice(&[0, 0, 0, 255]);
+                            } else {
+                                rgba.extend_from_slice(&[
+                                    color[i + 2],
+                                    color[i + 1],
+                                    color[i],
+                                    alpha,
+                                ]);
+                            }
+                        }
+                    }
+                    result = Some(CursorShapePayload {
+                        format: CursorPixelFormat::Rgba8,
+                        width: width.min(u16::MAX as u32) as u16,
+                        height: rows.min(u16::MAX as u32) as u16,
+                        hotspot_x: icon.x_hotspot.min(u16::MAX as u32) as u16,
+                        hotspot_y: icon.y_hotspot.min(u16::MAX as u32) as u16,
+                        pixels: rgba,
+                    });
+                } else if !has_color && mask_lines > 0 {
+                    result = Some(CursorShapePayload {
+                        format: CursorPixelFormat::MonochromeAndXor,
+                        width: width.min(u16::MAX as u32) as u16,
+                        height: (rows / 2).min(u16::MAX as u32) as u16,
+                        hotspot_x: icon.x_hotspot.min(u16::MAX as u32) as u16,
+                        hotspot_y: icon.y_hotspot.min(u16::MAX as u32) as u16,
+                        pixels: mask,
+                    });
+                }
+                let _ = DeleteDC(hdc);
+            }
+        }
+        if !icon.hbm_mask.is_null() {
+            DeleteObject(icon.hbm_mask);
+        }
+        if !icon.hbm_color.is_null() {
+            DeleteObject(icon.hbm_color);
+        }
+        result
+    }
+}
+
 /// Captures each physical monitor individually into its own top-down BGRA DIB surface.
 struct GdiCapture {
     /// Adapter / encoder description recorded in every `DisplayDescriptor`.
@@ -1753,6 +2044,8 @@ struct GdiCapture {
     displays: Vec<DisplayDescriptor>,
     /// One DIB surface per `display_id`; created lazily by `capture_display` if missing.
     surfaces: BTreeMap<u32, GdiMonitorSurface>,
+    /// Per-display remote-cursor fast-path state.
+    cursor_states: BTreeMap<u32, GdiCursorState>,
 }
 
 // SAFETY: GDI handles are owned by this value and only used from the media thread.
@@ -1783,6 +2076,7 @@ impl GdiCapture {
                 screen_dc,
                 displays: Vec::new(),
                 surfaces: BTreeMap::new(),
+                cursor_states: BTreeMap::new(),
             };
             let topo = this.refresh_displays();
             if topo.displays.is_empty() {
@@ -1918,6 +2212,67 @@ impl GdiCapture {
     /// Drops the surface of `display_id`, releasing its GDI objects.
     fn remove_surface(&mut self, display_id: u32) {
         self.surfaces.remove(&display_id);
+        self.cursor_states.remove(&display_id);
+    }
+
+    /// Reads the live Win32 cursor and returns a fast-path update for `display_id` when the
+    /// pointer moved, its visibility or shape changed, or the 4 Hz keepalive is due.
+    ///
+    /// Coordinates are relative to the display desktop origin. The returned update feeds the
+    /// remote cursor overlay; the cursor is never painted into the captured BGRA frame.
+    fn take_cursor_update(&mut self, display_id: u32) -> Option<CursorFastUpdate> {
+        let Some(display) = self
+            .displays
+            .iter()
+            .find(|display| display.display_id == display_id)
+        else {
+            return None;
+        };
+        let (origin_x, origin_y, width, height) = (
+            display.desktop_x,
+            display.desktop_y,
+            display.width as i32,
+            display.height as i32,
+        );
+        let mut info = CursorInfoRaw {
+            cb_size: std::mem::size_of::<CursorInfoRaw>() as u32,
+            flags: 0,
+            hcursor: ptr::null_mut(),
+            pt_screen_x: 0,
+            pt_screen_y: 0,
+        };
+        // SAFETY: `info` is a valid `CURSORINFO` local with its size set and receives the live
+        // cursor handle, flags and screen position.
+        if unsafe { GetCursorInfo(&mut info) } == 0 {
+            return None;
+        }
+        let visible = (info.flags & CURSOR_SHOWING_BIT) != 0 && !info.hcursor.is_null();
+        let inside = visible
+            && info.pt_screen_x >= origin_x
+            && info.pt_screen_y >= origin_y
+            && info.pt_screen_x < origin_x.saturating_add(width)
+            && info.pt_screen_y < origin_y.saturating_add(height);
+        let handle = info.hcursor as usize;
+        let state = self.cursor_states.entry(display_id).or_default();
+        let shape = if inside && state.needs_shape(handle) {
+            // SAFETY: `info.hcursor` came from `GetCursorInfo` on this thread and the helper
+            // deletes both GDI bitmaps returned by `GetIconInfo` before returning.
+            unsafe { read_cursor_icon_shape(info.hcursor) }
+        } else {
+            None
+        };
+        state.update(
+            display_id,
+            origin_x,
+            origin_y,
+            width,
+            height,
+            info.pt_screen_x,
+            info.pt_screen_y,
+            visible,
+            handle,
+            shape,
+        )
     }
 
     /// Copies the desktop region of `display_id` into its DIB surface.
@@ -2017,88 +2372,13 @@ impl GdiCapture {
         if ok == 0 {
             return Err("BitBlt 失败：当前 Windows 会话无活动桌面（若刚关闭了微软远程桌面 RDP，会话会进入 Disc 状态卸载显示表面；请执行 scripts\\disconnect-rdp-to-console.bat 切回物理控制台）".into());
         }
-        // BitBlt does not include the hardware cursor layer; composite it into the DIB so the
-        // remote client sees a pointer on the GDI fallback path (no CursorFastPath there).
-        // SAFETY: `mem_dc` is the live memory DC of this monitor surface and the cursor GDI
-        // handles returned by `GetIconInfo` are deleted before returning.
-        unsafe {
-            overlay_gdi_cursor(mem_dc, origin_x, origin_y, width, height);
-        }
+        // The hardware cursor is intentionally not composited into the video frame: the GDI
+        // path reports it through the remote cursor overlay (`take_cursor`) so the local cursor
+        // and the remote overlay never appear together.
         let surface = self.surfaces.get(&display_id).expect("surface exists");
         let len = surface.width as usize * surface.height as usize * 4;
         // SAFETY: the DIB section owns `len` bytes that stay mapped until the bitmap is deleted.
         Ok(unsafe { std::slice::from_raw_parts(surface.bits, len) })
-    }
-}
-
-/// Composites the current hardware cursor into the monitor DIB using `DrawIconEx` (DI_NORMAL).
-///
-/// The cursor is drawn at the monitor-relative top-left computed from the screen position minus
-/// the cursor hotspot; hidden cursors, cursors outside this monitor, and API failures are
-/// silently skipped. Must run after the monitor's `BitBlt` because each capture overwrites the
-/// DIB.
-///
-/// # Safety
-///
-/// `mem_dc` must be a live memory DC whose selected bitmap covers at least `width x height`
-/// pixels. The function only calls Win32 APIs with stack locals and cursor handles obtained in
-/// the same call.
-unsafe fn overlay_gdi_cursor(
-    mem_dc: *mut c_void,
-    origin_x: i32,
-    origin_y: i32,
-    width: i32,
-    height: i32,
-) {
-    unsafe {
-        let mut info = CursorInfoRaw {
-            cb_size: std::mem::size_of::<CursorInfoRaw>() as u32,
-            flags: 0,
-            hcursor: ptr::null_mut(),
-            pt_screen_x: 0,
-            pt_screen_y: 0,
-        };
-        if GetCursorInfo(&mut info) == 0
-            || (info.flags & CURSOR_SHOWING_BIT) == 0
-            || info.hcursor.is_null()
-        {
-            return;
-        }
-        let px = info.pt_screen_x;
-        let py = info.pt_screen_y;
-        if px < origin_x || py < origin_y || px >= origin_x + width || py >= origin_y + height {
-            return;
-        }
-        let mut icon = IconInfoRaw {
-            f_icon: 0,
-            x_hotspot: 0,
-            y_hotspot: 0,
-            hbm_mask: ptr::null_mut(),
-            hbm_color: ptr::null_mut(),
-        };
-        if GetIconInfo(info.hcursor, &mut icon) == 0 {
-            return;
-        }
-        let left = px - origin_x - icon.x_hotspot as i32;
-        let top = py - origin_y - icon.y_hotspot as i32;
-        let _ = DrawIconEx(
-            mem_dc,
-            left,
-            top,
-            info.hcursor,
-            0,
-            0,
-            0,
-            ptr::null_mut(),
-            DI_NORMAL,
-        );
-        // GetIconInfo hands ownership of both bitmaps to the caller.
-        if !icon.hbm_mask.is_null() {
-            DeleteObject(icon.hbm_mask);
-        }
-        if !icon.hbm_color.is_null() {
-            DeleteObject(icon.hbm_color);
-        }
     }
 }
 
@@ -2259,6 +2539,16 @@ impl FfmpegEncoder {
             kbps,
             next_frame_id: 1,
         })
+    }
+
+    /// Last 1-based frame id emitted by this encoder (`0` before the first output).
+    fn last_frame_id(&self) -> u32 {
+        self.next_frame_id.wrapping_sub(1)
+    }
+
+    /// Sets the 1-based frame id assigned to the next completed access unit.
+    fn set_next_frame_id(&mut self, next_frame_id: u32) {
+        self.next_frame_id = next_frame_id;
     }
 
     /// Restarts the ffmpeg process so the next frame is an IDR, keeping the frame id counter.
@@ -2969,5 +3259,140 @@ mod tests {
         assert_eq!(hevc.chroma, ChromaFormat::Yuv420);
         assert!(!hevc.is_known_undecodable());
         reject_undecodable_h264_420(&hevc).expect("HEVC 4:2:0 stays allowed");
+    }
+
+    /// Builds a GDI-path `WinBackend` with synthetic display metadata and no live GDI/encoder
+    /// resources, so branch-level checks can be exercised without touching the real desktop.
+    fn gdi_test_backend() -> WinBackend {
+        let display = DisplayDescriptor {
+            display_id: 0,
+            name: "test".into(),
+            gpu_adapter_name: "test-gdi".into(),
+            is_primary: true,
+            is_virtual_idd: false,
+            is_seamless_sandbox: false,
+            desktop_x: 0,
+            desktop_y: 0,
+            width: 1280,
+            height: 720,
+            refresh_hz: 60,
+            dpi_scale_percent: 100,
+            hdr_enabled: false,
+        };
+        let topology = DisplayTopology {
+            displays: vec![display.clone()],
+            privacy_blank_screen: false,
+        };
+        let gdi = GdiCapture {
+            adapter_name: "test-gdi".into(),
+            screen_dc: ptr::null_mut(),
+            displays: vec![display],
+            surfaces: BTreeMap::new(),
+            cursor_states: BTreeMap::new(),
+        };
+        let mut input = Win32InputInjector::new().with_dry_run(true);
+        input.mapper_mut().update_from_topology(&topology);
+        WinBackend {
+            capture: Capture::Gdi(gdi),
+            gpu: GpuCapabilityProfile {
+                adapter_name: "test-gdi".into(),
+                ..GpuCapabilityProfile::detect_from_adapter_name("software")
+            },
+            d3d11_device: ptr::null_mut(),
+            topology: topology.clone(),
+            virtual_display: RefCell::new(
+                VirtualDisplayController::new(topology).with_dry_run(true),
+            ),
+            software: SoftwareEncoder::Mf,
+            tracks: BTreeMap::new(),
+            latest_cursor: BTreeMap::new(),
+            keyframe_recovery: KeyframeRecovery::new(),
+            quality_reports: BTreeMap::new(),
+            profiles: BTreeMap::new(),
+            gdi_last_frame_ids: BTreeMap::new(),
+            input,
+            power: PowerManager::new(true),
+            clipboard: WinClipboardManager::new().with_dry_run(true),
+            audio: None,
+            audio_enabled: false,
+            _dry_run: true,
+            ffmpeg: None,
+        }
+    }
+
+    #[test]
+    fn gdi_path_refuses_undecodable_h264_420_before_creating_a_software_encoder() {
+        use prismadesk_proto::Chroma420Caps;
+
+        let caps = ClientCaps {
+            supports_420: Some(Chroma420Caps {
+                h264: false,
+                hevc: true,
+                av1: false,
+            }),
+            ..ClientCaps::default()
+        };
+        let mut backend = gdi_test_backend();
+        let err = backend
+            .configure_track(0, caps, EncodeQualityMode::AdaptiveWan, 60, 20_000)
+            .expect_err("GDI can only encode H.264 4:2:0 and must refuse a client that cannot decode it");
+        assert_eq!(err, UNDECODABLE_H264_420_REASON);
+        assert!(backend.tracks.is_empty(), "no software encoder may be created");
+        assert!(backend.profiles.is_empty());
+        assert!(backend.quality_reports.is_empty());
+    }
+
+    #[test]
+    fn gdi_replacement_frame_id_continues_from_the_previous_last_frame() {
+        assert_eq!(replacement_next_frame_id(None), 1);
+        assert_eq!(replacement_next_frame_id(Some(0)), 1);
+        assert_eq!(replacement_next_frame_id(Some(7)), 8);
+        assert_eq!(replacement_next_frame_id(Some(u32::MAX)), 0);
+    }
+
+    #[test]
+    fn gdi_cursor_updates_track_position_visibility_and_shape_changes() {
+        let shape = CursorShapePayload {
+            format: CursorPixelFormat::Rgba8,
+            width: 2,
+            height: 2,
+            hotspot_x: 0,
+            hotspot_y: 0,
+            pixels: vec![255; 16],
+        };
+        let mut state = GdiCursorState::default();
+        let first = state
+            .update(0, 0, 0, 1920, 1080, 10, 20, true, 1, Some(shape.clone()))
+            .expect("the first sample emits an update");
+        assert_eq!((first.surface_id, first.x, first.y, first.visible), (0, 10, 20, true));
+        assert!(first.shape.is_some(), "the initial shape payload is sent in full");
+        assert!(
+            state
+                .update(0, 0, 0, 1920, 1080, 10, 20, true, 1, None)
+                .is_none(),
+            "an unchanged sample must not emit another update"
+        );
+
+        let moved = state
+            .update(0, 0, 0, 1920, 1080, 15, 25, true, 1, None)
+            .expect("movement emits an update");
+        assert_eq!((moved.x, moved.y, moved.visible), (15, 25, true));
+        assert!(moved.shape.is_none(), "a cached shape is omitted");
+
+        let off_display = state
+            .update(0, 0, 0, 1920, 1080, 1925, 25, true, 1, None)
+            .expect("leaving the display emits visible=false");
+        assert!(!off_display.visible);
+
+        let new_shape = CursorShapePayload {
+            pixels: vec![7; 16],
+            ..shape.clone()
+        };
+        let back = state
+            .update(0, 0, 0, 1920, 1080, 30, 40, true, 2, Some(new_shape))
+            .expect("re-entering with a new cursor shape emits an update");
+        assert!(back.visible);
+        assert!(back.shape.is_some());
+        assert_ne!(back.shape_hash, first.shape_hash);
     }
 }
