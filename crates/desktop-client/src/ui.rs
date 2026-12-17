@@ -21,11 +21,11 @@
 //! Windows service integration and the Windows clipboard manager are `#[cfg(windows)]`, while
 //! CJK font lookup and clipboard fallbacks differ per OS.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc as std_mpsc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use parking_lot::Mutex;
@@ -328,6 +328,8 @@ struct Notice {
 
 /// Maximum wait for a host privacy report before the request becomes unconfirmed.
 const PRIVACY_ACK_TIMEOUT: Duration = Duration::from_secs(5);
+/// A host refreshes every second. Lost updates cannot leave a permanent success indicator.
+const PRIVACY_REPORT_TTL: Duration = Duration::from_secs(3);
 
 /// Operator-facing privacy state, never derived from the click itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -365,141 +367,156 @@ impl PrivacyModeReport {
     }
 }
 
-/// Latest request plus response placeholders used to discard late replies in FIFO order.
+/// Local intent and transport send boundary. PrivacyModeStatus has no wire request ID.
 #[derive(Debug)]
 struct PrivacyModeRequest {
-    id: u64,
     desired: bool,
     requested_at: Instant,
-    report: Option<PrivacyModeReport>,
+    sent_at: Option<Arc<OnceLock<Instant>>>,
+    confirmed: bool,
     timed_out: bool,
     send_failed: bool,
 }
 
-/// Pure privacy request/response state machine shared by the toolbar and hotkey paths.
+/// Reports are observations, not FIFO acknowledgements. Only a new request on this connection
+/// can authorize a transition to Active; subsequent observations can revoke or refresh it.
 #[derive(Debug, Default)]
 struct PrivacyModeState {
     connected: bool,
     topology_active: bool,
-    next_request_id: u64,
     latest: Option<PrivacyModeRequest>,
-    awaiting: VecDeque<u64>,
+    observation: Option<(PrivacyModeReport, Instant)>,
+    uncertain: bool,
 }
 
 impl PrivacyModeState {
     fn set_connected(&mut self, connected: bool) {
         if self.connected && !connected {
-            self.awaiting.clear();
-            if let Some(latest) = self.latest.as_mut()
-                && latest.report.is_none()
-            {
-                latest.timed_out = true;
-            }
+            self.latest = None;
+            self.observation = None;
+            self.topology_active = false;
+            self.uncertain = true;
         }
         self.connected = connected;
     }
 
     fn update_topology(&mut self, active: bool) {
         self.topology_active = active;
+        // The topology can arrive before the emergency OFF report (or instead of it).
+        if !active && self.is_fully_active() {
+            self.observation = None;
+            self.uncertain = true;
+        }
     }
 
-    fn begin_request(&mut self, desired: bool, now: Instant) -> u64 {
-        self.next_request_id = self.next_request_id.wrapping_add(1);
-        let id = self.next_request_id;
-        self.awaiting.push_back(id);
-        self.latest = Some(PrivacyModeRequest {
-            id,
+    fn begin_request(&mut self, desired: bool, now: Instant) -> &mut PrivacyModeRequest {
+        self.observation = None;
+        self.uncertain = false;
+        self.latest.insert(PrivacyModeRequest {
             desired,
             requested_at: now,
-            report: None,
+            sent_at: None,
+            confirmed: false,
             timed_out: false,
             send_failed: false,
-        });
-        id
+        })
     }
 
-    fn mark_send_failed(&mut self, id: u64) {
-        self.awaiting.retain(|pending| *pending != id);
-        if let Some(latest) = self.latest.as_mut()
-            && latest.id == id
-        {
-            latest.send_failed = true;
-        }
-    }
-
-    fn receive_report(&mut self, report: PrivacyModeReport, now: Instant) {
-        let Some(request_id) = self.awaiting.pop_front() else {
-            return;
-        };
-        let Some(latest) = self.latest.as_mut() else {
-            return;
-        };
-        if latest.id != request_id || latest.report.is_some() || latest.timed_out {
+    fn receive_report(&mut self, report: PrivacyModeReport, received_at: Instant) {
+        if !self.connected || self.observation.is_some_and(|(_, at)| received_at < at) {
             return;
         }
-        if now.saturating_duration_since(latest.requested_at) >= PRIVACY_ACK_TIMEOUT {
-            latest.timed_out = true;
-            return;
+        if let Some(request) = &mut self.latest {
+            // Compare receive time, not UI dequeue time. The writer can still be queued.
+            if received_at <= request.requested_at
+                || request
+                    .sent_at
+                    .as_ref()
+                    .is_some_and(|sent| sent.get().is_none_or(|sent_at| received_at <= *sent_at))
+            {
+                return;
+            }
+            if !request.confirmed
+                && received_at.duration_since(request.requested_at) >= PRIVACY_ACK_TIMEOUT
+            {
+                request.timed_out = true;
+            }
+            if report.detailed && !report.any_active() {
+                // After a confirmed ON, local unlock ends the intent. A reordered old ON
+                // must not bring that success back, even if the OFF topology arrived first.
+                if !request.desired || request.confirmed || request.timed_out {
+                    self.latest = None;
+                }
+            } else if request.desired && !request.timed_out && report.fully_active() {
+                request.confirmed = true;
+            }
         }
-        latest.report = Some(report);
+        self.uncertain = !report.detailed;
+        self.topology_active = report.detailed
+            && report.physical_monitors > 0
+            && report.curtain_monitors == report.physical_monitors;
+        self.observation = Some((report, received_at));
     }
 
     fn poll(&mut self, now: Instant) {
-        if let Some(latest) = self.latest.as_mut()
-            && latest.report.is_none()
-            && now.saturating_duration_since(latest.requested_at) >= PRIVACY_ACK_TIMEOUT
+        if let Some((report, at)) = self.observation
+            && report.any_active()
+            && now.saturating_duration_since(at) >= PRIVACY_REPORT_TTL
         {
-            latest.timed_out = true;
+            self.observation = None;
+            self.uncertain = true;
+        }
+        if let Some(request) = &mut self.latest
+            && !request.confirmed
+            && now.saturating_duration_since(request.requested_at) >= PRIVACY_ACK_TIMEOUT
+        {
+            request.timed_out = true;
         }
     }
 
     fn next_desired(&self) -> bool {
-        self.latest
-            .as_ref()
-            .map_or(!self.topology_active, |latest| !latest.desired)
+        match self.phase() {
+            PrivacyModePhase::Off => true,
+            PrivacyModePhase::Failed => self.latest.as_ref().is_some_and(|r| r.desired),
+            _ => false,
+        }
     }
 
     fn phase(&self) -> PrivacyModePhase {
-        if !self.connected {
-            return if self.latest.is_some() || self.topology_active {
-                PrivacyModePhase::Unconfirmed
-            } else {
-                PrivacyModePhase::Off
-            };
+        if !self.connected || self.uncertain {
+            return PrivacyModePhase::Unconfirmed;
         }
-        let Some(latest) = self.latest.as_ref() else {
-            return if self.topology_active {
+        let Some(request) = &self.latest else {
+            return if self.topology_active || self.observation.is_some_and(|(r, _)| r.any_active())
+            {
                 PrivacyModePhase::Unconfirmed
             } else {
                 PrivacyModePhase::Off
             };
         };
-        if latest.send_failed {
+        if request.send_failed {
             return PrivacyModePhase::Failed;
         }
-        if latest.timed_out {
-            return PrivacyModePhase::Unconfirmed;
-        }
-        let Some(report) = latest.report else {
-            return PrivacyModePhase::Pending;
-        };
-        if !report.detailed {
-            return PrivacyModePhase::Unconfirmed;
-        }
-        if latest.desired {
-            if report.fully_active() {
-                PrivacyModePhase::Active
-            } else if report.any_active() {
-                PrivacyModePhase::Partial
+        let Some((report, _)) = self.observation else {
+            return if request.timed_out {
+                PrivacyModePhase::Unconfirmed
             } else {
-                PrivacyModePhase::Failed
+                PrivacyModePhase::Pending
+            };
+        };
+        if report.fully_active() {
+            // A late ON while cancelling is not confirmation of either request.
+            if request.timed_out {
+                PrivacyModePhase::Unconfirmed
+            } else if request.desired && request.confirmed {
+                PrivacyModePhase::Active
+            } else {
+                PrivacyModePhase::Pending
             }
-        } else if !report.any_active() {
-            PrivacyModePhase::Off
-        } else if report.fully_active() {
-            PrivacyModePhase::Failed
-        } else {
+        } else if report.any_active() {
             PrivacyModePhase::Partial
+        } else {
+            PrivacyModePhase::Failed
         }
     }
 
@@ -529,7 +546,7 @@ impl PrivacyModeState {
             }
             _ => {}
         }
-        let Some(report) = self.latest.as_ref().and_then(|latest| latest.report) else {
+        let Some((report, _)) = self.observation else {
             return "尚未请求隐私模式".into();
         };
         format!(
@@ -615,20 +632,20 @@ struct Viewer {
 /// Sends one privacy request without treating local intent as host confirmation.
 fn request_privacy_mode(viewer: &mut Viewer) {
     let next = viewer.privacy.next_desired();
-    let request_id = viewer.privacy.begin_request(next, Instant::now());
-    viewer.privacy_mode_active = viewer.privacy.is_fully_active();
-    if let Err(err) =
-        viewer
-            .remote
-            .session
-            .send_virtual_display(VirtualDisplayCommand::SetPrivacyMode {
-                blank_physical_monitors: next,
-                block_physical_input: next,
-                mute_local_speakers: false,
-            })
-    {
-        viewer.privacy.mark_send_failed(request_id);
-        warn!(%err, "failed to queue host privacy mode request");
+    let request = viewer.privacy.begin_request(next, Instant::now());
+    viewer.privacy_mode_active = false;
+    match viewer.remote.session.send_virtual_display_tracked(
+        VirtualDisplayCommand::SetPrivacyMode {
+            blank_physical_monitors: next,
+            block_physical_input: next,
+            mute_local_speakers: false,
+        },
+    ) {
+        Ok(sent_at) => request.sent_at = Some(sent_at),
+        Err(err) => {
+            request.send_failed = true;
+            warn!(%err, "failed to queue host privacy mode request");
+        }
     }
 }
 
@@ -1975,9 +1992,9 @@ impl DesktopApp {
             viewer.privacy.set_connected(
                 viewer.remote.session.stats().state == SessionConnectionState::Connected,
             );
-            let mut privacy_reports = Vec::new();
             viewer.remote.events.lock().retain(|event| match event {
                 UiEvent::PrivacyModeChanged {
+                    received_at,
                     active,
                     curtain_monitors,
                     physical_input_blocked,
@@ -1985,21 +2002,23 @@ impl DesktopApp {
                     physical_monitors,
                     detailed,
                 } => {
-                    privacy_reports.push(PrivacyModeReport {
-                        detailed: *detailed,
-                        active: *active,
-                        curtain_monitors: *curtain_monitors,
-                        physical_monitors: *physical_monitors,
-                        physical_input_blocked: *physical_input_blocked,
-                        local_speakers_muted: *local_speakers_muted,
-                    });
+                    if let Some(at) = received_at {
+                        viewer.privacy.receive_report(
+                            PrivacyModeReport {
+                                detailed: *detailed,
+                                active: *active,
+                                curtain_monitors: *curtain_monitors,
+                                physical_monitors: *physical_monitors,
+                                physical_input_blocked: *physical_input_blocked,
+                                local_speakers_muted: *local_speakers_muted,
+                            },
+                            *at,
+                        );
+                    }
                     false
                 }
                 _ => true,
             });
-            for report in privacy_reports {
-                viewer.privacy.receive_report(report, privacy_now);
-            }
             viewer.privacy.poll(privacy_now);
             viewer.privacy_mode_active = viewer.privacy.is_fully_active();
 
@@ -5046,6 +5065,119 @@ mod tests {
         state.set_connected(false);
         assert_eq!(state.phase(), PrivacyModePhase::Unconfirmed);
         assert!(!state.is_fully_active());
+        assert!(!state.next_desired());
+    }
+
+    #[test]
+    fn privacy_observations_do_not_consume_requests_or_cross_the_send_boundary() {
+        let t = Instant::now();
+        let at = |ms| t + Duration::from_millis(ms);
+        let mut state = PrivacyModeState::default();
+        state.set_connected(true);
+        let on = privacy_report(true, true, 2, true, false);
+        let off = privacy_report(true, false, 0, false, false);
+        let sent = Arc::new(OnceLock::new());
+        state.begin_request(true, at(10)).sent_at = Some(Arc::clone(&sent));
+        state.receive_report(on, at(11)); // Writer still queued.
+        sent.set(at(20)).unwrap();
+        state.receive_report(on, at(9)); // Dequeued after the click, received before it.
+        state.receive_report(on, at(19));
+        assert_eq!(state.phase(), PrivacyModePhase::Pending);
+        state.receive_report(off, at(21)); // An old host's display reconciliation reply.
+        assert!(!state.is_fully_active());
+        state.receive_report(on, at(22));
+        assert!(state.is_fully_active());
+        state.begin_request(false, at(30)); // Drop this acknowledgement entirely.
+        state.begin_request(true, at(40));
+        state.receive_report(on, at(41));
+        assert!(state.is_fully_active());
+    }
+
+    #[test]
+    fn privacy_emergency_exit_revokes_success_even_before_the_status_arrives() {
+        let t = Instant::now();
+        let mut state = PrivacyModeState::default();
+        state.set_connected(true);
+        state.begin_request(true, t);
+        let on = privacy_report(true, true, 2, true, false);
+        state.receive_report(on, t + Duration::from_millis(1));
+        state.update_topology(true);
+        assert!(state.is_fully_active());
+        state.update_topology(false);
+        assert_eq!(state.phase(), PrivacyModePhase::Unconfirmed);
+        assert!(!state.component_summary().contains("已锁定"));
+        state.receive_report(
+            privacy_report(true, false, 0, false, false),
+            t + Duration::from_millis(2),
+        );
+        assert_eq!(state.phase(), PrivacyModePhase::Off);
+        assert!(state.next_desired());
+        state.receive_report(on, t + Duration::from_millis(3));
+        assert!(!state.is_fully_active());
+    }
+
+    #[test]
+    fn privacy_unsolicited_off_alone_clears_the_active_report() {
+        let t = Instant::now();
+        let mut state = PrivacyModeState::default();
+        state.set_connected(true);
+        state.begin_request(true, t);
+        state.receive_report(
+            privacy_report(true, true, 2, true, false),
+            t + Duration::from_secs(1),
+        );
+        assert!(state.is_fully_active());
+        state.receive_report(
+            privacy_report(true, false, 0, false, false),
+            t + Duration::from_secs(2),
+        );
+        assert_eq!(state.phase(), PrivacyModePhase::Off);
+        assert!(!state.component_summary().contains("已锁定"));
+    }
+
+    #[test]
+    fn privacy_refresh_expires_and_disconnect_drops_the_old_confirmation() {
+        let t = Instant::now();
+        let mut state = PrivacyModeState::default();
+        state.set_connected(true);
+        state.begin_request(true, t);
+        let on = privacy_report(true, true, 2, true, false);
+        state.receive_report(on, t + Duration::from_secs(1));
+        state.receive_report(on, t + Duration::from_secs(3));
+        state.poll(t + Duration::from_secs(4));
+        assert!(state.is_fully_active());
+        let expired = t + Duration::from_secs(3) + PRIVACY_REPORT_TTL;
+        state.poll(expired);
+        assert_eq!(state.phase(), PrivacyModePhase::Unconfirmed);
+        assert!(!state.next_desired());
+        state.receive_report(on, expired + Duration::from_millis(1));
+        assert!(state.is_fully_active());
+        state.set_connected(false);
+        state.receive_report(on, expired + Duration::from_millis(2));
+        state.set_connected(true);
+        state.update_topology(true);
+        state.receive_report(on, expired + Duration::from_millis(3));
+        assert_eq!(state.phase(), PrivacyModePhase::Unconfirmed);
+        assert!(!state.component_summary().contains("2/2"));
+    }
+
+    #[test]
+    fn privacy_worker_timeout_and_late_success_are_not_confirmation() {
+        let t = Instant::now();
+        let mut state = PrivacyModeState::default();
+        state.set_connected(true);
+        state.begin_request(true, t);
+        state.receive_report(
+            privacy_report(false, false, 0, false, false),
+            t + Duration::from_secs(3),
+        );
+        assert_eq!(state.phase(), PrivacyModePhase::Unconfirmed);
+        assert!(!state.next_desired());
+        state.receive_report(
+            privacy_report(true, true, 2, true, false),
+            t + PRIVACY_ACK_TIMEOUT,
+        );
+        assert_eq!(state.phase(), PrivacyModePhase::Unconfirmed);
         assert!(!state.next_desired());
     }
 

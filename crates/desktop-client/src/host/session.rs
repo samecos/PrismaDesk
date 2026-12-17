@@ -402,13 +402,34 @@ struct BackendInfo {
     supports_display_reconciliation: bool,
 }
 
+type PrivacyComponents = (bool, u32, bool, bool);
+
+fn privacy_status_message(
+    (active, curtain_monitors, physical_input_blocked, local_speakers_muted): PrivacyComponents,
+) -> ControlMessage {
+    ControlMessage::PrivacyModeStatus {
+        active,
+        curtain_monitors,
+        physical_input_blocked,
+        local_speakers_muted,
+    }
+}
+
+fn is_privacy_command(cmd: &VirtualDisplayCommand) -> bool {
+    matches!(
+        cmd,
+        VirtualDisplayCommand::SetPrivacyMode { .. }
+            | VirtualDisplayCommand::SetPrivacyBlankPhysicalMonitors { .. }
+    )
+}
+
 /// Reply of a virtual-display command run on the media thread: the new topology, optional
 /// `(active, curtain_monitors, physical_input_blocked, local_speakers_muted)` privacy status, and
 /// optional display-mapping report.
 type VirtualDisplayOutcome = Result<
     (
         DisplayTopology,
-        Option<(bool, u32, bool, bool)>,
+        Option<PrivacyComponents>,
         Option<DisplayMappingReport>,
     ),
     String,
@@ -501,6 +522,7 @@ enum MediaCmd {
     VirtualDisplay {
         cmd: VirtualDisplayCommand,
         reply: oneshot::Sender<VirtualDisplayOutcome>,
+        privacy_updates: Option<std_mpsc::Sender<(bool, PrivacyComponents)>>,
     },
     /// Writes a clipboard payload to the local host clipboard.
     SetClipboard(ClipboardPayload),
@@ -536,6 +558,8 @@ struct CtlState {
     view_mode: SessionViewMode,
     /// Latest known host display topology.
     topology: DisplayTopology,
+    /// Replaced with each privacy request so queued observations cannot overtake its result.
+    privacy_updates: Option<std_mpsc::Receiver<(bool, PrivacyComponents)>>,
     /// `Some` distinguishes a reconciled empty selection from the legacy "all displays" default.
     mapped_display_ids: Option<Vec<u32>>,
     /// Latest decoder capabilities reported by the peer; starts at [`ClientCaps::default`].
@@ -732,6 +756,7 @@ async fn run_inner(
             active_display_ids: Vec::new(),
         },
         topology: info.topology.clone(),
+        privacy_updates: None,
         mapped_display_ids: None,
         caps: ClientCaps::default(),
         tracks: BTreeMap::new(),
@@ -782,6 +807,7 @@ async fn run_inner(
                 if preempted.load(Ordering::Acquire) {
                     break Err("superseded by a newer remote session".to_string());
                 }
+                state.forward_privacy_updates(&ctl_tx);
                 // When no authenticated session owns the displays yet (`0`), any authenticated
                 // session with an active path may stream; once an owner is set, only it may.
                 let is_owner = STREAM_OWNER.load(Ordering::Acquire) == params.session_id;
@@ -1208,10 +1234,16 @@ async fn handle_event(
                     DisplayMappingReport::failed(*request_id, displays, detail)
                 })
             };
+            let privacy_updates = is_privacy_command(&cmd).then(|| {
+                let (tx, rx) = std_mpsc::channel();
+                state.privacy_updates = Some(rx);
+                tx
+            });
             let (reply_tx, reply_rx) = oneshot::channel();
             if media_tx
                 .send(MediaCmd::VirtualDisplay {
                     cmd,
+                    privacy_updates,
                     reply: reply_tx,
                 })
                 .is_err()
@@ -1242,19 +1274,8 @@ async fn handle_event(
                         state.mapped_display_ids = Some(mapped_ids);
                         let _ = ctl_tx.send(ControlMessage::DisplayMappingReport(report));
                     }
-                    if let Some((
-                        active,
-                        curtain_monitors,
-                        physical_input_blocked,
-                        local_speakers_muted,
-                    )) = privacy_status
-                    {
-                        let _ = ctl_tx.send(ControlMessage::PrivacyModeStatus {
-                            active,
-                            curtain_monitors,
-                            physical_input_blocked,
-                            local_speakers_muted,
-                        });
+                    if let Some(status) = privacy_status {
+                        let _ = ctl_tx.send(privacy_status_message(status));
                     }
                     sync_tracks(state, settings, media_tx, ctl_tx).await?;
                 }
@@ -1309,6 +1330,21 @@ async fn handle_event(
 }
 
 impl CtlState {
+    fn forward_privacy_updates(&mut self, ctl_tx: &mpsc::UnboundedSender<ControlMessage>) {
+        if self.authenticated
+            && let Some(updates) = &self.privacy_updates
+            && let Some((blank, status)) = updates.try_iter().last()
+        {
+            if self.topology.privacy_blank_screen != blank {
+                self.topology.privacy_blank_screen = blank;
+                let _ = ctl_tx.send(ControlMessage::DisplayTopologyChanged(
+                    self.topology.clone(),
+                ));
+            }
+            let _ = ctl_tx.send(privacy_status_message(status));
+        }
+    }
+
     fn update_streaming(&self, media_tx: &std_mpsc::Sender<MediaCmd>, fps: u16) {
         let _ = media_tx.send(MediaCmd::SetStreaming {
             on: self.streaming && !self.application_capture_rejected,
@@ -1552,6 +1588,8 @@ fn media_loop(
     let mut period = Duration::from_micros(1_000_000 / 160);
     let mut next_tick = Instant::now();
     let mut failures = 0u32;
+    let mut privacy_watch = None;
+    let mut next_privacy_poll = Instant::now();
 
     loop {
         let wait = if streaming {
@@ -1614,10 +1652,19 @@ fn media_loop(
                     warn!("power command execution failed: {err}");
                 }
             }
-            Ok(MediaCmd::VirtualDisplay { cmd, reply }) => {
+            Ok(MediaCmd::VirtualDisplay {
+                cmd,
+                reply,
+                privacy_updates,
+            }) => {
                 let outcome = backend.apply_virtual_display(cmd).map(|topo| {
                     let report = backend.take_display_mapping_report();
-                    (topo, backend.privacy_mode_status(), report)
+                    let status = privacy_updates.and_then(|tx| {
+                        let status = backend.privacy_mode_status()?;
+                        privacy_watch = Some(tx);
+                        Some(status)
+                    });
+                    (topo, status, report)
                 });
                 let _ = reply.send(outcome);
             }
@@ -1649,6 +1696,16 @@ fn media_loop(
             Err(std_mpsc::RecvTimeoutError::Disconnected) => break,
         }
 
+        // Keep observing privacy even when video is suspended. No status queries on connect,
+        // display reconciliation, or sessions that have not requested privacy.
+        if let Some(tx) = &privacy_watch
+            && Instant::now() >= next_privacy_poll
+        {
+            next_privacy_poll = Instant::now() + STREAM_CHECK_INTERVAL;
+            if let Some(status) = backend.privacy_mode_status() {
+                let _ = tx.send((backend.topology().privacy_blank_screen, status));
+            }
+        }
         if epoch != media.current() {
             streaming = false;
         }
@@ -2078,6 +2135,7 @@ mod tests {
                 active_display_ids: Vec::new(),
             },
             topology: info.topology.clone(),
+            privacy_updates: None,
             mapped_display_ids: None,
             caps: ClientCaps::default(),
             tracks: BTreeMap::new(),
@@ -2086,6 +2144,58 @@ mod tests {
             application_capture_rejected: false,
             audio_config: None,
         }
+    }
+
+    #[test]
+    fn privacy_only_subscribes_for_privacy_commands_and_forwards_local_unlock() {
+        for command in [
+            VirtualDisplayCommand::MatchClientDisplays {
+                specs: Vec::new(),
+                restore_on_disconnect: false,
+            },
+            VirtualDisplayCommand::ReconcileClientDisplays {
+                request_id: 42,
+                displays: Vec::new(),
+                restore_on_disconnect: false,
+            },
+        ] {
+            assert!(!is_privacy_command(&command));
+        }
+        assert!(is_privacy_command(&VirtualDisplayCommand::SetPrivacyMode {
+            blank_physical_monitors: true,
+            block_physical_input: true,
+            mute_local_speakers: false,
+        }));
+        assert!(is_privacy_command(
+            &VirtualDisplayCommand::SetPrivacyBlankPhysicalMonitors { enabled: true }
+        ));
+        let (_, info) = test_params(41, "");
+        let mut state = test_state(
+            &info,
+            direct_ip(1),
+            Arc::new(Mutex::new(AuthThrottle::new())),
+        );
+        state.topology.privacy_blank_screen = true;
+        let (updates, rx) = std_mpsc::channel();
+        state.privacy_updates = Some(rx);
+        let (tx, mut ctl) = mpsc::unbounded_channel();
+        let off = (
+            false,
+            prismadesk_proto::encode_privacy_curtain_coverage(0, 2),
+            false,
+            false,
+        );
+        updates.send((false, off)).unwrap();
+        state.forward_privacy_updates(&tx);
+        assert!(ctl.try_recv().is_err());
+        state.authenticated = true;
+        state.forward_privacy_updates(&tx);
+        assert!(!state.topology.privacy_blank_screen);
+        assert!(
+            matches!(ctl.try_recv(), Ok(ControlMessage::DisplayTopologyChanged(t)) if !t.privacy_blank_screen)
+        );
+        assert_eq!(ctl.try_recv().unwrap(), privacy_status_message(off));
+        assert!(ctl.try_recv().is_err());
     }
 
     fn authenticate_event(device_id: &str, proof: [u8; 32]) -> InboundMediaEvent {
@@ -2532,6 +2642,7 @@ mod tests {
         let (reply, rx) = oneshot::channel();
         media_tx
             .send(MediaCmd::VirtualDisplay {
+                privacy_updates: None,
                 cmd: VirtualDisplayCommand::SetPrivacyMode {
                     blank_physical_monitors: false,
                     block_physical_input: false,
