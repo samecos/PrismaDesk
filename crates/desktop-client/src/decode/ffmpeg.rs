@@ -16,11 +16,14 @@
 //! HEVC every written access unit is prefixed with a user_data_unregistered SEI carrying the
 //! zero-based stdin write ordinal; showinfo prints that ordinal back in the frame's side-data
 //! block, so reordered or dropped pictures are mapped to the exact input write instead of an
-//! output-order counter. FFmpeg 8.1's showinfo does not print `coded_picture_number`, so the
-//! injected ordinal is the equivalent per-picture source number; the parser still accepts
-//! `coded_picture_number` when a build prints it and requires agreement when both are present.
+//! output-order counter. The side-data dump may span multiple stderr lines depending on the
+//! FFmpeg version (5.x prints the name, UUID and User Data separately), so the parser tracks one
+//! unregistered-SEI block at a time. FFmpeg 8.1's showinfo does not print coded_picture_number,
+//! so the injected ordinal is the equivalent per-picture source number; the parser still accepts
+//! coded_picture_number when a build prints it and requires agreement when both are present.
 //! Frames without a resolvable or iskey-consistent input ordinal are published with PTS 0
-//! (unknown) rather than a guessed timestamp; AV1 has no supported SEI injection and is unknown.
+//! (unknown) rather than a guessed timestamp. AV1 has no supported SEI injection, so the FFmpeg
+//! decode path never produces real capture timestamps for AV1 and always publishes PTS 0.
 //!
 //! Decoding stays off the network callback: output is produced directly as RGBA8 using
 //! full-chroma accurate swscale flags so 4:4:4 chroma precision is preserved and no main-thread
@@ -360,44 +363,72 @@ fn parse_our_user_data(line: &str) -> Option<u64> {
     u64::from_str_radix(value, 16).ok()
 }
 
+/// State of the unregistered-SEI side-data block currently being parsed.
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum SeiBlockState {
+    /// Not inside an unregistered-SEI side-data block.
+    #[default]
+    Idle,
+    /// Saw the unregistered-SEI name line and still need its UUID line (FFmpeg 5.x layout).
+    PendingUuid,
+    /// Saw our UUID; waiting for the User Data line that carries the ordinal.
+    AwaitingData,
+}
+
 /// Collects one showinfo frame block from stderr and emits a complete record.
 #[derive(Default)]
 struct ShowInfoBuilder {
     /// Frame record whose side-data lines are still arriving.
     current: Option<ShowInfoRecord>,
-    /// True after our UUID line until the matching User Data line is read.
-    awaiting_our_sei: bool,
+    /// Position inside an unregistered-SEI side-data dump.
+    sei_state: SeiBlockState,
 }
 
 impl ShowInfoBuilder {
     /// Consumes one stderr line, returning a record when its showinfo block is complete.
+    ///
+    /// A frame line only starts (or replaces) the current record; the record is emitted when
+    /// our SEI ordinal is attached by User Data=, when the trailing color_range/alpha_mode line
+    /// ends the block, when the next frame line replaces it, or by finish(). The side-data dump
+    /// may span multiple lines: FFmpeg 6.1+/7.1/8.1 prints the UUID on the unregistered-SEI name
+    /// line, while 5.1/4.x prints the name, UUID=... and User Data=... on separate lines.
     fn push_line(&mut self, line: &str) -> Option<ShowInfoRecord> {
-        if !line.contains("Parsed_showinfo_") {
-            return None;
-        }
-        if let Some(record) = parse_showinfo_record_line(line) {
-            let previous = self.current.replace(record);
-            self.awaiting_our_sei = false;
-            if previous.is_some() {
-                return previous;
+        let is_showinfo = line.contains("Parsed_showinfo_");
+        if is_showinfo {
+            if let Some(record) = parse_showinfo_record_line(line) {
+                self.sei_state = SeiBlockState::Idle;
+                return self.current.replace(record);
             }
-            if self
-                .current
-                .as_ref()
-                .is_some_and(|current| current.coded_picture_number.is_some())
-            {
+            if line.contains("side data - ") {
+                self.sei_state = if line.contains("User Data Unregistered") {
+                    if line.contains(ORDINAL_SEI_UUID_TEXT) {
+                        SeiBlockState::AwaitingData
+                    } else {
+                        SeiBlockState::PendingUuid
+                    }
+                } else {
+                    SeiBlockState::Idle
+                };
+                return None;
+            }
+            if line.contains("color_range:") || line.contains("alpha_mode:") {
+                self.sei_state = SeiBlockState::Idle;
                 return self.current.take();
             }
-            return None;
         }
-        if line.contains("side data - ") {
-            self.awaiting_our_sei =
-                line.contains("User Data Unregistered") && line.contains(ORDINAL_SEI_UUID_TEXT);
+        // FFmpeg 5.x split the unregistered-SEI dump across lines; accept continuation lines
+        // with or without the showinfo prefix while a block is pending.
+        if self.sei_state == SeiBlockState::PendingUuid && line.contains("UUID=") {
+            self.sei_state = if line.contains(ORDINAL_SEI_UUID_TEXT) {
+                SeiBlockState::AwaitingData
+            } else {
+                SeiBlockState::Idle
+            };
             return None;
         }
         if line.contains("User Data=") {
-            let is_ours = self.awaiting_our_sei;
-            self.awaiting_our_sei = false;
+            let is_ours = self.sei_state == SeiBlockState::AwaitingData;
+            self.sei_state = SeiBlockState::Idle;
             if is_ours
                 && let Some(record) = self.current.as_mut()
                 && let Some(ordinal) = parse_our_user_data(line)
@@ -405,18 +436,13 @@ impl ShowInfoBuilder {
                 record.sei_ordinal = Some(ordinal);
                 return self.current.take();
             }
-            return None;
-        }
-        if line.contains("color_range:") || line.contains("alpha_mode:") {
-            self.awaiting_our_sei = false;
-            return self.current.take();
         }
         None
     }
 
     /// Emits any complete-but-unterminated record when the stderr stream reaches EOF.
     fn finish(&mut self) -> Option<ShowInfoRecord> {
-        self.awaiting_our_sei = false;
+        self.sei_state = SeiBlockState::Idle;
         self.current.take()
     }
 }
@@ -459,14 +485,33 @@ fn drain_stderr(stderr: impl Read, record_tx: SyncSender<ShowInfoRecord>) {
 
 /// Waits at most timeout total and max_records records for the record whose n matches expected.
 ///
-/// Stale or future records are consumed; timeout, disconnect, exhaustion of attempts or no match
-/// all return None so the caller publishes PTS 0 rather than blocking or guessing.
+/// Records with n < expected are stale and discarded. The first future record (n > expected) is
+/// retained in pending so the next stdout frame can match it immediately instead of waiting
+/// after it was consumed; once a future record is buffered, a missing expected record resolves
+/// to None without waiting because later records cannot arrive in order after it. Timeout,
+/// disconnect, exhaustion of attempts or no match all return None so the caller publishes PTS 0
+/// rather than blocking or guessing.
 fn take_matching_record(
     rx: &Receiver<ShowInfoRecord>,
+    pending: &mut VecDeque<ShowInfoRecord>,
     expected_n: u64,
     max_records: usize,
     timeout: Duration,
 ) -> Option<ShowInfoRecord> {
+    // Buffered records stay in showinfo n order; discard stale ones and stop before a future one.
+    loop {
+        let Some(front_n) = pending.front().map(|record| record.n) else {
+            break;
+        };
+        if front_n < expected_n {
+            pending.pop_front();
+            continue;
+        }
+        if front_n == expected_n {
+            return pending.pop_front();
+        }
+        return None;
+    }
     let deadline = Instant::now() + timeout;
     for _ in 0..max_records {
         let record = match rx.try_recv() {
@@ -485,9 +530,15 @@ fn take_matching_record(
             }
             Err(TryRecvError::Disconnected) => return None,
         };
+        if record.n < expected_n {
+            continue;
+        }
         if record.n == expected_n {
             return Some(record);
         }
+        // Keep the future record for the next stdout frame and report this one as unknown.
+        pending.push_back(record);
+        return None;
     }
     None
 }
@@ -542,6 +593,8 @@ impl Running {
     /// The process reads the raw codec demuxer from stdin (hevc, av1 or h264), decodes with
     /// low-delay flags, scales to width x height RGBA8 with accurate full-chroma swscale flags,
     /// appends showinfo to report one record per decoded frame, and writes raw frames to stdout.
+    /// The stream-info probe limit is capped to the first chunk size and output is single-threaded
+    /// so the duplicated first write produces its first picture without more stdin or EOF.
     /// The stderr drain thread starts before the duplicated probe write so early records cannot
     /// be missed. Detached readers pair each complete frame with its original capture timestamp,
     /// using 0 when that timestamp is unknown. If the initial duplicated write fails the child is
@@ -562,7 +615,12 @@ impl Running {
             VideoCodec::Av1 => "av1",
             VideoCodec::H264 => "h264",
         };
-        let probe_size = (first_bytes.len() + SEI_OVERHEAD_ALLOWANCE) * 2 + 1;
+        // avformat_find_stream_info keeps reading until it has consumed probesize bytes; spawn
+        // only writes two copies of the first access unit while stdin stays open, so the limit
+        // must stay below the bytes written by those copies (2 * first chunk length, plus the
+        // SEI for H.264/HEVC). Using the undecorated first chunk length satisfies that bound and
+        // lets probing finish from the duplicated write instead of stalling for another frame.
+        let probe_size = first_bytes.len().max(1);
         let filter = format!(
             "scale={}:{}:flags=lanczos+accurate_rnd+full_chroma_int+full_chroma_inp,format=rgba,showinfo",
             first.width, first.height
@@ -589,6 +647,10 @@ impl Running {
                 "passthrough",
                 "-vf",
                 &filter,
+                // Raw video output otherwise buffers frames until its output queues fill; one
+                // output thread writes each decoded picture to stdout as soon as it is ready.
+                "-threads",
+                "1",
                 "-f",
                 "rawvideo",
                 "pipe:1",
@@ -663,6 +725,7 @@ impl Running {
                 let mut seq = 0u32;
                 let mut frame_index = 0u64;
                 let mut aligned = true;
+                let mut pending_records = VecDeque::new();
                 loop {
                     let read_started = Instant::now();
                     let mut pixels = Vec::<egui::Color32>::with_capacity(pixel_count);
@@ -697,6 +760,7 @@ impl Running {
                     // same n. Waiting is bounded; missing records always publish unknown (0).
                     let record = take_matching_record(
                         &record_rx,
+                        &mut pending_records,
                         expected_n,
                         MAX_RECORD_PROBES,
                         RECORD_WAIT_LIMIT,
@@ -1328,6 +1392,135 @@ mod tests {
     }
 
     #[test]
+    fn showinfo_builder_parses_multiline_sei_dump_from_ffmpeg_5x() {
+        let mut builder = ShowInfoBuilder::default();
+        let frame = |n: u64, iskey: &str, typ: &str| {
+            format!(
+                "[Parsed_showinfo_2 @ 0] n: {n} pts: 0 pts_time:0 fmt:rgba iskey:{iskey} type:{typ} checksum:AA mean:[1] stdev:[0.0]"
+            )
+        };
+        let lines = [
+            frame(0, "1", "I"),
+            "[Parsed_showinfo_2 @ 0]   side data - User Data Unregistered:".to_string(),
+            "[Parsed_showinfo_2 @ 0] UUID=dc45e9bd-e6d9-48b7-962c-d820d923eeef".to_string(),
+            "[Parsed_showinfo_2 @ 0] User Data=78323634".to_string(),
+            // A second unregistered-SEI block starts fresh and delivers our ordinal on 5.x lines.
+            "[Parsed_showinfo_2 @ 0]   side data - User Data Unregistered:".to_string(),
+            format!("[Parsed_showinfo_2 @ 0] UUID={ORDINAL_SEI_UUID_TEXT}"),
+            "[Parsed_showinfo_2 @ 0] User Data=0000000000000009".to_string(),
+            "[Parsed_showinfo_2 @ 0] color_range:pc color_space:gbr".to_string(),
+            frame(1, "0", "P"),
+            "[Parsed_showinfo_2 @ 0]   side data - User Data Unregistered:".to_string(),
+            format!("[Parsed_showinfo_2 @ 0] UUID={ORDINAL_SEI_UUID_TEXT}"),
+            // The next side-data line clears the pending block before a stray User Data line.
+            "[Parsed_showinfo_2 @ 0]   side data - H.26[45] User Data Unregistered SEI message: UUID=dc45e9bd-e6d9-48b7-962c-d820d923eeef".to_string(),
+            "[Parsed_showinfo_2 @ 0] User Data=78323634".to_string(),
+            "[Parsed_showinfo_2 @ 0]   side data - User Data Unregistered:".to_string(),
+            format!("[Parsed_showinfo_2 @ 0] UUID={ORDINAL_SEI_UUID_TEXT}"),
+            "[Parsed_showinfo_2 @ 0] User Data=000000000000000A".to_string(),
+            "[Parsed_showinfo_2 @ 0] alpha_mode:unspecified".to_string(),
+            frame(2, "0", "P"),
+            "[Parsed_showinfo_2 @ 0]   side data - User Data Unregistered:".to_string(),
+            // color_range clears the pending block and emits the frame without our ordinal.
+            "[Parsed_showinfo_2 @ 0] color_range:unknown".to_string(),
+        ];
+        let mut emitted = Vec::new();
+        for line in &lines {
+            if let Some(record) = builder.push_line(line) {
+                emitted.push(record);
+            }
+        }
+        if let Some(record) = builder.finish() {
+            emitted.push(record);
+        }
+        assert_eq!(
+            emitted,
+            vec![
+                record(0, true, None, Some(9)),
+                record(1, false, None, Some(0xA)),
+                record(2, false, None, None),
+            ]
+        );
+    }
+
+    #[test]
+    fn showinfo_builder_parses_multiline_sei_dump_from_ffmpeg_6_1_and_8_1() {
+        let mut builder = ShowInfoBuilder::default();
+        let frame = |n: u64, iskey: &str, typ: &str| {
+            format!(
+                "[Parsed_showinfo_2 @ 0] n: {n} pts: 0 pts_time:0 fmt:rgba iskey:{iskey} type:{typ} checksum:AA mean:[1] stdev:[0.0]"
+            )
+        };
+        let lines = [
+            frame(0, "1", "I"),
+            // 6.1+/7.1/8.1 prints the UUID on the side-data name line.
+            format!("[Parsed_showinfo_2 @ 0]   side data - H.26[45] User Data Unregistered SEI message: UUID={ORDINAL_SEI_UUID_TEXT}"),
+            "[Parsed_showinfo_2 @ 0] User Data=000000000000000B".to_string(),
+            "[Parsed_showinfo_2 @ 0] color_range:pc color_space:gbr".to_string(),
+            frame(1, "0", "P"),
+            // A pending block is cleared by the next frame line, so a later UUID cannot attach.
+            "[Parsed_showinfo_2 @ 0]   side data - User Data Unregistered:".to_string(),
+            frame(2, "0", "P"),
+            format!("[Parsed_showinfo_2 @ 0] UUID={ORDINAL_SEI_UUID_TEXT}"),
+            "[Parsed_showinfo_2 @ 0] User Data=000000000000000C".to_string(),
+            "[Parsed_showinfo_2 @ 0] color_range:unknown".to_string(),
+            frame(3, "0", "P"),
+            "[Parsed_showinfo_2 @ 0]   side data - H.26[45] User Data Unregistered SEI message: UUID=dc45e9bd-e6d9-48b7-962c-d820d923eeef".to_string(),
+            "[Parsed_showinfo_2 @ 0] User Data=78323634".to_string(),
+            "[Parsed_showinfo_2 @ 0] color_range:unknown".to_string(),
+        ];
+        let mut emitted = Vec::new();
+        for line in &lines {
+            if let Some(record) = builder.push_line(line) {
+                emitted.push(record);
+            }
+        }
+        if let Some(record) = builder.finish() {
+            emitted.push(record);
+        }
+        assert_eq!(
+            emitted,
+            vec![
+                record(0, true, None, Some(0xB)),
+                record(1, false, None, None),
+                record(2, false, None, None),
+                record(3, false, None, None),
+            ]
+        );
+    }
+
+    #[test]
+    fn showinfo_builder_keeps_coded_picture_number_until_sei_is_attached() {
+        let mut builder = ShowInfoBuilder::default();
+        let frame = "[Parsed_showinfo_3 @ 0] n: 4 pts: 0 pts_time:0 fmt:rgba iskey:1 type:I coded_picture_number:7 display_picture_number:0 checksum:AA";
+        assert_eq!(
+            builder.push_line(frame),
+            None,
+            "coded_picture_number alone must not emit before the SEI block is parsed"
+        );
+        let side = format!(
+            "[Parsed_showinfo_3 @ 0]   side data - H.26[45] User Data Unregistered SEI message: UUID={ORDINAL_SEI_UUID_TEXT}"
+        );
+        assert_eq!(builder.push_line(&side), None);
+        let emitted = builder
+            .push_line("[Parsed_showinfo_3 @ 0] User Data=0000000000000002")
+            .expect("User Data completes the record");
+        assert_eq!(emitted, record(4, true, Some(7), Some(2)));
+        assert_eq!(emitted.coded_picture_number, Some(7));
+        assert_eq!(emitted.sei_ordinal, Some(2));
+        assert_eq!(
+            emitted.input_ordinal(),
+            None,
+            "disagreeing coded and SEI ordinals must resolve to unknown"
+        );
+        assert_eq!(
+            builder.push_line("[Parsed_showinfo_3 @ 0] color_range:pc"),
+            None
+        );
+        assert_eq!(builder.finish(), None);
+    }
+
+    #[test]
     fn our_sei_user_data_must_be_exactly_eight_bytes_of_hex() {
         assert_eq!(
             parse_our_user_data("[Parsed_showinfo_2 @ 0] User Data=0000000000000010"),
@@ -1357,30 +1550,143 @@ mod tests {
         for n in [0u64, 1, 2, 3] {
             tx.send(record(n, false, None, None)).unwrap();
         }
-        let matched = take_matching_record(&rx, 2, MAX_RECORD_PROBES, RECORD_WAIT_LIMIT).unwrap();
+        let mut pending = VecDeque::new();
+        let matched = take_matching_record(
+            &rx,
+            &mut pending,
+            2,
+            MAX_RECORD_PROBES,
+            RECORD_WAIT_LIMIT,
+        )
+        .unwrap();
         assert_eq!(matched.n, 2, "stale n=0,1 are consumed before the match");
-        // Only one record (n=3) remains; a two-attempt budget cannot find n=5.
-        assert_eq!(take_matching_record(&rx, 5, 2, Duration::from_millis(5)), None);
+        // Only one record (n=3) remains; a two-attempt budget cannot find n=5 and discards the
+        // stale n=3 record before the channel reports disconnect.
+        assert_eq!(
+            take_matching_record(&rx, &mut pending, 5, 2, Duration::from_millis(5)),
+            None
+        );
+        assert!(pending.is_empty());
         drop(tx);
         assert_eq!(
-            take_matching_record(&rx, 3, MAX_RECORD_PROBES, RECORD_WAIT_LIMIT),
+            take_matching_record(&rx, &mut pending, 3, MAX_RECORD_PROBES, RECORD_WAIT_LIMIT),
             None,
             "disconnected channel returns unknown instead of blocking"
         );
     }
 
     #[test]
+    fn matching_record_keeps_future_records_for_the_next_frame() {
+        let (tx, rx) = mpsc::channel();
+        for n in [0u64, 1, 3, 4] {
+            tx.send(record(n, false, None, Some(n))).unwrap();
+        }
+        drop(tx);
+        let mut pending = VecDeque::new();
+        let mut map = InputPtsMap::new();
+        for pts in [100u64, 200, 300, 400, 500] {
+            map.record_input(pts, false);
+        }
+        let mut aligned = true;
+
+        let first = take_matching_record(
+            &rx,
+            &mut pending,
+            0,
+            MAX_RECORD_PROBES,
+            RECORD_WAIT_LIMIT,
+        )
+        .expect("n=0 matches");
+        assert_eq!(resolve_record_pts(&first, &map, &mut aligned), 100);
+        let second = take_matching_record(
+            &rx,
+            &mut pending,
+            1,
+            MAX_RECORD_PROBES,
+            RECORD_WAIT_LIMIT,
+        )
+        .expect("n=1 matches");
+        assert_eq!(resolve_record_pts(&second, &map, &mut aligned), 200);
+
+        // n=3 arrives while n=2 is expected: keep n=3 and publish n=2 as unknown without waiting.
+        let started = Instant::now();
+        let missing = take_matching_record(
+            &rx,
+            &mut pending,
+            2,
+            MAX_RECORD_PROBES,
+            RECORD_WAIT_LIMIT,
+        );
+        assert_eq!(missing, None);
+        assert_eq!(
+            missing
+                .as_ref()
+                .map_or(0, |record| resolve_record_pts(record, &map, &mut aligned)),
+            0
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(50),
+            "a buffered future record must not wait for the record timeout"
+        );
+
+        // The next frame matches the retained future record immediately, even with no timeout.
+        let third = take_matching_record(&rx, &mut pending, 3, MAX_RECORD_PROBES, Duration::ZERO)
+            .expect("future record n=3 must stay buffered");
+        assert_eq!(third.n, 3);
+        assert_eq!(resolve_record_pts(&third, &map, &mut aligned), 400);
+        assert!(aligned);
+        let fourth = take_matching_record(
+            &rx,
+            &mut pending,
+            4,
+            MAX_RECORD_PROBES,
+            RECORD_WAIT_LIMIT,
+        )
+        .expect("record n=4 must remain in the channel");
+        assert_eq!(fourth.n, 4);
+        assert_eq!(resolve_record_pts(&fourth, &map, &mut aligned), 500);
+    }
+
+    #[test]
     fn matching_record_times_out_within_its_budget() {
         let (tx, rx) = mpsc::channel::<ShowInfoRecord>();
+        let mut pending = VecDeque::new();
         let started = Instant::now();
-        let matched = take_matching_record(&rx, 0, MAX_RECORD_PROBES, Duration::from_millis(15));
+        let matched = take_matching_record(
+            &rx,
+            &mut pending,
+            0,
+            MAX_RECORD_PROBES,
+            Duration::from_millis(15),
+        );
         let elapsed = started.elapsed();
         assert_eq!(matched, None);
-        assert!(elapsed < Duration::from_secs(1), "wait must stay bounded, took {elapsed:?}");
-        // Records that do not match consume the attempt budget without waiting.
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "wait must stay bounded, took {elapsed:?}"
+        );
+        // A future record is retained immediately; the old implementation consumed it and waited.
         tx.send(record(1, false, None, None)).unwrap();
         tx.send(record(2, false, None, None)).unwrap();
-        assert_eq!(take_matching_record(&rx, 0, 2, Duration::from_millis(15)), None);
+        let started = Instant::now();
+        assert_eq!(
+            take_matching_record(&rx, &mut pending, 0, 2, Duration::from_millis(500)),
+            None
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(100),
+            "retaining a future record must return without waiting for the timeout"
+        );
+        assert_eq!(pending.front().map(|record| record.n), Some(1));
+        assert_eq!(
+            take_matching_record(&rx, &mut pending, 1, 2, Duration::ZERO).map(|record| record.n),
+            Some(1)
+        );
+        assert!(pending.is_empty());
+        assert_eq!(
+            take_matching_record(&rx, &mut pending, 2, 2, Duration::ZERO).map(|record| record.n),
+            Some(2)
+        );
         drop(tx);
     }
 
@@ -1465,6 +1771,7 @@ mod tests {
 
     #[derive(Debug)]
     struct PreparedStream {
+        codec: VideoCodec,
         width: u32,
         height: u32,
         chunks: Vec<TestAu>,
@@ -1509,18 +1816,20 @@ mod tests {
         }
     }
 
-    fn encode_test_h264(
+    fn encode_test_stream(
         ffmpeg: &Path,
+        codec: VideoCodec,
         width: u32,
         height: u32,
         frames: u32,
         bframes: u32,
         all_intra: bool,
-    ) -> Option<Vec<u8>> {
+    ) -> Vec<u8> {
         let source = format!(
             "nullsrc=s={width}x{height}:r=30,geq=lum='16+N*8':cb=128:cr=128"
         );
-        let output = Command::new(ffmpeg)
+        let mut command = Command::new(ffmpeg);
+        command
             .arg("-hide_banner")
             .arg("-loglevel")
             .arg("error")
@@ -1530,39 +1839,63 @@ mod tests {
             .arg(&source)
             .arg("-frames:v")
             .arg(frames.to_string())
-            .arg("-c:v")
-            .arg("libx264")
-            .arg("-preset")
-            .arg("medium")
-            .arg("-bf")
-            .arg(bframes.to_string())
-            .arg("-g")
-            .arg(if all_intra { 1 } else { frames }.to_string())
-            .arg("-qp")
-            .arg("1")
-            .arg("-pix_fmt")
-            .arg("yuv420p")
-            .arg("-x264-params")
-            .arg("aud=1:repeat-headers=1")
-            .arg("-f")
-            .arg("h264")
+            .arg("-c:v");
+        match codec {
+            VideoCodec::H264 => {
+                command
+                    .arg("libx264")
+                    .arg("-preset")
+                    .arg("medium")
+                    .arg("-bf")
+                    .arg(bframes.to_string())
+                    .arg("-g")
+                    .arg(if all_intra { 1 } else { frames }.to_string())
+                    .arg("-qp")
+                    .arg("1")
+                    .arg("-pix_fmt")
+                    .arg("yuv420p")
+                    .arg("-x264-params")
+                    .arg("aud=1:repeat-headers=1")
+                    .arg("-f")
+                    .arg("h264");
+            }
+            VideoCodec::Hevc => {
+                let keyint = if all_intra { 1 } else { frames };
+                command
+                    .arg("libx265")
+                    .arg("-preset")
+                    .arg("fast")
+                    .arg("-pix_fmt")
+                    .arg("yuv420p")
+                    .arg("-x265-params")
+                    .arg(format!(
+                        "keyint={keyint}:min-keyint={keyint}:bframes={bframes}:b-adapt=0:scenecut=0:aud=1:repeat-headers=1:log-level=error"
+                    ))
+                    .arg("-f")
+                    .arg("hevc");
+            }
+            VideoCodec::Av1 => panic!("test encoder does not support AV1"),
+        }
+        let output = command
             .arg("pipe:1")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .output()
-            .ok()?;
-        if !output.status.success() || output.stdout.is_empty() {
-            eprintln!(
-                "skipping real FFmpeg integration test: encoder failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            return None;
-        }
-        Some(output.stdout)
+            .expect("spawn test encoder ffmpeg");
+        assert!(
+            output.status.success() && !output.stdout.is_empty(),
+            "test encoder for {codec:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output.stdout
     }
 
-    fn split_h264_access_units(stream: &[u8]) -> Vec<TestAu> {
+    fn split_access_units(stream: &[u8], codec: VideoCodec) -> Vec<TestAu> {
+        assert!(
+            matches!(codec, VideoCodec::H264 | VideoCodec::Hevc),
+            "Annex-B splitting only applies to H.264 and HEVC"
+        );
         let mut nals: Vec<(usize, u8)> = Vec::new();
         let mut i = 0usize;
         while i + 3 <= stream.len() {
@@ -1570,24 +1903,44 @@ mod tests {
                 let start = if i > 0 && stream[i - 1] == 0 { i - 1 } else { i };
                 let header = i + 3;
                 if header < stream.len() {
-                    nals.push((start, stream[header] & 0x1f));
+                    let nal_type = match codec {
+                        VideoCodec::H264 => stream[header] & 0x1f,
+                        VideoCodec::Hevc => (stream[header] >> 1) & 0x3f,
+                        VideoCodec::Av1 => unreachable!(),
+                    };
+                    nals.push((start, nal_type));
                 }
                 i = header.max(i + 1);
             } else {
                 i += 1;
             }
         }
+        let aud_type = match codec {
+            VideoCodec::H264 => 9,
+            VideoCodec::Hevc => 35,
+            VideoCodec::Av1 => unreachable!(),
+        };
         let aud_starts: Vec<usize> = nals
             .iter()
-            .filter_map(|&(start, nal_type)| (nal_type == 9).then_some(start))
+            .filter_map(|&(start, nal_type)| (nal_type == aud_type).then_some(start))
             .collect();
-        assert!(!aud_starts.is_empty(), "x264 stream must contain AUD NAL units");
+        assert!(
+            !aud_starts.is_empty(),
+            "{codec:?} test stream must contain AUD NAL units"
+        );
         let mut chunks = Vec::with_capacity(aud_starts.len());
         for (index, &start) in aud_starts.iter().enumerate() {
             let end = aud_starts.get(index + 1).copied().unwrap_or(stream.len());
-            let is_keyframe = nals
-                .iter()
-                .any(|&(nal_start, nal_type)| nal_start >= start && nal_start < end && nal_type == 5);
+            let is_keyframe = nals.iter().any(|&(nal_start, nal_type)| {
+                if nal_start < start || nal_start >= end {
+                    return false;
+                }
+                match codec {
+                    VideoCodec::H264 => nal_type == 5,
+                    VideoCodec::Hevc => matches!(nal_type, 19 | 20),
+                    VideoCodec::Av1 => false,
+                }
+            });
             chunks.push(TestAu {
                 bytes: stream[start..end].to_vec(),
                 is_keyframe,
@@ -1598,10 +1951,16 @@ mod tests {
 
     fn run_reference_ffmpeg(
         ffmpeg: &Path,
+        codec: VideoCodec,
         width: u32,
         height: u32,
         input: &[u8],
     ) -> (Vec<u8>, String) {
+        let demuxer = match codec {
+            VideoCodec::H264 => "h264",
+            VideoCodec::Hevc => "hevc",
+            VideoCodec::Av1 => panic!("reference decoder does not exercise AV1"),
+        };
         let filter = format!(
             "scale={width}:{height}:flags=lanczos+accurate_rnd+full_chroma_int+full_chroma_inp,format=rgba,showinfo"
         );
@@ -1612,7 +1971,7 @@ mod tests {
                 "info",
                 "-nostats",
                 "-f",
-                "h264",
+                demuxer,
                 "-framerate",
                 "60",
                 "-flags",
@@ -1674,6 +2033,7 @@ mod tests {
 
     fn prepare_stream(
         ffmpeg: &Path,
+        codec: VideoCodec,
         width: u32,
         height: u32,
         frames: u32,
@@ -1681,14 +2041,18 @@ mod tests {
         all_intra: bool,
         base_pts: u64,
         skip_fed_index: Option<usize>,
-    ) -> Option<PreparedStream> {
-        let stream = encode_test_h264(ffmpeg, width, height, frames, bframes, all_intra)?;
-        let all_chunks = split_h264_access_units(&stream);
-        assert_eq!(all_chunks.len(), frames as usize);
+    ) -> PreparedStream {
+        let stream = encode_test_stream(ffmpeg, codec, width, height, frames, bframes, all_intra);
+        let all_chunks = split_access_units(&stream, codec);
+        assert_eq!(
+            all_chunks.len(),
+            frames as usize,
+            "{codec:?} encoder must emit one AUD per frame"
+        );
         let frame_bytes = width as usize * height as usize * 4;
 
         // Reference brightness of each presentation-order source picture (content index N).
-        let (reference_raw, _) = run_reference_ffmpeg(ffmpeg, width, height, &stream);
+        let (reference_raw, _) = run_reference_ffmpeg(ffmpeg, codec, width, height, &stream);
         let ref_luma = reference_means(&reference_raw, frame_bytes);
         assert_eq!(ref_luma.len(), frames as usize);
 
@@ -1710,27 +2074,27 @@ mod tests {
         let mut decorated_stream = Vec::new();
         let mut scratch = Vec::new();
         for (index, chunk) in chunks.iter().enumerate() {
-            let decorated = append_with_ordinal_sei(
-                VideoCodec::H264,
-                &chunk.bytes,
-                index as u64,
-                &mut scratch,
-            );
+            let decorated = append_with_ordinal_sei(codec, &chunk.bytes, index as u64, &mut scratch);
             assert!(decorated, "test chunk must contain a VCL NAL unit");
             decorated_stream.extend_from_slice(&scratch);
         }
-        let (oracle_raw, oracle_stderr) = run_reference_ffmpeg(ffmpeg, width, height, &decorated_stream);
+        let (oracle_raw, oracle_stderr) =
+            run_reference_ffmpeg(ffmpeg, codec, width, height, &decorated_stream);
         let oracle_luma = reference_means(&oracle_raw, frame_bytes);
         let ordinals = oracle_ordinals(&oracle_stderr);
         assert_eq!(
             oracle_luma.len(),
             chunks.len(),
-            "reference decode must emit one frame per fed chunk"
+            "{codec:?} reference decode must emit one frame per fed chunk"
         );
         if ordinals.len() != oracle_luma.len() {
             let diag: Vec<&str> = oracle_stderr
                 .lines()
-                .filter(|line| line.contains("side data") || line.contains("User Data") || line.contains(" n:"))
+                .filter(|line| {
+                    line.contains("side data")
+                        || line.contains("User Data")
+                        || line.contains(" n:")
+                })
                 .take(12)
                 .collect();
             eprintln!("oracle stderr diagnostic:\n{}", diag.join("\n"));
@@ -1738,7 +2102,7 @@ mod tests {
         assert_eq!(
             ordinals.len(),
             oracle_luma.len(),
-            "every reference frame must carry the injected SEI ordinal"
+            "every {codec:?} reference frame must carry the injected SEI ordinal"
         );
 
         let mut expected_pts_by_content = vec![None; frames as usize];
@@ -1754,14 +2118,15 @@ mod tests {
             expected_pts_by_content[content] = Some(pts_by_chunk[chunk_index]);
         }
 
-        Some(PreparedStream {
+        PreparedStream {
+            codec,
             width,
             height,
             chunks,
             pts_by_chunk,
             ref_luma,
             expected_pts_by_content,
-        })
+        }
     }
 
     fn feed_stream(
@@ -1784,18 +2149,14 @@ mod tests {
                 height: stream.height,
                 is_keyframe: chunk.is_keyframe,
                 is_intra_refresh: false,
-                codec: VideoCodec::H264,
+                codec: stream.codec,
                 chroma: ChromaFormat::Yuv420,
             })
             .expect("receiver must stay alive");
         }
     }
 
-    fn run_production_and_collect(
-        ffmpeg: &Path,
-        streams: &[&PreparedStream],
-        expected_frames: usize,
-    ) -> Vec<CapturedFrame> {
+    fn run_production_and_collect(ffmpeg: &Path, streams: &[&PreparedStream]) -> Vec<CapturedFrame> {
         let slot = FrameSlot::new(None);
         let (captured_tx, captured_rx) = mpsc::channel::<CapturedFrame>();
         let sink_tx = captured_tx.clone();
@@ -1823,20 +2184,29 @@ mod tests {
         }
         drop(chunk_tx);
         handle.join().expect("production decoder thread must exit");
+        drop(captured_tx);
+        drop(slot);
 
+        // Frames decoded while FFmpeg flushes at EOF may be published after the decoder thread
+        // joins; drain until the slot sink disconnects so unexpected extra frames fail the exact
+        // count assertions instead of silently passing early.
         let mut frames = Vec::new();
         let deadline = Instant::now() + Duration::from_secs(20);
-        while frames.len() < expected_frames {
+        let disconnected = loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                break;
+                break false;
             }
             match captured_rx.recv_timeout(remaining) {
                 Ok(frame) => frames.push(frame),
-                Err(_) => break,
+                Err(RecvTimeoutError::Disconnected) => break true,
+                Err(RecvTimeoutError::Timeout) => break false,
             }
-        }
-        drop(captured_tx);
+        };
+        assert!(
+            disconnected,
+            "frame sink must disconnect after the decoder exits"
+        );
         frames
     }
 
@@ -1879,26 +2249,126 @@ mod tests {
         nonzero
     }
 
+    fn require_ffmpeg() -> PathBuf {
+        crate::decode::find_ffmpeg("")
+            .expect("real FFmpeg integration test requires an ffmpeg executable in PATH or settings")
+    }
+
+    fn assert_first_frame_without_eof(ffmpeg: &Path, stream: &PreparedStream) {
+        let slot = FrameSlot::new(None);
+        let (captured_tx, captured_rx) = mpsc::channel::<CapturedFrame>();
+        let sink_tx = captured_tx.clone();
+        slot.set_rgba_sink(Some(Arc::new(move |view| {
+            let _ = sink_tx.send(CapturedFrame {
+                width: view.width,
+                height: view.height,
+                frame_id: view.frame_id,
+                capture_pts_us: view.capture_pts_us,
+                luma: mean_r(view.rgba),
+            });
+        })));
+        let stop = Arc::new(AtomicBool::new(false));
+        let run_stop = Arc::clone(&stop);
+        let (chunk_tx, chunk_rx) = mpsc::channel();
+        let run_slot = Arc::clone(&slot);
+        let run_ffmpeg = ffmpeg.to_path_buf();
+        let handle = thread::spawn(move || {
+            run(chunk_rx, run_slot, run_stop, Some(run_ffmpeg), None);
+        });
+
+        let first = &stream.chunks[0];
+        let track_id = 7u16;
+        slot.record_pts_hint(track_id, 1, stream.pts_by_chunk[0]);
+        let started = Instant::now();
+        chunk_tx
+            .send(EncodedChunk {
+                track_id,
+                frame_id: 1,
+                bitstream: Bytes::copy_from_slice(&first.bytes),
+                aux_chroma_bitstream: None,
+                width: stream.width,
+                height: stream.height,
+                is_keyframe: first.is_keyframe,
+                is_intra_refresh: false,
+                codec: stream.codec,
+                chroma: ChromaFormat::Yuv420,
+            })
+            .expect("decoder receiver must stay alive");
+
+        // Keep chunk_tx alive (stdin stays open) and do not join the decoder thread while waiting.
+        let frame = captured_rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap_or_else(|err| {
+                panic!(
+                    "first {:?} frame must be published without EOF: {err}",
+                    stream.codec
+                )
+            });
+        let elapsed = started.elapsed();
+        eprintln!(
+            "first frame published without EOF in {} ms ({:?})",
+            elapsed.as_millis(),
+            stream.codec
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "first frame must arrive within the 2s deadline, took {elapsed:?}"
+        );
+        assert!(
+            !handle.is_finished(),
+            "decoder must still be running with stdin open when the first frame arrives"
+        );
+        assert_eq!(frame.width, stream.width);
+        assert_eq!(frame.height, stream.height);
+        assert_eq!(frame.frame_id, 1);
+        assert_eq!(frame.capture_pts_us, stream.pts_by_chunk[0]);
+        assert_eq!(
+            stream.content_index_for_luma(frame.luma),
+            Some(0),
+            "first published picture must be the first source frame"
+        );
+
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        drop(chunk_tx);
+        handle.join().expect("decoder thread must exit after stop");
+        drop(captured_tx);
+        drop(slot);
+    }
+
     #[test]
+    #[ignore = "requires ffmpeg with libx264"]
     fn real_ffmpeg_maps_pts_by_picture_content_across_reorder_drops_and_restart() {
-        let Some(ffmpeg) = crate::decode::find_ffmpeg("") else {
-            eprintln!("skipping real FFmpeg integration test: ffmpeg executable not found");
-            return;
-        };
+        let ffmpeg = require_ffmpeg();
 
         // Scenario 1: normal presentation order (no B-frames), 12 frames.
-        let Some(normal) = prepare_stream(&ffmpeg, 128, 128, 12, 0, false, 1_000_000, None) else {
-            return;
-        };
-        let frames = run_production_and_collect(&ffmpeg, &[&normal], normal.chunks.len() + 1);
+        let normal = prepare_stream(
+            &ffmpeg,
+            VideoCodec::H264,
+            128,
+            128,
+            12,
+            0,
+            false,
+            1_000_000,
+            None,
+        );
+        let frames = run_production_and_collect(&ffmpeg, &[&normal]);
         assert_eq!(frames.len(), normal.chunks.len() + 1, "normal stream frames");
         let nonzero = assert_frames_match_content(&frames, &[&normal]);
         assert_eq!(nonzero, frames.len(), "normal stream should resolve every PTS");
 
         // Scenario 2: B-frame reordering. The ground-truth oracle confirms the stream reordered.
-        let Some(reordered) = prepare_stream(&ffmpeg, 128, 128, 12, 2, false, 2_000_000, None) else {
-            return;
-        };
+        let reordered = prepare_stream(
+            &ffmpeg,
+            VideoCodec::H264,
+            128,
+            128,
+            12,
+            2,
+            false,
+            2_000_000,
+            None,
+        );
         let reordered_oracle: HashSet<usize> = reordered
             .expected_pts_by_content
             .iter()
@@ -1915,35 +2385,154 @@ mod tests {
             !reordered_oracle.is_empty(),
             "encoder must produce B-frame reordering for this scenario"
         );
-        let frames = run_production_and_collect(&ffmpeg, &[&reordered], reordered.chunks.len() + 1);
-        assert_eq!(frames.len(), reordered.chunks.len() + 1, "reordered stream frames");
+        let frames = run_production_and_collect(&ffmpeg, &[&reordered]);
+        assert_eq!(
+            frames.len(),
+            reordered.chunks.len() + 1,
+            "reordered stream frames"
+        );
         let nonzero = assert_frames_match_content(&frames, &[&reordered]);
         assert_eq!(nonzero, frames.len(), "reordered stream should resolve every PTS");
 
         // Scenario 3: one chunk is deliberately skipped (all-intra so remaining pictures stay
         // independently decodable and the dropped content must never appear).
-        let Some(dropped) = prepare_stream(&ffmpeg, 128, 128, 12, 0, true, 3_000_000, Some(5)) else {
-            return;
-        };
+        let dropped = prepare_stream(
+            &ffmpeg,
+            VideoCodec::H264,
+            128,
+            128,
+            12,
+            0,
+            true,
+            3_000_000,
+            Some(5),
+        );
         assert!(dropped.expected_pts_by_content[5].is_none());
         let expected_dropped_frames = dropped.chunks.len() + 1;
-        let frames = run_production_and_collect(&ffmpeg, &[&dropped], expected_dropped_frames);
-        assert_eq!(frames.len(), expected_dropped_frames, "dropped-chunk stream frames");
+        let frames = run_production_and_collect(&ffmpeg, &[&dropped]);
+        assert_eq!(
+            frames.len(),
+            expected_dropped_frames,
+            "dropped-chunk stream frames"
+        );
         let nonzero = assert_frames_match_content(&frames, &[&dropped]);
-        assert_eq!(nonzero, frames.len(), "dropped-chunk stream should resolve every PTS");
+        assert_eq!(
+            nonzero,
+            frames.len(),
+            "dropped-chunk stream should resolve every PTS"
+        );
 
         // Scenario 4: changing width restarts the FFmpeg process; both streams must keep exact
         // PTS mapping across the restart.
-        let Some(first) = prepare_stream(&ffmpeg, 128, 128, 8, 2, false, 4_000_000, None) else {
-            return;
-        };
-        let Some(second) = prepare_stream(&ffmpeg, 160, 96, 10, 2, false, 5_000_000, None) else {
-            return;
-        };
+        let first = prepare_stream(
+            &ffmpeg,
+            VideoCodec::H264,
+            128,
+            128,
+            8,
+            2,
+            false,
+            4_000_000,
+            None,
+        );
+        let second = prepare_stream(
+            &ffmpeg,
+            VideoCodec::H264,
+            160,
+            96,
+            10,
+            2,
+            false,
+            5_000_000,
+            None,
+        );
         let expected = first.chunks.len() + 1 + second.chunks.len() + 1;
-        let frames = run_production_and_collect(&ffmpeg, &[&first, &second], expected);
+        let frames = run_production_and_collect(&ffmpeg, &[&first, &second]);
         assert_eq!(frames.len(), expected, "restarted stream frames");
         let nonzero = assert_frames_match_content(&frames, &[&first, &second]);
-        assert_eq!(nonzero, frames.len(), "restarted streams should resolve every PTS");
+        assert_eq!(
+            nonzero,
+            frames.len(),
+            "restarted streams should resolve every PTS"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires ffmpeg with libx264"]
+    fn real_ffmpeg_publishes_the_first_frame_without_closing_stdin() {
+        let ffmpeg = require_ffmpeg();
+        let stream = prepare_stream(
+            &ffmpeg,
+            VideoCodec::H264,
+            128,
+            128,
+            4,
+            0,
+            false,
+            6_000_000,
+            None,
+        );
+        assert_first_frame_without_eof(&ffmpeg, &stream);
+    }
+
+    #[test]
+    #[ignore = "requires ffmpeg with libx265"]
+    fn real_ffmpeg_hevc_maps_pts_by_picture_content_and_publishes_the_first_frame() {
+        let ffmpeg = require_ffmpeg();
+
+        // Reordered HEVC: the injected ordinal SEI must preserve each picture's input PTS.
+        let reordered = prepare_stream(
+            &ffmpeg,
+            VideoCodec::Hevc,
+            128,
+            128,
+            10,
+            2,
+            false,
+            7_000_000,
+            None,
+        );
+        let reordered_oracle: HashSet<usize> = reordered
+            .expected_pts_by_content
+            .iter()
+            .enumerate()
+            .filter_map(|(content, &pts)| {
+                let chunk = reordered
+                    .pts_by_chunk
+                    .iter()
+                    .position(|&candidate| Some(candidate) == pts)?;
+                (chunk != content).then_some(content)
+            })
+            .collect();
+        assert!(
+            !reordered_oracle.is_empty(),
+            "HEVC encoder must produce reordering for this scenario"
+        );
+        let frames = run_production_and_collect(&ffmpeg, &[&reordered]);
+        assert_eq!(
+            frames.len(),
+            reordered.chunks.len() + 1,
+            "HEVC reordered stream frames"
+        );
+        let nonzero = assert_frames_match_content(&frames, &[&reordered]);
+        assert_eq!(
+            nonzero,
+            frames.len(),
+            "HEVC reordered stream should resolve every PTS"
+        );
+
+        // No-reorder HEVC proves the probe double write publishes a first frame without EOF.
+        let plain = prepare_stream(
+            &ffmpeg,
+            VideoCodec::Hevc,
+            128,
+            128,
+            4,
+            0,
+            false,
+            8_000_000,
+            None,
+        );
+        assert_first_frame_without_eof(&ffmpeg, &plain);
     }
 }
