@@ -122,6 +122,95 @@ pub fn format_tag(codec: VideoCodec, chroma: ChromaFormat) -> u16 {
     (c << 4) | ch
 }
 
+/// Prefix of the terminal error reported by a callback-driven capture lifecycle once the stream
+/// has stopped or failed to start.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) const CAPTURE_STOPPED_PREFIX: &str = "屏幕采集已停止";
+
+/// Reason reported when capture startup does not confirm within its timeout and no late start or
+/// stop error arrives before the first media poll.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) const CAPTURE_START_TIMEOUT_REASON: &str = "启动屏幕采集超时";
+
+/// Formats the terminal capture error for `reason`.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn capture_stopped_error(reason: &str) -> String {
+    format!("{CAPTURE_STOPPED_PREFIX}：{reason}")
+}
+
+/// Returns whether `message` is a terminal capture-stop error.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn is_terminal_capture_error(message: &str) -> bool {
+    message.starts_with(CAPTURE_STOPPED_PREFIX)
+}
+
+/// Outcome of waiting for a capture stream's start completion signal.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CaptureStartOutcome {
+    /// The start completion handler reported success within the timeout.
+    Started,
+    /// The start completion handler reported an error within the timeout.
+    Failed(String),
+    /// No completion arrived before the timeout.
+    TimedOut,
+    /// The completion channel closed without delivering a result.
+    Disconnected,
+}
+
+/// Maps a start completion wait into a [`CaptureStartOutcome`].
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn classify_start_wait(
+    signal: Result<Result<(), String>, std::sync::mpsc::RecvTimeoutError>,
+) -> CaptureStartOutcome {
+    match signal {
+        Ok(Ok(())) => CaptureStartOutcome::Started,
+        Ok(Err(reason)) => CaptureStartOutcome::Failed(reason),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => CaptureStartOutcome::TimedOut,
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => CaptureStartOutcome::Disconnected,
+    }
+}
+
+/// Lifecycle state shared by a callback-driven capture stream's start handler, stop delegate
+/// and media-thread capture polls.
+///
+/// The first start or stop error becomes a sticky terminal message: every later poll returns
+/// the same error instead of an empty frame. A startup timeout marks the lifecycle so polling
+/// still reports a terminal error; a late start error recorded before the first poll takes
+/// precedence over the timeout message.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Default)]
+pub(crate) struct CaptureLifecycle {
+    /// Sticky terminal message returned by every poll once set.
+    terminal_error: Option<String>,
+    /// True when the start completion signal missed its timeout.
+    start_timed_out: bool,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl CaptureLifecycle {
+    /// Records the first start or stop error; later reports are ignored so the terminal
+    /// message stays stable across polls.
+    pub(crate) fn record_error(&mut self, reason: impl Into<String>) {
+        if self.terminal_error.is_none() {
+            self.terminal_error = Some(capture_stopped_error(&reason.into()));
+        }
+    }
+
+    /// Marks that the start completion signal did not arrive before its timeout.
+    pub(crate) fn mark_start_timed_out(&mut self) {
+        self.start_timed_out = true;
+    }
+
+    /// Returns the terminal error on every poll, latching the timeout message on first poll.
+    pub(crate) fn poll_terminal_error(&mut self) -> Option<String> {
+        if self.terminal_error.is_none() && self.start_timed_out {
+            self.terminal_error = Some(capture_stopped_error(CAPTURE_START_TIMEOUT_REASON));
+        }
+        self.terminal_error.clone()
+    }
+}
+
 /// Capture + encode + input + host control boundary for the machine this client runs on.
 ///
 /// All methods run on one dedicated media thread (`prisma-media-<session_id>` in
@@ -381,6 +470,88 @@ mod tests {
         assert_eq!(
             format_tag(VideoCodec::Hevc, ChromaFormat::Yuv444DualNv12),
             1
+        );
+    }
+
+    #[test]
+    fn capture_lifecycle_keeps_the_first_stop_error_across_polls() {
+        let mut lifecycle = CaptureLifecycle::default();
+        assert_eq!(lifecycle.poll_terminal_error(), None);
+
+        lifecycle.record_error("stream stopped by the system");
+        let expected = capture_stopped_error("stream stopped by the system");
+        assert!(is_terminal_capture_error(&expected));
+        for _ in 0..3 {
+            assert_eq!(
+                lifecycle.poll_terminal_error().as_deref(),
+                Some(expected.as_str())
+            );
+        }
+
+        lifecycle.record_error("a later error must not replace the terminal state");
+        assert_eq!(
+            lifecycle.poll_terminal_error().as_deref(),
+            Some(expected.as_str())
+        );
+    }
+
+    #[test]
+    fn start_wait_outcomes_distinguish_started_failed_timeout_and_disconnect() {
+        use std::sync::mpsc::RecvTimeoutError;
+
+        assert_eq!(
+            classify_start_wait(Ok(Ok(()))),
+            CaptureStartOutcome::Started
+        );
+        assert_eq!(
+            classify_start_wait(Ok(Err("screen recording denied".into()))),
+            CaptureStartOutcome::Failed("screen recording denied".into())
+        );
+        assert_eq!(
+            classify_start_wait(Err(RecvTimeoutError::Timeout)),
+            CaptureStartOutcome::TimedOut
+        );
+        assert_eq!(
+            classify_start_wait(Err(RecvTimeoutError::Disconnected)),
+            CaptureStartOutcome::Disconnected
+        );
+    }
+
+    #[test]
+    fn late_start_error_is_read_by_the_normal_capture_poll() {
+        let mut lifecycle = CaptureLifecycle::default();
+        assert_eq!(
+            classify_start_wait(Err(std::sync::mpsc::RecvTimeoutError::Timeout)),
+            CaptureStartOutcome::TimedOut
+        );
+        lifecycle.mark_start_timed_out();
+        lifecycle.record_error("screen recording permission denied");
+
+        let expected = capture_stopped_error("screen recording permission denied");
+        assert_eq!(
+            lifecycle.poll_terminal_error().as_deref(),
+            Some(expected.as_str())
+        );
+        assert_eq!(
+            lifecycle.poll_terminal_error().as_deref(),
+            Some(expected.as_str())
+        );
+    }
+
+    #[test]
+    fn start_timeout_without_a_late_error_stays_terminal() {
+        let mut lifecycle = CaptureLifecycle::default();
+        lifecycle.mark_start_timed_out();
+
+        let expected = capture_stopped_error(CAPTURE_START_TIMEOUT_REASON);
+        assert_eq!(
+            lifecycle.poll_terminal_error().as_deref(),
+            Some(expected.as_str())
+        );
+        lifecycle.record_error("error arriving after the timeout was already polled");
+        assert_eq!(
+            lifecycle.poll_terminal_error().as_deref(),
+            Some(expected.as_str())
         );
     }
 }

@@ -75,15 +75,21 @@ use prismadesk_proto::{
 };
 use tracing::{info, warn};
 
-use super::backend::{ClientCaps, EncodedFrame, HostBackend, TrackProfile, format_tag};
+use super::backend::{
+    CaptureLifecycle, CaptureStartOutcome, ClientCaps, EncodedFrame, HostBackend, TrackProfile,
+    classify_start_wait, format_tag, is_terminal_capture_error,
+};
 use crate::annexb::{avcc_is_keyframe, avcc_to_annex_b};
 
 /// Shared one-slot mailbox between the ScreenCaptureKit output callback and the media thread;
 /// holds the newest captured pixel buffer.
 type LatestFrame = Arc<StdMutex<Option<CFRetained<CVImageBuffer>>>>;
-/// Shared slot receiving the first stream-stopping `NSError` message from ScreenCaptureKit or
-/// the start completion handler.
-type ErrorSlot = Arc<StdMutex<Option<String>>>;
+/// Maximum time `configure_track` waits for ScreenCaptureKit's start completion signal before
+/// marking the stream timed out.
+const START_CAPTURE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Shared lifecycle slot receiving start and stream-stopping `NSError` messages from
+/// ScreenCaptureKit; media-thread polls read it without consuming the terminal error.
+type ErrorSlot = Arc<StdMutex<CaptureLifecycle>>;
 
 /// Static information about one shareable display, captured at backend creation.
 struct DisplayInfo {
@@ -111,7 +117,7 @@ struct Track {
     _output: Retained<StreamOutput>,
     /// Mailbox written by the capture queue and drained by the media thread.
     latest: LatestFrame,
-    /// Stream error slot checked on each capture call.
+    /// Stream lifecycle slot checked on each capture call; a recorded stop error is terminal.
     error: ErrorSlot,
     /// VideoToolbox encoder producing Annex-B frames for this track.
     encoder: VtEncoder,
@@ -252,7 +258,7 @@ unsafe impl Send for MacBackend {}
 struct OutputIvars {
     /// Frame mailbox shared with the `Track`.
     latest: LatestFrame,
-    /// Error slot shared with the `Track`.
+    /// Lifecycle slot shared with the `Track`.
     error: ErrorSlot,
 }
 
@@ -300,8 +306,8 @@ define_class!(
         // SAFETY: Objective-C invokes this with a live `SCStream` and `NSError` according to
         // `SCStreamDelegate`; the method only reads the error description.
         unsafe fn stream_didStopWithError(&self, _stream: &SCStream, error: &NSError) {
-            if let Ok(mut slot) = self.ivars().error.lock() {
-                *slot = Some(error.to_string());
+            if let Ok(mut lifecycle) = self.ivars().error.lock() {
+                lifecycle.record_error(error.to_string());
             }
         }
     }
@@ -1051,7 +1057,7 @@ impl HostBackend for MacBackend {
         let encoder = VtEncoder::new(info.width, info.height, fps, max_bitrate_kbps, codec)?;
 
         let latest: LatestFrame = Arc::new(StdMutex::new(None));
-        let error: ErrorSlot = Arc::new(StdMutex::new(None));
+        let error: ErrorSlot = Arc::new(StdMutex::new(CaptureLifecycle::default()));
         let output = StreamOutput::new(Arc::clone(&latest), Arc::clone(&error));
         // SAFETY: `alloc()` returns a fresh uninitialized `SCContentFilter`; `initWithDisplay`
         // consumes it, `info.sc_display` is alive in `self.displays`, and the empty `NSArray` is
@@ -1096,25 +1102,43 @@ impl HostBackend for MacBackend {
                 )
                 .map_err(|err| format!("添加屏幕输出失败：{err}"))?;
         }
-        let start_error: ErrorSlot = Arc::new(StdMutex::new(None));
+        let (start_tx, start_rx) = std_mpsc::channel::<Result<(), String>>();
         {
-            let slot = Arc::clone(&start_error);
+            let lifecycle = Arc::clone(&error);
             let started = RcBlock::new(move |err: *mut NSError| {
-                if !err.is_null()
-                    && let Ok(mut slot) = slot.lock()
-                {
-                    // SAFETY: `err` was checked non-null and is valid for this callback.
-                    *slot = Some(unsafe { (*err).to_string() });
+                if err.is_null() {
+                    let _ = start_tx.send(Ok(()));
+                    return;
                 }
+                // SAFETY: `err` was checked non-null and is valid for this callback.
+                let reason = unsafe { (*err).to_string() };
+                if let Ok(mut state) = lifecycle.lock() {
+                    state.record_error(reason.clone());
+                }
+                let _ = start_tx.send(Err(reason));
             });
             // SAFETY: `stream` is initialized and the completion handler block is valid for the
             // call; ScreenCaptureKit copies the block and invokes it asynchronously.
             unsafe { stream.startCaptureWithCompletionHandler(Some(&started)) };
         }
-        // The completion handler runs asynchronously; give a start failure time to arrive.
-        std::thread::sleep(Duration::from_millis(150));
-        if let Some(err) = start_error.lock().ok().and_then(|mut slot| slot.take()) {
-            return Err(format!("启动屏幕采集失败（需要在系统设置里授予“屏幕录制”权限）：{err}"));
+        match classify_start_wait(start_rx.recv_timeout(START_CAPTURE_TIMEOUT)) {
+            CaptureStartOutcome::Started => {}
+            CaptureStartOutcome::Failed(err) => {
+                return Err(format!(
+                    "启动屏幕采集失败（需要在系统设置里授予“屏幕录制”权限）：{err}"
+                ));
+            }
+            CaptureStartOutcome::TimedOut => {
+                // Do not sleep-sample or assume success: mark the shared lifecycle timed out so
+                // the first media poll reports a terminal error instead of empty frames, while a
+                // late start error recorded before that poll stays observable.
+                if let Ok(mut state) = error.lock() {
+                    state.mark_start_timed_out();
+                }
+            }
+            CaptureStartOutcome::Disconnected => {
+                return Err("启动屏幕采集失败：启动完成回调通道已关闭".into());
+            }
         }
 
         let profile = TrackProfile {
@@ -1167,8 +1191,13 @@ impl HostBackend for MacBackend {
             .tracks
             .get_mut(&display_id)
             .ok_or_else(|| format!("显示器 {display_id} 没有编码器"))?;
-        if let Some(err) = track.error.lock().ok().and_then(|mut slot| slot.take()) {
-            return Err(format!("屏幕采集已停止：{err}"));
+        if let Some(err) = track
+            .error
+            .lock()
+            .ok()
+            .and_then(|mut state| state.poll_terminal_error())
+        {
+            return Err(err);
         }
         let Some(image) = track.latest.lock().ok().and_then(|mut latest| latest.take()) else {
             return Ok(Vec::new());
@@ -1191,6 +1220,10 @@ impl HostBackend for MacBackend {
             frames.push(frame);
         }
         Ok(frames)
+    }
+
+    fn is_terminal_video_error(&self, message: &str) -> bool {
+        is_terminal_capture_error(message)
     }
 
     fn force_keyframe(&mut self, display_id: u32) {
