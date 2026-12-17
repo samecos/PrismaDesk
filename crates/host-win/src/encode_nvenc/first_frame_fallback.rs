@@ -80,6 +80,7 @@ where
 
     fn fail_terminal(&mut self, reason: String) -> EncoderError {
         self.first_frame_pending = false;
+        self.pending_fallback_config = None;
         self.terminal_reason = Some(reason.clone());
         EncoderError::TerminalEncoder { reason }
     }
@@ -171,8 +172,10 @@ where
             return Err(self.stored_terminal_error());
         }
         self.encoder.reconfigure(config)?;
+        // A new configuration starts with its own single first-frame compatibility retry.
         self.first_frame_pending = true;
         self.pending_fallback_config = None;
+        self.retry_used = false;
         Ok(())
     }
 
