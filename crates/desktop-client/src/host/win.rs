@@ -39,8 +39,8 @@ use prismadesk_host::capture_dxgi_wgc::{
 };
 use prismadesk_host::clipboard_win::WinClipboardManager;
 use prismadesk_host::encode_nvenc::{
-    ClientCodecCaps, GpuCapabilityProfile, NvencSessionConfig, VideoEncoderBackend,
-    create_best_encoder, probe_nvenc_driver_caps,
+    ClientCodecCaps, GpuCapabilityProfile, NvencSessionConfig, create_best_encoder,
+    probe_nvenc_driver_caps,
 };
 use prismadesk_host::input_power::{PowerManager, Win32InputInjector};
 use prismadesk_host::virtual_display::VirtualDisplayController;
@@ -65,6 +65,11 @@ use crate::decode::find_ffmpeg;
 
 mod keyframe_recovery;
 use keyframe_recovery::KeyframeRecovery;
+mod nvenc_track;
+use nvenc_track::NvencTrack;
+/// Session-facing first-frame fallback error marker and predicate.
+#[allow(unused_imports)]
+pub use nvenc_track::{TERMINAL_VIDEO_ENCODE_PREFIX, is_terminal_video_error};
 
 /// Tracks whether host physical monitors are currently blanked by Privacy Mode so reconnects
 /// never accidentally wake the blanked physical panels.
@@ -80,8 +85,9 @@ enum Capture {
 
 /// Per-display encoder kept in the `WinBackend::tracks` map, keyed by `display_id`.
 enum Track {
-    /// NVENC hardware encoder used with the DXGI capture path.
-    Nvenc(Box<dyn VideoEncoderBackend>),
+    /// NVENC hardware encoder used with the DXGI capture path, including first-frame fallback
+    /// state.
+    Nvenc(NvencTrack),
     /// External ffmpeg `libx264` process used when Media Foundation is unavailable.
     Ffmpeg(FfmpegEncoder),
     /// Media Foundation H.264 transform, normally the system software encoder.
@@ -137,6 +143,8 @@ pub struct WinBackend {
     keyframe_recovery: KeyframeRecovery,
     /// Requested and actual quality tiers by `display_id`, including any degradation reason.
     quality_reports: BTreeMap<u32, TrackQualityReport>,
+    /// Actual negotiated profile by `display_id`, updated by `configure_track` and fallbacks.
+    profiles: BTreeMap<u32, TrackProfile>,
     /// Local mouse / keyboard injector, or a recorder when dry-run input is enabled.
     input: Win32InputInjector,
     /// Local power / SAS command executor, in dry-run mode as set by `PowerManager::new`.
@@ -213,6 +221,7 @@ impl WinBackend {
                 latest_cursor: BTreeMap::new(),
                 keyframe_recovery: KeyframeRecovery::new(),
                 quality_reports: BTreeMap::new(),
+                profiles: BTreeMap::new(),
                 input,
                 power,
                 clipboard: WinClipboardManager::new().with_dry_run(dry_run),
@@ -265,6 +274,7 @@ impl WinBackend {
             latest_cursor: BTreeMap::new(),
             keyframe_recovery: KeyframeRecovery::new(),
             quality_reports: BTreeMap::new(),
+            profiles: BTreeMap::new(),
             input,
             power,
             clipboard: WinClipboardManager::new().with_dry_run(dry_run),
@@ -282,6 +292,26 @@ impl WinBackend {
     #[allow(dead_code)]
     pub fn quality_report(&self, display_id: u32) -> Option<TrackQualityReport> {
         self.quality_reports.get(&display_id).copied()
+    }
+
+    /// Returns the actual profile most recently applied to `display_id`, if its track exists.
+    #[allow(dead_code)]
+    pub fn track_profile(&self, display_id: u32) -> Option<TrackProfile> {
+        self.profiles.get(&display_id).copied()
+    }
+
+    /// Takes the profile that must be re-announced via `ConfigureVideoTrack` after the track
+    /// switched to H.264 4:2:0 on its first-frame failure.
+    ///
+    /// Returns `Some` exactly once per successful first-frame fallback. The session layer calls
+    /// this after `capture_and_encode` succeeds and sends `ConfigureVideoTrack` with the returned
+    /// profile so the peer learns the actual codec, chroma and quality tier.
+    #[allow(dead_code)]
+    pub fn take_profile_update(&mut self, display_id: u32) -> Option<TrackProfile> {
+        match self.tracks.get_mut(&display_id) {
+            Some(Track::Nvenc(track)) => track.take_profile_update(),
+            _ => None,
+        }
     }
 
     /// Stores a quality report and makes every tier downgrade visible in the host log.
@@ -483,7 +513,6 @@ fn normalize_actual_quality(mut cfg: NvencSessionConfig) -> NvencSessionConfig {
 }
 
 /// Builds the announced track profile from the configuration an encoder actually applies.
-#[allow(dead_code)]
 fn track_profile_from_config(cfg: &NvencSessionConfig) -> TrackProfile {
     let report = track_quality_report(
         cfg.requested_quality_mode,
@@ -688,19 +717,18 @@ impl HostBackend for WinBackend {
                 );
                 let cfg = baseline_codec(cfg, &caps);
                 let actual = match self.tracks.get_mut(&display_id) {
-                    Some(Track::Nvenc(encoder)) => {
-                        encoder
-                            .reconfigure(cfg)
-                            .map_err(|e| format!("NVENC reconfigure: {e}"))?;
-                        encoder.config().clone()
+                    Some(Track::Nvenc(track)) => {
+                        track.reconfigure(cfg)?;
+                        track.config().clone()
                     }
                     _ => {
                         let encoder = create_best_encoder(cfg, self.d3d11_device);
                         if !encoder.is_hardware() {
                             return Err("NVENC 硬件编码器创建失败".into());
                         }
-                        let active = encoder.config().clone();
-                        self.tracks.insert(display_id, Track::Nvenc(encoder));
+                        let track = NvencTrack::new(encoder);
+                        let active = track.config().clone();
+                        self.tracks.insert(display_id, Track::Nvenc(track));
                         active
                     }
                 };
@@ -721,6 +749,7 @@ impl HostBackend for WinBackend {
                     max_bitrate_kbps: actual.max_bitrate_kbps,
                     intra_refresh: actual.intra_refresh,
                 };
+                self.profiles.insert(display_id, profile);
                 self.record_quality_report(display_id, quality_report);
                 Ok(profile)
             }
@@ -745,6 +774,7 @@ impl HostBackend for WinBackend {
                     max_bitrate_kbps,
                     intra_refresh: false,
                 };
+                self.profiles.insert(display_id, profile);
                 // Every (re)configuration starts a fresh encoder, whose first frame is an IDR.
                 let track = match self.software {
                     SoftwareEncoder::Mf => Track::Mf(MfEncoder::new(
@@ -784,6 +814,7 @@ impl HostBackend for WinBackend {
         self.tracks.remove(&display_id);
         self.keyframe_recovery.remove(display_id);
         self.quality_reports.remove(&display_id);
+        self.profiles.remove(&display_id);
         if let Capture::Gdi(ref mut gdi) = self.capture {
             gdi.remove_surface(display_id);
         }
@@ -800,11 +831,16 @@ impl HostBackend for WinBackend {
     /// and the value reported by the encoder. On the GDI path a keyframe request is submitted
     /// once to Media Foundation (restarting only if the transform refuses to force one) or FFmpeg;
     /// later polls feed frames and drain asynchronous output until an IDR confirms the request.
+    /// On the DXGI path a first-frame NVENC failure triggers the single H.264 4:2:0 compatibility
+    /// retry (forced IDR, actual profile exposed through `take_profile_update`). If H.264 4:2:0 also
+    /// fails, the returned error starts with [`TERMINAL_VIDEO_ENCODE_PREFIX`] and the track is not
+    /// rebuilt again.
     ///
     /// # Errors
     ///
     /// Returns an error when the display has no encoder, capture times out with an error, or
-    /// the encoder rejects the frame.
+    /// the encoder rejects the frame. A terminal H.264 4:2:0 failure is distinguishable with
+    /// [`is_terminal_video_error`].
     fn capture_and_encode(
         &mut self,
         display_id: u32,
@@ -814,9 +850,10 @@ impl HostBackend for WinBackend {
         let submit_force = self.keyframe_recovery.needs_submission(display_id);
         match self.capture {
             Capture::Dxgi(ref mut dxgi) => {
-                let Some(Track::Nvenc(encoder)) = self.tracks.get_mut(&display_id) else {
+                if !matches!(self.tracks.get(&display_id), Some(Track::Nvenc(_))) {
                     return Err(format!("display {display_id} has no encoder"));
-                };
+                }
+                let device = self.d3d11_device;
                 let frame = dxgi
                     .capture_next_frame(CaptureTarget::DesktopDisplay { display_id }, timeout_ms)
                     .map_err(|e| format!("capture: {e}"))?;
@@ -831,13 +868,33 @@ impl HostBackend for WinBackend {
                     self.latest_cursor.insert(display_id, cur);
                 }
                 let started = Instant::now();
-                let outputs = match encoder.encode_frame(&frame, submit_force) {
-                    Ok(outputs) => outputs,
-                    Err(err) => {
-                        self.keyframe_recovery.encode_failed(display_id);
-                        return Err(format!("NVENC encode: {err}"));
+                let step = {
+                    let Some(Track::Nvenc(track)) = self.tracks.get_mut(&display_id) else {
+                        return Err(format!("display {display_id} has no encoder"));
+                    };
+                    match track
+                        .encode_frame(&frame, submit_force, |cfg| create_best_encoder(cfg, device))
+                    {
+                        Ok(step) => step,
+                        Err(err) => {
+                            self.keyframe_recovery.encode_failed(display_id);
+                            return Err(err);
+                        }
                     }
                 };
+                if step.fallback_applied {
+                    let (profile, report) = match self.tracks.get(&display_id) {
+                        Some(Track::Nvenc(track)) => (track.profile(), track.quality_report()),
+                        _ => {
+                            return Err(format!(
+                                "display {display_id} lost its encoder after first-frame fallback"
+                            ));
+                        }
+                    };
+                    self.profiles.insert(display_id, profile);
+                    self.record_quality_report(display_id, report);
+                }
+                let outputs = step.outputs;
                 if submit_force {
                     self.keyframe_recovery.force_submitted(display_id);
                 }
@@ -916,9 +973,11 @@ impl HostBackend for WinBackend {
             return;
         }
         let outcome = match self.tracks.get_mut(&display_id) {
-            Some(Track::Nvenc(encoder)) => {
-                Some(encoder.invalidate_reference_frames(damaged_frame_id, last_good_frame_id))
-            }
+            Some(Track::Nvenc(track)) => Some(
+                track
+                    .encoder_mut()
+                    .invalidate_reference_frames(damaged_frame_id, last_good_frame_id),
+            ),
             // A software encoder cannot drop a reference; the next frame after a restart is an IDR.
             Some(Track::Ffmpeg(_)) | Some(Track::Mf(_)) | None => None,
         };
