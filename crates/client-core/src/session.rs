@@ -51,6 +51,7 @@
 //!
 //! This module is platform-independent; host-specific behavior lives behind the wire protocol
 //! and in the host crates.
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
@@ -881,6 +882,162 @@ enum OutboundSessionCmd {
     Audio(AudioPacket),
 }
 
+const KEYFRAME_RECOVERY_RETRY_INTERVAL: Duration = Duration::from_millis(100);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PendingKeyframeRecovery {
+    request_id: u64,
+    damaged_frame_id: u32,
+    last_good_frame_id: u32,
+}
+
+#[derive(Default)]
+struct KeyframeRecoveryState {
+    next_request_id: u64,
+    by_track: BTreeMap<u16, PendingKeyframeRecovery>,
+}
+
+fn queue_keyframe_recovery(
+    state: &Arc<Mutex<KeyframeRecoveryState>>,
+    track_id: u16,
+    damaged_frame_id: u32,
+    last_good_frame_id: u32,
+) {
+    let mut state = state.lock();
+    state.next_request_id = state.next_request_id.wrapping_add(1);
+    let request_id = state.next_request_id;
+    state.by_track.insert(
+        track_id,
+        PendingKeyframeRecovery {
+            request_id,
+            damaged_frame_id,
+            last_good_frame_id,
+        },
+    );
+}
+
+fn keyframe_recovery_messages(
+    track_id: u16,
+    request: PendingKeyframeRecovery,
+) -> [ControlMessage; 2] {
+    [
+        ControlMessage::VideoFeedback(VideoFeedback::InvalidateReferenceFrame {
+            track_id,
+            damaged_frame_id: request.damaged_frame_id,
+            last_good_frame_id: request.last_good_frame_id,
+        }),
+        ControlMessage::VideoFeedback(VideoFeedback::RequestKeyframe { track_id }),
+    ]
+}
+
+/// Transport boundary used by the production outbound writer and its deterministic tests.
+trait OutboundTransport {
+    fn send_control_owned(
+        &self,
+        msg: ControlMessage,
+    ) -> impl std::future::Future<Output = Result<(), NetError>> + Send;
+
+    fn send_audio_owned(
+        &self,
+        packet: AudioPacket,
+    ) -> impl std::future::Future<Output = Result<(), NetError>> + Send;
+}
+
+impl OutboundTransport for Arc<HybridSessionTransport> {
+    fn send_control_owned(
+        &self,
+        msg: ControlMessage,
+    ) -> impl std::future::Future<Output = Result<(), NetError>> + Send {
+        async move { self.as_ref().send_control(&msg).await }
+    }
+
+    fn send_audio_owned(
+        &self,
+        packet: AudioPacket,
+    ) -> impl std::future::Future<Output = Result<(), NetError>> + Send {
+        async move { self.as_ref().send_audio(&packet).await }
+    }
+}
+
+async fn flush_keyframe_recoveries<T: OutboundTransport>(
+    transport: &T,
+    state: &Arc<Mutex<KeyframeRecoveryState>>,
+) {
+    let requests: Vec<(u16, PendingKeyframeRecovery)> = state
+        .lock()
+        .by_track
+        .iter()
+        .map(|(track_id, request)| (*track_id, *request))
+        .collect();
+    for (track_id, request) in requests {
+        let [invalidate, keyframe] = keyframe_recovery_messages(track_id, request);
+        if let Err(err) = transport.send_control_owned(invalidate).await {
+            warn!(track_id, "keyframe recovery invalidation admission failed: {err}");
+            continue;
+        }
+        if let Err(err) = transport.send_control_owned(keyframe).await {
+            // Retry the whole pair so partial admission is never treated as completed recovery.
+            warn!(track_id, "keyframe recovery request admission failed: {err}");
+            continue;
+        }
+        let mut state = state.lock();
+        if state
+            .by_track
+            .get(&track_id)
+            .is_some_and(|current| current.request_id == request.request_id)
+        {
+            state.by_track.remove(&track_id);
+        }
+    }
+}
+
+async fn run_outbound_writer<T: OutboundTransport>(
+    transport: T,
+    mut rx_cmd: mpsc::UnboundedReceiver<OutboundSessionCmd>,
+    recovery_state: Arc<Mutex<KeyframeRecoveryState>>,
+    running: Arc<AtomicBool>,
+) {
+    let mut recovery_retry = interval(KEYFRAME_RECOVERY_RETRY_INTERVAL);
+    while running.load(Ordering::Relaxed) {
+        tokio::select! {
+            maybe_cmd = rx_cmd.recv() => {
+                match maybe_cmd {
+                    Some(OutboundSessionCmd::Control(msg)) => {
+                        if let Err(err) = transport.send_control_owned(msg).await {
+                            warn!("outbound control send error: {err}");
+                        }
+                    }
+                    Some(OutboundSessionCmd::ControlBatch(messages)) => {
+                        for msg in messages {
+                            if let Err(err) = transport.send_control_owned(msg).await {
+                                warn!("outbound control send error: {err}");
+                            }
+                        }
+                    }
+                    Some(OutboundSessionCmd::TrackedVirtualDisplay(cmd, sent_at)) => {
+                        let msg = ControlMessage::VirtualDisplay(cmd);
+                        match transport.send_control_owned(msg).await {
+                            Ok(()) => {
+                                let _ = sent_at.set(Instant::now());
+                            }
+                            Err(err) => warn!("outbound virtual display send error: {err}"),
+                        }
+                    }
+                    Some(OutboundSessionCmd::Audio(pkt)) => {
+                        if let Err(err) = transport.send_audio_owned(pkt).await {
+                            warn!("outbound reverse audio send error: {err}");
+                        }
+                    }
+                    None => break,
+                }
+            }
+            _ = recovery_retry.tick() => {}
+        }
+        // Retry after commands for low latency and on every tick while the command channel is idle.
+        flush_keyframe_recoveries(&transport, &recovery_state).await;
+    }
+}
+
 /// Active PrismaDesk controller session.
 ///
 /// Owns the connected [`HybridSessionTransport`], the multi-track FEC video demuxer, session
@@ -898,6 +1055,8 @@ pub struct ClientSession {
     transport: Arc<Mutex<Option<Arc<HybridSessionTransport>>>>,
     /// Multi-track video demuxer guarded by a mutex shared by inbound and timer tasks.
     demuxer: Arc<Mutex<MultiTrackVideoDemuxer>>,
+    /// Persistent per-track recovery requests retried by the outbound writer.
+    keyframe_recovery: Arc<Mutex<KeyframeRecoveryState>>,
     /// Telemetry snapshot updated by the inbound, timer, and control paths.
     stats: Arc<RwLock<SessionStats>>,
     /// Seamless RemoteApp window-tree and app-catalog store.
@@ -1782,7 +1941,7 @@ impl ClientSession {
         let running = Arc::new(AtomicBool::new(true));
         let idle_watch = Arc::new(Mutex::new(IdleWatch::new(Instant::now())));
         let idle_timeout = Arc::new(RwLock::new(DEFAULT_IDLE_TIMEOUT));
-        let (tx_cmd, mut rx_cmd) = mpsc::unbounded_channel::<OutboundSessionCmd>();
+        let (tx_cmd, rx_cmd) = mpsc::unbounded_channel::<OutboundSessionCmd>();
         let transport_slot = Arc::new(Mutex::new(Some(Arc::clone(&transport))));
         let tasks: Arc<Mutex<Vec<JoinHandle<()>>>> = Arc::new(Mutex::new(Vec::new()));
 
@@ -1798,43 +1957,15 @@ impl ClientSession {
 
         let demuxer = Arc::new(Mutex::new(MultiTrackVideoDemuxer::new()));
 
-        // Outbound writer: serializes queued control messages and reverse audio onto the transport
-        // in FIFO order; send failures are logged and do not stop the session.
-        let tx_transport = Arc::clone(&transport);
-        let tx_running = Arc::clone(&running);
-        let outbound_task = tokio::spawn(async move {
-            while tx_running.load(Ordering::Relaxed) {
-                match rx_cmd.recv().await {
-                    Some(OutboundSessionCmd::Control(msg)) => {
-                        if let Err(err) = tx_transport.send_control(&msg).await {
-                            warn!("outbound control send error: {err}");
-                        }
-                    }
-                    Some(OutboundSessionCmd::ControlBatch(messages)) => {
-                        for msg in messages {
-                            if let Err(err) = tx_transport.send_control(&msg).await {
-                                warn!("outbound control send error: {err}");
-                            }
-                        }
-                    }
-                    Some(OutboundSessionCmd::TrackedVirtualDisplay(cmd, sent_at)) => {
-                        let msg = ControlMessage::VirtualDisplay(cmd);
-                        match tx_transport.send_control(&msg).await {
-                            Ok(()) => {
-                                let _ = sent_at.set(Instant::now());
-                            }
-                            Err(err) => warn!("outbound virtual display send error: {err}"),
-                        }
-                    }
-                    Some(OutboundSessionCmd::Audio(pkt)) => {
-                        if let Err(err) = tx_transport.send_audio(&pkt).await {
-                            warn!("outbound reverse audio send error: {err}");
-                        }
-                    }
-                    None => break,
-                }
-            }
-        });
+        // Outbound writer: serializes ordinary FIFO traffic and persistently retries recovery.
+        let keyframe_recovery = Arc::new(Mutex::new(KeyframeRecoveryState::default()));
+        let outbound_recovery = Arc::clone(&keyframe_recovery);
+        let outbound_task = tokio::spawn(run_outbound_writer(
+            Arc::clone(&transport),
+            rx_cmd,
+            outbound_recovery,
+            Arc::clone(&running),
+        ));
 
         // Inbound loop: processes events one at a time in receive order. Video shards are demuxed
         // under the demuxer lock and resulting feedback is queued before frame callbacks run.
@@ -1857,6 +1988,7 @@ impl ClientSession {
         let rx_transport_slot = Arc::clone(&transport_slot);
         let rx_tasks = Arc::clone(&tasks);
         let rx_capabilities = capabilities;
+        let rx_keyframe_recovery = Arc::clone(&keyframe_recovery);
 
         let inbound_task = tokio::spawn(async move {
             let mut burst_count: u8 = 0;
@@ -1946,6 +2078,7 @@ impl ClientSession {
                                     &rx_rejected_rev,
                                     &rx_rejected_clip,
                                     &rx_sync_clock,
+                                    &rx_keyframe_recovery,
                                     &rx_callbacks,
                                     &rx_idle_watch,
                                     rx_capabilities,
@@ -2062,6 +2195,7 @@ impl ClientSession {
         let session = Arc::new(Self {
             transport: transport_slot,
             demuxer,
+            keyframe_recovery,
             stats,
             seamless,
             host_pubkey_x25519,
@@ -2147,6 +2281,7 @@ impl ClientSession {
         rejected_reverse_commands: &Arc<AtomicU64>,
         rejected_clipboard_payloads: &Arc<AtomicU64>,
         media_sync_clock: &Arc<RwLock<Option<(u64, u16, u32, u32)>>>,
+        keyframe_recovery: &Arc<Mutex<KeyframeRecoveryState>>,
         callbacks: &SessionCallbacks,
         idle_watch: &Arc<Mutex<IdleWatch>>,
         capabilities: ClientCodecCapabilitiesSpec,
@@ -2241,19 +2376,8 @@ impl ClientSession {
                         callbacks.emit_ui(UiEvent::VideoTrackConfigured { track_id });
                     }
                     TrackConfigurationUpdate::Restarted => {
-                        // Make generation replacement and reference recovery one control-plane action.
-                        let _ = tx_cmd.send(OutboundSessionCmd::ControlBatch(vec![
-                            ControlMessage::VideoFeedback(
-                                VideoFeedback::InvalidateReferenceFrame {
-                                    track_id,
-                                    damaged_frame_id: 0,
-                                    last_good_frame_id: 0,
-                                },
-                            ),
-                            ControlMessage::VideoFeedback(VideoFeedback::RequestKeyframe {
-                                track_id,
-                            }),
-                        ]));
+                        // Queue persistently until both recovery messages are admitted by transport.
+                        queue_keyframe_recovery(keyframe_recovery, track_id, 0, 0);
                         callbacks.emit_ui(UiEvent::VideoTrackConfigured { track_id });
                     }
                 }
@@ -2601,11 +2725,22 @@ impl ClientSession {
         })
     }
 
-    /// Requests an immediate keyframe for `track_id` via `VideoFeedback::RequestKeyframe`.
+    /// Queues a persistent keyframe recovery pair, retried until both messages are admitted.
+    pub fn request_keyframe_recovery(
+        &self,
+        track_id: u16,
+        damaged_frame_id: u32,
+    ) -> Result<(), ClientError> {
+        if !self.accepts_outbound() {
+            return Err(ClientError::Disconnected);
+        }
+        queue_keyframe_recovery(&self.keyframe_recovery, track_id, damaged_frame_id, 0);
+        Ok(())
+    }
+
+    /// Requests an immediate keyframe with persistent transport-admission retry.
     pub fn request_keyframe(&self, track_id: u16) -> Result<(), ClientError> {
-        self.send_control(ControlMessage::VideoFeedback(
-            VideoFeedback::RequestKeyframe { track_id },
-        ))
+        self.request_keyframe_recovery(track_id, 0)
     }
 
     /// Queues a session view-mode switch request.
@@ -2750,6 +2885,62 @@ impl Drop for ClientSession {
 mod tests {
     use super::*;
 
+#[derive(Default)]
+struct MockOutboundState {
+    accepting: bool,
+    fail_admissions: std::collections::VecDeque<bool>,
+    accepted: Vec<ControlMessage>,
+}
+
+#[derive(Clone, Default)]
+struct MockOutboundTransport {
+    state: Arc<Mutex<MockOutboundState>>,
+}
+
+impl OutboundTransport for MockOutboundTransport {
+    fn send_control_owned(
+        &self,
+        msg: ControlMessage,
+    ) -> impl std::future::Future<Output = Result<(), NetError>> + Send {
+        async move {
+            let mut state = self.state.lock();
+            let rejected = !state.accepting || state.fail_admissions.pop_front().unwrap_or(false);
+            if rejected {
+                return Err(NetError::Protocol("reliable control queue full".into()));
+            }
+            state.accepted.push(msg);
+            Ok(())
+        }
+    }
+
+    fn send_audio_owned(
+        &self,
+        _packet: AudioPacket,
+    ) -> impl std::future::Future<Output = Result<(), NetError>> + Send {
+        async { Ok(()) }
+    }
+}
+
+async fn wait_for_recovery_completion(
+    recovery: &Arc<Mutex<KeyframeRecoveryState>>,
+    transport: &MockOutboundTransport,
+    expected_messages: usize,
+) {
+    timeout(Duration::from_secs(2), async {
+        loop {
+            let complete = recovery.lock().by_track.is_empty()
+                && transport.state.lock().accepted.len() >= expected_messages;
+            if complete {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for persistent keyframe recovery");
+}
+
+
     #[test]
     fn privacy_status_caches_only_verified_full_curtain_coverage() {
         use prismadesk_proto::encode_privacy_curtain_coverage;
@@ -2786,6 +2977,7 @@ mod tests {
                 &topology,
                 &Arc::default(),
                 &Arc::new(RwLock::new(ClipboardPolicy::Disabled)),
+                &Arc::default(),
                 &Arc::default(),
                 &Arc::default(),
                 &Arc::default(),
@@ -3068,6 +3260,99 @@ mod tests {
         );
     }
 
+
+    #[tokio::test]
+    async fn outbound_retries_partial_recovery_after_admission_failure_while_idle() {
+        let transport = MockOutboundTransport::default();
+        {
+            let mut state = transport.state.lock();
+            state.accepting = true;
+            // Invalidate succeeds, RequestKeyframe fails, then the next complete pair succeeds.
+            state.fail_admissions = [false, true, false, false].into();
+        }
+        let recovery = Arc::new(Mutex::new(KeyframeRecoveryState::default()));
+        queue_keyframe_recovery(&recovery, 7, 44, 0);
+        let running = Arc::new(AtomicBool::new(true));
+        let (tx_cmd, rx_cmd) = mpsc::unbounded_channel();
+        let writer = tokio::spawn(run_outbound_writer(
+            transport.clone(),
+            rx_cmd,
+            Arc::clone(&recovery),
+            Arc::clone(&running),
+        ));
+
+        // Keep the ordinary command channel open but idle: only the fixed retry tick can recover.
+        wait_for_recovery_completion(&recovery, &transport, 3).await;
+        running.store(false, Ordering::Relaxed);
+        drop(tx_cmd);
+        writer.await.expect("outbound writer");
+
+        let accepted = &transport.state.lock().accepted;
+        assert_eq!(accepted.len(), 3, "the failed half-pair is retried as a whole");
+        assert!(matches!(
+            accepted[0],
+            ControlMessage::VideoFeedback(VideoFeedback::InvalidateReferenceFrame {
+                track_id: 7,
+                damaged_frame_id: 44,
+                ..
+            })
+        ));
+        assert!(matches!(
+            accepted[1],
+            ControlMessage::VideoFeedback(VideoFeedback::InvalidateReferenceFrame {
+                track_id: 7,
+                damaged_frame_id: 44,
+                ..
+            })
+        ));
+        assert!(matches!(
+            accepted[2],
+            ControlMessage::VideoFeedback(VideoFeedback::RequestKeyframe { track_id: 7 })
+        ));
+    }
+
+    #[tokio::test]
+    async fn outbound_coalesces_repeated_generations_and_sends_only_latest_recovery() {
+        let transport = MockOutboundTransport::default();
+        let recovery = Arc::new(Mutex::new(KeyframeRecoveryState::default()));
+        let running = Arc::new(AtomicBool::new(true));
+        let (tx_cmd, rx_cmd) = mpsc::unbounded_channel();
+        let writer = tokio::spawn(run_outbound_writer(
+            transport.clone(),
+            rx_cmd,
+            Arc::clone(&recovery),
+            Arc::clone(&running),
+        ));
+
+        queue_keyframe_recovery(&recovery, 9, 100, 0);
+        queue_keyframe_recovery(&recovery, 9, 200, 0);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(transport.state.lock().accepted.is_empty());
+        assert_eq!(recovery.lock().by_track.len(), 1);
+        assert_eq!(recovery.lock().by_track[&9].damaged_frame_id, 200);
+
+        transport.state.lock().accepting = true;
+        wait_for_recovery_completion(&recovery, &transport, 2).await;
+        running.store(false, Ordering::Relaxed);
+        drop(tx_cmd);
+        writer.await.expect("outbound writer");
+
+        let accepted = &transport.state.lock().accepted;
+        assert_eq!(accepted.len(), 2, "only the latest generation is admitted");
+        assert!(matches!(
+            accepted[0],
+            ControlMessage::VideoFeedback(VideoFeedback::InvalidateReferenceFrame {
+                track_id: 9,
+                damaged_frame_id: 200,
+                ..
+            })
+        ));
+        assert!(matches!(
+            accepted[1],
+            ControlMessage::VideoFeedback(VideoFeedback::RequestKeyframe { track_id: 9 })
+        ));
+    }
+
     #[test]
     fn repeated_track_configuration_does_not_reset_or_request_another_keyframe() {
         use prismadesk_proto::{ColorBitDepth, EncodeQualityMode, VideoTrackConfig};
@@ -3080,6 +3365,7 @@ mod tests {
             ..SessionCallbacks::default()
         };
         let (tx_cmd, mut rx_cmd) = mpsc::unbounded_channel();
+        let keyframe_recovery = Arc::new(Mutex::new(KeyframeRecoveryState::default()));
         let send = |config: VideoTrackConfig| {
             ClientSession::handle_inbound_control(
                 ControlMessage::ConfigureVideoTrack(config),
@@ -3093,6 +3379,7 @@ mod tests {
                 &Arc::default(),
                 &Arc::default(),
                 &Arc::default(),
+                &keyframe_recovery,
                 &callbacks,
                 &Arc::new(Mutex::new(IdleWatch::new(Instant::now()))),
                 ClientCodecCapabilitiesSpec::default(),
@@ -3137,23 +3424,14 @@ mod tests {
             2,
             "a real change starts a new generation"
         );
-        match rx_cmd.try_recv().expect("recovery control batch") {
-            OutboundSessionCmd::ControlBatch(messages) => {
-                assert_eq!(messages.len(), 2);
-                assert!(matches!(
-                    messages[0],
-                    ControlMessage::VideoFeedback(VideoFeedback::InvalidateReferenceFrame {
-                        track_id: 7,
-                        ..
-                    })
-                ));
-                assert!(matches!(
-                    messages[1],
-                    ControlMessage::VideoFeedback(VideoFeedback::RequestKeyframe { track_id: 7 })
-                ));
-            }
-            _ => panic!("unexpected non-batch outbound command"),
-        }
+        assert!(
+            rx_cmd.try_recv().is_err(),
+            "recovery persists independently of the ordinary command FIFO"
+        );
+        let pending = keyframe_recovery.lock();
+        assert_eq!(pending.by_track.len(), 1);
+        assert_eq!(pending.by_track[&7].damaged_frame_id, 0);
+        assert_eq!(pending.by_track[&7].last_good_frame_id, 0);
     }
 
     #[test]
@@ -3179,6 +3457,7 @@ mod tests {
                 &Arc::default(), // rejected_reverse_commands
                 &Arc::default(), // rejected_clipboard_payloads
                 &Arc::default(), // media_sync_clock
+                &Arc::default(), // keyframe_recovery
                 &callbacks,
                 &Arc::new(Mutex::new(IdleWatch::new(Instant::now()))),
                 ClientCodecCapabilitiesSpec::default(),
@@ -3312,6 +3591,7 @@ mod tests {
                 &Arc::default(), // rejected_reverse_commands
                 &Arc::default(), // rejected_clipboard_payloads
                 &Arc::default(), // media_sync_clock
+                &Arc::default(), // keyframe_recovery
                 &callbacks,
                 &Arc::new(Mutex::new(IdleWatch::new(Instant::now()))),
                 ClientCodecCapabilitiesSpec::default(),
@@ -3395,6 +3675,7 @@ mod tests {
                 },
                 &Arc::new(Mutex::new(MultiTrackVideoDemuxer::new())),
                 &stats,
+                &Arc::default(),
                 &Arc::default(),
                 &Arc::default(),
                 &Arc::default(),
@@ -3539,6 +3820,7 @@ mod tests {
             },
             &Arc::new(Mutex::new(MultiTrackVideoDemuxer::new())),
             &stats,
+            &Arc::default(),
             &Arc::default(),
             &Arc::default(),
             &Arc::default(),

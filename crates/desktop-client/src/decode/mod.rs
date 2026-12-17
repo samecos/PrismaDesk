@@ -282,6 +282,33 @@ impl DecodedFrame {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum DualSubmissionMatch {
+    /// Both callbacks belong to the chunk currently being decoded.
+    Current,
+    /// Both callbacks belong to the same older submission and must use unknown metadata.
+    Delayed,
+    /// The images belong to different submissions and must never be reconstructed together.
+    Mismatch,
+}
+
+/// Matches callback tags generated from one shared outer Dual-NV12 submission token.
+#[allow(dead_code)]
+pub fn match_dual_submissions(
+    primary_submission: u64,
+    aux_submission: u64,
+    current_submission: u64,
+) -> DualSubmissionMatch {
+    if primary_submission != aux_submission {
+        DualSubmissionMatch::Mismatch
+    } else if primary_submission == current_submission {
+        DualSubmissionMatch::Current
+    } else {
+        DualSubmissionMatch::Delayed
+    }
+}
+
 /// Ready-to-upload frame prepared off the UI thread.
 pub struct ReadyFrame {
     /// Logical video track that produced these pixels.
@@ -526,6 +553,12 @@ impl FrameSlot {
     /// Takes the newest decoded frame, if one arrived since the last call.
     pub fn take(&self) -> Option<ReadyFrame> {
         self.frame.lock().take()
+    }
+
+    /// Discards an unread frame while restarting a decoder process without resetting counters.
+    /// Normal end-of-input must not call this: the UI may still take the final flushed picture.
+    pub fn discard_pending_frame(&self) {
+        *self.frame.lock() = None;
     }
 
     /// Stores an error message for display and notifies the UI through the repaint callback.
@@ -1338,6 +1371,47 @@ mod tests {
         assert!(gate.accepts(&chunk(VideoCodec::H264, ChromaFormat::Yuv420)));
         assert!(gate.accepts(&chunk(VideoCodec::Av1, ChromaFormat::Yuv444Native)));
         assert_eq!(gate.dropped(), 0);
+    }
+
+    #[test]
+    fn dual_submission_pairing_recovers_after_a_single_decoder_rebuild() {
+        assert_eq!(
+            match_dual_submissions(40, 41, 41),
+            DualSubmissionMatch::Mismatch,
+            "a stale callback from the surviving decoder cannot pair with the rebuilt side"
+        );
+        assert_eq!(
+            match_dual_submissions(41, 40, 41),
+            DualSubmissionMatch::Mismatch
+        );
+        assert_eq!(
+            match_dual_submissions(41, 41, 41),
+            DualSubmissionMatch::Current,
+            "the shared outer token realigns both sides immediately"
+        );
+        assert_eq!(
+            match_dual_submissions(42, 42, 42),
+            DualSubmissionMatch::Current,
+            "subsequent chunks do not inherit a per-decoder counter offset"
+        );
+    }
+
+    #[test]
+    fn dual_submission_pairing_rejects_reordered_callbacks_and_marks_matching_delay() {
+        assert_eq!(
+            match_dual_submissions(20, 20, 21),
+            DualSubmissionMatch::Delayed,
+            "matching delayed images may only publish unknown metadata"
+        );
+        assert_eq!(
+            match_dual_submissions(20, 21, 21),
+            DualSubmissionMatch::Mismatch,
+            "reordered callbacks from different submissions are dropped"
+        );
+        assert_eq!(
+            match_dual_submissions(21, 21, 21),
+            DualSubmissionMatch::Current
+        );
     }
 
     #[test]

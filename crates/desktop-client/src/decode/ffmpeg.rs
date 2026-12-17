@@ -593,6 +593,38 @@ fn generation_allows_publish(current: &Mutex<u64>, generation: u64) -> bool {
     *current.lock() == generation
 }
 
+fn revoke_publication(current: &Mutex<u64>) {
+    let mut current = current.lock();
+    *current = current.wrapping_add(1);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn publish_color32_if_current(
+    slot: &FrameSlot,
+    current: &Mutex<u64>,
+    generation: u64,
+    track_id: u16,
+    frame_id: u32,
+    capture_pts_us: u64,
+    width: u32,
+    height: u32,
+    pixels: Vec<egui::Color32>,
+) -> bool {
+    let current_generation = current.lock();
+    if *current_generation != generation {
+        return false;
+    }
+    slot.publish_color32_with_meta(
+        track_id,
+        frame_id,
+        capture_pts_us,
+        width,
+        height,
+        pixels,
+    );
+    true
+}
+
 /// One running ffmpeg process: raw bitstream on stdin, raw RGBA8 frames on stdout.
 struct Running {
     /// Running ffmpeg child process.
@@ -804,19 +836,20 @@ impl Running {
 
                     // Hold the generation lock through publication so shutdown cannot revoke this
                     // reader between its final check and the frame store.
-                    let publish_generation = reader_generation.lock();
-                    if *publish_generation != generation {
-                        break;
-                    }
                     seq = seq.wrapping_add(1);
-                    slot.publish_color32_with_meta(
+                    if !publish_color32_if_current(
+                        &slot,
+                        &reader_generation,
+                        generation,
                         track_id,
                         seq,
                         capture_pts_us,
                         width,
                         height,
                         pixels,
-                    );
+                    ) {
+                        break;
+                    }
                 }
             });
         let reader = match reader {
@@ -899,8 +932,7 @@ impl Running {
         }
         // Revoke before returning even when a stuck reader had to be detached. Its final generation
         // check and publication hold this same lock, so no late frame can cross into the replacement.
-        let mut current = publish_generation.lock();
-        *current = current.wrapping_add(1);
+        revoke_publication(&publish_generation);
     }
 }
 
@@ -919,6 +951,20 @@ struct Session {
 }
 
 impl Session {
+    /// Stops the old process and drops its unread frame before a replacement can publish.
+    fn shutdown_running_for_restart(
+        running: &mut Option<Running>,
+        slot: &Arc<FrameSlot>,
+        publish_generation: &Arc<Mutex<u64>>,
+    ) {
+        if let Some(previous) = running.take() {
+            previous.shutdown();
+        } else {
+            revoke_publication(publish_generation);
+        }
+        slot.discard_pending_frame();
+    }
+
     /// Feeds one encoded frame, starting or restarting the FFmpeg process as needed.
     ///
     /// AV1 frames are sanitized into av1_scratch; H.264/HEVC frames must start with an Annex-B
@@ -952,10 +998,12 @@ impl Session {
         };
 
         // A codec or frame-size change needs a fresh FFmpeg process with new input/output types.
-        if self.running.as_ref().is_some_and(|r| !r.matches(&chunk))
-            && let Some(previous) = self.running.take()
-        {
-            previous.shutdown();
+        if self.running.as_ref().is_some_and(|r| !r.matches(&chunk)) {
+            Self::shutdown_running_for_restart(
+                &mut self.running,
+                &self.slot,
+                &self.publish_generation,
+            );
         }
 
         // Without a running process only an independently decodable frame can start one.
@@ -1000,9 +1048,11 @@ impl Session {
 
         if let Err(err) = decoder.write_chunk(&chunk, payload, &self.slot) {
             warn!("ffmpeg closed its input ({err}); waiting for the next keyframe");
-            if let Some(decoder) = self.running.take() {
-                decoder.shutdown();
-            }
+            Self::shutdown_running_for_restart(
+                &mut self.running,
+                &self.slot,
+                &self.publish_generation,
+            );
         }
         true
     }
@@ -1344,12 +1394,70 @@ mod tests {
     }
 
     #[test]
-    fn revoked_stdout_generation_cannot_publish_into_a_replacement_process() {
-        let current = Mutex::new(4);
-        assert!(generation_allows_publish(&current, 4));
-        *current.lock() = 5;
-        assert!(!generation_allows_publish(&current, 4));
-        assert!(generation_allows_publish(&current, 5));
+    fn restart_discards_unread_old_generation_frame_and_blocks_detached_reader() {
+        let slot = FrameSlot::new(None);
+        let publish_generation = Arc::new(Mutex::new(1));
+        let mut session = Session {
+            ffmpeg: PathBuf::from("not-spawned-by-this-test"),
+            slot: Arc::clone(&slot),
+            running: None,
+            av1_scratch: Vec::new(),
+            publish_generation: Arc::clone(&publish_generation),
+        };
+        assert!(publish_color32_if_current(
+            &slot,
+            &publish_generation,
+            1,
+            7,
+            70,
+            1_000,
+            1,
+            1,
+            vec![egui::Color32::RED],
+        ));
+
+        Session::shutdown_running_for_restart(
+            &mut session.running,
+            &session.slot,
+            &session.publish_generation,
+        );
+        assert!(slot.take().is_none(), "old pending frame cannot cross restart");
+        assert_eq!(slot.decoded(), 1, "decoded counter remains monotonic");
+        assert!(!generation_allows_publish(&publish_generation, 1));
+
+        // Model a reader whose bounded join expired and whose handle had to be detached.
+        let detached_slot = Arc::clone(&slot);
+        let detached_generation = Arc::clone(&publish_generation);
+        let detached = std::thread::spawn(move || {
+            publish_color32_if_current(
+                &detached_slot,
+                &detached_generation,
+                1,
+                7,
+                71,
+                1_100,
+                1,
+                1,
+                vec![egui::Color32::BLUE],
+            )
+        });
+        assert!(!detached.join().expect("detached old reader"));
+        assert!(slot.take().is_none(), "revoked old reader cannot repopulate the slot");
+
+        assert!(publish_color32_if_current(
+            &slot,
+            &publish_generation,
+            2,
+            7,
+            72,
+            2_000,
+            2,
+            1,
+            vec![egui::Color32::GREEN, egui::Color32::GREEN],
+        ));
+        let current = slot.take().expect("new generation frame");
+        assert_eq!((current.frame_id, current.capture_pts_us, current.width), (72, 2_000, 2));
+        assert_eq!(slot.decoded(), 2);
     }
 
     #[test]

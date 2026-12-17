@@ -35,7 +35,7 @@ use prismadesk_proto::{
     AudioCodec, AudioPacket, ChromaFormat, ClientMonitorSpec, ClipboardPayload, ControlMessage,
     CursorFastUpdate, CursorPixelFormat, CursorShapePayload, DisplayDescriptor, DisplayMappingReport,
     DisplayMappingStatus, DisplayTopology, ServerClusterConfig, SessionViewMode, VideoCodec,
-    VideoFeedback, VirtualDisplayCommand,
+    VirtualDisplayCommand,
 };
 
 pub(crate) mod connection_recovery;
@@ -1282,16 +1282,7 @@ pub fn keyframe_requester(session: &Arc<ClientSession>) -> KeyframeCallback {
         let Some(sess) = weak.upgrade() else {
             return;
         };
-        let _ = sess.send_control(ControlMessage::VideoFeedback(
-            VideoFeedback::InvalidateReferenceFrame {
-                track_id,
-                damaged_frame_id,
-                last_good_frame_id: 0,
-            },
-        ));
-        let _ = sess.send_control(ControlMessage::VideoFeedback(
-            VideoFeedback::RequestKeyframe { track_id },
-        ));
+        let _ = sess.request_keyframe_recovery(track_id, damaged_frame_id);
     })
 }
 

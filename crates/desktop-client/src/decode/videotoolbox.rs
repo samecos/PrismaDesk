@@ -66,7 +66,10 @@ use prismadesk_proto::{ChromaFormat, VideoCodec};
 use tracing::{info, warn};
 
 use super::metal_csc::{ColorHint, MetalConverter};
-use super::{DecodeGate, DecodedFrame, FrameSlot, KeyframeCallback, RecvOutcome, ffmpeg, recv_allowed};
+use super::{
+    DecodeGate, DecodedFrame, DualSubmissionMatch, FrameSlot, KeyframeCallback, RecvOutcome, ffmpeg,
+    match_dual_submissions, recv_allowed,
+};
 use crate::annexb::{annex_b_to_avcc, is_parameter_set, nal_type, parameter_sets};
 use crate::av1::{self, Av1SequenceInfo};
 use crate::viewer::EncodedChunk;
@@ -547,6 +550,19 @@ impl VtStreamDecoder {
         bitstream: &[u8],
         is_keyframe: bool,
     ) -> Result<Option<DecodedImage>, String> {
+        let submission = self.next_submission;
+        self.next_submission = self.next_submission.wrapping_add(1);
+        self.decode_image_with_submission(codec, bitstream, is_keyframe, submission)
+    }
+
+    /// Decodes with an outer shared token so independent Dual-NV12 sessions cannot drift apart.
+    fn decode_image_with_submission(
+        &mut self,
+        codec: VideoCodec,
+        bitstream: &[u8],
+        is_keyframe: bool,
+        submission: u64,
+    ) -> Result<Option<DecodedImage>, String> {
         self.sample_scratch.clear();
         let converted = match codec {
             VideoCodec::H264 | VideoCodec::Hevc => {
@@ -566,8 +582,6 @@ impl VtStreamDecoder {
             .ok_or_else(|| "无法创建 CMSampleBuffer".to_string())?;
         // Tag this submission so the callback can prove which decode call produced a frame.
         // The pointer is an opaque integer tag that is never dereferenced.
-        let submission = self.next_submission;
-        self.next_submission = self.next_submission.wrapping_add(1);
         let submission_tag =
             ptr::without_provenance_mut(usize::try_from(submission).unwrap_or(usize::MAX));
         // SAFETY: the session is live, `sample` is a valid one-sample buffer matching the
@@ -975,6 +989,7 @@ pub fn run(
     let mut primary: Option<VtStreamDecoder> = None;
     let mut aux: Option<VtStreamDecoder> = None;
     let mut newest_keyframe: Option<EncodedChunk> = None;
+    let mut next_dual_submission = 1u64;
     let mut consecutive_errors: u32 = 0;
     let mut keyframe_create_failures: u32 = 0;
     let mut last_kf_request: Option<Instant> = None;
@@ -1113,21 +1128,35 @@ pub fn run(
             let Some(aux_bytes) = chunk.aux_chroma_bitstream.as_ref() else {
                 continue;
             };
+            let dual_submission = next_dual_submission;
+            next_dual_submission = next_dual_submission.wrapping_add(1);
             match (
-                pri_dec.decode_image(chunk.codec, &chunk.bitstream, chunk.is_keyframe),
-                aux_dec.decode_image(chunk.codec, aux_bytes, chunk.is_keyframe),
+                pri_dec.decode_image_with_submission(
+                    chunk.codec,
+                    &chunk.bitstream,
+                    chunk.is_keyframe,
+                    dual_submission,
+                ),
+                aux_dec.decode_image_with_submission(
+                    chunk.codec,
+                    aux_bytes,
+                    chunk.is_keyframe,
+                    dual_submission,
+                ),
             ) {
                 (Ok(Some(pri_img)), Ok(Some(aux_img))) => {
-                    if pri_img.submission != aux_img.submission {
-                        // Never reconstruct 4:4:4 from different capture submissions. Dropping this
-                        // pair is safer than combining delayed primary and auxiliary chroma images.
-                        continue;
-                    }
                     consecutive_errors = 0;
-                    // Only attribute this pair to the current chunk when both callbacks were
-                    // produced by this call's submission; delayed images publish unknown metadata.
-                    let confirmed =
-                        pri_img.from_current_submission && aux_img.from_current_submission;
+                    // Only attribute this pair to the current chunk when both callbacks carry the
+                    // shared token. Delayed matching images publish unknown metadata; mismatches drop.
+                    let confirmed = match match_dual_submissions(
+                        pri_img.submission,
+                        aux_img.submission,
+                        dual_submission,
+                    ) {
+                        DualSubmissionMatch::Current => true,
+                        DualSubmissionMatch::Delayed => false,
+                        DualSubmissionMatch::Mismatch => continue,
+                    };
                     let (publish_track, publish_frame, capture_pts_us) = if confirmed {
                         (
                             chunk.track_id,

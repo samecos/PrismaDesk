@@ -597,6 +597,52 @@ struct SubmissionMetadata {
     track_id: u16,
     frame_id: u32,
     capture_pts_us: u64,
+    /// Whether the output sample time proved which input submission produced the surface.
+    known: bool,
+}
+
+impl SubmissionMetadata {
+    fn submission_key(self) -> Option<(u16, u32)> {
+        self.known.then_some((self.track_id, self.frame_id))
+    }
+}
+
+const DUAL_QUEUE_LIMIT: usize = 8;
+
+fn push_dual_queue<T>(
+    queue: &mut VecDeque<(T, SubmissionMetadata)>,
+    other: &mut VecDeque<(T, SubmissionMetadata)>,
+    item: (T, SubmissionMetadata),
+) {
+    if item.1.submission_key().is_none() {
+        return;
+    }
+    if queue.len() >= DUAL_QUEUE_LIMIT
+        && let Some((_, dropped)) = queue.pop_front()
+        && let Some(dropped_key) = dropped.submission_key()
+        && let Some(position) = other
+            .iter()
+            .position(|(_, metadata)| metadata.submission_key() == Some(dropped_key))
+    {
+        // One-sided overflow must also invalidate the counterpart, preventing a later mismatch.
+        other.remove(position);
+    }
+    queue.push_back(item);
+}
+
+fn pop_dual_submission_pair<T>(
+    primary: &mut VecDeque<(T, SubmissionMetadata)>,
+    aux: &mut VecDeque<(T, SubmissionMetadata)>,
+) -> Option<((T, SubmissionMetadata), (T, SubmissionMetadata))> {
+    let (primary_index, aux_index) = primary.iter().enumerate().find_map(|(primary_index, (_, metadata))| {
+        let key = metadata.submission_key()?;
+        aux.iter()
+            .position(|(_, candidate)| candidate.submission_key() == Some(key))
+            .map(|aux_index| (primary_index, aux_index))
+    })?;
+    let aux = aux.remove(aux_index).expect("matched auxiliary surface");
+    let primary = primary.remove(primary_index).expect("matched primary surface");
+    Some((primary, aux))
 }
 
 fn lookup_submission_metadata(
@@ -1244,6 +1290,7 @@ impl MfDecoder {
                 track_id,
                 frame_id,
                 capture_pts_us,
+                known: true,
             },
         )?;
         for (surf, metadata) in surfaces {
@@ -1395,6 +1442,7 @@ impl MfDecoder {
             track_id,
             frame_id,
             capture_pts_us,
+            known: true,
         };
         let prim_out = self.primary.decode_surfaces(primary_bitstream, metadata)?;
         let aux_out = self
@@ -1403,25 +1451,17 @@ impl MfDecoder {
             .expect("aux MfPipe")
             .decode_surfaces(aux_bitstream, metadata)?;
 
-        for s in prim_out {
-            // Bound each queue so a pipe that temporarily produces extra surfaces cannot grow
-            // memory or latency without limit.
-            if self.prim_queue.len() >= 8 {
-                self.prim_queue.pop_front();
-            }
-            self.prim_queue.push_back(s);
+        for surface in prim_out {
+            push_dual_queue(&mut self.prim_queue, &mut self.aux_queue, surface);
         }
-        for s in aux_out {
-            if self.aux_queue.len() >= 8 {
-                self.aux_queue.pop_front();
-            }
-            self.aux_queue.push_back(s);
+        for surface in aux_out {
+            push_dual_queue(&mut self.aux_queue, &mut self.prim_queue, surface);
         }
 
-        // Pair surfaces oldest-first; publish only when both substreams have a picture.
-        while !self.prim_queue.is_empty() && !self.aux_queue.is_empty() {
-            let (p_surf, metadata) = self.prim_queue.pop_front().unwrap();
-            let (a_surf, _) = self.aux_queue.pop_front().unwrap();
+        // Pair only surfaces proven to belong to the same original submission.
+        while let Some(((p_surf, metadata), (a_surf, _))) =
+            pop_dual_submission_pair(&mut self.prim_queue, &mut self.aux_queue)
+        {
 
             let (out_w, out_h, pixels) = if let Some(csc) = &mut self.csc {
                 let (p_tex, p_sub) = match &p_surf {
@@ -1697,11 +1737,13 @@ mod tests {
             track_id: 3,
             frame_id: 10,
             capture_pts_us: 100_000,
+            known: true,
         };
         let second = SubmissionMetadata {
             track_id: 3,
             frame_id: 11,
             capture_pts_us: 116_666,
+            known: true,
         };
         let pending = VecDeque::from([(100, first), (200, second)]);
         assert_eq!(
@@ -1720,6 +1762,73 @@ mod tests {
             lookup_submission_metadata(&pending, None).capture_pts_us,
             0
         );
+    }
+
+    fn keyed_submission(frame_id: u32) -> SubmissionMetadata {
+        SubmissionMetadata {
+            track_id: 3,
+            frame_id,
+            capture_pts_us: u64::from(frame_id) * 16_666,
+            known: true,
+        }
+    }
+
+    #[test]
+    fn dual_queue_pairs_only_matching_submissions_across_delay_and_reordering() {
+        let mut primary = VecDeque::new();
+        let mut aux = VecDeque::new();
+        push_dual_queue(&mut primary, &mut aux, (1, keyed_submission(1)));
+        push_dual_queue(&mut aux, &mut primary, (2, keyed_submission(2)));
+        assert!(pop_dual_submission_pair(&mut primary, &mut aux).is_none());
+
+        push_dual_queue(&mut aux, &mut primary, (1, keyed_submission(1)));
+        let ((primary_one, _), (aux_one, _)) =
+            pop_dual_submission_pair(&mut primary, &mut aux).expect("frame one pair");
+        assert_eq!((primary_one, aux_one), (1, 1));
+        push_dual_queue(&mut primary, &mut aux, (2, keyed_submission(2)));
+        assert!(pop_dual_submission_pair(&mut primary, &mut aux).is_some());
+
+        // Out-of-order delivery waits for the matching key instead of pairing both queue fronts.
+        push_dual_queue(&mut primary, &mut aux, (4, keyed_submission(4)));
+        push_dual_queue(&mut primary, &mut aux, (3, keyed_submission(3)));
+        push_dual_queue(&mut aux, &mut primary, (3, keyed_submission(3)));
+        let ((primary_three, _), (aux_three, _)) =
+            pop_dual_submission_pair(&mut primary, &mut aux).expect("frame three pair");
+        assert_eq!((primary_three, aux_three), (3, 3));
+        push_dual_queue(&mut aux, &mut primary, (4, keyed_submission(4)));
+        let ((primary_four, _), (aux_four, _)) =
+            pop_dual_submission_pair(&mut primary, &mut aux).expect("frame four pair");
+        assert_eq!((primary_four, aux_four), (4, 4));
+
+        push_dual_queue(&mut primary, &mut aux, (90, SubmissionMetadata::default()));
+        push_dual_queue(&mut aux, &mut primary, (91, SubmissionMetadata::default()));
+        assert!(primary.is_empty() && aux.is_empty(), "unknown submissions are dropped");
+    }
+
+    #[test]
+    fn dual_queue_single_side_overflow_also_drops_the_counterpart() {
+        let mut primary = VecDeque::new();
+        let mut aux = VecDeque::new();
+        for frame_id in 1..=DUAL_QUEUE_LIMIT as u32 {
+            push_dual_queue(&mut primary, &mut aux, (frame_id, keyed_submission(frame_id)));
+        }
+        push_dual_queue(&mut aux, &mut primary, (1, keyed_submission(1)));
+        push_dual_queue(&mut primary, &mut aux, (9, keyed_submission(9)));
+        assert!(aux.is_empty(), "overflowed primary frame one invalidates its auxiliary");
+
+        for frame_id in 2..=8 {
+            push_dual_queue(&mut aux, &mut primary, (frame_id, keyed_submission(frame_id)));
+        }
+        for expected in 2..=8 {
+            let ((primary, _), (aux, _)) =
+                pop_dual_submission_pair(&mut primary, &mut aux).expect("matching queued pair");
+            assert_eq!((primary, aux), (expected, expected));
+        }
+        push_dual_queue(&mut aux, &mut primary, (9, keyed_submission(9)));
+        let ((primary_nine, _), (aux_nine, _)) =
+            pop_dual_submission_pair(&mut primary, &mut aux).expect("frame nine pair");
+        assert_eq!((primary_nine, aux_nine), (9, 9));
+        assert!(pop_dual_submission_pair(&mut primary, &mut aux).is_none());
     }
 
     use windows::Win32::Media::MediaFoundation::{
