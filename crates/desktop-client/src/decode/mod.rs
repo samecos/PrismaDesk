@@ -937,8 +937,9 @@ pub enum DecodeSupport {
     /// Enumeration succeeded and conclusively found no decoder.
     Unsupported,
     /// Probing failed (enumeration, activation, or platform initialisation failure); the result
-    /// is inconclusive. Capability advertisement treats it as unsupported only when another
-    /// codec is confirmed `Supported`, and keeps the legacy optimistic assumption otherwise.
+    /// is inconclusive. V2 advertisement declares it as supported only for H.264 when no codec
+    /// is confirmed `Supported`; unknown HEVC/AV1 stay false, and any confirmed codec makes
+    /// unknown H.264 false as well.
     Unknown,
 }
 
@@ -1004,6 +1005,7 @@ impl DeclaredDecodeCaps {
 
     /// Whether the client declared `codec` decodable in single-stream 4:2:0.
     ///
+    /// Explicit V2 bits are used verbatim, so unknown HEVC/AV1 are never inferred as supported.
     /// Legacy clients (no V2 advertisement) infer HEVC/AV1 4:2:0 from their native 4:4:4 bits,
     /// exactly like the host backend.
     fn decodes_420(&self, codec: VideoCodec) -> bool {
@@ -1395,6 +1397,21 @@ mod tests {
         assert!(!v2_hevc.allows_format_tag(0x12));
         assert!(!v2_hevc.allows_format_tag(0x20)); // H.264 native 4:4:4 is never advertised
         assert!(!v2_hevc.allows_format_tag(0x00));
+
+        let v2_none = declared(
+            false,
+            false,
+            false,
+            Some(Chroma420Caps {
+                h264: false,
+                hevc: false,
+                av1: false,
+            }),
+        )
+        .expect("declared");
+        assert!(!v2_none.allows_format_tag(0x22));
+        assert!(!v2_none.allows_format_tag(0x02));
+        assert!(!v2_none.allows_format_tag(0x12));
     }
 
     #[test]
