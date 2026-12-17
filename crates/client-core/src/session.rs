@@ -438,8 +438,8 @@ pub struct ClientCodecCapabilitiesSpec {
     pub supports_hdr10: bool,
     /// Maximum display refresh rate in hertz the client supports.
     pub max_refresh_hz: u16,
-    /// Per-codec 4:2:0 decode capability; `None` when the client did not probe it or can decode
-    /// H.264 4:2:0 (only the legacy advertisement is sent).
+    /// Per-codec 4:2:0 decode capability; `None` when the client did not probe it. In that case
+    /// V2 feedback infers H.264 as supported and mirrors the native HEVC/AV1 4:4:4 bits.
     #[serde(default)]
     pub supports_420: Option<Chroma420Caps>,
 }
@@ -472,12 +472,13 @@ impl ClientCodecCapabilitiesSpec {
     }
 
     /// Converts these capabilities into V2 after legacy capabilities, preserving explicit 4:2:0
-    /// probe results. `None` retains the legacy H.264 baseline without claiming unprobed HEVC/AV1.
+    /// probe results. `None` retains legacy inference: H.264 is always available, while HEVC/AV1
+    /// follow their native 4:4:4 capability bits (both false leaves the conservative H.264 baseline).
     fn into_v2_feedback(self) -> VideoFeedback {
         let supports_420 = self.supports_420.unwrap_or(Chroma420Caps {
             h264: true,
-            hevc: false,
-            av1: false,
+            hevc: self.supports_hevc_444_hw,
+            av1: self.supports_av1_444_hw,
         });
         VideoFeedback::ClientCodecCapabilitiesV2 {
             supports_hevc_444_hw: self.supports_hevc_444_hw,
@@ -884,6 +885,8 @@ struct PendingClipboardPull {
 enum OutboundSessionCmd {
     /// Control-channel message to send to the host.
     Control(ControlMessage),
+    /// Ordered control messages that must remain adjacent despite competing producers.
+    ControlBatch(Vec<ControlMessage>),
     /// The desktop needs a local send boundary, not a request identifier on the wire.
     TrackedVirtualDisplay(VirtualDisplayCommand, Arc<OnceLock<Instant>>),
     /// Audio packet to send on the reverse (Client -> Host) audio path.
@@ -1819,6 +1822,13 @@ impl ClientSession {
                             warn!("outbound control send error: {err}");
                         }
                     }
+                    Some(OutboundSessionCmd::ControlBatch(messages)) => {
+                        for msg in messages {
+                            if let Err(err) = tx_transport.send_control(&msg).await {
+                                warn!("outbound control send error: {err}");
+                            }
+                        }
+                    }
                     Some(OutboundSessionCmd::TrackedVirtualDisplay(cmd, sent_at)) => {
                         let msg = ControlMessage::VirtualDisplay(cmd);
                         match tx_transport.send_control(&msg).await {
@@ -2176,22 +2186,22 @@ impl ClientSession {
                 topology: topo,
             } => {
                 if accepted {
+                    // Queue one indivisible FIFO item before publishing Connected. Initialization
+                    // commands can only follow this batch, and no producer can insert itself
+                    // between legacy and V2. Unmarked hosts receive legacy only.
+                    let capability_batch = capability_feedback_sequence_after_auth(
+                        accepted,
+                        &host_gpu_name,
+                        capabilities,
+                    )
+                    .into_iter()
+                    .map(ControlMessage::VideoFeedback)
+                    .collect();
+                    let _ = tx_cmd.send(OutboundSessionCmd::ControlBatch(capability_batch));
                     {
                         let mut st = stats.write();
                         st.state = SessionConnectionState::Connected;
                         st.host_gpu_name = host_gpu_name.clone();
-                    }
-                    // Legacy always precedes V2 on the FIFO command channel. A marked host waits
-                    // briefly after legacy for this optional V2 message; an unmarked host receives
-                    // legacy only, and rejected authentication sends neither variant.
-                    for feedback in capability_feedback_sequence_after_auth(
-                        accepted,
-                        &host_gpu_name,
-                        capabilities,
-                    ) {
-                        let _ = tx_cmd.send(OutboundSessionCmd::Control(
-                            ControlMessage::VideoFeedback(feedback),
-                        ));
                     }
                     // Begin inbound liveness monitoring only once the session is established.
                     idle_watch.lock().mark_connected(Instant::now());
@@ -2958,6 +2968,23 @@ mod tests {
             }
         ));
 
+        let native_hevc_without_probe = ClientCodecCapabilitiesSpec {
+            supports_hevc_444_hw: true,
+            supports_420: None,
+            ..base
+        };
+        assert!(matches!(
+            native_hevc_without_probe.into_v2_feedback(),
+            VideoFeedback::ClientCodecCapabilitiesV2 {
+                supports_420: Chroma420Caps {
+                    h264: true,
+                    hevc: true,
+                    av1: false,
+                },
+                ..
+            }
+        ));
+
         let h264_true = ClientCodecCapabilitiesSpec {
             supports_420: Some(Chroma420Caps {
                 h264: true,
@@ -3247,7 +3274,7 @@ mod tests {
         let send = |accepted: bool,
                     host_gpu_name: &str,
                     capabilities: ClientCodecCapabilitiesSpec|
-         -> (SessionStats, Vec<OutboundSessionCmd>) {
+         -> (SessionStats, Vec<ControlMessage>) {
             let stats = Arc::new(RwLock::new(SessionStats {
                 state: SessionConnectionState::Authenticating,
                 ..SessionStats::default()
@@ -3287,7 +3314,11 @@ mod tests {
             );
             let mut queued = Vec::new();
             while let Ok(cmd) = rx_cmd.try_recv() {
-                queued.push(cmd);
+                match cmd {
+                    OutboundSessionCmd::Control(msg) => queued.push(msg),
+                    OutboundSessionCmd::ControlBatch(messages) => queued.extend(messages),
+                    _ => panic!("unexpected non-control command in capability test"),
+                }
             }
             (stats.read().clone(), queued)
         };
@@ -3298,9 +3329,9 @@ mod tests {
         assert_eq!(queued.len(), 1);
         assert!(matches!(
             queued.first(),
-            Some(OutboundSessionCmd::Control(ControlMessage::VideoFeedback(
+            Some(ControlMessage::VideoFeedback(
                 VideoFeedback::ClientCodecCapabilities { .. }
-            )))
+            ))
         ));
 
         // Rejected auth with the marker must not queue anything.
@@ -3314,19 +3345,19 @@ mod tests {
         assert_eq!(queued.len(), 2);
         assert!(matches!(
             queued.first(),
-            Some(OutboundSessionCmd::Control(ControlMessage::VideoFeedback(
+            Some(ControlMessage::VideoFeedback(
                 VideoFeedback::ClientCodecCapabilities { .. }
-            )))
+            ))
         ));
         assert!(matches!(
             queued.get(1),
-            Some(OutboundSessionCmd::Control(ControlMessage::VideoFeedback(
+            Some(ControlMessage::VideoFeedback(
                 VideoFeedback::ClientCodecCapabilitiesV2 {
                     supports_420,
                     max_refresh_hz: 144,
                     ..
                 }
-            ))) if !supports_420.h264 && supports_420.hevc
+            )) if !supports_420.h264 && supports_420.hevc
         ));
 
         // Similar strings are not the capability token and must all select legacy only.
@@ -3342,9 +3373,9 @@ mod tests {
             assert!(
                 matches!(
                     queued.first(),
-                    Some(OutboundSessionCmd::Control(ControlMessage::VideoFeedback(
+                    Some(ControlMessage::VideoFeedback(
                         VideoFeedback::ClientCodecCapabilities { .. }
-                    )))
+                    ))
                 ),
                 "{host_gpu_name}"
             );
@@ -3363,19 +3394,94 @@ mod tests {
         assert_eq!(queued.len(), 2);
         assert!(matches!(
             queued.first(),
-            Some(OutboundSessionCmd::Control(ControlMessage::VideoFeedback(
+            Some(ControlMessage::VideoFeedback(
                 VideoFeedback::ClientCodecCapabilities { .. }
-            )))
+            ))
         ));
         assert!(matches!(
             queued.get(1),
-            Some(OutboundSessionCmd::Control(ControlMessage::VideoFeedback(
+            Some(ControlMessage::VideoFeedback(
                 VideoFeedback::ClientCodecCapabilitiesV2 {
                     supports_420,
                     ..
                 }
-            ))) if supports_420.h264 && supports_420.hevc
+            )) if supports_420.h264 && supports_420.hevc
         ));
+    }
+
+    #[test]
+    fn connected_competitor_cannot_split_or_overtake_capability_batch() {
+        let stats = Arc::new(RwLock::new(SessionStats {
+            state: SessionConnectionState::Authenticating,
+            ..SessionStats::default()
+        }));
+        let (tx_cmd, mut rx_cmd) = mpsc::unbounded_channel();
+        let competitor_stats = Arc::clone(&stats);
+        let competitor_tx = tx_cmd.clone();
+        let competitor = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while competitor_stats.read().state != SessionConnectionState::Connected {
+                assert!(Instant::now() < deadline, "Connected was not published");
+                std::thread::yield_now();
+            }
+            competitor_tx
+                .send(OutboundSessionCmd::Control(ControlMessage::AudioConfig {
+                    enabled: true,
+                    codec: AudioCodec::PcmI16Lossless,
+                    sample_rate_hz: 48_000,
+                    channels: 2,
+                }))
+                .expect("competing initialization command");
+        });
+
+        ClientSession::handle_inbound_control(
+            ControlMessage::AuthResult {
+                accepted: true,
+                reason: String::new(),
+                host_gpu_name: "Test GPU;caps=420v2".into(),
+                topology: None,
+            },
+            &Arc::new(Mutex::new(MultiTrackVideoDemuxer::new())),
+            &stats,
+            &Arc::default(),
+            &Arc::default(),
+            &Arc::default(),
+            &Arc::default(),
+            &Arc::default(),
+            &Arc::default(),
+            &Arc::default(),
+            &Arc::default(),
+            &SessionCallbacks::default(),
+            &Arc::new(Mutex::new(IdleWatch::new(Instant::now()))),
+            ClientCodecCapabilitiesSpec::default(),
+            &tx_cmd,
+        );
+        competitor.join().expect("competing producer thread");
+        assert_eq!(stats.read().state, SessionConnectionState::Connected);
+
+        match rx_cmd.try_recv().expect("capability batch must be first") {
+            OutboundSessionCmd::ControlBatch(messages) => {
+                assert!(matches!(
+                    messages.as_slice(),
+                    [
+                        ControlMessage::VideoFeedback(
+                            VideoFeedback::ClientCodecCapabilities { .. }
+                        ),
+                        ControlMessage::VideoFeedback(
+                            VideoFeedback::ClientCodecCapabilitiesV2 { .. }
+                        )
+                    ]
+                ));
+            }
+            _ => panic!("legacy and V2 must share one outbound work item"),
+        }
+        assert!(matches!(
+            rx_cmd.try_recv(),
+            Ok(OutboundSessionCmd::Control(
+                ControlMessage::AudioConfig { .. }
+            ))
+        ));
+        assert!(rx_cmd.try_recv().is_err());
     }
 
     #[tokio::test]

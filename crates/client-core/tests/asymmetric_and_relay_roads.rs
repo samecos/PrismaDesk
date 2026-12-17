@@ -78,6 +78,45 @@ fn sample_topology() -> DisplayTopology {
     }
 }
 
+async fn recv_capability_after_auth(host: &HybridSessionTransport) -> VideoFeedback {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match host
+                .recv_event()
+                .await
+                .expect("host receive after AuthResult")
+            {
+                InboundMediaEvent::Control(ControlMessage::VideoFeedback(
+                    feedback @ (VideoFeedback::ClientCodecCapabilities { .. }
+                    | VideoFeedback::ClientCodecCapabilitiesV2 { .. }),
+                )) => return feedback,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("capability feedback must follow AuthResult")
+}
+
+async fn assert_no_capability_for(host: &HybridSessionTransport, wait: Duration) {
+    let observed = tokio::time::timeout(wait, async {
+        loop {
+            if let Ok(InboundMediaEvent::Control(ControlMessage::VideoFeedback(
+                VideoFeedback::ClientCodecCapabilities { .. }
+                | VideoFeedback::ClientCodecCapabilitiesV2 { .. },
+            ))) = host.recv_event().await
+            {
+                panic!("rejected authentication must not produce capability feedback");
+            }
+        }
+    })
+    .await;
+    assert!(
+        observed.is_err(),
+        "rejected authentication produced capability feedback"
+    );
+}
+
 /// Verifies the 4096-packet anti-replay window and the ephemeral direct-LAN handshake.
 ///
 /// Part A checks that `SessionCipher::try_from_ecdh` rejects all-zero and low-order (order-2)
@@ -330,13 +369,14 @@ async fn asymmetric_firewall_clipboard_policies_multi_track_pts_and_ffi() {
     .await
     .unwrap();
 
-    // Drain initial Authenticate + ClientCodecCapabilities on host
-    for _ in 0..2 {
-        let _ = tokio::time::timeout(Duration::from_secs(2), h_tx.recv_event())
-            .await
-            .unwrap()
-            .unwrap();
-    }
+    let auth = tokio::time::timeout(Duration::from_secs(2), h_tx.recv_event())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        auth,
+        InboundMediaEvent::Control(ControlMessage::Authenticate { .. })
+    ));
     h_tx.send_control(&ControlMessage::AuthResult {
         accepted: true,
         reason: "ok".into(),
@@ -345,6 +385,10 @@ async fn asymmetric_firewall_clipboard_policies_multi_track_pts_and_ffi() {
     })
     .await
     .unwrap();
+    assert!(matches!(
+        recv_capability_after_auth(&h_tx).await,
+        VideoFeedback::ClientCodecCapabilities { .. }
+    ));
 
     // Malicious Host blasts 5 forbidden reverse Client->Host commands at the Controller Client!
     let forbidden = vec![
@@ -1427,13 +1471,14 @@ async fn idle_timeout_declares_silent_host_lost_once_and_tears_down() {
     assert_eq!(DEFAULT_IDLE_TIMEOUT, Duration::from_secs(10));
     assert_eq!(MIN_IDLE_TIMEOUT, Duration::from_secs(2));
 
-    // Drain Authenticate + ClientCodecCapabilities, then accept authentication.
-    for _ in 0..2 {
-        let _ = tokio::time::timeout(Duration::from_secs(2), h_tx.recv_event())
-            .await
-            .unwrap()
-            .unwrap();
-    }
+    let auth = tokio::time::timeout(Duration::from_secs(2), h_tx.recv_event())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        auth,
+        InboundMediaEvent::Control(ControlMessage::Authenticate { .. })
+    ));
     h_tx.send_control(&ControlMessage::AuthResult {
         accepted: true,
         reason: "ok".into(),
@@ -1442,6 +1487,10 @@ async fn idle_timeout_declares_silent_host_lost_once_and_tears_down() {
     })
     .await
     .unwrap();
+    assert!(matches!(
+        recv_capability_after_auth(&h_tx).await,
+        VideoFeedback::ClientCodecCapabilities { .. }
+    ));
 
     for _ in 0..100 {
         if session.stats().state == SessionConnectionState::Connected {
@@ -1628,7 +1677,7 @@ async fn direct_lan_handshake_is_password_independent_and_wrong_password_rejecte
             })
             .await
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_no_capability_for(&host_tx, Duration::from_millis(200)).await;
     });
 
     let client_id = DeviceIdentity::generate();
