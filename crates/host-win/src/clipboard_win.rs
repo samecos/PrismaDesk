@@ -7,7 +7,8 @@
 //! - Registered `"PNG"` format and `CF_DIB` <-> `ClipboardPayload::ImagePng(Vec<u8>)`. Encoding
 //!   uses the standard `png` crate (compressed DEFLATE); decoding uses a self-contained RFC 1951
 //!   DEFLATE decoder with an Adler-32 check and Win32 `CF_DIB` fallbacks.
-//! - `ClipboardPayload::FileDropOffer` is never read from or written to the OS clipboard.
+//! - `ClipboardPayload::FileDropOffer` is never read from or written to the OS clipboard;
+//!   the writer rejects it before clearing anything.
 //!
 //! Invariants:
 //! - Every OS clipboard access is serialized through one `OpenClipboard(None)` lock with short
@@ -49,6 +50,9 @@ pub enum ClipboardError {
     /// PNG or DIB data was malformed, unsupported, or failed to encode (reason inside).
     #[error("invalid PNG/DIB image data: {0}")]
     InvalidImage(String),
+    /// The payload variant has no supported OS clipboard writer (reason inside).
+    #[error("unsupported clipboard payload: {0}")]
+    UnsupportedPayload(String),
     /// A Win32 clipboard API call failed (formatted error message inside).
     #[error("Win32 clipboard API error: {0}")]
     Platform(String),
@@ -112,6 +116,159 @@ pub fn clipboard_payload_byte_len(payload: &ClipboardPayload) -> usize {
             files.iter().map(|f| f.relative_path.len() + 8).sum()
         }
     }
+}
+
+// ============================================================================
+// OS Clipboard Write Planning
+// ============================================================================
+
+/// Logical clipboard format slots produced by [`prepare_clipboard_write`].
+///
+/// The Win32 backend maps each slot to its platform clipboard format id; unit tests substitute a
+/// fake clipboard sink that records the slots without touching the real OS clipboard.
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClipboardWriteFormat {
+    /// UTF-16LE text with a trailing NUL (`CF_UNICODETEXT`).
+    UnicodeText,
+    /// `CF_HTML` envelope (`"HTML Format"`).
+    Html,
+    /// Raw PNG bytes (`"PNG"`).
+    Png,
+    /// Synthesized device-independent bitmap (`CF_DIB`).
+    Dib,
+}
+
+/// Clipboard format writes derived from one validated [`ClipboardPayload`].
+#[cfg(any(windows, test))]
+struct PreparedClipboardWrite {
+    /// Primary format and bytes; failure aborts the write and is returned to the caller.
+    primary: (ClipboardWriteFormat, Vec<u8>),
+    /// Best-effort fallback formats written after the primary succeeds; errors are ignored.
+    fallbacks: Vec<(ClipboardWriteFormat, Vec<u8>)>,
+}
+
+/// Destination for clipboard clear and raw-format writes.
+///
+/// Production writes go through the Win32 sink; tests use a fake clipboard to assert that
+/// rejected payloads never call [`ClipboardSink::clear`] or [`ClipboardSink::write`].
+#[cfg(any(windows, test))]
+trait ClipboardSink {
+    /// Empties the clipboard before a validated payload is written.
+    fn clear(&mut self) -> Result<(), ClipboardError>;
+
+    /// Writes one raw format block.
+    fn write(&mut self, format: ClipboardWriteFormat, bytes: &[u8]) -> Result<(), ClipboardError>;
+}
+
+/// Encodes `text` as NUL-terminated UTF-16LE bytes for `CF_UNICODETEXT`.
+#[cfg(any(windows, test))]
+fn utf16_nul_terminated(text: &str) -> Vec<u8> {
+    let utf16: Vec<u16> = text.encode_utf16().chain(std::iter::once(0u16)).collect();
+    let mut bytes = Vec::with_capacity(utf16.len() * 2);
+    for unit in utf16 {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    bytes
+}
+
+/// Validates that `payload` can be written to the OS clipboard without touching it.
+///
+/// Rejects payloads above [`MAX_CLIPBOARD_SYNC_BYTES`], a `FileDropOffer` (metadata only; file
+/// transfer is not implemented), and PNG data without the PNG signature.
+fn validate_writable_payload(payload: &ClipboardPayload) -> Result<(), ClipboardError> {
+    let len = clipboard_payload_byte_len(payload);
+    if len > MAX_CLIPBOARD_SYNC_BYTES {
+        return Err(ClipboardError::PayloadTooLarge(len));
+    }
+    match payload {
+        ClipboardPayload::PlainText(_) | ClipboardPayload::Html(_) => Ok(()),
+        ClipboardPayload::ImagePng(png_bytes) => {
+            if png_bytes.len() < 8 || png_bytes[..8] != PNG_SIGNATURE {
+                return Err(ClipboardError::InvalidImage(
+                    "missing 8-byte PNG signature".into(),
+                ));
+            }
+            Ok(())
+        }
+        ClipboardPayload::FileDropOffer { .. } => Err(ClipboardError::UnsupportedPayload(
+            "FileDropOffer carries file metadata only and has no OS clipboard writer; file transfer is not implemented"
+                .into(),
+        )),
+    }
+}
+
+/// Validates `payload` and builds every raw format write before any OS clipboard call.
+///
+/// `PlainText` yields `CF_UNICODETEXT`; `Html` yields `"HTML Format"` plus a best-effort plain
+/// UTF-16 fallback; `ImagePng` yields `"PNG"` plus a best-effort synthesized `CF_DIB` when the
+/// PNG decodes. Unsupported or malformed payloads return an error before anything is cleared.
+#[cfg(any(windows, test))]
+fn prepare_clipboard_write(
+    payload: &ClipboardPayload,
+) -> Result<PreparedClipboardWrite, ClipboardError> {
+    validate_writable_payload(payload)?;
+    match payload {
+        ClipboardPayload::PlainText(text) => Ok(PreparedClipboardWrite {
+            primary: (
+                ClipboardWriteFormat::UnicodeText,
+                utf16_nul_terminated(text),
+            ),
+            fallbacks: Vec::new(),
+        }),
+        ClipboardPayload::Html(html) => Ok(PreparedClipboardWrite {
+            primary: (ClipboardWriteFormat::Html, wrap_cf_html_fragment(html)),
+            fallbacks: vec![(
+                ClipboardWriteFormat::UnicodeText,
+                utf16_nul_terminated(html),
+            )],
+        }),
+        ClipboardPayload::ImagePng(png_bytes) => {
+            let mut fallbacks = Vec::new();
+            // Also synthesize CF_DIB so legacy Win32 GDI applications paste seamlessly.
+            if let Some((w, h, rgba)) = decode_png_to_rgba(png_bytes)
+                && let Some(dib) = rgba_to_cf_dib(w, h, &rgba)
+            {
+                fallbacks.push((ClipboardWriteFormat::Dib, dib));
+            }
+            Ok(PreparedClipboardWrite {
+                primary: (ClipboardWriteFormat::Png, png_bytes.clone()),
+                fallbacks,
+            })
+        }
+        ClipboardPayload::FileDropOffer { .. } => Err(ClipboardError::UnsupportedPayload(
+            "FileDropOffer carries file metadata only and has no OS clipboard writer; file transfer is not implemented"
+                .into(),
+        )),
+    }
+}
+
+/// Clears `sink` and writes `prepared`, propagating primary-write failures and ignoring
+/// best-effort fallback failures.
+#[cfg(any(windows, test))]
+fn execute_prepared_write<S: ClipboardSink>(
+    prepared: &PreparedClipboardWrite,
+    sink: &mut S,
+) -> Result<(), ClipboardError> {
+    sink.clear()?;
+    sink.write(prepared.primary.0, &prepared.primary.1)?;
+    for (format, bytes) in &prepared.fallbacks {
+        let _ = sink.write(*format, bytes);
+    }
+    Ok(())
+}
+
+/// Validates `payload` before touching `sink`, then clears and writes it.
+///
+/// Invalid, oversized, or unsupported payloads return an error without calling
+/// [`ClipboardSink::clear`] or [`ClipboardSink::write`], preserving existing contents.
+#[cfg(test)]
+fn write_clipboard_payload<S: ClipboardSink>(
+    payload: &ClipboardPayload,
+    sink: &mut S,
+) -> Result<(), ClipboardError> {
+    let prepared = prepare_clipboard_write(payload)?;
+    execute_prepared_write(&prepared, sink)
 }
 
 // ============================================================================
@@ -896,16 +1053,15 @@ impl WinClipboardManager {
     /// Writes a remote `ClipboardPayload` onto the local Windows OS clipboard and records its
     /// post-write sequence number + SHA-256 content hash so `poll_change()` will never echo it back.
     ///
-    /// Returns [`ClipboardError::PayloadTooLarge`] when [`clipboard_payload_byte_len`] exceeds
-    /// [`MAX_CLIPBOARD_SYNC_BYTES`], or the underlying Win32 clipboard error. In `dry_run` mode
-    /// the payload is only stored in memory and the simulated sequence/hash are recorded. In the
-    /// real Win32 path a `FileDropOffer` still empties the OS clipboard but writes no format.
+    /// Validation runs before any clipboard mutation in both real and `dry_run` modes: returns
+    /// [`ClipboardError::PayloadTooLarge`] when [`clipboard_payload_byte_len`] exceeds
+    /// [`MAX_CLIPBOARD_SYNC_BYTES`], [`ClipboardError::UnsupportedPayload`] for a
+    /// `FileDropOffer` (file transfer is not implemented), and [`ClipboardError::InvalidImage`]
+    /// when PNG data lacks the PNG signature. Rejected payloads preserve the previous clipboard
+    /// contents. In `dry_run` mode a valid payload is only stored in memory and the simulated
+    /// sequence/hash are recorded.
     pub fn write_payload(&mut self, payload: &ClipboardPayload) -> Result<(), ClipboardError> {
-        let len = clipboard_payload_byte_len(payload);
-        if len > MAX_CLIPBOARD_SYNC_BYTES {
-            return Err(ClipboardError::PayloadTooLarge(len));
-        }
-
+        validate_writable_payload(payload)?;
         let digest = hash_clipboard_payload(payload);
 
         if self.dry_run {
@@ -1065,9 +1221,9 @@ mod win32_clip {
     use windows::core::PCWSTR;
 
     use super::{
-        ClipboardError, MAX_CLIPBOARD_SYNC_BYTES, PNG_SIGNATURE, cf_dib_to_rgba,
-        decode_png_to_rgba, encode_rgba_to_png, rgba_to_cf_dib, unwrap_cf_html_fragment,
-        wrap_cf_html_fragment,
+        ClipboardError, ClipboardSink, ClipboardWriteFormat, MAX_CLIPBOARD_SYNC_BYTES,
+        PNG_SIGNATURE, cf_dib_to_rgba, encode_rgba_to_png, execute_prepared_write,
+        prepare_clipboard_write, unwrap_cf_html_fragment,
     };
 
     /// Win32 `CF_DIB` clipboard format id (device-independent bitmap).
@@ -1207,62 +1363,49 @@ mod win32_clip {
         }
     }
 
+    /// Win32 clipboard sink used by [`write_os_clipboard`].
+    ///
+    /// The caller holds the clipboard lock for the duration of `clear` and every `write`.
+    struct Win32ClipboardSink;
+
+    impl ClipboardSink for Win32ClipboardSink {
+        fn clear(&mut self) -> Result<(), ClipboardError> {
+            // SAFETY: the caller holds the clipboard lock until the write completes.
+            unsafe {
+                EmptyClipboard()
+                    .map_err(|e| ClipboardError::Platform(format!("EmptyClipboard: {e}")))
+            }
+        }
+
+        fn write(
+            &mut self,
+            format: ClipboardWriteFormat,
+            bytes: &[u8],
+        ) -> Result<(), ClipboardError> {
+            let format_id = match format {
+                ClipboardWriteFormat::UnicodeText => CF_UNICODETEXT_FMT,
+                ClipboardWriteFormat::Html => html_clipboard_format(),
+                ClipboardWriteFormat::Png => png_clipboard_format(),
+                ClipboardWriteFormat::Dib => CF_DIB_FMT,
+            };
+            set_raw_clipboard_bytes(format_id, bytes)
+        }
+    }
+
     /// Replaces the OS clipboard contents with `payload`.
     ///
-    /// Acquires the clipboard lock and empties the clipboard, then writes the formats for the
-    /// payload: `PlainText` as `CF_UNICODETEXT` (UTF-16LE + NUL); `Html` as `"HTML Format"` plus
-    /// a plain UTF-16 fallback; `ImagePng` as `"PNG"` plus a synthesized `CF_DIB` when the PNG
-    /// decodes; `FileDropOffer` writes nothing after the clear. Returns an error if the clipboard
-    /// stays busy, if `EmptyClipboard` or the primary `SetClipboardData` fails, or if an
-    /// `ImagePng` payload lacks the PNG signature.
+    /// Validates `payload` and prepares every format before opening the clipboard, so an
+    /// unsupported `FileDropOffer`, an `ImagePng` without the PNG signature, or an oversized
+    /// payload returns an error without clearing the existing contents. Then acquires the
+    /// clipboard lock, empties the clipboard, and writes the prepared formats: `PlainText` as
+    /// `CF_UNICODETEXT` (UTF-16LE + NUL); `Html` as `"HTML Format"` plus a plain UTF-16 fallback;
+    /// `ImagePng` as `"PNG"` plus a synthesized `CF_DIB` when the PNG decodes. Returns an error if
+    /// validation fails, if the clipboard stays busy, or if `EmptyClipboard` or the primary
+    /// `SetClipboardData` fails.
     pub fn write_os_clipboard(payload: &ClipboardPayload) -> Result<(), ClipboardError> {
+        let prepared = prepare_clipboard_write(payload)?;
         let _guard = ClipboardLockGuard::open_with_backoff()?;
-        // SAFETY: `_guard` holds the clipboard lock on this thread until the function returns.
-        unsafe {
-            EmptyClipboard()
-                .map_err(|e| ClipboardError::Platform(format!("EmptyClipboard: {e}")))?;
-        }
-
-        match payload {
-            ClipboardPayload::PlainText(text) => {
-                let utf16: Vec<u16> = text.encode_utf16().chain(std::iter::once(0u16)).collect();
-                // SAFETY: `utf16` is alive and its bytes are valid until `set_raw_clipboard_bytes`
-                // copies them into the clipboard block.
-                let raw = unsafe {
-                    std::slice::from_raw_parts(utf16.as_ptr() as *const u8, utf16.len() * 2)
-                };
-                set_raw_clipboard_bytes(CF_UNICODETEXT_FMT, raw)?;
-            }
-            ClipboardPayload::Html(html) => {
-                let cf_html = wrap_cf_html_fragment(html);
-                set_raw_clipboard_bytes(html_clipboard_format(), &cf_html)?;
-                // Also expose plain UTF-16 fallback so plain-text editors can paste too
-                let utf16: Vec<u16> = html.encode_utf16().chain(std::iter::once(0u16)).collect();
-                // SAFETY: `utf16` is alive and its bytes are valid until `set_raw_clipboard_bytes`
-                // copies them into the clipboard block.
-                let raw = unsafe {
-                    std::slice::from_raw_parts(utf16.as_ptr() as *const u8, utf16.len() * 2)
-                };
-                let _ = set_raw_clipboard_bytes(CF_UNICODETEXT_FMT, raw);
-            }
-            ClipboardPayload::ImagePng(png_bytes) => {
-                if png_bytes.len() < 8 || png_bytes[..8] != PNG_SIGNATURE {
-                    return Err(ClipboardError::InvalidImage(
-                        "missing 8-byte PNG signature".into(),
-                    ));
-                }
-                set_raw_clipboard_bytes(png_clipboard_format(), png_bytes)?;
-                // Also synthesize CF_DIB so legacy Win32 GDI applications paste seamlessly!
-                if let Some((w, h, rgba)) = decode_png_to_rgba(png_bytes)
-                    && let Some(dib) = rgba_to_cf_dib(w, h, &rgba)
-                {
-                    let _ = set_raw_clipboard_bytes(CF_DIB_FMT, &dib);
-                }
-            }
-            ClipboardPayload::FileDropOffer { .. } => {}
-        }
-
-        Ok(())
+        execute_prepared_write(&prepared, &mut Win32ClipboardSink)
     }
 
     /// Decodes UTF-16LE clipboard data into a string, stopping at the first NUL code unit.
@@ -1616,5 +1759,275 @@ mod tests {
             encode_rgba_to_png(u32::MAX, u32::MAX, &[]),
             Err(ClipboardError::InvalidImage(_))
         ));
+    }
+
+    #[test]
+    fn dry_run_rejects_file_drop_offer_without_overwriting_clipboard() {
+        use prismadesk_proto::DroppedFileMeta;
+
+        let mut mgr = WinClipboardManager::new().with_dry_run(true);
+        mgr.last_observed_seq = 0;
+        mgr.simulate_local_copy_dry_run(ClipboardPayload::PlainText("keep me".into()));
+        let offer = ClipboardPayload::FileDropOffer {
+            transfer_id: 9,
+            files: vec![DroppedFileMeta {
+                relative_path: "notes.txt".into(),
+                size_bytes: 12,
+            }],
+        };
+
+        let result = mgr.write_payload(&offer);
+        assert!(
+            matches!(result, Err(ClipboardError::UnsupportedPayload(_))),
+            "FileDropOffer must be rejected, got {result:?}"
+        );
+        assert_eq!(mgr.last_written_seq(), None);
+        assert_eq!(
+            mgr.read_format(ClipboardFormatKind::PlainText).unwrap(),
+            Some(ClipboardPayload::PlainText("keep me".into()))
+        );
+        let change = mgr
+            .poll_change()
+            .expect("preseeded local clipboard change must still be reported");
+        assert_eq!(
+            change.payload,
+            ClipboardPayload::PlainText("keep me".into())
+        );
+    }
+
+    #[test]
+    fn dry_run_rejects_invalid_png_without_overwriting_clipboard() {
+        let mut mgr = WinClipboardManager::new().with_dry_run(true);
+        mgr.last_observed_seq = 0;
+        mgr.simulate_local_copy_dry_run(ClipboardPayload::PlainText("keep me".into()));
+
+        let result = mgr.write_payload(&ClipboardPayload::ImagePng(b"not a png".to_vec()));
+        assert!(
+            matches!(result, Err(ClipboardError::InvalidImage(_))),
+            "invalid PNG must be rejected, got {result:?}"
+        );
+        assert_eq!(mgr.last_written_seq(), None);
+        assert_eq!(
+            mgr.read_format(ClipboardFormatKind::PlainText).unwrap(),
+            Some(ClipboardPayload::PlainText("keep me".into()))
+        );
+        let change = mgr
+            .poll_change()
+            .expect("preseeded local clipboard change must still be reported");
+        assert_eq!(
+            change.payload,
+            ClipboardPayload::PlainText("keep me".into())
+        );
+    }
+
+    /// Fake clipboard backend that records clear and raw-format write calls without touching the
+    /// OS clipboard.
+    struct FakeClipboard {
+        contents: Vec<(ClipboardWriteFormat, Vec<u8>)>,
+        clear_calls: usize,
+        write_calls: usize,
+        fail_on: Option<ClipboardWriteFormat>,
+    }
+
+    impl FakeClipboard {
+        fn with_plain_text(text: &str) -> Self {
+            Self {
+                contents: vec![(
+                    ClipboardWriteFormat::UnicodeText,
+                    utf16_nul_terminated(text),
+                )],
+                clear_calls: 0,
+                write_calls: 0,
+                fail_on: None,
+            }
+        }
+
+        fn plain_text(&self) -> Option<String> {
+            match self.contents.as_slice() {
+                [(ClipboardWriteFormat::UnicodeText, bytes)] => {
+                    let units: Vec<u16> = bytes
+                        .chunks_exact(2)
+                        .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
+                        .take_while(|&unit| unit != 0)
+                        .collect();
+                    Some(String::from_utf16_lossy(&units))
+                }
+                _ => None,
+            }
+        }
+    }
+
+    impl ClipboardSink for FakeClipboard {
+        fn clear(&mut self) -> Result<(), ClipboardError> {
+            self.clear_calls += 1;
+            self.contents.clear();
+            Ok(())
+        }
+
+        fn write(
+            &mut self,
+            format: ClipboardWriteFormat,
+            bytes: &[u8],
+        ) -> Result<(), ClipboardError> {
+            self.write_calls += 1;
+            if self.fail_on == Some(format) {
+                return Err(ClipboardError::Platform(format!(
+                    "fake write failure for {format:?}"
+                )));
+            }
+            self.contents.push((format, bytes.to_vec()));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn fake_clipboard_rejects_file_drop_and_invalid_png_without_clear_or_write() {
+        use prismadesk_proto::DroppedFileMeta;
+
+        let mut clipboard = FakeClipboard::with_plain_text("keep me");
+        let offer = ClipboardPayload::FileDropOffer {
+            transfer_id: 11,
+            files: vec![DroppedFileMeta {
+                relative_path: "photos/cat.png".into(),
+                size_bytes: 2048,
+            }],
+        };
+        let err = write_clipboard_payload(&offer, &mut clipboard)
+            .expect_err("FileDropOffer must not reach the OS clipboard");
+        assert!(matches!(err, ClipboardError::UnsupportedPayload(_)));
+        assert_eq!(clipboard.clear_calls, 0);
+        assert_eq!(clipboard.write_calls, 0);
+        assert_eq!(clipboard.plain_text().as_deref(), Some("keep me"));
+
+        for bad in [
+            Vec::new(),
+            b"not a png".to_vec(),
+            b"\x89PN".to_vec(),
+            b"\x89PNG\r\n\x1a\x00garbage".to_vec(),
+        ] {
+            let err = write_clipboard_payload(&ClipboardPayload::ImagePng(bad), &mut clipboard)
+                .expect_err("invalid PNG must not reach the OS clipboard");
+            assert!(matches!(err, ClipboardError::InvalidImage(_)));
+            assert_eq!(clipboard.clear_calls, 0);
+            assert_eq!(clipboard.write_calls, 0);
+            assert_eq!(clipboard.plain_text().as_deref(), Some("keep me"));
+        }
+    }
+
+    #[test]
+    fn fake_clipboard_writes_valid_text_html_and_png() {
+        let mut clipboard = FakeClipboard::with_plain_text("keep me");
+        write_clipboard_payload(
+            &ClipboardPayload::PlainText("hello 你好".into()),
+            &mut clipboard,
+        )
+        .expect("plain text write");
+        assert_eq!(clipboard.clear_calls, 1);
+        assert_eq!(clipboard.write_calls, 1);
+        assert_eq!(clipboard.plain_text().as_deref(), Some("hello 你好"));
+
+        let mut clipboard = FakeClipboard::with_plain_text("keep me");
+        let html = "<b>bold</b>";
+        write_clipboard_payload(&ClipboardPayload::Html(html.into()), &mut clipboard)
+            .expect("HTML write");
+        assert_eq!(clipboard.clear_calls, 1);
+        assert_eq!(clipboard.write_calls, 2);
+        assert_eq!(clipboard.contents.len(), 2);
+        assert_eq!(clipboard.contents[0].0, ClipboardWriteFormat::Html);
+        assert_eq!(clipboard.contents[0].1, wrap_cf_html_fragment(html));
+        assert_eq!(clipboard.contents[1].0, ClipboardWriteFormat::UnicodeText);
+        assert_eq!(clipboard.contents[1].1, utf16_nul_terminated(html));
+
+        let mut clipboard = FakeClipboard::with_plain_text("keep me");
+        let rgba = [
+            255u8, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
+        ];
+        let png = encode_rgba_to_png(2, 2, &rgba).expect("encode PNG");
+        write_clipboard_payload(&ClipboardPayload::ImagePng(png.clone()), &mut clipboard)
+            .expect("PNG write");
+        assert_eq!(clipboard.clear_calls, 1);
+        assert_eq!(clipboard.write_calls, 2);
+        assert_eq!(clipboard.contents[0].0, ClipboardWriteFormat::Png);
+        assert_eq!(clipboard.contents[0].1, png);
+        assert_eq!(clipboard.contents[1].0, ClipboardWriteFormat::Dib);
+        let (w, h, decoded) = cf_dib_to_rgba(&clipboard.contents[1].1).expect("decode DIB");
+        assert_eq!((w, h), (2, 2));
+        assert_eq!(decoded, rgba);
+    }
+
+    #[test]
+    fn fake_clipboard_propagates_primary_failure_and_ignores_fallback_failure() {
+        let mut clipboard = FakeClipboard::with_plain_text("keep me");
+        clipboard.fail_on = Some(ClipboardWriteFormat::Html);
+        let err =
+            write_clipboard_payload(&ClipboardPayload::Html("<i>x</i>".into()), &mut clipboard)
+                .expect_err("primary HTML write failure must propagate");
+        assert!(matches!(err, ClipboardError::Platform(_)));
+        assert_eq!(clipboard.clear_calls, 1);
+        assert_eq!(
+            clipboard.write_calls, 1,
+            "fallback must not run after primary failure"
+        );
+
+        let mut clipboard = FakeClipboard::with_plain_text("keep me");
+        clipboard.fail_on = Some(ClipboardWriteFormat::UnicodeText);
+        write_clipboard_payload(&ClipboardPayload::Html("<i>x</i>".into()), &mut clipboard)
+            .expect("best-effort plain UTF-16 fallback failure must be ignored");
+        assert_eq!(clipboard.clear_calls, 1);
+        assert_eq!(clipboard.write_calls, 2);
+        assert_eq!(clipboard.contents.len(), 1);
+        assert_eq!(clipboard.contents[0].0, ClipboardWriteFormat::Html);
+    }
+
+    #[test]
+    fn dry_run_valid_writes_preserve_echo_suppression() {
+        let mut mgr = WinClipboardManager::new().with_dry_run(true);
+        mgr.last_observed_seq = 0;
+
+        mgr.write_payload(&ClipboardPayload::PlainText("remote text".into()))
+            .expect("write remote text");
+        assert_eq!(
+            mgr.read_format(ClipboardFormatKind::PlainText).unwrap(),
+            Some(ClipboardPayload::PlainText("remote text".into()))
+        );
+        assert!(
+            mgr.poll_change().is_none(),
+            "remote text write must not echo back"
+        );
+
+        let html = ClipboardPayload::Html("<b>remote</b>".into());
+        mgr.write_payload(&html).expect("write remote HTML");
+        assert_eq!(
+            mgr.read_format(ClipboardFormatKind::Html).unwrap(),
+            Some(html)
+        );
+        assert!(
+            mgr.poll_change().is_none(),
+            "remote HTML write must not echo back"
+        );
+
+        let rgba = [
+            255u8, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
+        ];
+        let png = encode_rgba_to_png(2, 2, &rgba).expect("encode PNG");
+        mgr.write_payload(&ClipboardPayload::ImagePng(png.clone()))
+            .expect("write remote PNG");
+        assert_eq!(
+            mgr.read_format(ClipboardFormatKind::ImagePng).unwrap(),
+            Some(ClipboardPayload::ImagePng(png))
+        );
+        assert!(
+            mgr.poll_change().is_none(),
+            "remote PNG write must not echo back"
+        );
+
+        mgr.simulate_local_copy_dry_run(ClipboardPayload::PlainText("local edit".into()));
+        let change = mgr
+            .poll_change()
+            .expect("genuine local clipboard change must still be reported");
+        assert_eq!(
+            change.payload,
+            ClipboardPayload::PlainText("local edit".into())
+        );
     }
 }
