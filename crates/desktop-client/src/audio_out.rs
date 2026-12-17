@@ -389,6 +389,9 @@ struct DriftResampler {
     crossfade_from: Option<([f32; 2], u32)>,
     /// Last queue flush observed by this render-thread-owned resampler.
     observed_flush_generation: u64,
+    /// Runs after the first rendered frame to deterministically test cross-thread mute races.
+    #[cfg(test)]
+    test_after_frame_hook: Option<Box<dyn FnOnce()>>,
 }
 
 impl DriftResampler {
@@ -402,6 +405,8 @@ impl DriftResampler {
             last_pts_us: None,
             crossfade_from: None,
             observed_flush_generation: 0,
+            #[cfg(test)]
+            test_after_frame_hook: None,
         }
     }
 
@@ -610,6 +615,27 @@ impl DriftResampler {
             let r = (blended[1] * vol).clamp(-1.0, 1.0);
             *slot = [l, r];
             sum_sq += f64::from(l * l + r * r) * 0.5;
+            #[cfg(test)]
+            if let Some(hook) = self.test_after_frame_hook.take() {
+                hook();
+            }
+        }
+
+        let latest_flush_generation = shared.flush_generation.load(Ordering::Acquire);
+        if latest_flush_generation != flush_generation || shared.muted.load(Ordering::Acquire) {
+            self.observed_flush_generation = latest_flush_generation;
+            self.current = None;
+            self.frac_idx = 0.0;
+            self.prev_sample = [0.0; 2];
+            self.last_out = [0.0; 2];
+            self.last_pts_us = None;
+            self.crossfade_from = None;
+            out.fill([0.0; 2]);
+            shared.rms_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
+            shared
+                .queued_us_atomic
+                .store(self.current_queued_us(shared), Ordering::Relaxed);
+            return;
         }
 
         if had_underrun
@@ -1370,6 +1396,28 @@ mod tests {
         let queue = player.shared.queue.lock();
         assert_eq!(queue.chunks.len(), 1);
         assert_eq!(queue.chunks[0].start_pts_us, 60_100_000);
+    }
+
+    #[test]
+    fn audio_mute_during_render_zeroes_the_entire_in_flight_block() {
+        let clock = AvSyncClock::new();
+        let mut player = AudioPlayer::spawn_headless(clock);
+        player.stop();
+        let player = Arc::new(player);
+        player.push_packet(make_48khz_sine_packet(1, 60_000_000, 440.0, 0.5));
+
+        let mut resampler = DriftResampler::new();
+        let hook_player = Arc::clone(&player);
+        resampler.test_after_frame_hook = Some(Box::new(move || hook_player.set_muted(true)));
+        let mut out = [[0.0; 2]; 16];
+        resampler.render_stereo(&player.shared, &player.clock, 48_000, None, &mut out);
+
+        assert!(player.is_muted());
+        assert!(out.iter().all(|frame| *frame == [0.0; 2]));
+        assert!(resampler.current.is_none());
+        assert_eq!(resampler.last_pts_us, None);
+        assert_eq!(player.clock.underruns(), 0);
+        assert_eq!(player.rms_level(), 0.0);
     }
 
     fn verify_plus_35ms_skew_convergence(mut player: AudioPlayer, label: &str) {
