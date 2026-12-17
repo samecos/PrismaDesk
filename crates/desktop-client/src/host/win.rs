@@ -810,24 +810,8 @@ fn check_gdi_virtual_display_permission(
     match command {
         VirtualDisplayCommand::CreateMonitor { .. }
         | VirtualDisplayCommand::RemoveMonitor { .. }
-        | VirtualDisplayCommand::MatchClientDisplays { .. } => reject(),
-        VirtualDisplayCommand::ReconcileClientDisplays { displays, .. } => {
-            let physical_count = topology
-                .displays
-                .iter()
-                .filter(|display| !display.is_virtual_idd)
-                .count();
-            if topology
-                .displays
-                .iter()
-                .any(|display| display.is_virtual_idd)
-                || displays.len() > physical_count
-            {
-                reject()
-            } else {
-                Ok(())
-            }
-        }
+        | VirtualDisplayCommand::MatchClientDisplays { .. }
+        | VirtualDisplayCommand::ReconcileClientDisplays { .. } => reject(),
         VirtualDisplayCommand::ResizeMonitor { display_id, .. }
             if topology
                 .displays
@@ -898,10 +882,9 @@ fn gdi_observation_matches_expected_identities(
 }
 
 impl HostBackend for WinBackend {
-    /// Returns `true`: this backend supports full `ReconcileClientDisplays` requests and
-    /// records a display-mapping report for them.
+    /// Only DXGI has verified IDD identities; GDI must not attract Reconcile requests.
     fn supports_display_reconciliation(&self) -> bool {
-        true
+        matches!(self.capture, Capture::Dxgi(_))
     }
 
     /// Returns the backend name shown on the connecting side.
@@ -3852,6 +3835,11 @@ mod tests {
             VirtualDisplayCommand::RemoveMonitor { display_id: 100 },
             VirtualDisplayCommand::MatchClientDisplays {
                 specs: Vec::new(),
+                restore_on_disconnect: false,
+            },
+            VirtualDisplayCommand::ReconcileClientDisplays {
+                request_id: 1,
+                displays: Vec::new(),
                 restore_on_disconnect: false,
             },
         ] {
