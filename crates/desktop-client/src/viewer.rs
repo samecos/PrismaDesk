@@ -2286,6 +2286,105 @@ mod tests {
     }
 
     #[test]
+    fn local_monitor_move_resize_and_work_area_changes_only_expire_the_local_generation() {
+        use crate::satellite_win::LocalMonitorRect;
+        use prismadesk_proto::{DisplayMappingReport, DisplayTopology};
+
+        let descriptor = |display_id: u32, desktop_x: i32| DisplayDescriptor {
+            display_id,
+            name: format!("DISPLAY{display_id}"),
+            gpu_adapter_name: "test".into(),
+            is_primary: display_id == 10,
+            is_virtual_idd: false,
+            is_seamless_sandbox: false,
+            desktop_x,
+            desktop_y: 0,
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60,
+            dpi_scale_percent: 100,
+            hdr_enabled: false,
+        };
+        let topology = DisplayTopology {
+            displays: vec![descriptor(10, 0), descriptor(20, 1920)],
+            privacy_blank_screen: false,
+        };
+        let monitor = |device_id: u64,
+                       left: i32,
+                       top: i32,
+                       right: i32,
+                       bottom: i32,
+                       work_bottom: i32| LocalMonitorRect {
+            device_id,
+            left,
+            top,
+            right,
+            bottom,
+            work_left: left,
+            work_top: top,
+            work_right: right,
+            work_bottom,
+            is_primary: left == 0,
+        };
+        let report = |request_id: u64| DisplayMappingReport {
+            request_id,
+            entries: Vec::new(),
+        };
+        let mut tracker = DisplayStateTracker::default();
+        let baseline = vec![
+            monitor(1, 0, 0, 1920, 1080, 1040),
+            monitor(2, 1920, 0, 3840, 1080, 1040),
+        ];
+        assert_eq!(
+            tracker.observe(Some(&topology), &baseline, None),
+            DisplayStateDelta::default()
+        );
+        let first = report(11);
+        let delta = tracker.observe(Some(&topology), &baseline, Some(&first));
+        assert_eq!(
+            delta,
+            DisplayStateDelta {
+                mapping_receipt_changed: true,
+                ..Default::default()
+            }
+        );
+        assert!(tracker.report_is_valid(11));
+
+        // Moving a local monitor expires only local state and the bound mapping report.
+        let moved = vec![
+            monitor(1, 0, 0, 1920, 1080, 1040),
+            monitor(2, 1920, 60, 3840, 1140, 1100),
+        ];
+        let delta = tracker.observe(Some(&topology), &moved, Some(&first));
+        assert!(delta.local_changed && !delta.remote_changed && !delta.mapping_receipt_changed);
+        assert!(!tracker.report_is_valid(11));
+
+        // Resizing a local monitor after a fresh report does the same.
+        let second = report(12);
+        let delta = tracker.observe(Some(&topology), &moved, Some(&second));
+        assert!(delta.mapping_receipt_changed);
+        let resized = vec![
+            monitor(1, 0, 0, 1920, 1080, 1040),
+            monitor(2, 1920, 60, 4480, 1380, 1340),
+        ];
+        let delta = tracker.observe(Some(&topology), &resized, Some(&second));
+        assert!(delta.local_changed && !delta.remote_changed && !delta.mapping_receipt_changed);
+        assert!(!tracker.report_is_valid(12));
+
+        // Changing only a work area (for example a taskbar) also expires only local state.
+        let third = report(13);
+        let delta = tracker.observe(Some(&topology), &resized, Some(&third));
+        assert!(delta.mapping_receipt_changed);
+        let work_area = vec![
+            monitor(1, 0, 0, 1920, 1080, 1020),
+            monitor(2, 1920, 60, 4480, 1380, 1340),
+        ];
+        let delta = tracker.observe(Some(&topology), &work_area, Some(&third));
+        assert!(delta.local_changed && !delta.remote_changed && !delta.mapping_receipt_changed);
+        assert!(!tracker.report_is_valid(13));
+    }
+
+    #[test]
     fn dxgi_identity_word_in_host_failure_is_not_explained_as_identity_or_password() {
         let detail = "Authentication rejected: host capture/encode failed: no DXGI output identity could be resolved: adapter lost";
         let rendered = describe_handshake_failure(detail);

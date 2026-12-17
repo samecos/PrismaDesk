@@ -2680,6 +2680,14 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
             self.next_generation = self.next_generation.max(generation);
         }
 
+        /// Returns the current sink generation stored for `display_id`, if the slot exists.
+        #[cfg(test)]
+        pub fn test_sink_generation(&self, display_id: u32) -> Option<u64> {
+            self.sink_generations
+                .get(&display_id)
+                .map(|generation| generation.load(Ordering::Acquire))
+        }
+
         /// Records a presentation for `display_id` from `frame_generation` without a window thread.
         #[cfg(test)]
         pub fn test_record_present(
@@ -3206,6 +3214,12 @@ impl SatelliteWindowManager {
             .open_or_update_window_on(spec, monitor, borderless_fullscreen)
     }
 
+    /// Returns the current sink generation stored for `display_id`, if any.
+    #[cfg(all(test, windows))]
+    pub(crate) fn test_sink_generation(&self, display_id: u32) -> Option<u64> {
+        self.inner.test_sink_generation(display_id)
+    }
+
     /// Records a presentation for `display_id` from `frame_generation` without a window thread.
     #[cfg(all(test, windows))]
     pub(crate) fn test_record_present(
@@ -3423,9 +3437,10 @@ impl SatelliteWindowManager {
         let _ = (display_id, visible);
     }
 
-    /// Removes `display_id`'s window from the manager and shuts it down once unreferenced.
+    /// Removes `display_id`'s window from the manager, stops and joins its window thread, and
+    /// retires every previously handed-out [`RgbaFrameSink`] for that display so stale sinks
+    /// become inert.
     ///
-    /// Any outstanding [`RgbaFrameSink`] keeps the window thread alive until the sink is dropped.
     /// No-op if `display_id` is not open or on non-Windows platforms.
     pub fn close_window(&mut self, display_id: u32) {
         #[cfg(windows)]
@@ -3938,8 +3953,14 @@ mod tests {
             vec![10],
             "a rebuilt decoder generation for the same track id must also invalidate the binding"
         );
+        assert_eq!(
+            windows_invalidated_by_sync(&existing, &displays[..1], &[m0], |_| (1, 0)),
+            vec![10],
+            "a decoder reset (generation zero) must rebind the retained window and request a keyframe"
+        );
     }
 
+    #[cfg(windows)]
     #[test]
     fn reused_window_track_switch_resets_present_receipts_and_ignores_stale_frames() {
         let (tx, _rx) = mpsc::channel();
@@ -4003,6 +4024,46 @@ mod tests {
         assert!(replaced.generation > switched.generation);
         assert_eq!(replaced.frames_presented, 0);
         assert_eq!(replaced.last_capture_pts_us, 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn manual_close_retires_sink_generation_and_removes_the_window() {
+        let (tx, _rx) = mpsc::channel();
+        let mut mgr = SatelliteWindowManager::new(tx);
+        let monitor = synthetic_monitor();
+        let spec = SatelliteDisplaySpec {
+            display_id: 10,
+            track_id: 7,
+            track_generation: 1,
+            name: "DISPLAY10".into(),
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60,
+        };
+        mgr.inner.test_insert_window(spec, monitor, 5, 3);
+        let sink = mgr.make_frame_sink(10).expect("frame sink for open window");
+        assert_eq!(mgr.test_sink_generation(10), Some(5));
+        assert_eq!(mgr.window_generation(10), Some(5));
+
+        mgr.close_window(10);
+        assert_eq!(
+            mgr.test_sink_generation(10),
+            Some(0),
+            "closing a window retires its sink generation so handed-out sinks become inert"
+        );
+        assert_eq!(mgr.window_generation(10), None);
+        assert!(mgr.make_frame_sink(10).is_none());
+        // Invoking the retired sink is a silent no-op and cannot reopen or present a frame.
+        sink(RgbaFrameView {
+            track_id: 7,
+            frame_id: 1,
+            capture_pts_us: 500,
+            width: 1,
+            height: 1,
+            rgba: &[0, 0, 0, 255],
+        });
+        assert!(mgr.telemetry(10).is_none());
     }
 
     #[test]

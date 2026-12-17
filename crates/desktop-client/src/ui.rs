@@ -21,7 +21,7 @@
 //! Windows service integration and the Windows clipboard manager are `#[cfg(windows)]`, while
 //! CJK font lookup and clipboard fallbacks differ per OS.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc as std_mpsc;
@@ -595,6 +595,23 @@ struct TrackBinding {
     generation: u64,
 }
 
+/// Evidence that a frame from the current track generation reached the satellite window.
+///
+/// `first_frame_pts_us` is the capture PTS of the first frame uploaded for this track generation,
+/// or zero when the decoder does not report PTS (for example the FFmpeg fallback). Satellite
+/// input compares the last presented PTS against this watermark instead of requiring equality
+/// with the latest published PTS, so a presenter that trails the publisher and a zero-PTS
+/// decoder both unlock input once a frame of the current generation is on screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SatelliteInputWatermark {
+    /// Track bound to the display when the first frame of this generation arrived.
+    track_id: u16,
+    /// Live decoder generation of that track.
+    track_generation: u64,
+    /// Capture PTS of the first uploaded frame for this track generation, or 0 when unknown.
+    first_frame_pts_us: u64,
+}
+
 /// One active remote-control session inside the multi-session operator cockpit.
 struct Viewer {
     /// Stable session identifier used to keep input targeting independent of tab indices.
@@ -637,9 +654,19 @@ struct Viewer {
     satellites_rx: std_mpsc::Receiver<SequencedSatelliteEvent>,
     /// Whether native satellite windows are currently open for this session.
     satellites_open: bool,
-    /// Subscribed `(track_id, display_id, decoder_generation)` bindings last applied to the
-    /// satellite windows.
-    satellite_track_displays: Vec<(u16, u32, u64)>,
+    /// Config-level subscribed `(track_id, display_id)` pairs last applied to satellite windows.
+    /// Decoder generations live in `satellite_track_bindings` so a temporary decoder reset keeps
+    /// the display's window instead of dropping the subscription.
+    satellite_track_displays: Vec<(u16, u32)>,
+    /// Live `(track_id, display_id, decoder_generation)` bindings last applied to satellite
+    /// windows; generation 0 marks a configured track whose decoder is not live yet so decoder
+    /// recovery triggers a resync that rebinds sinks and requests a keyframe.
+    satellite_track_bindings: Vec<(u16, u32, u64)>,
+    /// Displays whose satellite window the user closed manually. Resync skips them until the
+    /// user reopens satellites or the display is resubscribed.
+    satellite_closed_displays: BTreeSet<u32>,
+    /// Per-display input watermark for the current track generation.
+    satellite_input_watermarks: BTreeMap<u32, SatelliteInputWatermark>,
     /// Last cursor dedup key forwarded to satellite windows, if any.
     last_cursor_key_sent: Option<SatelliteCursorDedupKey>,
     /// Display `surface_id` most recently targeted by the pointer.
@@ -660,6 +687,18 @@ struct Viewer {
     last_clipboard_chars: Option<usize>,
     /// Last time each track's decoder was locally reset after an error (rate-limits retries).
     track_error_reset_at: BTreeMap<u16, Instant>,
+}
+
+impl Viewer {
+    /// Clears cached satellite subscription, binding, manual-close and input-watermark state
+    /// after every satellite window has been closed or no subscribed window remains.
+    fn clear_satellite_state(&mut self) {
+        self.satellites_open = false;
+        self.satellite_track_displays.clear();
+        self.satellite_track_bindings.clear();
+        self.satellite_closed_displays.clear();
+        self.satellite_input_watermarks.clear();
+    }
 }
 
 /// Sends one privacy request without treating local intent as host confirmation.
@@ -1968,8 +2007,7 @@ impl DesktopApp {
                 slot.set_rgba_sink(None);
             }
             viewer.satellites.close_all();
-            viewer.satellites_open = false;
-            viewer.satellite_track_displays.clear();
+            viewer.clear_satellite_state();
             closed_satellite_session = Some(viewer.session_id);
             self.notify("已关闭原生多屏独立窗口，恢复主控舱内嵌同显", false);
         } else {
@@ -1977,6 +2015,8 @@ impl DesktopApp {
                 self.notify("尚未收到远端多屏拓扑，请稍候重试", true);
                 return;
             }
+            // Reopening satellites explicitly clears any manual-close suppression.
+            viewer.satellite_closed_displays.clear();
             match sync_satellite_windows(viewer) {
                 Ok(0) => {
                     viewer.satellites_open = false;
@@ -1994,8 +2034,7 @@ impl DesktopApp {
                 Err(err) => {
                     let active = viewer.satellites.active_display_ids();
                     if active.is_empty() {
-                        viewer.satellites_open = false;
-                        viewer.satellite_track_displays.clear();
+                        viewer.clear_satellite_state();
                     } else {
                         viewer.satellites_open = true;
                     }
@@ -2201,6 +2240,9 @@ impl DesktopApp {
                         satellites_rx: sat_rx,
                         satellites_open: false,
                         satellite_track_displays: Vec::new(),
+                        satellite_track_bindings: Vec::new(),
+                        satellite_closed_displays: BTreeSet::new(),
+                        satellite_input_watermarks: BTreeMap::new(),
                         last_cursor_key_sent: None,
                         surface_id: primary_surface,
                         last_topology_display_ids: initial_display_ids,
@@ -2369,10 +2411,18 @@ impl DesktopApp {
                     }
                     self.apply_satellite_focus_change(session_id, display_id, false);
                     let viewer = &mut self.sessions[idx];
+                    // Stop the decoder from pushing frames into the closed window and retire the
+                    // display's sink generation before removing the worker.
+                    clear_satellite_display_sinks_for(
+                        &viewer.remote.tracks,
+                        &subscribed_track_displays(viewer),
+                        display_id,
+                    );
                     viewer.satellites.close_window(display_id);
+                    viewer.satellite_input_watermarks.remove(&display_id);
+                    viewer.satellite_closed_displays.insert(display_id);
                     if viewer.satellites.active_display_ids().is_empty() {
-                        viewer.satellites_open = false;
-                        viewer.satellite_track_displays.clear();
+                        viewer.clear_satellite_state();
                     }
                 }
                 SatelliteInputEvent::FullscreenToggled { .. } => {}
@@ -2620,7 +2670,17 @@ impl DesktopApp {
             if let Some(topo) = topology_snapshot.as_ref() {
                 viewer.privacy.update_topology(topo.privacy_blank_screen);
                 viewer.privacy_mode_active = viewer.privacy.is_fully_active();
-                let non_sandbox = viewer.remote.preferred_display_ids(topo);
+                let preferred_now = viewer.remote.preferred_display_ids(topo);
+                let keep_last_wall_subscription = preserve_last_wall_subscription(
+                    viewer.layout_mode,
+                    display_delta,
+                    viewer.remote.active_display_mapping_report().is_some(),
+                );
+                let non_sandbox = if keep_last_wall_subscription {
+                    viewer.last_topology_display_ids.clone()
+                } else {
+                    preferred_now
+                };
                 let ordered_usable = display_switch::ordered_preferred_ids(topo, &non_sandbox);
                 let display_ids_changed = update_topology_display_ids(
                     &mut viewer.last_topology_display_ids,
@@ -2634,11 +2694,12 @@ impl DesktopApp {
                     display_delta,
                 ) || track_set_changed
                 {
-                    let sync_error = sync_satellite_windows(viewer).err();
+                    let sync_error =
+                        sync_satellite_windows_with_preferred(viewer, Some(&ordered_usable))
+                            .err();
                     let active_displays = viewer.satellites.active_display_ids();
                     if active_displays.is_empty() {
-                        viewer.satellites_open = false;
-                        viewer.satellite_track_displays.clear();
+                        viewer.clear_satellite_state();
                     }
                     satellite_window_updates.push((viewer.session_id, active_displays));
                     if let Some(err) = sync_error {
@@ -2665,16 +2726,18 @@ impl DesktopApp {
                         ),
                         false,
                     ));
-                } else if viewer.layout_mode == MonitorLayoutMode::AllScreensWall
-                    && display_ids_changed
-                    && !ordered_usable.is_empty()
-                    && let Some(notice) = apply_display_selection(
-                        viewer,
-                        DisplaySelection::Wall,
-                        all_at_once,
-                        true,
-                        switch_now,
-                    )
+                } else if wall_resubscribe_required(
+                    viewer.layout_mode,
+                    display_delta,
+                    display_ids_changed,
+                    &ordered_usable,
+                ) && let Some(notice) = apply_display_selection(
+                    viewer,
+                    DisplaySelection::Wall,
+                    all_at_once,
+                    true,
+                    switch_now,
+                )
                 {
                     mapping_notices.push((notice, true));
                 }
@@ -2793,6 +2856,26 @@ impl DesktopApp {
                     }
                     viewer.remote.tracks.note_uploaded(track_id);
                     viewer.track_bindings.insert(track_id, binding);
+                    let watermark = viewer.satellite_input_watermarks.entry(did).or_insert(
+                        SatelliteInputWatermark {
+                            track_id,
+                            track_generation: binding.generation,
+                            first_frame_pts_us: pts_us,
+                        },
+                    );
+                    if watermark.track_id != track_id
+                        || watermark.track_generation != binding.generation
+                    {
+                        *watermark = SatelliteInputWatermark {
+                            track_id,
+                            track_generation: binding.generation,
+                            first_frame_pts_us: pts_us,
+                        };
+                    } else if watermark.first_frame_pts_us == 0 && pts_us > 0 {
+                        // The first frame established this track generation; a later nonzero PTS
+                        // only fills in the watermark when the first frame reported none.
+                        watermark.first_frame_pts_us = pts_us;
+                    }
                 }
                 if let Some(error) = slot.error() {
                     track_errors.push((track_id, error));
@@ -2820,6 +2903,16 @@ impl DesktopApp {
                     ));
                 }
             }
+
+            viewer.satellite_input_watermarks.retain(|display_id, watermark| {
+                viewer
+                    .track_bindings
+                    .get(&watermark.track_id)
+                    .is_some_and(|binding| {
+                        binding.target_id == *display_id
+                            && binding.generation == watermark.track_generation
+                    })
+            });
 
             let arrived = arrived_display_ids(viewer);
             match viewer.display_switch.observe(&arrived, switch_now) {
@@ -5552,6 +5645,42 @@ fn should_resync_satellites(
             || display_delta.local_changed)
 }
 
+/// Returns whether an `AllScreensWall` frame should keep the last valid remote subscription.
+///
+/// A local-only display-state change (monitor move, resize or work-area change) invalidates the
+/// cached mapping report, which would otherwise make `preferred_display_ids` fall back to every
+/// remote display. Under the wall that expiry keeps the previously synced usable ids so the
+/// remote subscription and first-frame wait state stay untouched until a remote topology change,
+/// a fresh mapping receipt (explicit remap or host reply) or an explicit user selection.
+fn preserve_last_wall_subscription(
+    layout: MonitorLayoutMode,
+    delta: DisplayStateDelta,
+    has_valid_mapping_report: bool,
+) -> bool {
+    layout == MonitorLayoutMode::AllScreensWall
+        && delta.local_changed
+        && !delta.remote_changed
+        && !delta.mapping_receipt_changed
+        && !has_valid_mapping_report
+}
+
+/// Returns whether the `AllScreensWall` reconciliation path may change the remote subscription.
+///
+/// Only a remote topology change or a fresh mapping receipt may trigger the wall resubscribe;
+/// local monitor geometry/work-area changes never resubscribe the host or start a first-frame
+/// wait on their own.
+fn wall_resubscribe_required(
+    layout: MonitorLayoutMode,
+    delta: DisplayStateDelta,
+    display_ids_changed: bool,
+    usable_ids: &[u32],
+) -> bool {
+    layout == MonitorLayoutMode::AllScreensWall
+        && !usable_ids.is_empty()
+        && display_ids_changed
+        && (delta.remote_changed || delta.mapping_receipt_changed)
+}
+
 /// Returns the requested `(track_id, decoder_generation)` binding for `display_id`.
 fn track_binding_for_display(
     track_displays: &[(u16, u32, u64)],
@@ -5621,59 +5750,101 @@ impl SatelliteSyncBackend for SatelliteWindowManager {
     }
 }
 
-/// Returns active, configured tracks paired with their live decoder generation.
+/// Returns the configured subscription `(track_id, display_id)` pairs.
 ///
-/// Only these tracks represent real subscriptions; a configured track without a spawned
-/// decoder or a decoder generation whose subscription was removed is excluded.
+/// Only `active_track_ids` that still have a `track_config` are included. Decoder generations are
+/// deliberately excluded: a reset or restarting decoder keeps its track configured, so the
+/// display keeps its window and is rebound automatically when the decoder recovers.
 fn subscribed_track_displays_from(
     active_track_ids: impl IntoIterator<Item = u16>,
     mut display_for_track: impl FnMut(u16) -> Option<u32>,
-    mut active_generation: impl FnMut(u16) -> Option<u64>,
-) -> Vec<(u16, u32, u64)> {
+) -> Vec<(u16, u32)> {
     active_track_ids
         .into_iter()
-        .filter_map(|track_id| {
-            let display_id = display_for_track(track_id)?;
-            let generation = active_generation(track_id)?;
-            Some((track_id, display_id, generation))
+        .filter_map(|track_id| Some((track_id, display_for_track(track_id)?)))
+        .collect()
+}
+
+/// Lists the configured subscriptions currently known to the session.
+fn subscribed_track_displays(viewer: &Viewer) -> Vec<(u16, u32)> {
+    subscribed_track_displays_from(viewer.remote.session.active_track_ids(), |track_id| {
+        viewer
+            .remote
+            .session
+            .track_config(track_id)
+            .map(|config| config.target_id as u32)
+    })
+}
+
+/// Pairs configured subscriptions with each track's live decoder generation.
+///
+/// Tracks without a spawned decoder yet carry generation `0`, so a decoder reset and its later
+/// recovery both change the applied binding and trigger a resync that rebinds sinks and requests
+/// a keyframe while the window itself is retained.
+fn live_track_bindings_from(
+    track_displays: &[(u16, u32)],
+    mut track_generation: impl FnMut(u16) -> Option<u64>,
+) -> Vec<(u16, u32, u64)> {
+    track_displays
+        .iter()
+        .map(|&(track_id, display_id)| {
+            (track_id, display_id, track_generation(track_id).unwrap_or(0))
         })
         .collect()
 }
 
-/// Lists the subscribed outputs that currently have a decoder-backed track, including each
-/// track's live decoder generation so track rebuilds are detected as window binding changes.
-fn subscribed_track_displays(viewer: &Viewer) -> Vec<(u16, u32, u64)> {
-    subscribed_track_displays_from(
-        viewer.remote.session.active_track_ids(),
-        |track_id| {
-            viewer
-                .remote
-                .session
-                .track_config(track_id)
-                .map(|config| config.target_id as u32)
-        },
-        |track_id| viewer.remote.tracks.track_generation(track_id),
-    )
+/// Lists the configured subscriptions paired with their live decoder generations.
+fn live_track_bindings(viewer: &Viewer) -> Vec<(u16, u32, u64)> {
+    let track_displays = subscribed_track_displays(viewer);
+    live_track_bindings_from(&track_displays, |track_id| {
+        viewer.remote.tracks.track_generation(track_id)
+    })
 }
 
-/// Keeps only display descriptors whose output owns a subscribed, active track.
+/// Keeps only display descriptors whose output owns a configured subscribed track.
 fn satellite_displays_for_tracks(
     displays: &[DisplayDescriptor],
-    track_displays: &[(u16, u32, u64)],
+    track_displays: &[(u16, u32)],
 ) -> Vec<DisplayDescriptor> {
     displays
         .iter()
         .filter(|display| {
             track_displays
                 .iter()
-                .any(|(_, target_id, _)| *target_id == display.display_id)
+                .any(|(_, target_id)| *target_id == display.display_id)
         })
         .cloned()
         .collect()
 }
 
-/// Returns whether the subscribed track/display set differs from the last satellite sync.
-fn satellite_track_displays_changed(
+/// Selects the displays that should have satellite windows now.
+///
+/// Manually closed displays are skipped until the user reopens satellites or resubscribes them.
+fn satellite_sync_displays(
+    displays: &[DisplayDescriptor],
+    track_displays: &[(u16, u32)],
+    closed_displays: &BTreeSet<u32>,
+) -> Vec<DisplayDescriptor> {
+    satellite_displays_for_tracks(displays, track_displays)
+        .into_iter()
+        .filter(|display| !closed_displays.contains(&display.display_id))
+        .collect()
+}
+
+/// Returns whether the configured subscription differs from the last satellite sync.
+fn satellite_track_displays_changed(previous: &[(u16, u32)], current: &[(u16, u32)]) -> bool {
+    let normalize = |entries: &[(u16, u32)]| {
+        let mut entries = entries.to_vec();
+        entries.sort_unstable();
+        entries.dedup();
+        entries
+    };
+    normalize(previous) != normalize(current)
+}
+
+/// Returns whether the live `(track_id, display_id, decoder_generation)` bindings differ from
+/// the last satellite sync.
+fn satellite_track_bindings_changed(
     previous: &[(u16, u32, u64)],
     current: &[(u16, u32, u64)],
 ) -> bool {
@@ -5686,27 +5857,93 @@ fn satellite_track_displays_changed(
     normalize(previous) != normalize(current)
 }
 
-/// Returns whether open satellite windows must resync because the actual subscription changed.
+/// Returns whether the configured subscription or any live decoder binding changed.
+fn satellite_subscription_changed(
+    previous_displays: &[(u16, u32)],
+    previous_bindings: &[(u16, u32, u64)],
+    current_displays: &[(u16, u32)],
+    current_bindings: &[(u16, u32, u64)],
+) -> bool {
+    satellite_track_displays_changed(previous_displays, current_displays)
+        || satellite_track_bindings_changed(previous_bindings, current_bindings)
+}
+
+/// Returns whether open satellite windows must resync because the subscription or a decoder
+/// binding changed.
 fn satellite_track_set_changed(viewer: &Viewer) -> bool {
-    satellite_track_displays_changed(
+    let current_displays = subscribed_track_displays(viewer);
+    let current_bindings = live_track_bindings_from(&current_displays, |track_id| {
+        viewer.remote.tracks.track_generation(track_id)
+    });
+    satellite_subscription_changed(
         &viewer.satellite_track_displays,
-        &subscribed_track_displays(viewer),
+        &viewer.satellite_track_bindings,
+        &current_displays,
+        &current_bindings,
     )
 }
 
-/// Checks the current subscription, generation arrival, window generation and presented frame
-/// for satellite input.
+/// Drops manual-close suppression for displays that lost their subscription or moved to another
+/// track, so resubscribing reopens the window while an unchanged subscription stays closed until
+/// the user reopens satellites.
+fn prune_manually_closed_displays(
+    closed_displays: &mut BTreeSet<u32>,
+    previous: &[(u16, u32)],
+    current: &[(u16, u32)],
+) {
+    closed_displays.retain(|display_id| {
+        let Some((track_id, _)) = current.iter().find(|(_, target)| target == display_id) else {
+            return false;
+        };
+        previous
+            .iter()
+            .find(|(_, target)| target == display_id)
+            .is_some_and(|(previous_track, _)| previous_track == track_id)
+    });
+}
+
+/// Clears RGBA sinks bound to tracks currently subscribed to `display_id`.
+///
+/// Used when the user closes a satellite window so the decoder stops pushing frames into the
+/// retired window even before the next topology resync.
+fn clear_satellite_display_sinks_for(
+    tracks: &MultiTrackSink,
+    track_displays: &[(u16, u32)],
+    display_id: u32,
+) {
+    for (track_id, _, slot) in tracks.track_snapshots() {
+        let subscribed = track_displays
+            .iter()
+            .any(|&(subscribed_track, target)| subscribed_track == track_id && target == display_id);
+        if subscribed {
+            slot.set_rgba_sink(None);
+        }
+    }
+}
+
+/// Checks subscription, generation arrival, window generation and presented-frame watermark for
+/// satellite input.
 ///
 /// `arrived` contains displays whose current target and decoder generation completed a texture
-/// upload. `telemetry` must belong to the same window `window_generation` as the input event and
-/// report a successfully presented frame whose capture PTS matches the current track slot, so
-/// stale frames or events from earlier windows, subscriptions or decoder generations stay
-/// blocked.
+/// upload. `watermark` records the track generation bound when its first frame was uploaded and
+/// the capture PTS of that first frame (zero when the decoder reports no PTS, such as the FFmpeg
+/// fallback). Input is ready only when:
+///
+/// * the display owns a live subscribed `(track_id, display_id, decoder_generation)`,
+/// * the current track generation has arrived,
+/// * the event, live window and telemetry share one nonzero window generation,
+/// * the window has successfully presented at least one frame in that generation, and
+/// * the watermark belongs to the current track generation and, when both PTS values are known,
+///   the last presented capture PTS is at or after the first frame of this track generation.
+///
+/// The latest published PTS is deliberately not compared for equality: a publisher running
+/// ahead of the presenter, or a fallback decoder reporting zero PTS, must not block input once
+/// a frame of the current track generation is on screen.
 #[allow(clippy::too_many_arguments)]
 fn satellite_input_ready_from(
     subscribed_tracks: &[(u16, u32, u64)],
     arrived: &[u32],
-    mut current_track_pts_us: impl FnMut(u16) -> Option<u64>,
+    watermark: Option<SatelliteInputWatermark>,
     telemetry: Option<SwapChainTelemetry>,
     surface_id: u64,
     window_generation: Option<u64>,
@@ -5721,13 +5958,19 @@ fn satellite_input_ready_from(
     if event_generation != current_generation {
         return false;
     }
-    let Some(&(track_id, _, _)) = subscribed_tracks
+    let Some(&(track_id, _, track_generation)) = subscribed_tracks
         .iter()
         .find(|(_, target_id, _)| *target_id == display_id)
     else {
         return false;
     };
     if !arrived.contains(&display_id) {
+        return false;
+    }
+    let Some(watermark) = watermark else {
+        return false;
+    };
+    if watermark.track_id != track_id || watermark.track_generation != track_generation {
         return false;
     }
     let Some(telemetry) = telemetry else {
@@ -5739,28 +5982,31 @@ fn satellite_input_ready_from(
     {
         return false;
     }
-    let Some(pts_us) = current_track_pts_us(track_id) else {
+    // PTS 0 means unknown (for example the FFmpeg fallback): the arrived track generation and
+    // successful present already prove the current generation reached the window.
+    if watermark.first_frame_pts_us > 0
+        && telemetry.last_capture_pts_us > 0
+        && telemetry.last_capture_pts_us < watermark.first_frame_pts_us
+    {
         return false;
-    };
-    pts_us > 0 && telemetry.last_capture_pts_us == pts_us
+    }
+    true
 }
 
 /// Returns whether a satellite input event from `display_id`'s window `generation` may reach
 /// the host.
 fn satellite_input_ready(viewer: &Viewer, display_id: u32, generation: u64) -> bool {
     let surface_id = u64::from(display_id);
-    let subscribed = subscribed_track_displays(viewer);
+    let subscribed: Vec<(u16, u32, u64)> = live_track_bindings(viewer)
+        .into_iter()
+        .filter(|&(_, _, track_generation)| track_generation != 0)
+        .collect();
     let arrived = arrived_display_ids(viewer);
-    let snapshots = viewer.remote.tracks.track_snapshots();
+    let watermark = viewer.satellite_input_watermarks.get(&display_id).copied();
     satellite_input_ready_from(
         &subscribed,
         &arrived,
-        |track_id| {
-            snapshots
-                .iter()
-                .find(|(tid, _, _)| *tid == track_id)
-                .map(|(_, _, slot)| slot.last_capture_pts_us())
-        },
+        watermark,
         viewer.satellites.telemetry(display_id),
         surface_id,
         viewer.satellites.window_generation(display_id),
@@ -5782,7 +6028,12 @@ fn sync_satellite_windows_with_report(
     mut set_sink: impl FnMut(u16, Option<RgbaFrameSink>),
     mut request_keyframe: impl FnMut(u16),
 ) -> Result<(), String> {
-    let displays = satellite_displays_for_tracks(displays, track_displays);
+    let target_ids: Vec<u32> = track_displays.iter().map(|(_, target_id, _)| *target_id).collect();
+    let displays: Vec<DisplayDescriptor> = displays
+        .iter()
+        .filter(|display| target_ids.contains(&display.display_id))
+        .cloned()
+        .collect();
     let replaced_displays = backend.displays_to_replace_or_remove(&displays, mapping_report, track_displays);
     for &(track_id, display_id, _) in track_displays {
         if replaced_displays.contains(&display_id) {
@@ -5833,22 +6084,56 @@ fn sync_satellite_windows_with(
 /// sinks and missing windows have stale sinks cleared. Returns the number of subscribed displays
 /// synchronized.
 fn sync_satellite_windows(viewer: &mut Viewer) -> Result<usize, String> {
+    sync_satellite_windows_with_preferred(viewer, None)
+}
+
+/// Synchronizes open satellite windows using an explicit ordered usable display set when given.
+///
+/// The frame loop passes its retained `AllScreensWall` usable ids so a local monitor change that
+/// expired the mapping report neither opens windows for unmapped displays nor changes the remote
+/// subscription. Configured subscriptions keep windows alive across decoder resets; live decoder
+/// generations are passed as sink bindings, and manually closed displays are skipped until the
+/// user reopens satellites or resubscribes them.
+fn sync_satellite_windows_with_preferred(
+    viewer: &mut Viewer,
+    preferred_ids_override: Option<&[u32]>,
+) -> Result<usize, String> {
     let Some(topo) = viewer.remote.session.topology() else {
         return Ok(0);
     };
-    let preferred_ids = viewer.remote.preferred_display_ids(&topo);
+    let preferred_ids = preferred_ids_override
+        .map(<[u32]>::to_vec)
+        .unwrap_or_else(|| viewer.remote.preferred_display_ids(&topo));
     let displays = display_switch::ordered_preferred_displays(&topo, &preferred_ids);
     let mapping_report = viewer.remote.active_display_mapping_report();
     let track_displays = subscribed_track_displays(viewer);
+    prune_manually_closed_displays(
+        &mut viewer.satellite_closed_displays,
+        &viewer.satellite_track_displays,
+        &track_displays,
+    );
+    let track_bindings = live_track_bindings_from(&track_displays, |track_id| {
+        viewer.remote.tracks.track_generation(track_id)
+    });
     viewer.satellite_track_displays = track_displays.clone();
-    let displays = satellite_displays_for_tracks(&displays, &track_displays);
+    viewer.satellite_track_bindings = track_bindings.clone();
+    viewer.satellite_input_watermarks.retain(|display_id, _| {
+        track_displays
+            .iter()
+            .any(|(_, target_id)| target_id == display_id)
+    });
+    let displays = satellite_sync_displays(
+        &displays,
+        &track_displays,
+        &viewer.satellite_closed_displays,
+    );
     let subscribed_count = displays.len();
     let snapshots = viewer.remote.tracks.track_snapshots();
     sync_satellite_windows_with_report(
         &mut viewer.satellites,
         &displays,
         mapping_report.as_ref(),
-        &track_displays,
+        &track_bindings,
         |track_id, sink| {
             if let Some((_, _, slot)) = snapshots.iter().find(|(tid, _, _)| *tid == track_id) {
                 slot.set_rgba_sink(sink);
@@ -7200,31 +7485,31 @@ mod tests {
         );
     }
     #[test]
-    fn subscribed_track_displays_require_active_configuration_and_decoder_generation() {
-        let tracks = subscribed_track_displays_from(
-            [1u16, 2, 3, 4, 5],
-            |track_id| match track_id {
-                1 => Some(10),
-                2 => Some(20),
-                3 => Some(30),
-                5 => Some(50),
-                6 => Some(60),
-                _ => None,
-            },
-            |track_id| match track_id {
-                1 => Some(1),
-                2 => None,
-                3 => Some(3),
-                4 => Some(4),
-                5 => None,
-                6 => Some(6),
-                _ => None,
-            },
-        );
+    fn subscribed_track_displays_use_active_configuration_and_live_bindings_track_decoder_generation() {
+        let tracks = subscribed_track_displays_from([1u16, 2, 3, 4, 5], |track_id| match track_id {
+            1 => Some(10),
+            2 => Some(20),
+            3 => Some(30),
+            5 => Some(50),
+            6 => Some(60),
+            _ => None,
+        });
         assert_eq!(
             tracks,
-            vec![(1, 10, 1), (3, 30, 3)],
-            "configured tracks carry their live decoder generation and exclude missing subscriptions"
+            vec![(1, 10), (2, 20), (3, 30), (5, 50)],
+            "config-level subscription keeps active configured tracks even without a live decoder"
+        );
+        let bindings = live_track_bindings_from(&tracks, |track_id| match track_id {
+            1 => Some(1),
+            2 => None,
+            3 => Some(3),
+            5 => None,
+            _ => None,
+        });
+        assert_eq!(
+            bindings,
+            vec![(1, 10, 1), (2, 20, 0), (3, 30, 3), (5, 50, 0)],
+            "decoder generations bind sinks while missing decoders record generation zero"
         );
     }
 
@@ -7331,62 +7616,172 @@ mod tests {
     }
 
     #[test]
-    fn satellite_track_set_changes_detect_unsubscribe_and_track_replacement() {
+    fn satellite_track_set_and_binding_changes_detect_unsubscribe_and_decoder_replacement() {
         assert!(!satellite_track_displays_changed(&[], &[]));
         assert!(!satellite_track_displays_changed(
-            &[(1, 10, 1), (2, 20, 1)],
-            &[(2, 20, 1), (1, 10, 1)]
+            &[(1, 10), (2, 20)],
+            &[(2, 20), (1, 10)]
         ));
         assert!(satellite_track_displays_changed(
-            &[(1, 10, 1), (2, 20, 1)],
+            &[(1, 10), (2, 20)],
+            &[(1, 10)]
+        ));
+        assert!(satellite_track_displays_changed(&[(1, 10)], &[(1, 10), (2, 20)]));
+        assert!(satellite_track_displays_changed(&[(1, 10)], &[(2, 10)]));
+        assert!(!satellite_track_bindings_changed(
+            &[(1, 10, 1)],
             &[(1, 10, 1)]
         ));
-        assert!(satellite_track_displays_changed(
+        assert!(satellite_track_bindings_changed(
             &[(1, 10, 1)],
-            &[(1, 10, 1), (2, 20, 1)]
+            &[(1, 10, 2)]
         ));
-        assert!(satellite_track_displays_changed(
+        assert!(satellite_track_bindings_changed(
             &[(1, 10, 1)],
-            &[(2, 10, 1)]
+            &[(1, 10, 0)]
         ));
-        assert!(satellite_track_displays_changed(
-            &[(1, 10, 1)],
-            &[(1, 10, 2)],
-            ));
     }
 
     #[test]
-    fn satellite_input_requires_subscription_arrival_and_matching_presented_pts() {
+    fn satellite_input_gate_uses_window_generation_present_count_and_pts_watermark() {
         let telemetry =
-            |display_id: u32, frames_presented: u64, last_capture_pts_us: u64| SwapChainTelemetry {
-                display_id,
-                generation: 3,
-                frames_presented,
-                last_capture_pts_us,
-                ..Default::default()
+            |display_id: u32, generation: u64, frames_presented: u64, last_capture_pts_us: u64| {
+                SwapChainTelemetry {
+                    display_id,
+                    generation,
+                    frames_presented,
+                    last_capture_pts_us,
+                    ..Default::default()
+                }
             };
+        let watermark = |track_id: u16, track_generation: u64, first_frame_pts_us: u64| {
+            Some(SatelliteInputWatermark {
+                track_id,
+                track_generation,
+                first_frame_pts_us,
+            })
+        };
         let subscribed = [(1u16, 10u32, 1u64), (2, 20, 1)];
         let arrived = [10u32, 20];
-        let current_pts = |track_id: u16| match track_id {
-            1 => Some(500),
-            2 => Some(900),
-            _ => None,
+        let ready = |watermark: Option<SatelliteInputWatermark>,
+                     telemetry: Option<SwapChainTelemetry>,
+                     surface_id: u64,
+                     window_generation: Option<u64>,
+                     event_generation: u64| {
+            satellite_input_ready_from(
+                &subscribed,
+                &arrived,
+                watermark,
+                telemetry,
+                surface_id,
+                window_generation,
+                event_generation,
+            )
         };
-        assert!(satellite_input_ready_from(
-            &subscribed,
-            &arrived,
-            current_pts,
-            Some(telemetry(10, 3, 500)),
+        assert!(ready(
+            watermark(1, 1, 500),
+            Some(telemetry(10, 3, 3, 500)),
             10,
             Some(3),
             3
         ));
+        // Publisher ahead of presenter: the presenter only has to reach the first-frame
+        // watermark of the current track generation; it does not need to equal the latest
+        // published PTS.
         assert!(
-            !satellite_input_ready_from(
-                &subscribed,
-                &arrived,
-                current_pts,
-                Some(telemetry(30, 3, 500)),
+            ready(
+                watermark(1, 1, 500),
+                Some(telemetry(10, 3, 3, 620)),
+                10,
+                Some(3),
+                3
+            ),
+            "a presenter trailing the latest published frame must stay input-ready"
+        );
+        // FFmpeg fallback publishes frames with capture PTS 0, so PTS comparison is skipped.
+        assert!(
+            ready(
+                watermark(1, 1, 0),
+                Some(telemetry(10, 3, 2, 0)),
+                10,
+                Some(3),
+                3
+            ),
+            "zero/unknown PTS must unlock once the track generation arrived and a frame presented"
+        );
+        assert!(
+            ready(
+                watermark(1, 1, 500),
+                Some(telemetry(10, 3, 2, 0)),
+                10,
+                Some(3),
+                3
+            ),
+            "unknown presented PTS falls back to arrived generation and successful present"
+        );
+        assert!(
+            !ready(
+                watermark(1, 1, 500),
+                Some(telemetry(10, 3, 3, 450)),
+                10,
+                Some(3),
+                3
+            ),
+            "a presented PTS before the current track generation watermark must not unlock input"
+        );
+        assert!(
+            !ready(
+                watermark(1, 1, 500),
+                Some(telemetry(10, 3, 0, 500)),
+                10,
+                Some(3),
+                3
+            ),
+            "a window without a successfully presented frame stays blocked"
+        );
+        assert!(!ready(watermark(1, 1, 500), None, 10, Some(3), 3));
+        assert!(!ready(None, Some(telemetry(10, 3, 3, 500)), 10, Some(3), 3));
+        assert!(
+            !ready(
+                watermark(1, 2, 500),
+                Some(telemetry(10, 3, 3, 500)),
+                10,
+                Some(3),
+                3
+            ),
+            "the watermark must belong to the current track generation"
+        );
+        assert!(
+            !ready(
+                watermark(1, 1, 500),
+                Some(telemetry(10, 3, 3, 500)),
+                10,
+                Some(3),
+                4
+            ),
+            "an input event from an older window generation is rejected"
+        );
+        assert!(
+            !ready(
+                watermark(1, 1, 500),
+                Some(telemetry(10, 4, 3, 500)),
+                10,
+                Some(3),
+                3
+            ),
+            "telemetry from another window generation must not unlock input"
+        );
+        assert!(!ready(
+            watermark(1, 1, 500),
+            Some(telemetry(10, 3, 3, 500)),
+            10,
+            None,
+            3
+        ));
+        assert!(
+            !ready(
+                watermark(3, 1, 500),
+                Some(telemetry(30, 3, 3, 500)),
                 30,
                 Some(3),
                 3
@@ -7397,115 +7792,387 @@ mod tests {
             !satellite_input_ready_from(
                 &subscribed,
                 &[20],
-                current_pts,
-                Some(telemetry(10, 3, 500)),
+                watermark(1, 1, 500),
+                Some(telemetry(10, 3, 3, 500)),
                 10,
                 Some(3),
                 3
             ),
             "the current target and decoder generation must have arrived"
         );
-        assert!(!satellite_input_ready_from(
-            &subscribed,
-            &arrived,
-            current_pts,
-            None,
+        assert!(!ready(
+            watermark(1, 1, 500),
+            Some(telemetry(20, 3, 3, 500)),
             10,
             Some(3),
             3
         ));
-        assert!(
-            !satellite_input_ready_from(
-                &subscribed,
-                &arrived,
-                current_pts,
-                Some(telemetry(10, 0, 500)),
-                10,
-                Some(3),
-                3
-            ),
-            "a window without a successfully presented frame stays blocked"
-        );
-        assert!(
-            !satellite_input_ready_from(
-                &subscribed,
-                &arrived,
-                current_pts,
-                Some(telemetry(10, 3, 450)),
-                10,
-                Some(3),
-                3
-            ),
-            "a presented PTS from an older frame must not unlock input"
-        );
-        assert!(!satellite_input_ready_from(
-            &subscribed,
-            &arrived,
-            current_pts,
-            Some(telemetry(10, 3, 0)),
-            10,
-            Some(3),
-            3
-        ));
-        assert!(!satellite_input_ready_from(
-            &subscribed,
-            &arrived,
-            |_| Some(0),
-            Some(telemetry(10, 1, 0)),
-            10,
-            Some(3),
-            3
-        ));
-        assert!(!satellite_input_ready_from(
-            &subscribed,
-            &arrived,
-            current_pts,
-            Some(telemetry(20, 3, 500)),
-            10,
-            Some(3),
-            3
-        ));
-        assert!(!satellite_input_ready_from(
-            &subscribed,
-            &arrived,
-            current_pts,
-            Some(telemetry(10, 3, 500)),
+        assert!(!ready(
+            watermark(1, 1, 500),
+            Some(telemetry(10, 3, 3, 500)),
             u64::from(u32::MAX) + 1,
             Some(3),
             3
         ));
-        assert!(
-            !satellite_input_ready_from(
-                &subscribed,
-                &arrived,
-                current_pts,
-                Some(telemetry(10, 3, 500)),
-                10,
-                Some(3),
-                4
-            ),
-            "an input event from an older window generation is rejected"
+    }
+
+    #[test]
+    fn manual_window_close_clears_bound_display_sink_and_skips_resync_until_reopen_or_resubscribe() {
+        use crate::viewer::EncodedChunk;
+        use crate::viewer::track_metrics::test_sink;
+        use bytes::Bytes;
+        use prismadesk_proto::{ChromaFormat, VideoCodec};
+
+        let sink = test_sink();
+        for track_id in [7u16, 8] {
+            sink.push_chunk(
+                EncodedChunk {
+                    track_id,
+                    frame_id: 1,
+                    bitstream: Bytes::from_static(&[0]),
+                    aux_chroma_bitstream: None,
+                    width: 640,
+                    height: 480,
+                    is_keyframe: true,
+                    is_intra_refresh: false,
+                    codec: VideoCodec::Hevc,
+                    chroma: ChromaFormat::Yuv420,
+                },
+                100,
+            );
+        }
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let attach = |track_id: u16| {
+            let slot = sink.slot_for(track_id).expect("track slot");
+            let calls = Arc::clone(&calls);
+            slot.set_rgba_sink(Some(Arc::new(
+                move |_view: crate::decode::RgbaFrameView<'_>| {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                },
+            )));
+            slot
+        };
+        let slot_10 = attach(7);
+        let slot_20 = attach(8);
+        let publish = |slot: &crate::decode::FrameSlot| {
+            slot.publish_color32_with_meta(
+                7,
+                1,
+                500,
+                1,
+                1,
+                vec![egui::Color32::from_rgba_premultiplied(1, 2, 3, 4)],
+            );
+        };
+        publish(&slot_10);
+        publish(&slot_20);
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+
+        // The user closes display 10's satellite window while track 7 is its current binding.
+        clear_satellite_display_sinks_for(&sink, &[(7u16, 10u32), (8, 20)], 10);
+        let before = calls.load(Ordering::Relaxed);
+        publish(&slot_10);
+        publish(&slot_20);
+        assert_eq!(
+            calls.load(Ordering::Relaxed) - before,
+            1,
+            "only display 10's bound track sink is cleared; display 20 keeps its sink"
         );
-        assert!(
-            !satellite_input_ready_from(
-                &subscribed,
-                &arrived,
-                current_pts,
-                Some(telemetry(10, 3, 500)),
-                10,
-                Some(4),
-                4
-            ),
-            "telemetry from another window generation must not unlock input"
+
+        // Manual-close suppression persists for an unchanged subscription, clears when the
+        // display is unsubscribed, and clears when its bound track changes (resubscription).
+        let mut closed = BTreeSet::from([10u32, 20]);
+        let previous = [(7u16, 10u32), (8, 20)];
+        prune_manually_closed_displays(&mut closed, &previous, &previous);
+        assert_eq!(closed, BTreeSet::from([10, 20]));
+        prune_manually_closed_displays(&mut closed, &previous, &[(7u16, 10u32)]);
+        assert_eq!(
+            closed,
+            BTreeSet::from([10]),
+            "an unsubscribed display's suppression clears so resubscribing reopens it"
         );
-        assert!(!satellite_input_ready_from(
-            &subscribed,
-            &arrived,
-            current_pts,
-            Some(telemetry(10, 3, 500)),
-            10,
+        prune_manually_closed_displays(&mut closed, &[(7u16, 10u32)], &[(9u16, 10u32)]);
+        assert!(
+            closed.is_empty(),
+            "a new track binding for the display counts as resubscription"
+        );
+
+        let display = |display_id: u32| DisplayDescriptor {
+            display_id,
+            name: format!("DISPLAY{display_id}"),
+            gpu_adapter_name: "test".into(),
+            is_primary: false,
+            is_virtual_idd: false,
+            is_seamless_sandbox: false,
+            desktop_x: 0,
+            desktop_y: 0,
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60,
+            dpi_scale_percent: 100,
+            hdr_enabled: false,
+        };
+        let displays = vec![display(10), display(20), display(30)];
+        let track_displays = [(7u16, 10u32), (8, 20)];
+        let closed = BTreeSet::from([10u32]);
+        assert_eq!(
+            satellite_sync_displays(&displays, &track_displays, &closed)
+                .iter()
+                .map(|d| d.display_id)
+                .collect::<Vec<_>>(),
+            vec![20],
+            "resync skips manually closed display 10 while keeping display 20"
+        );
+        assert_eq!(
+            satellite_sync_displays(&displays, &track_displays, &BTreeSet::new())
+                .iter()
+                .map(|d| d.display_id)
+                .collect::<Vec<_>>(),
+            vec![10, 20],
+            "reopening restores every subscribed display"
+        );
+    }
+
+    #[test]
+    fn decoder_reset_keeps_config_subscription_and_recovery_triggers_rebind_with_keyframe() {
+        let config = [(7u16, 10u32)];
+        // Decoder reset: the config subscription is unchanged while the live binding drops to
+        // generation 0, so resync clears the sink and requests a keyframe without dropping the
+        // window or clearing satellites_open.
+        let reset_bindings = live_track_bindings_from(&config, |_| None);
+        assert_eq!(reset_bindings, vec![(7, 10, 0)]);
+        assert!(
+            satellite_subscription_changed(&config, &[(7, 10, 1)], &config, &reset_bindings),
+            "a decoder reset must resync to request a keyframe while retaining the window"
+        );
+        assert!(!satellite_subscription_changed(
+            &config,
+            &[(7, 10, 0)],
+            &config,
+            &reset_bindings,
+        ));
+        // Decoder recovery produces a new live generation, which triggers another resync/rebind.
+        let recovered_bindings = live_track_bindings_from(&config, |_| Some(2));
+        assert_eq!(recovered_bindings, vec![(7, 10, 2)]);
+        assert!(
+            satellite_subscription_changed(&config, &reset_bindings, &config, &recovered_bindings),
+            "decoder recovery must automatically rebind the window and request a keyframe"
+        );
+        assert_eq!(
+            track_binding_for_display(&reset_bindings, 10),
+            (7, 0),
+            "the retained display stays bound to track 7 even while its decoder is absent"
+        );
+        assert_eq!(track_binding_for_display(&recovered_bindings, 10), (7, 2));
+
+        let display = |display_id: u32| DisplayDescriptor {
+            display_id,
+            name: format!("DISPLAY{display_id}"),
+            gpu_adapter_name: "test".into(),
+            is_primary: false,
+            is_virtual_idd: false,
+            is_seamless_sandbox: false,
+            desktop_x: 0,
+            desktop_y: 0,
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60,
+            dpi_scale_percent: 100,
+            hdr_enabled: false,
+        };
+        let displays = vec![display(10)];
+        let synced = satellite_sync_displays(&displays, &config, &BTreeSet::new());
+        assert_eq!(synced.len(), 1);
+        assert_eq!(synced[0].display_id, 10);
+
+        struct FakeBackend {
+            replaced: Vec<u32>,
+            synced_tracks: Vec<(u16, u32, u64)>,
+        }
+        impl SatelliteSyncBackend for FakeBackend {
+            fn displays_to_replace_or_remove(
+                &self,
+                _displays: &[DisplayDescriptor],
+                _mapping_report: Option<&DisplayMappingReport>,
+                _track_displays: &[(u16, u32, u64)],
+            ) -> Vec<u32> {
+                self.replaced.clone()
+            }
+            fn sync_topology(
+                &mut self,
+                _displays: &[DisplayDescriptor],
+                _mapping_report: Option<&DisplayMappingReport>,
+                track_displays: &[(u16, u32, u64)],
+            ) -> Result<(), String> {
+                self.synced_tracks = track_displays.to_vec();
+                Ok(())
+            }
+            fn make_frame_sink(&self, display_id: u32) -> Option<crate::decode::RgbaFrameSink> {
+                (display_id == 10).then(|| {
+                    Arc::new(|_view: crate::decode::RgbaFrameView<'_>| {})
+                        as crate::decode::RgbaFrameSink
+                })
+            }
+        }
+        let mut backend = FakeBackend {
+            replaced: vec![10],
+            synced_tracks: Vec::new(),
+        };
+        let mut sinks = Vec::new();
+        let mut keyframes = Vec::new();
+        let result = sync_satellite_windows_with(
+            &mut backend,
+            &displays,
             None,
-            3
+            &reset_bindings,
+            |track_id, sink| sinks.push((track_id, sink.is_some())),
+            |track_id| keyframes.push(track_id),
+        );
+        assert_eq!(result, Ok(()));
+        assert_eq!(backend.synced_tracks, vec![(7, 10, 0)]);
+        assert_eq!(
+            keyframes,
+            vec![7],
+            "a decoder reset rebinds the retained display and requests a fresh keyframe"
+        );
+        assert_eq!(
+            sinks,
+            vec![(7, false), (7, true)],
+            "the replaced display's sink is cleared before the retained window is rebound"
+        );
+    }
+
+    #[test]
+    fn local_monitor_move_resize_or_work_area_change_keeps_wall_subscription_without_first_frame_wait() {
+        use prismadesk_proto::DisplayTopology;
+
+        let display = |display_id: u32, desktop_x: i32| DisplayDescriptor {
+            display_id,
+            name: format!("DISPLAY{display_id}"),
+            gpu_adapter_name: "test".into(),
+            is_primary: display_id == 10,
+            is_virtual_idd: false,
+            is_seamless_sandbox: false,
+            desktop_x,
+            desktop_y: 0,
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60,
+            dpi_scale_percent: 100,
+            hdr_enabled: false,
+        };
+        let topology = DisplayTopology {
+            displays: vec![display(10, 0), display(20, 1920)],
+            privacy_blank_screen: false,
+        };
+        // A local monitor move, resize or work-area change only sets local_changed and expires
+        // the mapping report; the fallback preferred set would otherwise expand to all displays.
+        let local_only = DisplayStateDelta {
+            remote_changed: false,
+            local_changed: true,
+            mapping_receipt_changed: false,
+        };
+        assert!(preserve_last_wall_subscription(
+            MonitorLayoutMode::AllScreensWall,
+            local_only,
+            false,
+        ));
+        let previous_usable = vec![10u32];
+        let fallback_preferred = vec![10u32, 20];
+        let effective = if preserve_last_wall_subscription(
+            MonitorLayoutMode::AllScreensWall,
+            local_only,
+            false,
+        ) {
+            previous_usable.clone()
+        } else {
+            fallback_preferred.clone()
+        };
+        let ordered_usable = display_switch::ordered_preferred_ids(&topology, &effective);
+        assert_eq!(
+            ordered_usable,
+            vec![10],
+            "local monitor geometry changes retain the last valid remote display set"
+        );
+        let mut cached = previous_usable.clone();
+        let display_ids_changed = update_topology_display_ids(&mut cached, &ordered_usable);
+        assert!(
+            !display_ids_changed,
+            "a local monitor change must not look like a usable display set hotplug"
+        );
+        let subscription = display_switch::DisplaySubscription::from_active_ids([10]);
+        assert_eq!(
+            display_switch::switch_subscription(
+                DisplaySelection::Wall,
+                false,
+                &ordered_usable,
+                &subscription,
+            ),
+            None,
+            "local monitor geometry changes must not resubscribe the remote host"
+        );
+        assert!(
+            !wall_resubscribe_required(
+                MonitorLayoutMode::AllScreensWall,
+                local_only,
+                display_ids_changed,
+                &ordered_usable,
+            ),
+            "local monitor geometry changes must not enter the switch/first-frame wait path"
+        );
+
+        // Counterfactual fallback: using every remote display would resubscribe and start a
+        // first-frame wait because only display 10 has arrived.
+        let fallback_ordered = display_switch::ordered_preferred_ids(&topology, &fallback_preferred);
+        assert_eq!(fallback_ordered, vec![10, 20]);
+        assert_eq!(
+            display_switch::switch_subscription(
+                DisplaySelection::Wall,
+                false,
+                &fallback_ordered,
+                &subscription,
+            ),
+            Some(vec![10, 20])
+        );
+        let mut switching = display_switch::DisplaySwitchState::new(DisplaySelection::Wall);
+        assert_eq!(
+            switching.start(
+                DisplaySelection::Wall,
+                fallback_ordered.clone(),
+                &[10],
+                true,
+                Instant::now(),
+            ),
+            display_switch::SwitchStart::Waiting,
+            "falling back to all remote displays would pause input in a first-frame wait"
+        );
+        assert!(switching.is_switching());
+
+        // A remote topology change or a fresh mapping receipt (explicit remap / host reply) may
+        // still change the wall subscription.
+        let remote_changed = DisplayStateDelta {
+            remote_changed: true,
+            ..Default::default()
+        };
+        assert!(!preserve_last_wall_subscription(
+            MonitorLayoutMode::AllScreensWall,
+            remote_changed,
+            false,
+        ));
+        let remapped = DisplayStateDelta {
+            mapping_receipt_changed: true,
+            ..Default::default()
+        };
+        assert!(!preserve_last_wall_subscription(
+            MonitorLayoutMode::AllScreensWall,
+            remapped,
+            true,
+        ));
+        assert!(wall_resubscribe_required(
+            MonitorLayoutMode::AllScreensWall,
+            remapped,
+            true,
+            &fallback_ordered,
         ));
     }
 
