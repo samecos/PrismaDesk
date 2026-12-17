@@ -1446,6 +1446,517 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fed_receive_delivers_reliable_controls_in_order_once_and_clears_ack_queue() {
+        let (sender, receiver) = direct_pair(0x0F01_0001);
+        let sender_addr =
+            SocketAddr::from(([127, 0, 0, 1], sender.socket().local_addr().unwrap().port()));
+        receiver.set_direct_peer(sender_addr, TransportTier::LanDirect);
+        let keyframe = |id: u16| {
+            ControlMessage::VideoFeedback(VideoFeedback::RequestKeyframe { track_id: id })
+        };
+        let track_of = |received: &FedReceive| match received {
+            FedReceive::Event(InboundMediaEvent::Control(ControlMessage::VideoFeedback(
+                VideoFeedback::RequestKeyframe { track_id },
+            ))) => Some(*track_id),
+            _ => None,
+        };
+
+        // Capture the 68 reliable datagrams (initial 1..=3 plus 4..=68) before the receiver
+        // processes any of them so the Fed channel can be driven explicitly.
+        for id in 1..=68u16 {
+            sender.send_control(&keyframe(id)).await.unwrap();
+        }
+        let mut packets = Vec::new();
+        let mut buf = [0u8; 4096];
+        for _ in 0..68 {
+            let (n, src) = tokio::time::timeout(
+                Duration::from_secs(1),
+                receiver.socket().recv_from(&mut buf),
+            )
+            .await
+            .expect("capture reliable datagram")
+            .unwrap();
+            assert_eq!(normalize_socket_addr(src), sender_addr);
+            packets.push(buf[..n].to_vec());
+        }
+        assert_eq!(sender.pending_reliable_control_count(), 68);
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let send_raw = |tx: &tokio::sync::mpsc::UnboundedSender<(bytes::Bytes, SocketAddr)>,
+                        track_id: u16| {
+            tx.send((
+                bytes::Bytes::from(packets[track_id as usize - 1].clone()),
+                sender_addr,
+            ))
+            .unwrap();
+        };
+        let mut delivered = Vec::new();
+
+        // Input 2 -> 1: delivering 1 must also release the buffered 2 without needing another
+        // datagram to arrive on the Fed channel.
+        send_raw(&tx, 2);
+        assert!(matches!(
+            receiver.recv_fed_event(&mut rx).await.unwrap(),
+            FedReceive::Idle
+        ));
+        send_raw(&tx, 1);
+        let first = receiver.recv_fed_event(&mut rx).await.unwrap();
+        delivered.push(track_of(&first).expect("first event is reliable control 1"));
+        let second = receiver.recv_fed_event(&mut rx).await.unwrap();
+        delivered.push(track_of(&second).expect("second event is reliable control 2"));
+        assert_eq!(delivered, vec![1, 2]);
+
+        // Append 3, then send duplicates which must be consumed without redelivery.
+        send_raw(&tx, 3);
+        let third = receiver.recv_fed_event(&mut rx).await.unwrap();
+        delivered.push(track_of(&third).expect("third event is reliable control 3"));
+        assert_eq!(delivered, vec![1, 2, 3]);
+        // Wait for one RTO and let the sender retransmit; the first three retransmissions are
+        // fresh ciphertexts (new packet_seq) for already-delivered reliable seq 1..=3. They must
+        // pass the replay window and be deduplicated by the reliable receiver.
+        tokio::time::sleep(Duration::from_millis(90)).await;
+        sender.poll_maintenance().await.unwrap();
+        for duplicate in 1..=8u16 {
+            let (n, src) = tokio::time::timeout(
+                Duration::from_secs(1),
+                receiver.socket().recv_from(&mut buf),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("missing retransmission for reliable seq {duplicate}"))
+            .unwrap();
+            assert_eq!(normalize_socket_addr(src), sender_addr);
+            if duplicate <= 3 {
+                tx.send((bytes::Bytes::copy_from_slice(&buf[..n]), sender_addr))
+                    .unwrap();
+                assert!(
+                    matches!(
+                        receiver.recv_fed_event(&mut rx).await.unwrap(),
+                        FedReceive::Idle
+                    ),
+                    "duplicate reliable control {duplicate} must not be delivered again"
+                );
+            }
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), receiver.recv_fed_event(&mut rx))
+                .await
+                .is_err(),
+            "no event may be pending after duplicates"
+        );
+
+        // 64 out-of-order messages (5..=68) wait behind missing 4, filling the receive window.
+        for track_id in (5..=68u16).rev() {
+            send_raw(&tx, track_id);
+            let received = receiver.recv_fed_event(&mut rx).await.unwrap();
+            assert!(
+                matches!(received, FedReceive::Idle),
+                "out-of-order reliable control {track_id} must be buffered, not delivered"
+            );
+        }
+        // Receiving 4 releases 4..=68 in order; every successor must come out of the ready queue
+        // without another Fed datagram.
+        send_raw(&tx, 4);
+        let fourth = receiver.recv_fed_event(&mut rx).await.unwrap();
+        delivered.push(track_of(&fourth).expect("released reliable control 4"));
+        for expected in 5..=68u16 {
+            let received = receiver.recv_fed_event(&mut rx).await.unwrap();
+            let track_id = track_of(&received).unwrap_or_else(|| {
+                panic!("expected reliable control {expected}, got {received:?}")
+            });
+            assert_eq!(track_id, expected);
+            delivered.push(track_id);
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), receiver.recv_fed_event(&mut rx))
+                .await
+                .is_err(),
+            "all reliable controls must be delivered exactly once"
+        );
+        assert_eq!(delivered, (1..=68u16).collect::<Vec<_>>());
+
+        // Feed every ControlAck back to the sender; the final cumulative ACK drains the queue.
+        let mut acks = Vec::new();
+        loop {
+            match tokio::time::timeout(
+                Duration::from_millis(50),
+                sender.socket().recv_from(&mut buf),
+            )
+            .await
+            {
+                Ok(Ok((n, src))) => acks.push((buf[..n].to_vec(), src)),
+                _ => break,
+            }
+        }
+        assert!(
+            !acks.is_empty(),
+            "receiver must have acknowledged reliable frames"
+        );
+        acks.reverse();
+        for (ack, src) in acks {
+            sender.handle_raw_datagram(&ack, src).await.unwrap();
+        }
+        assert_eq!(sender.pending_reliable_control_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn reliable_control_retransmits_under_continuous_inbound_traffic() {
+        let (client_tx, host_tx) = direct_pair(0x0F01_0002);
+        let client_addr = SocketAddr::from((
+            [127, 0, 0, 1],
+            client_tx.socket().local_addr().unwrap().port(),
+        ));
+        host_tx.set_direct_peer(client_addr, TransportTier::LanDirect);
+
+        let keyframe =
+            ControlMessage::VideoFeedback(VideoFeedback::RequestKeyframe { track_id: 9 });
+        client_tx.send_control(&keyframe).await.unwrap();
+        let mut dropped = [0u8; 4096];
+        let (n, src) = tokio::time::timeout(
+            Duration::from_secs(1),
+            host_tx.socket().recv_from(&mut dropped),
+        )
+        .await
+        .expect("initial reliable datagram")
+        .unwrap();
+        assert_eq!(normalize_socket_addr(src), client_addr);
+        assert!(n > 0);
+        assert_eq!(client_tx.pending_reliable_control_count(), 1);
+
+        let host_ping = Arc::clone(&host_tx);
+        let ping_task = tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_millis(10));
+            ticker.tick().await;
+            for n in 0..30u64 {
+                ticker.tick().await;
+                let _ = host_ping
+                    .send_control(&ControlMessage::Ping { client_send_us: n })
+                    .await;
+            }
+        });
+
+        let client_pump = Arc::clone(&client_tx);
+        let pings_seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let pings_seen_pump = Arc::clone(&pings_seen);
+        let client_task = tokio::spawn(async move {
+            loop {
+                match client_pump.recv_event().await {
+                    Ok(InboundMediaEvent::Control(ControlMessage::Ping { .. })) => {
+                        pings_seen_pump.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let host_pump = Arc::clone(&host_tx);
+        let (keyframe_tx, mut keyframe_rx) = tokio::sync::mpsc::unbounded_channel();
+        let host_task = tokio::spawn(async move {
+            loop {
+                match host_pump.recv_event().await {
+                    Ok(InboundMediaEvent::Control(ControlMessage::VideoFeedback(
+                        VideoFeedback::RequestKeyframe { track_id },
+                    ))) => {
+                        let _ = keyframe_tx.send((track_id, Instant::now()));
+                    }
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let started = Instant::now();
+        let (track_id, delivered_at) = tokio::time::timeout(
+            Duration::from_millis(160),
+            keyframe_rx.recv(),
+        )
+        .await
+        .expect("retransmission must arrive within two initial RTOs while inbound traffic is busy")
+        .expect("keyframe channel closed");
+        assert_eq!(track_id, 9);
+        assert!(delivered_at.duration_since(started) <= Duration::from_millis(160));
+        assert!(
+            pings_seen.load(Ordering::Relaxed) >= 2,
+            "inbound Ping stream must be flowing while retransmission happens"
+        );
+
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(
+            keyframe_rx.try_recv().is_err(),
+            "application must receive the reliable keyframe only once"
+        );
+        assert_eq!(client_tx.pending_reliable_control_count(), 0);
+        ping_task.abort();
+        host_task.abort();
+        client_task.abort();
+    }
+
+    #[tokio::test]
+    async fn fed_session_maintains_retransmits_lease_and_failback_under_continuous_traffic() {
+        let client_key = DeviceIdentity::generate();
+        let host_key = DeviceIdentity::generate();
+        let session_id = 0x0F01_0003;
+        let client_sock = Arc::new(HybridSessionTransport::bind_any_ipv4(0).unwrap());
+        let host_sock = Arc::new(HybridSessionTransport::bind_any_ipv4(0).unwrap());
+        let client_addr =
+            SocketAddr::from(([127, 0, 0, 1], client_sock.local_addr().unwrap().port()));
+        let host_addr = SocketAddr::from(([127, 0, 0, 1], host_sock.local_addr().unwrap().port()));
+        let c_cipher = Arc::new(
+            SessionCipher::from_ecdh(&client_key, &host_key.public_bytes(), session_id, true)
+                .unwrap(),
+        );
+        let h_cipher = Arc::new(
+            SessionCipher::from_ecdh(&host_key, &client_key.public_bytes(), session_id, false)
+                .unwrap(),
+        );
+        let client = Arc::new(HybridSessionTransport::new(
+            client_sock,
+            session_id,
+            "client",
+            c_cipher,
+            1,
+        ));
+        let host = Arc::new(HybridSessionTransport::new(
+            host_sock, session_id, "host", h_cipher, 1,
+        ));
+        client.set_direct_peer(host_addr, TransportTier::LanDirect);
+        host.set_direct_peer(client_addr, TransportTier::LanDirect);
+
+        let relay_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let relay_addr = relay_sock.local_addr().unwrap();
+        let ticket = RelayAllocation {
+            session_id,
+            relay_udp_addr: relay_addr,
+            relay_tls_addr: None,
+            auth_token: [0x5A; 16],
+            expires_in_secs: 5,
+        };
+        host.set_relay_ticket(ticket.clone());
+
+        // The direct-LAN listener owns the shared socket read side and forwards raw datagrams to
+        // the Fed channel; the session transport only uses `recv_fed_event`.
+        let (fed_tx, mut fed_rx) =
+            tokio::sync::mpsc::unbounded_channel::<(bytes::Bytes, SocketAddr)>();
+        let pump_socket = Arc::clone(host.socket());
+        let pump_tx = fed_tx.clone();
+        let pump_task = tokio::spawn(async move {
+            let mut buf = [0u8; 16 * 1024];
+            loop {
+                match pump_socket.recv_from(&mut buf).await {
+                    Ok((n, src)) => {
+                        if pump_tx
+                            .send((bytes::Bytes::copy_from_slice(&buf[..n]), src))
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let host_pings = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let host_pings_loop = Arc::clone(&host_pings);
+        let (promoted_tx, mut promoted_rx) = tokio::sync::mpsc::unbounded_channel();
+        let host_pump = Arc::clone(&host);
+        let host_task = tokio::spawn(async move {
+            loop {
+                match host_pump.recv_fed_event(&mut fed_rx).await {
+                    Ok(FedReceive::Event(InboundMediaEvent::Control(ControlMessage::Ping {
+                        ..
+                    }))) => {
+                        host_pings_loop.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Ok(FedReceive::Event(InboundMediaEvent::PathPromoted(path))) => {
+                        let _ = promoted_tx.send(path);
+                    }
+                    Ok(FedReceive::Event(_)) | Ok(FedReceive::Idle) => {}
+                    Ok(FedReceive::Closed) | Err(_) => break,
+                }
+            }
+        });
+
+        let stop_pings = Arc::new(AtomicBool::new(false));
+        let ping_client = Arc::clone(&client);
+        let stop_pings_loop = Arc::clone(&stop_pings);
+        let ping_task = tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_millis(10));
+            ticker.tick().await;
+            let mut n = 0u64;
+            while !stop_pings_loop.load(Ordering::Relaxed) {
+                ticker.tick().await;
+                if ping_client
+                    .send_control(&ControlMessage::Ping { client_send_us: n })
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                n += 1;
+            }
+        });
+        let ping_deadline = Instant::now() + Duration::from_secs(1);
+        while host_pings.load(Ordering::Relaxed) < 2 {
+            assert!(
+                Instant::now() < ping_deadline,
+                "inbound Ping stream did not start"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // Drop the first reliable keyframe while the 10 ms Ping stream is running; the next
+        // reliable command does not exist, so only maintenance can retransmit it.
+        let keyframe =
+            ControlMessage::VideoFeedback(VideoFeedback::RequestKeyframe { track_id: 77 });
+        let started = Instant::now();
+        host.send_control(&keyframe).await.unwrap();
+        let mut drop_buf = [0u8; 4096];
+        let (n, src) = tokio::time::timeout(
+            Duration::from_secs(1),
+            client.socket().recv_from(&mut drop_buf),
+        )
+        .await
+        .expect("initial reliable keyframe datagram")
+        .unwrap();
+        assert_eq!(normalize_socket_addr(src), host_addr);
+        assert!(n > 0);
+        assert_eq!(host.pending_reliable_control_count(), 1);
+
+        let (keyframe_tx, mut keyframe_rx) = tokio::sync::mpsc::unbounded_channel();
+        let client_pump = Arc::clone(&client);
+        let client_task = tokio::spawn(async move {
+            loop {
+                match client_pump.recv_event().await {
+                    Ok(InboundMediaEvent::Control(ControlMessage::VideoFeedback(
+                        VideoFeedback::RequestKeyframe { track_id },
+                    ))) => {
+                        let _ = keyframe_tx.send((track_id, Instant::now()));
+                    }
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+            }
+        });
+        let (track_id, delivered_at) =
+            tokio::time::timeout(Duration::from_millis(160), keyframe_rx.recv())
+                .await
+                .expect(
+                    "Fed receive must retransmit within two initial RTOs under continuous traffic",
+                )
+                .expect("keyframe channel closed");
+        assert_eq!(track_id, 77);
+        assert!(delivered_at.duration_since(started) <= Duration::from_millis(160));
+        assert!(host_pings.load(Ordering::Relaxed) >= 2);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            keyframe_rx.try_recv().is_err(),
+            "Fed application must receive the retransmitted keyframe only once"
+        );
+        let ack_deadline = Instant::now() + Duration::from_secs(1);
+        while host.pending_reliable_control_count() != 0 && Instant::now() < ack_deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(host.pending_reliable_control_count(), 0);
+
+        // Simulate two near-expiry intervals (3 s each, covering more than the 5 s ticket TTL).
+        // Each time the busy Fed loop must send a keepalive and refresh the relay ticket.
+        for cycle in 0..2 {
+            let pings_before = host_pings.load(Ordering::Relaxed);
+            host.backdate_relay_ticket_for_test(Duration::from_secs(3));
+            host.backdate_relay_keepalive_for_test(Duration::from_secs(2));
+            let mut relay_buf = [0u8; 512];
+            let (n, src) = tokio::time::timeout(
+                Duration::from_millis(500),
+                relay_sock.recv_from(&mut relay_buf),
+            )
+            .await
+            .unwrap_or_else(|_| {
+                panic!("cycle {cycle}: keepalive not sent while inbound traffic is busy")
+            })
+            .unwrap();
+            assert_eq!(normalize_socket_addr(src), host_addr);
+            assert_eq!(
+                WireHeader::decode(&relay_buf[..n]).unwrap().channel,
+                ChannelKind::RelayEnvelope
+            );
+            match decode_bincode::<RelayControlPacket>(&relay_buf[WireHeader::LEN..n]).unwrap() {
+                RelayControlPacket::BindSession {
+                    session_id: sid,
+                    auth_token,
+                    ..
+                } => {
+                    assert_eq!(sid, session_id);
+                    assert_eq!(auth_token, ticket.auth_token);
+                }
+                other => panic!("expected BindSession keepalive, got {other:?}"),
+            }
+            assert!(
+                host.relay_ticket_refreshed_elapsed_for_test().unwrap() < Duration::from_secs(1),
+                "cycle {cycle}: keepalive must refresh the relay ticket"
+            );
+            assert!(host.relay_ticket_is_valid_for_test());
+            let stream_deadline = Instant::now() + Duration::from_millis(100);
+            while host_pings.load(Ordering::Relaxed) <= pings_before
+                && Instant::now() < stream_deadline
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert!(
+                host_pings.load(Ordering::Relaxed) > pings_before,
+                "cycle {cycle}: inbound stream must remain active during renewal"
+            );
+        }
+
+        // Direct link becomes silent: maintenance must fail back to the still-valid relay ticket.
+        stop_pings.store(true, Ordering::Relaxed);
+        ping_task.abort();
+        let _ = ping_task.await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let pings_before_quiet = host_pings.load(Ordering::Relaxed);
+        host.set_direct_failback_timeout(Duration::from_millis(50));
+        host.backdate_inbound_activity_for_test(Duration::from_secs(10));
+        let path = tokio::time::timeout(Duration::from_millis(500), promoted_rx.recv())
+            .await
+            .expect("direct-path silence must fail back to relay while Fed loop is running")
+            .expect("path channel closed");
+        assert_eq!(path.tier, TransportTier::RelayUdp);
+        assert!(path.is_relayed);
+        assert_eq!(path.remote_addr, normalize_socket_addr(relay_addr));
+        assert_eq!(host.active_path().unwrap().tier, TransportTier::RelayUdp);
+        assert_eq!(host_pings.load(Ordering::Relaxed), pings_before_quiet);
+        let mut failback_buf = [0u8; 512];
+        let (n, _) = tokio::time::timeout(
+            Duration::from_millis(500),
+            relay_sock.recv_from(&mut failback_buf),
+        )
+        .await
+        .expect("failback must send a BindSession to the UDP relay")
+        .unwrap();
+        assert_eq!(
+            WireHeader::decode(&failback_buf[..n]).unwrap().channel,
+            ChannelKind::RelayEnvelope
+        );
+
+        // Disconnecting the Fed session leaves no background maintenance task holding the
+        // transport alive.
+        pump_task.abort();
+        let _ = pump_task.await;
+        drop(fed_tx);
+        let host_result = tokio::time::timeout(Duration::from_millis(500), host_task)
+            .await
+            .expect("Fed session loop must exit when its channel closes");
+        assert!(host_result.is_ok(), "Fed session loop should exit cleanly");
+        assert_eq!(
+            Arc::strong_count(&host),
+            1,
+            "disconnect must not leave a maintenance task holding the transport"
+        );
+        client_task.abort();
+        let _ = client_task.await;
+    }
+
+    #[tokio::test]
     async fn relay_ticket_refreshes_on_bind_ack_and_keepalive_but_expired_ticket_is_not_revived() {
         let client_key = DeviceIdentity::generate();
         let host_key = DeviceIdentity::generate();

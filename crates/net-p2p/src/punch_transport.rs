@@ -47,10 +47,12 @@
 //!   events and liveness `Ping` / `Pong` messages bypass the reliable stream and are sent as
 //!   urgent, unreliable datagrams so a large pending or slowly fragmented state message cannot
 //!   block heartbeats.
-//! * **Maintenance ticks.** [`HybridSessionTransport::recv_event`] runs a maintenance tick every
-//!   80 ms while waiting for datagrams, so retransmits, relay keepalives and failback continue as
-//!   long as the receive loop is pumped; callers without a receive loop can call
-//!   [`HybridSessionTransport::poll_maintenance`] directly.
+//! * **Maintenance clock.** [`HybridSessionTransport::recv_event`] and
+//!   [`HybridSessionTransport::recv_fed_event`] share one absolute-deadline maintenance clock per
+//!   session (reliable RTOs, ticket-TTL-derived relay keepalives, direct failback and TCP
+//!   liveness). Due maintenance runs before reading more input, so continuous traffic cannot
+//!   starve it; callers without a receive loop can call [`HybridSessionTransport::poll_maintenance`]
+//!   directly.
 //!
 //! Platform notes: UDP binding supports dual-stack IPv6 sockets (`IPV6_V6ONLY = false`) with
 //! IPv4-mapped addresses normalized to `SocketAddr::V4` on receive and mapped back on send, and
@@ -67,7 +69,7 @@ use parking_lot::{Mutex, RwLock};
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
 
 use prismadesk_proto::{
@@ -122,6 +124,18 @@ pub enum InboundMediaEvent {
     PathPromoted(ActivePathState),
 }
 
+/// Outcome of one [`HybridSessionTransport::recv_fed_event`] wait on a Fed datagram channel.
+#[derive(Debug)]
+pub enum FedReceive {
+    /// A decoded application event, including ordered reliable control messages already queued
+    /// behind an earlier datagram.
+    Event(InboundMediaEvent),
+    /// A datagram was consumed without producing an application event.
+    Idle,
+    /// The direct-LAN listener closed the session's datagram channel.
+    Closed,
+}
+
 /// Maximum plaintext bytes per Control / Cursor / Audio fragment. Keeps the encrypted datagram
 /// (28B wire header + 8B fragment header + payload + 16B AEAD tag) under the 1360-byte safe MTU,
 /// so a fragmented message never relies on IP fragmentation and fits inside u16 TCP-443 frames.
@@ -173,8 +187,14 @@ const FRAGMENT_PACING_INTERVAL: Duration = Duration::from_micros(250);
 
 /// Default dead-path threshold before automatically failing back from Direct P2P to Relay hot-standby.
 pub const DEFAULT_DIRECT_FAILBACK_TIMEOUT: Duration = Duration::from_millis(2500);
-// Minimum spacing between periodic UDP `BindSession` keepalives sent by `poll_maintenance`.
+// Maximum spacing between periodic relay `BindSession` keepalives sent by maintenance; shorter
+// tickets use a fraction of their TTL so they are renewed before expiring.
 const RELAY_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+// Minimum spacing for very short relay tickets.
+const RELAY_KEEPALIVE_MIN_INTERVAL: Duration = Duration::from_secs(1);
+// Liveness poll interval while a TCP relay connection exists so a dead writer task is still
+// noticed while inbound UDP traffic keeps the receive loop busy.
+const TCP_RELAY_LIVENESS_INTERVAL: Duration = Duration::from_millis(80);
 // Socket buffer sizes tried in descending order by `configure_socket_buffers` until one is
 // accepted; hosts with a lower socket-buffer ceiling keep their OS default if all fail.
 const BUFFER_CANDIDATES: [usize; 6] = [
@@ -251,9 +271,10 @@ struct RxReliableState {
 /// [`Self::poll_maintenance`]).
 ///
 /// All send methods take `&self` and may be called concurrently from multiple tasks; shared
-/// state is guarded by `parking_lot` locks and atomics. [`Self::recv_event`] should be driven by
-/// a single receive task, because it owns the socket's `recv_from` side and would otherwise
-/// compete with the passive `recv_from` done inside [`Self::start_punch_and_relay_race`].
+/// state is guarded by `parking_lot` locks and atomics. [`Self::recv_event`] or
+/// [`Self::recv_fed_event`] should be driven by a single receive task per session: `recv_event`
+/// owns the socket's `recv_from` side and would otherwise compete with the passive `recv_from`
+/// done inside [`Self::start_punch_and_relay_race`].
 ///
 /// Dropping the transport aborts the TCP relay reader and writer tasks but does not close the
 /// shared UDP socket, which stays alive while any `Arc` clone is held.
@@ -317,9 +338,13 @@ pub struct HybridSessionTransport {
     tx_reliable_queue: Mutex<BTreeMap<u32, PendingReliableControl>>,
     /// Receive sequence window for reliable control.
     rx_reliable: Mutex<RxReliableState>,
-    /// Events decoded outside `recv_event` (punch race, reliable reordering) waiting to be
-    /// returned by the next call.
+    /// Events decoded outside `recv_event` / `recv_fed_event` (punch race, reliable reordering)
+    /// waiting to be returned by the next call.
     ready_events: Mutex<VecDeque<InboundMediaEvent>>,
+    /// Wakes a receive driver when maintenance state changes (new reliable message, ticket or
+    /// path update) so its absolute maintenance deadline is recomputed without waiting for the
+    /// next datagram.
+    maintenance_notify: Notify,
 }
 
 /// Aborts the TCP relay reader/writer tasks so they do not outlive the transport.
@@ -465,6 +490,7 @@ impl HybridSessionTransport {
             tx_reliable_queue: Mutex::new(BTreeMap::new()),
             rx_reliable: Mutex::new(RxReliableState::default()),
             ready_events: Mutex::new(VecDeque::new()),
+            maintenance_notify: Notify::new(),
         }
     }
 
@@ -487,9 +513,12 @@ impl HybridSessionTransport {
     }
 
     /// Stores or replaces the relay allocation used by the race, keepalives and failback,
-    /// timestamping it now for local TTL checks. Does not change the active path.
+    /// timestamping it now for local TTL checks and restarting keepalive pacing from this moment.
+    /// Does not change the active path.
     pub fn set_relay_ticket(&self, ticket: RelayAllocation) {
         *self.relay_ticket.write() = Some((ticket, Instant::now()));
+        *self.last_relay_keepalive.lock() = Instant::now();
+        self.maintenance_notify.notify_one();
     }
 
     /// Refreshes the stored relay ticket's activity timestamp after a matching relay `BindAck`
@@ -547,6 +576,7 @@ impl HybridSessionTransport {
                 *at = earlier;
             }
         }
+        self.maintenance_notify.notify_one();
     }
 
     /// Test-only: move the keepalive pacing timestamp `by` into the past.
@@ -555,6 +585,17 @@ impl HybridSessionTransport {
         if let Some(earlier) = Instant::now().checked_sub(by) {
             *self.last_relay_keepalive.lock() = earlier;
         }
+        self.maintenance_notify.notify_one();
+    }
+
+    /// Test-only: move the inbound activity timestamp `by` into the past so direct-path silence
+    /// and failback deadlines can be simulated without waiting for the full failback timeout.
+    #[cfg(test)]
+    pub(crate) fn backdate_inbound_activity_for_test(&self, by: Duration) {
+        if let Some(earlier) = Instant::now().checked_sub(by) {
+            *self.last_inbound_instant.lock() = earlier;
+        }
+        self.maintenance_notify.notify_one();
     }
 
     /// Test-only: next reliable control sequence number that `send_control` will assign.
@@ -612,6 +653,7 @@ impl HybridSessionTransport {
     /// back to the relay; values below 50 ms are clamped to 50 ms.
     pub fn set_direct_failback_timeout(&self, timeout: Duration) {
         *self.direct_failback_timeout.write() = timeout.max(Duration::from_millis(50));
+        self.maintenance_notify.notify_one();
     }
 
     /// Installs a non-relayed path to `addr` at `tier` without a punch handshake, normalizing
@@ -627,6 +669,7 @@ impl HybridSessionTransport {
             rtt_us: 0,
         });
         *self.last_inbound_instant.lock() = Instant::now();
+        self.maintenance_notify.notify_one();
     }
 
     /// Returns the current Unix time in microseconds truncated to `u64`, or `0` if the clock is
@@ -650,6 +693,21 @@ impl HybridSessionTransport {
         } else {
             None
         }
+    }
+
+    /// Returns the keepalive interval for `ticket`: one third of its local TTL (at least 5 s),
+    /// clamped to 1..=15 s, so short tickets are renewed before they expire.
+    fn relay_keepalive_interval(ticket: &RelayAllocation) -> Duration {
+        let ttl = Duration::from_secs((ticket.expires_in_secs as u64).max(5));
+        (ttl / 3)
+            .max(RELAY_KEEPALIVE_MIN_INTERVAL)
+            .min(RELAY_KEEPALIVE_INTERVAL)
+    }
+
+    /// Returns the retransmission timeout for a reliable control message retried `retries` times:
+    /// 80 ms doubling up to `RELIABLE_CONTROL_MAX_RTO` (400 ms).
+    fn reliable_control_rto(retries: u32) -> Duration {
+        (RELIABLE_CONTROL_INITIAL_RTO * (1u32 << retries.min(3))).min(RELIABLE_CONTROL_MAX_RTO)
     }
 
     /// Encodes a relay `BindSession` request as a `WireHeader` followed by the bincode body.
@@ -1385,6 +1443,7 @@ impl HybridSessionTransport {
             self.has_pending_reliable.store(true, Ordering::Release);
             framed
         };
+        self.maintenance_notify.notify_one();
 
         self.send_fragmentable_with_flags(
             ChannelKind::Control,
@@ -1543,8 +1602,7 @@ impl HybridSessionTransport {
         {
             let mut q = self.tx_reliable_queue.lock();
             for (&seq, entry) in q.iter_mut() {
-                let rto = (RELIABLE_CONTROL_INITIAL_RTO * (1u32 << entry.retries.min(3)))
-                    .min(RELIABLE_CONTROL_MAX_RTO);
+                let rto = Self::reliable_control_rto(entry.retries);
                 if now.saturating_duration_since(entry.last_sent) >= rto {
                     entry.last_sent = now;
                     entry.retries = entry.retries.saturating_add(1);
@@ -1572,6 +1630,55 @@ impl HybridSessionTransport {
         Ok(())
     }
 
+    /// Pops the next event decoded outside a receive wait (punch race or reliable reordering).
+    fn take_ready_event(&self) -> Option<InboundMediaEvent> {
+        self.ready_events.lock().pop_front()
+    }
+
+    /// Returns the earliest absolute instant at which [`Self::poll_maintenance`] has actionable
+    /// work, or `None` when idle:
+    ///
+    /// * reliable control retransmission deadlines while an active path exists;
+    /// * relay keepalive dues when a stored ticket is still valid, using the ticket-TTL interval;
+    /// * direct-path failback when a valid relay ticket can take over;
+    /// * a short TCP relay liveness poll while a TCP connection record exists.
+    fn next_maintenance_deadline(&self, now: Instant) -> Option<Instant> {
+        let mut next: Option<Instant> = None;
+        let mut schedule = |deadline: Instant| {
+            next = Some(next.map_or(deadline, |current| current.min(deadline)));
+        };
+
+        let active_path = self.active_path();
+        let valid_ticket = self.has_valid_relay_ticket();
+
+        // Without an active path `poll_reliable_retransmits` leaves the queue untouched, so only
+        // schedule its RTOs once a path is installed (`set_direct_peer` / ticket / promotion
+        // notify the receive driver when that changes).
+        if active_path.is_some() && self.has_pending_reliable.load(Ordering::Acquire) {
+            let queue = self.tx_reliable_queue.lock();
+            for entry in queue.values() {
+                schedule(entry.last_sent + Self::reliable_control_rto(entry.retries));
+            }
+        }
+
+        if let Some(ticket) = valid_ticket.as_ref() {
+            let interval = Self::relay_keepalive_interval(ticket);
+            schedule(*self.last_relay_keepalive.lock() + interval);
+            if let Some(path) = active_path
+                && !path.is_relayed
+            {
+                let timeout = *self.direct_failback_timeout.read();
+                schedule(*self.last_inbound_instant.lock() + timeout);
+            }
+        }
+
+        if self.tcp_tx.read().is_some() {
+            schedule(now + TCP_RELAY_LIVENESS_INTERVAL);
+        }
+
+        next
+    }
+
     /// Runs periodic transport maintenance and reports a path change.
     ///
     /// In order:
@@ -1581,9 +1688,10 @@ impl HybridSessionTransport {
     ///    `relay_udp_addr`, refreshes the still-valid ticket/keepalive timestamps, installs
     ///    `RelayUdp` and returns the new path.
     /// 1. Retransmits unacknowledged `FLAG_RELIABLE_CONTROL` messages when any are queued.
-    /// 2. If a stored relay ticket is still valid, sends a `BindSession` keepalive once at least
-    ///    `RELAY_KEEPALIVE_INTERVAL` (15 s) has passed since the last one, so NAT bindings and the
-    ///    relay allocation stay live. The keepalive goes through the live TCP relay writer
+    /// 2. If a stored relay ticket is still valid, sends a `BindSession` keepalive once the
+    ///    ticket-TTL-derived interval (`ttl / 3`, clamped to 1..=15 s) has passed since the last
+    ///    one, so NAT bindings and the relay allocation stay live. The keepalive goes through
+    ///    the live TCP relay writer
     ///    (`try_send`); if that send fails because the writer is gone (closed/dead) the dead TCP
     ///    connection is cleared and, when it was the active path, fails back to `RelayUdp`; on
     ///    channel backpressure (full) or when no TCP relay is connected the keepalive is sent over
@@ -1631,10 +1739,11 @@ impl HybridSessionTransport {
             return Ok(None);
         };
 
-        // Periodic Relay keepalive
+        // Periodic Relay keepalive, paced from the ticket TTL.
+        let keepalive_interval = Self::relay_keepalive_interval(&ticket);
         let should_keepalive = {
             let mut last_ka = self.last_relay_keepalive.lock();
-            if last_ka.elapsed() >= RELAY_KEEPALIVE_INTERVAL {
+            if last_ka.elapsed() >= keepalive_interval {
                 *last_ka = Instant::now();
                 true
             } else {
@@ -1730,20 +1839,25 @@ impl HybridSessionTransport {
         Ok(None)
     }
 
-    /// Waits for and processes the next inbound event.
+    /// Waits for and processes the next inbound event from the transport's own UDP socket and
+    /// optional TCP relay reader.
     ///
     /// Events already queued (from the punch race or reliable reordering) are returned first.
-    /// Otherwise performs a biased `select!` over inbound TCP relay
-    /// frames (when a live connection installed a receiver), the UDP socket, and an 80 ms timer.
-    /// Each frame or datagram is passed to [`Self::handle_raw_datagram`]. When the reader task
+    /// Otherwise each loop iteration first evaluates the session's single absolute maintenance
+    /// deadline; when it is already due, [`Self::poll_maintenance`] runs before another datagram
+    /// is read, so continuous traffic cannot starve retransmits, keepalives or failback. The
+    /// biased `select!` then waits for inbound TCP relay frames (when a live connection installed
+    /// a receiver), the UDP socket, a state-change notification, or the absolute deadline.
+    ///
+    /// Each frame or datagram is passed to [`Self::handle_raw_datagram`]. When the TCP reader task
     /// exits, its sender is dropped and the inbound channel closes; `recv_event` drops the closed
     /// receiver and runs maintenance immediately so a dead `RelayTls443` path fails back to the
-    /// UDP relay. When the timer fires, [`Self::poll_maintenance`] runs and a failback result is
-    /// returned as [`InboundMediaEvent::PathPromoted`].
+    /// UDP relay. A maintenance path change is returned as [`InboundMediaEvent::PathPromoted`].
     ///
     /// Should be driven by a single task at a time; concurrent callers would compete for UDP
-    /// datagrams. Duplicate, unauthenticated, or unrecognized datagrams produce no event and the
-    /// loop continues. A 64 KiB receive buffer is allocated per call.
+    /// datagrams and duplicate maintenance work. Duplicate, unauthenticated, or unrecognized
+    /// datagrams produce no event and the loop continues. A 64 KiB receive buffer is allocated
+    /// per call.
     ///
     /// # Errors
     ///
@@ -1752,8 +1866,17 @@ impl HybridSessionTransport {
     pub async fn recv_event(&self) -> Result<InboundMediaEvent, NetError> {
         let mut buf = vec![0u8; 65_536];
         loop {
-            if let Some(queued) = self.ready_events.lock().pop_front() {
+            if let Some(queued) = self.take_ready_event() {
                 return Ok(queued);
+            }
+
+            let now = Instant::now();
+            let deadline = self.next_maintenance_deadline(now);
+            if deadline.is_some_and(|due| due <= now) {
+                if let Some(next_path) = self.poll_maintenance().await? {
+                    return Ok(InboundMediaEvent::PathPromoted(next_path));
+                }
+                continue;
             }
 
             enum Step {
@@ -1761,10 +1884,22 @@ impl HybridSessionTransport {
                 Tcp((Bytes, SocketAddr)),
                 TcpClosed,
                 Tick,
+                Wake,
             }
 
-            // Biased so queued TCP relay frames drain before UDP; the 80 ms tick bounds idle time
-            // and drives maintenance even when no datagrams arrive. The transport holds no sender
+            let notified = self.maintenance_notify.notified();
+            tokio::pin!(notified);
+            let maintenance_tick = async {
+                match deadline {
+                    Some(deadline) => {
+                        tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            };
+            tokio::pin!(maintenance_tick);
+
+            // Biased so queued TCP relay frames drain before UDP. The transport holds no sender
             // clone for the inbound channel, so when the reader task exits (EOF/error/abort) the
             // channel closes and `recv()` yields `None` instead of waiting forever.
             let step = {
@@ -1777,18 +1912,21 @@ impl HybridSessionTransport {
                             None => Step::TcpClosed,
                         },
                         res = self.socket.recv_from(&mut buf) => Step::Udp(res),
-                        _ = tokio::time::sleep(Duration::from_millis(80)) => Step::Tick,
+                        _ = &mut notified => Step::Wake,
+                        _ = &mut maintenance_tick => Step::Tick,
                     }
                 } else {
                     tokio::select! {
                         biased;
                         res = self.socket.recv_from(&mut buf) => Step::Udp(res),
-                        _ = tokio::time::sleep(Duration::from_millis(80)) => Step::Tick,
+                        _ = &mut notified => Step::Wake,
+                        _ = &mut maintenance_tick => Step::Tick,
                     }
                 }
             };
 
             match step {
+                Step::Wake => {}
                 Step::TcpClosed => {
                     *self.tcp_inbound_rx.lock().await = None;
                     if let Some(next_path) = self.poll_maintenance().await? {
@@ -1816,6 +1954,91 @@ impl HybridSessionTransport {
         }
     }
 
+    /// Waits for and processes the next inbound event from a Fed direct-LAN datagram channel.
+    ///
+    /// This is the shared receive interface for transports that do not read the UDP socket
+    /// themselves: the direct-LAN listener owns the socket's single reader and forwards raw
+    /// datagrams into `rx`. Events already queued behind an earlier datagram (reliable reordering)
+    /// are returned before `rx` is polled, so an in-order release can deliver every buffered
+    /// message without requiring another datagram to arrive.
+    ///
+    /// Maintenance uses the same session-wide absolute deadline as [`Self::recv_event`], so
+    /// reliable retransmits, relay keepalives and direct-path failback run while datagrams keep
+    /// arriving and while the channel is idle. A maintenance path change is returned as
+    /// [`InboundMediaEvent::PathPromoted`] wrapped in [`FedReceive::Event`].
+    ///
+    /// # Errors
+    ///
+    /// Propagates datagram decode, decryption or replay errors from [`Self::handle_raw_datagram`],
+    /// and maintenance errors.
+    pub async fn recv_fed_event(
+        &self,
+        rx: &mut mpsc::UnboundedReceiver<(Bytes, SocketAddr)>,
+    ) -> Result<FedReceive, NetError> {
+        loop {
+            if let Some(queued) = self.take_ready_event() {
+                return Ok(FedReceive::Event(queued));
+            }
+
+            let now = Instant::now();
+            let deadline = self.next_maintenance_deadline(now);
+            if deadline.is_some_and(|due| due <= now) {
+                if let Some(next_path) = self.poll_maintenance().await? {
+                    return Ok(FedReceive::Event(InboundMediaEvent::PathPromoted(
+                        next_path,
+                    )));
+                }
+                continue;
+            }
+
+            enum Step {
+                Datagram(Option<(Bytes, SocketAddr)>),
+                Tick,
+                Wake,
+            }
+
+            let notified = self.maintenance_notify.notified();
+            tokio::pin!(notified);
+            let maintenance_tick = async {
+                match deadline {
+                    Some(deadline) => {
+                        tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            };
+            tokio::pin!(maintenance_tick);
+
+            let step = tokio::select! {
+                biased;
+                item = rx.recv() => Step::Datagram(item),
+                _ = &mut notified => Step::Wake,
+                _ = &mut maintenance_tick => Step::Tick,
+            };
+
+            match step {
+                Step::Wake => {}
+                Step::Tick => {
+                    if let Some(next_path) = self.poll_maintenance().await? {
+                        return Ok(FedReceive::Event(InboundMediaEvent::PathPromoted(
+                            next_path,
+                        )));
+                    }
+                }
+                Step::Datagram(Some((raw, src))) => {
+                    if let Some(ev) = self.handle_raw_datagram(&raw, src).await? {
+                        return Ok(FedReceive::Event(ev));
+                    }
+                    if let Some(queued) = self.take_ready_event() {
+                        return Ok(FedReceive::Event(queued));
+                    }
+                    return Ok(FedReceive::Idle);
+                }
+                Step::Datagram(None) => return Ok(FedReceive::Closed),
+            }
+        }
+    }
+
     /// Dispatches one raw UDP datagram or TCP relay frame received from `raw_src`.
     ///
     /// The outer `WireHeader` is decoded first and its channel selects the handler:
@@ -1836,9 +2059,10 @@ impl HybridSessionTransport {
     ///   the session cipher (replay window and AEAD), which also refreshes inbound activity.
     ///   Control frames with `FLAG_CONTROL_ACK` update the reliable send queue and produce no
     ///   event. `FLAG_FRAGMENT` payloads are buffered until the message is complete.
-    ///   `FLAG_RELIABLE_CONTROL` payloads go through ordered reliable delivery. Other control,
-    ///   audio and cursor payloads are bincode-decoded; video shards return their decrypted
-    ///   shard header and payload without FEC decoding.
+    ///   `FLAG_RELIABLE_CONTROL` payloads go through ordered reliable delivery: the first
+    ///   deliverable message is returned and any contiguous successors are queued for the shared
+    ///   receive interface. Other control, audio and cursor payloads are bincode-decoded; video
+    ///   shards return their decrypted shard header and payload without FEC decoding.
     ///
     /// # Errors
     ///
@@ -2084,7 +2308,8 @@ impl HybridSessionTransport {
     /// `cumulative_ack + 1` is sent to `src` (or over the active path) for every accepted,
     /// duplicate, or in-order reliable frame. A newly arrived out-of-order frame dropped because
     /// the buffer is full is not acknowledged. The first message ready for delivery is returned;
-    /// any additional ones are queued for the next [`Self::recv_event`] call.
+    /// any additional ones are queued for the next [`Self::recv_event`] or
+    /// [`Self::recv_fed_event`] call.
     ///
     /// # Errors
     ///
