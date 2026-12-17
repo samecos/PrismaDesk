@@ -1490,6 +1490,96 @@ fn e10_native_444_falls_back_to_confirmed_420_chain() {
         );
     }
 
+    // Native HEVC 4:4:4 lossless falls back to HEVC 4:2:0: the single-stream 4:2:0 profile is a
+    // distinct configuration (chroma, lossless tuning and QP all differ), so the confirmed chain
+    // is not skipped just because the codec GUID matches.
+    let native_hevc_client = ClientCodecCaps {
+        supports_hevc_444_hw: true,
+        supports_420: Some(Chroma420Caps {
+            h264: false,
+            hevc: true,
+            av1: false,
+        }),
+        ..ClientCodecCaps::default()
+    };
+    let lossless = NvencSessionConfig::negotiate(
+        &host,
+        &native_hevc_client,
+        EncodeQualityMode::HardwareLossless,
+        1920,
+        1080,
+        60,
+        40_000,
+    );
+    assert_eq!(lossless.codec, VideoCodec::Hevc);
+    assert_eq!(lossless.chroma, ChromaFormat::Yuv444Native);
+    assert_eq!(lossless.negotiated_420_chain, vec![VideoCodec::Hevc]);
+    let lossless_fallback = lossless
+        .fallback_after_first_frame_failure()
+        .expect("native HEVC 4:4:4 lossless falls back to confirmed HEVC 4:2:0");
+    assert_eq!(lossless_fallback.codec, VideoCodec::Hevc);
+    assert_eq!(lossless_fallback.chroma, ChromaFormat::Yuv420);
+    assert!(!lossless_fallback.dual_nv12_mode);
+    assert_eq!(
+        lossless_fallback.quality_mode,
+        EncodeQualityMode::AdaptiveWan
+    );
+    assert_eq!(lossless_fallback.const_qp, None);
+    assert_eq!(
+        lossless_fallback.tuning_info,
+        NvEncTuningInfo::UltraLowLatency
+    );
+    assert!(!lossless_fallback.allow_h264_fallback);
+    assert!(
+        lossless_fallback
+            .degradation_reason
+            .is_some_and(|reason| reason.contains("first frame") && reason.contains("confirmed"))
+    );
+    assert!(
+        lossless_fallback
+            .fallback_after_first_frame_failure()
+            .is_none()
+    );
+
+    // The full ordered native intersection is tried: AV1 4:4:4 first falls back to AV1 4:2:0,
+    // then to the next confirmed codec.
+    let native_av1_all = ClientCodecCaps {
+        supports_av1_444_hw: true,
+        supports_420: Some(Chroma420Caps {
+            h264: false,
+            hevc: true,
+            av1: true,
+        }),
+        ..ClientCodecCaps::default()
+    };
+    let native_av1 = NvencSessionConfig::negotiate(
+        &host,
+        &native_av1_all,
+        EncodeQualityMode::AdaptiveWan,
+        1920,
+        1080,
+        60,
+        40_000,
+    );
+    assert_eq!(native_av1.codec, VideoCodec::Av1);
+    assert_eq!(native_av1.chroma, ChromaFormat::Yuv444Native);
+    assert_eq!(
+        native_av1.negotiated_420_chain,
+        vec![VideoCodec::Av1, VideoCodec::Hevc]
+    );
+    let av1_420 = native_av1
+        .fallback_after_first_frame_failure()
+        .expect("native AV1 4:4:4 first falls back to confirmed AV1 4:2:0");
+    assert_eq!(av1_420.codec, VideoCodec::Av1);
+    assert_eq!(av1_420.chroma, ChromaFormat::Yuv420);
+    assert!(!av1_420.dual_nv12_mode);
+    let hevc_420 = av1_420
+        .fallback_after_first_frame_failure()
+        .expect("AV1 4:2:0 failure advances to confirmed HEVC 4:2:0");
+    assert_eq!(hevc_420.codec, VideoCodec::Hevc);
+    assert_eq!(hevc_420.chroma, ChromaFormat::Yuv420);
+    assert!(hevc_420.fallback_after_first_frame_failure().is_none());
+
     // End-to-end: the wrapper announces the confirmed HEVC 4:2:0 profile it landed on.
     let config = NvencSessionConfig::negotiate(
         &host,
@@ -1560,9 +1650,23 @@ fn e10_dual_nv12_falls_back_through_confirmed_420_chain() {
             "{mode:?}"
         );
 
-        let av1 = config
+        let hevc = config
             .fallback_after_first_frame_failure()
-            .expect("dual-NV12 HEVC must fall back to confirmed AV1 4:2:0");
+            .expect("dual-NV12 HEVC falls back to single-stream HEVC 4:2:0 first");
+        assert_eq!(hevc.codec, VideoCodec::Hevc, "{mode:?}");
+        assert_eq!(hevc.chroma, ChromaFormat::Yuv420, "{mode:?}");
+        assert!(!hevc.dual_nv12_mode, "{mode:?}");
+        assert!(!hevc.allow_h264_fallback, "{mode:?}");
+        assert_eq!(hevc.requested_quality_mode, mode, "{mode:?}");
+        assert!(
+            hevc.degradation_reason.is_some_and(
+                |reason| reason.contains("first frame") && reason.contains("confirmed")
+            )
+        );
+
+        let av1 = hevc
+            .fallback_after_first_frame_failure()
+            .expect("single-stream HEVC 4:2:0 failure advances to confirmed AV1 4:2:0");
         assert_eq!(av1.codec, VideoCodec::Av1, "{mode:?}");
         assert_eq!(av1.chroma, ChromaFormat::Yuv420, "{mode:?}");
         assert!(!av1.dual_nv12_mode, "{mode:?}");
@@ -1578,8 +1682,8 @@ fn e10_dual_nv12_falls_back_through_confirmed_420_chain() {
         );
     }
 
-    // With H.264 confirmed, the fixed H.264 4:2:0 baseline is used only after the ordered
-    // intersection is exhausted, and then becomes terminal.
+    // With H.264 confirmed, the single-stream 4:2:0 profile is already part of the ordered
+    // intersection: it is tried once in preference order and not retried as a fixed baseline.
     let all_420 = ClientCodecCaps {
         supports_dual_nv12_shader: true,
         supports_420: Some(Chroma420Caps {
@@ -1604,9 +1708,16 @@ fn e10_dual_nv12_falls_back_through_confirmed_420_chain() {
         dual_h264.negotiated_420_chain,
         vec![VideoCodec::H264, VideoCodec::Hevc, VideoCodec::Av1]
     );
-    let hevc = dual_h264
+    let h264_stream = dual_h264
         .fallback_after_first_frame_failure()
-        .expect("dual-NV12 H.264 failure advances to the confirmed HEVC 4:2:0");
+        .expect("dual-NV12 H.264 failure first moves to single-stream H.264 4:2:0");
+    assert_eq!(h264_stream.codec, VideoCodec::H264);
+    assert_eq!(h264_stream.chroma, ChromaFormat::Yuv420);
+    assert!(!h264_stream.dual_nv12_mode);
+    assert!(h264_stream.allow_h264_fallback);
+    let hevc = h264_stream
+        .fallback_after_first_frame_failure()
+        .expect("H.264 4:2:0 failure advances to the confirmed HEVC 4:2:0");
     assert_eq!(hevc.codec, VideoCodec::Hevc);
     assert_eq!(hevc.chroma, ChromaFormat::Yuv420);
     let av1 = hevc
@@ -1614,15 +1725,9 @@ fn e10_dual_nv12_falls_back_through_confirmed_420_chain() {
         .expect("HEVC failure advances to the confirmed AV1 4:2:0");
     assert_eq!(av1.codec, VideoCodec::Av1);
     assert_eq!(av1.chroma, ChromaFormat::Yuv420);
-    let baseline = av1
-        .fallback_after_first_frame_failure()
-        .expect("the exhausted intersection finally uses the fixed H.264 4:2:0 baseline");
-    assert_eq!(baseline.codec, VideoCodec::H264);
-    assert_eq!(baseline.chroma, ChromaFormat::Yuv420);
-    assert!(!baseline.dual_nv12_mode);
     assert!(
-        baseline.fallback_after_first_frame_failure().is_none(),
-        "the H.264 4:2:0 baseline is terminal"
+        av1.fallback_after_first_frame_failure().is_none(),
+        "the intersection is exhausted and H.264 4:2:0 was already tried in chain order"
     );
 }
 

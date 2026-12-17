@@ -8,14 +8,19 @@ use super::{
     VideoEncoderBackend,
 };
 
-/// Advances through the confirmed 4:2:0 intersection, skipping the active codec and any
-/// candidate already consumed by the cursor.
+/// Advances through the confirmed single-stream 4:2:0 intersection from the cursor.
+///
+/// Only an active single-stream 4:2:0 stream skips its own codec (retrying the identical stream
+/// would be pointless). Native 4:4:4 and Dual-NV12 fall back to the single-stream 4:2:0 profile
+/// even for the same codec because chroma, lossless/QP settings and the dual-session pipeline
+/// make it a distinct configuration.
 fn next_confirmed_420_fallback(config: &NvencSessionConfig) -> Option<NvencSessionConfig> {
     let chain = &config.negotiated_420_chain;
     let mut next_index = config.negotiated_420_next_index;
+    let skips_active_codec = config.chroma == ChromaFormat::Yuv420 && !config.dual_nv12_mode;
     while let Some(&codec) = chain.get(next_index) {
         next_index += 1;
-        if codec == config.codec {
+        if skips_active_codec && codec == config.codec {
             continue;
         }
         let mut fallback = NvencSessionConfig::build_standard_420(
@@ -41,12 +46,16 @@ fn next_confirmed_420_fallback(config: &NvencSessionConfig) -> Option<NvencSessi
 
 /// Returns the fixed H.264 4:2:0 compatibility retry for profiles without remaining confirmed
 /// chain candidates. H.264 4:2:0 itself is terminal, and clients that declared it undecodable
-/// never receive it.
+/// never receive it. When H.264 4:2:0 was already part of the confirmed intersection walked
+/// above, it is not tried a second time as a separate compatibility baseline.
 fn fixed_h264_fallback(config: &NvencSessionConfig) -> Option<NvencSessionConfig> {
     if !config.allow_h264_fallback {
         return None;
     }
     if config.codec == VideoCodec::H264 && config.chroma == ChromaFormat::Yuv420 {
+        return None;
+    }
+    if config.negotiated_420_chain.contains(&VideoCodec::H264) {
         return None;
     }
     let mut fallback = NvencSessionConfig::build_standard_420(

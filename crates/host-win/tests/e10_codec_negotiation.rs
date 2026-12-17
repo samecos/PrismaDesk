@@ -407,9 +407,23 @@ fn e10_h264_undecodable_client_disables_first_frame_fallback_on_every_path() {
         assert_eq!(cfg.chroma, ChromaFormat::Yuv444DualNv12, "{mode:?}");
         assert!(cfg.dual_nv12_mode, "{mode:?}");
         assert!(!cfg.allow_h264_fallback, "{mode:?}");
+        // Dual-NV12 HEVC and single-stream HEVC 4:2:0 are distinct pipelines; the confirmed
+        // 4:2:0 codec is tried instead of H.264, and the chain is terminal because H.264 is refused.
+        let fallback = cfg
+            .fallback_after_first_frame_failure()
+            .expect("dual-NV12 HEVC falls back to the confirmed HEVC 4:2:0 profile");
+        assert_eq!(fallback.codec, VideoCodec::Hevc, "{mode:?}");
+        assert_eq!(fallback.chroma, ChromaFormat::Yuv420, "{mode:?}");
+        assert!(!fallback.dual_nv12_mode, "{mode:?}");
+        assert!(!fallback.allow_h264_fallback, "{mode:?}");
+        assert_ne!(
+            fallback.codec,
+            VideoCodec::H264,
+            "a client that cannot decode H.264 must never receive an H.264 fallback / {mode:?}"
+        );
         assert!(
-            cfg.fallback_after_first_frame_failure().is_none(),
-            "dual-NV12 HEVC has no H.264 retry / {mode:?}"
+            fallback.fallback_after_first_frame_failure().is_none(),
+            "the confirmed HEVC 4:2:0 fallback is terminal without H.264 / {mode:?}"
         );
     }
 
@@ -425,9 +439,24 @@ fn e10_h264_undecodable_client_disables_first_frame_fallback_on_every_path() {
         let cfg = negotiate(native, mode);
         assert_eq!(cfg.chroma, ChromaFormat::Yuv444Native, "{mode:?}");
         assert!(!cfg.allow_h264_fallback, "{mode:?}");
+        // Native 4:4:4 (HEVC lossless or AV1) and single-stream HEVC 4:2:0 differ in chroma,
+        // profile/QP and rate control, so the confirmed HEVC 4:2:0 profile is the first-frame
+        // fallback for every mode; H.264 remains forbidden and the chain is terminal after HEVC.
+        let fallback = cfg
+            .fallback_after_first_frame_failure()
+            .expect("native 4:4:4 falls back to the confirmed HEVC 4:2:0 profile");
+        assert_eq!(fallback.codec, VideoCodec::Hevc, "{mode:?}");
+        assert_eq!(fallback.chroma, ChromaFormat::Yuv420, "{mode:?}");
+        assert!(!fallback.dual_nv12_mode, "{mode:?}");
+        assert!(!fallback.allow_h264_fallback, "{mode:?}");
+        assert_ne!(
+            fallback.codec,
+            VideoCodec::H264,
+            "native 4:4:4 must never receive an H.264 fallback for this client / {mode:?}"
+        );
         assert!(
-            cfg.fallback_after_first_frame_failure().is_none(),
-            "native 4:4:4 has no H.264 retry / {mode:?}"
+            fallback.fallback_after_first_frame_failure().is_none(),
+            "the confirmed HEVC 4:2:0 fallback is terminal without H.264 / {mode:?}"
         );
     }
 }

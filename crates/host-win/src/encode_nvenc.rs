@@ -726,9 +726,9 @@ pub struct NvencSessionConfig {
     /// Populated by `negotiate` for single-stream 4:2:0 profiles and, for V2 clients with per-codec
     /// 4:2:0 capabilities, for native 4:4:4 and Dual-NV12 profiles as well; empty for legacy
     /// clients without per-codec 4:2:0 capabilities and for `from_track_config` profiles, which
-    /// keep the fixed H.264 4:2:0 compatibility retry. The first-frame fallback chain advances
-    /// past the active codec through this list so a failed stream lands on the next mutually
-    /// confirmed codec when one exists.
+    /// keep the fixed H.264 4:2:0 compatibility retry. The first-frame fallback chain walks this
+    /// list in order (an active single-stream 4:2:0 stream skips its own codec) so a failed stream
+    /// lands on the next mutually confirmed 4:2:0 profile.
     pub negotiated_420_chain: Vec<VideoCodec>,
     /// Index of the next candidate in `negotiated_420_chain` that has not been tried yet.
     ///
@@ -1223,9 +1223,11 @@ impl NvencSessionConfig {
 
     /// Returns the next fallback after a first-frame setup failure.
     ///
-    /// A single-stream 4:2:0 profile negotiated from the client/host intersection advances to the
-    /// next mutually confirmed codec in `negotiated_420_chain`. Otherwise this returns the
-    /// one-shot H.264 4:2:0 compatibility retry when the client can decode it. Returns `None`
+    /// A profile negotiated from the client/host intersection advances through the remaining
+    /// mutually confirmed single-stream 4:2:0 candidates in `negotiated_420_chain`; native 4:4:4
+    /// and Dual-NV12 include the same codec because the single-stream 4:2:0 configuration differs.
+    /// Otherwise this returns the one-shot H.264 4:2:0 compatibility retry when the client can
+    /// decode it and H.264 4:2:0 was not already part of the walked intersection. Returns `None`
     /// when the current profile is already terminal (the last chain member or H.264 4:2:0) or the
     /// client declared H.264 4:2:0 undecodable. The returned configuration carries an explicit
     /// fallback reason.
