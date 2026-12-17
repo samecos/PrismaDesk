@@ -83,6 +83,15 @@ struct CliArgs {
     #[arg(long, default_value = "Windows RTX 5070 Ti Workstation")]
     device_name: String,
 
+    /// Directory holding the protected persistent host identity file (defaults to
+    /// PRISMADESK_IDENTITY_DIR or the per-user PrismaDesk identity directory).
+    #[arg(long)]
+    identity_dir: Option<PathBuf>,
+
+    /// Rotate the persisted host identity after explicit user confirmation.
+    #[arg(long, default_value_t = false)]
+    rotate_identity: bool,
+
     /// Optional private cluster access key.
     #[arg(long)]
     cluster_key: Option<String>,
@@ -168,7 +177,17 @@ async fn main() -> Result<()> {
         "starting prismadesk-host"
     );
 
-    let runtime = HostRuntime::new(config);
+    if args.rotate_identity {
+        HostRuntime::rotate_persisted_identity(&config, args.identity_dir.as_deref())
+            .context("rotate persisted host identity")?;
+        info!(
+            device_id = %config.device_id,
+            "rotated persisted host identity; release any existing server pin before registering the new key"
+        );
+    }
+
+    let runtime = HostRuntime::try_new_with_identity_dir(config, args.identity_dir.as_deref())
+        .context("load persisted host identity")?;
     runtime.run().await.context("prismadesk-host runtime exited")?;
     Ok(())
 }

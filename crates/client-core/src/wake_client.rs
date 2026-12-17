@@ -17,8 +17,10 @@
 //! credential stays on the client. Webhooks that succeed locally are stripped so the same plug
 //! is never toggled twice. `GenericJsonPost` uses `{"target":...,"power":"on"|"off"}`
 //! both locally and after delegation. Webhook requests use plain HTTP/1.1 and reject `https://`
-//! URLs. The module keeps no global state and all public entry points are async and require a
-//! Tokio runtime.
+//! URLs. The module keeps no on-disk state and all public entry points are async and require a
+//! Tokio runtime. The compatibility [`WakeClient::execute_wake_plan`] entry point caches one
+//! process-local fallback identity per requester id; callers that own a persisted identity
+//! should use [`WakeClient::execute_wake_plan_with_identity`] so it also survives restarts.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
@@ -37,6 +39,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, lookup_host};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
+
+/// Protected on-disk identity storage shared with the FFI handle layer.
+#[path = "identity_store.rs"]
+pub mod identity_store;
 
 /// Client-facing wake progress update streamed to Flutter's 1-Click Remote Power-On stepper.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -87,6 +93,23 @@ fn default_server_listen_secs() -> u64 {
 ///    an online LAN wake-buddy through the signaling server.
 pub struct WakeClient;
 
+/// Process-local identities for callers of the compatibility [`WakeClient::execute_wake_plan`]
+/// entry point that do not supply a persisted identity.
+static FALLBACK_WAKE_IDENTITIES: std::sync::OnceLock<
+    parking_lot::Mutex<std::collections::HashMap<String, DeviceIdentity>>,
+> = std::sync::OnceLock::new();
+
+/// Returns the process-local stable identity for `requester_id`.
+fn fallback_wake_identity(requester_id: &str) -> DeviceIdentity {
+    let identities = FALLBACK_WAKE_IDENTITIES
+        .get_or_init(|| parking_lot::Mutex::new(std::collections::HashMap::new()));
+    let mut guard = identities.lock();
+    guard
+        .entry(requester_id.to_string())
+        .or_insert_with(DeviceIdentity::generate)
+        .clone()
+}
+
 impl WakeClient {
     /// Executes a wake plan and returns every progress event it emitted.
     ///
@@ -104,13 +127,36 @@ impl WakeClient {
     /// webhooks are then registered and dispatched through the signaling server, and server
     /// progress is appended until the host service comes online, a failure is reported, or the
     /// listen deadline expires. `requester_id` is used to build the signaling device id
-    /// (`{requester_id}-wake`).
+    /// (`{requester_id}-wake`). The signaling connection registers a process-local identity that
+    /// is reused by later calls with the same `requester_id`; use
+    /// [`WakeClient::execute_wake_plan_with_identity`] when a persisted caller identity is
+    /// available so the registration also survives process restarts.
     ///
     /// Every event is also sent to `progress_tx` when provided (best-effort on an unbounded
     /// channel) and collected in the returned vector. This function always returns normally.
     pub async fn execute_wake_plan(
         cluster: Option<&ServerClusterConfig>,
         requester_id: &str,
+        plan: &WakeHostPlan,
+        progress_tx: Option<mpsc::UnboundedSender<WakeProgressEvent>>,
+    ) -> Vec<WakeProgressEvent> {
+        let identity = fallback_wake_identity(requester_id);
+        Self::execute_wake_plan_with_identity(cluster, requester_id, &identity, plan, progress_tx)
+            .await
+    }
+
+    /// Executes a wake plan using a caller-supplied stable X25519 identity for the signaling
+    /// wake-controller registration (`{requester_id}-wake`).
+    ///
+    /// Callers that own a persisted identity (for example the FFI handle, which loads it from
+    /// the protected identity store) pass it here so repeated wake requests and process or
+    /// handle restarts register the same key and do not collide with their own server pin.
+    /// Local methods, delegation rules and returned events are identical to
+    /// [`WakeClient::execute_wake_plan`].
+    pub async fn execute_wake_plan_with_identity(
+        cluster: Option<&ServerClusterConfig>,
+        requester_id: &str,
+        identity: &DeviceIdentity,
         plan: &WakeHostPlan,
         progress_tx: Option<mpsc::UnboundedSender<WakeProgressEvent>>,
     ) -> Vec<WakeProgressEvent> {
@@ -288,6 +334,7 @@ impl WakeClient {
                 match Self::dispatch_via_signaling(
                     cfg,
                     requester_id,
+                    identity,
                     plan,
                     &delegated_webhooks,
                     &mut events,
@@ -316,11 +363,11 @@ impl WakeClient {
         events
     }
 
-    /// Registers an ephemeral wake controller with the signaling server, sends a wake request for
+    /// Registers a wake controller with the signaling server, sends a wake request for
     /// the server-executable methods, and relays progress reports until the listen deadline.
     ///
-    /// Connects to `cluster.signaling_endpoint` over TCP (3 s connect timeout), generates an
-    /// ephemeral X25519 identity, and registers with role `ControllerClient` and device id
+    /// Connects to `cluster.signaling_endpoint` over TCP (3 s connect timeout) and registers the
+    /// caller-supplied X25519 `identity` with role `ControllerClient` and device id
     /// `{requester_id}-wake`. Signaling frames are encrypted when `cluster_access_key` is set
     /// (an empty key is treated as absent). The server must answer with
     /// `RegisterAck { ok: true }` within 3 s. Smart-plug webhooks are excluded from
@@ -344,6 +391,7 @@ impl WakeClient {
     async fn dispatch_via_signaling(
         cluster: &ServerClusterConfig,
         requester_id: &str,
+        identity: &DeviceIdentity,
         plan: &WakeHostPlan,
         delegated_webhooks: &[WakeMethod],
         events: &mut Vec<WakeProgressEvent>,
@@ -362,13 +410,12 @@ impl WakeClient {
         .await
         .map_err(|_| anyhow!("connect timeout"))??;
 
-        let ephemeral_id = DeviceIdentity::generate();
         let reg = SignalingMessage::Register {
             device_id: format!("{requester_id}-wake"),
             device_name: format!("{requester_id} (Wake Controller)"),
             role: DeviceRole::ControllerClient,
             cluster_key: cluster.cluster_access_key.clone(),
-            public_key_x25519: ephemeral_id.public_bytes(),
+            public_key_x25519: identity.public_bytes(),
             nat_type: NatType::PortRestrictedCone,
             candidates: Vec::new(),
             host_mac_addrs: Vec::new(),
@@ -1191,5 +1238,395 @@ mod tests {
                 .unwrap();
             drop(wol_listener);
         }
+    }
+
+    async fn serve_registry_wake(
+        listener: tokio::net::TcpListener,
+        registry: std::sync::Arc<prismadesk_serverd::signaling::PeerRegistry>,
+        accepted: usize,
+        results: mpsc::UnboundedSender<bool>,
+    ) {
+        use prismadesk_serverd::signaling::RegisteredPeer;
+        for index in 0..accepted {
+            let Ok((mut stream, peer_addr)) = listener.accept().await else {
+                return;
+            };
+            let conn_id = index as u64 + 1;
+            let Ok(SignalingMessage::Register {
+                device_id,
+                device_name,
+                role,
+                public_key_x25519,
+                nat_type,
+                candidates,
+                host_mac_addrs,
+                ..
+            }) = read_maybe_encrypted_signaling_frame(&mut stream, None).await
+            else {
+                return;
+            };
+            let (tx, _rx) = mpsc::channel::<SignalingMessage>(4);
+            let peer = RegisteredPeer {
+                conn_id,
+                device_id: device_id.clone(),
+                device_name,
+                role,
+                public_key_x25519,
+                observed_addr: peer_addr,
+                nat_type,
+                candidates,
+                host_mac_addrs,
+                last_heartbeat: std::time::Instant::now(),
+                last_heartbeat_unix_ms: 1,
+                tx,
+            };
+            let registered = registry.try_register(peer).is_ok();
+            let ack = SignalingMessage::RegisterAck {
+                ok: registered,
+                observed_ip: peer_addr,
+                message: if registered {
+                    "registered".into()
+                } else {
+                    "device_id already registered by another identity key".into()
+                },
+            };
+            if write_signaling_frame_auto(&mut stream, &ack, None)
+                .await
+                .is_err()
+            {
+                return;
+            }
+            let _ = results.send(registered);
+            if registered {
+                if let Ok(SignalingMessage::WakeHostRequest { .. }) =
+                    read_maybe_encrypted_signaling_frame(&mut stream, None).await
+                {
+                    let _ = write_signaling_frame_auto(
+                        &mut stream,
+                        &SignalingMessage::WakeProgressReport {
+                            request_id: 7,
+                            target_device_id: "host-rtx5070ti".into(),
+                            stage: WakeStage::HostServiceOnline,
+                            detail: "host registered".into(),
+                        },
+                        None,
+                    )
+                    .await;
+                }
+            }
+            registry.unregister(&device_id, conn_id);
+        }
+    }
+
+    #[tokio::test]
+    async fn f02_repeated_wake_registrations_reuse_identity() {
+        use prismadesk_serverd::signaling::PeerRegistry;
+        use std::sync::Arc;
+
+        let registry = Arc::new(PeerRegistry::new(None));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let (results_tx, mut results_rx) = mpsc::unbounded_channel();
+        let server = tokio::spawn(serve_registry_wake(
+            listener,
+            Arc::clone(&registry),
+            2,
+            results_tx,
+        ));
+        let cluster = ServerClusterConfig {
+            signaling_endpoint: addr.to_string(),
+            stun_primary: "127.0.0.1:21117".into(),
+            stun_secondary: "127.0.0.1:21118".into(),
+            relay_nodes: vec![],
+            cluster_access_key: None,
+        };
+        let plan = WakeHostPlan {
+            target_device_id: "host-rtx5070ti".into(),
+            methods: vec![],
+            server_listen_secs: 1,
+        };
+
+        let _ = WakeClient::execute_wake_plan(Some(&cluster), "requester", &plan, None).await;
+        assert!(
+            results_rx.recv().await.expect("first registration result"),
+            "first simulated wake registration must succeed"
+        );
+        let _ = WakeClient::execute_wake_plan(Some(&cluster), "requester", &plan, None).await;
+        assert!(
+            results_rx.recv().await.expect("second registration result"),
+            "second simulated wake with the same requester id must reuse the identity key"
+        );
+        server.await.expect("mock registry server task");
+    }
+
+    fn temp_identity_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "prismadesk-wake-client-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp identity dir");
+        dir
+    }
+
+    fn registry_peer(
+        device_id: &str,
+        public_key_x25519: [u8; 32],
+        conn_id: u64,
+        role: DeviceRole,
+    ) -> (
+        prismadesk_serverd::signaling::RegisteredPeer,
+        mpsc::Receiver<SignalingMessage>,
+    ) {
+        let (tx, rx) = mpsc::channel(4);
+        (
+            prismadesk_serverd::signaling::RegisteredPeer {
+                conn_id,
+                device_id: device_id.to_string(),
+                device_name: device_id.to_string(),
+                role,
+                public_key_x25519,
+                observed_addr: "127.0.0.1:12345".parse().expect("addr"),
+                nat_type: NatType::OpenInternet,
+                candidates: vec![],
+                host_mac_addrs: vec![],
+                last_heartbeat: std::time::Instant::now(),
+                last_heartbeat_unix_ms: 1,
+                tx,
+            },
+            rx,
+        )
+    }
+
+    #[tokio::test]
+    async fn f02_explicit_wake_identity_uses_temp_store_and_rejects_other_identity() {
+        use prismadesk_serverd::signaling::PeerRegistry;
+        use std::sync::Arc;
+
+        let dir = temp_identity_dir("explicit");
+        let stored = identity_store::load_or_create(&dir, "client", "requester")
+            .expect("stored wake identity");
+        let stored_public = stored.public_bytes();
+        let secret = stored.secret_bytes();
+        let path = identity_store::identity_path(&dir, "client", "requester");
+        let raw = std::fs::read_to_string(&path).expect("identity record");
+        let secret_hex: String = secret.iter().map(|byte| format!("{byte:02x}")).collect();
+        assert!(!raw.contains(&secret_hex));
+        #[cfg(windows)]
+        assert!(raw.contains("dpapi:v1:"));
+        #[cfg(not(windows))]
+        assert!(raw.contains("file:v1:"));
+
+        let registry = Arc::new(PeerRegistry::new(None));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let (results_tx, mut results_rx) = mpsc::unbounded_channel();
+        let server = tokio::spawn(serve_registry_wake(
+            listener,
+            Arc::clone(&registry),
+            3,
+            results_tx,
+        ));
+        let cluster = ServerClusterConfig {
+            signaling_endpoint: addr.to_string(),
+            stun_primary: "127.0.0.1:21117".into(),
+            stun_secondary: "127.0.0.1:21118".into(),
+            relay_nodes: vec![],
+            cluster_access_key: None,
+        };
+        let plan = WakeHostPlan {
+            target_device_id: "host-rtx5070ti".into(),
+            methods: vec![],
+            server_listen_secs: 1,
+        };
+
+        let _ = WakeClient::execute_wake_plan_with_identity(
+            Some(&cluster),
+            "requester",
+            &stored,
+            &plan,
+            None,
+        )
+        .await;
+        assert!(
+            results_rx.recv().await.expect("first registration result"),
+            "first wake registration must succeed"
+        );
+
+        // Rebuild the identity from disk (restart) and wake again: same key, same registry pin.
+        let reloaded = identity_store::load_or_create(&dir, "client", "requester")
+            .expect("reloaded wake identity");
+        assert_eq!(reloaded.public_bytes(), stored_public);
+        let _ = WakeClient::execute_wake_plan_with_identity(
+            Some(&cluster),
+            "requester",
+            &reloaded,
+            &plan,
+            None,
+        )
+        .await;
+        assert!(
+            results_rx.recv().await.expect("second registration result"),
+            "second wake with the reloaded identity must succeed"
+        );
+
+        // Another identity reusing the same requester id is rejected by the server validation.
+        let other = DeviceIdentity::generate();
+        let events = WakeClient::execute_wake_plan_with_identity(
+            Some(&cluster),
+            "requester",
+            &other,
+            &plan,
+            None,
+        )
+        .await;
+        assert!(
+            !results_rx.recv().await.expect("third registration result"),
+            "other identity with the same device id must be rejected"
+        );
+        assert!(
+            events.iter().any(|event| event.source == "signaling_server"
+                && event.stage == WakeStage::Failed
+                && event.detail.contains("another identity key")),
+            "rejected wake must report signaling_server Failed: {events:?}"
+        );
+        let record = registry
+            .offline_record("requester-wake")
+            .expect("offline pin retained");
+        assert_eq!(record.public_key_x25519, stored_public);
+        server.await.expect("mock registry server task");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn f02_host_and_wake_buddy_persisted_identities_register_in_same_test_registry() {
+        use prismadesk_host::{HostConfig, HostRuntime};
+        use prismadesk_serverd::signaling::PeerRegistry;
+        use prismadesk_wake_buddy::{BuddyConfig, WakeBuddy};
+
+        // Independent Windows host: first registration, restart, rejection of another key.
+        let host_dir = temp_identity_dir("host-registry");
+        let host_cfg = HostConfig {
+            device_id: "test-unit".to_string(),
+            ..HostConfig::default()
+        };
+        let host = HostRuntime::try_new_with_identity_dir(host_cfg.clone(), Some(&host_dir))
+            .expect("first host runtime");
+        let host_public = host.identity().public_bytes();
+        drop(host);
+        let host_registry = PeerRegistry::new(None);
+        let (peer, _rx) = registry_peer("test-unit", host_public, 1, DeviceRole::WindowsHost);
+        host_registry
+            .try_register(peer)
+            .expect("first host registration");
+        host_registry.unregister("test-unit", 1);
+        let restarted = HostRuntime::try_new_with_identity_dir(host_cfg.clone(), Some(&host_dir))
+            .expect("restarted host runtime");
+        assert_eq!(restarted.identity().public_bytes(), host_public);
+        let (peer, _rx) = registry_peer(
+            "test-unit",
+            restarted.identity().public_bytes(),
+            2,
+            DeviceRole::WindowsHost,
+        );
+        host_registry
+            .try_register(peer)
+            .expect("restarted host reuses identity key");
+        host_registry.unregister("test-unit", 2);
+        drop(restarted);
+        let (imposter, _rx) = registry_peer(
+            "test-unit",
+            DeviceIdentity::generate().public_bytes(),
+            3,
+            DeviceRole::WindowsHost,
+        );
+        assert_eq!(
+            host_registry
+                .try_register(imposter)
+                .expect_err("other host identity must be rejected"),
+            "device_id already registered by another identity key"
+        );
+
+        // Explicit rotation plus operator recovery keeps the pin check intact until release.
+        HostRuntime::rotate_persisted_identity(&host_cfg, Some(&host_dir))
+            .expect("confirmed host rotation");
+        let rotated = HostRuntime::try_new_with_identity_dir(host_cfg.clone(), Some(&host_dir))
+            .expect("rotated host runtime");
+        let rotated_public = rotated.identity().public_bytes();
+        assert_ne!(rotated_public, host_public);
+        let (peer, _rx) = registry_peer("test-unit", rotated_public, 4, DeviceRole::WindowsHost);
+        assert_eq!(
+            host_registry
+                .try_register(peer)
+                .expect_err("pin stays enforced before recovery"),
+            "device_id already registered by another identity key"
+        );
+        assert!(host_registry.release_device_pin("test-unit"));
+        let (peer, _rx) = registry_peer("test-unit", rotated_public, 5, DeviceRole::WindowsHost);
+        host_registry
+            .try_register(peer)
+            .expect("rotated host registers after pin release");
+        host_registry.unregister("test-unit", 5);
+        drop(rotated);
+        let (old_key, _rx) = registry_peer("test-unit", host_public, 6, DeviceRole::WindowsHost);
+        assert_eq!(
+            host_registry
+                .try_register(old_key)
+                .expect_err("retired key rejected after rotation"),
+            "device_id already registered by another identity key"
+        );
+
+        // Wake-buddy node: first registration, restart, rejection of another key.
+        let buddy_dir = temp_identity_dir("buddy-registry");
+        let buddy_cfg = BuddyConfig {
+            device_id: "test-unit".to_string(),
+            ..BuddyConfig::default()
+        };
+        let buddy = WakeBuddy::try_new_with_identity_dir(buddy_cfg.clone(), Some(&buddy_dir))
+            .expect("first wake-buddy");
+        let buddy_public = buddy.public_key();
+        let buddy_registry = PeerRegistry::new(None);
+        let (peer, _rx) = registry_peer("test-unit", buddy_public, 1, DeviceRole::LanWakeBuddy);
+        buddy_registry
+            .try_register(peer)
+            .expect("first wake-buddy registration");
+        buddy_registry.unregister("test-unit", 1);
+        drop(buddy);
+        let restarted_buddy = WakeBuddy::try_new_with_identity_dir(buddy_cfg, Some(&buddy_dir))
+            .expect("restarted wake-buddy");
+        assert_eq!(restarted_buddy.public_key(), buddy_public);
+        let (peer, _rx) = registry_peer(
+            "test-unit",
+            restarted_buddy.public_key(),
+            2,
+            DeviceRole::LanWakeBuddy,
+        );
+        buddy_registry
+            .try_register(peer)
+            .expect("restarted wake-buddy reuses identity key");
+        buddy_registry.unregister("test-unit", 2);
+        drop(restarted_buddy);
+        let (imposter, _rx) = registry_peer(
+            "test-unit",
+            DeviceIdentity::generate().public_bytes(),
+            3,
+            DeviceRole::LanWakeBuddy,
+        );
+        assert_eq!(
+            buddy_registry
+                .try_register(imposter)
+                .expect_err("other wake-buddy identity must be rejected"),
+            "device_id already registered by another identity key"
+        );
+
+        let _ = std::fs::remove_dir_all(&host_dir);
+        let _ = std::fs::remove_dir_all(&buddy_dir);
     }
 }

@@ -24,6 +24,7 @@
 
 use std::collections::VecDeque;
 use std::ffi::{CStr, CString, c_char, c_void};
+use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -44,7 +45,7 @@ use crate::session::{
     ClientSession, ConnectOptions, DirectLanConnectOptions, MAX_CLIPBOARD_PAYLOAD_BYTES,
     SessionCallbacks, SessionConnectionState, SessionStats, UiEvent,
 };
-use crate::wake_client::{WakeClient, WakeHostPlan, WakeProgressEvent};
+use crate::wake_client::{WakeClient, WakeHostPlan, WakeProgressEvent, identity_store};
 
 /// C-ABI success return code (`0`).
 pub const PRISMA_OK: i32 = 0;
@@ -393,46 +394,51 @@ fn into_c_string_ptr(s: String) -> *mut c_char {
     }
 }
 
-/// Creates a new PrismaDesk client engine handle.
+/// Resolves the default identity directory for FFI handles.
 ///
-/// When `device_id` is null, blank, or not valid UTF-8, a random id of the form
-/// `prisma-client-{8 hex digits}` is generated; otherwise the trimmed value is used and copied
-/// to the device name as well. A fresh X25519 identity is generated, the clipboard policy starts
-/// as `ClipboardPolicy::Bidirectional`, and a 2-worker Tokio runtime is built.
+/// Unit-test builds use a per-process temporary directory so tests never touch the user's real
+/// identity store implicitly; production builds use [`identity_store::default_identity_dir`].
+fn default_client_identity_dir() -> PathBuf {
+    if cfg!(test) {
+        return std::env::temp_dir().join(format!(
+            "prismadesk-client-identity-unit-{}",
+            std::process::id()
+        ));
+    }
+    identity_store::default_identity_dir()
+}
+
+/// Builds a client engine handle for `dev_id`.
 ///
-/// Returns a heap-allocated handle owned by the caller that must be released with
-/// [`prismadesk_client_destroy`], or `NULL` if the Tokio runtime could not be created.
-///
-/// # Safety
-///
-/// `device_id` must be null or point to a valid NUL-terminated byte string for the duration of
-/// the call.
-#[unsafe(no_mangle)]
-pub extern "C" fn prismadesk_client_create(device_id: *const c_char) -> *mut PrismaClientHandle {
-    let dev_id = if device_id.is_null() {
-        format!("prisma-client-{:08x}", rand::random::<u32>())
+/// When `persisted` is true the protected identity for `dev_id` is loaded from `identity_dir`
+/// (or the default directory) and created on first use; otherwise a fresh ephemeral identity is
+/// generated. A corrupt or unreadable persisted identity returns an error without overwriting
+/// the record.
+fn build_client_handle(
+    dev_id: String,
+    persisted: bool,
+    identity_dir: Option<&Path>,
+) -> Result<*mut PrismaClientHandle, String> {
+    let identity = if persisted {
+        let dir = identity_dir
+            .map(PathBuf::from)
+            .unwrap_or_else(default_client_identity_dir);
+        identity_store::load_or_create(&dir, "client", &dev_id).map_err(|err| err.to_string())?
     } else {
-        // SAFETY: `read_c_str` rejects null; a non-null pointer must be a valid NUL-terminated C
-        // string for the duration of the call.
-        match unsafe { read_c_str(device_id) } {
-            Ok(s) if !s.trim().is_empty() => s.trim().to_string(),
-            _ => format!("prisma-client-{:08x}", rand::random::<u32>()),
-        }
+        DeviceIdentity::generate()
     };
 
-    let Ok(runtime) = tokio::runtime::Builder::new_multi_thread()
+    let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()
-    else {
-        return ptr::null_mut();
-    };
+        .map_err(|err| format!("create tokio runtime: {err}"))?;
 
     let handle = PrismaClientHandle {
         runtime,
         device_name: dev_id.clone(),
         device_id: dev_id,
-        identity: DeviceIdentity::generate(),
+        identity,
         cluster: RwLock::new(None),
         clipboard_policy: RwLock::new(ClipboardPolicy::Bidirectional),
         session: RwLock::new(None),
@@ -444,7 +450,53 @@ pub extern "C" fn prismadesk_client_create(device_id: *const c_char) -> *mut Pri
         input_events_dispatched: AtomicU64::new(0),
     };
 
-    Box::into_raw(Box::new(handle))
+    Ok(Box::into_raw(Box::new(handle)))
+}
+
+/// Creates a new PrismaDesk client engine handle.
+///
+/// When `device_id` is null, blank, or not valid UTF-8, a random id of the form
+/// `prisma-client-{8 hex digits}` is generated and the handle uses a fresh ephemeral X25519
+/// identity; otherwise the trimmed value is used and copied to the device name as well, and the
+/// handle loads (or creates on first use) the protected persistent identity for that device id.
+/// The clipboard policy starts as `ClipboardPolicy::Bidirectional`, and a 2-worker Tokio runtime
+/// is built.
+///
+/// Returns a heap-allocated handle owned by the caller that must be released with
+/// [`prismadesk_client_destroy`], or `NULL` if the persisted identity is corrupt/unreadable (it
+/// is never replaced implicitly) or the Tokio runtime could not be created.
+///
+/// # Safety
+///
+/// `device_id` must be null or point to a valid NUL-terminated byte string for the duration of
+/// the call.
+#[unsafe(no_mangle)]
+pub extern "C" fn prismadesk_client_create(device_id: *const c_char) -> *mut PrismaClientHandle {
+    let (dev_id, persisted) = if device_id.is_null() {
+        (
+            format!("prisma-client-{:08x}", rand::random::<u32>()),
+            false,
+        )
+    } else {
+        // SAFETY: `read_c_str` rejects null; a non-null pointer must be a valid NUL-terminated C
+        // string for the duration of the call.
+        match unsafe { read_c_str(device_id) } {
+            Ok(s) if !s.trim().is_empty() => (s.trim().to_string(), true),
+            _ => (
+                format!("prisma-client-{:08x}", rand::random::<u32>()),
+                false,
+            ),
+        }
+    };
+
+    match build_client_handle(dev_id, persisted, None) {
+        Ok(handle) => handle,
+        Err(err) => {
+            // Store errors only name a category and path, never secret material.
+            tracing::warn!(error = %err, "failed to create PrismaDesk client handle");
+            ptr::null_mut()
+        }
+    }
 }
 
 /// Disconnects the active session and frees the client engine handle.
@@ -772,11 +824,11 @@ pub extern "C" fn prismadesk_client_register_audio_callback(
 /// queue.
 ///
 /// `wake_plan_json` is parsed as a `WakeHostPlan`. A task is spawned on the handle runtime that
-/// runs `WakeClient::execute_wake_plan` with the configured cluster (if any) and the handle
-/// device id as requester, forwarding each `WakeProgressEvent` as a JSON `UiEvent::WakeProgress`
-/// into the UI queue (1024-entry cap, oldest dropped). Read events with
-/// [`prismadesk_client_poll_ui_event_json`]. Returns immediately after spawning; plan failures
-/// are reported as queued progress events.
+/// runs `WakeClient::execute_wake_plan_with_identity` with the configured cluster (if any), the
+/// handle device id as requester and the handle's persisted X25519 identity, forwarding each
+/// `WakeProgressEvent` as a JSON `UiEvent::WakeProgress` into the UI queue (1024-entry cap,
+/// oldest dropped). Read events with [`prismadesk_client_poll_ui_event_json`]. Returns
+/// immediately after spawning; plan failures are reported as queued progress events.
 ///
 /// Returns `PRISMA_OK` once the task is spawned, `PRISMA_ERR_NULL_HANDLE`,
 /// `PRISMA_ERR_INVALID_UTF8`, or `PRISMA_ERR_JSON_PARSE`.
@@ -806,6 +858,7 @@ pub extern "C" fn prismadesk_client_trigger_wake_json(
 
     let cluster = engine.cluster.read().clone();
     let requester_id = engine.device_id.clone();
+    let identity = engine.identity.clone();
     let ui_events = Arc::clone(&engine.ui_events);
 
     engine.runtime.spawn(async move {
@@ -823,8 +876,14 @@ pub extern "C" fn prismadesk_client_trigger_wake_json(
             }
         });
 
-        let _ = WakeClient::execute_wake_plan(cluster.as_ref(), &requester_id, &plan, Some(tx))
-            .await;
+        let _ = WakeClient::execute_wake_plan_with_identity(
+            cluster.as_ref(),
+            &requester_id,
+            &identity,
+            &plan,
+            Some(tx),
+        )
+        .await;
         let _ = fwd.await;
     });
 
@@ -1361,5 +1420,293 @@ pub extern "C" fn prismadesk_client_send_clipboard_text(
             Err(_) => PRISMA_ERR_INTERNAL,
         },
         None => PRISMA_ERR_NOT_CONNECTED,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use prismadesk_proto::WakeMethod;
+
+    fn temp_identity_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "prismadesk-ffi-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp identity dir");
+        dir
+    }
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    #[cfg(windows)]
+    const PROTECTED_PREFIX: &str = "dpapi:v1:";
+    #[cfg(not(windows))]
+    const PROTECTED_PREFIX: &str = "file:v1:";
+
+    #[test]
+    fn f02_ffi_handle_rebuild_reuses_persisted_identity() {
+        let dir = temp_identity_dir("rebuild");
+        let first = build_client_handle("f02-ffi-unit".to_string(), true, Some(&dir))
+            .expect("first handle");
+        assert!(!first.is_null());
+        let pk1 = unsafe { (*first).identity.public_bytes() };
+        let secret1 = unsafe { (*first).identity.secret_bytes() };
+        let path = identity_store::identity_path(&dir, "client", "f02-ffi-unit");
+        let raw = std::fs::read_to_string(&path).expect("identity record");
+        assert!(!raw.contains(&hex(&secret1)));
+        assert!(raw.contains(PROTECTED_PREFIX));
+        prismadesk_client_destroy(first);
+
+        let second = build_client_handle("f02-ffi-unit".to_string(), true, Some(&dir))
+            .expect("rebuilt handle");
+        let pk2 = unsafe { (*second).identity.public_bytes() };
+        prismadesk_client_destroy(second);
+        assert_eq!(
+            pk1, pk2,
+            "rebuilt FFI handle must reuse the persisted client identity"
+        );
+
+        // Corrupt store: handle creation fails closed, without replacing or overwriting the file.
+        std::fs::write(&path, "garbage").expect("corrupt record");
+        let err = build_client_handle("f02-ffi-unit".to_string(), true, Some(&dir))
+            .expect_err("corrupt identity must fail");
+        assert!(!err.contains(&hex(&secret1)));
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("retained corrupt record"),
+            "garbage"
+        );
+
+        // Replacing the identity requires explicit confirmation.
+        let err = match identity_store::rotate(&dir, "client", "f02-ffi-unit", false) {
+            Ok(_) => panic!("unconfirmed rotation must be rejected"),
+            Err(err) => err,
+        };
+        assert_eq!(
+            err,
+            identity_store::IdentityStoreError::ConfirmationRequired
+        );
+        identity_store::rotate(&dir, "client", "f02-ffi-unit", true).expect("confirmed rotation");
+        let rotated = build_client_handle("f02-ffi-unit".to_string(), true, Some(&dir))
+            .expect("rotated handle");
+        let pk3 = unsafe { (*rotated).identity.public_bytes() };
+        prismadesk_client_destroy(rotated);
+        assert_ne!(pk3, pk1, "confirmed rotation must produce a fresh identity");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Spawns a mock signaling server that registers into one in-memory `PeerRegistry` and
+    /// reports each accepted `Register` frame's `(device_id, public_key_x25519)`.
+    fn start_mock_registry_server() -> (
+        std::net::SocketAddr,
+        std::sync::mpsc::Receiver<(String, [u8; 32])>,
+        std::thread::JoinHandle<()>,
+    ) {
+        use prismadesk_net::{read_maybe_encrypted_signaling_frame, write_signaling_frame_auto};
+        use prismadesk_proto::{SignalingMessage, WakeStage};
+        use prismadesk_serverd::signaling::{PeerRegistry, RegisteredPeer};
+
+        let std_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = std_listener.local_addr().expect("addr");
+        std_listener.set_nonblocking(true).expect("nonblocking");
+        let (pubkey_tx, pubkey_rx) = std::sync::mpsc::channel();
+        let join = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("mock runtime");
+            runtime.block_on(async move {
+                let listener = tokio::net::TcpListener::from_std(std_listener).expect("listener");
+                let registry = PeerRegistry::new(None);
+                for index in 0..2u64 {
+                    let Ok(Ok((mut stream, peer_addr))) =
+                        tokio::time::timeout(std::time::Duration::from_secs(10), listener.accept())
+                            .await
+                    else {
+                        return;
+                    };
+                    let Ok(SignalingMessage::Register {
+                        device_id,
+                        device_name,
+                        role,
+                        public_key_x25519,
+                        nat_type,
+                        candidates,
+                        host_mac_addrs,
+                        ..
+                    }) = read_maybe_encrypted_signaling_frame(&mut stream, None).await
+                    else {
+                        return;
+                    };
+                    let (tx, _rx) = mpsc::channel::<SignalingMessage>(4);
+                    let peer = RegisteredPeer {
+                        conn_id: index + 1,
+                        device_id: device_id.clone(),
+                        device_name,
+                        role,
+                        public_key_x25519,
+                        observed_addr: peer_addr,
+                        nat_type,
+                        candidates,
+                        host_mac_addrs,
+                        last_heartbeat: std::time::Instant::now(),
+                        last_heartbeat_unix_ms: 1,
+                        tx,
+                    };
+                    let registered = registry.try_register(peer).is_ok();
+                    let ack = SignalingMessage::RegisterAck {
+                        ok: registered,
+                        observed_ip: peer_addr,
+                        message: if registered {
+                            "registered".to_string()
+                        } else {
+                            "device_id already registered by another identity key".to_string()
+                        },
+                    };
+                    if write_signaling_frame_auto(&mut stream, &ack, None)
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    let _ = pubkey_tx.send((device_id.clone(), public_key_x25519));
+                    if registered {
+                        if let Ok(Ok(SignalingMessage::WakeHostRequest { .. })) =
+                            tokio::time::timeout(
+                                std::time::Duration::from_secs(5),
+                                read_maybe_encrypted_signaling_frame(&mut stream, None),
+                            )
+                            .await
+                        {
+                            let _ = write_signaling_frame_auto(
+                                &mut stream,
+                                &SignalingMessage::WakeProgressReport {
+                                    request_id: 9,
+                                    target_device_id: "host-rtx5070ti".to_string(),
+                                    stage: WakeStage::HostServiceOnline,
+                                    detail: "host registered".to_string(),
+                                },
+                                None,
+                            )
+                            .await;
+                        }
+                    }
+                    registry.unregister(&device_id, index + 1);
+                }
+            });
+        });
+        (addr, pubkey_rx, join)
+    }
+
+    fn trigger_wake_and_wait(handle: *mut PrismaClientHandle, plan_json: &CString) -> Vec<String> {
+        assert_eq!(
+            prismadesk_client_trigger_wake_json(handle, plan_json.as_ptr()),
+            PRISMA_OK
+        );
+        let mut events = Vec::new();
+        for _ in 0..300 {
+            let ev_ptr = prismadesk_client_poll_ui_event_json(handle);
+            if !ev_ptr.is_null() {
+                let text = unsafe { CStr::from_ptr(ev_ptr) }
+                    .to_str()
+                    .unwrap_or_default()
+                    .to_string();
+                prismadesk_client_free_string(ev_ptr);
+                let done = text.contains("HostServiceOnline") || text.contains("Failed");
+                events.push(text);
+                if done {
+                    return events;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        events
+    }
+
+    #[test]
+    fn f02_ffi_rebuilt_handle_wakes_twice_with_same_identity() {
+        let dir = temp_identity_dir("wake");
+        let (addr, pubkeys, join) = start_mock_registry_server();
+        let wol_listener = std::net::UdpSocket::bind("127.0.0.1:0").expect("wol socket");
+        let wol_port = wol_listener.local_addr().expect("wol addr").port();
+        let plan_json = CString::new(
+            serde_json::to_string(&WakeHostPlan {
+                target_device_id: "host-rtx5070ti".to_string(),
+                methods: vec![WakeMethod::LanWakeBuddy {
+                    buddy_device_id: "openwrt-buddy".to_string(),
+                    target_mac: [0xAA, 0xBB, 0xCC, 0x11, 0x22, 0x33],
+                    broadcast_ip: "127.0.0.1".to_string(),
+                    wol_port,
+                }],
+                server_listen_secs: 1,
+            })
+            .expect("plan json"),
+        )
+        .expect("cstring");
+
+        let configure = |handle: *mut PrismaClientHandle| {
+            let cluster = ServerClusterConfig {
+                signaling_endpoint: addr.to_string(),
+                stun_primary: "127.0.0.1:21117".to_string(),
+                stun_secondary: "127.0.0.1:21118".to_string(),
+                relay_nodes: vec![],
+                cluster_access_key: None,
+            };
+            let cluster_json = CString::new(serde_json::to_string(&cluster).expect("cluster json"))
+                .expect("cstring");
+            assert_eq!(
+                prismadesk_client_configure_cluster(handle, cluster_json.as_ptr()),
+                PRISMA_OK
+            );
+        };
+
+        let first = build_client_handle("ffi-wake-device".to_string(), true, Some(&dir))
+            .expect("first handle");
+        let first_public = unsafe { (*first).identity.public_bytes() };
+        configure(first);
+        let events1 = trigger_wake_and_wait(first, &plan_json);
+        assert!(
+            events1
+                .iter()
+                .any(|event| event.contains("HostServiceOnline")),
+            "first FFI wake must complete: {events1:?}"
+        );
+        prismadesk_client_destroy(first);
+
+        let second = build_client_handle("ffi-wake-device".to_string(), true, Some(&dir))
+            .expect("rebuilt handle");
+        assert_eq!(unsafe { (*second).identity.public_bytes() }, first_public);
+        configure(second);
+        let events2 = trigger_wake_and_wait(second, &plan_json);
+        assert!(
+            events2
+                .iter()
+                .any(|event| event.contains("HostServiceOnline")),
+            "second FFI wake after handle rebuild must complete: {events2:?}"
+        );
+        prismadesk_client_destroy(second);
+
+        let captured_first = pubkeys
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("first registration");
+        let captured_second = pubkeys
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("second registration");
+        assert_eq!(captured_first.0, "ffi-wake-device-wake");
+        assert_eq!(captured_second.0, "ffi-wake-device-wake");
+        assert_eq!(captured_first.1, first_public);
+        assert_eq!(
+            captured_second.1, first_public,
+            "rebuilt FFI handle must wake with the same identity key"
+        );
+        join.join().expect("mock server thread");
+        drop(wol_listener);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -24,6 +24,7 @@
 //! small enough for router and NAS deployments.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -40,6 +41,9 @@ use prismadesk_proto::{
     DeviceRole, NatType, SignalingMessage, StunProbeMessage, WakeStage, WebhookProvider,
     decode_bincode, encode_bincode,
 };
+
+/// Protected on-disk identity storage for the wake-buddy daemon.
+pub mod identity_store;
 
 /// Dependency-free async HTTP/1.1 client for smart-plug, HomeAssistant and MQTT-bridge
 /// webhooks.
@@ -176,17 +180,77 @@ pub struct WakeOutcome {
 pub struct WakeBuddy {
     /// Runtime settings supplied by the caller.
     config: BuddyConfig,
-    /// X25519 identity generated when the daemon starts; it is not persisted across runs.
+    /// Persistent X25519 identity registered with signaling, reused across restarts.
     identity: DeviceIdentity,
 }
 
 impl WakeBuddy {
-    /// Creates a buddy with the given configuration and a fresh X25519 device identity.
+    /// Resolves an optional explicit identity directory or the configured default directory.
+    fn resolve_identity_dir(identity_dir: Option<&Path>) -> std::path::PathBuf {
+        identity_dir
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(identity_store::default_identity_dir)
+    }
+
+    /// Creates a buddy with the given configuration and the persisted X25519 identity for
+    /// `config.device_id`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the persisted identity cannot be loaded; use [`WakeBuddy::try_new`] or
+    /// [`WakeBuddy::try_new_with_identity_dir`] to handle a corrupt store explicitly.
     pub fn new(config: BuddyConfig) -> Self {
-        Self {
-            config,
-            identity: DeviceIdentity::generate(),
-        }
+        Self::try_new(config).expect("load persisted wake-buddy identity")
+    }
+
+    /// Creates a buddy using the default identity directory.
+    ///
+    /// A missing record is created on first run, a legacy plaintext record is upgraded in place,
+    /// and a corrupt, mismatched or unreadable record fails closed instead of rotating the key.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the identity record cannot be loaded or created.
+    pub fn try_new(config: BuddyConfig) -> Result<Self> {
+        Self::try_new_with_identity_dir(config, None)
+    }
+
+    /// Creates a buddy using an explicit identity directory.
+    ///
+    /// `identity_dir == None` resolves `PRISMADESK_IDENTITY_DIR` or the per-user data directory.
+    /// The identity is stored under the `wake-buddy` namespace keyed by `config.device_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the identity record cannot be loaded or created.
+    pub fn try_new_with_identity_dir(
+        config: BuddyConfig,
+        identity_dir: Option<&Path>,
+    ) -> Result<Self> {
+        let dir = Self::resolve_identity_dir(identity_dir);
+        let identity = identity_store::load_or_create(&dir, "wake-buddy", &config.device_id)
+            .map_err(|err| anyhow!(err.to_string()))?;
+        Ok(Self { config, identity })
+    }
+
+    /// Explicitly rotates the persisted wake-buddy identity after user confirmation.
+    ///
+    /// The CLI exposes this as `--rotate-identity`; calling this API is the user confirmation.
+    /// It overwrites any existing or corrupted record with a fresh key. Server-side pin
+    /// validation is unchanged, so an operator may need to release the old server pin before
+    /// the new key can register under the same device id.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the rotated record cannot be protected or written.
+    pub fn rotate_persisted_identity(
+        config: &BuddyConfig,
+        identity_dir: Option<&Path>,
+    ) -> Result<()> {
+        let dir = Self::resolve_identity_dir(identity_dir);
+        identity_store::rotate(&dir, "wake-buddy", &config.device_id, true)
+            .map(|_| ())
+            .map_err(|err| anyhow!(err.to_string()))
     }
 
     /// Returns the configuration this buddy was created with.
@@ -853,5 +917,241 @@ mod tests {
         let rendered = format!("{command:?}");
         assert!(!rendered.contains("super-secret-token"), "{rendered}");
         assert!(rendered.contains("<redacted>"), "{rendered}");
+    }
+
+    fn temp_identity_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "prismadesk-wake-buddy-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp identity dir");
+        dir
+    }
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    #[cfg(windows)]
+    const PROTECTED_PREFIX: &str = "dpapi:v1:";
+    #[cfg(not(windows))]
+    const PROTECTED_PREFIX: &str = "file:v1:";
+
+    fn assert_protected_record(
+        dir: &std::path::Path,
+        device_id: &str,
+        secret: &[u8; 32],
+    ) -> String {
+        let path = identity_store::identity_path(dir, "wake-buddy", device_id);
+        let raw = std::fs::read_to_string(&path).expect("read identity record");
+        assert!(!raw.contains(&hex(secret)));
+        assert!(raw.contains(PROTECTED_PREFIX));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path)
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "identity record must be owner-only");
+        }
+        raw
+    }
+
+    async fn capture_register_public_key(listener: &tokio::net::TcpListener) -> [u8; 32] {
+        let (mut stream, peer_addr) = listener.accept().await.expect("accept");
+        let public_key = match read_maybe_encrypted_signaling_frame(&mut stream, None)
+            .await
+            .expect("register frame")
+        {
+            SignalingMessage::Register {
+                role,
+                public_key_x25519,
+                ..
+            } => {
+                assert_eq!(role, DeviceRole::LanWakeBuddy);
+                public_key_x25519
+            }
+            other => panic!("expected Register, got {other:?}"),
+        };
+        write_signaling_frame_auto(
+            &mut stream,
+            &SignalingMessage::RegisterAck {
+                ok: true,
+                observed_ip: peer_addr,
+                message: "registered".to_string(),
+            },
+            None,
+        )
+        .await
+        .expect("register ack");
+        public_key
+    }
+
+    #[tokio::test]
+    async fn f02_wake_buddy_register_reuses_persisted_identity_across_restart() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let dir = temp_identity_dir("register");
+        let config = BuddyConfig {
+            server_endpoint: addr.to_string(),
+            device_id: "test-unit".to_string(),
+            ..BuddyConfig::default()
+        };
+
+        let first = WakeBuddy::try_new_with_identity_dir(config.clone(), Some(&dir))
+            .expect("first wake-buddy");
+        let first_public = first.public_key();
+        let stored = identity_store::load(&dir, "wake-buddy", "test-unit")
+            .expect("load stored identity")
+            .expect("record exists");
+        assert_eq!(stored.public_bytes(), first_public);
+        assert_protected_record(&dir, "test-unit", &stored.secret_bytes());
+        let first_task = tokio::spawn(async move {
+            let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+            let _ = first.serve_once(shutdown_rx).await;
+        });
+        let captured_first = capture_register_public_key(&listener).await;
+        first_task.await.expect("first buddy task");
+        assert_eq!(captured_first, first_public);
+
+        // A reconstructed buddy (process restart) registers the same persisted key.
+        let second = WakeBuddy::try_new_with_identity_dir(config.clone(), Some(&dir))
+            .expect("restarted wake-buddy");
+        assert_eq!(second.public_key(), first_public);
+        let second_task = tokio::spawn(async move {
+            let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+            let _ = second.serve_once(shutdown_rx).await;
+        });
+        let captured_second = capture_register_public_key(&listener).await;
+        second_task.await.expect("second buddy task");
+        assert_eq!(
+            captured_second, first_public,
+            "restarted wake-buddy must register the persisted identity key"
+        );
+
+        // Another identity using the same device id has a different key (server rejects it).
+        let other_dir = temp_identity_dir("register-other");
+        let other = WakeBuddy::try_new_with_identity_dir(config, Some(&other_dir))
+            .expect("other wake-buddy");
+        assert_ne!(other.public_key(), first_public);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&other_dir);
+    }
+
+    #[test]
+    fn f02_wake_buddy_corrupt_identity_fails_closed_and_confirmed_rotation_recovers() {
+        let dir = temp_identity_dir("corrupt");
+        let config = BuddyConfig {
+            device_id: "test-unit".to_string(),
+            ..BuddyConfig::default()
+        };
+        let original = WakeBuddy::try_new_with_identity_dir(config.clone(), Some(&dir))
+            .expect("initial identity");
+        let original_public = original.public_key();
+        let original_secret_hex = hex(&identity_store::load(&dir, "wake-buddy", "test-unit")
+            .expect("load")
+            .expect("record")
+            .secret_bytes());
+        drop(original);
+        let path = identity_store::identity_path(&dir, "wake-buddy", "test-unit");
+        std::fs::write(&path, "truncated-corrupt-record").expect("corrupt record");
+
+        let err = WakeBuddy::try_new_with_identity_dir(config.clone(), Some(&dir))
+            .err()
+            .expect("corrupt record must fail");
+        let rendered = format!("{err:?} {err}");
+        assert!(!rendered.contains(&original_secret_hex));
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("corrupt record retained"),
+            "truncated-corrupt-record"
+        );
+
+        let err = match identity_store::rotate(&dir, "wake-buddy", "test-unit", false) {
+            Ok(_) => panic!("unconfirmed rotation must be rejected"),
+            Err(err) => err,
+        };
+        assert_eq!(
+            err,
+            identity_store::IdentityStoreError::ConfirmationRequired
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("record untouched"),
+            "truncated-corrupt-record"
+        );
+
+        WakeBuddy::rotate_persisted_identity(&config, Some(&dir)).expect("confirmed rotation");
+        let rotated = WakeBuddy::try_new_with_identity_dir(config.clone(), Some(&dir))
+            .expect("rotated wake-buddy");
+        assert_ne!(rotated.public_key(), original_public);
+        let rotated_public = rotated.public_key();
+        let rotated_secret = identity_store::load(&dir, "wake-buddy", "test-unit")
+            .expect("load rotated")
+            .expect("record")
+            .secret_bytes();
+        assert_protected_record(&dir, "test-unit", &rotated_secret);
+        drop(rotated);
+        let restarted = WakeBuddy::try_new_with_identity_dir(config, Some(&dir))
+            .expect("restarted rotated wake-buddy");
+        assert_eq!(restarted.public_key(), rotated_public);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn f02_wake_buddy_legacy_plaintext_identity_is_upgraded_and_reused() {
+        let dir = temp_identity_dir("legacy");
+        let config = BuddyConfig {
+            device_id: "legacy-buddy".to_string(),
+            ..BuddyConfig::default()
+        };
+        let secret = [0x33u8; 32];
+        let expected_public = DeviceIdentity::from_secret_bytes(secret).public_bytes();
+        let path = identity_store::identity_path(&dir, "wake-buddy", "legacy-buddy");
+        let legacy_hex = hex(&secret);
+        let legacy = format!(
+            "{{\"version\":1,\"kind\":\"wake-buddy\",\"device_id\":\"legacy-buddy\",\"identity\":\"{legacy_hex}\"}}"
+        );
+        std::fs::write(&path, legacy).expect("write legacy record");
+
+        let buddy = WakeBuddy::try_new_with_identity_dir(config.clone(), Some(&dir))
+            .expect("legacy record loads");
+        assert_eq!(buddy.public_key(), expected_public);
+        drop(buddy);
+        let upgraded = assert_protected_record(&dir, "legacy-buddy", &secret);
+        assert!(!upgraded.contains(&legacy_hex));
+        let restarted = WakeBuddy::try_new_with_identity_dir(config, Some(&dir))
+            .expect("restart upgraded wake-buddy");
+        assert_eq!(restarted.public_key(), expected_public);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn f02_wake_buddy_identity_creation_is_concurrency_safe() {
+        let dir = temp_identity_dir("concurrent");
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let dir = dir.clone();
+            let barrier = std::sync::Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                identity_store::load_or_create(&dir, "wake-buddy", "concurrent-unit")
+                    .expect("concurrent load_or_create")
+                    .public_bytes()
+            }));
+        }
+        let keys: Vec<[u8; 32]> = handles
+            .into_iter()
+            .map(|handle| handle.join().expect("join identity thread"))
+            .collect();
+        assert!(keys.iter().all(|key| *key == keys[0]));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -98,6 +98,9 @@ pub enum HostError {
     /// Signaling server rejected the host registration with this message.
     #[error("signaling rejected registration: {0}")]
     SignalingRejected(String),
+    /// Persistent device identity could not be loaded, created or rotated.
+    #[error("device identity error: {0}")]
+    Identity(String),
     /// A `host:port` address in the configuration could not be parsed.
     ///
     /// `addr` is the rejected address string and `reason` is the parser error message.
@@ -1870,6 +1873,10 @@ fn now_us() -> u64 {
         .as_micros() as u64
 }
 
+/// Protected on-disk identity storage for the standalone host.
+#[path = "identity_store.rs"]
+pub mod identity_store;
+
 /// Top-level async Windows Host daemon maintaining signaling registration with `prismadesk-serverd`
 /// and spawning encrypted P2P/Relay streaming sessions on `SignalingMessage::PunchCoordinate`.
 ///
@@ -1879,17 +1886,80 @@ fn now_us() -> u64 {
 pub struct HostRuntime {
     /// Host configuration cloned into every spawned peer session.
     config: HostConfig,
-    /// Ephemeral X25519 device identity registered with signaling and used for session ECDH.
+    /// Persistent X25519 device identity registered with signaling and used for session ECDH.
     identity: DeviceIdentity,
 }
 
 impl HostRuntime {
-    /// Creates a runtime for `config` with a freshly generated device identity.
+    /// Resolves an optional explicit identity directory or the configured default directory.
+    fn resolve_identity_dir(identity_dir: Option<&std::path::Path>) -> std::path::PathBuf {
+        identity_dir
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(identity_store::default_identity_dir)
+    }
+
+    /// Creates a runtime for `config` using the persisted host identity for `config.device_id`.
+    ///
+    /// The identity is loaded from (or created in) the default identity directory. Use
+    /// [`HostRuntime::try_new_with_identity_dir`] to select an explicit directory.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the persisted identity cannot be loaded; use [`HostRuntime::try_new`] or
+    /// [`HostRuntime::try_new_with_identity_dir`] to surface a corrupt store as an error.
     pub fn new(config: HostConfig) -> Self {
-        Self {
-            config,
-            identity: DeviceIdentity::generate(),
-        }
+        Self::try_new(config).expect("load persisted host identity")
+    }
+
+    /// Creates a runtime for `config` with the persisted host identity.
+    ///
+    /// A missing identity record is created on first run (the first-start upgrade path), a
+    /// legacy plaintext record is upgraded in place, and a corrupt, mismatched or unreadable
+    /// record fails closed instead of silently rotating the key.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HostError::Identity`] when the identity record cannot be loaded or created.
+    pub fn try_new(config: HostConfig) -> Result<Self, HostError> {
+        Self::try_new_with_identity_dir(config, None)
+    }
+
+    /// Creates a runtime for `config` using an explicit identity directory.
+    ///
+    /// `identity_dir == None` resolves `PRISMADESK_IDENTITY_DIR` or the per-user data directory.
+    /// The host identity is stored under the `host` namespace keyed by `config.device_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HostError::Identity`] when the identity record cannot be loaded or created.
+    pub fn try_new_with_identity_dir(
+        config: HostConfig,
+        identity_dir: Option<&std::path::Path>,
+    ) -> Result<Self, HostError> {
+        let dir = Self::resolve_identity_dir(identity_dir);
+        let identity = identity_store::load_or_create(&dir, "host", &config.device_id)
+            .map_err(|err| HostError::Identity(err.to_string()))?;
+        Ok(Self { config, identity })
+    }
+
+    /// Explicitly rotates the persisted host identity after user confirmation.
+    ///
+    /// The CLI exposes this as `--rotate-identity`; calling this API is the user confirmation.
+    /// It overwrites any existing or corrupted record with a fresh key. Server-side pin
+    /// validation is unchanged, so an operator may need to release the old server pin before
+    /// the new key can register under the same device id.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HostError::Identity`] when the rotated record cannot be protected or written.
+    pub fn rotate_persisted_identity(
+        config: &HostConfig,
+        identity_dir: Option<&std::path::Path>,
+    ) -> Result<(), HostError> {
+        let dir = Self::resolve_identity_dir(identity_dir);
+        identity_store::rotate(&dir, "host", &config.device_id, true)
+            .map(|_| ())
+            .map_err(|err| HostError::Identity(err.to_string()))
     }
 
     /// Returns the runtime's device identity.
@@ -3562,5 +3632,232 @@ mod tests {
             .capture_and_encode()
             .expect("tick after destroyed window");
         assert!(tick.frames.is_empty() && tick.audio_packets.is_empty());
+    }
+
+    fn temp_identity_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "prismadesk-host-{name}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp identity dir");
+        dir
+    }
+
+    fn host_identity_config(device_id: &str) -> HostConfig {
+        HostConfig {
+            device_id: device_id.to_string(),
+            ..HostConfig::default()
+        }
+    }
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    #[cfg(windows)]
+    const PROTECTED_PREFIX: &str = "dpapi:v1:";
+    #[cfg(not(windows))]
+    const PROTECTED_PREFIX: &str = "file:v1:";
+
+    fn assert_protected_record(
+        dir: &std::path::Path,
+        device_id: &str,
+        secret: &[u8; 32],
+    ) -> String {
+        let path = identity_store::identity_path(dir, "host", device_id);
+        let raw = std::fs::read_to_string(&path).expect("read identity record");
+        assert!(
+            !raw.contains(&hex(secret)),
+            "identity record must not contain the plaintext secret"
+        );
+        assert!(
+            raw.contains(PROTECTED_PREFIX),
+            "identity record must use protected storage"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path)
+                .expect("identity metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "identity record must be owner-only");
+        }
+        raw
+    }
+
+    #[test]
+    fn f02_host_identity_survives_restart_and_rejects_other_key() {
+        let dir = temp_identity_dir("restart");
+        let cfg = host_identity_config("test-unit");
+        let first = HostRuntime::try_new_with_identity_dir(cfg.clone(), Some(&dir))
+            .expect("first host identity");
+        let first_public = first.identity().public_bytes();
+        let first_secret = first.identity().secret_bytes();
+        assert_protected_record(&dir, "test-unit", &first_secret);
+        drop(first);
+
+        // A reconstructed runtime (process restart) loads the same persisted key.
+        let second = HostRuntime::try_new_with_identity_dir(cfg.clone(), Some(&dir))
+            .expect("restarted host identity");
+        assert_eq!(
+            second.identity().public_bytes(),
+            first_public,
+            "restart must reuse the persisted host identity"
+        );
+        drop(second);
+
+        let loaded = identity_store::load(&dir, "host", "test-unit")
+            .expect("load stored identity")
+            .expect("identity record exists");
+        assert_eq!(loaded.public_bytes(), first_public);
+
+        // Another identity using the same device id has a different key (server pin rejects it).
+        let other = DeviceIdentity::generate();
+        assert_ne!(other.public_bytes(), first_public);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn f02_host_corrupt_identity_fails_closed_and_confirmed_rotation_recovers() {
+        let dir = temp_identity_dir("corrupt");
+        let cfg = host_identity_config("test-unit");
+        let original_runtime = HostRuntime::try_new_with_identity_dir(cfg.clone(), Some(&dir))
+            .expect("initial identity");
+        let original_public = original_runtime.identity().public_bytes();
+        let original_secret_hex = hex(&original_runtime.identity().secret_bytes());
+        drop(original_runtime);
+        let path = identity_store::identity_path(&dir, "host", "test-unit");
+        std::fs::write(&path, "{not valid json").expect("corrupt record");
+
+        // Corruption fails closed: no silent regeneration, nothing overwritten, no secret leaked.
+        let err = HostRuntime::try_new_with_identity_dir(cfg.clone(), Some(&dir))
+            .err()
+            .expect("corrupt record must fail");
+        assert!(matches!(err, HostError::Identity(_)));
+        assert!(!err.to_string().contains(&original_secret_hex));
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("record still present"),
+            "{not valid json"
+        );
+
+        // Rotation without user confirmation is rejected and leaves the corrupt record untouched.
+        let err = match identity_store::rotate(&dir, "host", "test-unit", false) {
+            Ok(_) => panic!("unconfirmed rotation must be rejected"),
+            Err(err) => err,
+        };
+        assert_eq!(
+            err,
+            identity_store::IdentityStoreError::ConfirmationRequired
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("record untouched"),
+            "{not valid json"
+        );
+
+        // Confirmed rotation replaces the corrupt record with a fresh protected identity.
+        HostRuntime::rotate_persisted_identity(&cfg, Some(&dir)).expect("confirmed rotation");
+        let rotated_runtime = HostRuntime::try_new_with_identity_dir(cfg.clone(), Some(&dir))
+            .expect("rotated identity");
+        let rotated_public = rotated_runtime.identity().public_bytes();
+        assert_ne!(rotated_public, original_public);
+        assert_protected_record(
+            &dir,
+            "test-unit",
+            &rotated_runtime.identity().secret_bytes(),
+        );
+        drop(rotated_runtime);
+
+        let restarted =
+            HostRuntime::try_new_with_identity_dir(cfg, Some(&dir)).expect("rotated restart");
+        assert_eq!(
+            restarted.identity().public_bytes(),
+            rotated_public,
+            "rotated identity must persist across restarts"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn f02_host_legacy_plaintext_identity_is_upgraded_and_reused() {
+        let dir = temp_identity_dir("legacy");
+        let cfg = host_identity_config("legacy-host");
+        let secret = [0x11u8; 32];
+        let expected_public = DeviceIdentity::from_secret_bytes(secret).public_bytes();
+        let path = identity_store::identity_path(&dir, "host", "legacy-host");
+        let legacy_hex = hex(&secret);
+        let legacy_record = format!(
+            "{{\"version\":1,\"kind\":\"host\",\"device_id\":\"legacy-host\",\"identity\":\"{legacy_hex}\"}}"
+        );
+        std::fs::write(&path, legacy_record).expect("write legacy record");
+
+        // First start after the upgrade reads the legacy key and registers with the same identity.
+        let runtime = HostRuntime::try_new_with_identity_dir(cfg.clone(), Some(&dir))
+            .expect("legacy record loads");
+        assert_eq!(runtime.identity().public_bytes(), expected_public);
+        drop(runtime);
+
+        let upgraded = std::fs::read_to_string(&path).expect("upgraded record");
+        assert!(
+            !upgraded.contains(&legacy_hex),
+            "legacy plaintext secret must be replaced during upgrade"
+        );
+        assert!(upgraded.contains(PROTECTED_PREFIX));
+        assert_eq!(
+            identity_store::load(&dir, "host", "legacy-host")
+                .expect("load upgraded")
+                .expect("record exists")
+                .public_bytes(),
+            expected_public
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // A bare 64-hex secret file from an older writer is also upgraded in place.
+        let raw_dir = temp_identity_dir("legacy-raw");
+        let raw_cfg = host_identity_config("legacy-raw-host");
+        let raw_path = identity_store::identity_path(&raw_dir, "host", "legacy-raw-host");
+        std::fs::write(&raw_path, hex(&[0x22u8; 32])).expect("write bare hex record");
+        let runtime = HostRuntime::try_new_with_identity_dir(raw_cfg, Some(&raw_dir))
+            .expect("bare hex record loads");
+        assert_eq!(
+            runtime.identity().public_bytes(),
+            DeviceIdentity::from_secret_bytes([0x22u8; 32]).public_bytes()
+        );
+        drop(runtime);
+        let upgraded = std::fs::read_to_string(&raw_path).expect("upgraded bare record");
+        assert!(!upgraded.contains(&hex(&[0x22u8; 32])));
+        assert!(upgraded.contains(PROTECTED_PREFIX));
+        let _ = std::fs::remove_dir_all(&raw_dir);
+    }
+
+    #[test]
+    fn f02_host_identity_creation_is_concurrency_safe() {
+        let dir = temp_identity_dir("concurrent");
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let dir = dir.clone();
+            let barrier = std::sync::Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                identity_store::load_or_create(&dir, "host", "concurrent-unit")
+                    .expect("concurrent load_or_create")
+                    .public_bytes()
+            }));
+        }
+        let keys: Vec<[u8; 32]> = handles
+            .into_iter()
+            .map(|handle| handle.join().expect("join identity thread"))
+            .collect();
+        assert!(
+            keys.iter().all(|key| *key == keys[0]),
+            "concurrent creations must converge on one persisted identity"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

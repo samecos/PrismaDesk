@@ -215,12 +215,18 @@ typedef void (*PrismaAudioCallback)(
  * @brief Creates a new client engine handle.
  *
  * @param device_id Optional NUL-terminated UTF-8 device id. If NULL, blank or invalid UTF-8, a
- *                  random id of the form `prisma-client-xxxxxxxx` is generated; otherwise the
- *                  trimmed value is used. The handle starts with a fresh X25519 identity, no
- *                  cluster configuration, no session and clipboard policy `Bidirectional`.
+ *                  random id of the form `prisma-client-xxxxxxxx` is generated and the handle
+ *                  uses a fresh ephemeral X25519 identity; otherwise the trimmed value is used
+ *                  and the handle loads (or creates on first use) the protected persistent
+ *                  X25519 identity for that device id (machine-scoped DPAPI on Windows,
+ *                  owner-only file permissions on Unix). The handle starts with no cluster
+ *                  configuration, no session and clipboard policy `Bidirectional`.
  * @return A new handle owned by the caller (release with prismadesk_client_destroy()), or NULL
+ *         if the persisted identity is corrupt/unreadable (it is never replaced implicitly) or
  *         if the internal Tokio runtime could not be created.
- * @note Thread-safe. The returned handle is independent of the caller thread.
+ * @note Thread-safe. The returned handle is independent of the caller thread. Rotating a lost or
+ *       corrupted identity requires an explicit confirmed rotation in the owning tool; server
+ *       identity-pin validation remains in force until an operator releases the old pin.
  */
 PrismaClientHandle* prismadesk_client_create(const char* device_id);
 
@@ -368,7 +374,9 @@ int32_t prismadesk_client_register_audio_callback(
  *
  * Parses `wake_plan_json` as a `WakeHostPlan` and spawns a task that runs the wake plan (direct
  * WAN/LAN WoL, local smart-plug webhooks, and signaling dispatch of server methods) using the
- * configured cluster, if any. Progress is delivered as JSON `UiEvent::WakeProgress` entries
+ * configured cluster, if any. The signaling wake-controller registration (`{device_id}-wake`)
+ * reuses the handle's persisted X25519 identity, so repeated wake requests and rebuilt handles
+ * keep the same identity key. Progress is delivered as JSON `UiEvent::WakeProgress` entries
  * through prismadesk_client_poll_ui_event_json(); the event queue holds at most 1024 entries
  * and drops the oldest. Returns immediately after spawning; plan failures are reported as
  * queued progress events.
