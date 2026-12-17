@@ -1088,7 +1088,7 @@ pub async fn connect(
     let audio_packets_dropped = Arc::new(AtomicU64::new(0));
     let audio_last_pts_us = Arc::new(AtomicU64::new(0));
 
-    let callbacks = build_callbacks(
+    let mut callbacks = build_callbacks(
         Arc::clone(&tracks),
         Arc::clone(&events),
         Some(Arc::clone(&cursor)),
@@ -1098,6 +1098,22 @@ pub async fn connect(
         Arc::clone(&audio_packets_dropped),
         Arc::clone(&audio_last_pts_us),
     );
+    // Remember the session's own failure detail so a handshake-stage host failure (for example
+    // encoder initialization) is reported as a host failure instead of a rejected password.
+    let last_failure_detail: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    if let Some(on_ui_event) = callbacks.on_ui_event.take() {
+        let failure_sink = Arc::clone(&last_failure_detail);
+        callbacks.on_ui_event = Some(Arc::new(move |event: UiEvent| {
+            if let UiEvent::ConnectionStateChanged {
+                state: SessionConnectionState::Failed,
+                detail,
+            } = &event
+            {
+                *failure_sink.lock() = Some(detail.clone());
+            }
+            on_ui_event(event);
+        }));
+    }
 
     let session = match request.route {
         Route::Lan {
@@ -1155,6 +1171,10 @@ pub async fn connect(
             SessionConnectionState::Connected => break,
             SessionConnectionState::Failed | SessionConnectionState::Disconnected => {
                 session.disconnect();
+                let detail = last_failure_detail.lock().take().unwrap_or_default();
+                if detail.to_lowercase().contains("host capture/encode failed") {
+                    return Err(format!("连接失败：宿主采集或编码失败（{detail}）").into());
+                }
                 return Err(
                     "连接失败：对方拒绝了访问密码（请核对对方设备页显示的访问密码）或会话已结束"
                         .into(),
@@ -1318,6 +1338,8 @@ fn describe_error(raw: &str) -> String {
     {
         "连接失败：对方没有响应。请确认对方已开启「受控主机模式」、与你在同一局域网，".to_string()
             + "且防火墙允许 prismadesk-desktop 的 UDP 21120/21121 端口。"
+    } else if raw.contains("host capture/encode failed") {
+        format!("连接失败：宿主采集或编码失败（{raw}）")
     } else if raw.contains("invalid access password") || raw.contains("Authentication rejected") {
         "连接失败：对方拒绝了访问密码，请核对对方设备页显示的访问密码。".to_string()
     } else {
@@ -1696,5 +1718,15 @@ mod tests {
         assert!(rendered.contains("主机公钥指纹不匹配"));
         assert!(rendered.contains("重置钉扎"));
         assert!(rendered.contains(raw));
+    }
+
+    #[test]
+    fn host_capture_or_encode_failure_is_not_explained_as_a_rejected_password() {
+        let raw =
+            "Authentication rejected: host capture/encode failed: encoder initialization failed";
+        let rendered = describe_error(raw);
+        assert!(rendered.contains("宿主采集或编码失败"));
+        assert!(rendered.contains(raw));
+        assert!(!rendered.contains("访问密码"));
     }
 }
