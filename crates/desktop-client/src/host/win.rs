@@ -19,7 +19,7 @@
 //! neither wakes the physical displays nor clears the privacy flag.
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
 use std::io::{Read, Write};
 use std::path::PathBuf;
@@ -129,7 +129,8 @@ pub struct WinBackend {
     gpu: GpuCapabilityProfile,
     /// D3D11 device of the DXGI capture backend; only read on the media thread.
     d3d11_device: *mut c_void,
-    /// Current display topology; replaced by `apply_virtual_display`.
+    /// Current display topology; replaced by `apply_virtual_display` and
+    /// `apply_physical_topology`.
     topology: DisplayTopology,
     /// Owns IDD virtual displays, privacy blanking and display-mapping reconciliation.
     virtual_display: RefCell<VirtualDisplayController>,
@@ -754,6 +755,44 @@ fn encode_software<E: SoftwareEncode>(
     Ok(frames)
 }
 
+/// Overlays the latest hotplug-observed physical descriptors onto a command result.
+///
+/// Commands that do not re-read the OS (such as privacy mode changes) build their returned
+/// topology from the virtual-display controller, whose physical descriptors may predate a
+/// physical hotplug. Physical descriptors are taken from `latest_topology` while virtual outputs
+/// and the privacy flag come from `command_topology`. Virtual outputs are never added, removed or
+/// reordered by this helper.
+fn overlay_latest_physical_displays(
+    latest_topology: &DisplayTopology,
+    mut command_topology: DisplayTopology,
+) -> DisplayTopology {
+    let virtual_by_id: BTreeMap<u32, DisplayDescriptor> = command_topology
+        .displays
+        .iter()
+        .filter(|display| display.is_virtual_idd)
+        .map(|display| (display.display_id, display.clone()))
+        .collect();
+    let mut displays = Vec::with_capacity(latest_topology.displays.len() + virtual_by_id.len());
+    let mut seen_virtual = BTreeSet::new();
+    for existing in &latest_topology.displays {
+        if existing.is_virtual_idd {
+            if let Some(updated) = virtual_by_id.get(&existing.display_id) {
+                displays.push(updated.clone());
+                seen_virtual.insert(existing.display_id);
+            }
+        } else {
+            displays.push(existing.clone());
+        }
+    }
+    for (display_id, updated) in virtual_by_id {
+        if !seen_virtual.contains(&display_id) {
+            displays.push(updated);
+        }
+    }
+    command_topology.displays = displays;
+    command_topology
+}
+
 impl HostBackend for WinBackend {
     /// Returns `true`: this backend supports full `ReconcileClientDisplays` requests and
     /// records a display-mapping report for them.
@@ -776,8 +815,83 @@ impl HostBackend for WinBackend {
     }
 
     /// Returns a clone of the current display topology.
+    ///
+    /// Physical descriptors come from the hotplug-updated cached topology, while the privacy
+    /// flag is read from the virtual-display controller so asynchronous privacy observations are
+    /// still reflected without making the controller reconcile physical hotplug state.
     fn topology(&self) -> DisplayTopology {
-        self.virtual_display.borrow().topology().clone()
+        let mut topology = self.topology.clone();
+        topology.privacy_blank_screen = self
+            .virtual_display
+            .borrow()
+            .topology()
+            .privacy_blank_screen;
+        topology
+    }
+
+    /// Re-enumerates physical displays without committing a topology change.
+    ///
+    /// Dry-run sessions keep their cached topology so diagnostics never touch the real desktop.
+    /// The DXGI path installs a fresh read-only OS snapshot (including IDD identities) so newly
+    /// attached outputs become capturable, while the GDI path only observes the monitors.
+    fn enumerate_physical_topology(&mut self) -> Result<DisplayTopology, String> {
+        if self._dry_run {
+            return Ok(self.topology());
+        }
+        match &self.capture {
+            Capture::Dxgi(dxgi) => dxgi.enumerate_displays().map_err(|err| err.to_string()),
+            Capture::Gdi(gdi) => Ok(gdi.observe_displays()),
+        }
+    }
+
+    /// Commits a merged physical-topology update without touching IDD lifecycle state.
+    ///
+    /// `topology` already carries the session's virtual IDD descriptors, privacy flag and Seamless
+    /// sandbox markers verbatim. The virtual-display controller is deliberately not committed:
+    /// polling must not advance Confirmed ownership to Appeared, retain or release RemovalPending
+    /// ownership, prune `idd_identities` or pending-create cleanup records, or rebuild virtual
+    /// outputs. Only physical capture bindings are refreshed here: disappeared DXGI outputs and
+    /// pending cursors are pruned, GDI surfaces/cursor state follow the physical set, and the
+    /// input mapper is updated from the merged topology.
+    fn apply_physical_topology(&mut self, topology: DisplayTopology) {
+        let previous_physical_ids: BTreeSet<u32> = self
+            .topology
+            .displays
+            .iter()
+            .filter(|display| !display.is_virtual_idd)
+            .map(|display| display.display_id)
+            .collect();
+        let next_physical_ids: BTreeSet<u32> = topology
+            .displays
+            .iter()
+            .filter(|display| !display.is_virtual_idd)
+            .map(|display| display.display_id)
+            .collect();
+        let removed_displays: Vec<u32> = previous_physical_ids
+            .difference(&next_physical_ids)
+            .copied()
+            .collect();
+        for display_id in removed_displays {
+            self.latest_cursor.remove(&display_id);
+        }
+        match &mut self.capture {
+            Capture::Dxgi(dxgi) => {
+                if !self._dry_run {
+                    let identities = self.virtual_display.borrow().idd_os_identity_snapshot();
+                    if let Err(error) =
+                        dxgi.refresh_display_topology_with_idd_identities(&identities)
+                    {
+                        warn!(
+                            %error,
+                            "failed to release disappeared DXGI capture bindings after physical topology change"
+                        );
+                    }
+                }
+            }
+            Capture::Gdi(gdi) => gdi.apply_physical_topology(&topology),
+        }
+        self.topology = topology;
+        self.input.mapper_mut().update_from_topology(&self.topology);
     }
 
     /// Creates or reconfigures the encoder for `display_id`.
@@ -941,6 +1055,7 @@ impl HostBackend for WinBackend {
         self.quality_reports.remove(&display_id);
         self.profiles.remove(&display_id);
         self.gdi_last_frame_ids.remove(&display_id);
+        self.latest_cursor.remove(&display_id);
         if let Capture::Gdi(ref mut gdi) = self.capture {
             gdi.remove_surface(display_id);
         }
@@ -1297,6 +1412,13 @@ impl HostBackend for WinBackend {
             }
             virtual_display.commit_display_topology(actual.clone());
             topo = actual;
+        }
+        let refreshed_from_os = matches!(&self.capture, Capture::Gdi(_))
+            || (changes_idd_outputs && !self._dry_run && matches!(&self.capture, Capture::Dxgi(_)));
+        if !refreshed_from_os {
+            // Commands that do not re-read the OS (for example privacy changes) return the
+            // controller's cached physical descriptors, which can predate a physical hotplug.
+            topo = overlay_latest_physical_displays(&self.topology, topo);
         }
         self.topology = topo.clone();
         self.input.mapper_mut().update_from_topology(&self.topology);
@@ -2103,9 +2225,9 @@ impl GdiCapture {
     /// only if no physical monitor handle is returned.
     ///
     /// Display ids are the enumeration indices; an empty device name becomes a numbered label,
-    /// and the first display is forced primary if none is flagged. Cached `displays` are
-    /// replaced with the new list.
-    fn refresh_displays(&mut self) -> DisplayTopology {
+    /// and the first display is forced primary if none is flagged. This observation is read-only:
+    /// the cached display list and surfaces are not modified.
+    fn observe_displays(&self) -> DisplayTopology {
         let enumerated = enumerate_physical_gdi_monitors();
         let mut displays = Vec::new();
 
@@ -2164,10 +2286,53 @@ impl GdiCapture {
         if !displays.is_empty() && !displays.iter().any(|d| d.is_primary) {
             displays[0].is_primary = true;
         }
-        self.displays = displays.clone();
         DisplayTopology {
             displays,
             privacy_blank_screen: PRIVACY_BLANK_ACTIVE.load(Ordering::Acquire),
+        }
+    }
+
+    /// Enumerates physical monitors and replaces the cached display list with the result.
+    fn refresh_displays(&mut self) -> DisplayTopology {
+        let topology = self.observe_displays();
+        self.displays = topology.displays.clone();
+        topology
+    }
+
+    /// Applies a merged topology to the cached physical descriptors, surfaces and cursor state.
+    ///
+    /// Virtual IDD outputs are skipped because GDI capture only targets physical monitors.
+    /// Existing surfaces are reused when geometry is unchanged and replaced otherwise; surfaces
+    /// and cursor state of disappeared physical monitors are released immediately so stale GDI
+    /// bindings are not kept until the next bind or session end.
+    fn apply_physical_topology(&mut self, topology: &DisplayTopology) {
+        let displays: Vec<DisplayDescriptor> = topology
+            .displays
+            .iter()
+            .filter(|display| !display.is_virtual_idd)
+            .cloned()
+            .collect();
+        let physical_ids: BTreeSet<u32> =
+            displays.iter().map(|display| display.display_id).collect();
+        self.surfaces
+            .retain(|display_id, _| physical_ids.contains(display_id));
+        self.cursor_states
+            .retain(|display_id, _| physical_ids.contains(display_id));
+        self.displays = displays.clone();
+        for descriptor in &displays {
+            if let Err(error) = self.ensure_surface(
+                descriptor.display_id,
+                descriptor.desktop_x,
+                descriptor.desktop_y,
+                descriptor.width as i32,
+                descriptor.height as i32,
+            ) {
+                warn!(
+                    display_id = descriptor.display_id,
+                    %error,
+                    "GDI display surface update failed after physical topology change"
+                );
+            }
         }
     }
 
@@ -3394,5 +3559,209 @@ mod tests {
         assert!(back.visible);
         assert!(back.shape.is_some());
         assert_ne!(back.shape_hash, first.shape_hash);
+    }
+
+    fn win_test_physical_descriptor(
+        display_id: u32,
+        is_primary: bool,
+        desktop_x: i32,
+        width: u32,
+        height: u32,
+    ) -> DisplayDescriptor {
+        DisplayDescriptor {
+            display_id,
+            name: format!("DISPLAY{display_id}"),
+            gpu_adapter_name: "test-gdi".into(),
+            is_primary,
+            is_virtual_idd: false,
+            is_seamless_sandbox: false,
+            desktop_x,
+            desktop_y: 0,
+            width,
+            height,
+            refresh_hz: 60,
+            dpi_scale_percent: 100,
+            hdr_enabled: false,
+        }
+    }
+
+    fn win_test_virtual_descriptor(display_id: u32, desktop_x: i32) -> DisplayDescriptor {
+        DisplayDescriptor {
+            display_id,
+            name: format!("PRISMA_IDD_{display_id}"),
+            gpu_adapter_name: "PrismaDesk Indirect Display Driver (IDD)".into(),
+            is_primary: false,
+            is_virtual_idd: true,
+            is_seamless_sandbox: false,
+            desktop_x,
+            desktop_y: 0,
+            width: 1280,
+            height: 720,
+            refresh_hz: 60,
+            dpi_scale_percent: 100,
+            hdr_enabled: false,
+        }
+    }
+
+    #[test]
+    fn overlay_latest_physical_displays_keeps_latest_physical_and_command_virtual_outputs() {
+        let latest = DisplayTopology {
+            displays: vec![
+                win_test_physical_descriptor(0, true, 0, 2560, 1440),
+                win_test_physical_descriptor(1, false, 2560, 1024, 768),
+                win_test_virtual_descriptor(100, 3584),
+            ],
+            privacy_blank_screen: false,
+        };
+        let command = DisplayTopology {
+            displays: vec![
+                win_test_physical_descriptor(0, true, 0, 1920, 1080),
+                win_test_virtual_descriptor(100, 1920),
+                win_test_virtual_descriptor(102, 4480),
+            ],
+            privacy_blank_screen: true,
+        };
+        let overlaid = overlay_latest_physical_displays(&latest, command);
+        assert!(overlaid.privacy_blank_screen);
+        let ids: Vec<u32> = overlaid.displays.iter().map(|d| d.display_id).collect();
+        assert_eq!(ids, vec![0, 1, 100, 102]);
+        assert_eq!(overlaid.displays[0].width, 2560, "latest physical wins");
+        assert_eq!(
+            overlaid.displays[1].width, 1024,
+            "hotplug-added physical kept"
+        );
+        assert_eq!(
+            overlaid.displays[2].desktop_x, 1920,
+            "command virtual descriptor wins at its latest position"
+        );
+        assert_eq!(overlaid.displays[3].display_id, 102);
+
+        let mut removed_virtual_command = DisplayTopology {
+            displays: vec![
+                win_test_physical_descriptor(0, true, 0, 1920, 1080),
+                win_test_virtual_descriptor(102, 4480),
+            ],
+            privacy_blank_screen: false,
+        };
+        removed_virtual_command.privacy_blank_screen = false;
+        let overlaid = overlay_latest_physical_displays(&latest, removed_virtual_command);
+        let ids: Vec<u32> = overlaid.displays.iter().map(|d| d.display_id).collect();
+        assert_eq!(
+            ids,
+            vec![0, 1, 102],
+            "a virtual output removed by the command is not resurrected"
+        );
+    }
+
+    #[test]
+    fn physical_apply_does_not_mutate_virtual_controller_topology_or_identities() {
+        let mut backend = gdi_test_backend();
+        let controller_topology = backend
+            .virtual_display
+            .get_mut()
+            .apply_command(VirtualDisplayCommand::CreateMonitor {
+                width: 1280,
+                height: 720,
+                refresh_hz: 60,
+                dpi_scale_percent: 100,
+                hdr: false,
+                for_seamless_sandbox: false,
+            })
+            .expect("dry-run virtual display creation");
+        backend.topology = controller_topology.clone();
+        backend
+            .input
+            .mapper_mut()
+            .update_from_topology(&backend.topology);
+        let controller_before = backend.virtual_display.borrow().topology().clone();
+        let identities_before = backend.virtual_display.borrow().idd_os_identity_snapshot();
+        let virtual_before = controller_before
+            .displays
+            .iter()
+            .find(|display| display.is_virtual_idd)
+            .cloned()
+            .expect("session-owned virtual display");
+
+        // Dry-run enumeration returns the cached backend topology without touching the
+        // virtual-display controller.
+        let enumerated = backend
+            .enumerate_physical_topology()
+            .expect("dry-run physical enumeration");
+        assert_eq!(enumerated.displays, backend.topology.displays);
+        assert_eq!(
+            backend.virtual_display.borrow().topology(),
+            &controller_before
+        );
+
+        // A confirmed physical hotplug removes physical display 0 while the session keeps the
+        // virtual output descriptor. Applying this must not call any virtual controller commit.
+        let merged = DisplayTopology {
+            displays: vec![virtual_before.clone()],
+            privacy_blank_screen: false,
+        };
+        backend.apply_physical_topology(merged.clone());
+        assert_eq!(
+            backend.virtual_display.borrow().topology(),
+            &controller_before,
+            "poll-driven apply must not commit controller topology or drop its stale physical entry"
+        );
+        assert_eq!(
+            backend.virtual_display.borrow().idd_os_identity_snapshot(),
+            identities_before,
+            "poll-driven apply must not rewrite IDD identities"
+        );
+        let visible = backend.topology();
+        assert_eq!(visible.displays, merged.displays);
+        assert_eq!(
+            visible
+                .displays
+                .iter()
+                .find(|display| display.is_virtual_idd),
+            Some(&virtual_before)
+        );
+        match &backend.capture {
+            Capture::Gdi(gdi) => {
+                assert!(
+                    gdi.displays.is_empty(),
+                    "GDI physical cache follows the merged physical set only"
+                );
+                assert!(gdi.surfaces.is_empty());
+            }
+            Capture::Dxgi(_) => panic!("test backend uses GDI capture"),
+        }
+    }
+
+    #[test]
+    fn gdi_physical_apply_releases_disappeared_surface_and_cursor_state() {
+        let physical = win_test_physical_descriptor(0, true, 0, 64, 64);
+        let mut gdi = GdiCapture {
+            adapter_name: "test-gdi".into(),
+            screen_dc: ptr::null_mut(),
+            displays: vec![physical.clone()],
+            surfaces: BTreeMap::new(),
+            cursor_states: BTreeMap::new(),
+        };
+        let surface = GdiMonitorSurface::new(ptr::null_mut(), 0, 0, 4, 4)
+            .expect("create a tiny off-screen DIB surface without touching the desktop");
+        gdi.surfaces.insert(physical.display_id, surface);
+        gdi.cursor_states
+            .insert(physical.display_id, GdiCursorState::default());
+        let removed = DisplayTopology {
+            displays: vec![win_test_virtual_descriptor(100, 0)],
+            privacy_blank_screen: false,
+        };
+        gdi.apply_physical_topology(&removed);
+        assert!(
+            gdi.surfaces.is_empty(),
+            "disappeared output must release its GDI surface immediately"
+        );
+        assert!(
+            gdi.cursor_states.is_empty(),
+            "disappeared output must release its cursor state immediately"
+        );
+        assert!(
+            gdi.displays.is_empty(),
+            "virtual outputs are not GDI targets"
+        );
     }
 }
