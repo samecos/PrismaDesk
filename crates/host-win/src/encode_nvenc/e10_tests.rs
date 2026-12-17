@@ -954,3 +954,346 @@ fn e10_lossless_profiles_report_intra_refresh_false() {
     assert_eq!(adaptive.quality_mode, EncodeQualityMode::AdaptiveWan);
     assert!(adaptive.intra_refresh);
 }
+
+/// Client wire capabilities only carry bools: the host cannot tell a codec confirmed by the
+/// decoder probe from an inconclusive `Unknown` probe that the desktop client conservatively
+/// declares as supported (`Chroma420Caps { hevc: true, av1: true }` from
+/// `h264: Unsupported, hevc: Supported, av1: Unknown`).
+fn h264_unsupported_hevc_confirmed_av1_unknown_client() -> ClientCodecCaps {
+    ClientCodecCaps {
+        supports_420: Some(Chroma420Caps {
+            h264: false,
+            hevc: true,
+            av1: true,
+        }),
+        ..ClientCodecCaps::default()
+    }
+}
+
+#[test]
+fn e10_host_420_capability_bits_require_driver_confirmation() {
+    // Adapter names never establish HEVC 4:2:0 or AV1 4:2:0 support.
+    for adapter in [
+        "NVIDIA GeForce RTX 5070 Ti",
+        "NVIDIA GeForce RTX 4090",
+        "Intel Arc A770",
+        "AMD Radeon RX 7900 XTX",
+    ] {
+        let profile = GpuCapabilityProfile::detect_from_adapter_name(adapter);
+        assert!(!profile.supports_hevc_420, "{adapter}");
+        assert!(!profile.supports_av1_420, "{adapter}");
+    }
+
+    let mut host = GpuCapabilityProfile::detect_from_adapter_name("NVIDIA GeForce RTX 5070 Ti");
+    let hevc_only = ClientCodecCaps {
+        supports_420: Some(Chroma420Caps {
+            h264: false,
+            hevc: true,
+            av1: false,
+        }),
+        ..ClientCodecCaps::default()
+    };
+
+    // Without the real HEVC 4:2:0 host bit, HEVC is treated as unsupported.
+    let unconfirmed = NvencSessionConfig::negotiate(
+        &host,
+        &hevc_only,
+        EncodeQualityMode::AdaptiveWan,
+        1920,
+        1080,
+        60,
+        40_000,
+    );
+    assert_eq!(unconfirmed.codec, VideoCodec::H264);
+    assert_eq!(unconfirmed.chroma, ChromaFormat::Yuv420);
+    assert!(unconfirmed.is_known_undecodable());
+    assert!(unconfirmed
+        .degradation_reason
+        .is_some_and(|reason| reason.contains("no codec in common")));
+
+    // A driver probe confirms HEVC 4:2:0 while leaving AV1 4:2:0 unconfirmed.
+    host.apply_driver_caps(&NvencDriverCaps {
+        hevc_444: true,
+        hevc_lossless: true,
+        hevc_10bit: false,
+        av1_444: false,
+        hevc_420: true,
+        av1_420: false,
+    });
+    assert!(host.supports_hevc_420);
+    assert!(!host.supports_av1_420);
+    let confirmed = NvencSessionConfig::negotiate(
+        &host,
+        &hevc_only,
+        EncodeQualityMode::AdaptiveWan,
+        1920,
+        1080,
+        60,
+        40_000,
+    );
+    assert_eq!(confirmed.codec, VideoCodec::Hevc);
+    assert_eq!(confirmed.chroma, ChromaFormat::Yuv420);
+    assert!(!confirmed.allow_h264_fallback);
+    assert_eq!(confirmed.negotiated_420_chain, vec![VideoCodec::Hevc]);
+
+    // AV1-only clients never get AV1 from the adapter name or an unconfirmed host bit.
+    let av1_only = ClientCodecCaps {
+        supports_420: Some(Chroma420Caps {
+            h264: false,
+            hevc: false,
+            av1: true,
+        }),
+        ..ClientCodecCaps::default()
+    };
+    let no_av1 = NvencSessionConfig::negotiate(
+        &host,
+        &av1_only,
+        EncodeQualityMode::AdaptiveWan,
+        1920,
+        1080,
+        60,
+        40_000,
+    );
+    assert_eq!(no_av1.codec, VideoCodec::H264);
+    assert_eq!(no_av1.chroma, ChromaFormat::Yuv420);
+    assert!(no_av1.is_known_undecodable());
+
+    host.apply_driver_caps(&NvencDriverCaps {
+        hevc_420: true,
+        av1_420: true,
+        ..NvencDriverCaps::default()
+    });
+    assert!(host.supports_av1_420);
+    let with_av1 = NvencSessionConfig::negotiate(
+        &host,
+        &av1_only,
+        EncodeQualityMode::AdaptiveWan,
+        1920,
+        1080,
+        60,
+        40_000,
+    );
+    assert_eq!(with_av1.codec, VideoCodec::Av1);
+    assert_eq!(with_av1.chroma, ChromaFormat::Yuv420);
+    assert_eq!(with_av1.negotiated_420_chain, vec![VideoCodec::Av1]);
+}
+
+#[test]
+fn e10_420_fallback_chain_lands_on_confirmed_hevc_when_av1_is_unknown() {
+    let host = GpuCapabilityProfile::rtx_5070_ti();
+    let client = h264_unsupported_hevc_confirmed_av1_unknown_client();
+
+    // AdaptiveWan prefers AV1 first because the client declared AV1 4:2:0 (its wire bool cannot
+    // express "Unknown"); a first-frame failure must then advance to the HEVC 4:2:0 profile
+    // confirmed by both sides.
+    let adaptive = NvencSessionConfig::negotiate(
+        &host,
+        &client,
+        EncodeQualityMode::AdaptiveWan,
+        1920,
+        1080,
+        60,
+        40_000,
+    );
+    assert_eq!(adaptive.codec, VideoCodec::Av1);
+    assert_eq!(adaptive.chroma, ChromaFormat::Yuv420);
+    assert!(!adaptive.allow_h264_fallback);
+    assert_eq!(
+        adaptive.negotiated_420_chain,
+        vec![VideoCodec::Av1, VideoCodec::Hevc]
+    );
+    let hevc_fallback = adaptive
+        .fallback_after_first_frame_failure()
+        .expect("AV1 failure must fall back to the confirmed HEVC 4:2:0 codec");
+    assert_eq!(hevc_fallback.codec, VideoCodec::Hevc);
+    assert_eq!(hevc_fallback.chroma, ChromaFormat::Yuv420);
+    assert!(!hevc_fallback.allow_h264_fallback);
+    assert!(!hevc_fallback.dual_nv12_mode);
+    assert_eq!(
+        hevc_fallback.requested_quality_mode,
+        EncodeQualityMode::AdaptiveWan
+    );
+    assert!(hevc_fallback
+        .degradation_reason
+        .is_some_and(|reason| reason.contains("first frame") && reason.contains("confirmed")));
+    assert!(
+        hevc_fallback.fallback_after_first_frame_failure().is_none(),
+        "HEVC is the last confirmed member; the client refused H.264 4:2:0"
+    );
+
+    // Visual-lossless and hardware-lossless tiers already prefer the confirmed HEVC 4:2:0.
+    for mode in [
+        EncodeQualityMode::VisualLossless444,
+        EncodeQualityMode::HardwareLossless,
+    ] {
+        let cfg = NvencSessionConfig::negotiate(&host, &client, mode, 1920, 1080, 60, 40_000);
+        assert_eq!(cfg.codec, VideoCodec::Hevc, "{mode:?}");
+        assert_eq!(cfg.chroma, ChromaFormat::Yuv420, "{mode:?}");
+        assert!(!cfg.allow_h264_fallback, "{mode:?}");
+        assert_eq!(
+            cfg.negotiated_420_chain,
+            vec![VideoCodec::Hevc, VideoCodec::Av1],
+            "{mode:?}"
+        );
+    }
+
+    // End-to-end through the first-frame fallback wrapper: the initial AV1 4:2:0 session fails
+    // and the replacement HEVC 4:2:0 encoder emits the first frame.
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let mut encoder = one_shot_encoder(adaptive.clone(), false, events.clone());
+    let outputs = encoder
+        .encode_frame(&test_frame(), false)
+        .expect("the confirmed HEVC 4:2:0 fallback produces the first frame");
+    assert_eq!(outputs.len(), 1);
+    assert!(outputs[0].is_keyframe);
+    assert_eq!(encoder.config().codec, VideoCodec::Hevc);
+    assert_eq!(encoder.config().chroma, ChromaFormat::Yuv420);
+    assert!(!encoder.config().allow_h264_fallback);
+    let announced = encoder
+        .take_fallback_config()
+        .expect("the HEVC fallback configuration must be re-announced");
+    assert_eq!(announced.codec, VideoCodec::Hevc);
+    assert_eq!(announced.chroma, ChromaFormat::Yuv420);
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec![
+            EncoderEvent::Encode {
+                codec: VideoCodec::Av1,
+                force_idr: false,
+            },
+            EncoderEvent::Create(VideoCodec::Hevc, ChromaFormat::Yuv420),
+            EncoderEvent::ForceKeyframe(VideoCodec::Hevc),
+            EncoderEvent::Encode {
+                codec: VideoCodec::Hevc,
+                force_idr: true,
+            },
+        ]
+    );
+
+    // When the confirmed HEVC fallback also fails, the track becomes terminal without
+    // attempting the H.264 baseline the client refused.
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let mut failing = one_shot_encoder(adaptive, true, events.clone());
+    let err = failing
+        .encode_frame(&test_frame(), false)
+        .expect_err("the confirmed HEVC fallback is injected to fail as well");
+    assert!(err.is_terminal());
+    assert_eq!(failing.config().codec, VideoCodec::Hevc);
+    assert!(failing.take_fallback_config().is_none());
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec![
+            EncoderEvent::Encode {
+                codec: VideoCodec::Av1,
+                force_idr: false,
+            },
+            EncoderEvent::Create(VideoCodec::Hevc, ChromaFormat::Yuv420),
+            EncoderEvent::ForceKeyframe(VideoCodec::Hevc),
+            EncoderEvent::Encode {
+                codec: VideoCodec::Hevc,
+                force_idr: true,
+            },
+        ],
+        "no H.264 encoder may be created for a client that declared H.264 4:2:0 undecodable"
+    );
+}
+
+#[test]
+fn e10_420_fallback_chain_walks_confirmed_codecs_before_baseline() {
+    let host = GpuCapabilityProfile::rtx_5070_ti();
+    let all_420 = ClientCodecCaps {
+        supports_420: Some(Chroma420Caps {
+            h264: true,
+            hevc: true,
+            av1: true,
+        }),
+        ..ClientCodecCaps::default()
+    };
+    let config = NvencSessionConfig::negotiate(
+        &host,
+        &all_420,
+        EncodeQualityMode::AdaptiveWan,
+        1920,
+        1080,
+        60,
+        40_000,
+    );
+    assert_eq!(config.codec, VideoCodec::Av1);
+    assert_eq!(config.chroma, ChromaFormat::Yuv420);
+    assert_eq!(
+        config.negotiated_420_chain,
+        vec![VideoCodec::Av1, VideoCodec::Hevc, VideoCodec::H264]
+    );
+    let hevc = config
+        .fallback_after_first_frame_failure()
+        .expect("AV1 failure retries the confirmed HEVC 4:2:0 before the baseline");
+    assert_eq!(hevc.codec, VideoCodec::Hevc);
+    assert_eq!(hevc.chroma, ChromaFormat::Yuv420);
+    assert!(hevc.allow_h264_fallback);
+    let h264 = hevc
+        .fallback_after_first_frame_failure()
+        .expect("HEVC failure finally retries the H.264 4:2:0 baseline");
+    assert_eq!(h264.codec, VideoCodec::H264);
+    assert_eq!(h264.chroma, ChromaFormat::Yuv420);
+    assert!(h264
+        .degradation_reason
+        .is_some_and(|reason| reason.contains("first frame") && reason.contains("H.264 4:2:0")));
+    assert!(h264.fallback_after_first_frame_failure().is_none());
+
+    // End-to-end: AV1 fails, the HEVC replacement also fails, and the H.264 baseline emits the
+    // first frame with the frame id and keyframe semantics of a single swap.
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let initial = Box::new(MockEncoder::new(config, true, events.clone()));
+    let factory_events = events.clone();
+    let create = move |config: NvencSessionConfig| {
+        factory_events
+            .lock()
+            .unwrap()
+            .push(EncoderEvent::Create(config.codec, config.chroma));
+        let fail = config.codec == VideoCodec::Hevc;
+        Ok(
+            Box::new(MockEncoder::new(config, fail, factory_events.clone()))
+                as Box<dyn VideoEncoderBackend>,
+        )
+    };
+    let mut encoder = first_frame_fallback::OneShotEncoder::new(initial, create, false);
+    let outputs = encoder
+        .encode_frame(&test_frame(), false)
+        .expect("the H.264 baseline retry produces the first frame");
+    assert_eq!(outputs.len(), 1);
+    assert!(outputs[0].is_keyframe);
+    assert_eq!(outputs[0].frame_id, 1);
+    assert_eq!(encoder.config().codec, VideoCodec::H264);
+    assert_eq!(encoder.config().chroma, ChromaFormat::Yuv420);
+    let announced = encoder
+        .take_fallback_config()
+        .expect("the final fallback configuration must be re-announced");
+    assert_eq!(announced.codec, VideoCodec::H264);
+    assert_eq!(announced.chroma, ChromaFormat::Yuv420);
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec![
+            EncoderEvent::Encode {
+                codec: VideoCodec::Av1,
+                force_idr: false,
+            },
+            EncoderEvent::Create(VideoCodec::Hevc, ChromaFormat::Yuv420),
+            EncoderEvent::ForceKeyframe(VideoCodec::Hevc),
+            EncoderEvent::Encode {
+                codec: VideoCodec::Hevc,
+                force_idr: true,
+            },
+            EncoderEvent::Create(VideoCodec::H264, ChromaFormat::Yuv420),
+            EncoderEvent::ForceKeyframe(VideoCodec::H264),
+            EncoderEvent::Encode {
+                codec: VideoCodec::H264,
+                force_idr: true,
+            },
+        ]
+    );
+    let next = encoder
+        .encode_frame(&test_frame(), false)
+        .expect("the H.264 replacement keeps encoding");
+    assert_eq!(next.len(), 1);
+    assert_eq!(next[0].frame_id, 2);
+}

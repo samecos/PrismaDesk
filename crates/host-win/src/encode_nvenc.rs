@@ -120,7 +120,9 @@ pub struct GpuCapabilityProfile {
     pub supports_hevc_lossless: bool,
     /// Whether native AV1 4:4:4 encoding is considered available.
     pub supports_av1_444: bool,
-    /// Whether AV1 4:2:0 encoding is considered available.
+    /// Whether the NVENC driver confirmed HEVC 4:2:0 encoding support.
+    pub supports_hevc_420: bool,
+    /// Whether the NVENC driver confirmed AV1 4:2:0 encoding support.
     pub supports_av1_420: bool,
     /// Whether 10-bit HDR input is considered available.
     pub supports_10bit_hdr: bool,
@@ -129,9 +131,11 @@ pub struct GpuCapabilityProfile {
 impl GpuCapabilityProfile {
     /// Classifies host GPU encoding capabilities from the DXGI adapter name string.
     ///
-    /// This is a name-based heuristic (model numbers and vendor keywords); capability flags should
-    /// be
-    /// confirmed with `probe_nvenc_driver_caps` and `apply_driver_caps` when a driver is available.
+    /// This is a name-based heuristic (model numbers and vendor keywords) for 4:4:4/lossless/HDR
+    /// guesses; those flags should be confirmed with `probe_nvenc_driver_caps` and
+    /// `apply_driver_caps` when a driver is available. The 4:2:0 codec bits
+    /// (`supports_hevc_420` and `supports_av1_420`) are never inferred from the adapter name:
+    /// they stay false until the driver probe confirms them.
     pub fn detect_from_adapter_name(name: &str) -> Self {
         let lower = name.to_ascii_lowercase();
         if lower.contains("nvidia") || lower.contains("geforce") || lower.contains("rtx") {
@@ -178,10 +182,8 @@ impl GpuCapabilityProfile {
                 supports_hevc_444: true,
                 supports_hevc_lossless: true,
                 supports_av1_444: arch == NvidiaArchitecture::Blackwell,
-                supports_av1_420: matches!(
-                    arch,
-                    NvidiaArchitecture::Blackwell | NvidiaArchitecture::AdaLovelace
-                ),
+                supports_hevc_420: false,
+                supports_av1_420: false,
                 supports_10bit_hdr: true,
             };
         }
@@ -195,17 +197,13 @@ impl GpuCapabilityProfile {
                 supports_hevc_444: is_arc,
                 supports_hevc_lossless: false,
                 supports_av1_444: false,
-                supports_av1_420: is_arc,
+                supports_hevc_420: false,
+                supports_av1_420: false,
                 supports_10bit_hdr: true,
             };
         }
 
         if lower.contains("amd") || lower.contains("radeon") {
-            let is_rdna3_plus = lower.contains("7900")
-                || lower.contains("7800")
-                || lower.contains("7700")
-                || lower.contains("7600")
-                || lower.contains("9070");
             return Self {
                 adapter_name: name.to_string(),
                 vendor: GpuVendor::Amd,
@@ -213,7 +211,8 @@ impl GpuCapabilityProfile {
                 supports_hevc_444: false, // AMD AMF relies on PrismaDesk Dual-NV12 for crisp 4:4:4!
                 supports_hevc_lossless: false,
                 supports_av1_444: false,
-                supports_av1_420: is_rdna3_plus,
+                supports_hevc_420: false,
+                supports_av1_420: false,
                 supports_10bit_hdr: true,
             };
         }
@@ -225,25 +224,40 @@ impl GpuCapabilityProfile {
             supports_hevc_444: false,
             supports_hevc_lossless: false,
             supports_av1_444: false,
+            supports_hevc_420: false,
             supports_av1_420: false,
             supports_10bit_hdr: false,
         }
     }
 
     /// Reference profile for the user's primary RTX 5070 Ti Blackwell workstation GPU.
+    ///
+    /// Models a workstation whose NVENC driver reported its capabilities through
+    /// `probe_nvenc_driver_caps`: the 4:2:0 codec bits come from confirmed driver support,
+    /// not from the adapter name.
     pub fn rtx_5070_ti() -> Self {
-        Self::detect_from_adapter_name("NVIDIA GeForce RTX 5070 Ti")
+        let mut profile = Self::detect_from_adapter_name("NVIDIA GeForce RTX 5070 Ti");
+        profile.apply_driver_caps(&NvencDriverCaps {
+            hevc_444: true,
+            hevc_lossless: true,
+            hevc_10bit: true,
+            av1_444: true,
+            hevc_420: true,
+            av1_420: true,
+        });
+        profile
     }
 
     /// Replaces the adapter-name capability flags with what the installed NVENC driver reports.
     ///
-    /// Updates the HEVC 4:4:4/lossless, AV1 4:4:4 and 10-bit HDR flags; `supports_av1_420` keeps
-    /// its
-    /// adapter-name value.
+    /// Updates the HEVC 4:4:4/lossless, AV1 4:4:4, the confirmed HEVC/AV1 4:2:0 codec bits and
+    /// 10-bit HDR. Adapter names never establish 4:2:0 support.
     pub fn apply_driver_caps(&mut self, caps: &NvencDriverCaps) {
         self.supports_hevc_444 = caps.hevc_444;
         self.supports_hevc_lossless = caps.hevc_lossless;
         self.supports_av1_444 = caps.av1_444;
+        self.supports_hevc_420 = caps.hevc_420;
+        self.supports_av1_420 = caps.av1_420;
         self.supports_10bit_hdr = caps.hevc_10bit;
     }
 }
@@ -259,6 +273,10 @@ pub struct NvencDriverCaps {
     pub hevc_10bit: bool,
     /// Driver reports AV1 4:4:4 encoding support.
     pub av1_444: bool,
+    /// Driver reports HEVC 4:2:0 encoding support.
+    pub hevc_420: bool,
+    /// Driver reports AV1 4:2:0 encoding support.
+    pub av1_420: bool,
 }
 
 /// Opens a throwaway NVENC session on `d3d11_device_ptr` (`ID3D11Device*`) and queries
@@ -281,11 +299,24 @@ pub fn probe_nvenc_driver_caps(d3d11_device_ptr: *mut c_void) -> Option<NvencDri
         let cap = |codec: NvEncGuid, what: u32| {
             NvencHardwareEncoder::query_cap(&lib, api, handle, codec, what).unwrap_or(0) != 0
         };
+        // NVENC has no dedicated 4:2:0 capability query: HEVC Main and AV1 Main are 4:2:0
+        // codecs, so the driver only reports positive maximum dimensions for codec GUIDs its
+        // encoder actually accepts.
+        let codec_supported = |codec: NvEncGuid| {
+            NvencHardwareEncoder::query_cap(&lib, api, handle, codec, NV_ENC_CAPS_WIDTH_MAX)
+                .unwrap_or(0)
+                > 0
+                && NvencHardwareEncoder::query_cap(&lib, api, handle, codec, NV_ENC_CAPS_HEIGHT_MAX)
+                    .unwrap_or(0)
+                    > 0
+        };
         let caps = NvencDriverCaps {
             hevc_444: cap(NV_ENC_CODEC_HEVC_GUID, NV_ENC_CAPS_SUPPORT_YUV444_ENCODE),
             hevc_lossless: cap(NV_ENC_CODEC_HEVC_GUID, NV_ENC_CAPS_SUPPORT_LOSSLESS_ENCODE),
             hevc_10bit: cap(NV_ENC_CODEC_HEVC_GUID, NV_ENC_CAPS_SUPPORT_10BIT_ENCODE),
             av1_444: cap(NV_ENC_CODEC_AV1_GUID, NV_ENC_CAPS_SUPPORT_YUV444_ENCODE),
+            hevc_420: codec_supported(NV_ENC_CODEC_HEVC_GUID),
+            av1_420: codec_supported(NV_ENC_CODEC_AV1_GUID),
         };
         if let Some(destroy) = lib.fns.nv_enc_destroy_encoder {
             // SAFETY: Calls an NVENC entry point with the live session handle and pointers to valid
@@ -402,6 +433,15 @@ pub struct NvencSessionConfig {
     /// a stream the client cannot decode. Legacy clients that did not advertise per-codec 4:2:0
     /// capabilities keep the single H.264 compatibility retry.
     pub allow_h264_fallback: bool,
+    /// Ordered single-stream 4:2:0 codecs in the client/host capability intersection, most
+    /// preferred first.
+    ///
+    /// Populated only by `negotiate` for single-stream 4:2:0 profiles; empty for legacy clients
+    /// without per-codec 4:2:0 capabilities, native 4:4:4/Dual-NV12 profiles and
+    /// `from_track_config` profiles, which keep the fixed H.264 4:2:0 compatibility retry. The
+    /// first-frame fallback chain advances past the active codec through this list so a failed
+    /// stream lands on the next mutually confirmed codec when one exists.
+    pub negotiated_420_chain: Vec<VideoCodec>,
 }
 
 impl NvencSessionConfig {
@@ -415,8 +455,10 @@ impl NvencSessionConfig {
     /// when the corresponding native codec capability is explicit; the shader bit alone never
     /// implies single-stream AV1 or HEVC decoding. Clients that advertise per-codec 4:2:0
     /// capabilities (`supports_420`) instead negotiate the intersection of their declared
-    /// decoders and the host encoders; an empty intersection falls back to H.264 4:2:0 with an
-    /// explicit degradation reason.
+    /// decoders and the host's driver-confirmed encoders; an empty intersection falls back to
+    /// H.264 4:2:0 with an explicit degradation reason. Single-stream 4:2:0 profiles remember
+    /// the ordered intersection in `negotiated_420_chain` so a first-frame failure can fall back
+    /// to the next mutually confirmed codec instead of only the fixed H.264 4:2:0 baseline.
     pub fn negotiate(
         host_gpu: &GpuCapabilityProfile,
         client: &ClientCodecCaps,
@@ -464,6 +506,7 @@ impl NvencSessionConfig {
                         intra_refresh_duration_frames: 15,
                         dual_nv12_mode: false,
                         allow_h264_fallback: true,
+                        negotiated_420_chain: Vec::new(),
                     }
                 } else if client.supports_dual_nv12_shader {
                     match client.supports_420 {
@@ -538,6 +581,7 @@ impl NvencSessionConfig {
                         intra_refresh_duration_frames: 20,
                         dual_nv12_mode: false,
                         allow_h264_fallback: true,
+                        negotiated_420_chain: Vec::new(),
                     }
                 } else if host_gpu.supports_hevc_444 && client.supports_hevc_444_hw {
                     Self {
@@ -561,6 +605,7 @@ impl NvencSessionConfig {
                         intra_refresh_duration_frames: 20,
                         dual_nv12_mode: false,
                         allow_h264_fallback: true,
+                        negotiated_420_chain: Vec::new(),
                     }
                 } else if client.supports_dual_nv12_shader {
                     match client.supports_420 {
@@ -634,6 +679,7 @@ impl NvencSessionConfig {
                         intra_refresh_duration_frames: 15,
                         dual_nv12_mode: false,
                         allow_h264_fallback: true,
+                        negotiated_420_chain: Vec::new(),
                     }
                 } else if client.supports_dual_nv12_shader
                     && !client.supports_hevc_444_hw
@@ -719,12 +765,13 @@ impl NvencSessionConfig {
 
     /// Returns whether the host encoder can produce `codec` in 4:2:0.
     ///
-    /// H.264 4:2:0 and HEVC 4:2:0 are always available on the hardware NVENC path (H.264 is the
-    /// protocol baseline on every NVENC generation, and every generation reachable through
-    /// `GpuCapabilityProfile` encodes HEVC 4:2:0); only AV1 4:2:0 depends on driver capability.
+    /// H.264 4:2:0 is the protocol baseline on every NVENC generation. HEVC and AV1 4:2:0
+    /// require a real host capability bit confirmed by `probe_nvenc_driver_caps`; without that
+    /// bit they are treated as unsupported. Adapter names never establish 4:2:0 support.
     fn host_can_encode_420(host_gpu: &GpuCapabilityProfile, codec: VideoCodec) -> bool {
         match codec {
-            VideoCodec::H264 | VideoCodec::Hevc => true,
+            VideoCodec::H264 => true,
+            VideoCodec::Hevc => host_gpu.supports_hevc_420,
             VideoCodec::Av1 => host_gpu.supports_av1_420,
         }
     }
@@ -738,6 +785,23 @@ impl NvencSessionConfig {
         }
     }
 
+    /// Returns the ordered single-stream 4:2:0 intersection of `preference`: codecs the client
+    /// declared decodable and the host confirmed it can encode in 4:2:0.
+    fn intersect_420_codecs(
+        host_gpu: &GpuCapabilityProfile,
+        caps: Chroma420Caps,
+        preference: &[VideoCodec],
+    ) -> Vec<VideoCodec> {
+        preference
+            .iter()
+            .copied()
+            .filter(|&codec| {
+                Self::host_can_encode_420(host_gpu, codec)
+                    && Self::client_can_decode_420(caps, codec)
+            })
+            .collect()
+    }
+
     /// Picks the first codec in `preference` that the client declared decodable and the host can
     /// encode in 4:2:0. Returns `None` when the intersection is empty.
     fn pick_420_codec(
@@ -745,17 +809,20 @@ impl NvencSessionConfig {
         caps: Chroma420Caps,
         preference: &[VideoCodec],
     ) -> Option<VideoCodec> {
-        preference.iter().copied().find(|&codec| {
-            Self::host_can_encode_420(host_gpu, codec) && Self::client_can_decode_420(caps, codec)
-        })
+        Self::intersect_420_codecs(host_gpu, caps, preference)
+            .into_iter()
+            .next()
     }
 
     /// Builds a single-stream 4:2:0 configuration for a client with per-codec 4:2:0 caps.
     ///
     /// The codec is the first entry of the tier preference (`AdaptiveWan`: AV1, HEVC, H.264;
     /// lossless/visual-lossless 4:2:0 fallback: HEVC, H.264, AV1) present in the intersection of
-    /// client-declared decoders and host encoders. An empty intersection still emits the terminal
-    /// H.264 4:2:0 stream with an explicit degradation reason and a warning log.
+    /// client-declared decoders and driver-confirmed host encoders. The complete ordered
+    /// intersection is recorded in `negotiated_420_chain` so later first-frame fallbacks walk
+    /// the confirmed codecs instead of jumping straight to the fixed H.264 baseline. An empty
+    /// intersection still emits the terminal H.264 4:2:0 stream with an explicit degradation
+    /// reason and a warning log.
     fn build_negotiated_420(
         host_gpu: &GpuCapabilityProfile,
         caps: Chroma420Caps,
@@ -773,15 +840,20 @@ impl NvencSessionConfig {
                 &[VideoCodec::Hevc, VideoCodec::H264, VideoCodec::Av1]
             }
         };
-        match Self::pick_420_codec(host_gpu, caps, preference) {
-            Some(codec) => Self::build_standard_420(
-                codec,
-                requested_mode,
-                width,
-                height,
-                target_fps,
-                max_bitrate_kbps,
-            ),
+        let chain = Self::intersect_420_codecs(host_gpu, caps, preference);
+        match chain.first().copied() {
+            Some(codec) => {
+                let mut config = Self::build_standard_420(
+                    codec,
+                    requested_mode,
+                    width,
+                    height,
+                    target_fps,
+                    max_bitrate_kbps,
+                );
+                config.negotiated_420_chain = chain;
+                config
+            }
             None => {
                 warn!(
                     ?caps,
@@ -841,9 +913,14 @@ impl NvencSessionConfig {
         }
     }
 
-    /// Returns one H.264 4:2:0 retry after first-frame setup failure, or None when the current
-    /// configuration is already the terminal H.264 4:2:0 profile or the client declared H.264
-    /// 4:2:0 undecodable. The returned configuration carries an explicit fallback reason.
+    /// Returns the next fallback after a first-frame setup failure.
+    ///
+    /// A single-stream 4:2:0 profile negotiated from the client/host intersection advances to the
+    /// next mutually confirmed codec in `negotiated_420_chain`. Otherwise this returns the
+    /// one-shot H.264 4:2:0 compatibility retry when the client can decode it. Returns `None`
+    /// when the current profile is already terminal (the last chain member or H.264 4:2:0) or the
+    /// client declared H.264 4:2:0 undecodable. The returned configuration carries an explicit
+    /// fallback reason.
     pub fn fallback_after_first_frame_failure(&self) -> Option<Self> {
         first_frame_fallback::once(self)
     }
@@ -893,6 +970,7 @@ impl NvencSessionConfig {
             intra_refresh_duration_frames: 20,
             dual_nv12_mode: true,
             allow_h264_fallback: true,
+            negotiated_420_chain: Vec::new(),
         }
     }
 
@@ -936,6 +1014,7 @@ impl NvencSessionConfig {
             intra_refresh_duration_frames: 20,
             dual_nv12_mode: false,
             allow_h264_fallback: true,
+            negotiated_420_chain: Vec::new(),
         }
     }
 
@@ -1024,6 +1103,7 @@ impl NvencSessionConfig {
             intra_refresh_duration_frames: 20,
             dual_nv12_mode: is_dual,
             allow_h264_fallback: true,
+            negotiated_420_chain: Vec::new(),
         }
     }
 
@@ -2678,11 +2758,12 @@ impl VideoEncoderBackend for SyntheticVideoEncoder {
     }
 }
 
-/// Wraps `encoder` in the production one-shot lazy first-frame H.264 4:2:0 compatibility
-/// fallback.
+/// Wraps `encoder` in the production lazy first-frame fallback chain.
 ///
-/// `create` builds the single replacement encoder after the lazy first-frame initialization of
-/// `encoder` fails. Production code reaches the same wrapper through
+/// `create` builds each replacement encoder after the lazy first-frame initialization of
+/// `encoder` fails: a negotiated single-stream 4:2:0 profile first walks the mutually confirmed
+/// codecs recorded in `negotiated_420_chain`, and other profiles keep the H.264 4:2:0
+/// compatibility baseline. Production code reaches the same wrapper through
 /// [`create_best_encoder_checked`]; this constructor lets host-side wrappers and tests exercise
 /// the real fallback with an injected backend and factory.
 pub fn wrap_with_first_frame_fallback<F>(
@@ -2731,34 +2812,40 @@ pub fn create_best_encoder_checked(
             encoder, create, false,
         ))),
         Err(first_err) => {
-            // One bounded compatibility retry: a first-frame setup failure may be specific to
-            // the negotiated profile, so H.264 4:2:0 is tried once before the terminal outcome.
-            let (config, err) = match config.fallback_after_first_frame_failure() {
-                Some(fallback) => {
-                    warn!(
-                        error = %first_err,
-                        reason = fallback.degradation_reason,
-                        "first encoder setup failed; applying the single H.264 compatibility retry"
-                    );
-                    match create(fallback.clone()) {
-                        Ok(encoder) => {
-                            return Ok(Box::new(first_frame_fallback::OneShotEncoder::new(
-                                encoder, create, true,
-                            )));
-                        }
-                        Err(err) => (fallback, err),
+            // Bounded fallback chain: an encoder setup failure may be specific to the negotiated
+            // profile, so the next codec confirmed by both sides is tried before the terminal
+            // outcome (legacy profiles end at H.264 4:2:0).
+            let mut config = config;
+            let mut err = first_err;
+            loop {
+                let Some(fallback) = config.fallback_after_first_frame_failure() else {
+                    if allow_synthetic_test {
+                        error!(
+                            "hardware NVENC unavailable ({err}); using the explicit synthetic test encoder - the stream will NOT be decodable video"
+                        );
+                        return Ok(Box::new(SyntheticVideoEncoder::new(config)));
+                    }
+                    error!("hardware NVENC encoder unavailable: {err}");
+                    return Err(err);
+                };
+                warn!(
+                    error = %err,
+                    codec = ?fallback.codec,
+                    chroma = ?fallback.chroma,
+                    reason = fallback.degradation_reason,
+                    "first encoder setup failed; applying the next negotiated encoder fallback"
+                );
+                match create(fallback.clone()) {
+                    Ok(encoder) => {
+                        return Ok(Box::new(first_frame_fallback::OneShotEncoder::new(
+                            encoder, create, true,
+                        )));
+                    }
+                    Err(next_err) => {
+                        config = fallback;
+                        err = next_err;
                     }
                 }
-                None => (config, first_err),
-            };
-            if allow_synthetic_test {
-                error!(
-                    "hardware NVENC unavailable ({err}); using the explicit synthetic test encoder - the stream will NOT be decodable video"
-                );
-                Ok(Box::new(SyntheticVideoEncoder::new(config)))
-            } else {
-                error!("hardware NVENC encoder unavailable: {err}");
-                Err(err)
             }
         }
     }

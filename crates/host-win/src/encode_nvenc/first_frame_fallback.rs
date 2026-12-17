@@ -8,11 +8,44 @@ use super::{
     VideoEncoderBackend,
 };
 
-/// Returns the single compatibility retry after the negotiated stream cannot produce a first
-/// frame. H.264 4:2:0 is the terminal profile: a failure there is returned to the caller instead
-/// of starting another codec/rebuild cycle. A configuration whose client declared H.264 4:2:0
-/// undecodable has no retry either, because the client could not decode the fallback stream.
+/// Returns the next fallback after the negotiated stream cannot produce a first frame.
+///
+/// A single-stream 4:2:0 profile negotiated from the client/host intersection advances to the
+/// next codec both sides confirmed (`negotiated_420_chain`), so a failed stream lands on the
+/// confirmed intersection when one exists instead of only the fixed baseline. H.264 4:2:0 is
+/// the terminal profile: a failure there is returned to the caller instead of starting another
+/// codec/rebuild cycle. Other profiles keep the fixed H.264 4:2:0 compatibility retry; a
+/// configuration whose client declared H.264 4:2:0 undecodable has no fixed retry either,
+/// because the client could not decode the fallback stream.
 pub(super) fn once(config: &NvencSessionConfig) -> Option<NvencSessionConfig> {
+    if config.chroma == ChromaFormat::Yuv420 && !config.dual_nv12_mode {
+        if let Some(position) = config
+            .negotiated_420_chain
+            .iter()
+            .position(|&codec| codec == config.codec)
+        {
+            let Some(&next_codec) = config.negotiated_420_chain.get(position + 1) else {
+                // The active codec is the last confirmed member of the negotiated intersection.
+                return None;
+            };
+            let mut fallback = NvencSessionConfig::build_standard_420(
+                next_codec,
+                config.requested_quality_mode,
+                config.width,
+                config.height,
+                config.target_fps,
+                config.max_bitrate_kbps,
+            );
+            fallback.allow_h264_fallback = config.allow_h264_fallback;
+            fallback.negotiated_420_chain = config.negotiated_420_chain.clone();
+            fallback.degradation_reason = Some(if next_codec == VideoCodec::H264 {
+                "first frame setup failed for the negotiated 4:2:0 codec; retrying once with H.264 4:2:0"
+            } else {
+                "first frame setup failed for the negotiated 4:2:0 codec; retrying with the next codec confirmed by both sides"
+            });
+            return Some(fallback);
+        }
+    }
     if !config.allow_h264_fallback {
         return None;
     }
@@ -27,24 +60,28 @@ pub(super) fn once(config: &NvencSessionConfig) -> Option<NvencSessionConfig> {
         config.target_fps,
         config.max_bitrate_kbps,
     );
+    fallback.allow_h264_fallback = config.allow_h264_fallback;
     fallback.degradation_reason = Some(
         "first frame setup failed for the negotiated codec/chroma; retrying once with H.264 4:2:0",
     );
     Some(fallback)
 }
 
-/// Adds one H.264 4:2:0 retry to failures that occur during lazy first-frame initialization.
+/// Adds the first-frame fallback chain to failures that occur during lazy first-frame
+/// initialization.
 ///
-/// H.264 4:2:0 is the protocol compatibility baseline, including clients that sent no capability
-/// advertisement. The factory only creates real hardware backends in production; test factories
-/// can inject deterministic backends without making synthetic production output available.
+/// A single-stream 4:2:0 profile negotiated from the client/host intersection retries each next
+/// mutually confirmed codec once; other profiles keep the H.264 4:2:0 protocol compatibility
+/// baseline, including clients that sent no capability advertisement. The factory only creates
+/// real hardware backends in production; test factories can inject deterministic backends
+/// without making synthetic production output available.
 pub(super) struct OneShotEncoder<F>
 where
     F: FnMut(NvencSessionConfig) -> Result<Box<dyn VideoEncoderBackend>, EncoderError> + Send,
 {
     encoder: Box<dyn VideoEncoderBackend>,
     create: F,
-    retry_used: bool,
+    retry_blocked: bool,
     first_frame_pending: bool,
     terminal_reason: Option<String>,
     pending_fallback_config: Option<NvencSessionConfig>,
@@ -62,7 +99,7 @@ where
         Self {
             encoder,
             create,
-            retry_used,
+            retry_blocked: retry_used,
             first_frame_pending: true,
             terminal_reason: None,
             pending_fallback_config: None,
@@ -91,52 +128,79 @@ where
         initial_config: NvencSessionConfig,
         first_err: EncoderError,
     ) -> Result<Vec<EncodedFrameOutput>, EncoderError> {
-        if self.retry_used {
+        if self.retry_blocked {
             return Err(self.fail_terminal(format!(
                 "the track already used its H.264 4:2:0 compatibility retry: {first_err}"
             )));
         }
-        let Some(fallback_config) = initial_config.fallback_after_first_frame_failure() else {
-            let reason = if initial_config.allow_h264_fallback {
-                format!("terminal H.264 4:2:0 could not encode its first frame: {first_err}")
-            } else {
-                format!(
-                    "first frame failed for negotiated {:?} {:?}; client cannot decode H.264 4:2:0: {first_err}",
-                    initial_config.codec, initial_config.chroma
-                )
-            };
-            return Err(self.fail_terminal(reason));
-        };
-        self.retry_used = true;
-        warn!(
-            error = %first_err,
-            reason = fallback_config.degradation_reason,
-            "lazy first-frame initialization failed; applying the single H.264 compatibility retry"
-        );
         // The replacement encoder starts at the frame id the old backend would have used next,
         // so ids stay continuous across the swap.
         let next_frame_id = self.encoder.last_frame_id().wrapping_add(1);
-        let mut fallback = match (self.create)(fallback_config.clone()) {
-            Ok(encoder) => encoder,
-            Err(fallback_err) => {
-                return Err(self.fail_terminal(format!(
-                    "H.264 4:2:0 creation failed after {initial_config:?} failed with {first_err}: {fallback_err}"
-                )));
+        let initial_error = first_err.to_string();
+        let mut failed_config = initial_config;
+        let mut last_err = initial_error.clone();
+        let mut retries = 0usize;
+        loop {
+            let Some(fallback_config) = failed_config.fallback_after_first_frame_failure() else {
+                let reason = if retries == 0 {
+                    if failed_config.allow_h264_fallback {
+                        format!("terminal H.264 4:2:0 could not encode its first frame: {last_err}")
+                    } else {
+                        format!(
+                            "first frame failed for negotiated {:?} {:?}; client cannot decode H.264 4:2:0: {last_err}",
+                            failed_config.codec, failed_config.chroma
+                        )
+                    }
+                } else if failed_config.codec == VideoCodec::H264
+                    && failed_config.chroma == ChromaFormat::Yuv420
+                {
+                    format!(
+                        "H.264 4:2:0 first-frame retry failed after {initial_error}: {last_err}"
+                    )
+                } else {
+                    format!(
+                        "first-frame fallback chain exhausted at {:?} {:?} after {initial_error}: {last_err}",
+                        failed_config.codec, failed_config.chroma
+                    )
+                };
+                return Err(self.fail_terminal(reason));
+            };
+            retries += 1;
+            warn!(
+                error = %last_err,
+                codec = ?fallback_config.codec,
+                chroma = ?fallback_config.chroma,
+                reason = fallback_config.degradation_reason,
+                "lazy first-frame initialization failed; applying the next negotiated fallback"
+            );
+            let mut fallback = match (self.create)(fallback_config.clone()) {
+                Ok(encoder) => encoder,
+                Err(fallback_err) => {
+                    return Err(self.fail_terminal(format!(
+                        "{:?} {:?} fallback creation failed after {:?} {:?} failed with {initial_error}: {fallback_err}",
+                        fallback_config.codec,
+                        fallback_config.chroma,
+                        failed_config.codec,
+                        failed_config.chroma
+                    )));
+                }
+            };
+            fallback.set_next_frame_id(next_frame_id);
+            fallback.force_keyframe();
+            self.pending_fallback_config = Some(fallback_config.clone());
+            let result = fallback.encode_frame(frame, true);
+            self.encoder = fallback;
+            match result {
+                Ok(outputs) => {
+                    self.first_frame_pending = false;
+                    return Ok(outputs);
+                }
+                Err(fallback_err) => {
+                    self.pending_fallback_config = None;
+                    failed_config = fallback_config;
+                    last_err = fallback_err.to_string();
+                }
             }
-        };
-        fallback.set_next_frame_id(next_frame_id);
-        fallback.force_keyframe();
-        self.pending_fallback_config = Some(fallback_config);
-        let result = fallback.encode_frame(frame, true);
-        self.encoder = fallback;
-        match result {
-            Ok(outputs) => {
-                self.first_frame_pending = false;
-                Ok(outputs)
-            }
-            Err(fallback_err) => Err(self.fail_terminal(format!(
-                "H.264 4:2:0 first-frame retry failed after {first_err}: {fallback_err}"
-            ))),
         }
     }
 }
@@ -182,10 +246,10 @@ where
             return Err(self.stored_terminal_error());
         }
         self.encoder.reconfigure(config)?;
-        // A new configuration starts with its own single first-frame compatibility retry.
+        // A new configuration starts with its own fresh first-frame fallback chain.
         self.first_frame_pending = true;
         self.pending_fallback_config = None;
-        self.retry_used = false;
+        self.retry_blocked = false;
         Ok(())
     }
 
