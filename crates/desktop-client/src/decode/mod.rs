@@ -895,15 +895,31 @@ impl DecodeGate {
         }
     }
 
+    /// Creates the legacy permissive gate used before a connection publishes its capabilities.
+    pub(crate) fn permissive() -> Self {
+        Self::new(None, DROPPED_FORMAT_WARN_INTERVAL)
+    }
+
+    /// Replaces the advertised snapshot used by this gate.
+    pub(crate) fn set_declared(&mut self, spec: ClientCodecCapabilitiesSpec) {
+        self.declared = Some(DeclaredDecodeCaps::from_spec(spec));
+    }
+
     /// Returns `true` when `chunk` may be handed to the decoder.
-    ///
-    /// A frame whose format tag is not covered by the declared capabilities is dropped and
-    /// counted; a rate-limited warning reports the format and the number of dropped frames.
     pub fn accepts(&mut self, chunk: &EncodedChunk) -> bool {
+        self.accepts_with_format_tag(chunk, format_tag(chunk.codec, chunk.chroma))
+    }
+
+    /// Returns `true` when the original wire `format_tag` is declared decodable.
+    ///
+    /// The viewer passes the unmodified shard tag here so tolerant legacy parsing cannot turn an
+    /// unknown nibble into a supported codec that bypasses this gate. Direct decoder callers
+    /// without a wire tag retain the historical enum-derived check through `accepts`. Drops are
+    /// counted and warned at the same rate regardless of which entry point rejected the frame.
+    pub fn accepts_with_format_tag(&mut self, chunk: &EncodedChunk, tag: u16) -> bool {
         let Some(declared) = self.declared else {
             return true;
         };
-        let tag = format_tag(chunk.codec, chunk.chroma);
         if declared.allows_format_tag(tag) {
             return true;
         }
@@ -1215,6 +1231,19 @@ mod tests {
             recv_allowed(&rx, &stop, &mut gate),
             RecvOutcome::Stopped
         ));
+    }
+
+    #[test]
+    fn decode_gate_rejects_an_unknown_original_tag_instead_of_its_h264_alias() {
+        let caps = declared(false, false, false, None);
+        let mut gate = DecodeGate::new(caps, DROPPED_FORMAT_WARN_INTERVAL);
+        let aliased = chunk(VideoCodec::H264, ChromaFormat::Yuv420);
+        assert!(!gate.accepts_with_format_tag(&aliased, 0x32));
+        assert_eq!(gate.dropped(), 1);
+        assert!(gate.accepts_with_format_tag(&aliased, 0x22));
+
+        let mut legacy = DecodeGate::new(None, DROPPED_FORMAT_WARN_INTERVAL);
+        assert!(legacy.accepts_with_format_tag(&aliased, 0x32));
     }
 
     #[test]

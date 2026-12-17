@@ -320,6 +320,24 @@ pub struct ClientCodecCaps {
 const NO_COMMON_420_CODEC_REASON: &str =
     "client 4:2:0 decode capabilities and host encoder capabilities have no codec in common; using H.264 4:2:0";
 
+/// Records the 8-bit SDR downgrade without discarding an existing profile degradation.
+/// Reasons remain static strings because session quality reports borrow them for the track lifetime.
+fn record_hdr10_downgrade(reason: &mut Option<&'static str>) {
+    *reason = Some(match reason.take() {
+        None => "HDR10 is not advertised; encoding 8-bit SDR",
+        Some(existing) if existing.contains("visual-lossless") => {
+            "visual-lossless codec/chroma degradation; HDR10 is not advertised; encoding 8-bit SDR"
+        }
+        Some(existing) if existing.contains("lossless") => {
+            "HEVC 4:4:4 lossless codec/chroma degradation; HDR10 is not advertised; encoding 8-bit SDR"
+        }
+        Some(existing) if existing == NO_COMMON_420_CODEC_REASON => {
+            "client and host have no common 4:2:0 codec; using H.264 4:2:0; HDR10 is not advertised; encoding 8-bit SDR"
+        }
+        Some(_) => "codec/chroma degradation; HDR10 is not advertised; encoding 8-bit SDR",
+    });
+}
+
 /// Default capabilities for a client that has not advertised any: only the mutually known H.264
 /// 4:2:0 compatibility path, up to 120 Hz.
 impl Default for ClientCodecCaps {
@@ -414,10 +432,8 @@ impl NvencSessionConfig {
         let height = height & !1;
         // Cap at the client's refresh rate (never below 30 Hz) and clamp to a 15 fps floor.
         let clamped_fps = target_fps.min(client.max_refresh_hz.max(30)).max(15);
-        // 10-bit HDR is not advertised: every encoded stream is 8-bit SDR. When the client asks
-        // for HDR10 record why the request was downgraded unless a codec/chroma reason wins.
-        let hdr10_downgrade_reason =
-            client.supports_hdr10.then_some("HDR10 is not advertised; encoding 8-bit SDR");
+        // 10-bit HDR is not advertised: every encoded stream is 8-bit SDR. Preserve both the
+        // codec/chroma and HDR facts when a client advertising HDR10 needs more than one downgrade.
 
         let mut config = match requested_mode {
             EncodeQualityMode::HardwareLossless => {
@@ -680,8 +696,8 @@ impl NvencSessionConfig {
             }
         };
 
-        if config.degradation_reason.is_none() {
-            config.degradation_reason = hdr10_downgrade_reason;
+        if client.supports_hdr10 {
+            record_hdr10_downgrade(&mut config.degradation_reason);
         }
         // The H.264 4:2:0 retry is only valid when the client can decode it; legacy clients
         // without per-codec 4:2:0 capabilities keep the historical compatibility retry.
@@ -972,8 +988,8 @@ impl NvencSessionConfig {
                 }
                 _ => "reported codec/chroma cannot provide HEVC 4:4:4 const-QP-0 lossless",
             });
-        if degradation_reason.is_none() && track.bit_depth == ColorBitDepth::Bit10Hdr {
-            degradation_reason = Some("HDR10 is not advertised; encoding 8-bit SDR");
+        if track.bit_depth == ColorBitDepth::Bit10Hdr {
+            record_hdr10_downgrade(&mut degradation_reason);
         }
         let is_444 = track.chroma == ChromaFormat::Yuv444Native;
         let is_dual = track.chroma == ChromaFormat::Yuv444DualNv12;
@@ -1182,8 +1198,11 @@ pub struct NvencHardwareEncoder {
         u32,
         u32,
     )>,
-    /// Last emitted 1-based frame id (`0` before the first frame).
+    /// Candidate 1-based frame id reserved by the current encoding attempt.
     frame_counter: u32,
+    /// Last successfully produced 1-based frame id (`0` before the first output). A failed attempt
+    /// with no output does not advance this; a partially produced Dual-NV12 attempt does.
+    last_emitted_frame_id: u32,
     /// Set by `force_keyframe`; consumed by the next `encode_frame` call.
     force_idr_next: bool,
     /// Recent `(frame_id, input timestamp)` pairs: `nvEncInvalidateRefFrames` identifies frames by
@@ -1397,6 +1416,7 @@ impl NvencHardwareEncoder {
                     #[cfg(windows)]
                     crop_tex: None,
                     frame_counter: 0,
+                    last_emitted_frame_id: 0,
                     force_idr_next: false,
                     frame_timestamps: VecDeque::new(),
                     last_invalidation: None,
@@ -2194,8 +2214,9 @@ impl NvencHardwareEncoder {
         let start = Instant::now();
         let force_idr = force_idr || std::mem::replace(&mut self.force_idr_next, false);
 
-        // Frame ids are 1-based and contiguous; `force_keyframe` never creates gaps.
-        self.frame_counter = self.frame_counter.wrapping_add(1);
+        // Reserve a candidate from the last successful output, not from a failed attempt. A
+        // completely unsuccessful retry therefore reuses only an id that was never produced.
+        self.frame_counter = self.last_emitted_frame_id.wrapping_add(1);
         let frame_id = self.frame_counter;
         let format_tag = self.config.format_tag();
 
@@ -2251,6 +2272,9 @@ impl NvencHardwareEncoder {
                 force_idr,
                 format,
             )?;
+            // Commit as soon as any substream is produced. If a later Dual-NV12 substream fails,
+            // the next attempt must not reuse this partially produced frame id.
+            self.last_emitted_frame_id = frame_id;
             debug!(
                 frame_id,
                 substream = slot,
@@ -2313,12 +2337,13 @@ impl VideoEncoderBackend for NvencHardwareEncoder {
     }
 
     fn last_frame_id(&self) -> u32 {
-        self.frame_counter
+        self.last_emitted_frame_id
     }
 
     fn set_next_frame_id(&mut self, next_frame_id: u32) {
-        // `frame_counter` stores the last emitted id and `encode_frame` increments it before use.
-        self.frame_counter = next_frame_id.wrapping_sub(1);
+        let previous_frame_id = next_frame_id.wrapping_sub(1);
+        self.frame_counter = previous_frame_id;
+        self.last_emitted_frame_id = previous_frame_id;
         // Timestamps are keyed by frame id; drop entries from before the rebase.
         self.frame_timestamps.clear();
     }
@@ -2730,7 +2755,6 @@ pub fn create_best_encoder(
         Err(err) => Box::new(UnavailableEncoder {
             config,
             error: err.to_string(),
-            frame_counter: 0,
         }),
     }
 }
@@ -2742,8 +2766,6 @@ pub fn create_best_encoder(
 struct UnavailableEncoder {
     config: NvencSessionConfig,
     error: String,
-    /// Last emitted 1-based frame id; stays `0` because this placeholder never encodes.
-    frame_counter: u32,
 }
 
 impl VideoEncoderBackend for UnavailableEncoder {
@@ -2756,12 +2778,10 @@ impl VideoEncoderBackend for UnavailableEncoder {
     }
 
     fn last_frame_id(&self) -> u32 {
-        self.frame_counter
+        0
     }
 
-    fn set_next_frame_id(&mut self, next_frame_id: u32) {
-        self.frame_counter = next_frame_id.wrapping_sub(1);
-    }
+    fn set_next_frame_id(&mut self, _next_frame_id: u32) {}
 
     fn reconfigure(&mut self, _config: NvencSessionConfig) -> Result<(), EncoderError> {
         Err(EncoderError::NvencLibraryUnavailable(self.error.clone()))

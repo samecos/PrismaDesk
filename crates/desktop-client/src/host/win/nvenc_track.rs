@@ -331,6 +331,7 @@ mod tests {
         hardware: bool,
         calls: Arc<Mutex<FakeCalls>>,
         next_frame_id: u32,
+        last_emitted_frame_id: u32,
     }
 
     impl FakeEncoder {
@@ -340,6 +341,7 @@ mod tests {
                 hardware: true,
                 calls,
                 next_frame_id: 1,
+                last_emitted_frame_id: 0,
             }
         }
 
@@ -381,11 +383,12 @@ mod tests {
         }
 
         fn last_frame_id(&self) -> u32 {
-            self.next_frame_id.wrapping_sub(1)
+            self.last_emitted_frame_id
         }
 
         fn set_next_frame_id(&mut self, next_frame_id: u32) {
             self.next_frame_id = next_frame_id;
+            self.last_emitted_frame_id = next_frame_id.wrapping_sub(1);
         }
 
         fn encode_frame(
@@ -393,6 +396,9 @@ mod tests {
             _frame: &CapturedFrame,
             force_idr: bool,
         ) -> Result<Vec<EncodedFrameOutput>, EncoderError> {
+            // Reserve the attempt id before the failure point, mirroring lazy NVENC startup.
+            let frame_id = self.last_emitted_frame_id.wrapping_add(1);
+            self.next_frame_id = frame_id;
             let mut calls = self.calls.lock().unwrap();
             calls.encode_calls += 1;
             calls.forced_ids.push(force_idr);
@@ -400,8 +406,8 @@ mod tests {
                 calls.failures_left -= 1;
                 return Err(EncoderError::NotInitialized);
             }
-            let frame_id = self.next_frame_id;
-            self.next_frame_id = self.next_frame_id.wrapping_add(1);
+            self.last_emitted_frame_id = frame_id;
+            self.next_frame_id = frame_id.wrapping_add(1);
             Ok(vec![EncodedFrameOutput {
                 substream_id: 0,
                 frame_id,
@@ -521,6 +527,7 @@ mod tests {
             .expect("the single H.264 4:2:0 retry must succeed");
         assert!(step.fallback_applied);
         assert_eq!(step.outputs.len(), 1);
+        assert_eq!(step.outputs[0].frame_id, 1);
         assert!(step.outputs[0].is_keyframe, "the retry must force an IDR");
 
         // Original encoder was attempted exactly once and never reconfigured.
@@ -1444,7 +1451,7 @@ mod tests {
         assert!(step.fallback_applied);
         assert_eq!(
             step.outputs[0].frame_id, 2,
-            "the replacement first frame must equal old last_frame_id + 1"
+            "a failed pre-incremented attempt must not consume a wire frame id"
         );
 
         let next = track

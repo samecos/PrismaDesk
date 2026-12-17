@@ -210,6 +210,11 @@ unsafe fn probe_hardware_decoder(subtype: GUID) -> HardwareProbe {
             break;
         }
     }
+    // Activation stops at the first success; release every interface still owned by the array
+    // before freeing its CoTaskMem storage.
+    for slot in list.iter_mut() {
+        drop(slot.take());
+    }
     // SAFETY: `activates` is the CoTaskMem-allocated array returned by `MFTEnumEx` and is freed
     // exactly once after the loop no longer touches it.
     unsafe { CoTaskMemFree(Some(activates.cast())) };

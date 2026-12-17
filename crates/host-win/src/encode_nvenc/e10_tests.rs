@@ -21,7 +21,10 @@ struct MockEncoder {
     fail_next_encode: bool,
     fail_after_reconfigure: bool,
     forced: bool,
+    // The attempt counter advances before lazy initialization can fail, like the hardware path.
     frame_counter: u32,
+    last_emitted_frame_id: u32,
+    fail_after_first_output: bool,
     events: Arc<Mutex<Vec<EncoderEvent>>>,
 }
 
@@ -37,6 +40,8 @@ impl MockEncoder {
             fail_after_reconfigure: false,
             forced: false,
             frame_counter: 0,
+            last_emitted_frame_id: 0,
+            fail_after_first_output: false,
             events,
         }
     }
@@ -69,11 +74,12 @@ impl VideoEncoderBackend for MockEncoder {
     }
 
     fn last_frame_id(&self) -> u32 {
-        self.frame_counter
+        self.last_emitted_frame_id
     }
 
     fn set_next_frame_id(&mut self, next_frame_id: u32) {
         self.frame_counter = next_frame_id.wrapping_sub(1);
+        self.last_emitted_frame_id = self.frame_counter;
     }
 
     fn reconfigure(&mut self, config: NvencSessionConfig) -> Result<(), EncoderError> {
@@ -93,6 +99,8 @@ impl VideoEncoderBackend for MockEncoder {
             codec: self.config.codec,
             force_idr,
         });
+        self.frame_counter = self.last_emitted_frame_id.wrapping_add(1);
+        let frame_id = self.frame_counter;
         if self.fail_next_encode {
             self.fail_next_encode = false;
             return Err(EncoderError::NvencCall {
@@ -101,19 +109,28 @@ impl VideoEncoderBackend for MockEncoder {
                 detail: "injected lazy initialization failure".into(),
             });
         }
-        self.frame_counter += 1;
+        self.last_emitted_frame_id = frame_id;
         let is_keyframe = force_idr || self.forced;
         self.forced = false;
-        Ok(vec![EncodedFrameOutput {
+        let output = EncodedFrameOutput {
             substream_id: 0,
-            frame_id: self.frame_counter,
+            frame_id,
             is_keyframe,
             is_intra_refresh: false,
             host_encode_us: 1,
             format_tag: self.config.format_tag(),
             capture_pts_us: frame.capture_timestamp_us,
             bitstream: Bytes::from_static(b"mock"),
-        }])
+        };
+        if self.fail_after_first_output {
+            self.fail_after_first_output = false;
+            return Err(EncoderError::NvencCall {
+                call: "mockSecondSubstream",
+                status: 1,
+                detail: "injected failure after one output".into(),
+            });
+        }
+        Ok(vec![output])
     }
 
     fn invalidate_reference_frames(
@@ -698,6 +715,42 @@ fn e10_one_shot_retry_continues_frame_ids_from_the_previous_encoder() {
 }
 
 #[test]
+fn e10_first_frame_preincrement_failure_still_emits_frame_one_after_fallback() {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let mut encoder = one_shot_encoder(av1_444_config(), false, events);
+    let outputs = encoder
+        .encode_frame(&test_frame(), false)
+        .expect("the H.264 retry succeeds");
+    assert_eq!(outputs[0].frame_id, 1);
+    assert_eq!(encoder.last_frame_id(), 1);
+}
+
+#[test]
+fn e10_failed_attempts_do_not_skip_ids_and_partial_output_is_not_reused() {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let mut encoder = MockEncoder::new(h264_420_config(), false, events);
+    assert_eq!(
+        encoder.encode_frame(&test_frame(), false).unwrap()[0].frame_id,
+        1
+    );
+    encoder.fail_next_encode = true;
+    assert!(encoder.encode_frame(&test_frame(), false).is_err());
+    assert_eq!(encoder.last_frame_id(), 1);
+    assert_eq!(
+        encoder.encode_frame(&test_frame(), false).unwrap()[0].frame_id,
+        2
+    );
+
+    encoder.fail_after_first_output = true;
+    assert!(encoder.encode_frame(&test_frame(), false).is_err());
+    assert_eq!(encoder.last_frame_id(), 3);
+    assert_eq!(
+        encoder.encode_frame(&test_frame(), false).unwrap()[0].frame_id,
+        4
+    );
+}
+
+#[test]
 fn e10_backends_apply_next_frame_id_for_replacement_encoders() {
     let frame = test_frame();
     let mut synthetic = SyntheticVideoEncoder::new(h264_420_config());
@@ -710,8 +763,9 @@ fn e10_backends_apply_next_frame_id_for_replacement_encoders() {
     let mut unavailable = create_best_encoder(h264_420_config(), std::ptr::null_mut());
     assert_eq!(unavailable.last_frame_id(), 0);
     unavailable.set_next_frame_id(12);
-    assert_eq!(unavailable.last_frame_id(), 11);
+    assert_eq!(unavailable.last_frame_id(), 0);
     assert!(unavailable.encode_frame(&frame, false).is_err());
+    assert_eq!(unavailable.last_frame_id(), 0);
 }
 
 #[test]
@@ -764,7 +818,7 @@ fn e10_negotiation_never_advertises_10bit_hdr_and_records_the_downgrade() {
         .degradation_reason
         .is_some_and(|reason| reason.contains("HDR10") && reason.contains("8-bit")));
 
-    // A more specific codec/chroma degradation reason is preserved over the HDR note.
+    // Codec/chroma and HDR degradation facts remain visible together.
     let legacy_hdr = ClientCodecCaps {
         supports_hdr10: true,
         ..ClientCodecCaps::default()
@@ -780,7 +834,11 @@ fn e10_negotiation_never_advertises_10bit_hdr_and_records_the_downgrade() {
     );
     assert_eq!(degraded.codec, VideoCodec::H264);
     assert_eq!(degraded.bit_depth, ColorBitDepth::Bit8Sdr);
-    assert!(degraded.degradation_reason.is_some());
+    assert!(degraded.degradation_reason.is_some_and(|reason| {
+        reason.contains("visual-lossless")
+            && reason.contains("HDR10")
+            && reason.contains("8-bit SDR")
+    }));
 
     // Track configs requesting 10-bit HDR are normalized to 8-bit SDR with a reason.
     let track_cfg = NvencSessionConfig::from_track_config(&prismadesk_proto::VideoTrackConfig {

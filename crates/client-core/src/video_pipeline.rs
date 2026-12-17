@@ -97,6 +97,8 @@ pub struct AssembledVideoFrame {
     pub codec: VideoCodec,
     /// Chroma format of the frame; `Yuv444DualNv12` frames carry `aux_chroma_bitstream`.
     pub chroma: ChromaFormat,
+    /// Original wire format tag, retained even when tolerant legacy parsing changed codec/chroma.
+    pub format_tag: u16,
     /// Frame width in pixels from the track configuration, or 1920 when unconfigured.
     pub width: u32,
     /// Frame height in pixels from the track configuration, or 1080 when unconfigured.
@@ -666,6 +668,7 @@ impl MultiTrackVideoDemuxer {
                     frame_id: header.frame_id,
                     codec,
                     chroma: ChromaFormat::LosslessDirtyTile,
+                    format_tag: completed_sub.format_tag,
                     width,
                     height,
                     is_keyframe: completed_sub.is_keyframe,
@@ -704,6 +707,7 @@ impl MultiTrackVideoDemuxer {
                         frame_id: header.frame_id,
                         codec,
                         chroma: ChromaFormat::Yuv444DualNv12,
+                        format_tag: p.format_tag,
                         width,
                         height,
                         is_keyframe: p.is_keyframe || a.is_keyframe,
@@ -759,6 +763,7 @@ impl MultiTrackVideoDemuxer {
                     frame_id: header.frame_id,
                     codec,
                     chroma,
+                    format_tag: completed_sub.format_tag,
                     width,
                     height,
                     is_keyframe: completed_sub.is_keyframe,
