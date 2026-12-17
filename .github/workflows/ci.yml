@@ -72,7 +72,7 @@ jobs:
       - name: Check every workspace target
         run: cargo check --locked --workspace --all-targets
       - name: Run desktop config tests
-        run: cargo test --locked -p prismadesk-desktop --bin prismadesk-desktop -- config::tests::
+        run: 'cargo test --locked -p prismadesk-desktop --bin prismadesk-desktop -- config::tests::'
       - name: Run desktop CLI role tests
         run: cargo test --locked -p prismadesk-desktop --bin prismadesk-desktop -- cli_flags_enforce_controller_only_and_enable_host_cleanly
 

@@ -1,5 +1,7 @@
 # PrismaDesk 全维度架构短板深度盘点与演进路线图
 
+> **当前派工入口**　请先看 [2026-12-17 功能、性能与效果评估](review-2026-12-17/README.md) 和 [任务分派表](review-2026-12-17/tasks.csv)。下文保留历史诊断和第十一节落地记录，部分早期问题已有实现。
+
 > **审计基准**：基于仓库全量跟踪源码（`crates/*`、`drivers/prismadesk-idd`、`client-flutter`、`native-render`、`deploy`、`scripts`）的逐行交叉核验。
 > **核心原则**：一切以真实编译与运行时代码路径为准，剥离 [README.md](../README.md) 与 [ARCHITECTURE.md](ARCHITECTURE.md) 中的远期愿景及原型桩代码（Stub），精准定位架构断层、硬编码限制、静默回退与安全隐患，并给出可逐项勾选落地的补足清单。
 > **图表兼容**：本文档所有 Mermaid 图表均严格兼容 **Mermaid 10.9.3**。
