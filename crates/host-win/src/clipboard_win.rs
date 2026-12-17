@@ -16,6 +16,8 @@
 //!   retry backoff, because other Windows processes may hold the clipboard briefly.
 //! - Writes prepare clipboard format ids and Win32 global-memory blocks before opening or
 //!   emptying the clipboard, so preparation failures preserve the existing clipboard contents.
+//!   One bounded pre-clear snapshot restores readable formats best-effort if the primary
+//!   commit fails; skipped formats cannot be restored.
 //! - Payloads larger than [`MAX_CLIPBOARD_SYNC_BYTES`] are rejected with
 //!   [`ClipboardError::PayloadTooLarge`]; raw Win32 clipboard blobs are capped at four times that
 //!   limit before decoding.
@@ -36,6 +38,20 @@ use thiserror::Error;
 /// [`ClipboardError::PayloadTooLarge`] for it. Raw Win32 clipboard blobs are allowed up to four
 /// times this size before decoding.
 pub const MAX_CLIPBOARD_SYNC_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum combined bytes copied into the best-effort pre-write clipboard snapshot (64 MiB).
+///
+/// Formats that do not fit the remaining budget are skipped. This is a recovery safety budget,
+/// not a statement that every valid clipboard payload or PNG within the limit is supported.
+#[cfg(any(windows, test))]
+const CLIPBOARD_SNAPSHOT_MAX_BYTES: usize = MAX_CLIPBOARD_SYNC_BYTES * 4;
+
+/// Maximum number of clipboard formats copied into the best-effort pre-write snapshot.
+///
+/// Enumeration stops after this many stored entries; remaining formats are skipped and cannot
+/// be restored.
+#[cfg(any(windows, test))]
+const MAX_SNAPSHOT_FORMATS: usize = 256;
 
 /// The 8-byte PNG file signature (`\x89PNG\r\n\x1a\n`) checked before accepting or decoding PNG
 /// data.
@@ -151,15 +167,18 @@ struct PreparedClipboardWrite {
     fallbacks: Vec<(ClipboardWriteFormat, Vec<u8>)>,
 }
 
-/// Destination for two-phase clipboard writes: prepare every format first, then clear and commit.
+/// Destination for phased clipboard writes: prepare, snapshot, clear, commit, and recover.
 ///
 /// Production writes go through the Win32 sink; tests use a fake clipboard to assert that
-/// rejected payloads never call [`ClipboardSink::prepare`], [`ClipboardSink::clear`], or
-/// [`ClipboardSink::commit`].
+/// rejected payloads never call [`ClipboardSink::prepare`], [`ClipboardSink::snapshot`],
+/// [`ClipboardSink::clear`], or [`ClipboardSink::commit`].
 #[cfg(any(windows, test))]
 trait ClipboardSink {
     /// Platform representation of one format block prepared before the clipboard is mutated.
     type Prepared;
+
+    /// Owned, bounded snapshot data used only to recover from a primary commit failure.
+    type Snapshot;
 
     /// Resolves the platform format id and prepares one raw format block without opening or
     /// mutating the clipboard.
@@ -168,6 +187,16 @@ trait ClipboardSink {
         format: ClipboardWriteFormat,
         bytes: &[u8],
     ) -> Result<Self::Prepared, ClipboardError>;
+
+    /// Takes one bounded, best-effort snapshot of the clipboard contents immediately before the
+    /// clipboard is cleared. Failing to open the clipboard returns an error so the caller aborts
+    /// before clearing; unreadable, unsupported, or over-budget formats are skipped and recorded
+    /// by the backend.
+    fn snapshot(&mut self) -> Result<Self::Snapshot, ClipboardError>;
+
+    /// Best-effort restoration after a primary commit failure. Errors are recorded, not returned,
+    /// so they cannot mask the original write failure.
+    fn restore(&mut self, snapshot: Self::Snapshot);
 
     /// Empties the clipboard so a prepared primary block can be installed.
     fn clear(&mut self) -> Result<(), ClipboardError>;
@@ -393,14 +422,20 @@ fn prepare_clipboard_write(
     }
 }
 
-/// Prepares every format on `sink`, then clears the clipboard and installs the primary block.
+/// Prepares every format on `sink`, snapshots the old clipboard, then clears and commits it.
 ///
 /// Preparation (format-id resolution and Win32 global-memory allocation) runs before
-/// [`ClipboardSink::clear`], so a primary preparation failure propagates without opening or
-/// emptying the clipboard and leaves existing contents intact. Fallback preparation and commit
-/// failures are ignored because fallbacks are best-effort. The remaining failure window after
-/// `clear` is the primary [`ClipboardSink::commit`] call: if it fails after a successful clear,
-/// the clipboard is left empty.
+/// [`ClipboardSink::snapshot`] and [`ClipboardSink::clear`], so a primary preparation failure
+/// propagates without opening or emptying the clipboard. Exactly one bounded, best-effort
+/// snapshot is taken for a real write attempt, after all preparation and before `clear`. If the
+/// primary [`ClipboardSink::commit`] fails after a successful clear, the snapshot is restored
+/// best-effort and the original error is returned even when restoration itself fails.
+///
+/// If the snapshot cannot open the clipboard, that error propagates before `clear` so the
+/// existing contents are never discarded without a recovery snapshot. Formats that could not
+/// be read or exceeded the snapshot budget remain unrecoverable. A failed `clear` does not
+/// trigger restoration and preserves the original clipboard. Fallback preparation and commit
+/// failures are ignored and never trigger restoration.
 #[cfg(any(windows, test))]
 fn execute_prepared_write<S: ClipboardSink>(
     prepared: &PreparedClipboardWrite,
@@ -413,8 +448,13 @@ fn execute_prepared_write<S: ClipboardSink>(
             fallbacks.push(fallback);
         }
     }
+    let snapshot = sink.snapshot()?;
     sink.clear()?;
-    sink.commit(primary)?;
+    if let Err(error) = sink.commit(primary) {
+        sink.restore(snapshot);
+        return Err(error);
+    }
+    drop(snapshot);
     for fallback in fallbacks {
         let _ = sink.commit(fallback);
     }
@@ -424,7 +464,8 @@ fn execute_prepared_write<S: ClipboardSink>(
 /// Validates and prepares `payload` before touching `sink`, then clears and commits it.
 ///
 /// Invalid, oversized, unsupported, or un-preparable payloads return an error without calling
-/// [`ClipboardSink::clear`] or [`ClipboardSink::commit`], preserving existing contents.
+/// [`ClipboardSink::clear`] or [`ClipboardSink::commit`], preserving existing contents; a
+/// snapshot that cannot open the clipboard likewise aborts before `clear`.
 #[cfg(test)]
 fn write_clipboard_payload<S: ClipboardSink>(
     payload: &ClipboardPayload,
@@ -1377,8 +1418,8 @@ mod win32_clip {
     use prismadesk_proto::{ClipboardFormatKind, ClipboardPayload};
     use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
     use windows::Win32::System::DataExchange::{
-        CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable,
-        OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
+        CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData,
+        IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
     };
     use windows::Win32::System::Memory::{
         GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
@@ -1386,9 +1427,10 @@ mod win32_clip {
     use windows::core::PCWSTR;
 
     use super::{
-        ClipboardError, ClipboardSink, ClipboardWriteFormat, MAX_CLIPBOARD_SYNC_BYTES,
-        PNG_SIGNATURE, cf_dib_to_rgba, encode_rgba_to_png, execute_prepared_write,
-        prepare_clipboard_write, unwrap_cf_html_fragment,
+        CLIPBOARD_SNAPSHOT_MAX_BYTES, ClipboardError, ClipboardSink, ClipboardWriteFormat,
+        MAX_CLIPBOARD_SYNC_BYTES, MAX_SNAPSHOT_FORMATS, PNG_SIGNATURE, cf_dib_to_rgba,
+        encode_rgba_to_png, execute_prepared_write, prepare_clipboard_write,
+        unwrap_cf_html_fragment,
     };
 
     /// Win32 `CF_DIB` clipboard format id (device-independent bitmap).
@@ -1473,22 +1515,14 @@ mod win32_clip {
         }
     }
 
-    /// Resolves `format` to a Win32 format id and allocates a moveable global-memory block
-    /// containing `bytes`, without opening or mutating the clipboard.
+    /// Allocates a moveable global-memory block containing `bytes` for an existing format id.
     ///
-    /// A zero format id (failed registration) or a failed allocation returns
-    /// [`ClipboardError::Platform`] and leaves the clipboard untouched. The returned block owns
-    /// the allocation until it is committed or dropped.
-    fn prepare_raw_clipboard_bytes(
-        format: ClipboardWriteFormat,
+    /// The returned block owns the allocation until it is committed or dropped. No clipboard
+    /// handle obtained from `GetClipboardData` is ever transferred into this owner.
+    fn prepare_raw_clipboard_block(
+        format_id: u32,
         bytes: &[u8],
     ) -> Result<PreparedClipboardBlock, ClipboardError> {
-        let format_id = match format {
-            ClipboardWriteFormat::UnicodeText => CF_UNICODETEXT_FMT,
-            ClipboardWriteFormat::Html => html_clipboard_format(),
-            ClipboardWriteFormat::Png => png_clipboard_format(),
-            ClipboardWriteFormat::Dib => CF_DIB_FMT,
-        };
         if format_id == 0 {
             return Err(ClipboardError::Platform(
                 "invalid clipboard format id 0".into(),
@@ -1513,6 +1547,142 @@ mod win32_clip {
                 hglobal: Some(hglobal),
             })
         }
+    }
+
+    /// Resolves `format` to a Win32 format id and allocates a moveable global-memory block
+    /// containing `bytes`, without opening or mutating the clipboard.
+    ///
+    /// A zero format id (failed registration) or a failed allocation returns
+    /// [`ClipboardError::Platform`] and leaves the clipboard untouched.
+    fn prepare_raw_clipboard_bytes(
+        format: ClipboardWriteFormat,
+        bytes: &[u8],
+    ) -> Result<PreparedClipboardBlock, ClipboardError> {
+        let format_id = match format {
+            ClipboardWriteFormat::UnicodeText => CF_UNICODETEXT_FMT,
+            ClipboardWriteFormat::Html => html_clipboard_format(),
+            ClipboardWriteFormat::Png => png_clipboard_format(),
+            ClipboardWriteFormat::Dib => CF_DIB_FMT,
+        };
+        prepare_raw_clipboard_block(format_id, bytes)
+    }
+
+    /// Transfers one process-owned block to the clipboard, or frees it on failure.
+    ///
+    /// The caller must hold the open clipboard lock. `SetClipboardData` owns the block after
+    /// success; after failure `PreparedClipboardBlock::drop` releases it exactly once.
+    fn commit_prepared_clipboard_block(
+        mut prepared: PreparedClipboardBlock,
+    ) -> Result<(), ClipboardError> {
+        let format_id = prepared.format_id;
+        let hglobal = prepared.hglobal.take().ok_or_else(|| {
+            ClipboardError::Platform("prepared clipboard block missing handle".into())
+        })?;
+        // SAFETY: the caller holds the clipboard open. Success transfers `hglobal` ownership to
+        // the system; failure restores it to the RAII owner so it is freed without a double free.
+        match unsafe { SetClipboardData(format_id, Some(HANDLE(hglobal.0))) } {
+            Ok(_) => Ok(()),
+            Err(err) => {
+                prepared.hglobal = Some(hglobal);
+                Err(ClipboardError::Platform(format!(
+                    "SetClipboardData(fmt={format_id}): {err}"
+                )))
+            }
+        }
+    }
+
+    /// Process-owned bytes copied from the clipboard before a destructive write.
+    #[derive(Default)]
+    struct ClipboardSnapshot {
+        entries: Vec<(u32, Vec<u8>)>,
+    }
+
+    /// Returns whether a standard clipboard format is flat global memory rather than a direct
+    /// handle or a structure containing nested handles that `EmptyClipboard` would invalidate.
+    fn can_snapshot_as_global_memory(format_id: u32) -> bool {
+        // CF_BITMAP, CF_METAFILEPICT, CF_PALETTE, CF_ENHMETAFILE, CF_OWNERDISPLAY,
+        // CF_DSPBITMAP, CF_DSPMETAFILEPICT, and CF_DSPENHMETAFILE respectively.
+        if matches!(
+            format_id,
+            2 | 3 | 9 | 14 | 0x0080 | 0x0082 | 0x0083 | 0x008e
+        ) {
+            return false;
+        }
+        // CF_PRIVATEFIRST..=CF_PRIVATELAST and CF_GDIOBJFIRST..=CF_GDIOBJLAST hold private or
+        // GDI handles, not guaranteed flat global memory.
+        !(0x0200..=0x03ff).contains(&format_id)
+    }
+
+    /// Copies one system-owned clipboard handle into process memory without taking ownership.
+    fn read_snapshot_format(format_id: u32, remaining_bytes: usize) -> Option<Vec<u8>> {
+        if !can_snapshot_as_global_memory(format_id) {
+            tracing::debug!(format_id, "skipping non-flat clipboard snapshot format");
+            return None;
+        }
+        // SAFETY: the caller holds the clipboard open. The system-owned handle is only sized,
+        // locked, and copied; it is never freed or passed to SetClipboardData.
+        unsafe {
+            let handle = match GetClipboardData(format_id) {
+                Ok(handle) if !handle.0.is_null() => handle,
+                Ok(_) => {
+                    tracing::debug!(format_id, "skipping null clipboard snapshot handle");
+                    return None;
+                }
+                Err(error) => {
+                    tracing::debug!(format_id, %error, "skipping unreadable clipboard format");
+                    return None;
+                }
+            };
+            let hglobal = HGLOBAL(handle.0);
+            let size = GlobalSize(hglobal);
+            if size == 0 {
+                tracing::debug!(format_id, "skipping empty or unsized clipboard format");
+                return None;
+            }
+            if size > remaining_bytes {
+                tracing::debug!(
+                    format_id,
+                    size,
+                    remaining_bytes,
+                    "skipping clipboard format that exceeds the snapshot budget"
+                );
+                return None;
+            }
+            let ptr = GlobalLock(hglobal);
+            if ptr.is_null() {
+                tracing::debug!(format_id, "skipping clipboard format that cannot be locked");
+                return None;
+            }
+            let bytes = std::slice::from_raw_parts(ptr as *const u8, size).to_vec();
+            let _ = GlobalUnlock(hglobal);
+            Some(bytes)
+        }
+    }
+
+    /// Enumerates the open clipboard once and stores at most 64 MiB across all copied formats.
+    /// Enumeration stops once [`MAX_SNAPSHOT_FORMATS`] entries have been stored.
+    fn snapshot_locked_clipboard() -> ClipboardSnapshot {
+        let mut entries = Vec::new();
+        let mut remaining_bytes = CLIPBOARD_SNAPSHOT_MAX_BYTES;
+        // SAFETY: the clipboard is open; passing zero starts enumeration and each subsequent
+        // call receives the previous format id. Zero ends the best-effort enumeration.
+        let mut format_id = unsafe { EnumClipboardFormats(0) };
+        while format_id != 0 {
+            if entries.len() >= MAX_SNAPSHOT_FORMATS {
+                tracing::debug!(
+                    max_formats = MAX_SNAPSHOT_FORMATS,
+                    "stopping clipboard snapshot enumeration at the format limit"
+                );
+                break;
+            }
+            if let Some(bytes) = read_snapshot_format(format_id, remaining_bytes) {
+                remaining_bytes -= bytes.len();
+                entries.push((format_id, bytes));
+            }
+            // SAFETY: the clipboard remains open and `format_id` is the previous enum result.
+            format_id = unsafe { EnumClipboardFormats(format_id) };
+        }
+        ClipboardSnapshot { entries }
     }
 
     /// Copies the raw bytes of clipboard `format` into a `Vec`, or returns `Ok(None)` if the
@@ -1557,8 +1727,9 @@ mod win32_clip {
     /// Win32 clipboard sink used by [`write_os_clipboard`].
     ///
     /// `prepare` resolves format ids and allocates global-memory blocks without opening the
-    /// clipboard. `clear` lazily acquires the clipboard lock with backoff and empties the
-    /// clipboard; the lock is held until the sink is dropped after every commit.
+    /// clipboard. `snapshot` acquires the clipboard lock with bounded backoff and returns an
+    /// error before `clear` if it cannot; `clear`, the primary commit, and any recovery reuse
+    /// that lock to avoid an interleaved clipboard edit.
     struct Win32ClipboardSink {
         guard: Option<ClipboardLockGuard>,
     }
@@ -1567,10 +1738,18 @@ mod win32_clip {
         fn new() -> Self {
             Self { guard: None }
         }
+
+        fn ensure_open(&mut self) -> Result<(), ClipboardError> {
+            if self.guard.is_none() {
+                self.guard = Some(ClipboardLockGuard::open_with_backoff()?);
+            }
+            Ok(())
+        }
     }
 
     impl ClipboardSink for Win32ClipboardSink {
         type Prepared = PreparedClipboardBlock;
+        type Snapshot = ClipboardSnapshot;
 
         fn prepare(
             &mut self,
@@ -1580,10 +1759,38 @@ mod win32_clip {
             prepare_raw_clipboard_bytes(format, bytes)
         }
 
-        fn clear(&mut self) -> Result<(), ClipboardError> {
-            if self.guard.is_none() {
-                self.guard = Some(ClipboardLockGuard::open_with_backoff()?);
+        fn snapshot(&mut self) -> Result<ClipboardSnapshot, ClipboardError> {
+            self.ensure_open()?;
+            Ok(snapshot_locked_clipboard())
+        }
+
+        fn restore(&mut self, snapshot: ClipboardSnapshot) {
+            if let Err(error) = self.ensure_open() {
+                tracing::warn!(%error, "clipboard recovery could not open the clipboard");
+                return;
             }
+            // SAFETY: `ensure_open` succeeded and the guard remains held for every recovery
+            // allocation and SetClipboardData call below.
+            if let Err(error) = unsafe { EmptyClipboard() } {
+                tracing::warn!(%error, "clipboard recovery could not empty the clipboard");
+                return;
+            }
+            for (format_id, bytes) in snapshot.entries {
+                let prepared = match prepare_raw_clipboard_block(format_id, &bytes) {
+                    Ok(prepared) => prepared,
+                    Err(error) => {
+                        tracing::warn!(format_id, %error, "clipboard recovery allocation failed");
+                        continue;
+                    }
+                };
+                if let Err(error) = commit_prepared_clipboard_block(prepared) {
+                    tracing::warn!(format_id, %error, "clipboard recovery commit failed");
+                }
+            }
+        }
+
+        fn clear(&mut self) -> Result<(), ClipboardError> {
+            self.ensure_open()?;
             // SAFETY: `self.guard` keeps the clipboard open until the sink is dropped after every
             // commit completes.
             unsafe {
@@ -1592,23 +1799,8 @@ mod win32_clip {
             }
         }
 
-        fn commit(&mut self, mut prepared: PreparedClipboardBlock) -> Result<(), ClipboardError> {
-            let format_id = prepared.format_id;
-            let hglobal = prepared.hglobal.take().ok_or_else(|| {
-                ClipboardError::Platform("prepared clipboard block missing handle".into())
-            })?;
-            // SAFETY: `self.guard` holds the clipboard open; on success `SetClipboardData`
-            // takes ownership of the moveable global block, so the handle is not restored. On
-            // failure the handle is restored so `PreparedClipboardBlock::drop` frees it.
-            match unsafe { SetClipboardData(format_id, Some(HANDLE(hglobal.0))) } {
-                Ok(_) => Ok(()),
-                Err(err) => {
-                    prepared.hglobal = Some(hglobal);
-                    Err(ClipboardError::Platform(format!(
-                        "SetClipboardData(fmt={format_id}): {err}"
-                    )))
-                }
-            }
+        fn commit(&mut self, prepared: PreparedClipboardBlock) -> Result<(), ClipboardError> {
+            commit_prepared_clipboard_block(prepared)
         }
     }
 
@@ -1617,16 +1809,24 @@ mod win32_clip {
     /// Validates `payload` and prepares every format (format ids and moveable global-memory
     /// blocks) before opening the clipboard, so an unsupported `FileDropOffer`, an invalid or
     /// animated `ImagePng`, an oversized payload, or a preparation failure returns an error
-    /// without clearing the existing contents. Then acquires the clipboard lock, empties the
-    /// clipboard, and commits the prepared blocks: `PlainText` as `CF_UNICODETEXT` (UTF-16LE +
-    /// NUL); `Html` as `"HTML Format"` plus a plain UTF-16 fallback; `ImagePng` as `"PNG"` plus a
-    /// synthesized `CF_DIB` when the PNG decodes. Returns an error if validation or preparation
-    /// fails, if the clipboard stays busy, or if `EmptyClipboard` or the primary
-    /// `SetClipboardData` fails.
+    /// without clearing the existing contents. APNG and the existing payload/decoded-image safety
+    /// limits remain explicit restrictions; this does not claim support for every valid PNG.
     ///
-    /// Remaining failure window after `EmptyClipboard`: if `EmptyClipboard` fails the existing
-    /// contents stay intact, but once it succeeds the primary `SetClipboardData` call can still
-    /// fail and leave the clipboard empty. Fallback `SetClipboardData` failures are ignored.
+    /// After preparation, one bounded snapshot copies readable flat global-memory formats into
+    /// process-owned bytes while holding the clipboard lock. The clipboard is then emptied and
+    /// committed: `PlainText` as `CF_UNICODETEXT` (UTF-16LE + NUL); `Html` as `"HTML Format"` plus
+    /// a plain UTF-16 fallback; `ImagePng` as `"PNG"` plus a synthesized `CF_DIB` when the PNG
+    /// decodes. If the primary `SetClipboardData` fails, recovery empties the clipboard again and
+    /// installs newly allocated blocks in snapshot enumeration order, then returns the original
+    /// error. Recovery failures are logged and never replace that error.
+    ///
+    /// The combined snapshot is capped at 64 MiB and 256 formats. Unreadable formats, formats
+    /// with direct or nested non-flat handles, private/GDI handles, and formats that do not fit
+    /// the remaining budget or format-count cap are skipped and cannot be restored. If the
+    /// snapshot cannot open the clipboard, the write fails before clearing. If `EmptyClipboard`
+    /// itself fails, the existing contents stay intact.
+    /// Fallback preparation and `SetClipboardData` failures are ignored and do not trigger
+    /// recovery.
     pub fn write_os_clipboard(payload: &ClipboardPayload) -> Result<(), ClipboardError> {
         let prepared = prepare_clipboard_write(payload)?;
         let mut sink = Win32ClipboardSink::new();
@@ -2045,16 +2245,22 @@ mod tests {
         );
     }
 
-    /// Fake clipboard backend that records prepare, clear, and commit calls without touching the
-    /// OS clipboard.
+    /// Fake clipboard backend that records prepare, snapshot, clear, commit, and restore calls
+    /// without touching the OS clipboard.
     struct FakeClipboard {
         contents: Vec<(ClipboardWriteFormat, Vec<u8>)>,
         prepare_calls: usize,
+        snapshot_calls: usize,
         clear_calls: usize,
         commit_calls: usize,
+        restore_calls: usize,
+        snapshot_budget: usize,
+        fail_snapshot_open: bool,
         fail_prepare_on: Option<ClipboardWriteFormat>,
+        fail_snapshot_on: Option<ClipboardWriteFormat>,
         fail_clear: bool,
         fail_commit_on: Option<ClipboardWriteFormat>,
+        fail_restore_on: Option<ClipboardWriteFormat>,
     }
 
     impl FakeClipboard {
@@ -2065,11 +2271,17 @@ mod tests {
                     utf16_nul_terminated(text),
                 )],
                 prepare_calls: 0,
+                snapshot_calls: 0,
                 clear_calls: 0,
                 commit_calls: 0,
+                restore_calls: 0,
+                snapshot_budget: CLIPBOARD_SNAPSHOT_MAX_BYTES,
+                fail_snapshot_open: false,
                 fail_prepare_on: None,
+                fail_snapshot_on: None,
                 fail_clear: false,
                 fail_commit_on: None,
+                fail_restore_on: None,
             }
         }
 
@@ -2090,6 +2302,37 @@ mod tests {
 
     impl ClipboardSink for FakeClipboard {
         type Prepared = (ClipboardWriteFormat, Vec<u8>);
+        type Snapshot = Vec<(ClipboardWriteFormat, Vec<u8>)>;
+
+        fn snapshot(&mut self) -> Result<Self::Snapshot, ClipboardError> {
+            self.snapshot_calls += 1;
+            if self.fail_snapshot_open {
+                return Err(ClipboardError::OpenBusy);
+            }
+            let mut remaining_bytes = self.snapshot_budget;
+            let mut snapshot = Vec::new();
+            for &(format, ref bytes) in &self.contents {
+                if self.fail_snapshot_on == Some(format) || bytes.len() > remaining_bytes {
+                    continue;
+                }
+                if snapshot.len() >= MAX_SNAPSHOT_FORMATS {
+                    break;
+                }
+                remaining_bytes -= bytes.len();
+                snapshot.push((format, bytes.clone()));
+            }
+            Ok(snapshot)
+        }
+
+        fn restore(&mut self, snapshot: Self::Snapshot) {
+            self.restore_calls += 1;
+            self.contents.clear();
+            for (format, bytes) in snapshot {
+                if self.fail_restore_on != Some(format) {
+                    self.contents.push((format, bytes));
+                }
+            }
+        }
 
         fn prepare(
             &mut self,
@@ -2176,8 +2419,10 @@ mod tests {
             .expect_err("invalid PNG must not reach the OS clipboard");
         assert!(matches!(err, ClipboardError::InvalidImage(_)));
         assert_eq!(clipboard.prepare_calls, 0);
+        assert_eq!(clipboard.snapshot_calls, 0);
         assert_eq!(clipboard.clear_calls, 0);
         assert_eq!(clipboard.commit_calls, 0);
+        assert_eq!(clipboard.restore_calls, 0);
         assert_eq!(clipboard.plain_text().as_deref(), Some("keep me"));
     }
 
@@ -2294,8 +2539,10 @@ mod tests {
             .expect_err("FileDropOffer must not reach the OS clipboard");
         assert!(matches!(err, ClipboardError::UnsupportedPayload(_)));
         assert_eq!(clipboard.prepare_calls, 0);
+        assert_eq!(clipboard.snapshot_calls, 0);
         assert_eq!(clipboard.clear_calls, 0);
         assert_eq!(clipboard.commit_calls, 0);
+        assert_eq!(clipboard.restore_calls, 0);
         assert_eq!(clipboard.plain_text().as_deref(), Some("keep me"));
 
         for bad in [
@@ -2308,8 +2555,10 @@ mod tests {
                 .expect_err("invalid PNG must not reach the OS clipboard");
             assert!(matches!(err, ClipboardError::InvalidImage(_)));
             assert_eq!(clipboard.prepare_calls, 0);
+            assert_eq!(clipboard.snapshot_calls, 0);
             assert_eq!(clipboard.clear_calls, 0);
             assert_eq!(clipboard.commit_calls, 0);
+            assert_eq!(clipboard.restore_calls, 0);
             assert_eq!(clipboard.plain_text().as_deref(), Some("keep me"));
         }
     }
@@ -2323,8 +2572,10 @@ mod tests {
         )
         .expect("plain text write");
         assert_eq!(clipboard.prepare_calls, 1);
+        assert_eq!(clipboard.snapshot_calls, 1);
         assert_eq!(clipboard.clear_calls, 1);
         assert_eq!(clipboard.commit_calls, 1);
+        assert_eq!(clipboard.restore_calls, 0);
         assert_eq!(clipboard.plain_text().as_deref(), Some("hello 你好"));
 
         let mut clipboard = FakeClipboard::with_plain_text("keep me");
@@ -2369,8 +2620,10 @@ mod tests {
                 .expect_err("primary HTML prepare failure must propagate before clear");
         assert!(matches!(err, ClipboardError::Platform(_)));
         assert_eq!(clipboard.prepare_calls, 1);
+        assert_eq!(clipboard.snapshot_calls, 0);
         assert_eq!(clipboard.clear_calls, 0);
         assert_eq!(clipboard.commit_calls, 0);
+        assert_eq!(clipboard.restore_calls, 0);
         assert_eq!(clipboard.plain_text().as_deref(), Some("keep me"));
 
         // Best-effort fallback commit failure is ignored and leaves the primary format available.
@@ -2379,16 +2632,18 @@ mod tests {
         write_clipboard_payload(&ClipboardPayload::Html("<i>x</i>".into()), &mut clipboard)
             .expect("best-effort plain UTF-16 fallback failure must be ignored");
         assert_eq!(clipboard.prepare_calls, 2);
+        assert_eq!(clipboard.snapshot_calls, 1);
         assert_eq!(clipboard.clear_calls, 1);
         assert_eq!(clipboard.commit_calls, 2);
+        assert_eq!(clipboard.restore_calls, 0);
         assert_eq!(clipboard.contents.len(), 1);
         assert_eq!(clipboard.contents[0].0, ClipboardWriteFormat::Html);
     }
 
     #[test]
     fn fake_clipboard_system_write_failure_preserves_existing_clipboard() {
-        // If EmptyClipboard itself fails, the previously prepared blocks are dropped and the
-        // existing clipboard contents stay intact.
+        // If EmptyClipboard itself fails, the snapshot and prepared blocks are dropped and the
+        // existing clipboard contents stay intact without a recovery attempt.
         let mut clipboard = FakeClipboard::with_plain_text("keep me");
         clipboard.fail_clear = true;
         let err =
@@ -2396,12 +2651,14 @@ mod tests {
                 .expect_err("EmptyClipboard failure must propagate");
         assert!(matches!(err, ClipboardError::Platform(_)));
         assert_eq!(clipboard.prepare_calls, 2);
+        assert_eq!(clipboard.snapshot_calls, 1);
         assert_eq!(clipboard.clear_calls, 1);
         assert_eq!(clipboard.commit_calls, 0);
+        assert_eq!(clipboard.restore_calls, 0);
         assert_eq!(clipboard.plain_text().as_deref(), Some("keep me"));
 
-        // Once EmptyClipboard succeeds, a primary commit failure is the only remaining window:
-        // every format was already prepared, fallbacks do not run, and the clipboard stays empty.
+        // A primary commit failure after EmptyClipboard restores the snapshot, returns the
+        // original error, and does not commit any best-effort fallback.
         let mut clipboard = FakeClipboard::with_plain_text("keep me");
         clipboard.fail_commit_on = Some(ClipboardWriteFormat::Html);
         let err =
@@ -2409,23 +2666,129 @@ mod tests {
                 .expect_err("primary HTML commit failure must propagate");
         assert!(matches!(err, ClipboardError::Platform(_)));
         assert_eq!(clipboard.prepare_calls, 2);
+        assert_eq!(clipboard.snapshot_calls, 1);
         assert_eq!(clipboard.clear_calls, 1);
         assert_eq!(clipboard.commit_calls, 1);
-        assert!(
-            clipboard.contents.is_empty(),
-            "clipboard is only empty inside the narrow post-EmptyClipboard failure window"
-        );
+        assert_eq!(clipboard.restore_calls, 1);
+        assert_eq!(clipboard.plain_text().as_deref(), Some("keep me"));
 
-        // A fallback preparation failure is ignored like a fallback commit failure.
+        // A fallback preparation failure is ignored like a fallback commit failure and does not
+        // trigger recovery.
         let mut clipboard = FakeClipboard::with_plain_text("keep me");
         clipboard.fail_prepare_on = Some(ClipboardWriteFormat::UnicodeText);
         write_clipboard_payload(&ClipboardPayload::Html("<i>x</i>".into()), &mut clipboard)
             .expect("fallback prepare failure must not abort the primary write");
         assert_eq!(clipboard.prepare_calls, 2);
+        assert_eq!(clipboard.snapshot_calls, 1);
         assert_eq!(clipboard.clear_calls, 1);
         assert_eq!(clipboard.commit_calls, 1);
+        assert_eq!(clipboard.restore_calls, 0);
         assert_eq!(clipboard.contents.len(), 1);
         assert_eq!(clipboard.contents[0].0, ClipboardWriteFormat::Html);
+    }
+
+    #[test]
+    fn fake_clipboard_snapshot_skips_unreadable_and_over_budget_formats() {
+        let text_bytes = utf16_nul_terminated("keep me");
+        let mut clipboard = FakeClipboard::with_plain_text("keep me");
+        clipboard.contents = vec![
+            (ClipboardWriteFormat::Png, vec![0x55; text_bytes.len() + 1]),
+            (ClipboardWriteFormat::Html, b"unreadable".to_vec()),
+            (ClipboardWriteFormat::UnicodeText, text_bytes.clone()),
+        ];
+        clipboard.snapshot_budget = text_bytes.len();
+        clipboard.fail_snapshot_on = Some(ClipboardWriteFormat::Html);
+        clipboard.fail_commit_on = Some(ClipboardWriteFormat::Png);
+
+        let err = write_clipboard_payload(
+            &ClipboardPayload::ImagePng(minimal_test_png()),
+            &mut clipboard,
+        )
+        .expect_err("primary PNG commit failure must propagate");
+        match err {
+            ClipboardError::Platform(message) => {
+                assert_eq!(message, "fake commit failure for Png")
+            }
+            other => panic!("snapshot or recovery error masked the primary error: {other:?}"),
+        }
+        assert_eq!(clipboard.snapshot_calls, 1);
+        assert_eq!(clipboard.restore_calls, 1);
+        assert_eq!(
+            clipboard.contents,
+            vec![(ClipboardWriteFormat::UnicodeText, text_bytes)],
+            "only the readable format that fit the total snapshot budget is restored"
+        );
+    }
+
+    #[test]
+    fn fake_clipboard_snapshot_and_restore_respect_format_count_limit() {
+        let entries: Vec<(ClipboardWriteFormat, Vec<u8>)> = (0..=MAX_SNAPSHOT_FORMATS)
+            .map(|index| {
+                (
+                    ClipboardWriteFormat::UnicodeText,
+                    (index as u16).to_le_bytes().to_vec(),
+                )
+            })
+            .collect();
+        let expected = entries[..MAX_SNAPSHOT_FORMATS].to_vec();
+        let mut clipboard = FakeClipboard::with_plain_text("keep me");
+        clipboard.contents = entries;
+        clipboard.fail_commit_on = Some(ClipboardWriteFormat::UnicodeText);
+
+        let err =
+            write_clipboard_payload(&ClipboardPayload::PlainText("new".into()), &mut clipboard)
+                .expect_err("primary text commit failure must propagate");
+        match err {
+            ClipboardError::Platform(message) => {
+                assert_eq!(message, "fake commit failure for UnicodeText")
+            }
+            other => panic!("format cap or recovery error masked the primary error: {other:?}"),
+        }
+        assert_eq!(clipboard.snapshot_calls, 1);
+        assert_eq!(clipboard.restore_calls, 1);
+        assert_eq!(
+            clipboard.contents, expected,
+            "snapshot and restore must stop at MAX_SNAPSHOT_FORMATS entries"
+        );
+    }
+
+    #[test]
+    fn fake_clipboard_snapshot_open_failure_aborts_before_clear() {
+        let mut clipboard = FakeClipboard::with_plain_text("keep me");
+        clipboard.fail_snapshot_open = true;
+
+        let err =
+            write_clipboard_payload(&ClipboardPayload::Html("<i>x</i>".into()), &mut clipboard)
+                .expect_err("an unavailable snapshot must abort the write before clearing");
+        assert!(matches!(err, ClipboardError::OpenBusy));
+        assert_eq!(clipboard.prepare_calls, 2);
+        assert_eq!(clipboard.snapshot_calls, 1);
+        assert_eq!(clipboard.clear_calls, 0);
+        assert_eq!(clipboard.commit_calls, 0);
+        assert_eq!(clipboard.restore_calls, 0);
+        assert_eq!(clipboard.plain_text().as_deref(), Some("keep me"));
+    }
+
+    #[test]
+    fn fake_clipboard_restore_failure_does_not_mask_primary_error() {
+        let mut clipboard = FakeClipboard::with_plain_text("keep me");
+        clipboard.fail_commit_on = Some(ClipboardWriteFormat::Html);
+        clipboard.fail_restore_on = Some(ClipboardWriteFormat::UnicodeText);
+
+        let err =
+            write_clipboard_payload(&ClipboardPayload::Html("<i>x</i>".into()), &mut clipboard)
+                .expect_err("primary HTML commit failure must propagate");
+        match err {
+            ClipboardError::Platform(message) => {
+                assert_eq!(message, "fake commit failure for Html")
+            }
+            other => panic!("recovery failure masked the primary error: {other:?}"),
+        }
+        assert_eq!(clipboard.restore_calls, 1);
+        assert!(
+            clipboard.contents.is_empty(),
+            "the simulated per-format recovery failure must not panic or roll back the test"
+        );
     }
 
     #[test]
