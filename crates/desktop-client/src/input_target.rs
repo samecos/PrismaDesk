@@ -284,8 +284,13 @@ impl InputTargetState {
         if focused_session != session || u64::from(display_id) != surface_id {
             return InputRoute::Paused;
         }
-        if !stream_ready && !is_release_event(event) {
-            return InputRoute::Paused;
+        if !stream_ready {
+            if !is_release_event(event) {
+                return InputRoute::Paused;
+            }
+            // A release repairs only the focused session's held state, even when keyboard
+            // broadcast is enabled; other sessions never received the corresponding press.
+            return InputRoute::Single(focused_session);
         }
         let is_key = matches!(
             event,
@@ -989,6 +994,11 @@ mod tests {
         assert_eq!(
             state.resolve_satellite_input_ready(c, 20, &key_up, false, false),
             InputRoute::Single(c)
+        );
+        assert_eq!(
+            state.resolve_satellite_input_ready(c, 20, &key_up, true, false),
+            InputRoute::Single(c),
+            "keyboard releases stay focused-only even when broadcast is enabled and the satellite is unready"
         );
         assert_eq!(
             state.resolve_satellite_input_ready(c, 20, &mouse_up, true, false),

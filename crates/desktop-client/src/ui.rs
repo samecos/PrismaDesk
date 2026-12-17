@@ -709,12 +709,13 @@ impl Viewer {
 /// Discards receive-side audio accumulated while muted before unmuting.
 ///
 /// Muting flushes the playback queue while keeping `latest_packet_pts_us` as the generation
-/// boundary. On unmute the remaining receive backlog is drained through
-/// [`AudioPlayer::discard_packet`] while the player stays muted, so backlogged old packets are
+/// boundary. On unmute the viewer's 256-packet receive queue is drained through
+/// [`AudioPlayer::discard_packet`] while the player stays muted, so queued old packets are
 /// never played in arrival order and only packets whose PTS is still ahead of the watermark
-/// are accepted afterwards. This can happen after arbitrary UI delays, bursts or mute periods,
-/// not only after a fast reconnect; protocol-level stream generation tags remain the
-/// long-term fix.
+/// are accepted afterwards. This drain covers only the viewer receive queue: it does not clear
+/// client-core callbacks, net-p2p `ready_events`, TCP inbound queues or data already in flight
+/// in the OS. Protocol-level stream generation tags remain the long-term fix and are a separate
+/// decision.
 fn resume_audio_after_backlog_discard(
     audio_player: &AudioPlayer,
     backlog: Vec<prismadesk_proto::AudioPacket>,
@@ -1894,6 +1895,7 @@ impl DesktopApp {
     }
 
     fn dispatch_input_batch(&mut self, active_idx: usize, broadcast: bool, batch: &[InputEvent]) {
+        let focused_satellite = self.input_targets.focused_satellite();
         let states = self.session_states();
         let paused: Vec<bool> = self
             .sessions
@@ -1908,6 +1910,15 @@ impl DesktopApp {
             |idx| paused.get(idx).copied().unwrap_or(false),
             |idx, batch| {
                 let viewer = &mut self.sessions[idx];
+                let dispatched_gate = focused_satellite.and_then(|(session, display_id)| {
+                    if session != viewer.session_id {
+                        return None;
+                    }
+                    let generation = viewer.satellites.window_generation(display_id)?;
+                    (viewer.satellites_open && satellite_input_ready(viewer, display_id, generation))
+                        .then_some((display_id, generation))
+                });
+                record_ready_input_dispatch(&mut viewer.satellite_input_gate, dispatched_gate);
                 viewer.held_inputs.observe_batch(batch);
                 if let Err(err) = viewer.remote.session.send_input_batch(batch.to_vec()) {
                     warn!(session_idx = idx, "input not sent: {err}");
@@ -2596,6 +2607,9 @@ impl DesktopApp {
                     }
                     self.apply_satellite_focus_change(session_id, display_id, false);
                     let viewer = &mut self.sessions[idx];
+                    // Release before closing the window so a same-tick focus/gate transition
+                    // cannot strand a key-down sent through the old ready generation.
+                    release_viewer_holds(viewer, false);
                     // Stop the decoder from pushing frames into the closed window and retire the
                     // display's sink generation before removing the worker.
                     clear_satellite_display_sinks_for(
@@ -2636,12 +2650,14 @@ impl DesktopApp {
                 self.last_local_clipboard = text.clone();
             }
             let targets = self.clipboard_targets();
-            let _ = dispatch_local_clipboard(
-                &targets,
-                ClipboardDispatchScope::All,
-                ClipboardOrigin::AutoSync,
-                &change.payload,
-            );
+            if let Some(scope) = auto_clipboard_dispatch_scope(self.target_route()) {
+                let _ = dispatch_local_clipboard(
+                    &targets,
+                    scope,
+                    ClipboardOrigin::AutoSync,
+                    &change.payload,
+                );
+            }
         }
 
         let mut mapping_notices = Vec::new();
@@ -3114,12 +3130,9 @@ impl DesktopApp {
                         && satellite_input_ready(viewer, display_id, generation))
                     .then_some((display_id, generation))
                 });
-            if viewer.satellite_input_gate.is_some()
-                && viewer.satellite_input_gate != current_satellite_gate
-            {
+            if gate_release_after_frame(&mut viewer.satellite_input_gate, current_satellite_gate) {
                 satellite_gate_changed = true;
             }
-            viewer.satellite_input_gate = current_satellite_gate;
 
             let arrived = arrived_display_ids(viewer);
             match viewer.display_switch.observe(&arrived, switch_now) {
@@ -5778,7 +5791,7 @@ fn release_viewer_input(viewer: &mut Viewer, force: bool) {
 /// Send held-key/button and modifier releases without changing capture ownership.
 fn release_viewer_holds(viewer: &mut Viewer, force: bool) {
     let had_held = !viewer.held_inputs.is_empty();
-    let mut should_release = force || viewer.captured || had_held;
+    let mut should_release = should_send_hold_release(force, viewer.captured, had_held);
     let mut held_batch = viewer.held_inputs.release_all();
     let session = Arc::clone(&viewer.remote.session);
     if session.stats().state != SessionConnectionState::Connected {
@@ -5952,6 +5965,19 @@ trait SatelliteSyncBackend {
     ) -> Result<(), String>;
     /// Returns a frame sink for `display_id`'s current window, or `None` when absent.
     fn make_frame_sink(&self, display_id: u32) -> Option<RgbaFrameSink>;
+    /// Returns the manager's final bindings after sync, including surviving rollback windows.
+    /// Lightweight test backends may infer the target binding from sink availability; the real
+    /// manager overrides this with its rollback-aware snapshot.
+    fn window_track_bindings(
+        &self,
+        requested: &[(u16, u32, u64)],
+    ) -> Vec<(u16, u32, u64)> {
+        requested
+            .iter()
+            .filter(|&&(_, display_id, _)| self.make_frame_sink(display_id).is_some())
+            .copied()
+            .collect()
+    }
     /// Returns and clears display IDs whose new or rebound windows need a fresh keyframe.
     fn drain_keyframe_displays(&mut self) -> Vec<u32> {
         Vec::new()
@@ -5990,6 +6016,13 @@ impl SatelliteSyncBackend for SatelliteWindowManager {
 
     fn make_frame_sink(&self, display_id: u32) -> Option<RgbaFrameSink> {
         SatelliteWindowManager::make_frame_sink(self, display_id)
+    }
+
+    fn window_track_bindings(
+        &self,
+        _requested: &[(u16, u32, u64)],
+    ) -> Vec<(u16, u32, u64)> {
+        SatelliteWindowManager::window_track_bindings(self)
     }
 
     fn drain_keyframe_displays(&mut self) -> Vec<u32> {
@@ -6202,6 +6235,9 @@ fn satellite_input_ready_from(
     let Some(current_generation) = window_generation else {
         return false;
     };
+    if current_generation == 0 {
+        return false;
+    }
     if event_generation != current_generation {
         return false;
     }
@@ -6240,6 +6276,57 @@ fn satellite_input_ready_from(
     true
 }
 
+/// Records the ready generation that actually dispatched input, even if the frame began with
+/// no ready gate. Later invalidation compares against this value rather than only a frame-end
+/// sample, closing the None → ready → None stuck-key window.
+fn record_ready_input_dispatch(
+    gate: &mut Option<(u32, u64)>,
+    dispatched_gate: Option<(u32, u64)>,
+) {
+    if dispatched_gate.is_some() {
+        *gate = dispatched_gate;
+    }
+}
+
+/// Returns whether a previously used ready generation has been invalidated.
+fn satellite_gate_release_required(
+    previous: Option<(u32, u64)>,
+    current: Option<(u32, u64)>,
+) -> bool {
+    previous.is_some() && previous != current
+}
+
+/// Samples the end-of-frame gate and reports whether the recorded ready generation was
+/// invalidated. Recording the gate at dispatch time makes a None -> ready -> None frame still
+/// trigger a release.
+fn gate_release_after_frame(
+    gate: &mut Option<(u32, u64)>,
+    current: Option<(u32, u64)>,
+) -> bool {
+    let release = satellite_gate_release_required(*gate, current);
+    *gate = current;
+    release
+}
+
+/// Returns whether a satellite sync is about to invalidate held input and must release before
+/// rebinding, replacing or closing any window.
+fn satellite_gate_pre_sync_release_needed(
+    gate: Option<(u32, u64)>,
+    has_held_inputs: bool,
+) -> bool {
+    gate.is_some() || has_held_inputs
+}
+
+/// Returns whether a hold release must dispatch for these hold/capture conditions.
+fn should_send_hold_release(force: bool, captured: bool, had_held: bool) -> bool {
+    force || captured || had_held
+}
+
+/// AutoSync preserves its existing all-session scope except while input routing is paused.
+fn auto_clipboard_dispatch_scope(route: InputRoute) -> Option<ClipboardDispatchScope> {
+    (route != InputRoute::Paused).then_some(ClipboardDispatchScope::All)
+}
+
 /// Returns whether a satellite input event from `display_id`'s window `generation` may reach
 /// the host.
 fn satellite_input_ready(viewer: &Viewer, display_id: u32, generation: u64) -> bool {
@@ -6261,12 +6348,18 @@ fn satellite_input_ready(viewer: &Viewer, display_id: u32, generation: u64) -> b
     )
 }
 
+/// Result and final manager bindings from one transactional satellite-window sync.
+struct SatelliteSyncReport {
+    result: Result<(), String>,
+    actual_bindings: Vec<(u16, u32, u64)>,
+}
+
 /// Reconciles track RGBA sinks with a satellite-window topology sync.
 ///
 /// Only sinks whose displays will be removed or replaced are cleared before `sync_topology`, so
-/// reused windows keep presenting and replaced workers can shut down. After the sync returns —
-/// including on error — every track is rebound to the window that exists for its display
-/// (`None` clears stale sinks for removed or missing windows).
+/// reused windows keep presenting and replaced workers can shut down. After the sync returns,
+/// sinks and keyframe requests use the manager's final bindings rather than the requested target;
+/// this is essential when a later window fails and an earlier rebind is rolled back.
 fn sync_satellite_windows_with_report(
     backend: &mut impl SatelliteSyncBackend,
     displays: &[DisplayDescriptor],
@@ -6274,7 +6367,7 @@ fn sync_satellite_windows_with_report(
     track_displays: &[(u16, u32, u64)],
     mut set_sink: impl FnMut(u16, Option<RgbaFrameSink>),
     mut request_keyframe: impl FnMut(u16),
-) -> Result<(), String> {
+) -> SatelliteSyncReport {
     let target_ids: Vec<u32> = track_displays.iter().map(|(_, target_id, _)| *target_id).collect();
     let displays: Vec<DisplayDescriptor> = displays
         .iter()
@@ -6288,27 +6381,51 @@ fn sync_satellite_windows_with_report(
         }
     }
     let result = backend.sync_topology(&displays, mapping_report, track_displays);
-    // Replaced windows and new or rebound windows that could not replay a retained frame start
-    // with an empty mailbox; ask the host for a fresh keyframe so they show the current desktop
-    // without waiting for the next natural frame. Draining on failure discards requests from
-    // windows that were rolled back by the failed sync.
-    let drained_keyframes = backend.drain_keyframe_displays();
+    let mut actual_bindings = backend.window_track_bindings(track_displays);
+    actual_bindings.sort_unstable();
+    actual_bindings.dedup();
+
+    // A drained request may belong either to a newly created window that rollback closed or to a
+    // reused window that is still alive under its previous binding. Only the latter has an actual
+    // binding now; map the display through that binding so A→B→rollback-A requests A, never B.
     let mut keyframe_displays = replaced_displays;
-    if result.is_ok() {
-        keyframe_displays.extend(drained_keyframes);
-    }
+    keyframe_displays.extend(backend.drain_keyframe_displays());
     keyframe_displays.sort_unstable();
     keyframe_displays.dedup();
-    for &(track_id, display_id, _) in track_displays {
-        if keyframe_displays.contains(&display_id) {
+    for display_id in keyframe_displays {
+        if let Some(&(track_id, _, _)) = actual_bindings
+            .iter()
+            .find(|(_, target_id, _)| *target_id == display_id)
+        {
+            request_keyframe(track_id);
+        } else if result.is_ok()
+            && let Some(&(track_id, _, _)) = track_displays
+                .iter()
+                .find(|(_, target_id, _)| *target_id == display_id)
+        {
+            // Preserve the existing success-path request for a deliberately removed display.
             request_keyframe(track_id);
         }
     }
-    for &(track_id, display_id, _) in track_displays {
-        let sink = backend.make_frame_sink(display_id);
+
+    // Rewire the union of requested and actual tracks. In an A→B rollback, B is explicitly
+    // cleared while A receives the surviving window sink; no desired-only B sink is attached.
+    let affected_tracks: BTreeSet<u16> = track_displays
+        .iter()
+        .map(|&(track_id, _, _)| track_id)
+        .chain(actual_bindings.iter().map(|&(track_id, _, _)| track_id))
+        .collect();
+    for track_id in affected_tracks {
+        let sink = actual_bindings
+            .iter()
+            .find(|&&(actual_track, _, _)| actual_track == track_id)
+            .and_then(|&(_, display_id, _)| backend.make_frame_sink(display_id));
         set_sink(track_id, sink);
     }
-    result
+    SatelliteSyncReport {
+        result,
+        actual_bindings,
+    }
 }
 
 /// Reconciles track RGBA sinks with a satellite-window topology sync, returning only the outcome.
@@ -6329,6 +6446,7 @@ fn sync_satellite_windows_with(
         set_sink,
         request_keyframe,
     )
+    .result
 }
 
 /// Synchronizes open native satellite windows with the current topology and mapping report,
@@ -6341,6 +6459,37 @@ fn sync_satellite_windows_with(
 /// synchronized.
 fn sync_satellite_windows(viewer: &mut Viewer) -> Result<usize, String> {
     sync_satellite_windows_with_preferred(viewer, None)
+}
+
+/// Commits UI subscription caches only after the manager has reached its final state.
+///
+/// Success records the requested target. Failure records the actual rollback bindings; if a
+/// backend nevertheless reports the requested bindings after an error, clearing the nonempty
+/// binding cache forces one more reconciliation instead of accepting a false clean state.
+fn commit_satellite_sync_cache(
+    result: &Result<(), String>,
+    target_displays: &[(u16, u32)],
+    target_bindings: &[(u16, u32, u64)],
+    actual_bindings: &[(u16, u32, u64)],
+    cached_displays: &mut Vec<(u16, u32)>,
+    cached_bindings: &mut Vec<(u16, u32, u64)>,
+) {
+    if result.is_ok() {
+        *cached_displays = target_displays.to_vec();
+        *cached_bindings = target_bindings.to_vec();
+        return;
+    }
+    *cached_displays = actual_bindings
+        .iter()
+        .map(|&(track_id, display_id, _)| (track_id, display_id))
+        .collect();
+    *cached_bindings = actual_bindings.to_vec();
+    if !satellite_track_displays_changed(cached_displays.as_slice(), target_displays)
+        && !satellite_track_bindings_changed(cached_bindings.as_slice(), target_bindings)
+        && !target_bindings.is_empty()
+    {
+        cached_bindings.clear();
+    }
 }
 
 /// Synchronizes open satellite windows using an explicit ordered usable display set when given.
@@ -6371,21 +6520,23 @@ fn sync_satellite_windows_with_preferred(
     let track_bindings = live_track_bindings_from(&track_displays, |track_id| {
         viewer.remote.tracks.track_generation(track_id)
     });
-    viewer.satellite_track_displays = track_displays.clone();
-    viewer.satellite_track_bindings = track_bindings.clone();
-    viewer.satellite_input_watermarks.retain(|display_id, _| {
-        track_displays
-            .iter()
-            .any(|(_, target_id)| target_id == display_id)
-    });
     let displays = satellite_sync_displays(
         &displays,
         &track_displays,
         &viewer.satellite_closed_displays,
     );
     let subscribed_count = displays.len();
+    // Invalidate held input before any reused window can be rebound or replaced. The dispatch
+    // gate retains the generation that actually sent input, so the frame-end gate sample still
+    // observes this transition even when it began and ended the tick as not-ready.
+    if satellite_gate_pre_sync_release_needed(
+        viewer.satellite_input_gate,
+        !viewer.held_inputs.is_empty(),
+    ) {
+        release_viewer_holds(viewer, false);
+    }
     let snapshots = viewer.remote.tracks.track_snapshots();
-    sync_satellite_windows_with_report(
+    let report = sync_satellite_windows_with_report(
         &mut viewer.satellites,
         &displays,
         mapping_report.as_ref(),
@@ -6398,8 +6549,22 @@ fn sync_satellite_windows_with_preferred(
         |track_id| {
             let _ = viewer.remote.session.request_keyframe(track_id);
         },
-    )
-    .map(|()| subscribed_count)
+    );
+    commit_satellite_sync_cache(
+        &report.result,
+        &track_displays,
+        &track_bindings,
+        &report.actual_bindings,
+        &mut viewer.satellite_track_displays,
+        &mut viewer.satellite_track_bindings,
+    );
+    viewer.satellite_input_watermarks.retain(|display_id, _| {
+        viewer
+            .satellite_track_displays
+            .iter()
+            .any(|(_, target_id)| target_id == display_id)
+    });
+    report.result.map(|()| subscribed_count)
 }
 
 /// Returns the current configured target and decoder generation for a live track.
@@ -7819,8 +7984,8 @@ mod tests {
         );
         assert!(backend.drained.is_empty(), "drained requests are consumed once");
 
-        // A failed sync discards drained requests because rollback restored or closed those
-        // windows instead of leaving them with empty mailboxes.
+        // A failed sync that closed a newly created window leaves no surviving binding for that
+        // display, so its drained request is not routed to a target track without a window.
         let mut backend = FakeBackend {
             replaced: Vec::new(),
             drained: vec![20],
@@ -7838,6 +8003,31 @@ mod tests {
         );
         assert_eq!(result, Err("display 30 failed".into()));
         assert!(keyframes.is_empty());
+        assert!(backend.drained.is_empty());
+
+        // A failed sync can also leave a rebound window alive under its rollback binding. Its
+        // drained request must still be preserved and sent to the surviving binding's track.
+        let mut backend = FakeBackend {
+            replaced: Vec::new(),
+            drained: vec![20],
+            open: vec![10, 20],
+            sync_result: Err("display 30 failed".into()),
+        };
+        let mut keyframes = Vec::new();
+        let result = sync_satellite_windows_with(
+            &mut backend,
+            &displays,
+            None,
+            &track_displays,
+            |_track_id, _sink| {},
+            |track_id| keyframes.push(track_id),
+        );
+        assert_eq!(result, Err("display 30 failed".into()));
+        assert_eq!(
+            keyframes,
+            vec![2],
+            "a surviving window keeps its keyframe request even when the sync failed"
+        );
         assert!(backend.drained.is_empty());
     }
 
@@ -9087,6 +9277,7 @@ mod tests {
         // manager rotates the window generation and resets the cumulative present count.
         mgr.test_open_or_update_window_on(spec(42, 2), monitor, false)
             .expect("reuse window");
+        mgr.test_drain_window_commands(10);
         let reset_receipt = receipt(&mgr).expect("reset telemetry");
         assert_ne!(reset_receipt.generation, 0);
         assert_ne!(reset_receipt.generation, old_receipt.generation);
@@ -10290,6 +10481,339 @@ mod tests {
         assert!(
             target_control_indices(&states, InputRoute::Paused, &ids, true, |idx| paused[idx])
                 .is_empty()
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn satellite_sync_failure_restores_rollback_binding_sinks_and_keyframe_target() {
+        use crate::decode::{RgbaFrameSink, RgbaFrameView};
+        use crate::satellite_win::{
+            SatelliteDisplaySpec, SatelliteWindowManager, synthetic_monitor,
+        };
+        use std::sync::mpsc;
+
+        struct RollbackBackend {
+            manager: SatelliteWindowManager,
+        }
+
+        impl SatelliteSyncBackend for RollbackBackend {
+            fn displays_to_replace_or_remove(
+                &self,
+                displays: &[DisplayDescriptor],
+                mapping_report: Option<&DisplayMappingReport>,
+                track_displays: &[(u16, u32, u64)],
+            ) -> Vec<u32> {
+                SatelliteWindowManager::displays_to_replace_or_remove(
+                    &self.manager,
+                    displays,
+                    mapping_report,
+                    |display_id| track_binding_for_display(track_displays, display_id),
+                )
+            }
+
+            fn sync_topology(
+                &mut self,
+                displays: &[DisplayDescriptor],
+                _mapping_report: Option<&DisplayMappingReport>,
+                track_displays: &[(u16, u32, u64)],
+            ) -> Result<(), String> {
+                let display = displays
+                    .iter()
+                    .find(|display| display.display_id == 10)
+                    .expect("display 10 in topology");
+                let previous_binding = self
+                    .manager
+                    .window_track_bindings()
+                    .into_iter()
+                    .find_map(|(track_id, display_id, track_generation)| {
+                        (display_id == 10).then_some((track_id, track_generation))
+                    })
+                    .expect("initial binding for display 10");
+                let rebound_binding = track_binding_for_display(track_displays, 10);
+                assert_ne!(previous_binding, rebound_binding);
+                // Mirror the real sync: display 10 reuses its window and goes A -> B.
+                self.manager
+                    .test_open_or_update_window_on(
+                        SatelliteDisplaySpec::from_descriptor(
+                            display,
+                            rebound_binding.0,
+                            rebound_binding.1,
+                        ),
+                        synthetic_monitor(),
+                        false,
+                    )
+                    .expect("rebind display 10 to target binding");
+                // Display 20 fails to open; the real manager restores display 10 to A.
+                self.manager
+                    .test_restore_rebound_window(10, previous_binding);
+                Err("display 20 failed to open".into())
+            }
+
+            fn make_frame_sink(&self, display_id: u32) -> Option<RgbaFrameSink> {
+                self.manager.make_frame_sink(display_id)
+            }
+
+            fn window_track_bindings(
+                &self,
+                _requested: &[(u16, u32, u64)],
+            ) -> Vec<(u16, u32, u64)> {
+                self.manager.window_track_bindings()
+            }
+
+            fn drain_keyframe_displays(&mut self) -> Vec<u32> {
+                self.manager.drain_keyframe_displays()
+            }
+        }
+
+        let (tx, _rx) = mpsc::channel();
+        let mut backend = RollbackBackend {
+            manager: SatelliteWindowManager::new(tx),
+        };
+        backend.manager.test_insert_window(
+            SatelliteDisplaySpec {
+                display_id: 10,
+                track_id: 7,
+                track_generation: 3,
+                name: "DISPLAY10".into(),
+                width: 1,
+                height: 1,
+                refresh_hz: 60,
+            },
+            synthetic_monitor(),
+            5,
+            0,
+        );
+        let display = |display_id: u32| DisplayDescriptor {
+            display_id,
+            name: format!("DISPLAY{display_id}"),
+            gpu_adapter_name: "test".into(),
+            is_primary: display_id == 10,
+            is_virtual_idd: false,
+            is_seamless_sandbox: false,
+            desktop_x: 0,
+            desktop_y: 0,
+            width: 1,
+            height: 1,
+            refresh_hz: 60,
+            dpi_scale_percent: 100,
+            hdr_enabled: false,
+        };
+        let displays = vec![display(10), display(20)];
+        let target_track_displays = [(8u16, 10u32), (2u16, 20u32)];
+        let target_bindings = [(8u16, 10u32, 1u64), (2u16, 20u32, 1u64)];
+        let mut sink_calls: Vec<(u16, bool)> = Vec::new();
+        let mut track7_sink: Option<RgbaFrameSink> = None;
+        let mut keyframes = Vec::new();
+        let report = sync_satellite_windows_with_report(
+            &mut backend,
+            &displays,
+            None,
+            &target_bindings,
+            |track_id, sink| {
+                sink_calls.push((track_id, sink.is_some()));
+                if track_id == 7 {
+                    track7_sink = sink;
+                }
+            },
+            |track_id| keyframes.push(track_id),
+        );
+        assert_eq!(report.result, Err("display 20 failed to open".into()));
+        assert_eq!(report.actual_bindings, vec![(7, 10, 3)]);
+        assert_eq!(
+            keyframes,
+            vec![7],
+            "rollback must request the keyframe for the surviving track 7 binding, never target track 8"
+        );
+        assert_eq!(
+            sink_calls,
+            vec![(8, false), (2, false), (7, true), (8, false)],
+            "target track 8 stays unwired, surviving track 7 gets its sink, and absent display 20 clears track 2"
+        );
+
+        // UI caches adopt the actual rollback binding, so the next frame compares A against the
+        // desired B and forces another resync instead of trusting the failed target cache.
+        let mut cached_displays = target_track_displays.to_vec();
+        let mut cached_bindings = target_bindings.to_vec();
+        commit_satellite_sync_cache(
+            &report.result,
+            &target_track_displays,
+            &target_bindings,
+            &report.actual_bindings,
+            &mut cached_displays,
+            &mut cached_bindings,
+        );
+        assert_eq!(cached_displays, vec![(7, 10)]);
+        assert_eq!(cached_bindings, vec![(7, 10, 3)]);
+        assert!(satellite_track_displays_changed(
+            &cached_displays,
+            &target_track_displays
+        ));
+        assert!(satellite_track_bindings_changed(
+            &cached_bindings,
+            &target_bindings
+        ));
+
+        // The sink attached to track 7 only accepts pixels produced by track 7; a miswired
+        // rollback sink receiving track 8 pixels must drop them instead of presenting them.
+        let sink = track7_sink.expect("surviving track 7 sink");
+        let view = |track_id: u16| RgbaFrameView {
+            track_id,
+            frame_id: 1,
+            capture_pts_us: 500,
+            width: 1,
+            height: 1,
+            rgba: &[0, 0, 0, 255],
+        };
+        sink(view(8));
+        assert_eq!(
+            backend.manager.test_latest_frame(10),
+            None,
+            "pixels from target track 8 must not enter the rollback-bound track 7 window"
+        );
+        sink(view(7));
+        let active_generation = backend
+            .manager
+            .window_generation(10)
+            .expect("rollback window generation");
+        assert_eq!(
+            backend.manager.test_latest_frame(10),
+            Some((active_generation, 7, 3)),
+            "the surviving sink accepts only frames tagged with the rollback binding"
+        );
+    }
+
+    #[test]
+    fn failed_sync_with_actual_equal_to_requested_forces_binding_resync() {
+        let target_displays = [(7u16, 10u32), (2u16, 20u32)];
+        let target_bindings = [(7u16, 10u32, 3u64), (2u16, 20u32, 1u64)];
+        let actual_bindings = [(2u16, 20u32, 1u64), (7u16, 10u32, 3u64)];
+        let mut cached_displays = Vec::new();
+        let mut cached_bindings = Vec::new();
+        let result: Result<(), String> = Err("transient sync failure".into());
+        commit_satellite_sync_cache(
+            &result,
+            &target_displays,
+            &target_bindings,
+            &actual_bindings,
+            &mut cached_displays,
+            &mut cached_bindings,
+        );
+        assert_eq!(cached_displays, vec![(2, 20), (7, 10)]);
+        assert!(
+            cached_bindings.is_empty(),
+            "an error with no observed rollback must not cache a clean binding set"
+        );
+        assert!(satellite_track_bindings_changed(
+            &cached_bindings,
+            &target_bindings
+        ));
+    }
+
+    #[test]
+    fn satellite_gate_records_dispatch_and_releases_same_tick_none_ready_none() {
+        let key_down = InputEvent::KeyboardKey {
+            scancode: 0x1E,
+            vk_code: 0x41,
+            pressed: true,
+            is_extended: false,
+        };
+        let mut gate: Option<(u32, u64)> = None;
+        let mut held = HeldInputTracker::new();
+
+        // The frame starts with no ready gate (never focused), then focus moves to a ready
+        // satellite and a global key-down is dispatched in the same tick.
+        record_ready_input_dispatch(&mut gate, None);
+        assert_eq!(gate, None);
+        record_ready_input_dispatch(&mut gate, Some((20, 7)));
+        held.observe_batch(&[key_down]);
+        assert_eq!(gate, Some((20, 7)));
+        assert!(!held.is_empty());
+        assert!(satellite_gate_pre_sync_release_needed(
+            gate,
+            !held.is_empty()
+        ));
+        assert!(should_send_hold_release(false, false, !held.is_empty()));
+
+        // A later dispatch without a ready gate must not clear the recorded generation before
+        // the end-of-frame comparison.
+        record_ready_input_dispatch(&mut gate, None);
+        assert_eq!(gate, Some((20, 7)));
+
+        // The window is replaced in the same tick: the held input is released immediately and
+        // the frame-end sample (now None) still observes the invalidated ready generation.
+        let release_batch = held.release_all();
+        assert!(release_batch.iter().any(|event| matches!(
+            event,
+            InputEvent::KeyboardKey {
+                scancode: 0x1E,
+                vk_code: 0x41,
+                pressed: false,
+                is_extended: false,
+            }
+        )));
+        assert_eq!(release_batch.last(), Some(&InputEvent::ReleaseAllKeys));
+        assert!(held.is_empty());
+        assert!(gate_release_after_frame(&mut gate, None));
+        assert_eq!(gate, None);
+
+        // While the gate stays closed, release checks are idempotent and silent when nothing is
+        // held; a frame that is unready from start to finish triggers no release.
+        assert!(!satellite_gate_pre_sync_release_needed(
+            gate,
+            !held.is_empty()
+        ));
+        assert!(!should_send_hold_release(false, false, !held.is_empty()));
+        assert!(!gate_release_after_frame(&mut gate, None));
+    }
+
+    #[test]
+    fn auto_sync_clipboard_pauses_while_focused_satellite_is_unready() {
+        let a = SessionId(1);
+        let b = SessionId(2);
+        let c = SessionId(3);
+        let mut targets = InputTargetState::new();
+        targets.add_session(a);
+        targets.add_session(b);
+        targets.add_session(c);
+        targets.set_active(b);
+        targets.on_satellite_focus(c, 20, true);
+
+        let unready = targets.resolve_with_ready(false, |sid, did| (sid, did) != (c, 20));
+        assert_eq!(unready, InputRoute::Paused);
+        assert_eq!(
+            auto_clipboard_dispatch_scope(unready),
+            None,
+            "local clipboard auto-sync must not broadcast while the focused satellite is unready"
+        );
+        let unready_broadcast =
+            targets.resolve_with_ready(true, |sid, did| (sid, did) != (c, 20));
+        assert_eq!(unready_broadcast, InputRoute::Paused);
+        assert_eq!(auto_clipboard_dispatch_scope(unready_broadcast), None);
+
+        // Once the focused satellite is ready, AutoSync keeps its all-session scope.
+        let ready = targets.resolve_with_ready(false, |sid, did| (sid, did) == (c, 20));
+        assert_eq!(ready, InputRoute::Single(c));
+        assert_eq!(
+            auto_clipboard_dispatch_scope(ready),
+            Some(ClipboardDispatchScope::All)
+        );
+        let ready_broadcast =
+            targets.resolve_with_ready(true, |sid, did| (sid, did) == (c, 20));
+        assert_eq!(ready_broadcast, InputRoute::Broadcast);
+        assert_eq!(
+            auto_clipboard_dispatch_scope(ready_broadcast),
+            Some(ClipboardDispatchScope::All)
+        );
+
+        // Main-window focus never consults the satellite readiness gate.
+        targets.on_satellite_focus(c, 20, false);
+        targets.on_main_focus(true);
+        let main = targets.resolve_with_ready(false, |_, _| false);
+        assert_eq!(main, InputRoute::Single(b));
+        assert_eq!(
+            auto_clipboard_dispatch_scope(main),
+            Some(ClipboardDispatchScope::All)
         );
     }
 }

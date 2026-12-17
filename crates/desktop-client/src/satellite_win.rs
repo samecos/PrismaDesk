@@ -636,6 +636,8 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
     enum WindowCmd {
         /// Updates the window title/track metadata if the new spec differs from the current one.
         UpdateSpec(SatelliteDisplaySpec),
+        /// Applies a requested window generation before the next frame can be taken for Present.
+        Rebind(u64),
         /// Toggles borderless fullscreen and reports the result via `FullscreenToggled`.
         ToggleFullscreen,
         /// Shows or hides the window without activating it (or unminimizing on show).
@@ -727,14 +729,24 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
             }
         }
 
-        /// Switches a reused window to `generation` for a new track binding and resets receipts.
+        /// Applies a queued window rebind for `generation` on the window thread and resets
+        /// presentation receipts.
         ///
-        /// Any not-yet-presented frame queued for the previous track is discarded, the receipt
-        /// counters restart from zero, and in-flight presents from the old generation are ignored
-        /// when they commit telemetry because they no longer match the current generation.
+        /// Called only by the window thread when it handles `WindowCmd::Rebind` and by the
+        /// pre-present check, so generation rotation is ordered with Present. Any
+        /// not-yet-presented frame queued for the previous binding is discarded except a frame
+        /// already enqueued for `generation`; the receipt counters restart from zero, and
+        /// in-flight presents from the old generation are ignored when they commit telemetry
+        /// because they no longer match the current generation.
         fn reset_present_receipts(&self, generation: u64) {
             self.telem.generation.store(generation, Ordering::Release);
-            *self.latest_frame.lock() = None;
+            // A new-generation sink may enqueue while this command is waiting behind an old
+            // Present. Preserve only that new generation; every pre-rebind frame is discarded.
+            let mut latest = self.latest_frame.lock();
+            if latest.as_ref().is_some_and(|frame| frame.generation != generation) {
+                *latest = None;
+            }
+            drop(latest);
             *self.last_frame.lock() = None;
             let _presented = self
                 .present_lock
@@ -742,6 +754,37 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             self.telem.frames_presented.store(0, Ordering::Release);
             self.telem.last_capture_pts_us.store(0, Ordering::Release);
+            self.present_done.notify_all();
+        }
+
+        /// Removes queued `WindowCmd::Rebind` commands and applies only the latest requested
+        /// generation.
+        ///
+        /// The window thread calls this immediately before it decides to upload and present a
+        /// frame already taken from `latest_frame`. A rebind queued between the command drain
+        /// and Present therefore linearizes ahead of that Present and supersedes any frame taken
+        /// for the old generation, without the manager holding a lock across Present. Intermediate
+        /// generations never presented, and resetting them could discard a frame or replay already
+        /// enqueued for the final generation during a same-tick rollback.
+        fn apply_pending_rebind(&self) -> bool {
+            let latest = {
+                let mut cmds = self.cmds.lock();
+                let mut latest = None;
+                cmds.retain(|cmd| match cmd {
+                    &WindowCmd::Rebind(generation) => {
+                        latest = Some(generation);
+                        false
+                    }
+                    _ => true,
+                });
+                latest
+            };
+            if let Some(generation) = latest {
+                self.reset_present_receipts(generation);
+                true
+            } else {
+                false
+            }
         }
 
         /// Commits presentation telemetry for one frame after it was presented.
@@ -783,6 +826,15 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
         fn frame_can_present(&self, frame_generation: u64) -> bool {
             !self.telem.closed.load(Ordering::Acquire)
                 && self.telem.generation.load(Ordering::Acquire) == frame_generation
+        }
+
+        /// Applies any queued rebind and then decides whether `frame_generation` may present.
+        ///
+        /// The window thread takes a frame and calls this before `upload_and_present`, so a
+        /// frame taken just before a rebind command is applied cannot present after it.
+        fn frame_may_present(&self, frame_generation: u64) -> bool {
+            self.apply_pending_rebind();
+            self.frame_can_present(frame_generation)
         }
 
         /// Retains the most recently presented frame for potential replay into a rebound or
@@ -1018,6 +1070,8 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
         track_id: AtomicU32,
         /// Decoder generation of the track currently bound to this window.
         track_generation: AtomicU64,
+        /// Latest generation assigned by the manager; the window thread applies it via `Rebind`.
+        requested_generation: AtomicU64,
         /// Local monitor identity and geometry this window was placed on; a different monitor
         /// placement respawns it.
         monitor: LocalMonitorRect,
@@ -1105,6 +1159,7 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
                 display_id,
                 track_id: AtomicU32::new(u32::from(track_id)),
                 track_generation: AtomicU64::new(track_generation),
+                requested_generation: AtomicU64::new(generation),
                 monitor,
                 hwnd_raw,
                 mailbox,
@@ -1164,16 +1219,18 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
                 return Err(format!("satellite window #{} is closed", self.display_id));
             }
 
-            let generation = self.generation();
-            if expected_generation.is_some_and(|expected| expected != generation) {
+            // Use the manager-assigned generation rather than the still-applied window
+            // generation: a new sink may enqueue while its Rebind command waits behind Present.
+            let generation = expected_generation.unwrap_or_else(|| self.requested_generation());
+            if expected_generation.is_some_and(|expected| expected != self.requested_generation()) {
                 // A sink handed out for an earlier window or track generation must never feed
-                // the reused window after its generation rotated.
+                // the reused window after its requested generation rotated.
                 return Ok(());
             }
             let target_seq = self.mailbox.telem.present_sequence.load(Ordering::Acquire) + 1;
             {
                 let mut slot = self.mailbox.latest_frame.lock();
-                if self.generation() != generation {
+                if self.requested_generation() != generation {
                     return Ok(());
                 }
                 let (track_id, track_generation) = self.track_binding();
@@ -1207,7 +1264,7 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
                     Duration::from_secs(2),
                     |&mut presented| {
                         presented < target_seq
-                            && self.generation() == generation
+                            && self.requested_generation() == generation
                             && !self.mailbox.telem.closed.load(Ordering::Acquire)
                     },
                 );
@@ -1221,9 +1278,14 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
             self.wake();
         }
 
-        /// Returns the current window generation, which rotates when the window is reused.
+        /// Returns the generation currently applied by the window thread.
         fn generation(&self) -> u64 {
             self.mailbox.telem.generation.load(Ordering::Acquire)
+        }
+
+        /// Returns the latest manager-assigned generation, possibly awaiting a `Rebind` command.
+        fn requested_generation(&self) -> u64 {
+            self.requested_generation.load(Ordering::Acquire)
         }
 
         /// Returns the `(track_id, track_generation)` binding currently attached to this window.
@@ -1239,11 +1301,6 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
             self.track_id.store(u32::from(track_id), Ordering::Release);
             self.track_generation
                 .store(track_generation, Ordering::Release);
-        }
-
-        /// Rotates a reused window to `generation` and clears its present receipts.
-        fn reset_present_receipts(&self, generation: u64) {
-            self.mailbox.reset_present_receipts(generation);
         }
 
         /// Returns a consistent-enough snapshot of the window's presentation telemetry.
@@ -2114,8 +2171,15 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
             // Drain control commands. Commands are applied before presenting so a resize or
             // cursor update takes effect for the frame handled in this iteration.
             let cmds: Vec<WindowCmd> = mailbox.cmds.lock().drain(..).collect();
+            let mut pending_rebind = None;
             for cmd in cmds {
                 match cmd {
+                    WindowCmd::Rebind(generation) => {
+                        // Coalesce queued rebinds to the latest requested generation; applying an
+                        // intermediate generation could discard frames already enqueued for the
+                        // final generation during a same-tick rollback.
+                        pending_rebind = Some(generation);
+                    }
                     WindowCmd::UpdateSpec(new_spec) => {
                         if new_spec != spec {
                             spec = new_spec;
@@ -2138,6 +2202,12 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
                         apply_cursor_update(hwnd, &mut wnd_state, cur);
                     }
                 }
+            }
+            if let Some(generation) = pending_rebind {
+                // The window thread is the presentation serialization point: it applies the
+                // requested generation before taking or presenting any frame, while the manager
+                // only revoked the old sink and input gate.
+                mailbox.reset_present_receipts(generation);
             }
 
             if wnd_state.toggle_fullscreen_req {
@@ -2172,9 +2242,9 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
 
             let pending = mailbox.latest_frame.lock().take();
             if let Some(frame) = pending {
-                // A queued frame whose generation was superseded before Present must never be
-                // uploaded or presented; otherwise an old picture could remain on screen.
-                if !mailbox.frame_can_present(frame.generation) {
+                // Apply any rebind queued after the command drain and reject a superseded frame
+                // before Present, keeping the generation check serialized with the upload below.
+                if !mailbox.frame_may_present(frame.generation) {
                     continue;
                 }
                 if wnd_state.frame_w != frame.width || wnd_state.frame_h != frame.height {
@@ -2906,10 +2976,11 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
                 display_id: spec.display_id,
                 track_id: AtomicU32::new(u32::from(spec.track_id)),
                 track_generation: AtomicU64::new(spec.track_generation),
+                requested_generation: AtomicU64::new(generation),
                 monitor,
                 hwnd_raw: 0,
                 mailbox,
-                stop: Arc::new(AtomicBool::new(true)),
+                stop: Arc::new(AtomicBool::new(false)),
                 join: Mutex::new(None),
             });
             self.sink_generations
@@ -2990,12 +3061,38 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
                 .map(|frame| (frame.generation, frame.track_id, frame.track_generation))
         }
 
+        /// Applies queued generation commands exactly as the headless window thread would.
+        #[cfg(test)]
+        pub fn test_drain_window_commands(&self, display_id: u32) {
+            let Some(worker) = self.windows.get(&display_id) else {
+                return;
+            };
+            let cmds: Vec<WindowCmd> = worker.mailbox.cmds.lock().drain(..).collect();
+            let mut pending_rebind = None;
+            for cmd in cmds {
+                if let WindowCmd::Rebind(generation) = cmd {
+                    pending_rebind = Some(generation);
+                }
+            }
+            if let Some(generation) = pending_rebind {
+                worker.mailbox.reset_present_receipts(generation);
+            }
+        }
+
         /// Returns whether `display_id`'s mailbox would still present `frame_generation`.
         #[cfg(test)]
         pub fn test_frame_can_present(&self, display_id: u32, frame_generation: u64) -> bool {
             self.windows
                 .get(&display_id)
                 .is_some_and(|worker| worker.mailbox.frame_can_present(frame_generation))
+        }
+
+        /// Applies any queued rebind and returns whether `frame_generation` may present now.
+        #[cfg(test)]
+        pub fn test_frame_may_present(&self, display_id: u32, frame_generation: u64) -> bool {
+            self.windows
+                .get(&display_id)
+                .is_some_and(|worker| worker.mailbox.frame_may_present(frame_generation))
         }
 
         /// Allocates the next nonzero unique window generation.
@@ -3040,14 +3137,20 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
                 }
             }
             let generation = self.allocate_generation();
-            // Publish the new binding before rotating the generation so a concurrent
-            // presenter can never tag a frame for the new generation with the old binding.
-            worker.set_track_binding(track_id, track_generation);
-            worker.reset_present_receipts(generation);
             let current = self
                 .sink_generations
                 .entry(display_id)
                 .or_insert_with(|| Arc::new(AtomicU64::new(0)));
+            // Revoke the old sink immediately and publish the new requested generation so the
+            // input gate closes at once (events and applied telemetry still carry the old
+            // generation). Applied generation and receipts are rotated only by the window thread
+            // when it handles `WindowCmd::Rebind`, keeping rebind ordered with Present.
+            current.store(0, Ordering::Release);
+            worker
+                .requested_generation
+                .store(generation, Ordering::Release);
+            worker.set_track_binding(track_id, track_generation);
+            worker.send_cmd(WindowCmd::Rebind(generation));
             current.store(generation, Ordering::Release);
             self.replay_or_request_keyframe(display_id, target_binding);
         }
@@ -3069,9 +3172,15 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
             let Some(mut frame) = self.replay_frames.remove(&display_id) else {
                 return;
             };
-            frame.generation = worker.generation();
+            frame.generation = worker.requested_generation();
             let mut slot = worker.mailbox.latest_frame.lock();
-            if slot.is_none() {
+            // Keep a frame already enqueued by a new-generation sink; replace an empty slot or a
+            // stale previous-generation frame so the pending Rebind reset cannot discard the
+            // only replayable frame and leave the window blank.
+            let keep_existing = slot
+                .as_ref()
+                .is_some_and(|existing| existing.generation == frame.generation);
+            if !keep_existing {
                 *slot = Some(frame);
                 drop(slot);
                 worker.wake();
@@ -3095,6 +3204,21 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
                     previous_binding.1,
                 );
             }
+        }
+
+        /// Returns the final manager binding `(track_id, display_id, track_generation)` for
+        /// every live window, including a rollback whose Rebind command is still queued.
+        pub fn window_track_bindings(&self) -> Vec<(u16, u32, u64)> {
+            let mut bindings: Vec<_> = self
+                .windows
+                .iter()
+                .map(|(&display_id, worker)| {
+                    let (track_id, track_generation) = worker.track_binding();
+                    (track_id, display_id, track_generation)
+                })
+                .collect();
+            bindings.sort_unstable();
+            bindings
         }
 
         /// Sets whether windows spawned after this call become visible immediately.
@@ -3279,14 +3403,16 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
         /// `display_id`.
         pub fn make_frame_sink(&self, display_id: u32) -> Option<RgbaFrameSink> {
             let worker = self.windows.get(&display_id)?.clone();
-            let generation = worker.generation();
+            let generation = worker.requested_generation();
             let binding = worker.track_binding();
             let current = self.sink_generations.get(&display_id)?.clone();
             Some(Arc::new(move |view: RgbaFrameView<'_>| {
                 // A sink handed out for an earlier window or track generation must never feed a
                 // replaced or rebound window, even before its old worker thread has fully unwound.
                 if current.load(Ordering::Acquire) != generation
+                    || worker.requested_generation() != generation
                     || worker.track_binding() != binding
+                    || view.track_id != binding.0
                 {
                     return;
                 }
@@ -3303,9 +3429,16 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
             }))
         }
 
-        /// Returns the generation of the window currently mapped to `display_id`, if any.
+        /// Returns the generation currently requested for the window mapped to `display_id`,
+        /// including a queued `Rebind` not yet applied by the window thread.
+        ///
+        /// Input gating compares window events and applied telemetry (which carry the applied
+        /// generation) against this requested value, so a rebind closes the gate immediately
+        /// until the window thread applies it and presents a frame of the new generation.
         pub fn window_generation(&self, display_id: u32) -> Option<u64> {
-            self.windows.get(&display_id).map(|w| w.generation())
+            self.windows
+                .get(&display_id)
+                .map(|w| w.requested_generation())
         }
 
         /// Queues a cursor update for the window matching `cursor.surface_id` (cast to `u32`).
@@ -3691,6 +3824,18 @@ impl SatelliteWindowManager {
         self.inner.test_frame_can_present(display_id, frame_generation)
     }
 
+    /// Applies queued rebinds and returns whether `frame_generation` may present in tests.
+    #[cfg(all(test, windows))]
+    pub(crate) fn test_frame_may_present(&self, display_id: u32, frame_generation: u64) -> bool {
+        self.inner.test_frame_may_present(display_id, frame_generation)
+    }
+
+    /// Applies queued generation commands for a headless test window.
+    #[cfg(all(test, windows))]
+    pub(crate) fn test_drain_window_commands(&self, display_id: u32) {
+        self.inner.test_drain_window_commands(display_id);
+    }
+
     /// Restores a rebound window's previous binding in tests.
     #[cfg(all(test, windows))]
     pub(crate) fn test_restore_rebound_window(
@@ -3940,10 +4085,24 @@ impl SatelliteWindowManager {
         }
     }
 
-    /// Returns the generation of the window currently mapped to `display_id`, if any.
+    /// Returns final `(track_id, display_id, track_generation)` bindings for live windows.
+    pub fn window_track_bindings(&self) -> Vec<(u16, u32, u64)> {
+        #[cfg(windows)]
+        {
+            self.inner.window_track_bindings()
+        }
+        #[cfg(not(windows))]
+        {
+            Vec::new()
+        }
+    }
+
+    /// Returns the generation currently requested for the window mapped to `display_id`, if
+    /// any, including a queued rebind that the window thread has not applied yet.
     ///
-    /// Events and telemetry carry the same generation so callers can ignore stale notifications
-    /// from a window that has since been replaced.
+    /// Events and applied telemetry carry the applied generation, so callers compare against
+    /// this requested value to reject stale notifications and close input gating immediately
+    /// when a window is rebound or replaced.
     pub fn window_generation(&self, display_id: u32) -> Option<u64> {
         #[cfg(windows)]
         {
@@ -4651,6 +4810,7 @@ mod tests {
         mgr.inner
             .open_or_update_window_on(spec(1, 2), monitor, false)
             .expect("reuse window");
+        mgr.test_drain_window_commands(10);
         assert_eq!(mgr.active_display_ids(), vec![10]);
         let switched = mgr.telemetry(10).expect("reused window telemetry");
         assert_ne!(switched.generation, 0);
@@ -4684,6 +4844,7 @@ mod tests {
         mgr.inner
             .open_or_update_window_on(spec(2, 1), monitor, false)
             .expect("reuse window for replacement track");
+        mgr.test_drain_window_commands(10);
         let replaced = mgr.telemetry(10).expect("replacement telemetry");
         assert!(replaced.generation > switched.generation);
         assert_eq!(replaced.frames_presented, 0);
@@ -4718,6 +4879,7 @@ mod tests {
         mgr.inner
             .open_or_update_window_on(spec(2, 5), monitor, false)
             .expect("rebind window");
+        mgr.test_drain_window_commands(10);
         let rebound_gen = mgr.window_generation(10).expect("window generation");
         assert_ne!(rebound_gen, 1);
         assert_eq!(mgr.test_latest_frame(10), None);
@@ -4730,6 +4892,7 @@ mod tests {
         // Restoring the previous binding replays the cached frame under the current generation
         // instead of requesting another keyframe.
         mgr.inner.restore_rebound_window(10, (1, 1));
+        mgr.test_drain_window_commands(10);
         let restored_gen = mgr.window_generation(10).expect("restored generation");
         assert_ne!(restored_gen, rebound_gen);
         assert_eq!(mgr.test_latest_frame(10), Some((restored_gen, 1, 1)));
@@ -4751,6 +4914,7 @@ mod tests {
         mgr.inner
             .open_or_update_window_on(spec(3, 9), monitor, false)
             .expect("rebind again");
+        mgr.test_drain_window_commands(10);
         let next_gen = mgr.window_generation(10).expect("new generation");
         assert_ne!(next_gen, restored_gen);
         assert_eq!(mgr.test_latest_frame(10), None);
@@ -4758,6 +4922,167 @@ mod tests {
         assert!(!mgr.test_frame_can_present(10, restored_gen));
         assert!(mgr.test_frame_can_present(10, next_gen));
         assert_eq!(mgr.inner.drain_keyframe_displays(), vec![10]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn frame_sink_rejects_pixels_from_a_different_track() {
+        let (tx, _rx) = mpsc::channel();
+        let mut mgr = SatelliteWindowManager::new(tx);
+        mgr.inner.test_insert_window(
+            SatelliteDisplaySpec {
+                display_id: 10,
+                track_id: 7,
+                track_generation: 3,
+                name: "DISPLAY10".into(),
+                width: 1,
+                height: 1,
+                refresh_hz: 60,
+            },
+            synthetic_monitor(),
+            5,
+            0,
+        );
+        let sink = mgr.make_frame_sink(10).expect("frame sink");
+        let view = |track_id| RgbaFrameView {
+            track_id,
+            frame_id: 1,
+            capture_pts_us: 500,
+            width: 1,
+            height: 1,
+            rgba: &[0, 0, 0, 255],
+        };
+
+        sink(view(8));
+        assert_eq!(
+            mgr.test_latest_frame(10),
+            None,
+            "a miswired rollback sink must drop track 8 instead of filling track 7's window"
+        );
+        sink(view(7));
+        assert_eq!(mgr.test_latest_frame(10), Some((5, 7, 3)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rebind_command_serializes_present_generation_and_preserves_only_new_frames() {
+        let (tx, _rx) = mpsc::channel();
+        let mut mgr = SatelliteWindowManager::new(tx);
+        let monitor = synthetic_monitor();
+        let spec = |track_id: u16, track_generation: u64| SatelliteDisplaySpec {
+            display_id: 10,
+            track_id,
+            track_generation,
+            name: "DISPLAY10".into(),
+            width: 1,
+            height: 1,
+            refresh_hz: 60,
+        };
+        mgr.inner.test_insert_window(spec(1, 1), monitor, 1, 1);
+        let old_sink = mgr.make_frame_sink(10).expect("old sink");
+        let view = |track_id| RgbaFrameView {
+            track_id,
+            frame_id: 1,
+            capture_pts_us: 500,
+            width: 1,
+            height: 1,
+            rgba: &[0, 0, 0, 255],
+        };
+        old_sink(view(1));
+        assert_eq!(
+            mgr.test_take_recent_frame(10),
+            Some((1, 1, 1)),
+            "the window thread has taken an old-generation frame before rebind"
+        );
+
+        mgr.inner
+            .open_or_update_window_on(spec(2, 5), monitor, false)
+            .expect("queue rebind");
+        let rebound_generation = mgr.test_sink_generation(10).expect("requested generation");
+        assert_ne!(rebound_generation, 1);
+        assert_eq!(
+            mgr.window_generation(10),
+            Some(rebound_generation),
+            "the requested generation closes the input gate before the window thread applies Rebind"
+        );
+        let applied = mgr.telemetry(10).expect("telemetry before rebind is applied");
+        assert_eq!(
+            (applied.generation, applied.frames_presented),
+            (1, 1),
+            "the manager must not mutate applied generation or receipts outside the window thread"
+        );
+
+        // The new sink may enqueue while Rebind is queued; the command must not clear this frame.
+        let new_sink = mgr.make_frame_sink(10).expect("new sink");
+        new_sink(view(2));
+        assert_eq!(
+            mgr.test_latest_frame(10),
+            Some((rebound_generation, 2, 5))
+        );
+        old_sink(view(1));
+        assert_eq!(mgr.test_latest_frame(10), Some((rebound_generation, 2, 5)));
+
+        // The window thread took the old frame before the rebind was requested. Its pre-present
+        // check must apply the queued Rebind first, rotate generation and receipts, and reject
+        // the old frame while preserving the queued new-generation frame.
+        assert!(
+            !mgr.test_frame_may_present(10, 1),
+            "a frame taken before Rebind must not present after the queued rebind is applied"
+        );
+        assert_eq!(mgr.window_generation(10), Some(rebound_generation));
+        let rotated = mgr.telemetry(10).expect("rotated telemetry");
+        assert_eq!(rotated.generation, rebound_generation);
+        assert_eq!(rotated.frames_presented, 0);
+        assert_eq!(rotated.last_capture_pts_us, 0);
+        assert_eq!(
+            mgr.test_latest_frame(10),
+            Some((rebound_generation, 2, 5))
+        );
+        assert!(!mgr.test_frame_can_present(10, 1));
+        assert!(mgr.test_frame_may_present(10, rebound_generation));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn queued_rebinds_coalesce_to_latest_and_preserve_its_replayed_frame() {
+        let (tx, _rx) = mpsc::channel();
+        let mut mgr = SatelliteWindowManager::new(tx);
+        let monitor = synthetic_monitor();
+        let spec = |track_id: u16, track_generation: u64| SatelliteDisplaySpec {
+            display_id: 10,
+            track_id,
+            track_generation,
+            name: "DISPLAY10".into(),
+            width: 1,
+            height: 1,
+            refresh_hz: 60,
+        };
+        mgr.inner.test_insert_window(spec(1, 1), monitor, 1, 0);
+        assert!(mgr.test_push_frame(10, 1, 1, 100));
+
+        // A -> B queues Rebind(2); an immediate rollback B -> A queues Rebind(3) and enqueues
+        // the cached track-1 frame under generation 3 before the window thread drains commands.
+        mgr.inner
+            .open_or_update_window_on(spec(2, 5), monitor, false)
+            .expect("rebind to B");
+        let rebound_generation = mgr.test_sink_generation(10).expect("B generation");
+        mgr.inner.restore_rebound_window(10, (1, 1));
+        let final_generation = mgr.test_sink_generation(10).expect("rollback generation");
+        assert!(final_generation > rebound_generation);
+        assert_eq!(
+            mgr.test_latest_frame(10),
+            Some((final_generation, 1, 1)),
+            "rollback enqueues the cached frame for the final generation before commands drain"
+        );
+
+        // Applying both queued rebinds must keep the final-generation replay frame; rotating
+        // through the intermediate generation would wrongly discard it.
+        mgr.test_drain_window_commands(10);
+        assert_eq!(mgr.test_latest_frame(10), Some((final_generation, 1, 1)));
+        let telemetry = mgr.telemetry(10).expect("coalesced telemetry");
+        assert_eq!(telemetry.generation, final_generation);
+        assert_eq!(telemetry.frames_presented, 0);
+        assert!(mgr.test_frame_may_present(10, final_generation));
     }
 
     #[cfg(windows)]
