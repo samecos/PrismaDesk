@@ -25,6 +25,11 @@ use crate::host::backend::TrackProfile;
 /// and stop the track instead of retrying the same configuration.
 pub const TERMINAL_VIDEO_ENCODE_PREFIX: &str = "terminal video encode failure";
 
+/// Reason recorded when the track would only produce H.264 4:2:0 for a client that declared
+/// H.264 4:2:0 undecodable because no common 4:2:0 codec is available.
+pub const UNDECODABLE_H264_420_REASON: &str =
+    "client declared H.264 4:2:0 undecodable and no common 4:2:0 codec is available";
+
 /// Returns whether `message` is the terminal first-frame compatibility error of a video track.
 #[allow(dead_code)]
 pub fn is_terminal_video_error(message: &str) -> bool {
@@ -136,10 +141,43 @@ impl NvencTrack {
         if let Some(error) = &self.terminal_error {
             return Err(error.clone());
         }
+        if self.encoder.config().is_known_undecodable() {
+            return Err(self.enter_terminal(UNDECODABLE_H264_420_REASON.to_string()));
+        }
+        let requested_codec = self.encoder.config().codec;
+        let requested_chroma = self.encoder.config().chroma;
+        let requested_quality = self.encoder.config().requested_quality_mode;
         match self.encoder.encode_frame(frame, force_idr) {
             Ok(outputs) => {
                 if !outputs.is_empty() {
                     self.awaiting_first_frame = false;
+                }
+                if let Some(actual) = self.encoder.take_fallback_config() {
+                    // The encoder crate owns a lazy first-frame retry when the hardware encoder is
+                    // wrapped by OneShotEncoder; surface its actual configuration once so the
+                    // session can send ConfigureVideoTrack before relying on these frames.
+                    self.fallback_attempted = true;
+                    let report = track_quality_report(
+                        actual.requested_quality_mode,
+                        actual.codec,
+                        actual.chroma,
+                        actual.degradation_reason,
+                    );
+                    warn!(
+                        requested_codec = ?requested_codec,
+                        requested_chroma = ?requested_chroma,
+                        requested_quality = ?requested_quality,
+                        actual_codec = ?actual.codec,
+                        actual_chroma = ?actual.chroma,
+                        actual_quality = ?report.actual,
+                        reason = report.degradation_reason,
+                        "encoder applied its lazy first-frame fallback; re-announcing the actual profile"
+                    );
+                    self.pending_profile_update = Some(track_profile_from_config(&actual));
+                    return Ok(EncodeStep {
+                        outputs,
+                        fallback_applied: true,
+                    });
                 }
                 Ok(EncodeStep {
                     outputs,
@@ -147,6 +185,11 @@ impl NvencTrack {
                 })
             }
             Err(first_err) => {
+                if first_err.is_terminal() {
+                    // The inner one-shot encoder already exhausted its single H.264 retry or is
+                    // otherwise terminal; never create a second H.264 encoder here.
+                    return Err(self.enter_terminal(format!("NVENC encode: {first_err}")));
+                }
                 if !self.awaiting_first_frame {
                     return Err(format!("NVENC encode: {first_err}"));
                 }
@@ -245,6 +288,7 @@ mod tests {
     use prismadesk_host::capture_dxgi_wgc::CapturedPixelSource;
     use prismadesk_host::encode_nvenc::{
         ClientCodecCaps, GpuCapabilityProfile, ReferenceInvalidationRecord,
+        wrap_with_first_frame_fallback,
     };
     use prismadesk_proto::{
         Chroma420Caps, ChromaFormat, ColorBitDepth, EncodeQualityMode, VideoCodec,
@@ -915,5 +959,185 @@ mod tests {
         assert_eq!(profile.codec, VideoCodec::H264);
         assert_eq!(profile.chroma, ChromaFormat::Yuv420);
         assert_eq!(replacement_calls.lock().unwrap().encode_calls, 1);
+    }
+
+    #[test]
+    fn inner_one_shot_fallback_is_surfaced_once_by_the_desktop_track() {
+        let initial_cfg = av1_444_config();
+        assert_eq!(initial_cfg.codec, VideoCodec::Av1);
+        assert_eq!(initial_cfg.chroma, ChromaFormat::Yuv444Native);
+        assert!(initial_cfg.allow_h264_fallback);
+
+        let original_calls = Arc::new(Mutex::new(FakeCalls {
+            failures_left: 1,
+            ..FakeCalls::default()
+        }));
+        let replacement_calls = Arc::new(Mutex::new(FakeCalls::default()));
+        let factory_calls = Arc::new(Mutex::new(Vec::<NvencSessionConfig>::new()));
+        let create = {
+            let factory_calls = factory_calls.clone();
+            let replacement_calls = replacement_calls.clone();
+            move |cfg: NvencSessionConfig| -> Result<Box<dyn VideoEncoderBackend>, EncoderError> {
+                factory_calls.lock().unwrap().push(cfg.clone());
+                Ok(Box::new(FakeEncoder::new(cfg, replacement_calls.clone())))
+            }
+        };
+        let inner = wrap_with_first_frame_fallback(
+            Box::new(FakeEncoder::new(initial_cfg.clone(), original_calls.clone())),
+            create,
+        );
+        let mut track = NvencTrack::new(inner);
+
+        let step = track
+            .encode_frame(&frame(), false, |_| {
+                panic!("the desktop track must not create a second fallback encoder")
+            })
+            .expect("the inner H.264 4:2:0 retry produces the first frame");
+        assert!(step.fallback_applied);
+        assert_eq!(step.outputs.len(), 1);
+        assert!(step.outputs[0].is_keyframe);
+        assert_eq!(
+            step.outputs[0].format_tag,
+            format_tag(VideoCodec::H264, ChromaFormat::Yuv420)
+        );
+
+        // Exactly one inner compatibility encoder was created for the failed original config.
+        {
+            let created = factory_calls.lock().unwrap();
+            assert_eq!(created.len(), 1);
+            assert_eq!(created[0].codec, VideoCodec::H264);
+            assert_eq!(created[0].chroma, ChromaFormat::Yuv420);
+            assert_eq!(
+                created[0].requested_quality_mode,
+                EncodeQualityMode::VisualLossless444
+            );
+        }
+        assert_eq!(original_calls.lock().unwrap().encode_calls, 1);
+        {
+            let calls = replacement_calls.lock().unwrap();
+            assert_eq!(calls.encode_calls, 1);
+            assert_eq!(calls.forced_ids, vec![true]);
+            assert_eq!(calls.force_keyframe_calls, 1);
+        }
+        assert_eq!(track.config().codec, VideoCodec::H264);
+        assert_eq!(track.config().chroma, ChromaFormat::Yuv420);
+
+        // The desktop wrapper exposes the actual profile exactly once.
+        let profile = track
+            .take_profile_update()
+            .expect("the inner fallback must queue ConfigureVideoTrack");
+        assert_eq!(profile.codec, VideoCodec::H264);
+        assert_eq!(profile.chroma, ChromaFormat::Yuv420);
+        assert_eq!(profile.quality_mode, EncodeQualityMode::AdaptiveWan);
+        assert_eq!(profile.width, initial_cfg.width);
+        assert_eq!(profile.height, initial_cfg.height);
+        assert!(track.take_profile_update().is_none());
+
+        let report = track.quality_report();
+        assert_eq!(report.requested, EncodeQualityMode::VisualLossless444);
+        assert_eq!(report.actual, EncodeQualityMode::AdaptiveWan);
+        assert!(report.degradation_reason.is_some());
+
+        let next = track
+            .encode_frame(&frame(), false, |_| panic!("no second rebuild may happen"))
+            .expect("the inner replacement encoder keeps encoding");
+        assert!(!next.fallback_applied);
+        assert_eq!(replacement_calls.lock().unwrap().encode_calls, 2);
+        assert_eq!(factory_calls.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn inner_terminal_fallback_failure_is_not_retried_by_the_desktop_track() {
+        let initial_cfg = av1_444_config();
+        let original_calls = Arc::new(Mutex::new(FakeCalls {
+            failures_left: 1,
+            ..FakeCalls::default()
+        }));
+        let replacement_calls = Arc::new(Mutex::new(FakeCalls {
+            failures_left: 1,
+            ..FakeCalls::default()
+        }));
+        let factory_calls = Arc::new(Mutex::new(0usize));
+        let create = {
+            let factory_calls = factory_calls.clone();
+            let replacement_calls = replacement_calls.clone();
+            move |cfg: NvencSessionConfig| -> Result<Box<dyn VideoEncoderBackend>, EncoderError> {
+                *factory_calls.lock().unwrap() += 1;
+                Ok(Box::new(FakeEncoder::new(cfg, replacement_calls.clone())))
+            }
+        };
+        let inner = wrap_with_first_frame_fallback(
+            Box::new(FakeEncoder::new(initial_cfg, original_calls.clone())),
+            create,
+        );
+        let mut track = NvencTrack::new(inner);
+
+        let error = track
+            .encode_frame(&frame(), false, |_| {
+                panic!("the inner terminal encoder must not get a second H.264 retry")
+            })
+            .expect_err("the inner H.264 4:2:0 retry failure is terminal");
+        assert!(is_terminal_video_error(&error), "unexpected error: {error}");
+        assert_eq!(*factory_calls.lock().unwrap(), 1);
+        assert_eq!(original_calls.lock().unwrap().encode_calls, 1);
+        assert_eq!(replacement_calls.lock().unwrap().encode_calls, 1);
+        assert!(track.take_profile_update().is_none());
+
+        for _ in 0..2 {
+            let again = track
+                .encode_frame(&frame(), false, |_| {
+                    panic!("terminal track must not rebuild")
+                })
+                .expect_err("terminal state must stay failed");
+            assert_eq!(again, error);
+        }
+        assert_eq!(*factory_calls.lock().unwrap(), 1);
+        assert_eq!(original_calls.lock().unwrap().encode_calls, 1);
+        assert_eq!(replacement_calls.lock().unwrap().encode_calls, 1);
+    }
+
+    #[test]
+    fn known_undecodable_h264_420_config_is_terminal_before_any_encode() {
+        let host = GpuCapabilityProfile::rtx_5070_ti();
+        let no_common_420 = Chroma420Caps {
+            h264: false,
+            hevc: false,
+            av1: false,
+        };
+        let cfg = NvencSessionConfig::negotiate(
+            &host,
+            &ClientCodecCaps {
+                supports_420: Some(no_common_420),
+                ..ClientCodecCaps::default()
+            },
+            EncodeQualityMode::AdaptiveWan,
+            1920,
+            1080,
+            60,
+            20_000,
+        );
+        assert_eq!(cfg.codec, VideoCodec::H264);
+        assert_eq!(cfg.chroma, ChromaFormat::Yuv420);
+        assert!(cfg.is_known_undecodable());
+
+        let calls = Arc::new(Mutex::new(FakeCalls::default()));
+        let mut track = NvencTrack::new(Box::new(FakeEncoder::new(cfg, calls.clone())));
+        let error = track
+            .encode_frame(&frame(), false, |_| {
+                panic!("an undecodable configuration must not create an encoder")
+            })
+            .expect_err("the known-undecodable stream must be refused");
+        assert!(is_terminal_video_error(&error), "unexpected error: {error}");
+        assert!(error.contains(UNDECODABLE_H264_420_REASON), "unexpected error: {error}");
+        assert_eq!(calls.lock().unwrap().encode_calls, 0, "no frame may be encoded");
+        assert!(track.take_profile_update().is_none());
+
+        let again = track
+            .encode_frame(&frame(), false, |_| {
+                panic!("terminal track must not rebuild")
+            })
+            .expect_err("terminal state must stay failed");
+        assert_eq!(again, error);
+        assert_eq!(calls.lock().unwrap().encode_calls, 0);
     }
 }

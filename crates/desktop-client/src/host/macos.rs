@@ -974,18 +974,16 @@ impl HostBackend for MacBackend {
         // 4:4:4 or the Dual-NV12 shader path); otherwise fall back to H.264 4:2:0 because a
         // Windows client without ffmpeg has no HEVC decoder unless a store extension is installed.
         // Clients that declared per-codec 4:2:0 capabilities use those instead. The advertised
-        // profile is still 8-bit 4:2:0 regardless of codec; VideoToolbox has no AV1 encoder, so an
-        // AV1-only client still receives the H.264 baseline with a warning.
+        // profile is still 8-bit 4:2:0 regardless of codec; VideoToolbox has no AV1 encoder, so a
+        // client that declared H.264 4:2:0 undecodable and has no VideoToolbox-encodable 4:2:0
+        // codec in common is rejected instead of receiving an undecodable H.264 stream.
         let codec = match caps.supports_420 {
             Some(declared) if declared.hevc => VideoCodec::Hevc,
+            Some(declared) if declared.h264 => VideoCodec::H264,
             Some(declared) => {
-                if !declared.h264 {
-                    warn!(
-                        ?declared,
-                        "client 4:2:0 decode capabilities match no VideoToolbox encoder; using H.264 4:2:0"
-                    );
-                }
-                VideoCodec::H264
+                return Err(format!(
+                    "client declared H.264 4:2:0 undecodable and VideoToolbox has no common 4:2:0 codec: {declared:?}"
+                ));
             }
             None => {
                 if caps.supports_hevc_444_hw

@@ -66,7 +66,7 @@ use crate::decode::find_ffmpeg;
 mod keyframe_recovery;
 use keyframe_recovery::KeyframeRecovery;
 mod nvenc_track;
-use nvenc_track::NvencTrack;
+use nvenc_track::{NvencTrack, UNDECODABLE_H264_420_REASON};
 /// Session-facing first-frame fallback error marker and predicate.
 #[allow(unused_imports)]
 pub use nvenc_track::{TERMINAL_VIDEO_ENCODE_PREFIX, is_terminal_video_error};
@@ -551,6 +551,15 @@ fn client_decodes_420(caps: &ClientCaps, codec: VideoCodec) -> bool {
     }
 }
 
+/// Rejects a negotiated configuration whose only output would be H.264 4:2:0 for a client
+/// that explicitly declared H.264 4:2:0 undecodable because no common 4:2:0 codec exists.
+fn reject_undecodable_h264_420(cfg: &NvencSessionConfig) -> Result<(), String> {
+    if cfg.is_known_undecodable() {
+        return Err(UNDECODABLE_H264_420_REASON.to_string());
+    }
+    Ok(())
+}
+
 /// Guards the negotiated codec/chroma pair against the client's explicit decode capabilities.
 ///
 /// For legacy clients (no V2 4:2:0 advertisement), native HEVC/AV1 support also covers that
@@ -768,7 +777,8 @@ impl HostBackend for WinBackend {
     ///
     /// # Errors
     ///
-    /// Returns an error when `display_id` is unknown, when the hardware encoder cannot be
+    /// Returns an error when `display_id` is unknown, when the negotiated stream is H.264 4:2:0
+    /// for a client that declared H.264 4:2:0 undecodable, when the hardware encoder cannot be
     /// created or reconfigured, when Media Foundation rejects the stream parameters, or when
     /// the FFmpeg encoder is selected but no ffmpeg binary was found.
     fn configure_track(
@@ -801,6 +811,7 @@ impl HostBackend for WinBackend {
                     max_bitrate_kbps,
                 );
                 let cfg = baseline_codec(cfg, &caps);
+                reject_undecodable_h264_420(&cfg)?;
                 let actual = match self.tracks.get_mut(&display_id) {
                     Some(Track::Nvenc(track)) => {
                         track.reconfigure(cfg)?;
@@ -2863,5 +2874,88 @@ mod tests {
         assert_eq!(dual.codec, VideoCodec::Hevc);
         assert_eq!(dual.chroma, ChromaFormat::Yuv444DualNv12);
         assert!(dual.dual_nv12_mode);
+    }
+
+    #[test]
+    fn e10_empty_420_intersection_is_refused_before_creating_a_desktop_encoder() {
+        use prismadesk_proto::Chroma420Caps;
+
+        let host = GpuCapabilityProfile::rtx_5070_ti();
+        let no_common = Some(Chroma420Caps {
+            h264: false,
+            hevc: false,
+            av1: false,
+        });
+        let caps = ClientCaps {
+            supports_420: no_common,
+            ..ClientCaps::default()
+        };
+        let negotiated = NvencSessionConfig::negotiate(
+            &host,
+            &ClientCodecCaps {
+                supports_420: no_common,
+                ..ClientCodecCaps::default()
+            },
+            EncodeQualityMode::AdaptiveWan,
+            1920,
+            1080,
+            60,
+            40_000,
+        );
+        let baseline = baseline_codec(negotiated, &caps);
+        assert_eq!(baseline.codec, VideoCodec::H264);
+        assert_eq!(baseline.chroma, ChromaFormat::Yuv420);
+        assert!(baseline.is_known_undecodable());
+        let err = reject_undecodable_h264_420(&baseline)
+            .expect_err("a client that cannot decode H.264 4:2:0 must get an explicit error");
+        assert_eq!(err, UNDECODABLE_H264_420_REASON);
+
+        // Legacy clients and HEVC-only clients keep their previous behaviour.
+        let legacy_caps = ClientCaps::default();
+        let legacy = baseline_codec(
+            NvencSessionConfig::negotiate(
+                &host,
+                &ClientCodecCaps::default(),
+                EncodeQualityMode::AdaptiveWan,
+                1920,
+                1080,
+                60,
+                40_000,
+            ),
+            &legacy_caps,
+        );
+        assert_eq!(legacy.codec, VideoCodec::H264);
+        assert_eq!(legacy.chroma, ChromaFormat::Yuv420);
+        assert!(!legacy.is_known_undecodable());
+        reject_undecodable_h264_420(&legacy).expect("legacy H.264 4:2:0 stays allowed");
+
+        let hevc_only = Some(Chroma420Caps {
+            h264: false,
+            hevc: true,
+            av1: false,
+        });
+        let hevc_caps = ClientCaps {
+            supports_420: hevc_only,
+            ..ClientCaps::default()
+        };
+        let hevc = baseline_codec(
+            NvencSessionConfig::negotiate(
+                &host,
+                &ClientCodecCaps {
+                    supports_420: hevc_only,
+                    ..ClientCodecCaps::default()
+                },
+                EncodeQualityMode::AdaptiveWan,
+                1920,
+                1080,
+                60,
+                40_000,
+            ),
+            &hevc_caps,
+        );
+        assert_eq!(hevc.codec, VideoCodec::Hevc);
+        assert_eq!(hevc.chroma, ChromaFormat::Yuv420);
+        assert!(!hevc.is_known_undecodable());
+        reject_undecodable_h264_420(&hevc).expect("HEVC 4:2:0 stays allowed");
     }
 }

@@ -434,3 +434,48 @@ fn e10_legacy_hevc_420_first_frame_failure_retries_h264_once() {
         ]
     );
 }
+
+#[test]
+fn e10_known_undecodable_flags_only_refused_h264_420() {
+    let no_common = NvencSessionConfig::negotiate(
+        &GpuCapabilityProfile::rtx_5070_ti(),
+        &ClientCodecCaps {
+            supports_420: Some(Chroma420Caps {
+                h264: false,
+                hevc: false,
+                av1: false,
+            }),
+            ..ClientCodecCaps::default()
+        },
+        EncodeQualityMode::AdaptiveWan,
+        1920,
+        1080,
+        60,
+        40_000,
+    );
+    assert_eq!(no_common.codec, VideoCodec::H264);
+    assert_eq!(no_common.chroma, ChromaFormat::Yuv420);
+    assert!(!no_common.allow_h264_fallback);
+    assert!(no_common.is_known_undecodable());
+
+    let legacy = h264_420_config();
+    assert!(legacy.allow_h264_fallback);
+    assert!(!legacy.is_known_undecodable());
+
+    let mut refused = h264_420_config();
+    refused.allow_h264_fallback = false;
+    assert!(refused.is_known_undecodable());
+
+    let mut dual = h264_420_config();
+    dual.chroma = ChromaFormat::Yuv444DualNv12;
+    dual.dual_nv12_mode = true;
+    dual.allow_h264_fallback = false;
+    assert!(!dual.is_known_undecodable());
+
+    let mut hevc = hevc_420_only_client_config();
+    assert_eq!(hevc.codec, VideoCodec::Hevc);
+    assert!(!hevc.allow_h264_fallback);
+    assert!(!hevc.is_known_undecodable());
+    hevc.codec = VideoCodec::H264;
+    assert!(hevc.is_known_undecodable());
+}
