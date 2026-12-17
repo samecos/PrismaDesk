@@ -536,6 +536,23 @@ struct AllTracksFailed {
     failures: Vec<TrackFailure>,
 }
 
+/// Terminal and quarantine failures drained atomically while advancing the media epoch.
+struct CommittedBeforeInvalidate {
+    /// Media epoch that was current when the drained failures committed.
+    epoch: u64,
+    terminal: Vec<TrackFailure>,
+    quarantined: Vec<TrackFailure>,
+}
+
+/// Result of committing one track failure whose lifetime fence was still current.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TrackCommitResult {
+    /// True when the committed failure revoked an active lifetime token.
+    revocation: bool,
+    /// True when this commit atomically claimed the session-scoped removal announcement.
+    announced: bool,
+}
+
 /// Latest failure retained for one selected display, tied to the media epoch and track
 /// configuration generation that produced it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -577,6 +594,9 @@ struct MediaGateState {
     /// Track ids whose single session-scoped `RemoveVideoTrack` announcement was already queued.
     /// Track ids are never reused, so the set only grows and covers every sender.
     announced_removals: BTreeSet<u16>,
+    /// Control-admission failures that still own a started media track. The media loop drains
+    /// this inbox and closes the matching backend track under the full lifetime fence.
+    control_isolated_tracks: Vec<TrackFailure>,
 }
 
 /// Test-only observation of one completed media-loop poll for acceptance measurements.
@@ -630,6 +650,7 @@ impl MediaGate {
                 quarantined_tracks: Vec::new(),
                 all_tracks_failed: None,
                 announced_removals: BTreeSet::new(),
+                control_isolated_tracks: Vec::new(),
             }),
             video_queue: Mutex::new(None),
             #[cfg(test)]
@@ -709,13 +730,27 @@ impl MediaGate {
         state.ready_tracks.clear();
     }
 
-    /// Advances the epoch and drains already committed terminal states in one critical section.
-    fn invalidate_and_take_terminal(&self) -> Vec<TrackFailure> {
+    /// Advances the epoch and drains committed terminal and quarantine states in one critical
+    /// section.
+    ///
+    /// Draining the quarantine inbox here keeps an isolated track from being silently forgotten
+    /// when a capability or view change advances the epoch before the next absorb pass.
+    fn invalidate_and_take_committed(&self) -> CommittedBeforeInvalidate {
         let mut state = self.state.lock();
+        let epoch = state.epoch;
         state.epoch = state.epoch.saturating_add(1);
         state.caches.clear();
         state.ready_tracks.clear();
-        std::mem::take(&mut state.terminal_tracks)
+        CommittedBeforeInvalidate {
+            epoch,
+            terminal: std::mem::take(&mut state.terminal_tracks),
+            quarantined: std::mem::take(&mut state.quarantined_tracks),
+        }
+    }
+
+    /// Returns whether this session already announced removal of `track_id`.
+    fn track_removal_announced(&self, track_id: u16) -> bool {
+        self.state.lock().announced_removals.contains(&track_id)
     }
 
     /// Registers a lifetime token for `track_id`, returning its existing active token if present.
@@ -822,23 +857,36 @@ impl MediaGate {
     }
 
     /// Commits the terminal state after close and conditionally revokes the same full fence.
-    fn commit_terminal_track(&self, failure: TrackFailure) -> bool {
+    ///
+    /// A committed failure stays in the inbox even when its fence became stale while the backend
+    /// close was running, but only a still-current lifetime may claim the removal announcement.
+    fn commit_terminal_track(
+        &self,
+        failure: TrackFailure,
+        announce_removal: bool,
+    ) -> Option<TrackCommitResult> {
         let mut state = self.state.lock();
         let Some(index) = state
             .pending_terminal_tracks
             .iter()
             .position(|pending| *pending == failure)
         else {
-            return false;
+            return None;
         };
         state.pending_terminal_tracks.remove(index);
+        let revocation = Self::failure_matches_state(&state, &failure);
         let revoked = Self::revoke_failure_locked(&mut state, &failure);
+        let announced =
+            announce_removal && revocation && state.announced_removals.insert(failure.track_id);
         state.terminal_tracks.push(failure.clone());
         drop(state);
         if revoked && let Some(queue) = self.video_queue.lock().as_ref() {
             queue.invalidate_track(failure.track_id);
         }
-        true
+        Some(TrackCommitResult {
+            revocation,
+            announced,
+        })
     }
 
     fn take_terminal_tracks(&self) -> Vec<TrackFailure> {
@@ -864,23 +912,41 @@ impl MediaGate {
         true
     }
 
-    fn commit_quarantined_track(&self, failure: TrackFailure) -> bool {
+    /// Commits a quarantine failure only while its full lifetime fence is still current.
+    ///
+    /// The lifetime revocation and the removal-announcement eligibility are decided under the
+    /// same state lock: a stale commit (the track was reconfigured while its backend close was
+    /// running) is discarded without touching the replacement lifetime and without claiming an
+    /// announcement for its track id.
+    fn commit_quarantined_track(
+        &self,
+        failure: TrackFailure,
+        announce_removal: bool,
+    ) -> Option<TrackCommitResult> {
         let mut state = self.state.lock();
         let Some(index) = state
             .pending_quarantined_tracks
             .iter()
             .position(|pending| *pending == failure)
         else {
-            return false;
+            return None;
         };
         state.pending_quarantined_tracks.remove(index);
+        if !Self::failure_matches_state(&state, &failure) {
+            return None;
+        }
         let revoked = Self::revoke_failure_locked(&mut state, &failure);
+        let announced =
+            announce_removal && state.announced_removals.insert(failure.track_id);
         state.quarantined_tracks.push(failure.clone());
         drop(state);
         if revoked && let Some(queue) = self.video_queue.lock().as_ref() {
             queue.invalidate_track(failure.track_id);
         }
-        true
+        Some(TrackCommitResult {
+            revocation: revoked,
+            announced,
+        })
     }
 
     /// A failed reliable Configure terminates this exact track lifetime instead of releasing media.
@@ -899,15 +965,21 @@ impl MediaGate {
         }
         Self::revoke_failure_locked(&mut state, &failure);
         state.quarantined_tracks.push(failure.clone());
+        state.control_isolated_tracks.push(failure);
         drop(state);
         if let Some(queue) = self.video_queue.lock().as_ref() {
-            queue.invalidate_track(failure.track_id);
+            queue.invalidate_track(fence.track_id);
         }
         true
     }
 
     fn take_quarantined_tracks(&self) -> Vec<TrackFailure> {
         std::mem::take(&mut self.state.lock().quarantined_tracks)
+    }
+
+    /// Drains control-admission failures that the media loop must isolate manually.
+    fn take_control_isolated_tracks(&self) -> Vec<TrackFailure> {
+        std::mem::take(&mut self.state.lock().control_isolated_tracks)
     }
 
     /// Records the all-tracks-failed summary with the epoch and generations that produced it.
@@ -1005,6 +1077,10 @@ impl MediaGate {
     ) -> bool {
         let state = self.state.lock();
         if !Self::fence_matches_state(&state, &fence) {
+            return false;
+        }
+        // An announced removal tombstones this track id for the rest of the session.
+        if state.announced_removals.contains(&fence.track_id) {
             return false;
         }
         if ctl_tx.send_track_control(message, fence).is_err() {
@@ -3015,17 +3091,24 @@ impl CtlState {
         &mut self,
         ctl_tx: &S,
     ) -> Result<(), SessionFailure> {
-        self.absorb_terminal_track_failures_with_committed(Vec::new(), ctl_tx)
+        let empty = CommittedBeforeInvalidate {
+            epoch: self.media.current(),
+            terminal: Vec::new(),
+            quarantined: Vec::new(),
+        };
+        self.absorb_terminal_track_failures_with_committed(empty, ctl_tx)
     }
 
     fn absorb_terminal_track_failures_with_committed<S: ControlSend>(
         &mut self,
-        committed_before_invalidate: Vec<TrackFailure>,
+        committed_before_invalidate: CommittedBeforeInvalidate,
         ctl_tx: &S,
     ) -> Result<(), SessionFailure> {
-        let mut terminal = committed_before_invalidate;
+        let committed_epoch = committed_before_invalidate.epoch;
+        let mut terminal = committed_before_invalidate.terminal;
         terminal.extend(self.media.take_terminal_tracks());
-        let quarantined = self.media.take_quarantined_tracks();
+        let mut quarantined = committed_before_invalidate.quarantined;
+        quarantined.extend(self.media.take_quarantined_tracks());
         let fresh_all_failed = self
             .media
             .take_all_tracks_failed()
@@ -3065,10 +3148,26 @@ impl CtlState {
                 current
             })
             .collect();
+        let current_epoch_for_filter = self.media.current();
         let quarantined: Vec<TrackFailure> = quarantined
             .into_iter()
             .filter(|failure| {
-                let current = self.failure_is_current(failure, &selected);
+                // A quarantine drained while advancing the epoch still describes the control
+                // mapping that was active in that old epoch: apply it by control display/track
+                // identity instead of discarding it because the epoch already moved on.
+                let current = if failure.epoch == current_epoch_for_filter {
+                    self.failure_is_current(failure, &selected)
+                } else if failure.epoch == committed_epoch
+                    && committed_epoch != current_epoch_for_filter
+                {
+                    self.terminal_failure_applies(failure, &selected)
+                        && self.media.track_profile_is_current(
+                            failure.track_id,
+                            failure.profile_generation,
+                        )
+                } else {
+                    false
+                };
                 if !current {
                     debug!(
                         track_id = failure.track_id,
@@ -3081,26 +3180,23 @@ impl CtlState {
                 current
             })
             .collect();
-        let mut removed_tracks = BTreeSet::new();
+        // Every current track failure absorbed here owns its session-scoped removal
+        // announcement through the shared dedup set, regardless of which absorb pass later
+        // consumes an all-tracks-failed summary. A split absorb (per-track failure first,
+        // summary second) therefore still announces the removed track exactly once.
         for failure in terminal {
-            let control_send_failed = failure.error.starts_with(TRACK_CONTROL_SEND_FAILURE_PREFIX);
-            if self.tracks.get(&failure.track_id) == Some(&failure.display_id) {
-                removed_tracks.insert(failure.track_id);
-            }
             let track_id = failure.track_id;
+            let was_mapped = self.tracks.get(&track_id) == Some(&failure.display_id);
             self.absorb_track_failure(failure, true);
-            if control_send_failed {
+            if was_mapped {
                 self.announce_track_removal(track_id, ctl_tx);
             }
         }
         for failure in quarantined {
-            let control_send_failed = failure.error.starts_with(TRACK_CONTROL_SEND_FAILURE_PREFIX);
-            if self.tracks.get(&failure.track_id) == Some(&failure.display_id) {
-                removed_tracks.insert(failure.track_id);
-            }
             let track_id = failure.track_id;
+            let was_mapped = self.tracks.get(&track_id) == Some(&failure.display_id);
             self.absorb_track_failure(failure, false);
-            if control_send_failed {
+            if was_mapped {
                 self.announce_track_removal(track_id, ctl_tx);
             }
         }
@@ -3234,12 +3330,6 @@ impl CtlState {
                     immediate_poll = initial_bounded_confirmation,
                     "deferring all-tracks-failed rejection for bounded physical topology confirmation"
                 );
-                // Announce each removed track that no other sender has already announced in
-                // this session so a delivered removal releases it while the topology
-                // confirmation is pending, without ever sending a second removal for a track.
-                for track_id in removed_tracks {
-                    self.announce_track_removal(track_id, ctl_tx);
-                }
                 self.deferred_all_tracks_failed = pending_summary;
                 return Ok(());
             }
@@ -3749,7 +3839,7 @@ async fn sync_tracks<S: ControlSend + Sync>(
     media_tx: &std_mpsc::Sender<MediaCmd>,
     ctl_tx: &S,
 ) -> Result<(), SessionFailure> {
-    let committed = state.media.invalidate_and_take_terminal();
+    let committed = state.media.invalidate_and_take_committed();
     state.absorb_terminal_track_failures_with_committed(committed, ctl_tx)?;
     sync_tracks_preserving_epoch(state, settings, media_tx, ctl_tx).await
 }
@@ -3802,17 +3892,40 @@ async fn sync_tracks_preserving_epoch<S: ControlSend + Sync>(
     }
 
     for display_id in wanted {
-        let track_id = match state.tracks.iter().find(|(_, d)| **d == display_id) {
-            Some((track, _)) => *track,
+        // An id whose removal was already announced to the peer is tombstoned for the whole
+        // session: reconfiguring it would let the client clear its tombstone and permanently
+        // suppress the next required removal. Retire such a mapping and allocate a fresh id.
+        let existing_track = state
+            .tracks
+            .iter()
+            .find(|(_, d)| **d == display_id)
+            .map(|(track, _)| *track);
+        let reusable_track = existing_track
+            .filter(|track_id| !state.media.track_removal_announced(*track_id));
+        if let Some(tombstoned) = existing_track
+            .filter(|track_id| state.media.track_removal_announced(*track_id))
+        {
+            state.tracks.remove(&tombstoned);
+            state.media.invalidate_track(tombstoned);
+        }
+        let track_id = match reusable_track {
+            Some(track) => track,
             None => {
-                let track = state.next_track_id;
-                let Some(next) = state.next_track_id.checked_add(1) else {
-                    return Err(reject_with_reason(
-                        ctl_tx,
-                        "session video track id space exhausted".to_string(),
-                    ));
+                let track = loop {
+                    let candidate = state.next_track_id;
+                    let Some(next) = candidate.checked_add(1) else {
+                        return Err(reject_with_reason(
+                            ctl_tx,
+                            "session video track id space exhausted".to_string(),
+                        ));
+                    };
+                    state.next_track_id = next;
+                    if !state.media.track_removal_announced(candidate)
+                        && !state.tracks.contains_key(&candidate)
+                    {
+                        break candidate;
+                    }
                 };
-                state.next_track_id = next;
                 state.tracks.insert(track, display_id);
                 track
             }
@@ -4297,6 +4410,36 @@ fn media_loop<S: ControlSend + Send + 'static>(
         if epoch != media.current() {
             streaming = false;
         }
+        // Close active media tracks whose reliable Configure admission failed. The four-part
+        // fence (epoch, track id, profile generation, lifetime token) guarantees a late command
+        // can never close a newer configuration under the same track id.
+        let isolated = media.take_control_isolated_tracks();
+        if !isolated.is_empty() {
+            let mut closed_any = false;
+            for failure in isolated {
+                let Some(index) = tracks.iter().position(|track| {
+                    track.track_id == failure.track_id
+                        && track.display_id == failure.display_id
+                        && track.profile_generation == failure.profile_generation
+                        && track.track_token == failure.track_token
+                        && failure.epoch == epoch
+                }) else {
+                    continue;
+                };
+                let track = tracks.remove(index);
+                backend.close_track(track.display_id);
+                track_scheduler.forget_track(track.track_id);
+                failed_tracks.insert(track.track_id, failure);
+                closed_any = true;
+            }
+            if closed_any && tracks.is_empty() {
+                streaming = false;
+                let failures: Vec<TrackFailure> = failed_tracks.values().cloned().collect();
+                if !failures.is_empty() && !media.record_all_tracks_failed(epoch, failures) {
+                    debug!("discarding stale all-tracks-failed summary after admission isolation");
+                }
+            }
+        }
         if streaming && Instant::now() >= next_tick {
             #[cfg(test)]
             let tick_planned_at = next_tick;
@@ -4653,7 +4796,15 @@ fn media_loop<S: ControlSend + Send + 'static>(
                     }
                 }
             }
-            let mut failed_this_tick: Vec<u16> = Vec::new();
+            let candidate_failed_ids: BTreeSet<u16> = quarantined
+                .iter()
+                .chain(terminal_stopped.iter())
+                .map(|failure| failure.track_id)
+                .collect();
+            let remaining_track_exists = tracks
+                .iter()
+                .any(|track| !candidate_failed_ids.contains(&track.track_id));
+            let mut failed_this_tick: Vec<(u16, bool)> = Vec::new();
             for failure in quarantined {
                 if media.register_quarantined_track(failure.clone()) {
                     let track_id = failure.track_id;
@@ -4663,13 +4814,22 @@ fn media_loop<S: ControlSend + Send + 'static>(
                         display_id, "video track quarantined after exhausting its per-track budget"
                     );
                     backend.close_track(display_id);
-                    if !media.commit_quarantined_track(failure.clone()) {
+                    let Some(commit) =
+                        media.commit_quarantined_track(failure.clone(), remaining_track_exists)
+                    else {
+                        debug!(
+                            track_id,
+                            display_id,
+                            epoch = failure.epoch,
+                            profile_generation = failure.profile_generation,
+                            "discarding stale quarantined capture failure"
+                        );
                         continue;
-                    }
+                    };
                     failed_tracks.insert(track_id, failure);
                     tracks.retain(|candidate| candidate.track_id != track_id);
                     track_scheduler.forget_track(track_id);
-                    failed_this_tick.push(track_id);
+                    failed_this_tick.push((track_id, commit.announced));
                 } else {
                     debug!(
                         track_id = failure.track_id,
@@ -4690,14 +4850,26 @@ fn media_loop<S: ControlSend + Send + 'static>(
                         display_id, "video track stopped after terminal encode failure: {error}"
                     );
                     backend.close_track(display_id);
-                    if !media.commit_terminal_track(failure.clone()) {
+                    let Some(commit) =
+                        media.commit_terminal_track(failure.clone(), remaining_track_exists)
+                    else {
+                        continue;
+                    };
+                    if !commit.revocation {
+                        debug!(
+                            track_id,
+                            display_id,
+                            epoch = failure.epoch,
+                            profile_generation = failure.profile_generation,
+                            "discarding stale terminal capture failure"
+                        );
                         continue;
                     }
                     terminal_displays.insert(display_id);
                     failed_tracks.insert(track_id, failure);
                     tracks.retain(|candidate| candidate.track_id != track_id);
                     track_scheduler.forget_track(track_id);
-                    failed_this_tick.push(track_id);
+                    failed_this_tick.push((track_id, commit.announced));
                 } else {
                     debug!(
                         track_id = failure.track_id,
@@ -4717,11 +4889,14 @@ fn media_loop<S: ControlSend + Send + 'static>(
                     if !media.record_all_tracks_failed(epoch, failures) {
                         debug!("discarding stale all-tracks-failed summary");
                     }
-                } else {
-                    for track_id in failed_this_tick {
-                        if media.mark_track_removal_announced(track_id) {
-                            let _ = ctl_tx.send(ControlMessage::RemoveVideoTrack { track_id });
-                        }
+                }
+                for (track_id, claimed) in failed_this_tick {
+                    // A commit that claimed the shared announcement slot must always send the
+                    // removal; otherwise announce here only when another track keeps streaming.
+                    if claimed
+                        || (!tracks.is_empty() && media.mark_track_removal_announced(track_id))
+                    {
+                        let _ = ctl_tx.send(ControlMessage::RemoveVideoTrack { track_id });
                     }
                 }
             }
@@ -8308,6 +8483,8 @@ mod tests {
             track_token: state.media.track_token(1).expect("quarantined token"),
             error: "simulated capture failure on display 0".into(),
         }));
+        // The media thread already announced and claimed this removal before the control absorb.
+        assert!(state.media.mark_track_removal_announced(1));
         let (media_tx, media_log, media_thread) = spawn_fake_media_thread();
         let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel();
 
@@ -8321,7 +8498,7 @@ mod tests {
         );
         assert!(
             ctl_rx.try_recv().is_err(),
-            "the media thread already sent RemoveVideoTrack for the reported track"
+            "the shared removal set must suppress a duplicate RemoveVideoTrack"
         );
 
         // A later explicit sync reconfigures the quarantined display under a fresh track.
@@ -8329,7 +8506,8 @@ mod tests {
             .await
             .expect("explicit reconfiguration must retry the quarantined display");
         flush_fake_media(&media_tx).await;
-        assert_eq!(state.tracks, BTreeMap::from([(1, 0)]));
+        // The announced removal tombstone keeps track 1 out of reuse, so the retry allocates a fresh id.
+        assert_eq!(state.tracks, BTreeMap::from([(3, 0)]));
         let messages: Vec<ControlMessage> = std::iter::from_fn(|| ctl_rx.try_recv().ok()).collect();
         assert!(
             messages
@@ -8341,7 +8519,7 @@ mod tests {
             messages.iter().any(|m| matches!(
                 m,
                 ControlMessage::ConfigureVideoTrack(cfg)
-                    if cfg.track_id == 1 && cfg.target_id == 0
+                    if cfg.track_id == 3 && cfg.target_id == 0
             )),
             "quarantined display must be announced again: {messages:?}"
         );
@@ -8352,13 +8530,13 @@ mod tests {
         }
 
         // Terminal failures remain permanently terminal for the control layer.
-        let terminal_generation = state.media.begin_track_profile(1);
+        let terminal_generation = state.media.begin_track_profile(3);
         assert!(state.media.record_terminal_track(TrackFailure {
             epoch: state.media.current(),
-            track_id: 1,
+            track_id: 3,
             display_id: 0,
             profile_generation: terminal_generation,
-            track_token: state.media.track_token(1).expect("terminal token"),
+            track_token: state.media.track_token(3).expect("terminal token"),
             error: "terminal failure".into(),
         }));
         state
@@ -9707,13 +9885,23 @@ mod tests {
         };
         assert!(state.media.register_terminal_track(failure.clone()));
 
-        let before = state.media.invalidate_and_take_terminal();
-        assert!(before.is_empty(), "an in-flight close is not committed yet");
+        let before = state.media.invalidate_and_take_committed();
+        assert!(
+            before.terminal.is_empty() && before.quarantined.is_empty(),
+            "an in-flight close is not committed yet"
+        );
         let new_generation = state.media.begin_track_profile(1);
         let new_token = state.media.track_token(1).expect("new token");
         assert_ne!(new_generation, old_generation);
         assert_ne!(new_token, old_token);
-        assert!(state.media.commit_terminal_track(failure));
+        let committed = state
+            .media
+            .commit_terminal_track(failure, true)
+            .expect("pending terminal failure commits");
+        assert!(
+            !committed.revocation && !committed.announced,
+            "a stale lifetime must not revoke the replacement or claim a removal announcement"
+        );
         assert_eq!(state.media.track_token(1), Some(new_token));
 
         let (ctl_tx, _ctl_rx) = mpsc::unbounded_channel();
@@ -10050,6 +10238,525 @@ mod tests {
         let _ = host_task.await;
         egress.abort();
         let _ = egress.await;
+    }
+
+    #[tokio::test]
+    async fn admission_failure_after_streaming_start_closes_isolated_track_and_removes_it_after_capacity_frees()
+    {
+        let session_id = 0xE10F_105B;
+        let info = single_physical_display_info();
+        let (client_tx, host_tx, client_addr, host_addr) =
+            loopback_transports_without_active_path(session_id);
+        for _ in 0..prismadesk_net::MAX_PENDING_RELIABLE_CONTROL_MESSAGES {
+            assert!(
+                host_tx
+                    .send_control(&ControlMessage::VideoFeedback(
+                        VideoFeedback::RequestKeyframe { track_id: 1 }
+                    ))
+                    .await
+                    .is_err(),
+                "filling the reliable queue without an active path fails the first send"
+            );
+        }
+        assert_eq!(
+            host_tx.pending_reliable_control_count(),
+            prismadesk_net::MAX_PENDING_RELIABLE_CONTROL_MESSAGES
+        );
+        let (params, _) = test_params(session_id, "Secret99");
+        let backend_state = Arc::new(Mutex::new({
+            let mut fake = FakeMediaBackendState::new(e10_profile(
+                VideoCodec::H264,
+                ChromaFormat::Yuv420,
+            ));
+            fake.topology = info.topology.clone();
+            fake
+        }));
+        let (media_tx, media_rx) = std_mpsc::channel::<MediaCmd>();
+        let (shard_tx, shard_rx) =
+            media_flow::async_video_queue::<QueuedVideoBatch>(HOST_VIDEO_QUEUE_LIMITS);
+        let media = Arc::new(MediaGate::with_video_queue(shard_tx.invalidator()));
+        let track_probe: TrackProbe = Arc::new(Mutex::new(Vec::new()));
+        media.set_track_probe(Arc::clone(&track_probe));
+        let (cursor_tx, cursor_rx) = mpsc::channel(CURSOR_QUEUE_CAPACITY);
+        let (audio_tx, audio_rx) = mpsc::channel(AUDIO_QUEUE_CAPACITY);
+        let (_retx_tx, retx_rx) = mpsc::channel(RETRANSMIT_QUEUE_CAPACITY);
+        let (ctl_tx, ctl_rx) = mpsc::unbounded_channel::<EgressControlItem>();
+        let egress_sender = EgressControlSender { tx: ctl_tx };
+        let settings = Arc::new(HostSettings {
+            device_id: "e10-test-host".into(),
+            device_name: "E10 Test Host".into(),
+            password: None,
+            quality: EncodeQualityMode::VisualLossless444,
+            target_fps: 15,
+            max_bitrate_kbps: 20_000,
+            fec_overhead_percent: 20,
+        });
+        let (init_tx, init_rx) = oneshot::channel();
+        let factory: BackendFactory = {
+            let state = Arc::clone(&backend_state);
+            Arc::new(move || {
+                Ok(Box::new(FakeMediaBackend {
+                    state: Arc::clone(&state),
+                }) as Box<dyn HostBackend>)
+            })
+        };
+        let media_thread = {
+            let media = Arc::clone(&media);
+            let egress_sender = egress_sender.clone();
+            std::thread::spawn(move || {
+                media_loop(
+                    0xE10F,
+                    factory,
+                    settings,
+                    media_rx,
+                    shard_tx,
+                    cursor_tx,
+                    audio_tx,
+                    egress_sender,
+                    media,
+                    init_tx,
+                );
+            })
+        };
+        init_rx
+            .await
+            .expect("media loop reports backend info")
+            .expect("fake backend initializes");
+        let mut egress = tokio::spawn(run_egress_task(
+            Arc::clone(&host_tx),
+            ctl_rx,
+            cursor_rx,
+            audio_rx,
+            retx_rx,
+            shard_rx,
+            Arc::clone(&media),
+        ));
+
+        let mut state = test_state(
+            &info,
+            direct_ip(120),
+            Arc::new(Mutex::new(AuthThrottle::new())),
+        );
+        state.authenticated = true;
+        state.capabilities_ready = true;
+        state.view_mode = SessionViewMode::FullDesktop {
+            active_display_ids: vec![0],
+        };
+        state.tracks = BTreeMap::from([(1, 0)]);
+        state.media = Arc::clone(&media);
+        let generation = media.begin_track_profile(1);
+        let token = media.track_token(1).expect("track token");
+        let fence = TrackFence {
+            epoch: media.current(),
+            track_id: 1,
+            display_id: 0,
+            profile_generation: generation,
+            track_token: token,
+        };
+        // Configure the encoder and start streaming without admitting ConfigureVideoTrack yet.
+        let (reply, reply_rx) = oneshot::channel();
+        media_tx
+            .send(MediaCmd::Configure {
+                track_id: 1,
+                display_id: 0,
+                profile_generation: generation,
+                caps: ClientCaps::default(),
+                quality: EncodeQualityMode::VisualLossless444,
+                target_fps: 15,
+                max_bitrate_kbps: 20_000,
+                reply,
+            })
+            .expect("media command channel open");
+        reply_rx
+            .await
+            .expect("configure reply")
+            .expect("fake backend configures display 0");
+        media_tx
+            .send(MediaCmd::SetStreaming {
+                on: true,
+                epoch: media.current(),
+                tracks: vec![(1, 0)],
+                fps: 15,
+            })
+            .expect("media command channel open");
+        // A later FIFO command reply proves SetStreaming already installed the active track.
+        let (barrier_tx, barrier_rx) = oneshot::channel();
+        media_tx
+            .send(MediaCmd::PollPhysicalTopology { reply: barrier_tx })
+            .expect("media command channel open");
+        barrier_rx
+            .await
+            .expect("barrier reply")
+            .expect("fake backend enumerates topology");
+
+        assert!(media.send_track_configuration(
+            fence,
+            configure_video_track_message(1, 0),
+            &egress_sender,
+        ));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while media.track_token(1).is_some() {
+            assert!(
+                Instant::now() < deadline,
+                "a full reliable queue must reject ConfigureVideoTrack admission"
+            );
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert!(!media.track_is_ready(fence));
+        assert!(
+            track_probe.lock().is_empty(),
+            "the isolated track never produced an admitted poll"
+        );
+
+        state
+            .absorb_terminal_track_failures(&egress_sender)
+            .expect("one isolated track must not reject the session immediately");
+        assert!(state.tracks.is_empty());
+        let record = state
+            .track_failures
+            .get(&0)
+            .expect("isolated track failure recorded for its display");
+        assert_eq!(record.track_id, 1);
+        assert!(record.error.starts_with(TRACK_CONTROL_SEND_FAILURE_PREFIX));
+
+        // Free reliable-queue capacity while the Remove queued by absorb is still retrying.
+        host_tx.set_direct_peer(client_addr, TransportTier::LanDirect);
+        client_tx.set_direct_peer(host_addr, TransportTier::LanDirect);
+        let (removed_tx, mut removed_rx) = mpsc::unbounded_channel::<u16>();
+        let (rejected_tx, mut rejected_rx) = mpsc::unbounded_channel::<String>();
+        let client_peer = Arc::clone(&client_tx);
+        let client_task = tokio::spawn(async move {
+            loop {
+                match client_peer.recv_event().await {
+                    Ok(InboundMediaEvent::Control(ControlMessage::RemoveVideoTrack {
+                        track_id,
+                    })) => {
+                        if removed_tx.send(track_id).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(InboundMediaEvent::Control(ControlMessage::AuthResult {
+                        accepted: false,
+                        reason,
+                        ..
+                    })) => {
+                        let _ = rejected_tx.send(reason);
+                    }
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+            }
+        });
+        let host_peer = Arc::clone(&host_tx);
+        let host_task =
+            tokio::spawn(async move { while host_peer.recv_event().await.is_ok() {} });
+
+        let track_id = tokio::time::timeout(Duration::from_secs(3), removed_rx.recv())
+            .await
+            .expect("freed capacity must admit the queued RemoveVideoTrack")
+            .expect("remove notification channel");
+        assert_eq!(track_id, 1);
+
+        // The media thread closes the isolated backend track and records the all-failed summary.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !media.has_all_tracks_failed() {
+            assert!(
+                Instant::now() < deadline,
+                "the media thread must record the all-tracks-failed summary after isolation"
+            );
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert_eq!(
+            backend_state.lock().close_calls,
+            vec![0],
+            "the isolated backend track must be closed exactly once"
+        );
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(
+            removed_rx.try_recv().is_err(),
+            "RemoveVideoTrack must be admitted exactly once"
+        );
+
+        state
+            .absorb_terminal_track_failures(&egress_sender)
+            .expect("the all-tracks summary defers for bounded physical confirmation");
+        assert!(state.physical_topology_confirmation_pending);
+        let mut in_flight = false;
+        let poll_rx = start_requested_physical_topology_poll(&mut state, &media_tx, &mut in_flight)
+            .expect("pending confirmation starts an immediate poll");
+        let observation = await_physical_topology_reply(poll_rx, Duration::from_secs(2))
+            .await
+            .expect("media loop answers the unchanged physical poll");
+        in_flight = false;
+        assert!(
+            !apply_physical_topology_update(
+                &mut state,
+                &params.settings,
+                &media_tx,
+                &egress_sender,
+                Ok(observation),
+            )
+            .await
+            .expect("unchanged observation applies cleanly")
+        );
+        let rejection = state
+            .absorb_terminal_track_failures(&egress_sender)
+            .expect_err("the unchanged topology rejects the all-tracks failure");
+        assert!(rejection.rejection_queued);
+        assert!(rejection.reason.contains("track 1 (display 0)"));
+        let reason = tokio::time::timeout(Duration::from_secs(3), rejected_rx.recv())
+            .await
+            .expect("rejection AuthResult is admitted after capacity freed")
+            .expect("rejection notification channel");
+        assert!(reason.contains("track 1 (display 0)"));
+        assert!(
+            removed_rx.try_recv().is_err(),
+            "the deferred rejection must not repeat the removal"
+        );
+
+        client_task.abort();
+        host_task.abort();
+        let _ = client_task.await;
+        let _ = host_task.await;
+        let _ = media_tx.send(MediaCmd::Shutdown);
+        drop(media_tx);
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = media_thread.join();
+        })
+        .await;
+        egress.abort();
+        let _ = egress.await;
+    }
+
+    #[tokio::test]
+    async fn committed_quarantine_is_absorbed_with_epoch_and_retry_allocates_new_track_id() {
+        let session_id = 0xE10F_105C;
+        let info = two_physical_display_info();
+        let (params, _) = test_params(session_id, "Secret99");
+        let backend_state = Arc::new(Mutex::new({
+            let mut fake = FakeMediaBackendState::new(e10_profile(
+                VideoCodec::H264,
+                ChromaFormat::Yuv420,
+            ));
+            fake.topology = info.topology.clone();
+            fake
+        }));
+        let media = FakeMediaLoop::start(Arc::clone(&backend_state)).await;
+        let mut state = test_state(
+            &info,
+            direct_ip(121),
+            Arc::new(Mutex::new(AuthThrottle::new())),
+        );
+        state.authenticated = true;
+        state.capabilities_ready = true;
+        state.view_mode = SessionViewMode::FullDesktop {
+            active_display_ids: vec![0, 1],
+        };
+        state.media = Arc::clone(&media.media);
+        let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel();
+        sync_tracks(&mut state, &params.settings, &media.media_tx, &ctl_tx)
+            .await
+            .expect("both physical displays configured");
+        assert_eq!(state.tracks, BTreeMap::from([(1, 0), (2, 1)]));
+        while ctl_rx.try_recv().is_ok() {}
+
+        // The media thread commits a quarantine for track 1 and claims its removal while the
+        // control layer has not absorbed anything yet.
+        let failure = TrackFailure {
+            epoch: state.media.current(),
+            track_id: 1,
+            display_id: 0,
+            profile_generation: 1,
+            track_token: state.media.track_token(1).expect("track 1 token"),
+            error: "capture budget exhausted".into(),
+        };
+        assert!(state.media.register_quarantined_track(failure.clone()));
+        let commit = state
+            .media
+            .commit_quarantined_track(failure, true)
+            .expect("current quarantine fence commits");
+        assert!(commit.announced);
+        assert!(state.media.track_removal_announced(1));
+
+        // A capability or same-set resync advances the epoch before any absorb pass.
+        sync_tracks(&mut state, &params.settings, &media.media_tx, &ctl_tx)
+            .await
+            .expect("resync reconfigures display 0 under a fresh track id");
+        assert_eq!(state.tracks, BTreeMap::from([(3, 0), (2, 1)]));
+        assert!(state.media.track_removal_announced(1));
+        let messages: Vec<ControlMessage> = std::iter::from_fn(|| ctl_rx.try_recv().ok()).collect();
+        let configured_ids: Vec<u16> = messages
+            .iter()
+            .filter_map(|message| match message {
+                ControlMessage::ConfigureVideoTrack(config) => Some(config.track_id),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !configured_ids.contains(&1),
+            "an announced removal id must never be configured again: {configured_ids:?}"
+        );
+        assert!(configured_ids.contains(&3));
+        assert!(configured_ids.contains(&2));
+        assert!(
+            !messages.iter().any(|message| matches!(
+                message,
+                ControlMessage::RemoveVideoTrack { track_id } if *track_id == 1
+            )),
+            "the claimed removal must not be announced twice by absorb"
+        );
+    }
+
+    #[tokio::test]
+    async fn announced_removal_id_in_control_map_is_retired_and_retry_uses_new_id() {
+        let session_id = 0xE10F_105D;
+        let info = single_physical_display_info();
+        let (params, _) = test_params(session_id, "Secret99");
+        let backend_state = Arc::new(Mutex::new({
+            let mut fake = FakeMediaBackendState::new(e10_profile(
+                VideoCodec::H264,
+                ChromaFormat::Yuv420,
+            ));
+            fake.topology = info.topology.clone();
+            fake
+        }));
+        let media = FakeMediaLoop::start(Arc::clone(&backend_state)).await;
+        let mut state = test_state(
+            &info,
+            direct_ip(123),
+            Arc::new(Mutex::new(AuthThrottle::new())),
+        );
+        state.authenticated = true;
+        state.capabilities_ready = true;
+        state.view_mode = SessionViewMode::FullDesktop {
+            active_display_ids: vec![0],
+        };
+        state.media = Arc::clone(&media.media);
+        let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel();
+        sync_tracks(&mut state, &params.settings, &media.media_tx, &ctl_tx)
+            .await
+            .expect("single display configured");
+        assert_eq!(state.tracks, BTreeMap::from([(1, 0)]));
+        while ctl_rx.try_recv().is_ok() {}
+        // Simulate a removal already queued for track 1 while the control mapping still exists.
+        assert!(state.media.mark_track_removal_announced(1));
+        sync_tracks(&mut state, &params.settings, &media.media_tx, &ctl_tx)
+            .await
+            .expect("retry must retire the tombstoned track id");
+        assert_eq!(state.tracks, BTreeMap::from([(2, 0)]));
+        let messages: Vec<ControlMessage> = std::iter::from_fn(|| ctl_rx.try_recv().ok()).collect();
+        let configured_ids: Vec<u16> = messages
+            .iter()
+            .filter_map(|message| match message {
+                ControlMessage::ConfigureVideoTrack(config) => Some(config.track_id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(configured_ids, vec![2]);
+        assert!(
+            !messages.iter().any(|message| matches!(
+                message,
+                ControlMessage::RemoveVideoTrack { track_id } if *track_id == 1
+            )),
+            "the already announced removal must not be sent again"
+        );
+    }
+
+    #[test]
+    fn stale_quarantine_commit_does_not_touch_reconfigured_lifetime_or_claim_removal() {
+        let gate = MediaGate::new();
+        let generation = gate.begin_track_profile(1);
+        let failure = TrackFailure {
+            epoch: gate.current(),
+            track_id: 1,
+            display_id: 0,
+            profile_generation: generation,
+            track_token: gate.track_token(1).expect("old token"),
+            error: "budget exhausted during close".into(),
+        };
+        assert!(gate.register_quarantined_track(failure.clone()));
+        let next_generation = gate.begin_track_profile(1);
+        let next_token = gate.track_token(1).expect("replacement token");
+        assert_ne!(next_token, failure.track_token);
+        assert_eq!(next_generation, generation + 1);
+        assert!(
+            gate.commit_quarantined_track(failure, true).is_none(),
+            "a stale fence must not commit against the replacement lifetime"
+        );
+        assert_eq!(gate.track_token(1), Some(next_token));
+        assert!(!gate.track_removal_announced(1));
+        assert!(gate.take_quarantined_tracks().is_empty());
+        assert!(gate.take_control_isolated_tracks().is_empty());
+    }
+
+    #[tokio::test]
+    async fn split_absorb_last_track_failure_announces_removal_exactly_once() {
+        fn drain_control(rx: &mut mpsc::UnboundedReceiver<ControlMessage>) -> (usize, usize) {
+            let mut removes = 0;
+            let mut rejections = 0;
+            while let Ok(message) = rx.try_recv() {
+                match message {
+                    ControlMessage::RemoveVideoTrack { track_id: 1 } => removes += 1,
+                    ControlMessage::AuthResult {
+                        accepted: false, ..
+                    } => rejections += 1,
+                    _ => {}
+                }
+            }
+            (removes, rejections)
+        }
+
+        let info = single_physical_display_info();
+        let mut state = test_state(
+            &info,
+            direct_ip(122),
+            Arc::new(Mutex::new(AuthThrottle::new())),
+        );
+        state.authenticated = true;
+        state.media = Arc::new(MediaGate::new());
+        state.tracks = BTreeMap::from([(1, 0)]);
+        let generation = state.media.begin_track_profile(1);
+        let failure = TrackFailure {
+            epoch: state.media.current(),
+            track_id: 1,
+            display_id: 0,
+            profile_generation: generation,
+            track_token: state.media.track_token(1).expect("failure token"),
+            error: "last track media failure".into(),
+        };
+        assert!(state.media.record_quarantined_track(failure.clone()));
+        let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel();
+
+        // First absorb pass consumes only the per-track failure; the summary is not recorded yet.
+        state
+            .absorb_terminal_track_failures(&ctl_tx)
+            .expect("a per-track failure without a summary must not reject");
+        assert!(state.tracks.is_empty());
+        let (removes, rejections) = drain_control(&mut ctl_rx);
+        assert_eq!(removes, 1, "the removed track must be announced immediately");
+        assert_eq!(rejections, 0);
+
+        // The all-tracks summary arrives in a later absorb pass.
+        assert!(
+            state
+                .media
+                .record_all_tracks_failed(state.media.current(), vec![failure])
+        );
+        state
+            .absorb_terminal_track_failures(&ctl_tx)
+            .expect("the summary defers for bounded physical confirmation");
+        let (removes_after_summary, rejections) = drain_control(&mut ctl_rx);
+        assert_eq!(removes_after_summary, 0);
+        assert_eq!(rejections, 0);
+        let failure = reject_after_unchanged_physical_confirmation(&mut state, &ctl_tx).await;
+        assert!(failure.rejection_queued);
+        assert!(failure.reason.contains("last track media failure"));
+        let (removes_after_reject, rejections) = drain_control(&mut ctl_rx);
+        assert_eq!(
+            removes_after_reject, 0,
+            "split absorb must not repeat or defer the removal"
+        );
+        assert_eq!(rejections, 1);
     }
 
     #[tokio::test]
@@ -12794,13 +13501,20 @@ mod tests {
         assert!(state.media.record_all_tracks_failed(epoch, vec![failure]));
         let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel();
 
-        // Only display 0 failed while display 1 still has a healthy active track: no rejection.
+        // Only display 0 failed while display 1 still has a healthy active track: no rejection,
+        // but the failed track is announced as removed exactly once.
         state
             .absorb_terminal_track_failures(&ctl_tx)
             .expect("partial selected failure must not reject");
         assert_eq!(state.tracks, BTreeMap::from([(2, 1)]));
         assert!(state.terminal_displays.contains(&0));
         assert!(state.track_failures.contains_key(&0));
+        let messages: Vec<ControlMessage> = std::iter::from_fn(|| ctl_rx.try_recv().ok()).collect();
+        assert_eq!(messages.len(), 1, "unexpected messages: {messages:?}");
+        assert!(matches!(
+            messages[0],
+            ControlMessage::RemoveVideoTrack { track_id: 1 }
+        ));
 
         // A failure belonging to a display no longer in the selection must not delete the live
         // track, overwrite terminal state or reject even with a same-epoch summary present.
@@ -12838,7 +13552,7 @@ mod tests {
         );
         assert!(
             ctl_rx.try_recv().is_err(),
-            "partial or deselected failures must not emit a rejection or removal"
+            "a deselected stale failure must not emit another rejection or removal"
         );
         let _ = (params, media_tx);
     }
