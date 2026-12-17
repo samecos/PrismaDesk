@@ -605,6 +605,8 @@ fn initialize_nvenc_420_probe(
         Ok(())
     })();
     // SAFETY: `handle` is the live probe session created above; it is destroyed on every path.
+    // The destroy status is intentionally ignored. If a driver refuses to destroy, a residual
+    // session can remain and the "one probe session at a time" assumption does not hold.
     unsafe { destroy_fn(handle) };
     result
 }
@@ -883,6 +885,8 @@ fn probe_nvenc_driver_caps_inner(d3d11_device_ptr: *mut c_void) -> Result<NvencD
             Ok(evidence) => evidence,
             Err(failure) => {
                 // SAFETY: `handle` is the live query session opened above and not yet destroyed.
+                // The destroy status is intentionally ignored; see the note at the shared-session
+                // destroy below.
                 unsafe { destroy(handle) };
                 failures.push(format!(
                     "NVENC API {api_name}: codec GUID enumeration failed: {failure:?}"
@@ -896,6 +900,8 @@ fn probe_nvenc_driver_caps_inner(d3d11_device_ptr: *mut c_void) -> Result<NvencD
         // limit.
         // SAFETY: `handle` is the live shared query session opened above; the codec probes below
         // open their own throwaway sessions only after this handle is destroyed.
+        // The destroy status is intentionally ignored: if the driver fails to destroy the shared
+        // handle, a residual session can make the peak-concurrency claim above untrue.
         unsafe { destroy(handle) };
 
         let caps = driver_caps_from_evidence(
@@ -949,7 +955,8 @@ fn probe_nvenc_driver_caps_inner(d3d11_device_ptr: *mut c_void) -> Result<NvencD
 /// returns `Some(NvencDriverCaps::default())` (every capability `false`). Callers therefore
 /// overwrite adapter-name heuristics with a conservative profile instead of keeping inferred
 /// 4:4:4/lossless/10-bit capabilities. Tries NVENC API 13.1 and then 13.0 and destroys every
-/// probe handle before returning.
+/// probe handle before returning; the destroy status is ignored, so a driver that refuses to
+/// destroy can leave a residual session behind.
 ///
 /// Limits: the probe validates codec/preset/input-format support and throwaway Main-profile
 /// initialization only. It does not register a D3D11 input texture or encode a frame, so it must
