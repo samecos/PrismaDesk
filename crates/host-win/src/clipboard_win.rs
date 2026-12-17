@@ -46,6 +46,13 @@ pub const MAX_CLIPBOARD_SYNC_BYTES: usize = 16 * 1024 * 1024;
 #[cfg(any(windows, test))]
 const CLIPBOARD_SNAPSHOT_MAX_BYTES: usize = MAX_CLIPBOARD_SYNC_BYTES * 4;
 
+/// Maximum number of clipboard formats copied into the best-effort pre-write snapshot.
+///
+/// Enumeration stops after this many stored entries; remaining formats are skipped and cannot
+/// be restored.
+#[cfg(any(windows, test))]
+const MAX_SNAPSHOT_FORMATS: usize = 256;
+
 /// The 8-byte PNG file signature (`\x89PNG\r\n\x1a\n`) checked before accepting or decoding PNG
 /// data.
 const PNG_SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
@@ -1421,8 +1428,9 @@ mod win32_clip {
 
     use super::{
         CLIPBOARD_SNAPSHOT_MAX_BYTES, ClipboardError, ClipboardSink, ClipboardWriteFormat,
-        MAX_CLIPBOARD_SYNC_BYTES, PNG_SIGNATURE, cf_dib_to_rgba, encode_rgba_to_png,
-        execute_prepared_write, prepare_clipboard_write, unwrap_cf_html_fragment,
+        MAX_CLIPBOARD_SYNC_BYTES, MAX_SNAPSHOT_FORMATS, PNG_SIGNATURE, cf_dib_to_rgba,
+        encode_rgba_to_png, execute_prepared_write, prepare_clipboard_write,
+        unwrap_cf_html_fragment,
     };
 
     /// Win32 `CF_DIB` clipboard format id (device-independent bitmap).
@@ -1652,6 +1660,7 @@ mod win32_clip {
     }
 
     /// Enumerates the open clipboard once and stores at most 64 MiB across all copied formats.
+    /// Enumeration stops once [`MAX_SNAPSHOT_FORMATS`] entries have been stored.
     fn snapshot_locked_clipboard() -> ClipboardSnapshot {
         let mut entries = Vec::new();
         let mut remaining_bytes = CLIPBOARD_SNAPSHOT_MAX_BYTES;
@@ -1659,6 +1668,13 @@ mod win32_clip {
         // call receives the previous format id. Zero ends the best-effort enumeration.
         let mut format_id = unsafe { EnumClipboardFormats(0) };
         while format_id != 0 {
+            if entries.len() >= MAX_SNAPSHOT_FORMATS {
+                tracing::debug!(
+                    max_formats = MAX_SNAPSHOT_FORMATS,
+                    "stopping clipboard snapshot enumeration at the format limit"
+                );
+                break;
+            }
             if let Some(bytes) = read_snapshot_format(format_id, remaining_bytes) {
                 remaining_bytes -= bytes.len();
                 entries.push((format_id, bytes));
@@ -1804,11 +1820,11 @@ mod win32_clip {
     /// installs newly allocated blocks in snapshot enumeration order, then returns the original
     /// error. Recovery failures are logged and never replace that error.
     ///
-    /// The combined snapshot is capped at 64 MiB. Unreadable formats, formats with direct or
-    /// nested non-flat handles, private/GDI handles, and formats that do not fit the remaining
-    /// budget are skipped and cannot be restored. If the snapshot cannot open the clipboard,
-    /// the write fails before clearing. If `EmptyClipboard` itself fails, the existing contents
-    /// stay intact.
+    /// The combined snapshot is capped at 64 MiB and 256 formats. Unreadable formats, formats
+    /// with direct or nested non-flat handles, private/GDI handles, and formats that do not fit
+    /// the remaining budget or format-count cap are skipped and cannot be restored. If the
+    /// snapshot cannot open the clipboard, the write fails before clearing. If `EmptyClipboard`
+    /// itself fails, the existing contents stay intact.
     /// Fallback preparation and `SetClipboardData` failures are ignored and do not trigger
     /// recovery.
     pub fn write_os_clipboard(payload: &ClipboardPayload) -> Result<(), ClipboardError> {
@@ -2299,6 +2315,9 @@ mod tests {
                 if self.fail_snapshot_on == Some(format) || bytes.len() > remaining_bytes {
                     continue;
                 }
+                if snapshot.len() >= MAX_SNAPSHOT_FORMATS {
+                    break;
+                }
                 remaining_bytes -= bytes.len();
                 snapshot.push((format, bytes.clone()));
             }
@@ -2520,8 +2539,10 @@ mod tests {
             .expect_err("FileDropOffer must not reach the OS clipboard");
         assert!(matches!(err, ClipboardError::UnsupportedPayload(_)));
         assert_eq!(clipboard.prepare_calls, 0);
+        assert_eq!(clipboard.snapshot_calls, 0);
         assert_eq!(clipboard.clear_calls, 0);
         assert_eq!(clipboard.commit_calls, 0);
+        assert_eq!(clipboard.restore_calls, 0);
         assert_eq!(clipboard.plain_text().as_deref(), Some("keep me"));
 
         for bad in [
@@ -2534,8 +2555,10 @@ mod tests {
                 .expect_err("invalid PNG must not reach the OS clipboard");
             assert!(matches!(err, ClipboardError::InvalidImage(_)));
             assert_eq!(clipboard.prepare_calls, 0);
+            assert_eq!(clipboard.snapshot_calls, 0);
             assert_eq!(clipboard.clear_calls, 0);
             assert_eq!(clipboard.commit_calls, 0);
+            assert_eq!(clipboard.restore_calls, 0);
             assert_eq!(clipboard.plain_text().as_deref(), Some("keep me"));
         }
     }
@@ -2694,6 +2717,38 @@ mod tests {
             clipboard.contents,
             vec![(ClipboardWriteFormat::UnicodeText, text_bytes)],
             "only the readable format that fit the total snapshot budget is restored"
+        );
+    }
+
+    #[test]
+    fn fake_clipboard_snapshot_and_restore_respect_format_count_limit() {
+        let entries: Vec<(ClipboardWriteFormat, Vec<u8>)> = (0..=MAX_SNAPSHOT_FORMATS)
+            .map(|index| {
+                (
+                    ClipboardWriteFormat::UnicodeText,
+                    (index as u16).to_le_bytes().to_vec(),
+                )
+            })
+            .collect();
+        let expected = entries[..MAX_SNAPSHOT_FORMATS].to_vec();
+        let mut clipboard = FakeClipboard::with_plain_text("keep me");
+        clipboard.contents = entries;
+        clipboard.fail_commit_on = Some(ClipboardWriteFormat::UnicodeText);
+
+        let err =
+            write_clipboard_payload(&ClipboardPayload::PlainText("new".into()), &mut clipboard)
+                .expect_err("primary text commit failure must propagate");
+        match err {
+            ClipboardError::Platform(message) => {
+                assert_eq!(message, "fake commit failure for UnicodeText")
+            }
+            other => panic!("format cap or recovery error masked the primary error: {other:?}"),
+        }
+        assert_eq!(clipboard.snapshot_calls, 1);
+        assert_eq!(clipboard.restore_calls, 1);
+        assert_eq!(
+            clipboard.contents, expected,
+            "snapshot and restore must stop at MAX_SNAPSHOT_FORMATS entries"
         );
     }
 
