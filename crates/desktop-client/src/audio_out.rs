@@ -2,8 +2,10 @@
 //! and shared `AvSyncClock` with ±2% adaptive linear-interpolation drift resampling.
 //!
 //! Keeps remote audio locked within `< 15ms` of 160Hz+ video presentation without audible pitch
-//! shifts, hard-dropping stale queued audio only if lag exceeds `90ms` and applying a smooth
-//! zero-cross fade on underruns.
+//! shifts, hard-dropping stale queued audio if lag exceeds `90ms` or backlog exceeds `140ms`, and
+//! applying a smooth zero-cross fade on underruns. A video reference that stops changing expires
+//! after `300ms`, letting audio free-run. Recovery with a full backlog is bounded but lossy: older
+//! audio is first dropped to a `20ms` target, then playback continues without repeated mass drops.
 //!
 //! `AudioPlayer` owns a background thread (`prisma-audio-out`) that renders stereo `[f32; 2]`
 //! frames from a bounded queue filled by `AudioPlayer::push_packet`. On Windows it first tries
@@ -38,6 +40,10 @@ pub const SKEW_CORRECTION_THRESHOLD_MS: f32 = 10.0;
 const SKEW_DEADBAND_MS: f32 = 1.5;
 /// Excessive audio lag threshold (`-90ms`) triggering an immediate stale-buffer drop.
 pub const HARD_DROP_LAG_MS: f32 = 90.0;
+/// A video reference older than this stops driving audio correction until its PTS changes.
+const VIDEO_REFERENCE_STALE_US: u64 = 300_000;
+/// Small tolerance for capture-clock jitter when rejecting out-of-order audio packets.
+const AUDIO_REORDER_TOLERANCE_US: u64 = 1_000;
 
 /// Thread-safe shared presentation clock correlating `AudioPacket.capture_pts_us` and
 /// `VideoFrame.capture_pts_us` across decoder, satellite SwapChains, and WASAPI audio threads.
@@ -49,6 +55,10 @@ pub const HARD_DROP_LAG_MS: f32 = 90.0;
 pub struct AvSyncClock {
     /// Host `capture_pts_us` of the latest primary video frame, in microseconds.
     video_pts_us: AtomicU64,
+    /// Process-local monotonic origin used to age the video reference without wall-clock jumps.
+    monotonic_origin: Instant,
+    /// `monotonic_timestamp_us()` at the latest primary-video PTS change; zero means no sample.
+    video_last_progress_us: AtomicU64,
     /// Whether at least one primary video timestamp has been recorded.
     has_video: AtomicBool,
     /// Track currently driving the A/V reference clock; `u16::MAX` until one is selected.
@@ -63,12 +73,16 @@ pub struct AvSyncClock {
     underruns: AtomicU64,
     /// Cumulative hard-dropped audio events (renderer lag drops and queue overflow drops).
     hard_drops: AtomicU64,
+    /// Render blocks that skipped an audio-ahead wait because the video reference was stale.
+    stale_video_wait_skips: AtomicU64,
 }
 
 impl Default for AvSyncClock {
     fn default() -> Self {
         Self {
             video_pts_us: AtomicU64::new(0),
+            monotonic_origin: Instant::now(),
+            video_last_progress_us: AtomicU64::new(0),
             has_video: AtomicBool::new(false),
             primary_track: AtomicU16::new(u16::MAX),
             per_track_video_pts: Mutex::new(HashMap::new()),
@@ -76,6 +90,7 @@ impl Default for AvSyncClock {
             has_audio: AtomicBool::new(false),
             underruns: AtomicU64::new(0),
             hard_drops: AtomicU64::new(0),
+            stale_video_wait_skips: AtomicU64::new(0),
         }
     }
 }
@@ -86,8 +101,22 @@ impl AvSyncClock {
         Arc::new(Self::default())
     }
 
+    /// Returns a non-zero timestamp from this clock's process-local monotonic origin.
+    fn monotonic_timestamp_us(&self) -> u64 {
+        (self.monotonic_origin.elapsed().as_micros() as u64).saturating_add(1)
+    }
+
     /// Records the latest rendered primary video frame's host `capture_pts_us`.
+    ///
+    /// Repeating an identical PTS does not refresh the reference: a static picture must age out
+    /// even if a presentation loop reports the same frame again.
     pub fn record_video_pts(&self, capture_pts_us: u64) {
+        let had_video = self.has_video.load(Ordering::Acquire);
+        let previous_pts_us = self.video_pts_us.load(Ordering::Acquire);
+        if !had_video || previous_pts_us != capture_pts_us {
+            self.video_last_progress_us
+                .store(self.monotonic_timestamp_us(), Ordering::Release);
+        }
         self.video_pts_us.store(capture_pts_us, Ordering::Release);
         self.has_video.store(true, Ordering::Release);
     }
@@ -184,9 +213,10 @@ impl AvSyncClock {
     /// `unplayed_endpoint_us` (derived from `IAudioClient::GetCurrentPadding()`).
     ///
     /// The subtraction saturates at zero if `unplayed_endpoint_us` exceeds `written_end_pts_us`.
+    /// The effective playout clock never moves backwards until it is explicitly cleared.
     pub fn record_audio_playout(&self, written_end_pts_us: u64, unplayed_endpoint_us: u64) {
         let effective = written_end_pts_us.saturating_sub(unplayed_endpoint_us);
-        self.audio_pts_us.store(effective, Ordering::Release);
+        self.audio_pts_us.fetch_max(effective, Ordering::AcqRel);
         self.has_audio.store(true, Ordering::Release);
     }
 
@@ -198,6 +228,19 @@ impl AvSyncClock {
             .then(|| self.video_pts_us.load(Ordering::Acquire))
     }
 
+    /// Returns whether a recorded primary-video PTS has stopped changing for 300ms.
+    fn video_reference_is_stale(&self) -> bool {
+        if !self.has_video.load(Ordering::Acquire) {
+            return false;
+        }
+        let last_progress_us = self.video_last_progress_us.load(Ordering::Acquire);
+        last_progress_us == 0
+            || self
+                .monotonic_timestamp_us()
+                .saturating_sub(last_progress_us)
+                >= VIDEO_REFERENCE_STALE_US
+    }
+
     /// Returns the latest effective audio playout timestamp in host capture microseconds, or
     /// `None` until audio has been rendered.
     pub fn audio_pts_us(&self) -> Option<u64> {
@@ -206,15 +249,25 @@ impl AvSyncClock {
             .then(|| self.audio_pts_us.load(Ordering::Acquire))
     }
 
-    /// Returns `(audio_pts_us - video_pts_us)` in milliseconds (`> 0` = audio ahead of video,
-    /// `< 0` = audio lagging behind video). Returns `0.0` until both clocks have samples.
-    pub fn av_skew_ms(&self) -> f32 {
+    /// Returns the measured `(audio_pts_us - video_pts_us)` without applying reference expiry.
+    fn measured_av_skew_ms(&self) -> f32 {
         if !self.has_video.load(Ordering::Acquire) || !self.has_audio.load(Ordering::Acquire) {
             return 0.0;
         }
         let a = self.audio_pts_us.load(Ordering::Acquire) as i64;
         let v = self.video_pts_us.load(Ordering::Acquire) as i64;
         (a.saturating_sub(v)) as f32 / 1000.0
+    }
+
+    /// Returns `(audio_pts_us - video_pts_us)` in milliseconds (`> 0` = audio ahead of video,
+    /// `< 0` = audio lagging behind video). Returns `0.0` until both clocks have samples, and
+    /// while the video reference is stale so audio free-runs instead of chasing a frozen PTS.
+    pub fn av_skew_ms(&self) -> f32 {
+        if self.video_reference_is_stale() {
+            0.0
+        } else {
+            self.measured_av_skew_ms()
+        }
     }
 
     /// Computes a smooth adaptive resampling ratio in `[0.98, 1.02]` (`±2%` linear interpolation
@@ -255,6 +308,7 @@ impl AvSyncClock {
         self.has_video.store(false, Ordering::Release);
         self.has_audio.store(false, Ordering::Release);
         self.video_pts_us.store(0, Ordering::Release);
+        self.video_last_progress_us.store(0, Ordering::Release);
         self.audio_pts_us.store(0, Ordering::Release);
         self.per_track_video_pts.lock().clear();
     }
@@ -269,6 +323,11 @@ impl AvSyncClock {
         self.hard_drops.load(Ordering::Relaxed)
     }
 
+    /// Returns the cumulative number of stale-reference audio-ahead waits skipped.
+    pub fn stale_video_wait_skips(&self) -> u64 {
+        self.stale_video_wait_skips.load(Ordering::Relaxed)
+    }
+
     /// Increments the cumulative underrun counter.
     fn inc_underrun(&self) {
         self.underruns.fetch_add(1, Ordering::Relaxed);
@@ -277,6 +336,11 @@ impl AvSyncClock {
     /// Increments the cumulative hard-drop counter.
     fn inc_hard_drop(&self) {
         self.hard_drops.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Increments the count of audio-ahead waits suppressed by video-reference expiry.
+    fn inc_stale_video_wait_skip(&self) {
+        self.stale_video_wait_skips.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -305,6 +369,8 @@ pub struct AudioTelemetry {
     pub underruns: u64,
     /// Cumulative hard-drop count from the shared clock.
     pub hard_drops: u64,
+    /// Number of audio-ahead waits skipped because the video reference was stale.
+    pub stale_video_wait_skips: u64,
 }
 
 struct QueuedChunk {
@@ -332,6 +398,8 @@ struct SharedAudioQueue {
     chunks: VecDeque<QueuedChunk>,
     /// Sum of `duration_us()` across `chunks`, maintained on every push and pop.
     total_queued_us: u64,
+    /// Highest packet PTS observed, retained across flushes to reject late and old-generation data.
+    latest_packet_pts_us: Option<u64>,
 }
 
 impl SharedAudioQueue {
@@ -340,6 +408,7 @@ impl SharedAudioQueue {
         Self {
             chunks: VecDeque::with_capacity(32),
             total_queued_us: 0,
+            latest_packet_pts_us: None,
         }
     }
 }
@@ -429,6 +498,10 @@ impl DriftResampler {
     /// Renders `out.len()` stereo `[L, R]` samples at `dst_rate_hz`, applying adaptive drift
     /// ratio, hard-dropping stale lag > `90ms`, and performing zero-cross fades on underruns.
     ///
+    /// The `140ms` backlog guard stays active when the video reference is stale. Resuming playback
+    /// is therefore bounded recovery, not lossless recovery: older chunks are dropped to roughly
+    /// `20ms` before subsequent blocks continue with the retained audio.
+    ///
     /// When `endpoint_padding_frames` is `Some`, those still-unplayed endpoint frames are counted
     /// as unplayed audio when reporting the playout timestamp to `clock`. Rendered samples
     /// already include the current shared volume, or silence while muted. As a side effect this
@@ -455,9 +528,19 @@ impl DriftResampler {
             return;
         }
 
-        // Check for >90ms lag (`av_skew_ms < -90ms` or >130ms queued jitter pileup) -> hard drop
-        // stale audio down to ~20ms target with a click-free 32-sample crossfade.
-        let skew_ms = clock.av_skew_ms();
+        // Check for >90ms lag or >140ms queued jitter pileup, then hard-drop stale audio down to
+        // ~20ms with a click-free 32-sample crossfade. The backlog branch intentionally remains
+        // independent of video-reference freshness so recovery cannot repeatedly render silence.
+        let video_reference_stale = clock.video_reference_is_stale();
+        let measured_skew_ms = clock.measured_av_skew_ms();
+        let skew_ms = if video_reference_stale {
+            0.0
+        } else {
+            measured_skew_ms
+        };
+        if video_reference_stale && measured_skew_ms > 15.0 {
+            clock.inc_stale_video_wait_skip();
+        }
         let queued_us = self.current_queued_us(shared);
         if (skew_ms < -HARD_DROP_LAG_MS && queued_us > 25_000) || queued_us > 140_000 {
             let mut q = shared.queue.lock();
@@ -756,7 +839,8 @@ impl AudioPlayer {
     /// Only `PcmI16Lossless` packets are decoded; packets with another codec, an empty payload,
     /// or a zero sample rate or channel count are ignored. The queue is bounded at about `250ms`
     /// by dropping the oldest chunks (counting each as a hard drop on the shared clock). This
-    /// blocks only on the shared queue mutex.
+    /// blocks only on the shared queue mutex. Packets more than 1ms behind the highest observed
+    /// PTS are dropped; the high-water mark survives mute flushes to reject old-generation tails.
     pub fn push_packet(&self, packet: AudioPacket) {
         if packet.payload.is_empty() || packet.sample_rate_hz == 0 || packet.channels == 0 {
             return;
@@ -781,8 +865,20 @@ impl AudioPlayer {
         let dur_us = chunk.duration_us();
         let mut q = self.shared.queue.lock();
         // Check while holding the queue lock so a concurrent mute either clears this packet or
-        // makes the muted check fail before it can become stale pending audio.
-        if self.shared.muted.load(Ordering::Relaxed) {
+        // makes the muted check fail before it can become stale pending audio. Observe PTS even
+        // while muted so the old generation's drained tail advances the rejection watermark.
+        let is_late = q.latest_packet_pts_us.is_some_and(|latest_pts_us| {
+            packet
+                .capture_pts_us
+                .saturating_add(AUDIO_REORDER_TOLERANCE_US)
+                < latest_pts_us
+        });
+        q.latest_packet_pts_us = Some(
+            q.latest_packet_pts_us
+                .unwrap_or(packet.capture_pts_us)
+                .max(packet.capture_pts_us),
+        );
+        if self.shared.muted.load(Ordering::Relaxed) || is_late {
             return;
         }
         // Cap unbounded memory growth if audio thread is stalled (>250ms)
@@ -824,15 +920,16 @@ impl AudioPlayer {
         self.shared.flush_generation.fetch_add(1, Ordering::AcqRel);
         queue.chunks.clear();
         queue.total_queued_us = 0;
+        // Keep `latest_packet_pts_us`: it is the generation boundary for delayed old packets.
         drop(queue);
         self.shared.queued_us_atomic.store(0, Ordering::Relaxed);
         self.clock.clear_audio_playout();
     }
 
-    /// Mutes or unmutes output. Entering mute discards both pending and partially rendered audio.
+    /// Mutes or unmutes output. Every transition discards pending and partially rendered audio.
     pub fn set_muted(&self, muted: bool) {
         let previous = self.shared.muted.swap(muted, Ordering::AcqRel);
-        if muted && !previous {
+        if muted != previous {
             self.clear_pending();
         }
     }
@@ -840,9 +937,7 @@ impl AudioPlayer {
     /// Toggles mute and returns the new muted state.
     pub fn toggle_mute(&self) -> bool {
         let prev = self.shared.muted.fetch_xor(true, Ordering::AcqRel);
-        if !prev {
-            self.clear_pending();
-        }
+        self.clear_pending();
         !prev
     }
 
@@ -878,6 +973,7 @@ impl AudioPlayer {
             packets_received: self.shared.packets_received.load(Ordering::Relaxed),
             underruns: self.clock.underruns(),
             hard_drops: self.clock.hard_drops(),
+            stale_video_wait_skips: self.clock.stale_video_wait_skips(),
         }
     }
 
@@ -1318,11 +1414,14 @@ mod tests {
         assert!((clock.av_skew_ms() - 35.0).abs() < 0.01);
         assert!((clock.adaptive_resample_ratio() - 0.98).abs() < 1e-4);
 
+        // Clear explicitly to exercise the opposite skew direction on the monotonic playout clock.
+        clock.clear_audio_playout();
         // Audio lagging behind video by -25ms -> ratio 1.02
         clock.record_audio_playout(990_000, 15_000);
         assert!((clock.av_skew_ms() - (-25.0)).abs() < 0.01);
         assert!((clock.adaptive_resample_ratio() - 1.02).abs() < 1e-4);
 
+        clock.clear_audio_playout();
         // Locked within 1ms -> ratio 1.0
         clock.record_audio_playout(1_015_500, 15_000);
         assert!(clock.av_skew_ms().abs() <= 1.0);
@@ -1368,6 +1467,182 @@ mod tests {
         assert_eq!(pending_primary.video_pts_us(), None);
         pending_primary.record_track_video_pts(3, 2_100_000);
         assert_eq!(pending_primary.video_pts_us(), Some(2_100_000));
+    }
+
+    #[test]
+    fn static_video_reference_expires_and_audio_free_runs_with_wait_skip_accounting() {
+        let clock = AvSyncClock::new();
+        let mut player = AudioPlayer::spawn_headless(Arc::clone(&clock));
+        player.stop();
+
+        let base_pts_us = 60_000_000u64;
+        for seq in 0..6u32 {
+            player.push_packet(make_48khz_sine_packet(
+                seq,
+                base_pts_us + 100_000 + u64::from(seq) * 10_000,
+                440.0,
+                0.5,
+            ));
+        }
+        clock.record_video_pts(base_pts_us);
+        let mut resampler = DriftResampler::new();
+        let mut out = [[0.0; 2]; 480];
+
+        // Prime the audio clock, then verify that a fresh reference keeps the original hold.
+        resampler.render_stereo(&player.shared, &clock, 48_000, None, &mut out);
+        let initial_audio_pts_us = clock.audio_pts_us().expect("primed audio PTS");
+        resampler.render_stereo(&player.shared, &clock, 48_000, None, &mut out);
+        assert_eq!(clock.audio_pts_us(), Some(initial_audio_pts_us));
+        assert_eq!(clock.stale_video_wait_skips(), 0);
+        assert!(clock.adaptive_resample_ratio() < 1.0);
+
+        // Age the reference without sleeping or opening an endpoint. Audio is 100ms ahead, so the
+        // old implementation would reapply the same 100ms wait on every 10ms render block.
+        let aged_timestamp_us = clock
+            .monotonic_timestamp_us()
+            .saturating_sub(VIDEO_REFERENCE_STALE_US + 1);
+        clock
+            .video_last_progress_us
+            .store(aged_timestamp_us, Ordering::Release);
+        assert!(clock.video_reference_is_stale());
+
+        resampler.render_stereo(&player.shared, &clock, 48_000, None, &mut out);
+        let free_running_pts_us = clock.audio_pts_us().expect("free-running audio PTS");
+        assert!(free_running_pts_us > initial_audio_pts_us);
+        assert_eq!(clock.stale_video_wait_skips(), 1);
+        assert_eq!(clock.av_skew_ms(), 0.0);
+        assert_eq!(clock.adaptive_resample_ratio(), 1.0);
+
+        for _ in 0..3 {
+            resampler.render_stereo(&player.shared, &clock, 48_000, None, &mut out);
+        }
+        assert!(clock.audio_pts_us().expect("advanced audio PTS") > free_running_pts_us);
+        assert_eq!(clock.stale_video_wait_skips(), 4);
+        assert_eq!(player.telemetry().stale_video_wait_skips, 4);
+
+        // Re-reporting a frozen PTS does not refresh expiry; real PTS progress re-arms A/V sync.
+        clock.record_video_pts(base_pts_us);
+        assert!(clock.video_reference_is_stale());
+        clock.record_video_pts(base_pts_us + 10_000);
+        assert!(!clock.video_reference_is_stale());
+        assert!(clock.av_skew_ms() > 15.0);
+    }
+
+    #[test]
+    fn stale_video_reference_with_over_140ms_backlog_recovers_with_bounded_loss() {
+        let clock = AvSyncClock::new();
+        let mut player = AudioPlayer::spawn_headless(Arc::clone(&clock));
+        player.stop();
+
+        let base_pts_us = 60_000_000u64;
+        for seq in 0..18u32 {
+            player.push_packet(make_48khz_sine_packet(
+                seq,
+                base_pts_us + 100_000 + u64::from(seq) * 10_000,
+                440.0,
+                0.5,
+            ));
+        }
+        assert_eq!(player.shared.queue.lock().total_queued_us, 180_000);
+        clock.record_video_pts(base_pts_us);
+        clock.record_audio_playout(base_pts_us + 100_000, 0);
+        let aged_timestamp_us = clock
+            .monotonic_timestamp_us()
+            .saturating_sub(VIDEO_REFERENCE_STALE_US + 1);
+        clock
+            .video_last_progress_us
+            .store(aged_timestamp_us, Ordering::Release);
+        assert!(clock.video_reference_is_stale());
+
+        let mut resampler = DriftResampler::new();
+        let mut out = [[0.0; 2]; 480];
+        resampler.render_stereo(&player.shared, &clock, 48_000, None, &mut out);
+
+        // The backlog guard drops exactly the oldest 160ms, retaining packets 16 and 17 (20ms).
+        // Packet 16 is rendered immediately; packet 17 remains for the next 10ms render block.
+        assert_eq!(clock.hard_drops(), 1);
+        assert_eq!(clock.audio_pts_us(), Some(base_pts_us + 270_000));
+        assert!(player.shared.queue.lock().chunks.is_empty());
+        assert_eq!(
+            resampler
+                .current
+                .as_ref()
+                .map(|chunk| chunk.start_pts_us),
+            Some(base_pts_us + 270_000)
+        );
+        assert_eq!(player.telemetry().queued_ms, 10.0);
+        assert_eq!(clock.stale_video_wait_skips(), 1);
+
+        // The retained packet plays next: no additional mass drop and no whole-block underrun.
+        resampler.render_stereo(&player.shared, &clock, 48_000, None, &mut out);
+        assert_eq!(clock.hard_drops(), 1);
+        assert_eq!(clock.audio_pts_us(), Some(base_pts_us + 280_000));
+        assert!(resampler.current.is_none());
+        assert_eq!(clock.underruns(), 0);
+        assert_eq!(clock.stale_video_wait_skips(), 2);
+    }
+
+    #[test]
+    fn late_and_reordered_packets_are_dropped_and_playout_pts_never_rewinds() {
+        let clock = AvSyncClock::new();
+        let mut player = AudioPlayer::spawn_headless(clock);
+        player.stop();
+
+        player.push_packet(make_48khz_sine_packet(2, 60_010_000, 440.0, 0.5));
+        player.push_packet(make_48khz_sine_packet(1, 60_000_000, 440.0, 0.5));
+        {
+            let queue = player.shared.queue.lock();
+            assert_eq!(queue.chunks.len(), 1);
+            assert_eq!(queue.chunks[0].start_pts_us, 60_010_000);
+        }
+
+        let mut resampler = DriftResampler::new();
+        let mut out = [[0.0; 2]; 480];
+        resampler.render_stereo(&player.shared, &player.clock, 48_000, None, &mut out);
+        let played_pts_us = player.clock.audio_pts_us().expect("played PTS");
+
+        // A 500us rewind fits the jitter tolerance and is rendered, but cannot rewind the clock.
+        player.push_packet(make_48khz_sine_packet(3, 60_009_500, 440.0, 0.5));
+        assert_eq!(player.shared.queue.lock().chunks.len(), 1);
+        resampler.render_stereo(&player.shared, &player.clock, 48_000, None, &mut out);
+        assert_eq!(player.clock.audio_pts_us(), Some(played_pts_us));
+
+        player.push_packet(make_48khz_sine_packet(4, 60_000_000, 440.0, 0.5));
+        assert!(player.shared.queue.lock().chunks.is_empty());
+        player.push_packet(make_48khz_sine_packet(5, 60_020_000, 440.0, 0.5));
+        let queue = player.shared.queue.lock();
+        assert_eq!(queue.chunks.len(), 1);
+        assert_eq!(queue.chunks[0].start_pts_us, 60_020_000);
+        drop(queue);
+        assert_eq!(player.telemetry().packets_received, 3);
+    }
+
+    #[test]
+    fn mute_generation_retains_pts_watermark_and_drops_delayed_old_packets() {
+        let clock = AvSyncClock::new();
+        let mut player = AudioPlayer::spawn_headless(clock);
+        player.stop();
+
+        player.push_packet(make_48khz_sine_packet(1, 60_000_000, 440.0, 0.5));
+        player.set_muted(true);
+        let mute_generation = player.shared.flush_generation.load(Ordering::Acquire);
+
+        // The muted drain observes the old sender tail. It stays dropped but advances the watermark.
+        player.push_packet(make_48khz_sine_packet(2, 60_020_000, 440.0, 0.5));
+        assert!(player.shared.queue.lock().chunks.is_empty());
+        player.set_muted(false);
+        assert!(player.shared.flush_generation.load(Ordering::Acquire) > mute_generation);
+
+        player.push_packet(make_48khz_sine_packet(3, 59_990_000, 440.0, 0.5));
+        player.push_packet(make_48khz_sine_packet(4, 60_010_000, 440.0, 0.5));
+        assert!(player.shared.queue.lock().chunks.is_empty());
+
+        player.push_packet(make_48khz_sine_packet(5, 60_030_000, 440.0, 0.5));
+        let queue = player.shared.queue.lock();
+        assert_eq!(queue.chunks.len(), 1);
+        assert_eq!(queue.chunks[0].start_pts_us, 60_030_000);
+        drop(queue);
+        assert_eq!(player.telemetry().packets_received, 2);
     }
 
     #[test]
