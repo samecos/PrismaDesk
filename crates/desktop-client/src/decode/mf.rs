@@ -84,8 +84,9 @@ fn fail(what: &'static str) -> impl Fn(windows::core::Error) -> String {
 /// D3D11 `cs_5_0` GPU Dual-NV12 4:4:4 reconstruction (`CS_DualNv12To444Rgba`).
 ///
 /// Requires Media Foundation startup, a usable D3D11 device (hardware first, WARP second) that
-/// can compile the compute shader, and either a hardware HEVC decoder MFT or the in-box Microsoft
-/// H.265/H.264 decoder MFT. The result is cached for the lifetime of the process.
+/// can compile the compute shader, and an H.264 decoder MFT. HEVC or AV1 support alone does not
+/// prove that the two H.264 substreams selected by negotiation can be decoded. The result is
+/// cached for the lifetime of the process.
 pub fn supports_d3d11_dual_nv12() -> bool {
     static CACHED: OnceLock<bool> = OnceLock::new();
     *CACHED.get_or_init(|| {
@@ -98,33 +99,26 @@ pub fn supports_d3d11_dual_nv12() -> bool {
         if D3d11ColorConverter::new(manager.device()).is_err() {
             return false;
         }
-        let has_hw_hevc = unsafe {
+        let has_hw_h264 = unsafe {
             mf::hardware_transform(
                 MFT_CATEGORY_VIDEO_DECODER,
-                Some(MFVideoFormat_HEVC),
+                Some(MFVideoFormat_H264),
                 None,
                 false,
             )
             .is_some()
         };
-        if has_hw_hevc {
+        if has_hw_h264 {
             return true;
         }
-        let has_ms_d3d11va = unsafe {
+        unsafe {
             CoCreateInstance::<_, IMFTransform>(
-                &CLSID_MSH265DecoderMFT,
+                &CLSID_MSH264DecoderMFT,
                 None::<&IUnknown>,
                 CLSCTX_INPROC_SERVER,
             )
             .is_ok()
-                || CoCreateInstance::<_, IMFTransform>(
-                    &CLSID_MSH264DecoderMFT,
-                    None::<&IUnknown>,
-                    CLSCTX_INPROC_SERVER,
-                )
-                .is_ok()
-        };
-        has_ms_d3d11va
+        }
     })
 }
 

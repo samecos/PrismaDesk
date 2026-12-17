@@ -30,6 +30,7 @@ use std::sync::mpsc as std_mpsc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use prismadesk_host::NvEncTuningInfo;
 use prismadesk_host::audio_wasapi::{
     AudioCaptureBackend, AudioCaptureConfig, create_best_audio_capturer,
 };
@@ -381,31 +382,56 @@ fn try_nvenc_path() -> Option<(
     Some((dxgi, gpu, device, topology))
 }
 
-/// Downgrades the negotiated codec when the peer cannot decode native HEVC / AV1 4:4:4.
+/// Guards the negotiated codec/chroma pair against the client's explicit decode capabilities.
 ///
-/// A Windows client without ffmpeg cannot decode HEVC or AV1 at all unless a store
-/// extension or a driver decoder is installed; H.264 is the one codec every Windows machine
-/// has a decoder for. When the peer supports the Dual-NV12 shader and dual-NV12 mode is
-/// active, only the codec is switched to H.264 so 4:4:4 chroma reconstruction stays active;
-/// otherwise, when the peer lacks the Dual-NV12 shader, the stream falls back to plain
-/// H.264 4:2:0 (`chroma_format_idc = 1`, dual-NV12 disabled).
+/// Native HEVC/AV1 support also covers that codec's 4:2:0 form. Without that explicit codec bit,
+/// the Dual-NV12 shader proves only H.264 substream decoding. Unsupported input falls back to
+/// H.264 Dual-NV12 only when that layout was already selected; otherwise it uses terminal H.264
+/// 4:2:0 (`chroma_format_idc = 1`, dual-NV12 disabled) and records the reason.
 fn baseline_codec(mut cfg: NvencSessionConfig, caps: &ClientCaps) -> NvencSessionConfig {
-    if !caps.supports_hevc_444_hw && !caps.supports_av1_444_hw && cfg.codec != VideoCodec::H264 {
-        if caps.supports_dual_nv12_shader && cfg.dual_nv12_mode {
-            // Keep Dual-NV12 4:4:4 chroma reconstruction active while using H.264 so every
-            // Windows machine hardware-decodes both substreams via built-in D3D11 MFT + HLSL CSC!
-            cfg.codec = VideoCodec::H264;
-        } else if !caps.supports_dual_nv12_shader {
-            warn!(
-                negotiated = ?cfg.codec,
-                "client cannot decode 4:4:4 or Dual-NV12; sending H.264 4:2:0 so it needs no extra decoder"
-            );
-            cfg.codec = VideoCodec::H264;
-            cfg.chroma = ChromaFormat::Yuv420;
-            cfg.chroma_format_idc = 1;
-            cfg.dual_nv12_mode = false;
+    let can_decode = match (cfg.codec, cfg.chroma) {
+        (VideoCodec::H264, ChromaFormat::Yuv420) => true,
+        (VideoCodec::H264, ChromaFormat::Yuv444DualNv12) => caps.supports_dual_nv12_shader,
+        (VideoCodec::Hevc, ChromaFormat::Yuv420 | ChromaFormat::Yuv444Native) => {
+            caps.supports_hevc_444_hw
         }
+        (VideoCodec::Av1, ChromaFormat::Yuv420 | ChromaFormat::Yuv444Native) => {
+            caps.supports_av1_444_hw
+        }
+        (VideoCodec::Hevc, ChromaFormat::Yuv444DualNv12) => {
+            caps.supports_dual_nv12_shader && caps.supports_hevc_444_hw
+        }
+        (VideoCodec::Av1, ChromaFormat::Yuv444DualNv12) => {
+            caps.supports_dual_nv12_shader && caps.supports_av1_444_hw
+        }
+        _ => false,
+    };
+    if can_decode {
+        return cfg;
     }
+
+    // A shader bit alone proves only the H.264 Dual-NV12 path. Never use it to infer AV1/HEVC.
+    let use_dual = caps.supports_dual_nv12_shader && cfg.chroma == ChromaFormat::Yuv444DualNv12;
+    let reason = if use_dual {
+        "client cannot decode the negotiated codec; using H.264 Dual-NV12"
+    } else {
+        "client cannot decode the negotiated codec/chroma; using H.264 4:2:0"
+    };
+    warn!(negotiated = ?cfg.codec, chroma = ?cfg.chroma, reason, "using baseline video compatibility profile");
+    cfg.codec = VideoCodec::H264;
+    cfg.chroma = if use_dual {
+        ChromaFormat::Yuv444DualNv12
+    } else {
+        ChromaFormat::Yuv420
+    };
+    cfg.bit_depth = ColorBitDepth::Bit8Sdr;
+    cfg.quality_mode =
+        NvencSessionConfig::actual_quality_mode(cfg.codec, cfg.chroma, cfg.requested_quality_mode);
+    cfg.degradation_reason = Some(reason);
+    cfg.tuning_info = NvEncTuningInfo::UltraLowLatency;
+    cfg.const_qp = None;
+    cfg.chroma_format_idc = 1;
+    cfg.dual_nv12_mode = use_dual;
     cfg
 }
 
@@ -1908,6 +1934,55 @@ impl Drop for FfmpegEncoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn e10_baseline_codec_checks_codec_and_chroma_separately() {
+        let client = ClientCaps {
+            supports_hevc_444_hw: false,
+            supports_av1_444_hw: false,
+            supports_dual_nv12_shader: true,
+            supports_hdr10: false,
+            max_refresh_hz: 120,
+        };
+        let host = GpuCapabilityProfile::rtx_5070_ti();
+        let codec_caps = ClientCodecCaps {
+            supports_hevc_444_hw: false,
+            supports_av1_444_hw: false,
+            supports_dual_nv12_shader: true,
+            supports_hdr10: false,
+            max_refresh_hz: 120,
+        };
+        let mut cfg = NvencSessionConfig::negotiate(
+            &host,
+            &codec_caps,
+            EncodeQualityMode::AdaptiveWan,
+            1920,
+            1080,
+            60,
+            40_000,
+        );
+        assert_eq!(cfg.codec, VideoCodec::H264);
+        assert_eq!(cfg.chroma, ChromaFormat::Yuv444DualNv12);
+
+        // Simulate an older encoder entry that inferred AV1 from the Dual-NV12 shader bit.
+        cfg.codec = VideoCodec::Av1;
+        let repaired = baseline_codec(cfg.clone(), &client);
+        assert_eq!(repaired.codec, VideoCodec::H264);
+        assert_eq!(repaired.chroma, ChromaFormat::Yuv444DualNv12);
+        assert!(repaired.dual_nv12_mode);
+        assert!(repaired.degradation_reason.is_some());
+
+        let no_shader = ClientCaps {
+            supports_dual_nv12_shader: false,
+            ..client
+        };
+        let terminal = baseline_codec(cfg, &no_shader);
+        assert_eq!(terminal.codec, VideoCodec::H264);
+        assert_eq!(terminal.chroma, ChromaFormat::Yuv420);
+        assert!(!terminal.dual_nv12_mode);
+        assert_eq!(terminal.quality_mode, EncodeQualityMode::AdaptiveWan);
+        assert_eq!(baseline_codec(terminal.clone(), &no_shader), terminal);
+    }
 
     /// Checks monitor enumeration geometry and Hz, and that `wake_local_displays` keeps
     /// `PRIVACY_BLANK_ACTIVE` set while privacy blanking is active.

@@ -842,6 +842,9 @@ pub fn keyframe_requester(session: &Arc<ClientSession>) -> KeyframeCallback {
     })
 }
 
+#[cfg(not(target_os = "macos"))]
+mod codec_capabilities;
+
 /// Advertises the client's true hardware and shader decoding capabilities (`15..=360` Hz).
 ///
 /// `max_fps` is clamped to `15..=360`. On macOS, HEVC 4:4:4 uses VideoToolbox when available or
@@ -872,14 +875,7 @@ pub fn capabilities(max_fps: u16, has_ffmpeg: bool) -> ClientCodecCapabilitiesSp
         let force_ffmpeg_444 = std::env::var("PRISMADESK_FORCE_FFMPEG_444")
             .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
         let hw_dual_nv12 = crate::decode::supports_d3d11_dual_nv12();
-        let software_444 = cfg!(windows) && has_ffmpeg && (!hw_dual_nv12 || force_ffmpeg_444);
-        ClientCodecCapabilitiesSpec {
-            supports_hevc_444_hw: software_444,
-            supports_av1_444_hw: software_444,
-            supports_dual_nv12_shader: hw_dual_nv12,
-            supports_hdr10: false,
-            max_refresh_hz: max_fps.clamp(15, 360),
-        }
+        codec_capabilities::non_macos(max_fps, has_ffmpeg, hw_dual_nv12, force_ffmpeg_444)
     }
 }
 
