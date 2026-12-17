@@ -47,12 +47,28 @@ use super::{HostEvent, HostSettings};
 const PEER_SILENCE_TIMEOUT: Duration = Duration::from_secs(15);
 /// A session that never authenticates is dropped.
 const AUTH_TIMEOUT: Duration = Duration::from_secs(25);
+/// Legacy peers that never send decoder capabilities get the conservative defaults after this.
+const CAPABILITY_NEGOTIATION_TIMEOUT: Duration = Duration::from_secs(2);
+/// Legacy capability feedback gets a bounded window for the client's following V2 message.
+const CAPABILITY_V2_GRACE: Duration = Duration::from_millis(500);
+/// Desktop-host capability marker consumed by clients before choosing legacy or V2 feedback.
+const CHROMA_420_V2_CAPABILITY: &str = ";caps=420v2";
 /// Interval of the session loop's housekeeping tick: authentication timeout, backend-failure
 /// check and streaming-ownership check.
 const STREAM_CHECK_INTERVAL: Duration = Duration::from_millis(200);
 /// Upper bound on waiting for the egress task to drain queued control messages before the
 /// session aborts it after a rejection was queued.
 const EGRESS_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
+/// Extra time for the flush outcome to return after the egress-side ACK deadline.
+const EGRESS_FLUSH_GRACE: Duration = Duration::from_millis(250);
+/// Poll interval while the single egress task waits for reliable-control ACKs.
+const EGRESS_FLUSH_POLL_INTERVAL: Duration = Duration::from_millis(10);
+/// Best-effort delivery bound before media initialization has an egress task.
+const INIT_FAILURE_DELIVERY_TIMEOUT: Duration = Duration::from_millis(1500);
+/// Brief wait for a transport path during pre-egress rejection delivery.
+const INIT_FAILURE_PATH_WAIT: Duration = Duration::from_millis(500);
+/// Receive retry interval while delivering a pre-egress rejection.
+const RELIABLE_DELIVERY_POLL_INTERVAL: Duration = Duration::from_millis(20);
 /// Capacity in shards of the outbound retransmit cache used to answer selective NACKs.
 const RETRANSMIT_CACHE_ENTRIES: usize = 2048;
 /// Consecutive capture / encode failures before one track is quarantined.
@@ -423,6 +439,17 @@ struct BackendInfo {
     supports_display_reconciliation: bool,
 }
 
+/// Advertises V2 decoder feedback first while preserving the legacy reconciliation suffix at the
+/// very end for clients that detect it with ends_with.
+fn advertised_host_gpu_name(info: &BackendInfo) -> String {
+    let with_v2 = format!("{}{CHROMA_420_V2_CAPABILITY}", info.name);
+    if info.supports_display_reconciliation {
+        prismadesk_proto::with_display_reconcile_capability(&with_v2)
+    } else {
+        with_v2
+    }
+}
+
 type PrivacyComponents = (bool, u32, bool, bool);
 
 fn privacy_status_message(
@@ -461,6 +488,8 @@ type VirtualDisplayOutcome = Result<
 struct MediaGate {
     epoch: AtomicU64,
     cache: Mutex<OutboundShardRetransmitCache>,
+    /// Latest configuration generation announced or being configured for each session track.
+    profile_generations: Mutex<BTreeMap<u16, u64>>,
     terminal_tracks: Mutex<Vec<(u16, u32, String)>>,
     quarantined_tracks: Mutex<Vec<(u16, u32, String)>>,
 }
@@ -470,6 +499,7 @@ impl MediaGate {
         Self {
             epoch: AtomicU64::new(0),
             cache: Mutex::new(OutboundShardRetransmitCache::new(RETRANSMIT_CACHE_ENTRIES)),
+            profile_generations: Mutex::new(BTreeMap::new()),
             terminal_tracks: Mutex::new(Vec::new()),
             quarantined_tracks: Mutex::new(Vec::new()),
         }
@@ -506,6 +536,27 @@ impl MediaGate {
         std::mem::take(&mut *self.quarantined_tracks.lock())
     }
 
+    /// Starts one control-driven configuration attempt and returns its generation.
+    fn begin_track_profile(&self, track_id: u16) -> u64 {
+        let mut generations = self.profile_generations.lock();
+        let generation = generations
+            .get(&track_id)
+            .copied()
+            .unwrap_or(0)
+            .saturating_add(1);
+        generations.insert(track_id, generation);
+        generation
+    }
+
+    /// Marks a media-thread fallback announcement newer than any earlier configure reply.
+    fn advance_track_profile(&self, track_id: u16) -> u64 {
+        self.begin_track_profile(track_id)
+    }
+
+    fn track_profile_is_current(&self, track_id: u16, generation: u64) -> bool {
+        self.profile_generations.lock().get(&track_id).copied() == Some(generation)
+    }
+
     fn record(&self, epoch: u64, shards: &[EncodedVideoShard]) -> bool {
         // Check under the cache lock so late FEC cannot repopulate the replacement cache.
         let mut cache = self.cache.lock();
@@ -526,51 +577,139 @@ impl MediaGate {
     }
 }
 
-/// A request for the egress task to acknowledge once every control message queued before it
-/// has been sent.
+/// Minimal control sink abstraction keeps raw-channel test fixtures while production uses one
+/// ordered control/flush FIFO.
+trait ControlSend {
+    fn send(&self, message: ControlMessage) -> Result<(), ()>;
+}
+
+impl ControlSend for mpsc::UnboundedSender<ControlMessage> {
+    fn send(&self, message: ControlMessage) -> Result<(), ()> {
+        mpsc::UnboundedSender::send(self, message).map_err(|_| ())
+    }
+}
+
+#[derive(Clone)]
+struct EgressControlSender {
+    tx: mpsc::UnboundedSender<EgressControlItem>,
+}
+
+impl ControlSend for EgressControlSender {
+    fn send(&self, message: ControlMessage) -> Result<(), ()> {
+        self.tx
+            .send(EgressControlItem::Control(message))
+            .map_err(|_| ())
+    }
+}
+
+/// A flush cannot overtake a rejection because both arrive on this sole reliable-control FIFO.
+enum EgressControlItem {
+    Control(ControlMessage),
+    Flush(EgressFlushRequest),
+}
+
+#[derive(Debug)]
+struct EgressFlushOutcome {
+    acknowledged: bool,
+    pending_control: usize,
+    send_error: Option<String>,
+}
+
+/// A barrier completes after earlier reliable controls are acknowledged or its deadline expires.
 enum EgressFlushRequest {
-    /// Acknowledged through a `tokio` oneshot by the async control loop.
-    Async(oneshot::Sender<()>),
-    /// Acknowledged through a `std` channel by the blocking media thread.
-    Blocking(std_mpsc::Sender<()>),
+    Async(oneshot::Sender<EgressFlushOutcome>),
+    Blocking(std_mpsc::Sender<EgressFlushOutcome>),
 }
 
 impl EgressFlushRequest {
+    /// Test fixtures without a transport can acknowledge a successful barrier directly.
+    #[cfg(test)]
     fn ack(self) {
+        self.complete(EgressFlushOutcome {
+            acknowledged: true,
+            pending_control: 0,
+            send_error: None,
+        });
+    }
+
+    fn complete(self, outcome: EgressFlushOutcome) {
         match self {
             Self::Async(ack) => {
-                let _ = ack.send(());
+                let _ = ack.send(outcome);
             }
             Self::Blocking(ack) => {
-                let _ = ack.send(());
+                let _ = ack.send(outcome);
             }
         }
     }
+}
+
+/// Production uses Ordered; Direct retains lightweight blocking media-loop test fixtures.
+#[derive(Clone)]
+enum EgressFlushSink {
+    Ordered(mpsc::UnboundedSender<EgressControlItem>),
+    #[cfg(test)]
+    Direct(mpsc::UnboundedSender<EgressFlushRequest>),
 }
 
 /// Cloneable handle used to request an egress flush bounded by a timeout.
 #[derive(Clone)]
 struct EgressFlush {
-    tx: mpsc::UnboundedSender<EgressFlushRequest>,
+    tx: EgressFlushSink,
 }
 
 impl EgressFlush {
-    /// Requests a flush and waits up to `timeout` for the egress task to drain control.
-    async fn flush_async(&self, timeout: Duration) -> bool {
-        let (ack_tx, ack_rx) = oneshot::channel();
-        if self.tx.send(EgressFlushRequest::Async(ack_tx)).is_err() {
-            return false;
+    fn ordered(tx: mpsc::UnboundedSender<EgressControlItem>) -> Self {
+        Self {
+            tx: EgressFlushSink::Ordered(tx),
         }
-        matches!(tokio::time::timeout(timeout, ack_rx).await, Ok(Ok(())))
     }
 
-    /// Blocking flush request for the media thread; bounded by `timeout`.
-    fn flush_blocking(&self, timeout: Duration) -> bool {
-        let (ack_tx, ack_rx) = std_mpsc::channel();
-        if self.tx.send(EgressFlushRequest::Blocking(ack_tx)).is_err() {
-            return false;
+    #[cfg(test)]
+    fn direct(tx: mpsc::UnboundedSender<EgressFlushRequest>) -> Self {
+        Self {
+            tx: EgressFlushSink::Direct(tx),
         }
-        ack_rx.recv_timeout(timeout).is_ok()
+    }
+
+    fn request_async(&self) -> Option<oneshot::Receiver<EgressFlushOutcome>> {
+        let (ack_tx, ack_rx) = oneshot::channel();
+        let sent = match &self.tx {
+            EgressFlushSink::Ordered(tx) => tx
+                .send(EgressControlItem::Flush(EgressFlushRequest::Async(ack_tx)))
+                .map_err(|_| ()),
+            #[cfg(test)]
+            EgressFlushSink::Direct(tx) => {
+                tx.send(EgressFlushRequest::Async(ack_tx)).map_err(|_| ())
+            }
+        };
+        sent.is_ok().then_some(ack_rx)
+    }
+
+    #[cfg(test)]
+    async fn flush_async(&self, timeout: Duration) -> Option<EgressFlushOutcome> {
+        let ack_rx = self.request_async()?;
+        tokio::time::timeout(timeout, ack_rx).await.ok()?.ok()
+    }
+
+    /// Blocking flush request for the media thread; bounded by timeout.
+    fn flush_blocking(&self, timeout: Duration) -> Option<EgressFlushOutcome> {
+        let (ack_tx, ack_rx) = std_mpsc::channel();
+        let sent = match &self.tx {
+            EgressFlushSink::Ordered(tx) => tx
+                .send(EgressControlItem::Flush(EgressFlushRequest::Blocking(
+                    ack_tx,
+                )))
+                .map_err(|_| ()),
+            #[cfg(test)]
+            EgressFlushSink::Direct(tx) => tx
+                .send(EgressFlushRequest::Blocking(ack_tx))
+                .map_err(|_| ()),
+        };
+        if sent.is_err() {
+            return None;
+        }
+        ack_rx.recv_timeout(timeout).ok()
     }
 }
 
@@ -582,6 +721,7 @@ enum MediaCmd {
     /// Creates or reconfigures the encoder for `display_id` with the peer capabilities and
     /// requested quality / FPS / bitrate; replies with the negotiated [`TrackProfile`] or an error.
     Configure {
+        track_id: u16,
         display_id: u32,
         caps: ClientCaps,
         quality: EncodeQualityMode,
@@ -659,9 +799,19 @@ struct CtlState {
     mapped_display_ids: Option<Vec<u32>>,
     /// Latest decoder capabilities reported by the peer; starts at [`ClientCaps::default`].
     caps: ClientCaps,
+    /// Track creation and streaming stay gated until the first capability message or timeout.
+    capabilities_ready: bool,
+    /// Legacy caps have arrived, but this V2-advertising host still waits briefly for V2.
+    awaiting_v2: bool,
+    /// Current no-capability or legacy-to-V2 fallback deadline.
+    capability_negotiation_deadline: Option<Instant>,
     /// `track_id -> display_id`.
     tracks: BTreeMap<u16, u32>,
-    /// Displays whose encoder failed terminally; they are never reconfigured or rebuilt again.
+    /// Next session-unique track id. IDs are never derived from the remaining map and never reused.
+    next_track_id: u16,
+    /// Latest failure by display, retained only while that display remains in the wanted set.
+    track_failures: BTreeMap<u32, (u16, String)>,
+    /// Displays whose encoder failed terminally while remaining in the current selection.
     terminal_displays: BTreeSet<u32>,
     /// Whether authentication, ownership and the active path allow streaming. An application
     /// rejection suspends it independently until an explicit desktop switch.
@@ -687,7 +837,170 @@ enum Recv {
     Failed(NetError),
 }
 
-/// Runs one session to completion and reports the outcome through `params.events`.
+fn host_failure_reason(detail: &str) -> String {
+    if detail.starts_with("host capture/encode failed: ") {
+        detail.to_string()
+    } else {
+        format!("host capture/encode failed: {detail}")
+    }
+}
+
+/// Receives through the session's only inbound source, processing reliable ACKs in both routes.
+async fn recv_from_source(transport: &HybridSessionTransport, source: &mut DatagramSource) -> Recv {
+    match source {
+        DatagramSource::Socket => match transport.recv_event().await {
+            Ok(event) => Recv::Event(event),
+            Err(err) => Recv::Failed(err),
+        },
+        DatagramSource::Fed(rx) => {
+            use prismadesk_net::FedReceive;
+            match transport.recv_fed_event(rx).await {
+                Ok(FedReceive::Event(event)) => Recv::Event(event),
+                Ok(FedReceive::Idle) => Recv::Idle,
+                Ok(FedReceive::Closed) => Recv::Closed,
+                Err(err) => Recv::Failed(err),
+            }
+        }
+    }
+}
+
+/// Delivers a startup rejection before the egress task exists. Reliable retransmission and client
+/// ACK processing are driven directly through the same Socket/Fed receive source as the main loop.
+async fn deliver_initialization_failure(
+    transport: &HybridSessionTransport,
+    source: &mut DatagramSource,
+    detail: &str,
+) -> String {
+    let reason = host_failure_reason(detail);
+    let rejection = ControlMessage::AuthResult {
+        accepted: false,
+        reason: reason.clone(),
+        host_gpu_name: String::new(),
+        topology: None,
+    };
+    let initial_send = transport.send_control(&rejection).await;
+    if let Err(error) = &initial_send {
+        warn!(%error, "startup rejection initial send failed; reliable retransmission may remain queued");
+    }
+    if transport.pending_reliable_control_count() == 0 {
+        return reason;
+    }
+
+    let start = Instant::now();
+    let delivery_deadline = start + INIT_FAILURE_DELIVERY_TIMEOUT;
+    let path_wait_deadline = start + INIT_FAILURE_PATH_WAIT;
+    let mut retry_after_error = false;
+    let mut recv = Box::pin(recv_from_source(transport, source));
+    loop {
+        let pending = transport.pending_reliable_control_count();
+        if pending == 0 {
+            return reason;
+        }
+        let now = Instant::now();
+        if now >= delivery_deadline {
+            warn!(pending, "startup rejection acknowledgment deadline expired");
+            return reason;
+        }
+        if transport.active_path().is_none() && now >= path_wait_deadline {
+            warn!(pending, "startup rejection found no active transport path");
+            return reason;
+        }
+        if retry_after_error {
+            retry_after_error = false;
+            let remaining = delivery_deadline.saturating_duration_since(Instant::now());
+            if !remaining.is_zero() {
+                tokio::time::sleep(RELIABLE_DELIVERY_POLL_INTERVAL.min(remaining)).await;
+            }
+            continue;
+        }
+        let mut restart_recv = false;
+        tokio::select! {
+            _ = tokio::time::sleep(RELIABLE_DELIVERY_POLL_INTERVAL) => {}
+            event = recv.as_mut() => {
+                match event {
+                    Recv::Event(_) | Recv::Idle => {}
+                    Recv::Closed => return reason,
+                    Recv::Failed(error) => {
+                        debug!(%error, "receive error while delivering startup rejection");
+                        retry_after_error = true;
+                    }
+                }
+                restart_recv = true;
+            }
+        }
+        if restart_recv {
+            drop(recv);
+            recv = Box::pin(recv_from_source(transport, source));
+        }
+    }
+}
+
+/// Queues the final barrier on the reliable-control FIFO and keeps processing inbound ACKs until
+/// the egress outcome arrives or the bounded deadline expires.
+async fn flush_egress_pumping_inbound(
+    transport: &HybridSessionTransport,
+    source: &mut DatagramSource,
+    flush: &EgressFlush,
+    timeout: Duration,
+) -> Option<EgressFlushOutcome> {
+    let mut ack_rx = flush.request_async()?;
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut recv = Box::pin(recv_from_source(transport, source));
+    let mut backing_off = false;
+    loop {
+        tokio::select! {
+            biased;
+            outcome = &mut ack_rx => {
+                return outcome.ok();
+            }
+            _ = tokio::time::sleep_until(deadline) => {
+                return None;
+            }
+            event = recv.as_mut(), if !backing_off => {
+                match event {
+                    Recv::Event(_) | Recv::Idle => {
+                        drop(recv);
+                        recv = Box::pin(recv_from_source(transport, source));
+                    }
+                    Recv::Closed => return None,
+                    Recv::Failed(error) => {
+                        debug!(%error, "receive error while flushing reliable control");
+                        backing_off = true;
+                    }
+                }
+            }
+            _ = tokio::time::sleep(RELIABLE_DELIVERY_POLL_INTERVAL), if backing_off => {
+                backing_off = false;
+                drop(recv);
+                recv = Box::pin(recv_from_source(transport, source));
+            }
+        }
+    }
+}
+
+fn log_flush_outcome(outcome: &Option<EgressFlushOutcome>, context: &str) {
+    match outcome {
+        Some(outcome) => {
+            if let Some(error) = &outcome.send_error {
+                warn!(
+                    context,
+                    send_error = error,
+                    "reliable control send failed before flush"
+                );
+            }
+            if !outcome.acknowledged {
+                warn!(
+                    context,
+                    pending = outcome.pending_control,
+                    "flush ended with unacknowledged reliable control"
+                );
+            }
+        }
+        None => warn!(context, "flush did not complete before its deadline"),
+    }
+}
+
+/// Runs one session to completion and reports the outcome through params.events.
 ///
 /// Sends `HostEvent::SessionStarted` before entering `run_inner`, then
 /// `HostEvent::SessionEnded` with reason `"closed"` when the inner loop returns `Ok(())` or the
@@ -740,7 +1053,10 @@ async fn run_inner(
     let (media_tx, media_rx) = std_mpsc::channel::<MediaCmd>();
     // Control ordering and reliable events (including key releases) are never dropped. Video,
     // cursor and audio use separate loss-tolerant queues so a slow sender cannot grow memory.
-    let (ctl_tx, ctl_rx) = mpsc::unbounded_channel::<ControlMessage>();
+    let (control_tx, ctl_rx) = mpsc::unbounded_channel::<EgressControlItem>();
+    let ctl_tx = EgressControlSender {
+        tx: control_tx.clone(),
+    };
     let (retx_tx, retx_rx) = mpsc::channel::<(u64, EncodedVideoShard)>(RETRANSMIT_QUEUE_CAPACITY);
     let (shard_tx, shard_rx) = media_flow::async_video_queue(HOST_VIDEO_QUEUE_LIMITS);
     let (cursor_tx, cursor_rx) =
@@ -749,8 +1065,7 @@ async fn run_inner(
     let (init_tx, init_rx) = oneshot::channel::<Result<BackendInfo, String>>();
     let media = Arc::new(MediaGate::new());
     let backend_failed = Arc::new(AtomicBool::new(false));
-    let (flush_tx, flush_rx) = mpsc::unbounded_channel::<EgressFlushRequest>();
-    let egress_flush = EgressFlush { tx: flush_tx };
+    let egress_flush = EgressFlush::ordered(control_tx);
 
     let media_thread = {
         let factory = Arc::clone(&params.backend);
@@ -760,7 +1075,7 @@ async fn run_inner(
         let egress_flush = egress_flush.clone();
         let ctl_tx = ctl_tx.clone();
         let session_id = params.session_id;
-        std::thread::Builder::new()
+        match std::thread::Builder::new()
             .name(format!("prisma-media-{session_id}"))
             .spawn(move || {
                 media_loop(
@@ -777,14 +1092,43 @@ async fn run_inner(
                     egress_flush,
                     init_tx,
                 )
-            })
-            .map_err(|e| format!("spawn media thread: {e}"))?
+            }) {
+            Ok(thread) => thread,
+            Err(error) => {
+                let detail = format!("spawn media thread: {error}");
+                let reason = deliver_initialization_failure(transport, source, &detail).await;
+                return Err(reason);
+            }
+        }
     };
 
     // The backend must exist before the peer can authenticate: its topology goes into AuthResult.
-    let info = init_rx
-        .await
-        .map_err(|_| "media thread stopped during startup".to_string())??;
+    let info = match init_rx.await {
+        Ok(Ok(info)) => info,
+        Ok(Err(detail)) => {
+            let reason = deliver_initialization_failure(transport, source, &detail).await;
+            drop(media_tx);
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = media_thread.join();
+            })
+            .await;
+            return Err(reason);
+        }
+        Err(_) => {
+            let reason = deliver_initialization_failure(
+                transport,
+                source,
+                "media thread stopped during startup",
+            )
+            .await;
+            drop(media_tx);
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = media_thread.join();
+            })
+            .await;
+            return Err(reason);
+        }
+    };
     info!(session_id = params.session_id, backend = %info.name, displays = info.topology.displays.len(), "host backend ready");
 
     // Single sender: control, flush barriers, 0ms cursor fast-path, audio, and retransmits take
@@ -792,7 +1136,6 @@ async fn run_inner(
     let egress = tokio::spawn(run_egress_task(
         Arc::clone(transport),
         ctl_rx,
-        flush_rx,
         cursor_rx,
         audio_rx,
         retx_rx,
@@ -813,7 +1156,12 @@ async fn run_inner(
         privacy_updates: None,
         mapped_display_ids: None,
         caps: ClientCaps::default(),
+        capabilities_ready: false,
+        awaiting_v2: false,
+        capability_negotiation_deadline: None,
         tracks: BTreeMap::new(),
+        next_track_id: 1,
+        track_failures: BTreeMap::new(),
         terminal_displays: BTreeSet::new(),
         streaming: false,
         media,
@@ -835,23 +1183,7 @@ async fn run_inner(
             ));
         }
         let silence_left = PEER_SILENCE_TIMEOUT.saturating_sub(last_inbound.elapsed());
-        let recv = async {
-            match source {
-                DatagramSource::Socket => match transport.recv_event().await {
-                    Ok(ev) => Recv::Event(ev),
-                    Err(err) => Recv::Failed(err),
-                },
-                DatagramSource::Fed(rx) => {
-                    use prismadesk_net::FedReceive;
-                    match transport.recv_fed_event(rx).await {
-                        Ok(FedReceive::Event(ev)) => Recv::Event(ev),
-                        Ok(FedReceive::Idle) => Recv::Idle,
-                        Ok(FedReceive::Closed) => Recv::Closed,
-                        Err(err) => Recv::Failed(err),
-                    }
-                }
-            }
-        };
+        let recv = recv_from_source(transport, source);
 
         tokio::select! {
             _ = check.tick() => {
@@ -868,10 +1200,22 @@ async fn run_inner(
                 }
                 state.absorb_terminal_track_failures(&ctl_tx);
                 state.forward_privacy_updates(&ctl_tx);
+                if let Err(failure) = sync_tracks_after_capability_timeout(
+                    &mut state,
+                    &settings,
+                    &media_tx,
+                    &ctl_tx,
+                    Instant::now(),
+                )
+                .await
+                {
+                    break Err(failure);
+                }
                 // When no authenticated session owns the displays yet (`0`), any authenticated
                 // session with an active path may stream; once an owner is set, only it may.
                 let is_owner = STREAM_OWNER.load(Ordering::Acquire) == params.session_id;
                 let want = state.authenticated
+                    && state.capabilities_ready
                     && transport.active_path().is_some()
                     && (is_owner || STREAM_OWNER.load(Ordering::Acquire) == 0);
                 if want != state.streaming {
@@ -931,69 +1275,103 @@ async fn run_inner(
 
     // Hide this session's banner as soon as the loop exits, before tearing down the media thread.
     drop(banner);
-    // A rejection queued by the control path must leave the control FIFO before the egress task
-    // is aborted. Media-thread rejections already waited for their own flush before setting
-    // `backend_failed`, so only `handle_event` failures need this barrier.
-    if let Err(failure) = &result {
-        if failure.rejection_queued {
-            let flushed = egress_flush.flush_async(EGRESS_FLUSH_TIMEOUT).await;
-            if !flushed {
-                warn!(
-                    reason = %failure.reason,
-                    "egress flush timed out before session teardown"
-                );
+    // Stop the producer first. While its thread finishes (possibly waiting for its own bounded
+    // rejection flush), this sole inbound receiver continues to process client ACKs.
+    let _ = media_tx.send(MediaCmd::Shutdown);
+    drop(media_tx);
+    let mut join = Box::pin(tokio::task::spawn_blocking(move || {
+        let _ = media_thread.join();
+    }));
+    let mut inbound_open = true;
+    let mut recv = Box::pin(recv_from_source(transport, source));
+    loop {
+        tokio::select! {
+            _ = &mut join => break,
+            event = recv.as_mut(), if inbound_open => {
+                match event {
+                    Recv::Event(_) | Recv::Idle => {
+                        drop(recv);
+                        recv = Box::pin(recv_from_source(transport, source));
+                    }
+                    Recv::Closed => inbound_open = false,
+                    Recv::Failed(_) => {
+                        drop(recv);
+                        recv = Box::pin(recv_from_source(transport, source));
+                    }
+                }
             }
         }
     }
-    let _ = media_tx.send(MediaCmd::Shutdown);
+    drop(recv);
+
+    // Every producer has stopped, so this is the final control/flush FIFO barrier. Only after its
+    // reliable ACK outcome (or bounded timeout) may the single egress task be aborted.
+    let should_flush = result
+        .as_ref()
+        .err()
+        .is_some_and(|failure| failure.rejection_queued)
+        || transport.pending_reliable_control_count() > 0;
+    if should_flush {
+        let outcome = flush_egress_pumping_inbound(
+            transport,
+            source,
+            &egress_flush,
+            EGRESS_FLUSH_TIMEOUT + EGRESS_FLUSH_GRACE,
+        )
+        .await;
+        log_flush_outcome(&outcome, "session teardown flush");
+    }
+    drop(ctl_tx);
     egress.abort();
-    let _ = tokio::task::spawn_blocking(move || {
-        let _ = media_thread.join();
-    })
-    .await;
     drop(session_guard);
     result.map_err(|failure| failure.reason)
 }
 
-/// Serializes every outbound datagram onto the session transport.
-///
-/// Control, flush barriers, 0 ms cursor fast-path, audio, and retransmits are polled before bulk
-/// video shards. The biased select polls the control channel before the flush channel, so a
-/// flush request is acknowledged only after every control message queued before it has been
-/// sent; a rejection can therefore not be dropped by aborting the task after a flush ack.
+/// Serializes every outbound datagram onto the session transport. Control and flush barriers
+/// share one FIFO; cursor, audio, retransmits and bounded video bursts remain lower priority.
 #[allow(clippy::too_many_arguments)]
 async fn run_egress_task(
     transport: Arc<HybridSessionTransport>,
-    mut ctl_rx: mpsc::UnboundedReceiver<ControlMessage>,
-    mut flush_rx: mpsc::UnboundedReceiver<EgressFlushRequest>,
+    mut ctl_rx: mpsc::UnboundedReceiver<EgressControlItem>,
     mut cursor_rx: mpsc::Receiver<(u64, prismadesk_proto::CursorFastUpdate)>,
     mut audio_rx: mpsc::Receiver<(u64, AudioPacket)>,
     mut retx_rx: mpsc::Receiver<(u64, EncodedVideoShard)>,
     shard_rx: media_flow::AsyncVideoReceiver<(u64, Vec<EncodedVideoShard>)>,
     media: Arc<MediaGate>,
 ) {
-    let (mut ctl_open, mut flush_open, mut cur_open, mut aud_open, mut retx_open, mut shard_open) =
-        (true, true, true, true, true, true);
+    let (mut ctl_open, mut cur_open, mut aud_open, mut retx_open, mut shard_open) =
+        (true, true, true, true, true);
     let mut pending_shards: Option<(u64, Vec<EncodedVideoShard>, usize)> = None;
+    let mut last_control_send_error: Option<String> = None;
     loop {
         let mut priority_handled = false;
         tokio::select! { biased;
-            msg = ctl_rx.recv(), if ctl_open => {
+            item = ctl_rx.recv(), if ctl_open => {
                 priority_handled = true;
-                match msg {
-                    Some(msg) => {
-                        if let Err(err) = transport.send_control(&msg).await {
-                            warn!("control send failed: {err}");
+                match item {
+                    Some(EgressControlItem::Control(message)) => {
+                        if let Err(error) = transport.send_control(&message).await {
+                            warn!(%error, "reliable control send failed");
+                            last_control_send_error = Some(error.to_string());
+                        }
+                    }
+                    Some(EgressControlItem::Flush(request)) => {
+                        let deadline = Instant::now() + EGRESS_FLUSH_TIMEOUT;
+                        loop {
+                            let pending_control = transport.pending_reliable_control_count();
+                            if pending_control == 0 || Instant::now() >= deadline {
+                                request.complete(EgressFlushOutcome {
+                                    acknowledged: pending_control == 0,
+                                    pending_control,
+                                    send_error: last_control_send_error.take(),
+                                });
+                                break;
+                            }
+                            // The control task is still the sole inbound receiver and pumps ACKs.
+                            tokio::time::sleep(EGRESS_FLUSH_POLL_INTERVAL).await;
                         }
                     }
                     None => ctl_open = false,
-                }
-            },
-            flush = flush_rx.recv(), if flush_open => {
-                priority_handled = true;
-                match flush {
-                    Some(request) => request.ack(),
-                    None => flush_open = false,
                 }
             },
             cursor = cursor_rx.recv(), if cur_open => {
@@ -1027,9 +1405,7 @@ async fn run_egress_task(
                 Some((epoch, shards)) => pending_shards = Some((epoch, shards, 0)),
                 None => shard_open = false,
             },
-            // A pending video burst yields here after every small batch. The biased select
-            // then rechecks reliable control, flush barriers, cursor, audio and retransmits
-            // before video.
+            // Recheck reliable control and other priority queues after every small video burst.
             _ = tokio::task::yield_now(), if pending_shards.is_some() => {},
         }
         if !priority_handled {
@@ -1065,7 +1441,7 @@ async fn run_egress_task(
                 pending_shards = None;
             }
         }
-        if !ctl_open && !flush_open && !cur_open && !aud_open && !retx_open && !shard_open {
+        if !ctl_open && !cur_open && !aud_open && !retx_open && !shard_open {
             break;
         }
     }
@@ -1137,25 +1513,23 @@ impl SessionFailure {
 
 /// Queues a rejected `AuthResult` with a concrete reason and returns the matching failure so
 /// the session loop flushes the egress task before tearing it down.
-fn reject_with_reason(
-    ctl_tx: &mpsc::UnboundedSender<ControlMessage>,
-    reason: String,
-) -> SessionFailure {
+fn reject_with_reason<S: ControlSend>(ctl_tx: &S, reason: String) -> SessionFailure {
     // Clients distinguish host capture/encode faults from authentication rejections by this
     // prefix, so every host termination reason emitted here carries it exactly once.
-    let reason = if reason.starts_with("host capture/encode failed: ") {
-        reason
-    } else {
-        format!("host capture/encode failed: {reason}")
-    };
+    let reason = host_failure_reason(&reason);
     warn!("rejecting session: {reason}");
-    let _ = ctl_tx.send(ControlMessage::AuthResult {
-        accepted: false,
-        reason: reason.clone(),
-        host_gpu_name: String::new(),
-        topology: None,
-    });
-    SessionFailure::rejected(reason)
+    let queued = ctl_tx
+        .send(ControlMessage::AuthResult {
+            accepted: false,
+            reason: reason.clone(),
+            host_gpu_name: String::new(),
+            topology: None,
+        })
+        .is_ok();
+    SessionFailure {
+        reason,
+        rejection_queued: queued,
+    }
 }
 
 /// Handles one [`InboundMediaEvent`] from the transport and updates control state.
@@ -1175,14 +1549,14 @@ fn reject_with_reason(
 /// (the media thread is gone, or a track configuration command returns an error); a rejected
 /// `AuthResult` carrying the concrete reason is queued before returning.
 #[allow(clippy::too_many_arguments)]
-async fn handle_event(
+async fn handle_event<S: ControlSend + Sync>(
     params: &SessionParams,
     settings: &HostSettings,
     info: &BackendInfo,
     state: &mut CtlState,
     event: InboundMediaEvent,
     media_tx: &std_mpsc::Sender<MediaCmd>,
-    ctl_tx: &mpsc::UnboundedSender<ControlMessage>,
+    ctl_tx: &S,
     retx_tx: &mpsc::Sender<(u64, EncodedVideoShard)>,
     now: Instant,
 ) -> Result<(), SessionFailure> {
@@ -1270,6 +1644,11 @@ async fn handle_event(
                 // sessions so their DXGI Desktop Duplication objects are released immediately.
                 claim_display_ownership(params.session_id);
                 state.view_mode = requested_mode;
+                state.capabilities_ready = false;
+                state.awaiting_v2 = false;
+                state.capability_negotiation_deadline = Some(now + CAPABILITY_NEGOTIATION_TIMEOUT);
+                state.streaming = false;
+                state.update_streaming(media_tx, settings.target_fps);
                 let _ = params.events.send(HostEvent::SessionAuthenticated {
                     session_id: params.session_id,
                     peer_device_id: device_id.clone(),
@@ -1326,11 +1705,7 @@ async fn handle_event(
             let _ = ctl_tx.send(ControlMessage::AuthResult {
                 accepted,
                 reason: reason.clone(),
-                host_gpu_name: if info.supports_display_reconciliation {
-                    prismadesk_proto::with_display_reconcile_capability(&info.name)
-                } else {
-                    info.name.clone()
-                },
+                host_gpu_name: advertised_host_gpu_name(info),
                 topology: accepted.then(|| state.topology.clone()),
             });
             if !accepted {
@@ -1342,7 +1717,7 @@ async fn handle_event(
                     "authentication rejected: {reason}"
                 )));
             }
-            sync_tracks(state, settings, media_tx, ctl_tx).await?;
+            sync_tracks_if_capabilities_ready(state, settings, media_tx, ctl_tx).await?;
         }
         ControlMessage::Ping { client_send_us } => {
             let _ = ctl_tx.send(ControlMessage::Pong {
@@ -1421,7 +1796,15 @@ async fn handle_event(
                     max_refresh_hz,
                     supports_420: None,
                 };
-                sync_tracks(state, settings, media_tx, ctl_tx).await?;
+                if state.capabilities_ready {
+                    // Once ready, later legacy feedback is an ordinary reconfiguration.
+                    sync_tracks(state, settings, media_tx, ctl_tx).await?;
+                } else {
+                    // This host advertised V2, so even legacy-first clients get a bounded chance
+                    // for their subsequent V2 message before any track or media is started.
+                    state.awaiting_v2 = true;
+                    state.capability_negotiation_deadline = Some(now + CAPABILITY_V2_GRACE);
+                }
             }
             VideoFeedback::ClientCodecCapabilitiesV2 {
                 supports_hevc_444_hw,
@@ -1439,6 +1822,9 @@ async fn handle_event(
                     max_refresh_hz,
                     supports_420: Some(supports_420),
                 };
+                state.capabilities_ready = true;
+                state.awaiting_v2 = false;
+                state.capability_negotiation_deadline = None;
                 sync_tracks(state, settings, media_tx, ctl_tx).await?;
             }
         },
@@ -1482,7 +1868,7 @@ async fn handle_event(
                     channels,
                 });
             }
-            sync_tracks(state, settings, media_tx, ctl_tx).await?;
+            sync_tracks_if_capabilities_ready(state, settings, media_tx, ctl_tx).await?;
         }
         ControlMessage::Power(cmd) => {
             let _ = media_tx.send(MediaCmd::Power(cmd));
@@ -1544,13 +1930,14 @@ async fn handle_event(
                     if let Some(status) = privacy_status {
                         let _ = ctl_tx.send(privacy_status_message(status));
                     }
-                    sync_tracks(state, settings, media_tx, ctl_tx).await?;
+                    sync_tracks_if_capabilities_ready(state, settings, media_tx, ctl_tx).await?;
                 }
                 Ok(Err(err)) => {
                     if let Some(report) = failure_report(&err) {
                         state.mapped_display_ids = Some(Vec::new());
                         let _ = ctl_tx.send(ControlMessage::DisplayMappingReport(report));
-                        sync_tracks(state, settings, media_tx, ctl_tx).await?;
+                        sync_tracks_if_capabilities_ready(state, settings, media_tx, ctl_tx)
+                            .await?;
                     }
                     warn!("virtual display command failed: {err}");
                 }
@@ -1597,7 +1984,7 @@ async fn handle_event(
 }
 
 impl CtlState {
-    fn forward_privacy_updates(&mut self, ctl_tx: &mpsc::UnboundedSender<ControlMessage>) {
+    fn forward_privacy_updates<S: ControlSend>(&mut self, ctl_tx: &S) {
         if self.authenticated
             && let Some(updates) = &self.privacy_updates
             && let Some((blank, status)) = updates.try_iter().last()
@@ -1616,7 +2003,7 @@ impl CtlState {
     /// and reconfiguring the failed display for the rest of the session, while budget-quarantined
     /// tracks are forgotten without marking the display permanently terminal so an explicit
     /// reconfiguration can retry it.
-    fn absorb_terminal_track_failures(&mut self, ctl_tx: &mpsc::UnboundedSender<ControlMessage>) {
+    fn absorb_terminal_track_failures<S: ControlSend>(&mut self, ctl_tx: &S) {
         for (track_id, display_id, error) in self.media.take_terminal_tracks() {
             self.absorb_track_failure(ctl_tx, track_id, display_id, error, true);
         }
@@ -1628,14 +2015,16 @@ impl CtlState {
     /// Removes the failed track (and any stale track for the same display) from the control
     /// map. The media thread already announced the failed track, so only stale track ids are
     /// sent to the peer as `RemoveVideoTrack`.
-    fn absorb_track_failure(
+    fn absorb_track_failure<S: ControlSend>(
         &mut self,
-        ctl_tx: &mpsc::UnboundedSender<ControlMessage>,
+        ctl_tx: &S,
         track_id: u16,
         display_id: u32,
         error: String,
         terminal: bool,
     ) {
+        self.track_failures
+            .insert(display_id, (track_id, error.clone()));
         if terminal {
             self.terminal_displays.insert(display_id);
         }
@@ -1669,7 +2058,7 @@ impl CtlState {
 
     fn update_streaming(&self, media_tx: &std_mpsc::Sender<MediaCmd>, fps: u16) {
         let _ = media_tx.send(MediaCmd::SetStreaming {
-            on: self.streaming && !self.application_capture_rejected,
+            on: self.streaming && !self.application_capture_rejected && !self.tracks.is_empty(),
             epoch: self.media.current(),
             tracks: self.tracks.iter().map(|(t, d)| (*t, *d)).collect(),
             fps,
@@ -1678,11 +2067,11 @@ impl CtlState {
 }
 
 /// Revoke in-flight work before announcing either a failed switch or a rejected Authenticate.
-async fn reject_application_capture(
+async fn reject_application_capture<S: ControlSend + Sync>(
     state: &mut CtlState,
     settings: &HostSettings,
     media_tx: &std_mpsc::Sender<MediaCmd>,
-    ctl_tx: &mpsc::UnboundedSender<ControlMessage>,
+    ctl_tx: &S,
 ) -> Result<(), SessionFailure> {
     state.media.invalidate();
     state.application_capture_rejected = true;
@@ -1692,15 +2081,12 @@ async fn reject_application_capture(
         sample_rate_hz: 48_000,
         channels: 2,
     });
-    sync_tracks(state, settings, media_tx, ctl_tx).await
+    sync_tracks_preserving_epoch(state, settings, media_tx, ctl_tx).await
 }
 
 /// Announces `RemoveVideoTrack` for every tracked display and clears the track map when the
 /// media thread is no longer available to close encoders.
-fn remove_all_tracks_without_backend(
-    state: &mut CtlState,
-    ctl_tx: &mpsc::UnboundedSender<ControlMessage>,
-) {
+fn remove_all_tracks_without_backend<S: ControlSend>(state: &mut CtlState, ctl_tx: &S) {
     for track_id in state.tracks.keys().copied().collect::<Vec<_>>() {
         let _ = ctl_tx.send(ControlMessage::RemoveVideoTrack { track_id });
     }
@@ -1759,24 +2145,64 @@ fn is_terminal_track_config_error(message: &str) -> bool {
     message.starts_with(TERMINAL_VIDEO_ENCODE_PREFIX)
 }
 
-/// Brings the track set in line with the view mode and (re)configures every encoder, announcing
-/// each track to the peer. Called again whenever the peer's decoder capabilities or topology change.
-///
-/// Displays outside the wanted set (also filtered by `mapped_display_ids` when a reconciliation
-/// report exists) lose their track via `RemoveVideoTrack`; new displays get the next track id
-/// (`1`, or the highest current id plus one). Each wanted display is configured on the media
-/// thread and announced with `ConfigureVideoTrack` using the negotiated profile. If streaming is
-/// already on, `SetStreaming` is sent again so every track restarts on a keyframe.
-///
-/// # Errors
-///
-/// Returns a [`SessionFailure`] after queueing a rejected `AuthResult` with the concrete
-/// reason when the media channel is closed or a track configuration fails.
-async fn sync_tracks(
+/// Authentication, view and topology changes wait for capability negotiation. V2, either timeout,
+/// and capability messages received after readiness call sync_tracks directly; legacy-first peers
+/// otherwise remain in their bounded V2 grace window.
+async fn sync_tracks_if_capabilities_ready<S: ControlSend + Sync>(
     state: &mut CtlState,
     settings: &HostSettings,
     media_tx: &std_mpsc::Sender<MediaCmd>,
-    ctl_tx: &mpsc::UnboundedSender<ControlMessage>,
+    ctl_tx: &S,
+) -> Result<(), SessionFailure> {
+    if state.capabilities_ready {
+        sync_tracks(state, settings, media_tx, ctl_tx).await?;
+    }
+    Ok(())
+}
+
+/// Driven by the existing housekeeping tick; injected timestamps make the two-second fallback
+/// deterministic in tests without sleeping.
+async fn sync_tracks_after_capability_timeout<S: ControlSend + Sync>(
+    state: &mut CtlState,
+    settings: &HostSettings,
+    media_tx: &std_mpsc::Sender<MediaCmd>,
+    ctl_tx: &S,
+    now: Instant,
+) -> Result<bool, SessionFailure> {
+    if !state.authenticated || state.capabilities_ready {
+        return Ok(false);
+    }
+    let Some(deadline) = state.capability_negotiation_deadline else {
+        return Ok(false);
+    };
+    if now < deadline {
+        return Ok(false);
+    }
+    state.capabilities_ready = true;
+    state.awaiting_v2 = false;
+    state.capability_negotiation_deadline = None;
+    sync_tracks(state, settings, media_tx, ctl_tx).await?;
+    Ok(true)
+}
+
+/// Revokes queued media and cached retransmissions before every ordinary track sync. The
+/// application-capture rejection path performs its own invalidation and calls the inner function.
+async fn sync_tracks<S: ControlSend + Sync>(
+    state: &mut CtlState,
+    settings: &HostSettings,
+    media_tx: &std_mpsc::Sender<MediaCmd>,
+    ctl_tx: &S,
+) -> Result<(), SessionFailure> {
+    state.media.invalidate();
+    sync_tracks_preserving_epoch(state, settings, media_tx, ctl_tx).await
+}
+
+/// Brings the track set in line with the current selection and reconfigures every encoder.
+async fn sync_tracks_preserving_epoch<S: ControlSend + Sync>(
+    state: &mut CtlState,
+    settings: &HostSettings,
+    media_tx: &std_mpsc::Sender<MediaCmd>,
+    ctl_tx: &S,
 ) -> Result<(), SessionFailure> {
     state.absorb_terminal_track_failures(ctl_tx);
     let view_wanted = if state.application_capture_rejected {
@@ -1784,7 +2210,9 @@ async fn sync_tracks(
     } else {
         select_wanted_displays(&state.topology, &state.view_mode)
     };
-    let mut wanted: Vec<u32> = if let Some(allowed) = &state.mapped_display_ids {
+    // Keep the pre-terminal selection: an empty selection is intentional, while a non-empty
+    // selection with no surviving tracks is a host failure and must be rejected explicitly.
+    let selected: Vec<u32> = if let Some(allowed) = &state.mapped_display_ids {
         view_wanted
             .into_iter()
             .filter(|id| allowed.contains(id))
@@ -1792,39 +2220,59 @@ async fn sync_tracks(
     } else {
         view_wanted
     };
-    wanted.retain(|display_id| !state.terminal_displays.contains(display_id));
+    let wanted: Vec<u32> = selected
+        .iter()
+        .copied()
+        .filter(|display_id| !state.terminal_displays.contains(display_id))
+        .collect();
 
-    let stale: Vec<u16> = state
+    // Remove announcements for every track no longer eligible. Backend Close is issued separately
+    // exactly once for every display that leaves the selection, including failed tracks already
+    // absent from the active map.
+    let stale_tracks: Vec<(u16, u32)> = state
         .tracks
         .iter()
         .filter(|(_, display)| !wanted.contains(display))
-        .map(|(track, _)| *track)
+        .map(|(track, display)| (*track, *display))
         .collect();
-    for track_id in stale {
-        if let Some(display_id) = state.tracks.remove(&track_id) {
-            let _ = media_tx.send(MediaCmd::Close { display_id });
-            let _ = ctl_tx.send(ControlMessage::RemoveVideoTrack { track_id });
-        }
+    for (track_id, _) in &stale_tracks {
+        state.tracks.remove(track_id);
+        let _ = ctl_tx.send(ControlMessage::RemoveVideoTrack {
+            track_id: *track_id,
+        });
+    }
+    let mut known_displays = BTreeSet::new();
+    known_displays.extend(stale_tracks.iter().map(|(_, display)| *display));
+    known_displays.extend(state.track_failures.keys().copied());
+    known_displays.extend(state.terminal_displays.iter().copied());
+    known_displays.retain(|display_id| !selected.contains(display_id));
+    for display_id in known_displays {
+        let _ = media_tx.send(MediaCmd::Close { display_id });
+        state.track_failures.remove(&display_id);
+        state.terminal_displays.remove(&display_id);
     }
 
-    let mut next_track_id = state
-        .tracks
-        .keys()
-        .next_back()
-        .map_or(1, |max| max.saturating_add(1));
     for display_id in wanted {
         let track_id = match state.tracks.iter().find(|(_, d)| **d == display_id) {
             Some((track, _)) => *track,
             None => {
-                let track = next_track_id;
-                next_track_id = next_track_id.saturating_add(1);
+                let track = state.next_track_id;
+                let Some(next) = state.next_track_id.checked_add(1) else {
+                    return Err(reject_with_reason(
+                        ctl_tx,
+                        "session video track id space exhausted".to_string(),
+                    ));
+                };
+                state.next_track_id = next;
                 state.tracks.insert(track, display_id);
                 track
             }
         };
+        let profile_generation = state.media.begin_track_profile(track_id);
         let (reply_tx, reply_rx) = oneshot::channel();
         if media_tx
             .send(MediaCmd::Configure {
+                track_id,
                 display_id,
                 caps: state.caps,
                 quality: settings.quality,
@@ -1844,12 +2292,12 @@ async fn sync_tracks(
         let profile = match reply_rx.await {
             Ok(Ok(profile)) => profile,
             Ok(Err(err)) if is_terminal_track_config_error(&err) => {
-                // A terminal reconfigure failure stops only this track: record it for the control
-                // layer, drop it from the active set, close its encoder, and remove it at the peer
-                // without rejecting the session.
                 state
                     .media
                     .record_terminal_track(track_id, display_id, err.clone());
+                state
+                    .track_failures
+                    .insert(display_id, (track_id, err.clone()));
                 state.terminal_displays.insert(display_id);
                 state.tracks.remove(&track_id);
                 let _ = media_tx.send(MediaCmd::Close { display_id });
@@ -1878,6 +2326,7 @@ async fn sync_tracks(
                 ));
             }
         };
+        state.track_failures.remove(&display_id);
         info!(
             track_id,
             display_id,
@@ -1904,19 +2353,51 @@ async fn sync_tracks(
                 "video quality request degraded"
             );
         }
-        let _ = ctl_tx.send(ControlMessage::ConfigureVideoTrack(VideoTrackConfig {
-            track_id,
-            target_id: display_id as u64,
-            codec: profile.codec,
-            chroma: profile.chroma,
-            bit_depth: profile.bit_depth,
-            quality_mode: profile.quality_mode,
-            width: profile.width,
-            height: profile.height,
-            target_fps: profile.target_fps,
-            max_bitrate_kbps: profile.max_bitrate_kbps,
-            intra_refresh: profile.intra_refresh,
-        }));
+        // The media thread may have announced a fallback after releasing the configure reply.
+        // Never let this older profile overwrite that newer announcement at the client.
+        if state
+            .media
+            .track_profile_is_current(track_id, profile_generation)
+        {
+            let _ = ctl_tx.send(ControlMessage::ConfigureVideoTrack(VideoTrackConfig {
+                track_id,
+                target_id: display_id as u64,
+                codec: profile.codec,
+                chroma: profile.chroma,
+                bit_depth: profile.bit_depth,
+                quality_mode: profile.quality_mode,
+                width: profile.width,
+                height: profile.height,
+                target_fps: profile.target_fps,
+                max_bitrate_kbps: profile.max_bitrate_kbps,
+                intra_refresh: profile.intra_refresh,
+            }));
+        }
+    }
+
+    if state.tracks.is_empty() && !selected.is_empty() {
+        let mut failures: Vec<(u16, u32, String)> = selected
+            .iter()
+            .filter_map(|display_id| {
+                state
+                    .track_failures
+                    .get(display_id)
+                    .map(|(track_id, error)| (*track_id, *display_id, error.clone()))
+            })
+            .collect();
+        failures.sort_by_key(|(track_id, _, _)| *track_id);
+        let detail = if failures.is_empty() {
+            "selected displays have no active video track".to_string()
+        } else {
+            failures
+                .into_iter()
+                .map(|(track_id, display_id, error)| {
+                    format!("track {track_id} (display {display_id}): {error}")
+                })
+                .collect::<Vec<_>>()
+                .join("; ")
+        };
+        return Err(reject_with_reason(ctl_tx, detail));
     }
 
     if state.streaming {
@@ -1947,7 +2428,7 @@ mod poll_budget;
 /// before `backend_failed` lets the session loop abort the egress task.
 /// The loop exits on `Shutdown` or when the command channel disconnects.
 #[allow(clippy::too_many_arguments)]
-fn media_loop(
+fn media_loop<S: ControlSend + Send + 'static>(
     session_id: u64,
     factory: BackendFactory,
     settings: Arc<HostSettings>,
@@ -1955,7 +2436,7 @@ fn media_loop(
     shard_tx: media_flow::AsyncVideoSender<(u64, Vec<EncodedVideoShard>)>,
     cursor_tx: mpsc::Sender<(u64, prismadesk_proto::CursorFastUpdate)>,
     audio_tx: mpsc::Sender<(u64, AudioPacket)>,
-    ctl_tx: mpsc::UnboundedSender<ControlMessage>,
+    ctl_tx: S,
     media: Arc<MediaGate>,
     backend_failed: Arc<AtomicBool>,
     egress_flush: EgressFlush,
@@ -1984,7 +2465,6 @@ fn media_loop(
     let mut epoch = 0;
     let mut tracks: Vec<(u16, u32)> = Vec::new();
     let mut terminal_displays: BTreeSet<u32> = BTreeSet::new();
-    let mut last_profiles: BTreeMap<u32, TrackProfile> = BTreeMap::new();
     let mut period = Duration::from_micros(1_000_000 / 160);
     let mut next_tick = Instant::now();
     let mut track_health = media_flow::TrackHealthBook::new(MAX_MEDIA_FAILURES);
@@ -2000,6 +2480,7 @@ fn media_loop(
         };
         match rx.recv_timeout(wait) {
             Ok(MediaCmd::Configure {
+                track_id,
                 display_id,
                 caps,
                 quality,
@@ -2008,12 +2489,9 @@ fn media_loop(
                 reply,
             }) => {
                 let result = if terminal_displays.contains(&display_id) {
-                    match last_profiles.get(&display_id).copied() {
-                        Some(profile) => Ok(profile),
-                        None => Err(format!(
-                            "display {display_id} stopped after terminal video encode failure"
-                        )),
-                    }
+                    Err(format!(
+                        "{TERMINAL_VIDEO_ENCODE_PREFIX}: display {display_id} is not configurable"
+                    ))
                 } else {
                     let result = backend.configure_track(
                         display_id,
@@ -2025,11 +2503,11 @@ fn media_loop(
                     if result.is_ok() {
                         backend.force_keyframe(display_id);
                     }
-                    if let Ok(profile) = &result {
-                        last_profiles.insert(display_id, *profile);
-                    }
                     result
                 };
+                if let Err(error) = &result {
+                    debug!(track_id, display_id, %error, "video track configuration failed");
+                }
                 let _ = reply.send(result);
             }
             Ok(MediaCmd::Close { display_id }) => {
@@ -2037,6 +2515,7 @@ fn media_loop(
                 // The display is no longer active in this session: discard its old failure
                 // entries so an all-track rejection only lists currently tracked failures.
                 failed_tracks.retain(|_, (failed_display, _)| *failed_display != display_id);
+                terminal_displays.remove(&display_id);
             }
             Ok(MediaCmd::ForceKeyframe { display_id }) => backend.force_keyframe(display_id),
             Ok(MediaCmd::SetStreaming {
@@ -2051,8 +2530,8 @@ fn media_loop(
                     .into_iter()
                     .filter(|(_, display_id)| !terminal_displays.contains(display_id))
                     .collect();
-                // Explicit reconfiguration retries a display under a fresh track, so older failure
-                // details for displays that are active again are dropped from the summary.
+                // A successful retry supersedes this display's old failure. Failed displays that
+                // remain selected but inactive stay in the summary; Close handles deselection.
                 failed_tracks.retain(|_, (display_id, _)| {
                     !tracks
                         .iter()
@@ -2157,7 +2636,7 @@ fn media_loop(
                     Ok(frames) => {
                         track_health.record_success(track_id, capture_started.elapsed());
                         if let Some(profile) = backend.take_profile_update(display_id) {
-                            last_profiles.insert(display_id, profile);
+                            media.advance_track_profile(track_id);
                             info!(
                                 track_id,
                                 display_id,
@@ -2185,7 +2664,21 @@ fn media_loop(
                         if let Some(cursor) = backend.take_cursor(display_id) {
                             let _ = cursor_tx.try_send((epoch, cursor));
                         }
+                        // Packetize every substream first, then commit one complete logical
+                        // frame. Dual-NV12 therefore occupies one queue entry and cannot expire
+                        // or be displaced independently between its luma/chroma halves.
+                        let mut logical_frames: Vec<(u32, bool, bool, Vec<EncodedVideoShard>)> =
+                            Vec::new();
                         for frame in frames {
+                            let index = logical_frames
+                                .iter()
+                                .position(|(frame_id, _, _, _)| *frame_id == frame.frame_id)
+                                .unwrap_or_else(|| {
+                                    logical_frames.push((frame.frame_id, true, true, Vec::new()));
+                                    logical_frames.len() - 1
+                                });
+                            let logical = &mut logical_frames[index];
+                            logical.1 &= frame.is_keyframe;
                             match packetizer.packetize_frame_with_pts(
                                 track_id,
                                 frame.substream_id,
@@ -2197,33 +2690,38 @@ fn media_loop(
                                 capture_pts_us,
                                 &frame.bitstream,
                             ) {
-                                Ok(shards) => {
-                                    if media.record(epoch, &shards) {
-                                        let bytes =
-                                            shards.iter().map(|shard| shard.payload.len()).sum();
-                                        let is_keyframe = shards
-                                            .first()
-                                            .is_some_and(|shard| shard.header.is_keyframe());
-                                        if !shard_tx.push(
-                                            (epoch, shards),
-                                            bytes,
-                                            is_keyframe,
-                                            Instant::now(),
-                                        ) {
-                                            let stats = shard_tx.stats();
-                                            debug!(
-                                                track_id,
-                                                display_id,
-                                                queued_frames = stats.high_water_frames,
-                                                queued_bytes = stats.high_water_bytes,
-                                                dropped_frames = stats.dropped_frames,
-                                                "video queue rejected a frame; requesting keyframe"
-                                            );
-                                            backend.force_keyframe(display_id);
-                                        }
-                                    }
+                                Ok(shards) => logical.3.extend(shards),
+                                Err(err) => {
+                                    logical.2 = false;
+                                    warn!(track_id, "FEC packetization failed: {err}");
                                 }
-                                Err(err) => warn!(track_id, "FEC packetization failed: {err}"),
+                            }
+                        }
+                        for (_, is_keyframe, valid, shards) in logical_frames {
+                            if !valid || shards.is_empty() {
+                                backend.force_keyframe(display_id);
+                                continue;
+                            }
+                            if media.record(epoch, &shards) {
+                                let bytes = shards.iter().map(|shard| shard.payload.len()).sum();
+                                if !shard_tx.push(
+                                    track_id,
+                                    (epoch, shards),
+                                    bytes,
+                                    is_keyframe,
+                                    Instant::now(),
+                                ) {
+                                    let stats = shard_tx.stats();
+                                    debug!(
+                                        track_id,
+                                        display_id,
+                                        queued_frames = stats.high_water_frames,
+                                        queued_bytes = stats.high_water_bytes,
+                                        dropped_frames = stats.dropped_frames,
+                                        "video queue rejected a frame; requesting keyframe"
+                                    );
+                                    backend.force_keyframe(display_id);
+                                }
                             }
                         }
                     }
@@ -2261,6 +2759,7 @@ fn media_loop(
                     track_id,
                     display_id, "video track quarantined after independent failure budget"
                 );
+                backend.close_track(display_id);
                 media.record_quarantined_track(track_id, display_id, err.clone());
                 failed_tracks.insert(track_id, (display_id, err));
                 tracks.retain(|(candidate, _)| *candidate != track_id);
@@ -2292,9 +2791,22 @@ fn media_loop(
                         host_gpu_name: String::new(),
                         topology: None,
                     });
-                    // Keep the egress task alive until the rejection leaves the control queue;
-                    // the session loop reacts to `backend_failed` and then aborts it.
-                    egress_flush.flush_blocking(EGRESS_FLUSH_TIMEOUT);
+                    // The control task remains the sole inbound receiver and pumps ACKs while
+                    // this bounded reliable-control barrier completes.
+                    match egress_flush.flush_blocking(EGRESS_FLUSH_TIMEOUT + EGRESS_FLUSH_GRACE) {
+                        Some(outcome) => {
+                            if let Some(error) = outcome.send_error {
+                                warn!(send_error = error, "terminal rejection control send failed");
+                            }
+                            if !outcome.acknowledged {
+                                warn!(
+                                    pending = outcome.pending_control,
+                                    "terminal rejection flush timed out with pending reliable control"
+                                );
+                            }
+                        }
+                        None => warn!("terminal rejection flush did not return an outcome"),
+                    }
                     backend_failed.store(true, Ordering::Relaxed);
                 } else {
                     for track_id in failed_this_tick {
@@ -2386,8 +2898,8 @@ mod tests {
     use prismadesk_client_core::ClientSession;
     use prismadesk_net::{DeviceIdentity, SessionCipher};
     use prismadesk_proto::{
-        AudioCodec, ChromaFormat, ColorBitDepth, DisplayDescriptor, SeamlessWindowEvent,
-        TransportTier, VideoCodec,
+        AudioCodec, Chroma420Caps, ChromaFormat, ColorBitDepth, DisplayDescriptor,
+        SeamlessWindowEvent, TransportTier, VideoCodec,
     };
 
     fn direct_ip(last: u8) -> AuthPeerSource {
@@ -2672,7 +3184,12 @@ mod tests {
             privacy_updates: None,
             mapped_display_ids: None,
             caps: ClientCaps::default(),
+            capabilities_ready: false,
+            awaiting_v2: false,
+            capability_negotiation_deadline: None,
             tracks: BTreeMap::new(),
+            next_track_id: 1,
+            track_failures: BTreeMap::new(),
             terminal_displays: BTreeSet::new(),
             streaming: false,
             media: Arc::new(MediaGate::new()),
@@ -3085,6 +3602,17 @@ mod tests {
         }
     }
 
+    fn two_display_info() -> BackendInfo {
+        let mut info = f05_info();
+        let mut second = info.topology.displays[0].clone();
+        second.display_id = 1;
+        second.name = "DISPLAY1".into();
+        second.is_primary = false;
+        second.desktop_x = 1920;
+        info.topology.displays.push(second);
+        info
+    }
+
     fn f05_profile() -> TrackProfile {
         TrackProfile {
             codec: VideoCodec::H264,
@@ -3199,6 +3727,402 @@ mod tests {
             password_proof_sha256: direct_lan_psk("Secret99", session_id),
             requested_mode,
         })
+    }
+
+    fn f06_legacy_capabilities_event() -> InboundMediaEvent {
+        InboundMediaEvent::Control(ControlMessage::VideoFeedback(
+            VideoFeedback::ClientCodecCapabilities {
+                supports_hevc_444_hw: true,
+                supports_av1_444_hw: false,
+                supports_dual_nv12_shader: false,
+                supports_hdr10: false,
+                max_refresh_hz: 60,
+            },
+        ))
+    }
+
+    fn f06_v2_capabilities_event(supports_420: Chroma420Caps) -> InboundMediaEvent {
+        InboundMediaEvent::Control(ControlMessage::VideoFeedback(
+            VideoFeedback::ClientCodecCapabilitiesV2 {
+                supports_hevc_444_hw: false,
+                supports_av1_444_hw: false,
+                supports_dual_nv12_shader: false,
+                supports_hdr10: false,
+                max_refresh_hz: 60,
+                supports_420,
+            },
+        ))
+    }
+
+    #[tokio::test]
+    async fn f06_legacy_caps_wait_for_v2_grace_then_sync_and_advertise_420v2() {
+        let session_id = 0xF06A_0001;
+        let (params, _) = test_params(session_id, "Secret99");
+        let mut info = f05_info();
+        info.supports_display_reconciliation = true;
+        let mut state = test_state(
+            &info,
+            direct_ip(60),
+            Arc::new(Mutex::new(AuthThrottle::new())),
+        );
+        let (media_tx, media_log, media_thread) = spawn_fake_media_thread();
+        let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel();
+        let (retx_tx, _retx_rx) = mpsc::channel(RETRANSMIT_QUEUE_CAPACITY);
+        let now = Instant::now();
+        handle_event(
+            &params,
+            &params.settings,
+            &info,
+            &mut state,
+            f05_fixed_authenticate_event("caps-legacy", session_id, f05_desktop_mode()),
+            &media_tx,
+            &ctl_tx,
+            &retx_tx,
+            now,
+        )
+        .await
+        .expect("authentication accepted before capability negotiation");
+        assert!(!state.capabilities_ready);
+        assert!(!state.streaming);
+        assert!(state.tracks.is_empty());
+        match ctl_rx.try_recv().expect("accepted AuthResult") {
+            ControlMessage::AuthResult {
+                accepted,
+                host_gpu_name,
+                ..
+            } => {
+                assert!(accepted);
+                assert!(host_gpu_name.contains(CHROMA_420_V2_CAPABILITY));
+                assert!(
+                    host_gpu_name.ends_with(prismadesk_proto::DISPLAY_RECONCILE_CAPABILITY_SUFFIX),
+                    "reconciliation suffix must remain last: {host_gpu_name}"
+                );
+            }
+            other => panic!("expected accepted AuthResult, got {other:?}"),
+        }
+        assert!(ctl_rx.try_recv().is_err());
+        flush_fake_media(&media_tx).await;
+        assert!(
+            !media_log
+                .lock()
+                .iter()
+                .any(|cmd| matches!(cmd, RecordedMediaCmd::Configure(_)))
+        );
+
+        handle_event(
+            &params,
+            &params.settings,
+            &info,
+            &mut state,
+            f06_legacy_capabilities_event(),
+            &media_tx,
+            &ctl_tx,
+            &retx_tx,
+            now,
+        )
+        .await
+        .expect("legacy capabilities enter the V2 grace window");
+        assert!(!state.capabilities_ready);
+        assert!(state.awaiting_v2);
+        assert_eq!(
+            state.capability_negotiation_deadline,
+            Some(now + CAPABILITY_V2_GRACE)
+        );
+        assert_eq!(state.caps.supports_420, None);
+        assert!(state.tracks.is_empty());
+        assert!(!state.streaming);
+        assert!(ctl_rx.try_recv().is_err());
+        let early = sync_tracks_after_capability_timeout(
+            &mut state,
+            &params.settings,
+            &media_tx,
+            &ctl_tx,
+            now + CAPABILITY_V2_GRACE - Duration::from_millis(1),
+        )
+        .await
+        .expect("pre-grace deadline check");
+        assert!(!early);
+        assert!(state.tracks.is_empty());
+        let expired = sync_tracks_after_capability_timeout(
+            &mut state,
+            &params.settings,
+            &media_tx,
+            &ctl_tx,
+            now + CAPABILITY_V2_GRACE,
+        )
+        .await
+        .expect("legacy grace fallback");
+        assert!(expired);
+        assert!(state.capabilities_ready);
+        assert!(!state.awaiting_v2);
+        assert_eq!(state.tracks, BTreeMap::from([(1, 0)]));
+        assert!(matches!(
+            ctl_rx.try_recv(),
+            Ok(ControlMessage::ConfigureVideoTrack(cfg)) if cfg.track_id == 1
+        ));
+        drop(media_tx);
+        media_thread.join().expect("fake media thread");
+        unregister_session(session_id);
+    }
+
+    #[tokio::test]
+    async fn f06_legacy_then_v2_within_grace_reaches_backend_without_h264_420() {
+        let session_id = 0xF06A_0002;
+        let (params, _) = test_params(session_id, "Secret99");
+        let info = f05_info();
+        let backend_state = Arc::new(Mutex::new(FakeMediaBackendState::new(e10_profile(
+            VideoCodec::Hevc,
+            ChromaFormat::Yuv420,
+        ))));
+        let media = FakeMediaLoop::start(Arc::clone(&backend_state)).await;
+        let mut state = test_state(
+            &info,
+            direct_ip(61),
+            Arc::new(Mutex::new(AuthThrottle::new())),
+        );
+        let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel();
+        let (retx_tx, _retx_rx) = mpsc::channel(RETRANSMIT_QUEUE_CAPACITY);
+        let now = Instant::now();
+        handle_event(
+            &params,
+            &params.settings,
+            &info,
+            &mut state,
+            f05_fixed_authenticate_event("caps-v2-only", session_id, f05_desktop_mode()),
+            &media.media_tx,
+            &ctl_tx,
+            &retx_tx,
+            now,
+        )
+        .await
+        .expect("authentication accepted");
+        assert!(state.tracks.is_empty());
+        match ctl_rx.try_recv().expect("accepted AuthResult") {
+            ControlMessage::AuthResult { host_gpu_name, .. } => {
+                assert_eq!(host_gpu_name, "Test Backend;caps=420v2")
+            }
+            other => panic!("expected accepted AuthResult, got {other:?}"),
+        }
+        handle_event(
+            &params,
+            &params.settings,
+            &info,
+            &mut state,
+            f06_legacy_capabilities_event(),
+            &media.media_tx,
+            &ctl_tx,
+            &retx_tx,
+            now,
+        )
+        .await
+        .expect("legacy capabilities enter V2 grace");
+        assert!(state.awaiting_v2);
+        assert!(!state.capabilities_ready);
+        assert!(state.tracks.is_empty());
+        assert!(!state.streaming);
+        assert!(ctl_rx.try_recv().is_err());
+        handle_event(
+            &params,
+            &params.settings,
+            &info,
+            &mut state,
+            f06_v2_capabilities_event(Chroma420Caps {
+                h264: false,
+                hevc: true,
+                av1: false,
+            }),
+            &media.media_tx,
+            &ctl_tx,
+            &retx_tx,
+            now + Duration::from_millis(100),
+        )
+        .await
+        .expect("V2 capabilities complete negotiation within grace");
+        let caps = *backend_state
+            .lock()
+            .configure_caps
+            .last()
+            .expect("V2 configure reached backend");
+        assert_eq!(
+            caps.supports_420,
+            Some(Chroma420Caps {
+                h264: false,
+                hevc: true,
+                av1: false,
+            })
+        );
+        let messages: Vec<ControlMessage> = std::iter::from_fn(|| ctl_rx.try_recv().ok()).collect();
+        assert!(messages.iter().any(|message| matches!(
+            message,
+            ControlMessage::ConfigureVideoTrack(cfg)
+                if cfg.codec == VideoCodec::Hevc && cfg.chroma == ChromaFormat::Yuv420
+        )));
+        assert!(!messages.iter().any(|message| matches!(
+            message,
+            ControlMessage::ConfigureVideoTrack(cfg)
+                if cfg.codec == VideoCodec::H264 && cfg.chroma == ChromaFormat::Yuv420
+        )));
+        unregister_session(session_id);
+    }
+
+    #[tokio::test]
+    async fn f06_late_v2_and_legacy_reconfigure_after_grace() {
+        let session_id = 0xF06A_0004;
+        let (params, _) = test_params(session_id, "Secret99");
+        let info = f05_info();
+        let mut state = test_state(
+            &info,
+            direct_ip(63),
+            Arc::new(Mutex::new(AuthThrottle::new())),
+        );
+        let (media_tx, _media_log, media_thread) = spawn_fake_media_thread();
+        let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel();
+        let (retx_tx, _retx_rx) = mpsc::channel(RETRANSMIT_QUEUE_CAPACITY);
+        let t0 = Instant::now();
+        handle_event(
+            &params,
+            &params.settings,
+            &info,
+            &mut state,
+            f05_fixed_authenticate_event("caps-late-v2", session_id, f05_desktop_mode()),
+            &media_tx,
+            &ctl_tx,
+            &retx_tx,
+            t0,
+        )
+        .await
+        .expect("authentication accepted");
+        handle_event(
+            &params,
+            &params.settings,
+            &info,
+            &mut state,
+            f06_legacy_capabilities_event(),
+            &media_tx,
+            &ctl_tx,
+            &retx_tx,
+            t0,
+        )
+        .await
+        .expect("legacy capabilities enter grace");
+        sync_tracks_after_capability_timeout(
+            &mut state,
+            &params.settings,
+            &media_tx,
+            &ctl_tx,
+            t0 + CAPABILITY_V2_GRACE,
+        )
+        .await
+        .expect("legacy grace expires");
+        assert!(state.capabilities_ready);
+        let legacy_epoch = state.media.current();
+        let _: Vec<_> = std::iter::from_fn(|| ctl_rx.try_recv().ok()).collect();
+
+        handle_event(
+            &params,
+            &params.settings,
+            &info,
+            &mut state,
+            f06_v2_capabilities_event(Chroma420Caps {
+                h264: false,
+                hevc: true,
+                av1: false,
+            }),
+            &media_tx,
+            &ctl_tx,
+            &retx_tx,
+            t0 + CAPABILITY_V2_GRACE + Duration::from_millis(100),
+        )
+        .await
+        .expect("late V2 reconfigures immediately");
+        assert!(state.media.current() > legacy_epoch);
+        assert!(state.caps.supports_420.is_some_and(|caps| !caps.h264));
+        assert!(matches!(
+            ctl_rx.try_recv(),
+            Ok(ControlMessage::ConfigureVideoTrack(_))
+        ));
+        let v2_epoch = state.media.current();
+        handle_event(
+            &params,
+            &params.settings,
+            &info,
+            &mut state,
+            f06_legacy_capabilities_event(),
+            &media_tx,
+            &ctl_tx,
+            &retx_tx,
+            t0 + CAPABILITY_V2_GRACE + Duration::from_millis(200),
+        )
+        .await
+        .expect("later legacy feedback also reconfigures immediately");
+        assert!(state.media.current() > v2_epoch);
+        assert_eq!(state.caps.supports_420, None);
+        assert!(matches!(
+            ctl_rx.try_recv(),
+            Ok(ControlMessage::ConfigureVideoTrack(_))
+        ));
+        drop(media_tx);
+        media_thread.join().expect("fake media thread");
+        unregister_session(session_id);
+    }
+
+    #[tokio::test]
+    async fn f06_capability_timeout_syncs_default_caps_without_sleeping() {
+        let session_id = 0xF06A_0003;
+        let (params, _) = test_params(session_id, "Secret99");
+        let info = f05_info();
+        let mut state = test_state(
+            &info,
+            direct_ip(62),
+            Arc::new(Mutex::new(AuthThrottle::new())),
+        );
+        let (media_tx, media_log, media_thread) = spawn_fake_media_thread();
+        let (ctl_tx, _ctl_rx) = mpsc::unbounded_channel();
+        let (retx_tx, _retx_rx) = mpsc::channel(RETRANSMIT_QUEUE_CAPACITY);
+        let t0 = Instant::now();
+        handle_event(
+            &params,
+            &params.settings,
+            &info,
+            &mut state,
+            f05_fixed_authenticate_event("caps-timeout", session_id, f05_desktop_mode()),
+            &media_tx,
+            &ctl_tx,
+            &retx_tx,
+            t0,
+        )
+        .await
+        .expect("authentication accepted");
+        let early = sync_tracks_after_capability_timeout(
+            &mut state,
+            &params.settings,
+            &media_tx,
+            &ctl_tx,
+            t0 + CAPABILITY_NEGOTIATION_TIMEOUT - Duration::from_millis(1),
+        )
+        .await
+        .expect("pre-deadline check");
+        assert!(!early);
+        assert!(state.tracks.is_empty());
+        assert!(!state.streaming);
+        let expired = sync_tracks_after_capability_timeout(
+            &mut state,
+            &params.settings,
+            &media_tx,
+            &ctl_tx,
+            t0 + CAPABILITY_NEGOTIATION_TIMEOUT,
+        )
+        .await
+        .expect("deadline fallback");
+        assert!(expired);
+        assert!(state.capabilities_ready);
+        assert_eq!(state.caps, ClientCaps::default());
+        assert_eq!(state.tracks, BTreeMap::from([(1, 0)]));
+        flush_fake_media(&media_tx).await;
+        assert!(media_log.lock().contains(&RecordedMediaCmd::Configure(0)));
+        drop(media_tx);
+        media_thread.join().expect("fake media thread");
+        unregister_session(session_id);
     }
 
     #[tokio::test]
@@ -3360,6 +4284,23 @@ mod tests {
         )
         .await
         .expect("desktop auth accepted");
+        handle_event(
+            &params,
+            &params.settings,
+            &info,
+            &mut state,
+            f06_v2_capabilities_event(Chroma420Caps {
+                h264: true,
+                hevc: true,
+                av1: true,
+            }),
+            &media_tx,
+            &ctl_tx,
+            &retx_tx,
+            now,
+        )
+        .await
+        .expect("V2 negotiation establishes the initial track");
         assert!(state.authenticated);
         assert_eq!(state.tracks.values().copied().collect::<Vec<_>>(), vec![0]);
         state.streaming = true;
@@ -3679,6 +4620,7 @@ mod tests {
         profile: TrackProfile,
         topology: DisplayTopology,
         configure_calls: Vec<u32>,
+        configure_caps: Vec<ClientCaps>,
         configure_errors: BTreeMap<u32, String>,
         close_calls: Vec<u32>,
         capture_calls: Vec<u32>,
@@ -3687,6 +4629,7 @@ mod tests {
         fallback_display: Option<u32>,
         fallback_profile: Option<TrackProfile>,
         fallback_emitted: bool,
+        dual_nv12: bool,
         pending_profile_updates: BTreeMap<u32, TrackProfile>,
         next_frame_id: u32,
     }
@@ -3700,6 +4643,7 @@ mod tests {
                     privacy_blank_screen: false,
                 },
                 configure_calls: Vec::new(),
+                configure_caps: Vec::new(),
                 configure_errors: BTreeMap::new(),
                 close_calls: Vec::new(),
                 capture_calls: Vec::new(),
@@ -3708,6 +4652,7 @@ mod tests {
                 fallback_display: None,
                 fallback_profile: None,
                 fallback_emitted: false,
+                dual_nv12: false,
                 pending_profile_updates: BTreeMap::new(),
                 next_frame_id: 0,
             }
@@ -3737,6 +4682,7 @@ mod tests {
         ) -> Result<TrackProfile, String> {
             let mut state = self.state.lock();
             state.configure_calls.push(display_id);
+            state.configure_caps.push(_caps);
             if let Some(err) = state.configure_errors.get(&display_id) {
                 return Err(err.clone());
             }
@@ -3771,7 +4717,7 @@ mod tests {
             }
             state.next_frame_id = state.next_frame_id.saturating_add(1);
             let frame_id = state.next_frame_id;
-            Ok(vec![EncodedFrame {
+            let mut frames = vec![EncodedFrame {
                 substream_id: 0,
                 frame_id,
                 is_keyframe: true,
@@ -3779,7 +4725,13 @@ mod tests {
                 host_encode_us: 100,
                 format_tag: format_tag(VideoCodec::H264, ChromaFormat::Yuv420),
                 bitstream: Bytes::from_static(&[0, 0, 0, 1, 0x65, 0x88, 0x84, 0x00]),
-            }])
+            }];
+            if state.dual_nv12 {
+                let mut chroma = frames[0].clone();
+                chroma.substream_id = 1;
+                frames.push(chroma);
+            }
+            Ok(frames)
         }
 
         fn take_profile_update(&mut self, display_id: u32) -> Option<TrackProfile> {
@@ -3849,7 +4801,7 @@ mod tests {
             let thread = std::thread::spawn({
                 let media = Arc::clone(&media);
                 let backend_failed = Arc::clone(&backend_failed);
-                let egress_flush = EgressFlush { tx: flush_tx };
+                let egress_flush = EgressFlush::direct(flush_tx);
                 move || {
                     media_loop(
                         0xE10,
@@ -3882,10 +4834,11 @@ mod tests {
             }
         }
 
-        async fn configure(&self, display_id: u32) -> TrackProfile {
+        async fn configure_result(&self, display_id: u32) -> Result<TrackProfile, String> {
             let (reply, reply_rx) = oneshot::channel();
             self.media_tx
                 .send(MediaCmd::Configure {
+                    track_id: 1,
                     display_id,
                     caps: ClientCaps::default(),
                     quality: EncodeQualityMode::VisualLossless444,
@@ -3894,9 +4847,12 @@ mod tests {
                     reply,
                 })
                 .expect("media command channel open");
-            reply_rx
+            reply_rx.await.expect("configure reply")
+        }
+
+        async fn configure(&self, display_id: u32) -> TrackProfile {
+            self.configure_result(display_id)
                 .await
-                .expect("configure reply")
                 .expect("configure should succeed")
         }
 
@@ -4003,6 +4959,110 @@ mod tests {
         client_tx.set_direct_peer(host_addr, TransportTier::LanDirect);
         host_tx.set_direct_peer(client_addr, TransportTier::LanDirect);
         (client_tx, host_tx)
+    }
+
+    async fn assert_backend_init_failure_delivered(fed: bool, session_id: u64) {
+        let (client_tx, host_tx) = loopback_transports(session_id);
+        let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+        let (mut params, _) = test_params(session_id, "Secret99");
+        params.backend = Arc::new(|| Err("simulated backend factory failure".into()));
+        params.events = events_tx;
+        let (fed_tx, fed_rx) = mpsc::unbounded_channel();
+        let source = if fed {
+            DatagramSource::Fed(fed_rx)
+        } else {
+            DatagramSource::Socket
+        };
+        let router = fed.then(|| {
+            let socket = Arc::clone(host_tx.socket());
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 65_536];
+                loop {
+                    let Ok((len, src)) = socket.recv_from(&mut buf).await else {
+                        break;
+                    };
+                    if fed_tx
+                        .send((Bytes::copy_from_slice(&buf[..len]), src))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+        });
+        let running = run(params, Arc::clone(&host_tx), source);
+        let receiving = tokio::time::timeout(Duration::from_secs(3), client_tx.recv_event());
+        let ((), received) = tokio::join!(running, receiving);
+        if let Some(router) = router {
+            router.abort();
+        }
+        let event = received
+            .expect("initialization rejection within timeout")
+            .expect("client receives initialization rejection");
+        match event {
+            InboundMediaEvent::Control(ControlMessage::AuthResult {
+                accepted,
+                reason,
+                host_gpu_name,
+                topology,
+            }) => {
+                assert!(!accepted);
+                assert_eq!(
+                    reason,
+                    "host capture/encode failed: simulated backend factory failure"
+                );
+                assert!(host_gpu_name.is_empty());
+                assert!(topology.is_none());
+            }
+            other => panic!("expected initialization AuthResult, got {other:?}"),
+        }
+        let events: Vec<HostEvent> = std::iter::from_fn(|| events_rx.try_recv().ok()).collect();
+        assert!(events.iter().any(|event| matches!(
+            event,
+            HostEvent::SessionEnded { reason, .. }
+                if reason == "host capture/encode failed: simulated backend factory failure"
+        )));
+    }
+
+    #[tokio::test]
+    async fn f06_backend_init_failure_rejection_is_reliably_delivered_socket() {
+        assert_backend_init_failure_delivered(false, 0xF06B_0001).await;
+    }
+
+    #[tokio::test]
+    async fn f06_backend_init_failure_rejection_is_reliably_delivered_fed() {
+        assert_backend_init_failure_delivered(true, 0xF06B_0002).await;
+    }
+
+    #[tokio::test]
+    async fn e10_dual_nv12_substreams_share_one_production_queue_batch() {
+        let state = Arc::new(Mutex::new({
+            let mut state =
+                FakeMediaBackendState::new(e10_profile(VideoCodec::H264, ChromaFormat::Yuv420));
+            state.dual_nv12 = true;
+            state
+        }));
+        let media = FakeMediaLoop::start(Arc::clone(&state)).await;
+        media.configure(0).await;
+        media.set_streaming(vec![(7, 0)]);
+        let batch = tokio::time::timeout(Duration::from_secs(2), media.shard_rx.recv())
+            .await
+            .expect("Dual-NV12 batch within timeout")
+            .expect("video queue open");
+        let mut substreams: Vec<u8> = batch
+            .1
+            .iter()
+            .map(|shard| shard.header.substream_id)
+            .collect();
+        substreams.sort_unstable();
+        substreams.dedup();
+        assert_eq!(substreams, vec![0, 1]);
+        assert!(
+            batch
+                .1
+                .iter()
+                .all(|shard| shard.header.track_id == 7 && shard.header.frame_id == 1)
+        );
     }
 
     #[tokio::test]
@@ -4194,6 +5254,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn e10_terminal_display_configure_returns_error_without_profile_announcement() {
+        let state = Arc::new(Mutex::new({
+            let mut state =
+                FakeMediaBackendState::new(e10_profile(VideoCodec::H264, ChromaFormat::Yuv420));
+            state.terminal_displays.insert(0);
+            state
+        }));
+        let mut media = FakeMediaLoop::start(Arc::clone(&state)).await;
+        // Populate the old cached profile before capture marks the display terminal.
+        media.configure(0).await;
+        media.configure(1).await;
+        media.set_streaming(vec![(1, 0), (2, 1)]);
+        match next_control(&mut media).await {
+            ControlMessage::RemoveVideoTrack { track_id: 1 } => {}
+            other => panic!("expected terminal track removal, got {other:?}"),
+        }
+        let error = media
+            .configure_result(0)
+            .await
+            .expect_err("terminal display must not return its cached profile");
+        assert!(error.starts_with(TERMINAL_VIDEO_ENCODE_PREFIX));
+        let controls: Vec<ControlMessage> =
+            std::iter::from_fn(|| media.ctl_rx.try_recv().ok()).collect();
+        assert!(
+            !controls
+                .iter()
+                .any(|message| matches!(message, ControlMessage::ConfigureVideoTrack(_))),
+            "terminal Configure must not produce a new client announcement: {controls:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn s04_quarantined_track_is_removed_reported_and_retryable() {
         let state = Arc::new(Mutex::new({
             let mut state =
@@ -4271,6 +5363,10 @@ mod tests {
             2,
             "explicit reconfiguration must call configure_track again"
         );
+        assert!(
+            snapshot.close_calls.contains(&0),
+            "quarantine must close the isolated backend track"
+        );
         drop(snapshot);
         assert!(!media.backend_failed.load(Ordering::Relaxed));
     }
@@ -4338,6 +5434,143 @@ mod tests {
         assert!(state.terminal_displays.contains(&1));
         drop(media_tx);
         media_thread.join().expect("fake media thread");
+    }
+
+    #[tokio::test]
+    async fn s04_switch_to_only_terminal_display_rejects_instead_of_idling() {
+        let session_id = 0x5040_0001;
+        let (params, _) = test_params(session_id, "Secret99");
+        let info = two_display_info();
+        let terminal_error = format!("{E10_TERMINAL_PREFIX}: display 0 is terminal");
+        let backend_state = Arc::new(Mutex::new(FakeMediaBackendState::new(e10_profile(
+            VideoCodec::H264,
+            ChromaFormat::Yuv420,
+        ))));
+        backend_state
+            .lock()
+            .configure_errors
+            .insert(0, terminal_error.clone());
+        let media = FakeMediaLoop::start(Arc::clone(&backend_state)).await;
+        let mut state = test_state(
+            &info,
+            direct_ip(70),
+            Arc::new(Mutex::new(AuthThrottle::new())),
+        );
+        state.view_mode = SessionViewMode::FullDesktop {
+            active_display_ids: vec![0, 1],
+        };
+        let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel();
+        sync_tracks(&mut state, &params.settings, &media.media_tx, &ctl_tx)
+            .await
+            .expect("healthy display keeps the initial session alive");
+        assert_eq!(state.tracks, BTreeMap::from([(2, 1)]));
+        let _: Vec<_> = std::iter::from_fn(|| ctl_rx.try_recv().ok()).collect();
+
+        state.view_mode = SessionViewMode::FullDesktop {
+            active_display_ids: vec![0],
+        };
+        let failure = sync_tracks(&mut state, &params.settings, &media.media_tx, &ctl_tx)
+            .await
+            .expect_err("selecting only the terminal display must reject explicitly");
+        assert!(failure.rejection_queued);
+        assert!(failure.reason.contains("display 0"));
+        assert!(failure.reason.contains(&terminal_error));
+        assert!(!failure.reason.contains("display 1"));
+        assert!(state.tracks.is_empty());
+        let messages: Vec<ControlMessage> = std::iter::from_fn(|| ctl_rx.try_recv().ok()).collect();
+        assert!(messages.iter().any(|message| matches!(
+            message,
+            ControlMessage::AuthResult { accepted: false, reason, .. }
+                if reason == &failure.reason
+        )));
+        assert!(
+            backend_state.lock().close_calls.contains(&1),
+            "the healthy display leaving the new selection must be closed"
+        );
+    }
+
+    #[tokio::test]
+    async fn s04_track_ids_never_reused_across_view_switches() {
+        let session_id = 0x5040_0002;
+        let (params, _) = test_params(session_id, "Secret99");
+        let info = two_display_info();
+        let backend_state = Arc::new(Mutex::new(FakeMediaBackendState::new(e10_profile(
+            VideoCodec::H264,
+            ChromaFormat::Yuv420,
+        ))));
+        let media = FakeMediaLoop::start(Arc::clone(&backend_state)).await;
+        let mut state = test_state(
+            &info,
+            direct_ip(71),
+            Arc::new(Mutex::new(AuthThrottle::new())),
+        );
+        let (ctl_tx, _ctl_rx) = mpsc::unbounded_channel();
+        for (display, expected_track) in [(0, 1), (1, 2), (0, 3), (1, 4)] {
+            state.view_mode = SessionViewMode::FullDesktop {
+                active_display_ids: vec![display],
+            };
+            sync_tracks(&mut state, &params.settings, &media.media_tx, &ctl_tx)
+                .await
+                .expect("view switch configures a fresh track");
+            assert_eq!(state.tracks, BTreeMap::from([(expected_track, display)]));
+        }
+        assert_eq!(state.next_track_id, 5);
+    }
+
+    #[tokio::test]
+    async fn e10_terminal_display_reentering_selection_gets_fresh_track() {
+        let session_id = 0xE10C_7E14;
+        let (params, _) = test_params(session_id, "Secret99");
+        let info = two_display_info();
+        let terminal_error = format!("{E10_TERMINAL_PREFIX}: display 0 is terminal");
+        let backend_state = Arc::new(Mutex::new(FakeMediaBackendState::new(e10_profile(
+            VideoCodec::H264,
+            ChromaFormat::Yuv420,
+        ))));
+        backend_state
+            .lock()
+            .configure_errors
+            .insert(0, terminal_error);
+        let media = FakeMediaLoop::start(Arc::clone(&backend_state)).await;
+        let mut state = test_state(
+            &info,
+            direct_ip(75),
+            Arc::new(Mutex::new(AuthThrottle::new())),
+        );
+        let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel();
+        state.view_mode = SessionViewMode::FullDesktop {
+            active_display_ids: vec![0, 1],
+        };
+        sync_tracks(&mut state, &params.settings, &media.media_tx, &ctl_tx)
+            .await
+            .expect("healthy display survives the terminal peer display");
+        state.view_mode = SessionViewMode::FullDesktop {
+            active_display_ids: vec![1],
+        };
+        sync_tracks(&mut state, &params.settings, &media.media_tx, &ctl_tx)
+            .await
+            .expect("terminal display leaves the selection");
+        assert!(state.terminal_displays.is_empty());
+        assert!(state.track_failures.is_empty());
+        backend_state.lock().configure_errors.remove(&0);
+        let _: Vec<_> = std::iter::from_fn(|| ctl_rx.try_recv().ok()).collect();
+
+        state.view_mode = SessionViewMode::FullDesktop {
+            active_display_ids: vec![0],
+        };
+        sync_tracks(&mut state, &params.settings, &media.media_tx, &ctl_tx)
+            .await
+            .expect("re-entering display gets a fresh backend track");
+        assert_eq!(state.tracks, BTreeMap::from([(3, 0)]));
+        assert!(state.terminal_displays.is_empty());
+        assert!(state.track_failures.is_empty());
+        assert!(
+            std::iter::from_fn(|| ctl_rx.try_recv().ok()).any(|message| matches!(
+                message,
+                ControlMessage::ConfigureVideoTrack(config)
+                    if config.track_id == 3 && config.target_id == 0
+            ))
+        );
     }
 
     #[tokio::test]
@@ -4479,7 +5712,24 @@ mod tests {
             now,
         )
         .await
-        .expect("desktop authentication must configure the initial track");
+        .expect("desktop authentication accepted");
+        handle_event(
+            &params,
+            &params.settings,
+            &info,
+            &mut state,
+            f06_v2_capabilities_event(Chroma420Caps {
+                h264: true,
+                hevc: true,
+                av1: true,
+            }),
+            &media.media_tx,
+            &ctl_tx,
+            &retx_tx,
+            now,
+        )
+        .await
+        .expect("V2 negotiation configures the initial track");
         let initial: Vec<ControlMessage> = std::iter::from_fn(|| ctl_rx.try_recv().ok()).collect();
         assert!(
             initial
@@ -4639,43 +5889,47 @@ mod tests {
     async fn s04_egress_flush_drains_queued_rejection_before_abort() {
         let session_id = 0xE10F_1054;
         let (client_tx, host_tx) = loopback_transports(session_id);
-        let (ctl_tx, ctl_rx) = mpsc::unbounded_channel::<ControlMessage>();
-        let (flush_tx, flush_rx) = mpsc::unbounded_channel::<EgressFlushRequest>();
+        let (control_tx, ctl_rx) = mpsc::unbounded_channel::<EgressControlItem>();
+        let ctl_tx = EgressControlSender {
+            tx: control_tx.clone(),
+        };
+        let flush = EgressFlush::ordered(control_tx);
         let (_cursor_tx, cursor_rx) = mpsc::channel(CURSOR_QUEUE_CAPACITY);
         let (_audio_tx, audio_rx) = mpsc::channel(AUDIO_QUEUE_CAPACITY);
         let (_retx_tx, retx_rx) = mpsc::channel(RETRANSMIT_QUEUE_CAPACITY);
         let (_shard_tx, shard_rx) = media_flow::async_video_queue(HOST_VIDEO_QUEUE_LIMITS);
         let media = Arc::new(MediaGate::new());
-        let rejection = ControlMessage::AuthResult {
-            accepted: false,
-            reason: "delivered before teardown".into(),
-            host_gpu_name: String::new(),
-            topology: None,
-        };
         ctl_tx
-            .send(rejection)
+            .send(ControlMessage::AuthResult {
+                accepted: false,
+                reason: "delivered before teardown".into(),
+                host_gpu_name: String::new(),
+                topology: None,
+            })
             .expect("queue the rejection before the egress task polls");
-        let (ack_tx, ack_rx) = oneshot::channel();
-        flush_tx
-            .send(EgressFlushRequest::Async(ack_tx))
-            .expect("queue the flush barrier behind the rejection");
         let egress = tokio::spawn(run_egress_task(
             Arc::clone(&host_tx),
             ctl_rx,
-            flush_rx,
             cursor_rx,
             audio_rx,
             retx_rx,
             shard_rx,
             media,
         ));
-        tokio::time::timeout(Duration::from_secs(2), ack_rx)
-            .await
-            .expect("flush ack within timeout")
-            .expect("flush ack sender");
-        egress.abort();
-        let event = tokio::time::timeout(Duration::from_secs(2), client_tx.recv_event())
-            .await
+        let mut source = DatagramSource::Socket;
+        let flushing = flush_egress_pumping_inbound(
+            &host_tx,
+            &mut source,
+            &flush,
+            EGRESS_FLUSH_TIMEOUT + EGRESS_FLUSH_GRACE,
+        );
+        let receiving = tokio::time::timeout(Duration::from_secs(3), client_tx.recv_event());
+        let (outcome, received) = tokio::join!(flushing, receiving);
+        let outcome = outcome.expect("ordered flush outcome");
+        assert!(outcome.acknowledged);
+        assert_eq!(outcome.pending_control, 0);
+        assert!(outcome.send_error.is_none());
+        let event = received
             .expect("rejection must be delivered before the egress task is aborted")
             .expect("client recv_event");
         match event {
@@ -4686,6 +5940,7 @@ mod tests {
             }) => assert_eq!(reason, "delivered before teardown"),
             other => panic!("expected rejected AuthResult, got {other:?}"),
         }
+        egress.abort();
         let _ = egress.await;
     }
 
@@ -4693,15 +5948,200 @@ mod tests {
     async fn s04_egress_flush_is_bounded_when_egress_never_acknowledges() {
         assert!(EGRESS_FLUSH_TIMEOUT <= Duration::from_secs(2));
         let (flush_tx, _flush_rx) = mpsc::unbounded_channel::<EgressFlushRequest>();
-        let flush = EgressFlush { tx: flush_tx };
+        let flush = EgressFlush::direct(flush_tx);
         let started = Instant::now();
-        assert!(!flush.flush_blocking(Duration::from_millis(30)));
+        assert!(flush.flush_blocking(Duration::from_millis(30)).is_none());
         assert!(started.elapsed() >= Duration::from_millis(25));
         let (closed_tx, closed_rx) = mpsc::unbounded_channel::<EgressFlushRequest>();
         drop(closed_rx);
-        let closed = EgressFlush { tx: closed_tx };
-        assert!(!closed.flush_blocking(Duration::from_secs(2)));
-        assert!(!closed.flush_async(Duration::from_secs(2)).await);
+        let closed = EgressFlush::direct(closed_tx);
+        assert!(closed.flush_blocking(Duration::from_secs(2)).is_none());
+        assert!(closed.flush_async(Duration::from_secs(2)).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn s04_egress_flush_reports_pending_after_bounded_timeout() {
+        let session_id = 0xE10F_1055;
+        let (_client_tx, host_tx) = loopback_transports(session_id);
+        let (control_tx, ctl_rx) = mpsc::unbounded_channel::<EgressControlItem>();
+        control_tx
+            .send(EgressControlItem::Control(ControlMessage::AuthResult {
+                accepted: false,
+                reason: "never acknowledged".into(),
+                host_gpu_name: String::new(),
+                topology: None,
+            }))
+            .expect("queue reliable rejection");
+        let flush = EgressFlush::ordered(control_tx);
+        let (_cursor_tx, cursor_rx) = mpsc::channel(CURSOR_QUEUE_CAPACITY);
+        let (_audio_tx, audio_rx) = mpsc::channel(AUDIO_QUEUE_CAPACITY);
+        let (_retx_tx, retx_rx) = mpsc::channel(RETRANSMIT_QUEUE_CAPACITY);
+        let (_shard_tx, shard_rx) = media_flow::async_video_queue(HOST_VIDEO_QUEUE_LIMITS);
+        let egress = tokio::spawn(run_egress_task(
+            Arc::clone(&host_tx),
+            ctl_rx,
+            cursor_rx,
+            audio_rx,
+            retx_rx,
+            shard_rx,
+            Arc::new(MediaGate::new()),
+        ));
+        let mut source = DatagramSource::Socket;
+        let started = Instant::now();
+        let outcome = flush_egress_pumping_inbound(
+            &host_tx,
+            &mut source,
+            &flush,
+            EGRESS_FLUSH_TIMEOUT + EGRESS_FLUSH_GRACE,
+        )
+        .await
+        .expect("bounded flush must return its pending outcome");
+        assert!(!outcome.acknowledged);
+        assert!(outcome.pending_control > 0);
+        assert!(outcome.send_error.is_none());
+        assert!(started.elapsed() >= EGRESS_FLUSH_TIMEOUT - Duration::from_millis(100));
+        assert!(started.elapsed() < Duration::from_secs(3));
+        egress.abort();
+        let _ = egress.await;
+    }
+
+    #[tokio::test]
+    async fn s04_view_switch_and_codec_update_invalidate_media_and_retransmit_cache() {
+        let session_id = 0x5040_0003;
+        let (params, _) = test_params(session_id, "Secret99");
+        let info = two_display_info();
+        let backend_state = Arc::new(Mutex::new(FakeMediaBackendState::new(e10_profile(
+            VideoCodec::H264,
+            ChromaFormat::Yuv420,
+        ))));
+        let media = FakeMediaLoop::start(Arc::clone(&backend_state)).await;
+        let mut state = test_state(
+            &info,
+            direct_ip(72),
+            Arc::new(Mutex::new(AuthThrottle::new())),
+        );
+        state.view_mode = SessionViewMode::FullDesktop {
+            active_display_ids: vec![0],
+        };
+        let (ctl_tx, _ctl_rx) = mpsc::unbounded_channel();
+        let (retx_tx, _retx_rx) = mpsc::channel(RETRANSMIT_QUEUE_CAPACITY);
+        sync_tracks(&mut state, &params.settings, &media.media_tx, &ctl_tx)
+            .await
+            .expect("initial track");
+        state.authenticated = true;
+        state.capabilities_ready = true;
+        let first_epoch = state.media.current();
+        let first = FecVideoPacketizer::new(0)
+            .packetize_frame(1, 0, 42, true, false, 0, 0, &[7; 256])
+            .expect("first shards");
+        assert!(state.media.record(first_epoch, &first));
+        assert!(!state.media.cache.lock().lookup(1, 42, &[0]).is_empty());
+        handle_event(
+            &params,
+            &params.settings,
+            &info,
+            &mut state,
+            InboundMediaEvent::Control(ControlMessage::SwitchViewMode(
+                SessionViewMode::FullDesktop {
+                    active_display_ids: vec![1],
+                },
+            )),
+            &media.media_tx,
+            &ctl_tx,
+            &retx_tx,
+            Instant::now(),
+        )
+        .await
+        .expect("ordinary view switch");
+        assert!(state.media.current() > first_epoch);
+        assert!(state.media.cache.lock().lookup(1, 42, &[0]).is_empty());
+        assert_eq!(state.tracks, BTreeMap::from([(2, 1)]));
+        let second_epoch = state.media.current();
+        let second = FecVideoPacketizer::new(0)
+            .packetize_frame(2, 0, 43, true, false, 0, 0, &[8; 256])
+            .expect("second shards");
+        assert!(state.media.record(second_epoch, &second));
+        handle_event(
+            &params,
+            &params.settings,
+            &info,
+            &mut state,
+            f06_legacy_capabilities_event(),
+            &media.media_tx,
+            &ctl_tx,
+            &retx_tx,
+            Instant::now(),
+        )
+        .await
+        .expect("codec reconfiguration after negotiation");
+        assert!(state.media.current() > second_epoch);
+        assert!(state.media.cache.lock().lookup(2, 43, &[0]).is_empty());
+        assert!(
+            state
+                .media
+                .send_if_current(second_epoch, async { "stale" })
+                .await
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn e10_stale_configure_reply_does_not_overwrite_fallback_profile() {
+        let session_id = 0xE10C_7E13;
+        let (params, _) = test_params(session_id, "Secret99");
+        let info = f05_info();
+        let mut state = test_state(
+            &info,
+            direct_ip(73),
+            Arc::new(Mutex::new(AuthThrottle::new())),
+        );
+        let (media_tx, media_rx) = std_mpsc::channel::<MediaCmd>();
+        let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel::<ControlMessage>();
+        let media_gate = Arc::clone(&state.media);
+        let media_ctl = ctl_tx.clone();
+        let original = f05_profile();
+        let fallback = e10_profile(VideoCodec::Hevc, ChromaFormat::Yuv444Native);
+        let thread = std::thread::spawn(move || {
+            let Ok(MediaCmd::Configure {
+                track_id,
+                display_id,
+                reply,
+                ..
+            }) = media_rx.recv()
+            else {
+                panic!("expected Configure command");
+            };
+            media_gate.advance_track_profile(track_id);
+            media_ctl
+                .send(ControlMessage::ConfigureVideoTrack(VideoTrackConfig {
+                    track_id,
+                    target_id: u64::from(display_id),
+                    codec: fallback.codec,
+                    chroma: fallback.chroma,
+                    bit_depth: fallback.bit_depth,
+                    quality_mode: fallback.quality_mode,
+                    width: fallback.width,
+                    height: fallback.height,
+                    target_fps: fallback.target_fps,
+                    max_bitrate_kbps: fallback.max_bitrate_kbps,
+                    intra_refresh: fallback.intra_refresh,
+                }))
+                .expect("fallback announcement");
+            reply.send(Ok(original)).expect("stale configure reply");
+        });
+        sync_tracks(&mut state, &params.settings, &media_tx, &ctl_tx)
+            .await
+            .expect("stale original announcement is skipped, not a session failure");
+        thread.join().expect("fake configure thread");
+        let configs: Vec<VideoTrackConfig> = std::iter::from_fn(|| ctl_rx.try_recv().ok())
+            .filter_map(|message| match message {
+                ControlMessage::ConfigureVideoTrack(config) => Some(config),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(configs.len(), 1);
+        assert_eq!(configs[0].codec, fallback.codec);
+        assert_eq!(configs[0].chroma, fallback.chroma);
     }
 
     async fn assert_sync_tracks_rejection_prefixed(
@@ -4810,11 +6250,38 @@ mod tests {
             ControlMessage::RemoveVideoTrack { track_id } => assert_eq!(track_id, 2),
             other => panic!("expected RemoveVideoTrack for terminal track, got {other:?}"),
         }
-        // Closing a display discards its old failure entry before the last track fails.
-        media
-            .media_tx
-            .send(MediaCmd::Close { display_id: 1 })
-            .expect("media command channel open");
+        // Drive the production selection path rather than injecting a Close command manually.
+        // Leaving display 1 must close its already-failed backend track and discard its details.
+        let (params, _) = test_params(0x5040_0004, "Secret99");
+        let info = two_display_info();
+        let mut control = test_state(
+            &info,
+            direct_ip(74),
+            Arc::new(Mutex::new(AuthThrottle::new())),
+        );
+        control.view_mode = SessionViewMode::FullDesktop {
+            active_display_ids: vec![0],
+        };
+        control.tracks = BTreeMap::from([(1, 0), (2, 1)]);
+        control.next_track_id = 3;
+        control.streaming = true;
+        control.media = Arc::clone(&media.media);
+        let (ctl_tx, _ctl_rx) = mpsc::unbounded_channel();
+        sync_tracks(&mut control, &params.settings, &media.media_tx, &ctl_tx)
+            .await
+            .expect("remaining selected display keeps streaming");
+        assert!(!control.terminal_displays.contains(&1));
+        assert!(!control.track_failures.contains_key(&1));
+        assert!(
+            state
+                .lock()
+                .close_calls
+                .iter()
+                .filter(|display| **display == 1)
+                .count()
+                >= 2,
+            "terminal capture and selection cleanup must both close the backend track"
+        );
         let control = next_control(&mut media).await;
         match control {
             ControlMessage::AuthResult {
