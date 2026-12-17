@@ -460,50 +460,81 @@ impl VirtualDisplayController {
 
     /// Commits separate OS-observation and advertised generations without conflating their meaning.
     ///
+    /// Delegates to [`Self::commit_display_topology_with_observed_and_completeness`] with
+    /// `os_complete = true`, preserving the complete-snapshot semantics used by the desktop host.
+    pub fn commit_display_topology_with_observed(
+        &mut self,
+        observed: &DisplayTopology,
+        validated: DisplayTopology,
+    ) {
+        self.commit_display_topology_with_observed_and_completeness(observed, validated, true);
+    }
+
+    /// Commits separate OS-observation and advertised generations with explicit snapshot
+    /// completeness.
+    ///
     /// `observed` is the unfiltered OS snapshot and is the only source of disappearance evidence for
     /// `RemovalPending` ownership, pending-create cleanup and stale driver identities. `validated`
     /// is the capture-filtered view stored for input, client notifications and video tracks. Thus an
     /// output withheld from advertising remains present for lifecycle purposes until the OS really
     /// stops enumerating it.
-    pub fn commit_display_topology_with_observed(
+    ///
+    /// When `os_complete` is `false`, the enumeration skipped outputs whose identity could not be
+    /// resolved, so absence from `observed` is not disappearance evidence: `RemovalPending`
+    /// ownership, pending-create cleanup and driver identities are all left untouched. The
+    /// advertised validated view is still replaced, with pending-cleanup and removal-pending
+    /// virtual outputs withheld.
+    pub fn commit_display_topology_with_observed_and_completeness(
         &mut self,
         observed: &DisplayTopology,
         mut validated: DisplayTopology,
+        os_complete: bool,
     ) {
-        let present_virtual_ids: BTreeSet<u32> = observed
-            .displays
-            .iter()
-            .filter(|display| display.is_virtual_idd)
-            .map(|display| display.display_id)
-            .collect();
-        // Only the unfiltered OS generation can prove cleanup; the advertising filter cannot.
-        self.pending_idd_cleanup.retain(|display_id, cleanup| {
-            !cleanup.remove_attempted || present_virtual_ids.contains(display_id)
-        });
+        if os_complete {
+            let present_virtual_ids: BTreeSet<u32> = observed
+                .displays
+                .iter()
+                .filter(|display| display.is_virtual_idd)
+                .map(|display| display.display_id)
+                .collect();
+            // Only the unfiltered OS generation can prove cleanup; the advertising filter cannot.
+            self.pending_idd_cleanup.retain(|display_id, cleanup| {
+                !cleanup.remove_attempted || present_virtual_ids.contains(display_id)
+            });
+            self.idd_identities
+                .retain(|display_id, _| present_virtual_ids.contains(display_id));
+            self.idd_ownership.retain(|display_id, state| {
+                let present = present_virtual_ids.contains(display_id);
+                match *state {
+                    IddOwnershipState::Confirmed => {
+                        if present {
+                            *state = IddOwnershipState::Appeared;
+                        }
+                        true
+                    }
+                    IddOwnershipState::Appeared | IddOwnershipState::Capturable => {
+                        if !present {
+                            *state = IddOwnershipState::Confirmed;
+                        }
+                        true
+                    }
+                    IddOwnershipState::RemovalPending => present,
+                }
+            });
+        }
         // An unconfirmed create is never promoted into the committed topology, even if a delayed
         // OS arrival appears before its teardown remove completes.
         validated.displays.retain(|display| {
             !(display.is_virtual_idd && self.pending_idd_cleanup.contains_key(&display.display_id))
         });
-        self.idd_identities
-            .retain(|display_id, _| present_virtual_ids.contains(display_id));
-        self.idd_ownership.retain(|display_id, state| {
-            let present = present_virtual_ids.contains(display_id);
-            match *state {
-                IddOwnershipState::Confirmed => {
-                    if present {
-                        *state = IddOwnershipState::Appeared;
-                    }
-                    true
-                }
-                IddOwnershipState::Appeared | IddOwnershipState::Capturable => {
-                    if !present {
-                        *state = IddOwnershipState::Confirmed;
-                    }
-                    true
-                }
-                IddOwnershipState::RemovalPending => present,
-            }
+        // A display whose explicit removal has not been confirmed (or observed gone in a complete
+        // snapshot) stays owned as RemovalPending and must not reappear in the advertised view.
+        validated.displays.retain(|display| {
+            !(display.is_virtual_idd
+                && matches!(
+                    self.idd_ownership.get(&display.display_id),
+                    Some(IddOwnershipState::RemovalPending)
+                ))
         });
         self.topology = validated;
     }
@@ -750,13 +781,26 @@ impl VirtualDisplayController {
         let _ = self.try_revalidate_pending_display_mapping_with_capture(actual, ensure_capturable);
     }
 
+    /// Returns whether `display` is an owned virtual output whose removal was requested but not
+    /// yet confirmed by the driver or by the output disappearing from a complete OS snapshot.
+    ///
+    /// Such outputs stay in the controller's ownership bookkeeping for lifecycle purposes but are
+    /// never part of a revalidated advertised topology.
+    fn is_removal_pending_output(&self, display: &DisplayDescriptor) -> bool {
+        display.is_virtual_idd
+            && matches!(
+                self.idd_ownership.get(&display.display_id),
+                Some(IddOwnershipState::RemovalPending)
+            )
+    }
+
     /// Revalidates an IDD-changing command and returns only outputs which passed capture binding.
     ///
     /// The callback must acquire the same capture resource used by video tracks. For reconciliation,
     /// a failed bind fails only that report entry and clears its applied descriptor. Standalone
     /// create/resize commands fail on an absent or uncapturable target; legacy matching degrades
     /// individual outputs but fails when no non-sandbox output remains. In every case the returned
-    /// topology excludes failed, deliberately removed and pending-cleanup outputs.
+    /// topology excludes failed, deliberately removed, removal-pending and pending-cleanup outputs.
     pub fn try_revalidate_pending_display_mapping_with_capture<F>(
         &mut self,
         actual: &DisplayTopology,
@@ -847,6 +891,7 @@ impl VirtualDisplayController {
         validated.displays.retain(|display| {
             !failed_outputs.contains(&display.display_id)
                 && !self.pending_idd_cleanup.contains_key(&display.display_id)
+                && !self.is_removal_pending_output(display)
         });
         Ok(validated)
     }
@@ -863,9 +908,10 @@ impl VirtualDisplayController {
     {
         let Some(validation) = self.pending_capture_validation.take() else {
             let mut validated = actual.clone();
-            validated
-                .displays
-                .retain(|display| !self.pending_idd_cleanup.contains_key(&display.display_id));
+            validated.displays.retain(|display| {
+                !self.pending_idd_cleanup.contains_key(&display.display_id)
+                    && !self.is_removal_pending_output(display)
+            });
             return Ok(validated);
         };
         let provisionals: Vec<&DisplayDescriptor> = validation.expected.iter().collect();
@@ -924,6 +970,7 @@ impl VirtualDisplayController {
         validated.displays.retain(|display| {
             !failed_outputs.contains(&display.display_id)
                 && !self.pending_idd_cleanup.contains_key(&display.display_id)
+                && !self.is_removal_pending_output(display)
         });
         if let Some(detail) = first_error {
             return Err(VirtualDisplayError::DriverIo(detail));
@@ -1201,12 +1248,48 @@ impl VirtualDisplayController {
                 dpi_scale_percent,
             } => {
                 Self::validate_geometry(width, height, refresh_hz)?;
-                let idx = self
+                let Some(idx) = self
                     .topology
                     .displays
                     .iter()
                     .position(|d| d.display_id == display_id)
-                    .ok_or(VirtualDisplayError::DisplayNotFound(display_id))?;
+                else {
+                    // Session ownership is independent of the advertised validated topology: an
+                    // owned output withheld by a temporary capture-binding failure still resolves
+                    // through the owned lease path instead of failing as DisplayNotFound.
+                    if !self.owns_virtual_display(display_id) {
+                        return Err(VirtualDisplayError::DisplayNotFound(display_id));
+                    }
+                    let clamped_dpi = dpi_scale_percent.clamp(100, 400);
+                    let outcome = self.resize_owned_idd_display(
+                        display_id,
+                        width,
+                        height,
+                        refresh_hz,
+                        clamped_dpi,
+                    );
+                    let phase = IddCommandPhase::from_outcome(&outcome);
+                    if phase != IddCommandPhase::Confirmed {
+                        warn!(
+                            display_id,
+                            phase = ?phase,
+                            "IDD driver did not confirm resize of a session-owned display hidden from the advertised topology"
+                        );
+                    } else {
+                        info!(
+                            display_id,
+                            width, height, refresh_hz,
+                            "resized hidden session-owned IDD virtual display"
+                        );
+                    }
+                    // Keep the hidden output withheld from this command's validated snapshot;
+                    // `removed` filters advertising only and establishes no removal evidence.
+                    self.pending_capture_validation = Some(PendingCaptureValidation {
+                        removed: BTreeSet::from([display_id]),
+                        ..Default::default()
+                    });
+                    return Ok(self.topology.clone());
+                };
 
                 // Virtual outputs resize through the IDD control pipe; physical outputs
                 // negotiate a Win32 mode instead.
@@ -1271,19 +1354,25 @@ impl VirtualDisplayController {
                 self.pending_capture_validation = Some(capture_validation);
             }
             VirtualDisplayCommand::RemoveMonitor { display_id } => {
-                let idx = self
+                if let Some(idx) = self
                     .topology
                     .displays
                     .iter()
                     .position(|d| d.display_id == display_id)
-                    .ok_or(VirtualDisplayError::DisplayNotFound(display_id))?;
-                if !self.topology.displays[idx].is_virtual_idd {
-                    return Err(VirtualDisplayError::NotVirtualDisplay(display_id));
+                {
+                    if !self.topology.displays[idx].is_virtual_idd {
+                        return Err(VirtualDisplayError::NotVirtualDisplay(display_id));
+                    }
+                    if !self.owns_virtual_display(display_id) {
+                        return Err(VirtualDisplayError::NotOwnedVirtualDisplay(display_id));
+                    }
+                    self.topology.displays.remove(idx);
+                } else if !self.owns_virtual_display(display_id) {
+                    // Unknown, pre-existing virtual and physical IDs remain absent from the
+                    // advertised topology. Only an owned ID withheld by the validated view is
+                    // still resolved through the owned lease path.
+                    return Err(VirtualDisplayError::DisplayNotFound(display_id));
                 }
-                if !self.owns_virtual_display(display_id) {
-                    return Err(VirtualDisplayError::NotOwnedVirtualDisplay(display_id));
-                }
-                self.topology.displays.remove(idx);
 
                 let outcome = self.remove_owned_idd_display(display_id);
                 let phase = IddCommandPhase::from_outcome(&outcome);
@@ -1724,6 +1813,36 @@ impl VirtualDisplayController {
     /// Returns whether this controller confirmed the create of `display_id` and still owns it.
     fn owns_virtual_display(&self, display_id: u32) -> bool {
         self.idd_ownership.contains_key(&display_id)
+    }
+
+    /// Returns whether `display_id` is still session-owned, including displays whose removal is
+    /// tracked as `RemovalPending` awaiting driver confirmation or OS disappearance.
+    ///
+    /// This ownership knowledge is independent of the advertised validated topology, which may
+    /// temporarily withhold an owned output after a capture-binding failure.
+    pub fn owns_display(&self, display_id: u32) -> bool {
+        self.owns_virtual_display(display_id)
+    }
+
+    /// Returns all session-owned IDD display IDs, including outputs withheld from the advertised
+    /// topology and `RemovalPending` displays.
+    pub fn session_owned_display_ids(&self) -> BTreeSet<u32> {
+        self.idd_ownership.keys().copied().collect()
+    }
+
+    /// Test-only: records IDD control payloads for engine-level assertions.
+    #[cfg(test)]
+    pub(crate) fn install_command_log(
+        &mut self,
+        log: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+    ) {
+        self.command_log = Some(log);
+    }
+
+    /// Test-only: forces the next IDD command outcomes before the dry-run simulation.
+    #[cfg(test)]
+    pub(crate) fn push_forced_idd_outcome(&mut self, outcome: IddCommandOutcome) {
+        self.forced_idd_outcomes.push_back(outcome);
     }
 
     /// Marks an owned display as waiting for a confirmed removal or actual disappearance.
@@ -4108,6 +4227,378 @@ mod tests {
                 .as_ref()
                 .map(|display| display.display_id),
             Some(1)
+        );
+    }
+
+    /// Creates owned display 100 and commits an OS/validated pair that hides it, matching the
+    /// state produced when a refresh capture-binding failure withholds an owned output.
+    fn hide_owned_display_100(controller: &mut VirtualDisplayController) -> DisplayTopology {
+        controller.apply_command(create_command()).unwrap();
+        assert!(controller.owns_virtual_display(100));
+        let observed = controller.topology().clone();
+        assert!(observed.displays.iter().any(|d| d.display_id == 100));
+        let mut validated = observed.clone();
+        validated.displays.retain(|d| d.display_id != 100);
+        controller.commit_display_topology_with_observed(&observed, validated);
+        assert!(
+            controller.topology().displays.iter().all(|d| d.display_id != 100),
+            "owned output must be hidden from the advertised topology"
+        );
+        assert!(
+            controller.owns_virtual_display(100),
+            "hiding must not discard session ownership"
+        );
+        observed
+    }
+
+    #[test]
+    fn hidden_owned_display_resolves_resize_and_remove_through_owned_lease() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut controller =
+            VirtualDisplayController::new(topology(vec![physical_display(0)])).with_dry_run(true);
+        controller.command_log = Some(log.clone());
+        let _observed = hide_owned_display_100(&mut controller);
+        let log_before_resize = log.lock().expect("command log lock").len();
+
+        controller
+            .apply_command(VirtualDisplayCommand::ResizeMonitor {
+                display_id: 100,
+                width: 800,
+                height: 600,
+                refresh_hz: 60,
+                dpi_scale_percent: 100,
+            })
+            .expect("hidden owned resize must resolve through the owned lease");
+        let entries = log.lock().expect("command log lock").clone();
+        let resize_entry = entries
+            .iter()
+            .skip(log_before_resize)
+            .find(|entry| entry.get("op").and_then(Value::as_str) == Some("resize_owned"))
+            .expect("resize must use resize_owned");
+        assert_eq!(
+            resize_entry.get("display_id").and_then(Value::as_u64),
+            Some(100)
+        );
+        assert_eq!(resize_entry.get("width").and_then(Value::as_u64), Some(800));
+        assert_eq!(resize_entry.get("height").and_then(Value::as_u64), Some(600));
+        assert!(
+            command_ids(&log, "resize").is_empty(),
+            "hidden owned resize must not take the non-owned resize path"
+        );
+        assert!(controller
+            .topology()
+            .displays
+            .iter()
+            .all(|d| d.display_id != 100));
+        assert!(controller.owns_virtual_display(100));
+        assert!(controller
+            .pending_capture_validation
+            .as_ref()
+            .is_some_and(|validation| validation.removed.contains(&100)));
+
+        controller
+            .apply_command(VirtualDisplayCommand::RemoveMonitor { display_id: 100 })
+            .expect("hidden owned remove must resolve through the owned lease");
+        assert_eq!(command_ids(&log, "remove_owned"), vec![100]);
+        assert!(!controller.owns_virtual_display(100));
+        assert!(controller.session_owned_display_ids().is_empty());
+        assert!(controller
+            .topology()
+            .displays
+            .iter()
+            .all(|d| d.display_id != 100));
+    }
+
+    #[test]
+    fn hidden_owned_command_failures_and_benign_targets_are_classified() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let initial = topology(vec![
+            physical_display(0),
+            preexisting_virtual_display(5, false),
+        ]);
+        let mut controller = VirtualDisplayController::new(initial).with_dry_run(true);
+        controller.command_log = Some(log.clone());
+        let _observed = hide_owned_display_100(&mut controller);
+
+        for (display_id, expected) in [
+            (999_u32, "DisplayNotFound"),
+            (5_u32, "NotOwnedVirtualDisplay"),
+        ] {
+            let resize_err = controller
+                .apply_command(VirtualDisplayCommand::ResizeMonitor {
+                    display_id,
+                    width: 800,
+                    height: 600,
+                    refresh_hz: 60,
+                    dpi_scale_percent: 100,
+                })
+                .expect_err("unknown or unowned resize target must still fail");
+            assert!(
+                format!("{resize_err:?}").contains(expected),
+                "unexpected resize error for {display_id}: {resize_err:?}"
+            );
+            let remove_err = controller
+                .apply_command(VirtualDisplayCommand::RemoveMonitor { display_id })
+                .expect_err("unknown or non-owned remove target must still fail");
+            assert!(
+                format!("{remove_err:?}").contains(expected),
+                "unexpected remove error for {display_id}: {remove_err:?}"
+            );
+        }
+        let physical_remove = controller
+            .apply_command(VirtualDisplayCommand::RemoveMonitor { display_id: 0 })
+            .expect_err("physical monitor removal must stay rejected");
+        assert!(matches!(
+            physical_remove,
+            VirtualDisplayError::NotVirtualDisplay(0)
+        ));
+        // Physical resize keeps its existing non-owned behavior and never uses the owned lease.
+        controller
+            .apply_command(VirtualDisplayCommand::ResizeMonitor {
+                display_id: 0,
+                width: 1280,
+                height: 720,
+                refresh_hz: 60,
+                dpi_scale_percent: 100,
+            })
+            .expect("physical resize stays allowed");
+        assert!(command_ids(&log, "remove_owned").is_empty());
+        assert!(!command_ids(&log, "resize_owned").contains(&0));
+        assert!(controller.owns_virtual_display(100));
+        assert!(controller
+            .topology()
+            .displays
+            .iter()
+            .all(|d| d.display_id != 100));
+    }
+
+    #[test]
+    fn unconfirmed_hidden_owned_remove_stays_removal_pending_and_hidden() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut controller =
+            VirtualDisplayController::new(topology(vec![physical_display(0)])).with_dry_run(true);
+        controller.command_log = Some(log.clone());
+        let observed = hide_owned_display_100(&mut controller);
+        controller.push_forced_idd_outcome(IddCommandOutcome::WrittenUnverified(
+            "remove timeout".into(),
+        ));
+        controller
+            .apply_command(VirtualDisplayCommand::RemoveMonitor { display_id: 100 })
+            .expect("unconfirmed hidden owned remove still returns Ok");
+        assert_eq!(command_ids(&log, "remove_owned"), vec![100]);
+        assert!(controller.owns_virtual_display(100));
+        assert_eq!(
+            controller.idd_ownership.get(&100),
+            Some(&IddOwnershipState::RemovalPending)
+        );
+        assert!(controller
+            .topology()
+            .displays
+            .iter()
+            .all(|d| d.display_id != 100));
+
+        // The OS still enumerating 100 must neither release ownership nor re-advertise it.
+        controller.commit_display_topology_with_observed(&observed, observed.clone());
+        assert!(controller.owns_virtual_display(100));
+        assert!(
+            controller
+                .topology()
+                .displays
+                .iter()
+                .all(|d| d.display_id != 100),
+            "RemovalPending must stay hidden even when the OS still enumerates the output"
+        );
+
+        // A committed OS snapshot without 100 proves disappearance and releases ownership.
+        let absent = topology(vec![physical_display(0)]);
+        controller.commit_display_topology_with_observed(&absent, absent.clone());
+        assert!(!controller.owns_virtual_display(100));
+    }
+
+    #[test]
+    fn incomplete_commit_preserves_removal_pending_identity_and_pending_cleanup() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let initial = topology(vec![
+            physical_display(0),
+            preexisting_virtual_display(5, false),
+        ]);
+        let mut controller = VirtualDisplayController::new(initial).with_dry_run(true);
+        controller.command_log = Some(log.clone());
+        controller.idd_identities.insert(
+            5,
+            IddControlResponse {
+                display_id: 5,
+                has_os_identity: true,
+                ..Default::default()
+            },
+        );
+        controller.apply_command(create_command()).unwrap();
+        controller
+            .forced_idd_outcomes
+            .push_back(IddCommandOutcome::WrittenUnverified(
+                "remove timeout".into(),
+            ));
+        controller
+            .apply_command(VirtualDisplayCommand::RemoveMonitor { display_id: 100 })
+            .unwrap();
+        assert_eq!(
+            controller.idd_ownership.get(&100),
+            Some(&IddOwnershipState::RemovalPending)
+        );
+        // An unconfirmed create of the next output leaves a pending cleanup record.
+        controller
+            .forced_idd_outcomes
+            .push_back(IddCommandOutcome::WrittenUnverified(
+                "create timeout".into(),
+            ));
+        assert!(controller.apply_command(create_command()).is_err());
+        assert!(controller.pending_idd_cleanup.contains_key(&101));
+        // Model a teardown remove attempt whose outcome is still unconfirmed: from here on only a
+        // complete OS absence may release the pending cleanup record.
+        controller
+            .pending_idd_cleanup
+            .get_mut(&101)
+            .expect("pending cleanup record")
+            .remove_attempted = true;
+
+        // Two identical incomplete snapshots omit every virtual output. Absence in an incomplete
+        // enumeration is not disappearance evidence and must not release lifecycle state.
+        let incomplete_absent = topology(vec![physical_display(0)]);
+        for _ in 0..2 {
+            controller.commit_display_topology_with_observed_and_completeness(
+                &incomplete_absent,
+                incomplete_absent.clone(),
+                false,
+            );
+            assert_eq!(
+                controller.idd_ownership.get(&100),
+                Some(&IddOwnershipState::RemovalPending),
+                "incomplete absence must not release RemovalPending ownership"
+            );
+            assert!(controller.owns_virtual_display(100));
+            assert!(
+                controller.idd_identities.contains_key(&5),
+                "incomplete absence must not drop recorded driver identities"
+            );
+            assert!(
+                controller.pending_idd_cleanup.contains_key(&101),
+                "incomplete absence must not release pending-create cleanup"
+            );
+            assert_eq!(topology_display_ids(&controller), vec![0]);
+            assert!(controller.find_display(100).is_none());
+        }
+
+        // A complete snapshot that enumerates 100 again must keep it withheld while ownership is
+        // still RemovalPending, and release only cleanup proven gone by complete absence.
+        let observed_with_100 = topology(vec![
+            physical_display(0),
+            preexisting_virtual_display(5, false),
+            virtual_display_with_mode(100, 1280, 720, 60, 100),
+        ]);
+        controller.commit_display_topology_with_observed_and_completeness(
+            &observed_with_100,
+            observed_with_100.clone(),
+            true,
+        );
+        assert_eq!(
+            controller.idd_ownership.get(&100),
+            Some(&IddOwnershipState::RemovalPending)
+        );
+        assert_eq!(topology_display_ids(&controller), vec![0, 5]);
+        assert!(controller.find_display(100).is_none());
+        assert!(controller.idd_identities.contains_key(&5));
+        assert!(controller.pending_idd_cleanup.is_empty());
+
+        let complete_absent = topology(vec![physical_display(0)]);
+        controller.commit_display_topology_with_observed_and_completeness(
+            &complete_absent,
+            complete_absent.clone(),
+            true,
+        );
+        assert!(controller.idd_ownership.is_empty());
+        assert!(!controller.owns_virtual_display(100));
+        assert!(!controller.idd_identities.contains_key(&5));
+    }
+
+    #[test]
+    fn removal_pending_owned_output_is_excluded_from_revalidation() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut controller =
+            VirtualDisplayController::new(topology(vec![physical_display(0)])).with_dry_run(true);
+        controller.command_log = Some(log.clone());
+        let observed = hide_owned_display_100(&mut controller);
+        controller.push_forced_idd_outcome(IddCommandOutcome::WrittenUnverified(
+            "remove timeout".into(),
+        ));
+        controller
+            .apply_command(VirtualDisplayCommand::RemoveMonitor { display_id: 100 })
+            .expect("unconfirmed hidden owned remove still returns Ok");
+        assert_eq!(
+            controller.idd_ownership.get(&100),
+            Some(&IddOwnershipState::RemovalPending)
+        );
+
+        // A later command replaces pending capture validation while the OS still enumerates
+        // 100; revalidation must keep the removal-pending output out of its returned topology.
+        controller
+            .apply_command(VirtualDisplayCommand::ResizeMonitor {
+                display_id: 0,
+                width: 1280,
+                height: 720,
+                refresh_hz: 60,
+                dpi_scale_percent: 100,
+            })
+            .expect("physical resize stays allowed");
+        let validated = controller
+            .try_revalidate_pending_display_mapping_with_capture(&observed, |_| Ok(()))
+            .expect("revalidation succeeds for the physical output");
+        assert!(
+            validated
+                .displays
+                .iter()
+                .all(|display| display.display_id != 100),
+            "a RemovalPending output must stay hidden after a later unreported revalidation"
+        );
+        assert!(
+            validated
+                .displays
+                .iter()
+                .any(|display| display.display_id == 0)
+        );
+        assert!(controller.owns_virtual_display(100));
+
+        // Without pending capture validation the same removal-pending filter applies.
+        controller.pending_capture_validation = None;
+        let validated = controller
+            .try_revalidate_pending_display_mapping_with_capture(&observed, |_| Ok(()))
+            .expect("revalidation without pending validation succeeds");
+        assert!(
+            validated
+                .displays
+                .iter()
+                .all(|display| display.display_id != 100),
+            "a RemovalPending output must stay hidden without pending capture validation"
+        );
+
+        // A pending mapping report follows the same removal-pending filter.
+        controller.pending_display_mapping_report = Some(DisplayMappingReport {
+            request_id: 7,
+            entries: Vec::new(),
+        });
+        let validated = controller
+            .try_revalidate_pending_display_mapping_with_capture(&observed, |_| Ok(()))
+            .expect("mapping revalidation succeeds");
+        assert!(
+            validated
+                .displays
+                .iter()
+                .all(|display| display.display_id != 100),
+            "a RemovalPending output must stay hidden during mapping revalidation"
+        );
+        assert!(controller.owns_virtual_display(100));
+        assert_eq!(
+            controller.idd_ownership.get(&100),
+            Some(&IddOwnershipState::RemovalPending)
         );
     }
 }

@@ -113,6 +113,8 @@ pub trait AudioCaptureBackend: Send {
     /// On Windows a failed reinitialization does not fail the call: the requested scope is kept
     /// and the capturer falls back to `SystemGlobal` loopback or to silence.
     fn reconfigure_scope(&mut self, scope: AudioCaptureScope) -> Result<(), AudioError>;
+    /// Starts a fresh capture generation or stops capture and discards every buffered sample.
+    fn set_enabled(&mut self, enabled: bool) -> Result<(), AudioError>;
     /// Returns the configured capture scope.
     ///
     /// This reflects the last requested scope even if the OS stream could not be activated.
@@ -287,7 +289,8 @@ impl AudioResampler48kStereo {
     ) -> Self {
         let dst_rate_hz = DEFAULT_AUDIO_SAMPLE_RATE_HZ;
         let clamped_dur = frame_duration_us.clamp(2_500, 10_000);
-        let frames_per_packet = ((dst_rate_hz as u64 * clamped_dur as u64) / 1_000_000).max(1) as usize;
+        let frames_per_packet =
+            ((dst_rate_hz as u64 * clamped_dur as u64) / 1_000_000).max(1) as usize;
         Self {
             src_rate_hz: src_rate_hz.max(8_000),
             dst_rate_hz,
@@ -412,7 +415,10 @@ impl AudioResampler48kStereo {
                         let fc = sample_at(2) * std::f32::consts::FRAC_1_SQRT_2;
                         let bl = sample_at(4) * std::f32::consts::FRAC_1_SQRT_2;
                         let br = sample_at(5) * std::f32::consts::FRAC_1_SQRT_2;
-                        ((fl + fc + bl).clamp(-1.0, 1.0), (fr + fc + br).clamp(-1.0, 1.0))
+                        (
+                            (fl + fc + bl).clamp(-1.0, 1.0),
+                            (fr + fc + br).clamp(-1.0, 1.0),
+                        )
                     } else {
                         (sample_at(0), sample_at(1))
                     };
@@ -527,6 +533,11 @@ pub struct VirtualSilentAudioCapturer {
 }
 
 impl VirtualSilentAudioCapturer {
+    /// Clears pacing state so re-enabling never emits catch-up packets from an older generation.
+    fn reset_generation(&mut self) {
+        self.next_emit_at = None;
+    }
+
     /// Creates a silent capturer whose PTS origin is now.
     pub fn new(config: AudioCaptureConfig) -> Self {
         Self {
@@ -542,6 +553,12 @@ impl VirtualSilentAudioCapturer {
 impl AudioCaptureBackend for VirtualSilentAudioCapturer {
     fn reconfigure_scope(&mut self, scope: AudioCaptureScope) -> Result<(), AudioError> {
         self.config.scope = scope;
+        self.reset_generation();
+        Ok(())
+    }
+
+    fn set_enabled(&mut self, _enabled: bool) -> Result<(), AudioError> {
+        self.reset_generation();
         Ok(())
     }
 
@@ -658,6 +675,8 @@ pub mod windows_wasapi {
         endpoint_bytes_per_frame: usize,
         /// True when the active stream was opened through process-loopback activation.
         process_isolated_active: bool,
+        /// Whether capture is enabled; disabling drops clients and all buffered samples.
+        enabled: bool,
     }
 
     // SAFETY: The WASAPI COM interfaces are created after `CoInitializeEx(COINIT_MULTITHREADED)`
@@ -690,6 +709,7 @@ pub mod windows_wasapi {
                 last_pts_us: 0,
                 endpoint_bytes_per_frame: 8,
                 process_isolated_active: false,
+                enabled: true,
             };
             if let Err(err) = instance.try_init_wasapi(config.scope) {
                 warn!("WASAPI endpoint unavailable ({err}); using headless virtual audio fallback");
@@ -712,6 +732,19 @@ pub mod windows_wasapi {
             monotonic
         }
 
+        /// Stops the active WASAPI stream and drops every endpoint, resampler and fallback buffer.
+        fn stop_and_clear(&mut self) {
+            if let Some(audio_client) = self.audio_client.take() {
+                // SAFETY: this live client is owned by the capturer; stopping before release also
+                // discards endpoint packets that belong to the previous capture generation.
+                let _ = unsafe { audio_client.Stop() };
+            }
+            self.capture_client = None;
+            self.process_isolated_active = false;
+            self.resampler.reset();
+            self.fallback.reset_generation();
+        }
+
         /// Opens the WASAPI stream for `scope`, replacing any previous COM clients.
         ///
         /// Resets the resampler and clears the process-isolated flag first. For
@@ -720,10 +753,7 @@ pub mod windows_wasapi {
         /// enumeration, activation, format query, `Initialize`, `GetService` or `Start` step of
         /// the `SystemGlobal` path fails.
         fn try_init_wasapi(&mut self, scope: AudioCaptureScope) -> Result<(), AudioError> {
-            self.audio_client = None;
-            self.capture_client = None;
-            self.process_isolated_active = false;
-            self.resampler.reset();
+            self.stop_and_clear();
 
             // SAFETY: `CoInitializeEx(None, COINIT_MULTITHREADED)` has no pointer arguments. The
             // result is ignored because the calling thread may already use another apartment
@@ -797,8 +827,7 @@ pub mod windows_wasapi {
             let parsed_fmt = unsafe {
                 let wf = &*mix_format_ptr;
                 let total_len = 18usize + (wf.cbSize as usize);
-                let raw_slice =
-                    std::slice::from_raw_parts(mix_format_ptr as *const u8, total_len);
+                let raw_slice = std::slice::from_raw_parts(mix_format_ptr as *const u8, total_len);
                 parse_waveformat_bytes(raw_slice)
             };
 
@@ -825,14 +854,15 @@ pub mod windows_wasapi {
             };
             // SAFETY: Releases the `GetMixFormat` buffer exactly once after `Initialize` returned.
             unsafe { CoTaskMemFree(Some(mix_format_ptr as *const _)) };
-            init_res.map_err(|e| AudioError::InitFailed(format!("IAudioClient::Initialize: {e}")))?;
+            init_res
+                .map_err(|e| AudioError::InitFailed(format!("IAudioClient::Initialize: {e}")))?;
 
             // SAFETY: `audio_client` was initialized successfully; `GetService` returns a
             // reference-counted capture client.
             let capture_client: IAudioCaptureClient = unsafe {
-                audio_client
-                    .GetService()
-                    .map_err(|e| AudioError::InitFailed(format!("GetService IAudioCaptureClient: {e}")))?
+                audio_client.GetService().map_err(|e| {
+                    AudioError::InitFailed(format!("GetService IAudioCaptureClient: {e}"))
+                })?
             };
 
             // SAFETY: The stream is initialized and owned by `audio_client`; `Start` only moves it
@@ -928,10 +958,27 @@ pub mod windows_wasapi {
         fn reconfigure_scope(&mut self, scope: AudioCaptureScope) -> Result<(), AudioError> {
             self.config.scope = scope;
             self.fallback.reconfigure_scope(scope)?;
+            if !self.enabled {
+                self.stop_and_clear();
+                return Ok(());
+            }
             // Keep the requested scope even when activation fails; `read_next_packet` then serves
             // the silent fallback until a later reconfigure succeeds.
             if let Err(err) = self.try_init_wasapi(scope) {
                 warn!("WASAPI scope switch fell back to headless silent audio: {err}");
+            }
+            Ok(())
+        }
+
+        fn set_enabled(&mut self, enabled: bool) -> Result<(), AudioError> {
+            self.enabled = enabled;
+            self.stop_and_clear();
+            if enabled {
+                // Reopening starts a new capture generation. Initialization failures retain the
+                // existing silent-fallback behavior without reviving old buffered samples.
+                if let Err(err) = self.try_init_wasapi(self.config.scope) {
+                    warn!("WASAPI resume fell back to headless silent audio: {err}");
+                }
             }
             Ok(())
         }
@@ -946,6 +993,9 @@ pub mod windows_wasapi {
         }
 
         fn read_next_packet(&mut self) -> Result<Option<AudioPacket>, AudioError> {
+            if !self.enabled {
+                return Ok(None);
+            }
             // No active capture client: serve the paced silent fallback.
             if self.capture_client.is_none() {
                 return self.fallback.read_next_packet();
@@ -1288,9 +1338,8 @@ pub mod windows_wasapi {
             // ownership moves into the `IUnknown` wrapper.
             let unk: windows::core::IUnknown =
                 unsafe { windows::core::IUnknown::from_raw(raw_ptr as *mut c_void) };
-            let audio_client: IAudioClient = unk
-                .cast()
-                .map_err(|e| format!("cast IAudioClient: {e}"))?;
+            let audio_client: IAudioClient =
+                unk.cast().map_err(|e| format!("cast IAudioClient: {e}"))?;
 
             // Note: GetMixFormat returns E_NOTIMPL on Process_Loopback virtual devices; Windows 10/11
             // requires the caller to pass an explicit 48kHz stereo Float32 WAVEFORMATEX.

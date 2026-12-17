@@ -1343,13 +1343,16 @@ fn e10_legacy_adaptive_requires_confirmed_host_hevc_420_bit() {
 }
 
 #[test]
-fn e10_420_probe_requires_guid_nv12_and_initialization() {
+fn e10_420_probe_requires_guid_preset_input_formats_and_initialization() {
     let hevc_guid = NV_ENC_CODEC_HEVC_GUID;
     let hevc_main = NV_ENC_HEVC_PROFILE_MAIN_GUID;
     let nv12 = NvEncBufferFormat::Nv12 as u32;
+    let argb = NvEncBufferFormat::Argb as u32;
     let yuv444 = NvEncBufferFormat::Yuv444 as u32;
+    let p1 = vec![NV_ENC_PRESET_P1_GUID, NV_ENC_PRESET_P2_GUID];
 
-    // GUID missing: later probe steps must not run.
+    // Codec GUID missing: preset, input-format and initialization steps must not run.
+    let preset_called = std::cell::Cell::new(false);
     let input_called = std::cell::Cell::new(false);
     let init_called = std::cell::Cell::new(false);
     let missing_guid = confirm_420_codec_probe(
@@ -1357,8 +1360,12 @@ fn e10_420_probe_requires_guid_nv12_and_initialization() {
         hevc_main,
         || Ok(vec![NV_ENC_CODEC_AV1_GUID]),
         |_| {
+            preset_called.set(true);
+            Ok(p1.clone())
+        },
+        |_| {
             input_called.set(true);
-            Ok(vec![nv12])
+            Ok(vec![argb, nv12])
         },
         |_, _| {
             init_called.set(true);
@@ -1366,40 +1373,63 @@ fn e10_420_probe_requires_guid_nv12_and_initialization() {
         },
     );
     assert_eq!(missing_guid, Err(Nvenc420ProbeFailure::CodecGuidMissing));
+    assert!(!preset_called.get());
     assert!(!input_called.get());
     assert!(!init_called.get());
 
+    // Codec GUID enumeration failed: no later step runs.
     let guid_query_failed = confirm_420_codec_probe(
         hevc_guid,
         hevc_main,
         || Err(Nvenc420ProbeFailure::CodecGuidQueryFailed(8)),
-        |_| panic!("input formats must not be queried after a failed GUID query"),
-        |_, _| panic!("initialization must not run after a failed GUID query"),
+        |_| panic!("preset GUIDs must not be queried after a failed codec GUID query"),
+        |_| panic!("input formats must not be queried after a failed codec GUID query"),
+        |_, _| panic!("initialization must not run after a failed codec GUID query"),
     );
     assert_eq!(
         guid_query_failed,
         Err(Nvenc420ProbeFailure::CodecGuidQueryFailed(8))
     );
 
-    // NV12 not accepted: initialization must not run.
-    let init_called = std::cell::Cell::new(false);
-    let nv12_rejected = confirm_420_codec_probe(
+    // Preset enumeration failed: input formats and initialization must not run.
+    let preset_query_failed = confirm_420_codec_probe(
         hevc_guid,
         hevc_main,
         || Ok(vec![hevc_guid]),
-        |_| Ok(vec![yuv444]),
-        |_, _| {
-            init_called.set(true);
-            Ok(())
+        |guid| {
+            assert_eq!(guid, hevc_guid);
+            Err(Nvenc420ProbeFailure::PresetGuidQueryFailed(8))
         },
+        |_| panic!("input formats must not be queried after a failed preset GUID query"),
+        |_, _| panic!("initialization must not run after a failed preset GUID query"),
     );
-    assert_eq!(nv12_rejected, Err(Nvenc420ProbeFailure::Nv12Unsupported));
-    assert!(!init_called.get());
+    assert_eq!(
+        preset_query_failed,
+        Err(Nvenc420ProbeFailure::PresetGuidQueryFailed(8))
+    );
 
+    // The driver enumerates P2 but not the P1 preset the probe initializes with.
+    let p1_missing = confirm_420_codec_probe(
+        hevc_guid,
+        hevc_main,
+        || Ok(vec![hevc_guid]),
+        |_| Ok(vec![NV_ENC_PRESET_P2_GUID]),
+        |_| panic!("input formats must not be queried without a supported P1 preset"),
+        |_, _| panic!("initialization must not run without a supported P1 preset"),
+    );
+    assert_eq!(
+        p1_missing,
+        Err(Nvenc420ProbeFailure::PresetUnsupported(
+            NV_ENC_PRESET_P1_GUID
+        ))
+    );
+
+    // Input-format enumeration failed: initialization must not run.
     let format_query_failed = confirm_420_codec_probe(
         hevc_guid,
         hevc_main,
         || Ok(vec![hevc_guid]),
+        |_| Ok(p1.clone()),
         |_| Err(Nvenc420ProbeFailure::InputFormatQueryFailed(8)),
         |_, _| panic!("initialization must not run after a failed input-format query"),
     );
@@ -1408,13 +1438,56 @@ fn e10_420_probe_requires_guid_nv12_and_initialization() {
         Err(Nvenc420ProbeFailure::InputFormatQueryFailed(8))
     );
 
-    // Main-profile NV12 initialization failure.
+    // NV12 only: the production single-stream path registers its capture texture as Argb.
+    let init_called = std::cell::Cell::new(false);
+    let argb_missing = confirm_420_codec_probe(
+        hevc_guid,
+        hevc_main,
+        || Ok(vec![hevc_guid]),
+        |_| Ok(p1.clone()),
+        |_| Ok(vec![nv12, yuv444]),
+        |_, _| {
+            init_called.set(true);
+            Ok(())
+        },
+    );
+    assert_eq!(
+        argb_missing,
+        Err(Nvenc420ProbeFailure::InputFormatUnsupported(
+            NvEncBufferFormat::Argb
+        ))
+    );
+    assert!(!init_called.get());
+
+    // Argb only: Dual-NV12 substreams register NV12 textures.
+    let init_called = std::cell::Cell::new(false);
+    let nv12_missing = confirm_420_codec_probe(
+        hevc_guid,
+        hevc_main,
+        || Ok(vec![hevc_guid]),
+        |_| Ok(p1.clone()),
+        |_| Ok(vec![argb, yuv444]),
+        |_, _| {
+            init_called.set(true);
+            Ok(())
+        },
+    );
+    assert_eq!(
+        nv12_missing,
+        Err(Nvenc420ProbeFailure::InputFormatUnsupported(
+            NvEncBufferFormat::Nv12
+        ))
+    );
+    assert!(!init_called.get());
+
+    // Main-profile initialization failure.
     let mut initialized_with = None;
     let init_failed = confirm_420_codec_probe(
         hevc_guid,
         hevc_main,
         || Ok(vec![hevc_guid]),
-        |_| Ok(vec![nv12]),
+        |_| Ok(p1.clone()),
+        |_| Ok(vec![argb, nv12]),
         |guid, profile_guid| {
             initialized_with = Some((guid, profile_guid));
             Err(Nvenc420ProbeFailure::InitializeFailed(8))
@@ -1423,26 +1496,435 @@ fn e10_420_probe_requires_guid_nv12_and_initialization() {
     assert_eq!(init_failed, Err(Nvenc420ProbeFailure::InitializeFailed(8)));
     assert_eq!(initialized_with, Some((hevc_guid, hevc_main)));
 
-    // All direct evidence present: AV1 with its Main profile GUID is confirmed.
+    // All evidence present: AV1 with its Main profile GUID is confirmed in SDK order.
+    let order = std::cell::RefCell::new(Vec::new());
     let mut initialized_with = None;
     let confirmed = confirm_420_codec_probe(
         NV_ENC_CODEC_AV1_GUID,
         NV_ENC_AV1_PROFILE_MAIN_GUID,
-        || Ok(vec![hevc_guid, NV_ENC_CODEC_AV1_GUID]),
+        || {
+            order.borrow_mut().push("codec-guids");
+            Ok(vec![hevc_guid, NV_ENC_CODEC_AV1_GUID])
+        },
         |guid| {
+            order.borrow_mut().push("preset-guids");
             assert_eq!(guid, NV_ENC_CODEC_AV1_GUID);
-            Ok(vec![nv12])
+            Ok(p1.clone())
+        },
+        |guid| {
+            order.borrow_mut().push("input-formats");
+            assert_eq!(guid, NV_ENC_CODEC_AV1_GUID);
+            Ok(vec![argb, nv12])
         },
         |guid, profile_guid| {
+            order.borrow_mut().push("initialize");
             initialized_with = Some((guid, profile_guid));
             Ok(())
         },
     );
     assert_eq!(confirmed, Ok(()));
     assert_eq!(
+        &order.borrow()[..],
+        ["codec-guids", "preset-guids", "input-formats", "initialize"].as_slice()
+    );
+    assert_eq!(
         initialized_with,
         Some((NV_ENC_CODEC_AV1_GUID, NV_ENC_AV1_PROFILE_MAIN_GUID))
     );
+}
+
+#[test]
+fn e10_probe_evidence_enumerates_codec_guids_before_per_codec_queries() {
+    let p1 = [NV_ENC_PRESET_P1_GUID, NV_ENC_PRESET_P2_GUID];
+    let formats = [
+        NvEncBufferFormat::Argb as u32,
+        NvEncBufferFormat::Nv12 as u32,
+    ];
+
+    // Only AV1 is enumerated: HEVC must never receive a preset, input-format or capability
+    // query, and codec GUID enumeration runs exactly once before all per-codec queries.
+    let calls = std::cell::RefCell::new(Vec::new());
+    let evidence = collect_probe_evidence(
+        || {
+            calls.borrow_mut().push("encode-guids".to_string());
+            Ok(vec![NV_ENC_CODEC_AV1_GUID])
+        },
+        |codec_guid| {
+            calls.borrow_mut().push(format!(
+                "preset-guids:{}",
+                codec_guid == NV_ENC_CODEC_AV1_GUID
+            ));
+            Ok(p1.to_vec())
+        },
+        |codec_guid| {
+            calls.borrow_mut().push(format!(
+                "input-formats:{}",
+                codec_guid == NV_ENC_CODEC_AV1_GUID
+            ));
+            Ok(formats.to_vec())
+        },
+        |codec_guid, cap| {
+            calls.borrow_mut().push(format!(
+                "cap:{}:{}",
+                codec_guid == NV_ENC_CODEC_AV1_GUID,
+                cap
+            ));
+            Some(1)
+        },
+    )
+    .expect("codec GUID enumeration succeeds");
+    assert_eq!(
+        *calls.borrow(),
+        vec![
+            "encode-guids".to_string(),
+            "preset-guids:true".to_string(),
+            "input-formats:true".to_string(),
+            format!("cap:true:{}", NV_ENC_CAPS_SUPPORT_YUV444_ENCODE),
+            format!("cap:true:{}", NV_ENC_CAPS_SUPPORT_LOSSLESS_ENCODE),
+            format!("cap:true:{}", NV_ENC_CAPS_SUPPORT_10BIT_ENCODE),
+        ]
+    );
+    assert_eq!(evidence.encode_guids, vec![NV_ENC_CODEC_AV1_GUID]);
+    assert_eq!(
+        evidence.hevc.preset_guids,
+        Err(Nvenc420ProbeFailure::CodecGuidMissing)
+    );
+    assert!(
+        !evidence.hevc.supports_yuv444
+            && !evidence.hevc.supports_lossless
+            && !evidence.hevc.supports_10bit
+    );
+    assert!(
+        evidence.av1.supports_yuv444
+            && evidence.av1.supports_lossless
+            && evidence.av1.supports_10bit
+    );
+    assert!(evidence.av1.supports_preset(NV_ENC_PRESET_P1_GUID));
+    assert!(evidence.av1.supports_input_format(NvEncBufferFormat::Argb));
+    assert!(evidence.av1.supports_input_format(NvEncBufferFormat::Nv12));
+
+    // A failed codec GUID enumeration stops before any per-codec query.
+    let calls = std::cell::RefCell::new(Vec::new());
+    let failed = collect_probe_evidence(
+        || {
+            calls.borrow_mut().push("encode-guids".to_string());
+            Err(Nvenc420ProbeFailure::CodecGuidQueryFailed(8))
+        },
+        |_| panic!("no preset query may follow a failed codec GUID enumeration"),
+        |_| panic!("no input-format query may follow a failed codec GUID enumeration"),
+        |_, _| panic!("no capability query may follow a failed codec GUID enumeration"),
+    );
+    assert_eq!(
+        failed.err(),
+        Some(Nvenc420ProbeFailure::CodecGuidQueryFailed(8))
+    );
+    assert_eq!(*calls.borrow(), vec!["encode-guids".to_string()]);
+}
+
+#[test]
+fn e10_probe_evidence_failed_prerequisites_stop_later_queries() {
+    let p1 = [NV_ENC_PRESET_P1_GUID, NV_ENC_PRESET_P2_GUID];
+    let formats = [
+        NvEncBufferFormat::Argb as u32,
+        NvEncBufferFormat::Nv12 as u32,
+    ];
+
+    // HEVC preset enumeration fails: no input-format or capability query for HEVC, while the
+    // enumerated AV1 codec is still fully queried.
+    let hevc_calls = std::cell::RefCell::new(Vec::new());
+    let evidence = collect_probe_evidence(
+        || Ok(vec![NV_ENC_CODEC_HEVC_GUID, NV_ENC_CODEC_AV1_GUID]),
+        |codec_guid| {
+            if codec_guid == NV_ENC_CODEC_HEVC_GUID {
+                hevc_calls.borrow_mut().push("preset-guids");
+                Err(Nvenc420ProbeFailure::PresetGuidQueryFailed(8))
+            } else {
+                Ok(p1.to_vec())
+            }
+        },
+        |codec_guid| {
+            if codec_guid == NV_ENC_CODEC_HEVC_GUID {
+                hevc_calls.borrow_mut().push("input-formats");
+            }
+            Ok(formats.to_vec())
+        },
+        |codec_guid, _cap| {
+            if codec_guid == NV_ENC_CODEC_HEVC_GUID {
+                hevc_calls.borrow_mut().push("cap");
+            }
+            Some(1)
+        },
+    )
+    .expect("codec GUID enumeration succeeds");
+    assert_eq!(*hevc_calls.borrow(), vec!["preset-guids"]);
+    assert_eq!(
+        evidence.hevc.preset_guids,
+        Err(Nvenc420ProbeFailure::PresetGuidQueryFailed(8))
+    );
+    assert!(
+        !evidence.hevc.supports_yuv444
+            && !evidence.hevc.supports_lossless
+            && !evidence.hevc.supports_10bit
+    );
+    assert!(evidence.av1.supports_preset(NV_ENC_PRESET_P1_GUID));
+    assert!(evidence.av1.supports_yuv444);
+
+    // P1 missing from the codec's enumerated preset list: no input-format or capability query.
+    let calls = std::cell::RefCell::new(Vec::new());
+    let evidence = collect_probe_evidence(
+        || Ok(vec![NV_ENC_CODEC_AV1_GUID]),
+        |_| {
+            calls.borrow_mut().push("preset-guids");
+            Ok(vec![NV_ENC_PRESET_P2_GUID])
+        },
+        |_| {
+            calls.borrow_mut().push("input-formats");
+            Ok(formats.to_vec())
+        },
+        |_, _| {
+            calls.borrow_mut().push("cap");
+            Some(1)
+        },
+    )
+    .expect("codec GUID enumeration succeeds");
+    assert_eq!(*calls.borrow(), vec!["preset-guids"]);
+    assert!(matches!(
+        evidence.av1.preset_guids,
+        Ok(ref guids) if guids == &[NV_ENC_PRESET_P2_GUID]
+    ));
+    assert!(!evidence.av1.supports_preset(NV_ENC_PRESET_P1_GUID));
+    assert_eq!(
+        evidence.av1.input_formats,
+        Err(Nvenc420ProbeFailure::CodecGuidMissing)
+    );
+    assert!(!evidence.av1.supports_yuv444);
+
+    // Input-format enumeration fails after presets succeeded: capability queries never run.
+    let calls = std::cell::RefCell::new(Vec::new());
+    let evidence = collect_probe_evidence(
+        || Ok(vec![NV_ENC_CODEC_HEVC_GUID]),
+        |_| {
+            calls.borrow_mut().push("preset-guids");
+            Ok(p1.to_vec())
+        },
+        |_| {
+            calls.borrow_mut().push("input-formats");
+            Err(Nvenc420ProbeFailure::InputFormatQueryFailed(8))
+        },
+        |_, _| {
+            calls.borrow_mut().push("cap");
+            Some(1)
+        },
+    )
+    .expect("codec GUID enumeration succeeds");
+    assert_eq!(*calls.borrow(), vec!["preset-guids", "input-formats"]);
+    assert!(evidence.hevc.supports_preset(NV_ENC_PRESET_P1_GUID));
+    assert_eq!(
+        evidence.hevc.input_formats,
+        Err(Nvenc420ProbeFailure::InputFormatQueryFailed(8))
+    );
+    assert!(
+        !evidence.hevc.supports_yuv444
+            && !evidence.hevc.supports_lossless
+            && !evidence.hevc.supports_10bit
+    );
+
+    // A failing capability query reports only that capability as false.
+    let evidence = collect_probe_evidence(
+        || Ok(vec![NV_ENC_CODEC_HEVC_GUID]),
+        |_| Ok(p1.to_vec()),
+        |_| Ok(formats.to_vec()),
+        |_, cap| match cap {
+            NV_ENC_CAPS_SUPPORT_YUV444_ENCODE => Some(1),
+            NV_ENC_CAPS_SUPPORT_LOSSLESS_ENCODE => None,
+            _ => Some(1),
+        },
+    )
+    .expect("codec GUID enumeration succeeds");
+    assert!(evidence.hevc.supports_yuv444);
+    assert!(!evidence.hevc.supports_lossless);
+    assert!(evidence.hevc.supports_10bit);
+}
+
+fn evidence_with(
+    presets: Vec<NvEncGuid>,
+    formats: Vec<NvEncBufferFormat>,
+    yuv444: bool,
+    lossless: bool,
+    ten_bit: bool,
+) -> NvencCodecEvidence {
+    NvencCodecEvidence {
+        preset_guids: Ok(presets),
+        input_formats: Ok(formats.iter().map(|format| *format as u32).collect()),
+        supports_yuv444: yuv444,
+        supports_lossless: lossless,
+        supports_10bit: ten_bit,
+    }
+}
+
+fn evidence_driver_caps(
+    evidence: &NvencProbeEvidence,
+) -> (NvencDriverCaps, Vec<(VideoCodec, NvEncGuid, NvEncGuid)>) {
+    let probes = std::cell::RefCell::new(Vec::new());
+    let caps = driver_caps_from_evidence(
+        evidence,
+        |codec, codec_guid, profile_guid, codec_evidence| {
+            probes.borrow_mut().push((codec, codec_guid, profile_guid));
+            confirm_420_codec_probe(
+                codec_guid,
+                profile_guid,
+                || Ok(evidence.encode_guids.clone()),
+                |_| codec_evidence.preset_guids.clone(),
+                |_| codec_evidence.input_formats.clone(),
+                |_, _| Ok(()),
+            )
+            .is_ok()
+        },
+    );
+    (caps, probes.into_inner())
+}
+
+#[test]
+fn e10_driver_caps_require_guid_preset_and_production_input_formats() {
+    let p1 = vec![NV_ENC_PRESET_P1_GUID];
+    let p1_p2 = vec![NV_ENC_PRESET_P1_GUID, NV_ENC_PRESET_P2_GUID];
+    let both_formats = vec![NvEncBufferFormat::Argb, NvEncBufferFormat::Nv12];
+
+    // Full evidence: every capability and both 4:2:0 throwaway probes are enabled.
+    let complete = NvencProbeEvidence {
+        encode_guids: vec![NV_ENC_CODEC_HEVC_GUID, NV_ENC_CODEC_AV1_GUID],
+        hevc: evidence_with(p1_p2.clone(), both_formats.clone(), true, true, true),
+        av1: evidence_with(p1_p2.clone(), both_formats.clone(), true, false, false),
+    };
+    let (caps, probes) = evidence_driver_caps(&complete);
+    assert_eq!(
+        caps,
+        NvencDriverCaps {
+            hevc_444: true,
+            hevc_lossless: true,
+            hevc_10bit: true,
+            av1_444: true,
+            hevc_420: true,
+            av1_420: true,
+        }
+    );
+    assert_eq!(
+        probes,
+        vec![
+            (
+                VideoCodec::Hevc,
+                NV_ENC_CODEC_HEVC_GUID,
+                NV_ENC_HEVC_PROFILE_MAIN_GUID
+            ),
+            (
+                VideoCodec::Av1,
+                NV_ENC_CODEC_AV1_GUID,
+                NV_ENC_AV1_PROFILE_MAIN_GUID
+            ),
+        ]
+    );
+
+    // Missing Argb: single-stream 4:4:4/lossless/10-bit and both 4:2:0 paths stay disabled even
+    // though the capability queries returned true.
+    let nv12_only = NvencProbeEvidence {
+        encode_guids: vec![NV_ENC_CODEC_HEVC_GUID, NV_ENC_CODEC_AV1_GUID],
+        hevc: evidence_with(
+            p1_p2.clone(),
+            vec![NvEncBufferFormat::Nv12],
+            true,
+            true,
+            true,
+        ),
+        av1: evidence_with(
+            p1_p2.clone(),
+            vec![NvEncBufferFormat::Nv12],
+            true,
+            false,
+            false,
+        ),
+    };
+    let (caps, _) = evidence_driver_caps(&nv12_only);
+    assert_eq!(caps, NvencDriverCaps::default());
+
+    // Missing P2: native 4:4:4 stays disabled, while P1-only capabilities and 4:2:0 still pass.
+    let no_p2 = NvencProbeEvidence {
+        encode_guids: vec![NV_ENC_CODEC_HEVC_GUID, NV_ENC_CODEC_AV1_GUID],
+        hevc: evidence_with(p1.clone(), both_formats.clone(), true, true, true),
+        av1: evidence_with(p1.clone(), both_formats.clone(), true, false, false),
+    };
+    let (caps, _) = evidence_driver_caps(&no_p2);
+    assert_eq!(
+        caps,
+        NvencDriverCaps {
+            hevc_444: false,
+            hevc_lossless: true,
+            hevc_10bit: true,
+            av1_444: false,
+            hevc_420: true,
+            av1_420: true,
+        }
+    );
+
+    // Codec not enumerated: its evidence is all-false, so neither native nor 4:2:0 bits enable.
+    let av1_absent = NvencProbeEvidence {
+        encode_guids: vec![NV_ENC_CODEC_HEVC_GUID],
+        hevc: evidence_with(p1_p2, both_formats, true, true, true),
+        av1: NvencCodecEvidence::not_enumerated(),
+    };
+    let (caps, _) = evidence_driver_caps(&av1_absent);
+    assert!(!caps.av1_444);
+    assert!(!caps.av1_420);
+    assert!(caps.hevc_444 && caps.hevc_lossless && caps.hevc_10bit && caps.hevc_420);
+}
+
+#[test]
+fn e10_failed_probe_reports_conservative_caps_that_clear_name_inferred_bits() {
+    // The probe must always return Some so callers apply the driver result unconditionally.
+    let caps = probe_nvenc_driver_caps(std::ptr::null_mut())
+        .expect("a failed probe must still return conservative capabilities");
+    assert_eq!(caps, NvencDriverCaps::default());
+    assert!(!caps.hevc_444 && !caps.hevc_lossless && !caps.hevc_10bit);
+    assert!(!caps.av1_444 && !caps.hevc_420 && !caps.av1_420);
+
+    for adapter in ["NVIDIA GeForce RTX 5070 Ti", "Intel Arc A770"] {
+        let mut gpu = GpuCapabilityProfile::detect_from_adapter_name(adapter);
+        assert!(
+            gpu.supports_hevc_444,
+            "precondition: the adapter-name heuristic infers HEVC 4:4:4 for {adapter}"
+        );
+        assert!(gpu.supports_10bit_hdr, "{adapter}");
+        gpu.apply_driver_caps(&caps);
+        assert!(!gpu.supports_hevc_444, "{adapter}");
+        assert!(!gpu.supports_hevc_lossless, "{adapter}");
+        assert!(!gpu.supports_av1_444, "{adapter}");
+        assert!(!gpu.supports_hevc_420, "{adapter}");
+        assert!(!gpu.supports_av1_420, "{adapter}");
+        assert!(!gpu.supports_10bit_hdr, "{adapter}");
+    }
+
+    // A Blackwell name-inferred profile downgraded by the conservative probe must not select
+    // native 4:4:4 or HEVC/AV1 4:2:0; a legacy client lands on H.264 4:2:0 in every mode.
+    let mut gpu = GpuCapabilityProfile::detect_from_adapter_name("NVIDIA GeForce RTX 5070 Ti");
+    assert!(gpu.supports_av1_444 && gpu.supports_hevc_444 && gpu.supports_hevc_lossless);
+    gpu.apply_driver_caps(&caps);
+    for mode in [
+        EncodeQualityMode::HardwareLossless,
+        EncodeQualityMode::VisualLossless444,
+        EncodeQualityMode::AdaptiveWan,
+    ] {
+        let cfg = NvencSessionConfig::negotiate(
+            &gpu,
+            &ClientCodecCaps::default(),
+            mode,
+            1920,
+            1080,
+            60,
+            40_000,
+        );
+        assert_eq!(cfg.codec, VideoCodec::H264, "{mode:?}");
+        assert_eq!(cfg.chroma, ChromaFormat::Yuv420, "{mode:?}");
+        assert!(!cfg.dual_nv12_mode, "{mode:?}");
+    }
 }
 
 #[test]
@@ -2309,5 +2791,471 @@ fn e10_production_eager_multi_hop_create_failures_return_last_error() {
             .map(|&codec| EncoderEvent::Create(codec, ChromaFormat::Yuv420))
             .collect::<Vec<_>>(),
         "the factory is called once per chain entry and no encoder session is retained after failure"
+    );
+}
+
+/// Shared pool modelling a driver with a fixed NVENC session capacity.
+///
+/// Sessions are acquired lazily on the first encode and returned in `Drop`, mirroring how the
+/// hardware backend owns and releases its driver sessions. When a dual-NV12 backend opens slot 0
+/// and is denied slot 1, it keeps slot 0 alive until dropped, so tests can assert that the
+/// partially initialized backend is destroyed before a successor is created.
+struct FakeSessionPool {
+    capacity: u32,
+    in_use: u32,
+    log: Vec<String>,
+}
+
+impl FakeSessionPool {
+    fn new(capacity: u32) -> Arc<Mutex<Self>> {
+        Arc::new(Mutex::new(Self {
+            capacity,
+            in_use: 0,
+            log: Vec::new(),
+        }))
+    }
+}
+
+/// Fake hardware backend that opens a fixed number of sessions (two for Dual-NV12, one for
+/// single-stream) from a shared capacity-limited pool and releases them when dropped.
+struct CapacityBackend {
+    config: NvencSessionConfig,
+    label: String,
+    sessions_required: u32,
+    sessions_held: u32,
+    fail_first_encode: bool,
+    forced: bool,
+    frame_counter: u32,
+    last_emitted_frame_id: u32,
+    pool: Arc<Mutex<FakeSessionPool>>,
+    events: Arc<Mutex<Vec<EncoderEvent>>>,
+}
+
+impl VideoEncoderBackend for CapacityBackend {
+    fn config(&self) -> &NvencSessionConfig {
+        &self.config
+    }
+
+    fn is_hardware(&self) -> bool {
+        true
+    }
+
+    fn backend_name(&self) -> &'static str {
+        "capacity-fake-nvenc"
+    }
+
+    fn force_keyframe(&mut self) {
+        self.forced = true;
+        self.events
+            .lock()
+            .unwrap()
+            .push(EncoderEvent::ForceKeyframe(self.config.codec));
+    }
+
+    fn last_frame_id(&self) -> u32 {
+        self.last_emitted_frame_id
+    }
+
+    fn set_next_frame_id(&mut self, next_frame_id: u32) {
+        self.frame_counter = next_frame_id.wrapping_sub(1);
+        self.last_emitted_frame_id = self.frame_counter;
+    }
+
+    fn reconfigure(&mut self, _config: NvencSessionConfig) -> Result<(), EncoderError> {
+        Err(EncoderError::InvalidConfig(
+            "the capacity fake only models negotiated configuration".into(),
+        ))
+    }
+
+    fn encode_frame(
+        &mut self,
+        frame: &CapturedFrame,
+        force_idr: bool,
+    ) -> Result<Vec<EncodedFrameOutput>, EncoderError> {
+        self.events.lock().unwrap().push(EncoderEvent::Encode {
+            codec: self.config.codec,
+            force_idr,
+        });
+        self.frame_counter = self.last_emitted_frame_id.wrapping_add(1);
+        let frame_id = self.frame_counter;
+        // Lazy session acquisition on the first encode, matching the hardware backend.
+        while self.sessions_held < self.sessions_required {
+            let slot = self.sessions_held;
+            let opened = {
+                let mut pool = self.pool.lock().unwrap();
+                if pool.in_use >= pool.capacity {
+                    let in_use = pool.in_use;
+                    pool.log.push(format!(
+                        "open-denied:{}:slot{slot}:in_use={in_use}",
+                        self.label
+                    ));
+                    false
+                } else {
+                    pool.in_use += 1;
+                    pool.log.push(format!("open:{}:slot{slot}", self.label));
+                    true
+                }
+            };
+            if !opened {
+                // Keep the already-opened slots (if any) until this backend is dropped.
+                return Err(EncoderError::NvencCall {
+                    call: "nvEncOpenEncodeSessionEx",
+                    status: 1,
+                    detail: format!("injected session capacity limit for {}", self.label),
+                });
+            }
+            self.sessions_held += 1;
+        }
+        if self.fail_first_encode {
+            self.fail_first_encode = false;
+            return Err(EncoderError::NvencCall {
+                call: "nvEncInitializeEncoder",
+                status: 1,
+                detail: format!("injected first-frame setup failure for {}", self.label),
+            });
+        }
+        let is_keyframe = force_idr || self.forced;
+        self.forced = false;
+        self.last_emitted_frame_id = frame_id;
+        let substreams = if self.config.dual_nv12_mode { 2 } else { 1 };
+        let outputs = (0..substreams)
+            .map(|substream_id| EncodedFrameOutput {
+                substream_id,
+                frame_id,
+                is_keyframe,
+                is_intra_refresh: false,
+                host_encode_us: 1,
+                format_tag: self.config.format_tag(),
+                capture_pts_us: frame.capture_timestamp_us,
+                bitstream: Bytes::from_static(b"capacity-fake"),
+            })
+            .collect();
+        Ok(outputs)
+    }
+
+    fn invalidate_reference_frames(
+        &mut self,
+        _damaged_frame_id: u32,
+        _last_good_frame_id: u32,
+    ) -> Result<bool, EncoderError> {
+        Ok(false)
+    }
+
+    fn last_invalidation(&self) -> Option<ReferenceInvalidationRecord> {
+        None
+    }
+}
+
+impl Drop for CapacityBackend {
+    fn drop(&mut self) {
+        let mut pool = self.pool.lock().unwrap();
+        pool.in_use -= self.sessions_held;
+        pool.log.push(format!(
+            "drop:{}:released={}",
+            self.label, self.sessions_held
+        ));
+    }
+}
+
+/// Builds a factory that records every create/drop with the pool occupancy at that instant.
+fn capacity_factory(
+    pool: Arc<Mutex<FakeSessionPool>>,
+    events: Arc<Mutex<Vec<EncoderEvent>>>,
+    fail_first_encode: bool,
+) -> impl FnMut(NvencSessionConfig) -> Result<Box<dyn VideoEncoderBackend>, EncoderError> + Send + 'static
+{
+    move |config: NvencSessionConfig| {
+        let label = format!("{:?}/{:?}", config.codec, config.chroma);
+        {
+            let mut pool = pool.lock().unwrap();
+            let in_use = pool.in_use;
+            pool.log.push(format!("create:{label}:in_use={in_use}"));
+        }
+        events
+            .lock()
+            .unwrap()
+            .push(EncoderEvent::Create(config.codec, config.chroma));
+        let sessions_required = if config.dual_nv12_mode { 2 } else { 1 };
+        Ok(Box::new(CapacityBackend {
+            config,
+            label,
+            sessions_required,
+            sessions_held: 0,
+            fail_first_encode,
+            forced: false,
+            frame_counter: 0,
+            last_emitted_frame_id: 0,
+            pool: pool.clone(),
+            events: events.clone(),
+        }) as Box<dyn VideoEncoderBackend>)
+    }
+}
+
+#[test]
+fn e10_failed_dual_partial_session_is_released_before_single_stream_successor() {
+    let host = GpuCapabilityProfile::rtx_5070_ti();
+    let client = ClientCodecCaps {
+        supports_dual_nv12_shader: true,
+        supports_420: Some(Chroma420Caps {
+            h264: false,
+            hevc: true,
+            av1: false,
+        }),
+        ..ClientCodecCaps::default()
+    };
+    let config = NvencSessionConfig::negotiate(
+        &host,
+        &client,
+        EncodeQualityMode::VisualLossless444,
+        1920,
+        1080,
+        60,
+        40_000,
+    );
+    assert_eq!(config.codec, VideoCodec::Hevc);
+    assert_eq!(config.chroma, ChromaFormat::Yuv444DualNv12);
+    assert!(config.dual_nv12_mode);
+    assert!(!config.allow_h264_fallback);
+    assert_eq!(config.negotiated_420_chain, vec![VideoCodec::Hevc]);
+
+    let pool = FakeSessionPool::new(1);
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let mut encoder = create_best_encoder_with_factory(
+        config,
+        false,
+        capacity_factory(pool.clone(), events.clone(), false),
+    )
+    .expect("the initial dual-NV12 backend is created lazily");
+
+    // The dual-NV12 backend opens slot 0, is denied slot 1 (capacity 1) and fails its first
+    // frame while still holding slot 0. The wrapper must destroy it before creating the
+    // single-stream HEVC 4:2:0 successor, which then opens the only slot and produces the frame.
+    let first = encoder
+        .encode_frame(&test_frame(), false)
+        .expect("the single-stream successor produces the first frame after the release");
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].substream_id, 0);
+    assert_eq!(first[0].frame_id, 1);
+    assert!(first[0].is_keyframe);
+    assert_eq!(encoder.last_frame_id(), 1);
+    assert_eq!(encoder.config().codec, VideoCodec::Hevc);
+    assert_eq!(encoder.config().chroma, ChromaFormat::Yuv420);
+    assert!(!encoder.config().dual_nv12_mode);
+    let announced = encoder
+        .take_fallback_config()
+        .expect("the single-stream successor must be announced");
+    assert_eq!(announced.codec, VideoCodec::Hevc);
+    assert_eq!(announced.chroma, ChromaFormat::Yuv420);
+    assert_eq!(
+        announced.requested_quality_mode,
+        EncodeQualityMode::VisualLossless444
+    );
+    assert!(announced.degradation_reason.is_some());
+    assert!(encoder.take_fallback_config().is_none());
+
+    let expected_log = vec![
+        "create:Hevc/Yuv444DualNv12:in_use=0",
+        "open:Hevc/Yuv444DualNv12:slot0",
+        "open-denied:Hevc/Yuv444DualNv12:slot1:in_use=1",
+        "drop:Hevc/Yuv444DualNv12:released=1",
+        "create:Hevc/Yuv420:in_use=0",
+        "open:Hevc/Yuv420:slot0",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect::<Vec<_>>();
+    {
+        let pool = pool.lock().unwrap();
+        assert_eq!(
+            pool.log, expected_log,
+            "the partially initialized dual-NV12 backend must be dropped before the successor is created"
+        );
+        assert_eq!(
+            pool.in_use, 1,
+            "only the adopted single-stream successor holds its session"
+        );
+    }
+
+    let second = encoder
+        .encode_frame(&test_frame(), false)
+        .expect("subsequent frames stay on the adopted single-stream backend");
+    assert_eq!(second.len(), 1);
+    assert_eq!(second[0].frame_id, 2);
+    assert!(!second[0].is_keyframe);
+    assert_eq!(encoder.last_frame_id(), 2);
+    {
+        let pool = pool.lock().unwrap();
+        assert_eq!(
+            pool.log, expected_log,
+            "later frames open no additional sessions"
+        );
+        assert_eq!(pool.in_use, 1);
+    }
+
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec![
+            EncoderEvent::Create(VideoCodec::Hevc, ChromaFormat::Yuv444DualNv12),
+            EncoderEvent::Encode {
+                codec: VideoCodec::Hevc,
+                force_idr: false,
+            },
+            EncoderEvent::Create(VideoCodec::Hevc, ChromaFormat::Yuv420),
+            EncoderEvent::ForceKeyframe(VideoCodec::Hevc),
+            EncoderEvent::Encode {
+                codec: VideoCodec::Hevc,
+                force_idr: true,
+            },
+            EncoderEvent::Encode {
+                codec: VideoCodec::Hevc,
+                force_idr: false,
+            },
+        ]
+    );
+
+    drop(encoder);
+    let pool = pool.lock().unwrap();
+    assert_eq!(
+        pool.in_use, 0,
+        "dropping the track releases the successor session"
+    );
+    assert_eq!(pool.log.len(), expected_log.len() + 1);
+    assert_eq!(
+        pool.log.last().map(String::as_str),
+        Some("drop:Hevc/Yuv420:released=1")
+    );
+}
+
+#[test]
+fn e10_terminal_fallback_chain_releases_every_failed_backend_session() {
+    let host = GpuCapabilityProfile::rtx_5070_ti();
+    let all_420 = ClientCodecCaps {
+        supports_420: Some(Chroma420Caps {
+            h264: true,
+            hevc: true,
+            av1: true,
+        }),
+        ..ClientCodecCaps::default()
+    };
+    let config = NvencSessionConfig::negotiate(
+        &host,
+        &all_420,
+        EncodeQualityMode::AdaptiveWan,
+        1920,
+        1080,
+        60,
+        40_000,
+    );
+    assert_eq!(config.codec, VideoCodec::Av1);
+    assert_eq!(config.chroma, ChromaFormat::Yuv420);
+    assert_eq!(
+        config.negotiated_420_chain,
+        vec![VideoCodec::Av1, VideoCodec::Hevc, VideoCodec::H264]
+    );
+
+    let pool = FakeSessionPool::new(1);
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let mut encoder = create_best_encoder_with_factory(
+        config,
+        false,
+        capacity_factory(pool.clone(), events.clone(), true),
+    )
+    .expect("the initial AV1 backend is created lazily");
+    assert_eq!(
+        pool.lock()
+            .unwrap()
+            .log
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        vec!["create:Av1/Yuv420:in_use=0"],
+        "creating the initial backend opens no driver sessions yet"
+    );
+
+    let err = encoder
+        .encode_frame(&test_frame(), false)
+        .expect_err("every confirmed candidate fails its first frame");
+    assert!(matches!(err, EncoderError::TerminalEncoder { .. }));
+    assert!(err.is_terminal());
+    assert_eq!(encoder.config().codec, VideoCodec::H264);
+    assert_eq!(encoder.config().chroma, ChromaFormat::Yuv420);
+    assert_eq!(encoder.last_frame_id(), 0);
+    assert!(encoder.take_fallback_config().is_none());
+
+    let expected_log = vec![
+        "create:Av1/Yuv420:in_use=0",
+        "open:Av1/Yuv420:slot0",
+        "drop:Av1/Yuv420:released=1",
+        "create:Hevc/Yuv420:in_use=0",
+        "open:Hevc/Yuv420:slot0",
+        "drop:Hevc/Yuv420:released=1",
+        "create:H264/Yuv420:in_use=0",
+        "open:H264/Yuv420:slot0",
+        "drop:H264/Yuv420:released=1",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect::<Vec<_>>();
+    {
+        let pool = pool.lock().unwrap();
+        assert_eq!(
+            pool.log, expected_log,
+            "each failed candidate must drop its session before the next candidate is created"
+        );
+        assert_eq!(
+            pool.in_use, 0,
+            "the terminal wrapper must not keep any backend session alive"
+        );
+    }
+
+    let event_count = events.lock().unwrap().len();
+    let second = encoder
+        .encode_frame(&test_frame(), false)
+        .expect_err("a terminal track remains terminal");
+    assert!(second.is_terminal());
+    let reconfigure = encoder
+        .reconfigure(h264_420_config())
+        .expect_err("terminal tracks reject rebuild-oriented reconfiguration");
+    assert!(reconfigure.is_terminal());
+    assert_eq!(
+        events.lock().unwrap().len(),
+        event_count,
+        "terminal calls must not reach any backend"
+    );
+    {
+        let pool = pool.lock().unwrap();
+        assert_eq!(pool.log, expected_log);
+        assert_eq!(pool.in_use, 0);
+    }
+
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec![
+            EncoderEvent::Create(VideoCodec::Av1, ChromaFormat::Yuv420),
+            EncoderEvent::Encode {
+                codec: VideoCodec::Av1,
+                force_idr: false,
+            },
+            EncoderEvent::Create(VideoCodec::Hevc, ChromaFormat::Yuv420),
+            EncoderEvent::ForceKeyframe(VideoCodec::Hevc),
+            EncoderEvent::Encode {
+                codec: VideoCodec::Hevc,
+                force_idr: true,
+            },
+            EncoderEvent::Create(VideoCodec::H264, ChromaFormat::Yuv420),
+            EncoderEvent::ForceKeyframe(VideoCodec::H264),
+            EncoderEvent::Encode {
+                codec: VideoCodec::H264,
+                force_idr: true,
+            },
+        ]
+    );
+
+    drop(encoder);
+    let pool = pool.lock().unwrap();
+    assert_eq!(pool.in_use, 0);
+    assert_eq!(
+        pool.log, expected_log,
+        "dropping the terminal wrapper must not release any session twice"
     );
 }
