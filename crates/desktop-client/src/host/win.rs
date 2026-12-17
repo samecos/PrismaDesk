@@ -19,7 +19,7 @@
 //! neither wakes the physical displays nor clears the privacy flag.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::io::{Read, Write};
 use std::path::PathBuf;
@@ -61,6 +61,9 @@ use super::backend::{ClientCaps, EncodedFrame, HostBackend, TrackProfile, format
 use super::win_mf::MfEncoder;
 use crate::annexb::AccessUnitSplitter;
 use crate::decode::find_ffmpeg;
+
+mod keyframe_recovery;
+use keyframe_recovery::KeyframeRecovery;
 
 /// Tracks whether host physical monitors are currently blanked by Privacy Mode so reconnects
 /// never accidentally wake the blanked physical panels.
@@ -117,8 +120,9 @@ pub struct WinBackend {
     tracks: BTreeMap<u32, Track>,
     /// Newest cursor update per `display_id` received alongside a captured frame.
     latest_cursor: BTreeMap<u32, CursorFastUpdate>,
-    /// Displays whose next encoded frame must be a keyframe.
-    force_keyframe: BTreeSet<u32>,
+    /// Per-display keyframe recovery state. A request stays pending until an encoded output
+    /// confirms a keyframe, and fallback requests after failed invalidation are rate-limited.
+    keyframe_recovery: KeyframeRecovery,
     /// Local mouse / keyboard injector, or a recorder when dry-run input is enabled.
     input: Win32InputInjector,
     /// Local power / SAS command executor, in dry-run mode as set by `PowerManager::new`.
@@ -193,7 +197,7 @@ impl WinBackend {
                 software: SoftwareEncoder::Mf,
                 tracks: BTreeMap::new(),
                 latest_cursor: BTreeMap::new(),
-                force_keyframe: BTreeSet::new(),
+                keyframe_recovery: KeyframeRecovery::new(),
                 input,
                 power,
                 clipboard: WinClipboardManager::new().with_dry_run(dry_run),
@@ -244,7 +248,7 @@ impl WinBackend {
             software,
             tracks: BTreeMap::new(),
             latest_cursor: BTreeMap::new(),
-            force_keyframe: BTreeSet::new(),
+            keyframe_recovery: KeyframeRecovery::new(),
             input,
             power,
             clipboard: WinClipboardManager::new().with_dry_run(dry_run),
@@ -574,7 +578,7 @@ impl HostBackend for WinBackend {
     /// GDI surface when the backend is on the GDI path.
     fn close_track(&mut self, display_id: u32) {
         self.tracks.remove(&display_id);
-        self.force_keyframe.remove(&display_id);
+        self.keyframe_recovery.remove(display_id);
         if let Capture::Gdi(ref mut gdi) = self.capture {
             gdi.remove_surface(display_id);
         }
@@ -582,8 +586,10 @@ impl HostBackend for WinBackend {
 
     /// Captures the newest frame of `display_id` and encodes it.
     ///
-    /// A pending keyframe request is consumed for this call. On the DXGI path capture waits up
-    /// to `timeout_ms`; a timeout with no new frame still moves any pending cursor update into
+    /// A pending keyframe request is never consumed before a frame is captured: empty polls and
+    /// recoverable capture errors leave it armed, and it is only cleared after the encoder
+    /// confirms a keyframe output (on every substream). On the DXGI path capture waits up to
+    /// `timeout_ms`; a timeout with no new frame still moves any pending cursor update into
     /// `latest_cursor` and returns an empty vector. Cursor updates attached to a captured frame
     /// are buffered the same way. `host_encode_us` is the larger of the measured encode time
     /// and the value reported by the encoder. On the GDI path a keyframe request is forwarded
@@ -599,7 +605,7 @@ impl HostBackend for WinBackend {
         display_id: u32,
         timeout_ms: u32,
     ) -> Result<Vec<EncodedFrame>, String> {
-        let force = self.force_keyframe.remove(&display_id);
+        let pending_force = self.keyframe_recovery.pending(display_id);
         match self.capture {
             Capture::Dxgi(ref mut dxgi) => {
                 let Some(Track::Nvenc(encoder)) = self.tracks.get_mut(&display_id) else {
@@ -612,6 +618,7 @@ impl HostBackend for WinBackend {
                     if let Some(cur) = dxgi.take_cursor_update(display_id as u64) {
                         self.latest_cursor.insert(display_id, cur);
                     }
+                    // Keep the pending keyframe request armed until a frame is actually encoded.
                     return Ok(Vec::new());
                 };
                 if let Some(cur) = frame.cursor_update.clone() {
@@ -619,10 +626,13 @@ impl HostBackend for WinBackend {
                 }
                 let started = Instant::now();
                 let outputs = encoder
-                    .encode_frame(&frame, force)
+                    .encode_frame(&frame, pending_force)
                     .map_err(|e| format!("NVENC encode: {e}"))?;
+                let candidate = keyframe_recovery::outputs_confirm_keyframe(
+                    outputs.iter().map(|out| out.is_keyframe),
+                );
                 let host_encode_us = started.elapsed().as_micros().max(1) as u32;
-                Ok(outputs
+                let frames: Vec<EncodedFrame> = outputs
                     .into_iter()
                     .map(|out| EncodedFrame {
                         substream_id: out.substream_id,
@@ -633,29 +643,41 @@ impl HostBackend for WinBackend {
                         format_tag: out.format_tag,
                         bitstream: out.bitstream,
                     })
-                    .collect())
+                    .collect();
+                if pending_force && candidate {
+                    self.keyframe_recovery.keyframe_confirmed(display_id);
+                }
+                Ok(frames)
             }
             Capture::Gdi(ref mut gdi) => {
                 let pixels = gdi.capture_display(display_id)?;
-                match self.tracks.get_mut(&display_id) {
+                let frames = match self.tracks.get_mut(&display_id) {
                     Some(Track::Mf(encoder)) => {
-                        if force {
+                        if pending_force {
                             // Rebuilding the encoder would cost its whole look-ahead again.
                             if let Err(err) = encoder.force_keyframe() {
                                 warn!("encoder cannot force a keyframe ({err}); restarting it");
                                 encoder.restart()?;
                             }
                         }
-                        encoder.encode(pixels)
+                        encoder.encode(pixels)?
                     }
                     Some(Track::Ffmpeg(encoder)) => {
-                        if force {
+                        if pending_force {
                             encoder.restart()?;
                         }
-                        encoder.encode(pixels)
+                        encoder.encode(pixels)?
                     }
-                    _ => Err(format!("display {display_id} has no encoder")),
+                    _ => return Err(format!("display {display_id} has no encoder")),
+                };
+                if pending_force
+                    && keyframe_recovery::outputs_confirm_keyframe(
+                        frames.iter().map(|frame| frame.is_keyframe),
+                    )
+                {
+                    self.keyframe_recovery.keyframe_confirmed(display_id);
                 }
+                Ok(frames)
             }
         }
     }
@@ -677,16 +699,17 @@ impl HostBackend for WinBackend {
 
     /// Schedules the next encoded frame of `display_id` to be a keyframe.
     fn force_keyframe(&mut self, display_id: u32) {
-        self.force_keyframe.insert(display_id);
+        self.keyframe_recovery.request_keyframe(display_id);
     }
 
     /// Handles a peer loss report for `display_id`.
     ///
     /// Without a previous good frame (`last_good_frame_id == 0`) the next frame is forced to be
     /// a keyframe. NVENC tracks ask the encoder to drop the damaged reference frames and fall
-    /// back to a forced keyframe when that fails; software encoders cannot drop a single
-    /// reference, so they force a keyframe instead (the next frame after an encoder restart is
-    /// an IDR).
+    /// back to a rate-limited forced keyframe when the invalidation was not executed or failed;
+    /// software encoders cannot drop a single reference, so they force a keyframe instead (the
+    /// next frame after an encoder restart is an IDR). The other displays keep their encoders
+    /// and pending state untouched.
     fn invalidate_reference(
         &mut self,
         display_id: u32,
@@ -694,22 +717,43 @@ impl HostBackend for WinBackend {
         last_good_frame_id: u32,
     ) {
         if last_good_frame_id == 0 {
-            self.force_keyframe.insert(display_id);
+            self.keyframe_recovery.request_keyframe(display_id);
             return;
         }
-        match self.tracks.get_mut(&display_id) {
+        let outcome = match self.tracks.get_mut(&display_id) {
             Some(Track::Nvenc(encoder)) => {
-                if let Err(err) =
-                    encoder.invalidate_reference_frames(damaged_frame_id, last_good_frame_id)
-                {
-                    warn!("NVENC reference invalidation failed: {err}");
-                    self.force_keyframe.insert(display_id);
-                }
+                Some(encoder.invalidate_reference_frames(damaged_frame_id, last_good_frame_id))
             }
             // A software encoder cannot drop a reference; the next frame after a restart is an IDR.
-            Some(Track::Ffmpeg(_)) | Some(Track::Mf(_)) | None => {
-                self.force_keyframe.insert(display_id);
+            Some(Track::Ffmpeg(_)) | Some(Track::Mf(_)) | None => None,
+        };
+        match outcome {
+            Some(Ok(true)) => {}
+            Some(Ok(false)) => {
+                if self
+                    .keyframe_recovery
+                    .request_fallback_keyframe(display_id, Instant::now())
+                {
+                    warn!(
+                        display_id,
+                        damaged_frame_id,
+                        "NVENC reference invalidation was not executed; requesting a fallback keyframe"
+                    );
+                }
             }
+            Some(Err(err)) => {
+                if self
+                    .keyframe_recovery
+                    .request_fallback_keyframe(display_id, Instant::now())
+                {
+                    warn!(
+                        display_id,
+                        damaged_frame_id,
+                        "NVENC reference invalidation failed ({err}); requesting a fallback keyframe"
+                    );
+                }
+            }
+            None => self.keyframe_recovery.request_keyframe(display_id),
         }
     }
 

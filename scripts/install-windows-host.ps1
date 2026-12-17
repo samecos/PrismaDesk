@@ -148,7 +148,8 @@ if ($RegisterService) {
         retransmit_cache_size = 2048
         service_mode = $true
         dry_run_power = $false
-        require_hardware_encoder = $false
+        # Production host must not fall back to the non-decodable synthetic test encoder.
+        require_hardware_encoder = $true
     }
     Set-Content -Path $configPath -Value ($hostConfig | ConvertTo-Json -Depth 4) -Encoding UTF8
 

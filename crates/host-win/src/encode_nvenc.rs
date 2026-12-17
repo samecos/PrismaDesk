@@ -10,9 +10,11 @@
 //! `NvencSessionConfig::negotiate` chooses codec, chroma pipeline, preset and latency settings
 //! from host GPU capabilities (`GpuCapabilityProfile`, optionally confirmed by
 //! `probe_nvenc_driver_caps`) and client decoder capabilities (`ClientCodecCaps`).
-//! `create_best_encoder` is the entry point used by `host-win` and `desktop-client`; it falls back
-//! to `SyntheticVideoEncoder`, which emits deterministic non-decodable test bitstreams, whenever
-//! no D3D11 device or NVENC session is available.
+//! `create_best_encoder_checked` is the production entry point used by `host-win`; it returns a
+//! concrete error when no D3D11 device or NVENC session is available and only returns
+//! `SyntheticVideoEncoder` (deterministic non-decodable test bitstreams) when the caller
+//! explicitly opts into test mode. `create_best_encoder` likewise never fabricates synthetic
+//! payloads for production callers.
 //!
 //! Each screen or window is one `track_id` with its own encoder. The encoder is `Send` but not
 //! `Sync`: every call takes `&mut self` and must run on the thread that owns the track's
@@ -21,7 +23,8 @@
 //! NVENC receives them as 0-based `frame_idx` values.
 //!
 //! Dual-NV12 and the crop texture are Windows-only (`#[cfg(windows)]`); on other platforms the
-//! NVENC backend rejects Dual-NV12 configurations and callers fall back to the synthetic backend.
+//! NVENC backend rejects Dual-NV12 configurations and callers must select a decodable fallback or
+//! report the encoder failure.
 
 use std::ffi::c_void;
 use std::time::Instant;
@@ -803,16 +806,18 @@ pub trait VideoEncoderBackend: Send {
         frame: &CapturedFrame,
         force_idr: bool,
     ) -> Result<Vec<EncodedFrameOutput>, EncoderError>;
-    /// Records a client-reported damaged frame and asks the hardware encoder to invalidate its
-    /// reference frames.
+    /// Records a client-reported damaged frame and asks the encoder to invalidate its reference
+    /// frames.
     ///
-    /// The returned `Result` is reserved for backend errors; both bundled backends currently return
-    /// `Ok(())` and log warnings when the NVENC call is unavailable or skipped.
+    /// Returns `Ok(true)` when the invalidation was actually executed, `Ok(false)` when it could
+    /// not be executed (missing entry point, frame outside the timestamp window, no active session
+    /// or driver failure) so callers can request a rate-limited fallback keyframe, and `Err` for
+    /// backend-level failures.
     fn invalidate_reference_frames(
         &mut self,
         damaged_frame_id: u32,
         last_good_frame_id: u32,
-    ) -> Result<(), EncoderError>;
+    ) -> Result<bool, EncoderError>;
     /// Returns the last invalidation request recorded by this encoder, if any.
     fn last_invalidation(&self) -> Option<ReferenceInvalidationRecord>;
 }
@@ -2010,20 +2015,25 @@ impl VideoEncoderBackend for NvencHardwareEncoder {
     /// of
     /// `damaged_frame_id` on every active session.
     ///
-    /// Missing entry points, frames outside the timestamp window and driver failures are logged and
-    /// skipped; the periodic intra refresh recovers the stream. Always returns `Ok(())`.
+    /// Returns `Ok(true)` only when every active session accepted the call. Missing entry points,
+    /// frames outside the timestamp window, an empty session set and driver failures are logged
+    /// and reported as `Ok(false)` so callers can request a rate-limited fallback keyframe.
     fn invalidate_reference_frames(
         &mut self,
         damaged_frame_id: u32,
         last_good_frame_id: u32,
-    ) -> Result<(), EncoderError> {
+    ) -> Result<bool, EncoderError> {
         // Record the request even when the driver call is skipped or fails.
         self.last_invalidation = Some(ReferenceInvalidationRecord {
             damaged_frame_id,
             last_good_frame_id,
         });
         let Some(invalidate) = self.lib.fns.nv_enc_invalidate_ref_frames else {
-            return Ok(());
+            warn!(
+                damaged_frame_id,
+                "nvEncInvalidateRefFrames entry point is unavailable; requesting a fallback keyframe"
+            );
+            return Ok(false);
         };
         let Some((_, timestamp)) = self
             .frame_timestamps
@@ -2032,10 +2042,18 @@ impl VideoEncoderBackend for NvencHardwareEncoder {
         else {
             warn!(
                 damaged_frame_id,
-                "damaged frame is outside the encoder's timestamp window; skipping nvEncInvalidateRefFrames"
+                "damaged frame is outside the encoder's timestamp window; requesting a fallback keyframe"
             );
-            return Ok(());
+            return Ok(false);
         };
+        if self.sessions.is_empty() {
+            warn!(
+                damaged_frame_id,
+                "no active NVENC session can invalidate reference frames; requesting a fallback keyframe"
+            );
+            return Ok(false);
+        }
+        let mut all_executed = true;
         for session in &self.sessions {
             // SAFETY: Calls an NVENC entry point with the live session handle and pointers to valid
             // stack parameter blocks created by this encoder.
@@ -2044,11 +2062,12 @@ impl VideoEncoderBackend for NvencHardwareEncoder {
                 warn!(
                     damaged_frame_id,
                     status = st,
-                    "nvEncInvalidateRefFrames failed; the next periodic intra refresh will recover"
+                    "nvEncInvalidateRefFrames failed; requesting a fallback keyframe"
                 );
+                all_executed = false;
             }
         }
-        Ok(())
+        Ok(all_executed)
     }
 
     fn last_invalidation(&self) -> Option<ReferenceInvalidationRecord> {
@@ -2242,7 +2261,7 @@ impl VideoEncoderBackend for SyntheticVideoEncoder {
         &mut self,
         damaged_frame_id: u32,
         last_good_frame_id: u32,
-    ) -> Result<(), EncoderError> {
+    ) -> Result<bool, EncoderError> {
         // Record the request even when the driver call is skipped or fails.
         self.last_invalidation = Some(ReferenceInvalidationRecord {
             damaged_frame_id,
@@ -2250,7 +2269,7 @@ impl VideoEncoderBackend for SyntheticVideoEncoder {
         });
         self.invalidation_count += 1;
         self.pending_ref_recovery = true;
-        Ok(())
+        Ok(true)
     }
 
     fn last_invalidation(&self) -> Option<ReferenceInvalidationRecord> {
@@ -2258,26 +2277,102 @@ impl VideoEncoderBackend for SyntheticVideoEncoder {
     }
 }
 
-/// Selects the hardware NVENC encoder when `nvEncodeAPI64.dll` and a D3D11 device are available,
-/// otherwise falls back to `SyntheticVideoEncoder` (test bitstreams, NOT decodable video).
+/// Selects the hardware NVENC encoder when `nvEncodeAPI64.dll` and a D3D11 device are available.
 ///
-/// The fallback is also used when `try_create` fails; failures are logged so a streaming session
-/// that cannot open hardware encoding is diagnosable from logs.
+/// The synthetic test encoder (deterministic test bitstreams, NOT decodable video) is only
+/// returned when `allow_synthetic_test` is explicitly true. Production callers receive a concrete
+/// `EncoderError` instead of a synthetic payload generator.
+pub fn create_best_encoder_checked(
+    config: NvencSessionConfig,
+    d3d11_device_ptr: *mut c_void,
+    allow_synthetic_test: bool,
+) -> Result<Box<dyn VideoEncoderBackend>, EncoderError> {
+    if d3d11_device_ptr.is_null() {
+        if allow_synthetic_test {
+            warn!("no D3D11 device available; using the explicit synthetic test encoder");
+            return Ok(Box::new(SyntheticVideoEncoder::new(config)));
+        }
+        return Err(EncoderError::NvencLibraryUnavailable(
+            "hardware NVENC encoder unavailable: no D3D11 device".into(),
+        ));
+    }
+    match NvencHardwareEncoder::try_create(config.clone(), d3d11_device_ptr) {
+        Ok(hw) => Ok(Box::new(hw)),
+        Err(err) if allow_synthetic_test => {
+            error!(
+                "hardware NVENC unavailable ({err}); using the explicit synthetic test encoder - the stream will NOT be decodable video"
+            );
+            Ok(Box::new(SyntheticVideoEncoder::new(config)))
+        }
+        Err(err) => {
+            error!("hardware NVENC encoder unavailable: {err}");
+            Err(err)
+        }
+    }
+}
+
+/// Selects the hardware NVENC encoder when `nvEncodeAPI64.dll` and a D3D11 device are available.
+///
+/// Production callers never receive the synthetic test encoder: when hardware encoding cannot be
+/// created the returned backend reports `is_hardware() == false` and fails encoding with the
+/// concrete error, so callers such as the desktop backend fall back to a decodable software path
+/// instead of streaming synthetic payloads. Use [`create_best_encoder_checked`] with an explicit
+/// test mode to opt into the synthetic encoder.
 pub fn create_best_encoder(
     config: NvencSessionConfig,
     d3d11_device_ptr: *mut c_void,
 ) -> Box<dyn VideoEncoderBackend> {
-    if d3d11_device_ptr.is_null() {
-        warn!("no D3D11 device available; using the synthetic test encoder");
-        return Box::new(SyntheticVideoEncoder::new(config));
-    }
-    match NvencHardwareEncoder::try_create(config.clone(), d3d11_device_ptr) {
-        Ok(hw) => Box::new(hw),
-        Err(err) => {
-            error!(
-                "hardware NVENC unavailable ({err}); using the synthetic test encoder - the stream will NOT be decodable video"
-            );
-            Box::new(SyntheticVideoEncoder::new(config))
-        }
+    match create_best_encoder_checked(config.clone(), d3d11_device_ptr, false) {
+        Ok(encoder) => encoder,
+        Err(err) => Box::new(UnavailableEncoder {
+            config,
+            error: err.to_string(),
+        }),
     }
 }
+
+/// Backend placeholder returned by [`create_best_encoder`] when hardware NVENC is unavailable.
+///
+/// It never produces synthetic payloads: `is_hardware()` is false and `encode_frame` returns the
+/// stored concrete error.
+struct UnavailableEncoder {
+    config: NvencSessionConfig,
+    error: String,
+}
+
+impl VideoEncoderBackend for UnavailableEncoder {
+    fn config(&self) -> &NvencSessionConfig {
+        &self.config
+    }
+
+    fn backend_name(&self) -> &'static str {
+        "unavailable"
+    }
+
+    fn reconfigure(&mut self, _config: NvencSessionConfig) -> Result<(), EncoderError> {
+        Err(EncoderError::NvencLibraryUnavailable(self.error.clone()))
+    }
+
+    fn encode_frame(
+        &mut self,
+        _frame: &CapturedFrame,
+        _force_idr: bool,
+    ) -> Result<Vec<EncodedFrameOutput>, EncoderError> {
+        Err(EncoderError::NvencLibraryUnavailable(self.error.clone()))
+    }
+
+    fn invalidate_reference_frames(
+        &mut self,
+        _damaged_frame_id: u32,
+        _last_good_frame_id: u32,
+    ) -> Result<bool, EncoderError> {
+        Ok(false)
+    }
+
+    fn last_invalidation(&self) -> Option<ReferenceInvalidationRecord> {
+        None
+    }
+}
+
+#[cfg(test)]
+mod f06_tests;
