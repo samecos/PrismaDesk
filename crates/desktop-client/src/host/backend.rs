@@ -237,11 +237,14 @@ pub trait HostBackend: Send {
     /// Re-enumerates the physical displays currently attached to the operating system.
     ///
     /// Called on the media thread at a fixed interval during an authenticated session. The
-    /// returned topology is only an observation: implementations must not modify the committed
-    /// session topology, session-owned virtual IDD outputs or their ownership. Returning an
-    /// error tells the session to keep its previous topology until the next fixed poll. The
-    /// default implementation reports the cached [`Self::topology`], so platforms without OS
-    /// polling produce no hotplug events.
+    /// returned topology feeds the session's two-poll debounce: implementations must not modify
+    /// the committed session topology, session-owned virtual IDD outputs or their ownership.
+    /// They may refresh backend-private capture routing state as part of a complete snapshot
+    /// (for example DXGI output bindings and display identity / rectangle lookup tables).
+    /// Returning an error, including for an incomplete snapshot, tells the session to keep its
+    /// previous topology, clear any unconfirmed physical candidate and retry on the next fixed
+    /// poll. The default implementation reports the cached [`Self::topology`], so platforms
+    /// without OS polling produce no hotplug events.
     fn enumerate_physical_topology(&mut self) -> Result<DisplayTopology, String> {
         Ok(self.topology())
     }
