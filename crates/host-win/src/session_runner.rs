@@ -30,7 +30,7 @@
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -84,6 +84,9 @@ pub enum HostError {
     /// Encoder creation, reconfiguration or encoding error.
     #[error("encoder error: {0}")]
     Encoder(#[from] crate::encode_nvenc::EncoderError),
+    /// Every active video track exhausted its independent capture/encode failure budget.
+    #[error("host capture/encode failed: {0}")]
+    AllVideoTracksFailed(String),
     /// Virtual-display / IDD control error.
     #[error("virtual display error: {0}")]
     VirtualDisplay(#[from] crate::virtual_display::VirtualDisplayError),
@@ -307,6 +310,58 @@ struct TrackState {
     target: CaptureTarget,
     /// Dedicated encoder session; dropping it closes the encoder.
     encoder: Box<dyn VideoEncoderBackend>,
+    /// Independent capture/encode health and quarantine state.
+    health: TrackHealth,
+}
+
+/// Consecutive capture / encode failures before one track is quarantined.
+const MAX_MEDIA_FAILURES: u32 = 60;
+
+/// Per-track media health. Quarantined tracks are skipped until track configuration is refreshed.
+#[derive(Debug, Default)]
+struct TrackHealth {
+    attempts: u64,
+    failures: u64,
+    consecutive_failures: u32,
+    last_capture: Option<Duration>,
+    max_capture: Duration,
+    last_error: Option<String>,
+    quarantined: bool,
+}
+
+impl TrackHealth {
+    fn record_success(&mut self, elapsed: Duration) {
+        self.attempts = self.attempts.saturating_add(1);
+        self.consecutive_failures = 0;
+        self.last_capture = Some(elapsed);
+        self.max_capture = self.max_capture.max(elapsed);
+        self.last_error = None;
+    }
+
+    /// Records one failed attempt and returns true only when this crosses the quarantine budget.
+    fn record_failure(&mut self, elapsed: Duration, error: &str) -> bool {
+        self.attempts = self.attempts.saturating_add(1);
+        self.failures = self.failures.saturating_add(1);
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        self.last_capture = Some(elapsed);
+        self.max_capture = self.max_capture.max(elapsed);
+        self.last_error = Some(error.to_owned());
+        if self.consecutive_failures >= MAX_MEDIA_FAILURES {
+            let newly_quarantined = !self.quarantined;
+            self.quarantined = true;
+            newly_quarantined
+        } else {
+            false
+        }
+    }
+
+    fn failure_rate(&self) -> f64 {
+        if self.attempts == 0 {
+            0.0
+        } else {
+            self.failures as f64 / self.attempts as f64
+        }
+    }
 }
 
 /// Failed authentications tolerated per observed direct peer IP inside [`AUTH_FAILURE_WINDOW`]
@@ -704,7 +759,8 @@ impl HostSessionEngine {
     ///
     /// # Errors
     ///
-    /// Returns an error when the capture backend cannot enumerate displays during initialization.
+    /// Returns an error when the capture backend cannot enumerate displays or an initial track
+    /// cannot create its required encoder during initialization.
     pub fn new(
         config: HostConfig,
         capture: Box<dyn FrameCaptureBackend>,
@@ -772,7 +828,17 @@ impl HostSessionEngine {
             clipboard,
             last_clipboard: None,
         };
-        engine.ensure_tracks();
+        let initial_actions = engine.ensure_tracks();
+        if let Some(reason) = initial_actions.into_iter().find_map(|action| match action {
+            SessionOutboundAction::Control(ControlMessage::AuthResult {
+                accepted: false,
+                reason,
+                ..
+            }) => Some(reason),
+            _ => None,
+        }) {
+            return Err(HostError::Encoder(EncoderError::InvalidConfig(reason)));
+        }
         Ok(engine)
     }
 
@@ -887,6 +953,8 @@ impl HostSessionEngine {
             {
                 let track_id = *track_id;
                 track.target = target;
+                // A new track configuration is an explicit opportunity to retry a quarantined backend.
+                track.health = TrackHealth::default();
                 let curr_cfg = track.encoder.config();
                 if curr_cfg.width != disp.width || curr_cfg.height != disp.height {
                     let resized_cfg = NvencSessionConfig::negotiate(
@@ -973,6 +1041,7 @@ impl HostSessionEngine {
                     display_id,
                     target,
                     encoder,
+                    health: TrackHealth::default(),
                 },
             );
         }
@@ -1862,8 +1931,8 @@ impl HostSessionEngine {
     /// Builds a periodic A/V clock correlation anchor tying the host's shared monotonic clock
     /// (`capture_pts_us`) to the latest video `frame_id` and `audio_sequence`.
     ///
-    /// Returns `None` until the session is authenticated. The first track supplies the frame ID;
-    /// with no tracks the message reports `track_id = 1` and `video_frame_id = 0`.
+    /// Returns `None` until the session is authenticated. The first non-quarantined track supplies
+    /// the frame ID; with no healthy track the message reports `track_id = 1` and `video_frame_id = 0`.
     pub fn build_media_sync_clock(&self) -> Option<ControlMessage> {
         if !self.is_authenticated() {
             return None;
@@ -1871,7 +1940,7 @@ impl HostSessionEngine {
         let (track_id, video_frame_id) = self
             .tracks
             .iter()
-            .next()
+            .find(|(_, track)| !track.health.quarantined)
             .map(|(&tid, tr)| (tid, tr.encoder.last_frame_id()))
             .unwrap_or((1, 0));
         Some(ControlMessage::MediaSyncClock {
@@ -1922,6 +1991,7 @@ impl HostSessionEngine {
         let targets: Vec<(u16, CaptureTarget)> = self
             .tracks
             .iter()
+            .filter(|(_, track)| !track.health.quarantined)
             .map(|(id, track)| (*id, track.target))
             .collect();
         // Multi-display (`N > 1`) and ultra-high-refresh (`> 120Hz`) use `timeout_ms = 0` on
@@ -1937,29 +2007,78 @@ impl HostSessionEngine {
                 CaptureTarget::DesktopDisplay { display_id } => display_id as u64,
                 CaptureTarget::SeamlessWindow { hwnd, .. } => hwnd,
             };
-            match self.capture.capture_next_frame(target, timeout_ms)? {
-                Some(mut frame) => {
+            let started = Instant::now();
+            match self.capture.capture_next_frame(target, timeout_ms) {
+                Ok(Some(mut frame)) => {
                     // All tracks sampled in one tick share the same presentation timestamp.
                     frame.capture_timestamp_us = tick_pts_us;
                     if let Some(cursor) = frame.cursor_update.clone() {
                         out.cursors.push(cursor);
                     }
-                    if let Some(track) = self.tracks.get_mut(&track_id) {
-                        for encoded in track.encoder.encode_frame(&frame, false)? {
-                            out.frames.push(TrackFrame {
+                    let Some(track) = self.tracks.get_mut(&track_id) else {
+                        continue;
+                    };
+                    match track.encoder.encode_frame(&frame, false) {
+                        Ok(encoded_frames) => {
+                            track.health.record_success(started.elapsed());
+                            for encoded in encoded_frames {
+                                out.frames.push(TrackFrame {
+                                    track_id,
+                                    frame: encoded,
+                                });
+                            }
+                        }
+                        Err(err) => {
+                            Self::record_media_failure(
                                 track_id,
-                                frame: encoded,
-                            });
+                                track.display_id,
+                                &mut track.health,
+                                started.elapsed(),
+                                &err,
+                            );
                         }
                     }
                 }
-                None => {
+                Ok(None) => {
+                    if let Some(track) = self.tracks.get_mut(&track_id) {
+                        track.health.record_success(started.elapsed());
+                    }
                     // Initial / pointer-only / keepalive cursor state without a new desktop image.
                     if let Some(cursor) = self.capture.take_cursor_update(surface_id) {
                         out.cursors.push(cursor);
                     }
                 }
+                Err(err) => {
+                    if let Some(track) = self.tracks.get_mut(&track_id) {
+                        Self::record_media_failure(
+                            track_id,
+                            track.display_id,
+                            &mut track.health,
+                            started.elapsed(),
+                            &err,
+                        );
+                    }
+                }
             }
+        }
+
+        // Quarantined tracks stay configured (preserving track IDs and encoder state) but are
+        // no longer polled. Only when every active track has exhausted its own failure budget
+        // does the media session terminate with every failing track reported.
+        if !self.tracks.is_empty() && self.tracks.values().all(|track| track.health.quarantined) {
+            let failures = self
+                .tracks
+                .iter()
+                .map(|(track_id, track)| {
+                    format!(
+                        "track {track_id} (display {}): {}",
+                        track.display_id,
+                        track.health.last_error.as_deref().unwrap_or("quarantined")
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(HostError::AllVideoTracksFailed(failures));
         }
 
         if include_audio {
@@ -1985,6 +2104,39 @@ impl HostSessionEngine {
         out.seamless_events = diffs;
 
         Ok(out)
+    }
+
+    /// Records one per-track capture or encode failure, logging the running failure rate and
+    /// the quarantine transition once the independent consecutive-failure budget is exhausted.
+    fn record_media_failure(
+        track_id: u16,
+        display_id: u32,
+        health: &mut TrackHealth,
+        elapsed: Duration,
+        error: &dyn std::fmt::Display,
+    ) {
+        let detail = error.to_string();
+        let newly_quarantined = health.record_failure(elapsed, &detail);
+        let failures = health.consecutive_failures;
+        if failures == 1 || failures % 10 == 0 {
+            warn!(
+                track_id,
+                display_id,
+                failures,
+                failure_rate = health.failure_rate(),
+                capture_ms = health.last_capture.map_or(0, |elapsed| elapsed.as_millis()),
+                "capture/encode failed: {detail}"
+            );
+        }
+        if newly_quarantined {
+            warn!(
+                track_id,
+                display_id,
+                failures,
+                failure_rate = health.failure_rate(),
+                "video track quarantined after independent failure budget"
+            );
+        }
     }
 
     /// Shared retransmit cache handle for the media pipeline (records shards without the engine lock).
@@ -2469,14 +2621,36 @@ impl PeerLiveness {
 /// audio/clipboard/sync-clock helper, and a frame-paced capture task that runs FEC packetization
 /// on the blocking pool. The control loop ends when a newer session preempts this one, when
 /// receive errors persist for `RECV_ERROR_STREAK_TIMEOUT`, or when the peer is silent for
-/// `PEER_SILENCE_TIMEOUT`. All tasks are aborted and awaited before returning so the engine
+/// `PEER_SILENCE_TIMEOUT`. When every active video track exhausts its failure budget, the
+/// media task reports the terminal failure over the reliable control FIFO, waits for the
+/// egress flush barrier, and then signals the control loop to end the session. All tasks are
+/// aborted and awaited before returning so the engine
 /// (encoders, keys, privacy curtains, display mode guard) is dropped before the next session
 /// starts.
 ///
 /// # Errors
 ///
 /// Returns an error when the transport race fails, the host engine cannot be initialized,
-/// hardware encoding is required but no hardware track exists, or control handling fails.
+/// hardware encoding is required but no hardware track exists, control handling fails, or
+/// every active video track exhausts its capture/encode failure budget.
+async fn deliver_engine_initialization_failure(
+    transport: &HybridSessionTransport,
+    error: &HostError,
+) {
+    let reason = error.to_string();
+    let rejection = ControlMessage::AuthResult {
+        accepted: false,
+        reason,
+        host_gpu_name: String::new(),
+        topology: None,
+    };
+    // The egress pipeline has not started yet, so awaiting this reliable send flushes the only
+    // outbound item before the caller drops the transport and closes the session.
+    if let Err(send_error) = transport.send_control(&rejection).await {
+        warn!("failed to deliver engine initialization rejection: {send_error}");
+    }
+}
+
 async fn run_peer_session(
     config: HostConfig,
     session_id: u64,
@@ -2517,15 +2691,24 @@ async fn run_peer_session(
     // Ownership is claimed only after authentication so an unauthenticated peer cannot preempt
     // a live session.
     let mut ownership_claimed = false;
-    let mut initial_engine = HostSessionEngine::new_platform_best(config)?;
-    // Production sessions never stream synthetic test payloads even when the legacy config flag
-    // `require_hardware_encoder` is false: new_platform_best already refuses a missing hardware
-    // encoder and this guard keeps every active track hardware-backed.
-    if !initial_engine.all_tracks_hardware() {
-        return Err(HostError::Encoder(EncoderError::InvalidConfig(
-            "hardware NVENC encoder required but unavailable".into(),
-        )));
-    }
+    let initialized = HostSessionEngine::new_platform_best(config).and_then(|engine| {
+        // Production sessions never stream synthetic test payloads even when the legacy config
+        // flag is false: every active track must remain hardware-backed.
+        if engine.all_tracks_hardware() {
+            Ok(engine)
+        } else {
+            Err(HostError::Encoder(EncoderError::InvalidConfig(
+                "hardware NVENC encoder required but unavailable".into(),
+            )))
+        }
+    });
+    let mut initial_engine = match initialized {
+        Ok(engine) => engine,
+        Err(error) => {
+            deliver_engine_initialization_failure(&transport, &error).await;
+            return Err(error);
+        }
+    };
     initial_engine.set_session_id(session_id);
     let media = Arc::clone(&initial_engine.media);
     let engine = Arc::new(Mutex::new(initial_engine));
@@ -2548,6 +2731,9 @@ async fn run_peer_session(
     let (retransmit_tx, mut retransmit_rx) = tokio::sync::mpsc::channel::<EgressItem>(8);
     // One queued frame at most: the media task waits instead of piling up multi-megabyte batches.
     let (media_tx, mut media_rx) = tokio::sync::mpsc::channel::<EgressItem>(1);
+    // Set only after the media task flushed its terminal rejection through the reliable control
+    // FIFO; the control loop watches it to stop the session and tear down all tasks.
+    let session_terminated = Arc::new(AtomicBool::new(false));
     let egress_task = {
         let transport = Arc::clone(&transport);
         let media = Arc::clone(&media);
@@ -2631,12 +2817,16 @@ async fn run_peer_session(
         let engine = Arc::clone(&engine);
         let transport = Arc::clone(&transport);
         let control_tx = control_tx.clone();
+        let session_terminated = Arc::clone(&session_terminated);
         tokio::spawn(async move {
             let mut audio_tick = tokio::time::interval(Duration::from_millis(5));
             audio_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut tick_count: u64 = 0;
             loop {
                 audio_tick.tick().await;
+                if session_terminated.load(Ordering::Acquire) {
+                    break;
+                }
                 if transport.active_path().is_none() {
                     continue;
                 }
@@ -2686,6 +2876,8 @@ async fn run_peer_session(
         let engine = Arc::clone(&engine);
         let transport = Arc::clone(&transport);
         let media = Arc::clone(&media);
+        let control_tx = control_tx.clone();
+        let session_terminated = Arc::clone(&session_terminated);
         tokio::spawn(async move {
             let mut media_tick = tokio::time::interval(frame_period);
             // Never burst to catch up: a late tick just means the next frame is captured late.
@@ -2695,17 +2887,41 @@ async fn run_peer_session(
                 if transport.active_path().is_none() {
                     continue;
                 }
-                let (epoch, cache, raw) = {
+                let capture_result = {
                     let mut guard = engine.lock();
                     if !guard.can_stream() {
                         continue;
                     }
                     match guard.capture_and_encode_video_only() {
-                        Ok(raw) => (media.current(), guard.retransmit_cache(), raw),
-                        Err(err) => {
-                            warn!("media tick failed: {err}");
-                            continue;
+                        Ok(raw) => Ok((media.current(), guard.retransmit_cache(), raw)),
+                        Err(err) => Err(err),
+                    }
+                };
+                let (epoch, cache, raw) = match capture_result {
+                    Ok(tick) => tick,
+                    Err(HostError::AllVideoTracksFailed(reason)) => {
+                        // Every active track is quarantined: report the terminal failure over the
+                        // reliable control FIFO (never a droppable video/retransmit path) and wait
+                        // for the egress flush barrier before ending the media task.
+                        let rejection = ControlMessage::AuthResult {
+                            accepted: false,
+                            reason: format!("host capture/encode failed: {reason}"),
+                            host_gpu_name: String::new(),
+                            topology: None,
+                        };
+                        let _ = control_tx.send(EgressItem::Control(rejection));
+                        let (flush_tx, flush_rx) = tokio::sync::oneshot::channel();
+                        if control_tx.send(EgressItem::Flush(flush_tx)).is_ok() {
+                            let _ =
+                                tokio::time::timeout(Duration::from_millis(300), flush_rx).await;
                         }
+                        session_terminated.store(true, Ordering::Release);
+                        warn!(session_id, "all active video tracks failed; ending session");
+                        break;
+                    }
+                    Err(err) => {
+                        warn!("media tick failed: {err}");
+                        continue;
                     }
                 };
 
@@ -2819,6 +3035,10 @@ async fn run_peer_session(
                     session_id,
                     "superseded by a newer remote session; ending session"
                 );
+                break;
+            }
+            if session_terminated.load(Ordering::Acquire) {
+                info!(session_id, "all active video tracks failed; ending session");
                 break;
             }
             let silence_left = liveness.silence_remaining(Instant::now());
@@ -2967,7 +3187,14 @@ async fn run_peer_session(
     let _ = media_task.await;
     let _ = audio_aux_task.await;
     let _ = egress_task.await;
-    control_result
+    match control_result {
+        Ok(()) if session_terminated.load(Ordering::Acquire) => {
+            Err(HostError::AllVideoTracksFailed(
+                "all active video tracks exhausted their failure budget".into(),
+            ))
+        }
+        other => other,
+    }
 }
 
 #[cfg(test)]
@@ -2978,7 +3205,8 @@ mod tests {
     use super::*;
     use std::net::Ipv4Addr;
 
-    use prismadesk_proto::{AudioCodec, SessionViewMode, TransportTier, WindowBounds};
+    use crate::capture_dxgi_wgc::{CaptureError, CapturedFrame};
+    use prismadesk_proto::{AudioCodec, InputEvent, SessionViewMode, TransportTier, WindowBounds};
 
     #[test]
     fn privacy_session_reports_emergency_unlock_without_another_request() {
@@ -4129,6 +4357,102 @@ mod tests {
         assert!(tick.frames.is_empty() && tick.audio_packets.is_empty());
     }
 
+    #[tokio::test]
+    async fn f06_encoder_init_failure_reaches_client_without_synthetic_media() {
+        let session_id = 0xF06A;
+        let client_key = DeviceIdentity::generate();
+        let host_key = DeviceIdentity::generate();
+        let client_socket = Arc::new(HybridSessionTransport::bind_any_ipv4(0).unwrap());
+        let host_socket = Arc::new(HybridSessionTransport::bind_any_ipv4(0).unwrap());
+        let client_addr = SocketAddr::new(
+            Ipv4Addr::LOCALHOST.into(),
+            client_socket.local_addr().unwrap().port(),
+        );
+        let client_cipher = Arc::new(
+            SessionCipher::from_ecdh(&client_key, &host_key.public_bytes(), session_id, true)
+                .unwrap(),
+        );
+        let host_cipher = Arc::new(
+            SessionCipher::from_ecdh(&host_key, &client_key.public_bytes(), session_id, false)
+                .unwrap(),
+        );
+        let client = Arc::new(HybridSessionTransport::new(
+            client_socket,
+            session_id,
+            "f06-client",
+            client_cipher,
+            1,
+        ));
+        let host = Arc::new(HybridSessionTransport::new(
+            host_socket,
+            session_id,
+            "f06-host",
+            host_cipher,
+            1,
+        ));
+        host.set_direct_peer(client_addr, prismadesk_proto::TransportTier::LanDirect);
+
+        // Use the real constructor with capture enumeration succeeding and a production device
+        // marker. The checked encoder factory must reject the missing device instead of creating
+        // its synthetic test encoder.
+        let capture = Box::new(SyntheticTestCaptureBackend::new(
+            640,
+            360,
+            "NVIDIA GeForce RTX 5070 Ti",
+        ));
+        let audio = Box::new(VirtualSilentAudioCapturer::new(
+            AudioCaptureConfig::default(),
+        ));
+        let initialized = HostSessionEngine::new(
+            HostConfig::default(),
+            capture,
+            audio,
+            GpuCapabilityProfile::rtx_5070_ti(),
+            Some(std::ptr::null_mut()),
+        );
+        let init_error = match initialized {
+            Ok(engine) => panic!(
+                "production initialization unexpectedly created tracks {:?} (hardware={})",
+                engine.track_ids(),
+                engine.all_tracks_hardware()
+            ),
+            Err(error) => error,
+        };
+        let expected_reason = init_error.to_string();
+        assert!(
+            expected_reason.contains("video track 0 hardware encoder unavailable"),
+            "constructor must preserve the concrete track failure: {expected_reason}"
+        );
+
+        deliver_engine_initialization_failure(&host, &init_error).await;
+        let event = tokio::time::timeout(Duration::from_secs(2), client.recv_event())
+            .await
+            .expect("client must receive the initialization rejection")
+            .expect("receive rejection");
+        match event {
+            InboundMediaEvent::Control(ControlMessage::AuthResult {
+                accepted: false,
+                reason,
+                ..
+            }) => assert_eq!(reason, expected_reason),
+            other => panic!("expected a concrete AuthResult rejection, got {other:?}"),
+        }
+
+        // A retransmitted reliable rejection is valid, but no synthetic video or other media may
+        // follow the failed constructor.
+        loop {
+            match tokio::time::timeout(Duration::from_millis(50), client.recv_event()).await {
+                Err(_) => break,
+                Ok(Ok(InboundMediaEvent::Control(ControlMessage::AuthResult {
+                    accepted: false,
+                    ..
+                }))) => {}
+                Ok(Ok(other)) => panic!("unexpected event after initialization failure: {other:?}"),
+                Ok(Err(error)) => panic!("receive after initialization failure failed: {error}"),
+            }
+        }
+    }
+
     fn temp_identity_dir(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "prismadesk-host-{name}-{}-{}",
@@ -4354,5 +4678,392 @@ mod tests {
             "concurrent creations must converge on one persisted identity"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Dual-display synthetic capture backend with per-display failure injection and poll counts.
+    struct FaultyDualDisplayCapture {
+        inner: SyntheticTestCaptureBackend,
+        failing_displays: Arc<Mutex<std::collections::BTreeSet<u32>>>,
+        capture_attempts: Arc<Mutex<BTreeMap<u32, u64>>>,
+    }
+
+    impl FaultyDualDisplayCapture {
+        fn new(
+            failing_displays: Arc<Mutex<std::collections::BTreeSet<u32>>>,
+            capture_attempts: Arc<Mutex<BTreeMap<u32, u64>>>,
+        ) -> Self {
+            Self {
+                inner: SyntheticTestCaptureBackend::new_multi(
+                    &[(96, 64), (96, 64)],
+                    "NVIDIA GeForce RTX 5070 Ti",
+                ),
+                failing_displays,
+                capture_attempts,
+            }
+        }
+    }
+
+    impl FrameCaptureBackend for FaultyDualDisplayCapture {
+        fn enumerate_displays(&self) -> Result<prismadesk_proto::DisplayTopology, CaptureError> {
+            self.inner.enumerate_displays()
+        }
+
+        fn capture_next_frame(
+            &mut self,
+            target: CaptureTarget,
+            timeout_ms: u32,
+        ) -> Result<Option<CapturedFrame>, CaptureError> {
+            if let CaptureTarget::DesktopDisplay { display_id } = target {
+                *self.capture_attempts.lock().entry(display_id).or_insert(0) += 1;
+                if self.failing_displays.lock().contains(&display_id) {
+                    return Err(CaptureError::Platform(format!(
+                        "simulated capture failure on display {display_id}"
+                    )));
+                }
+            }
+            self.inner.capture_next_frame(target, timeout_ms)
+        }
+
+        fn reconfigure_target(&mut self, target: CaptureTarget) -> Result<(), CaptureError> {
+            self.inner.reconfigure_target(target)
+        }
+    }
+
+    /// Synthetic encoder that always fails as if the hardware encoder timed out.
+    struct TimedOutEncoder {
+        config: NvencSessionConfig,
+        attempts: Arc<AtomicU64>,
+    }
+
+    impl VideoEncoderBackend for TimedOutEncoder {
+        fn config(&self) -> &NvencSessionConfig {
+            &self.config
+        }
+
+        fn reconfigure(&mut self, config: NvencSessionConfig) -> Result<(), EncoderError> {
+            self.config = config;
+            Ok(())
+        }
+
+        fn encode_frame(
+            &mut self,
+            _frame: &CapturedFrame,
+            _force_idr: bool,
+        ) -> Result<Vec<EncodedFrameOutput>, EncoderError> {
+            self.attempts.fetch_add(1, Ordering::Relaxed);
+            Err(EncoderError::InvalidConfig(
+                "simulated encoder timeout".into(),
+            ))
+        }
+
+        fn invalidate_reference_frames(
+            &mut self,
+            _damaged_frame_id: u32,
+            _last_good_frame_id: u32,
+        ) -> Result<bool, EncoderError> {
+            Ok(false)
+        }
+
+        fn last_invalidation(&self) -> Option<crate::encode_nvenc::ReferenceInvalidationRecord> {
+            None
+        }
+    }
+
+    fn dual_display_engine(
+        failing_displays: Arc<Mutex<std::collections::BTreeSet<u32>>>,
+        capture_attempts: Arc<Mutex<BTreeMap<u32, u64>>>,
+    ) -> HostSessionEngine {
+        let capture = Box::new(FaultyDualDisplayCapture::new(
+            failing_displays,
+            capture_attempts,
+        ));
+        let mut engine = HostSessionEngine::new(
+            HostConfig {
+                access_password: Some("s04-pw".into()),
+                dry_run_power: true,
+                ..HostConfig::default()
+            },
+            capture,
+            Box::new(VirtualSilentAudioCapturer::new(
+                AudioCaptureConfig::default(),
+            )),
+            GpuCapabilityProfile::rtx_5070_ti(),
+            None,
+        )
+        .expect("dual-display synthetic engine");
+        let session_id = 0x504;
+        engine.set_session_id(session_id);
+        let actions = engine
+            .handle_control_message(ControlMessage::Authenticate {
+                device_id: "s04-client".into(),
+                password_proof_sha256: compute_salted_password_proof_sha256("s04-pw", session_id),
+                requested_mode: SessionViewMode::FullDesktop {
+                    active_display_ids: vec![0, 1],
+                },
+            })
+            .expect("authenticate dual-display session");
+        assert!(
+            actions.iter().any(|a| matches!(
+                a,
+                SessionOutboundAction::Control(ControlMessage::AuthResult { accepted: true, .. })
+            )),
+            "dual-display authentication must be accepted"
+        );
+        assert_eq!(engine.track_ids(), vec![1, 2]);
+        engine
+    }
+
+    fn capture_attempts_for(
+        capture_attempts: &Arc<Mutex<BTreeMap<u32, u64>>>,
+        display_id: u32,
+    ) -> u64 {
+        capture_attempts
+            .lock()
+            .get(&display_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn input_batch_tick(surface_id: u64) -> ControlMessage {
+        ControlMessage::InputBatch(vec![InputEvent::MouseMoveAbsolute {
+            surface_id,
+            norm_x: 0.5,
+            norm_y: 0.5,
+        }])
+    }
+
+    #[test]
+    fn s04_faulty_track_encode_timeout_is_quarantined_while_healthy_track_and_input_continue() {
+        let failing_displays = Arc::new(Mutex::new(std::collections::BTreeSet::new()));
+        let capture_attempts = Arc::new(Mutex::new(BTreeMap::new()));
+        let mut engine =
+            dual_display_engine(Arc::clone(&failing_displays), Arc::clone(&capture_attempts));
+
+        // Track 1 (display 0) times out on every encode; track 2 (display 1) stays healthy.
+        let config = engine.track_encoder(1).expect("track 1").config().clone();
+        let encode_attempts = Arc::new(AtomicU64::new(0));
+        engine.tracks.get_mut(&1).expect("track 1").encoder = Box::new(TimedOutEncoder {
+            config,
+            attempts: Arc::clone(&encode_attempts),
+        });
+
+        for tick in 1..=u64::from(MAX_MEDIA_FAILURES) {
+            let raw = engine
+                .capture_and_encode_video_only()
+                .expect("faulty track must not abort the tick");
+            assert!(
+                raw.frames.iter().any(|frame| frame.track_id == 2),
+                "tick {tick}: healthy track must keep emitting frames"
+            );
+            assert!(
+                raw.frames.iter().all(|frame| frame.track_id != 1),
+                "tick {tick}: timed-out track must not emit frames"
+            );
+            assert_eq!(engine.track_ids(), vec![1, 2], "tracks stay configured");
+            engine
+                .handle_control_message(input_batch_tick(1))
+                .expect("input batch accepted while one track fails");
+            assert_eq!(
+                engine.input_injector().injected_count(),
+                tick,
+                "input must be delivered on every tick"
+            );
+        }
+        assert_eq!(
+            encode_attempts.load(Ordering::Relaxed),
+            u64::from(MAX_MEDIA_FAILURES),
+            "timed-out track is attempted once per tick until quarantine"
+        );
+        assert_eq!(
+            capture_attempts_for(&capture_attempts, 0),
+            u64::from(MAX_MEDIA_FAILURES)
+        );
+        let clock = engine.build_media_sync_clock().expect("sync clock");
+        assert!(
+            matches!(
+                clock,
+                ControlMessage::MediaSyncClock {
+                    track_id: 2,
+                    video_frame_id,
+                    ..
+                } if video_frame_id > 0
+            ),
+            "sync clock must select the healthy track"
+        );
+
+        // After quarantine the faulty track is skipped without being removed; the healthy track
+        // still produces frames and input keeps flowing.
+        let after = engine
+            .capture_and_encode_video_only()
+            .expect("quarantined track must keep the session alive");
+        assert!(!after.frames.is_empty());
+        assert!(after.frames.iter().all(|frame| frame.track_id == 2));
+        assert_eq!(engine.track_ids(), vec![1, 2]);
+        assert_eq!(
+            encode_attempts.load(Ordering::Relaxed),
+            u64::from(MAX_MEDIA_FAILURES),
+            "quarantined track must not be encoded again"
+        );
+        assert_eq!(
+            capture_attempts_for(&capture_attempts, 0),
+            u64::from(MAX_MEDIA_FAILURES),
+            "quarantined track must not be captured again"
+        );
+        assert!(
+            capture_attempts_for(&capture_attempts, 1) > u64::from(MAX_MEDIA_FAILURES),
+            "healthy track keeps being captured"
+        );
+        engine
+            .handle_control_message(input_batch_tick(0))
+            .expect("input batch accepted after quarantine");
+        assert_eq!(
+            engine.input_injector().injected_count(),
+            u64::from(MAX_MEDIA_FAILURES) + 1
+        );
+    }
+
+    #[test]
+    fn s04_faulty_track_capture_failure_is_quarantined_without_stopping_healthy_track() {
+        let failing_displays = Arc::new(Mutex::new(std::collections::BTreeSet::new()));
+        let capture_attempts = Arc::new(Mutex::new(BTreeMap::new()));
+        let mut engine =
+            dual_display_engine(Arc::clone(&failing_displays), Arc::clone(&capture_attempts));
+
+        // Display 0 fails in capture; intermittent failures below the consecutive budget must not
+        // quarantine the track: 59 failures, one successful capture, then 59 more failures.
+        failing_displays.lock().insert(0);
+        for tick in 1..MAX_MEDIA_FAILURES {
+            let raw = engine
+                .capture_and_encode_video_only()
+                .expect("capture failure below budget must not abort the tick");
+            assert!(raw.frames.iter().all(|frame| frame.track_id == 2));
+            assert!(raw.frames.iter().any(|frame| frame.track_id == 2));
+            assert_eq!(capture_attempts_for(&capture_attempts, 0), u64::from(tick));
+        }
+        failing_displays.lock().remove(&0);
+        let recovered = engine
+            .capture_and_encode_video_only()
+            .expect("recovered capture tick");
+        assert!(recovered.frames.iter().any(|frame| frame.track_id == 1));
+        assert!(recovered.frames.iter().any(|frame| frame.track_id == 2));
+        assert_eq!(engine.track_ids(), vec![1, 2]);
+
+        failing_displays.lock().insert(0);
+        let start = capture_attempts_for(&capture_attempts, 0);
+        for tick in 1..MAX_MEDIA_FAILURES {
+            let raw = engine
+                .capture_and_encode_video_only()
+                .expect("capture failure below budget must not abort the tick");
+            assert!(raw.frames.iter().all(|frame| frame.track_id == 2));
+            assert!(raw.frames.iter().any(|frame| frame.track_id == 2));
+            assert_eq!(
+                capture_attempts_for(&capture_attempts, 0),
+                start + u64::from(tick)
+            );
+        }
+        // The 60th consecutive failure exhausts display 0's track and quarantines only it.
+        let raw = engine
+            .capture_and_encode_video_only()
+            .expect("quarantine tick keeps healthy track running");
+        assert!(raw.frames.iter().all(|frame| frame.track_id == 2));
+        assert!(raw.frames.iter().any(|frame| frame.track_id == 2));
+        let quarantined_attempts = capture_attempts_for(&capture_attempts, 0);
+        assert_eq!(quarantined_attempts, start + u64::from(MAX_MEDIA_FAILURES));
+
+        let after = engine
+            .capture_and_encode_video_only()
+            .expect("healthy track continues after quarantine");
+        assert!(!after.frames.is_empty());
+        assert!(after.frames.iter().all(|frame| frame.track_id == 2));
+        assert_eq!(engine.track_ids(), vec![1, 2]);
+        assert_eq!(
+            capture_attempts_for(&capture_attempts, 0),
+            quarantined_attempts,
+            "quarantined track must no longer be captured"
+        );
+        assert!(
+            capture_attempts_for(&capture_attempts, 1) > u64::from(MAX_MEDIA_FAILURES),
+            "healthy display keeps being captured"
+        );
+    }
+
+    #[test]
+    fn s04_all_tracks_failing_returns_terminal_error_after_quarantine_budget() {
+        let failing_displays = Arc::new(Mutex::new(std::collections::BTreeSet::from([0u32])));
+        let capture_attempts = Arc::new(Mutex::new(BTreeMap::new()));
+        let mut engine =
+            dual_display_engine(Arc::clone(&failing_displays), Arc::clone(&capture_attempts));
+        // Track 1 fails in capture (display 0) while track 2 fails in encode (display 1).
+        let config = engine.track_encoder(2).expect("track 2").config().clone();
+        let encode_attempts = Arc::new(AtomicU64::new(0));
+        engine.tracks.get_mut(&2).expect("track 2").encoder = Box::new(TimedOutEncoder {
+            config,
+            attempts: Arc::clone(&encode_attempts),
+        });
+
+        for tick in 1..MAX_MEDIA_FAILURES {
+            let raw = engine
+                .capture_and_encode_video_only()
+                .expect("failures below the budget must not end the tick");
+            assert!(
+                raw.frames.is_empty(),
+                "tick {tick}: no healthy track should remain"
+            );
+        }
+        assert_eq!(engine.track_ids(), vec![1, 2]);
+
+        let terminal = match engine.capture_and_encode_video_only() {
+            Ok(_) => panic!("all tracks quarantined must return the terminal error"),
+            Err(error) => error,
+        };
+        match terminal {
+            HostError::AllVideoTracksFailed(reason) => {
+                assert!(
+                    reason.contains("track 1 (display 0)")
+                        && reason.contains("simulated capture failure on display 0"),
+                    "missing track 1 failure detail: {reason}"
+                );
+                assert!(
+                    reason.contains("track 2 (display 1)")
+                        && reason.contains("simulated encoder timeout"),
+                    "missing track 2 failure detail: {reason}"
+                );
+            }
+            other => panic!("expected AllVideoTracksFailed, got {other:?}"),
+        }
+        assert_eq!(
+            capture_attempts_for(&capture_attempts, 0),
+            u64::from(MAX_MEDIA_FAILURES)
+        );
+        assert_eq!(
+            capture_attempts_for(&capture_attempts, 1),
+            u64::from(MAX_MEDIA_FAILURES)
+        );
+        assert_eq!(
+            encode_attempts.load(Ordering::Relaxed),
+            u64::from(MAX_MEDIA_FAILURES)
+        );
+
+        // The terminal failure is sticky and quarantined tracks are never polled again.
+        assert!(matches!(
+            engine.capture_and_encode_video_only(),
+            Err(HostError::AllVideoTracksFailed(_))
+        ));
+        assert!(matches!(
+            engine.produce_media_tick(),
+            Err(HostError::AllVideoTracksFailed(_))
+        ));
+        assert_eq!(
+            capture_attempts_for(&capture_attempts, 0),
+            u64::from(MAX_MEDIA_FAILURES)
+        );
+        assert_eq!(
+            capture_attempts_for(&capture_attempts, 1),
+            u64::from(MAX_MEDIA_FAILURES)
+        );
+        assert_eq!(
+            encode_attempts.load(Ordering::Relaxed),
+            u64::from(MAX_MEDIA_FAILURES)
+        );
     }
 }
