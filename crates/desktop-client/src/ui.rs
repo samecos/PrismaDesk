@@ -69,8 +69,8 @@ use crate::viewer::connection_recovery::{
 };
 use crate::viewer::track_metrics::{TrackActivity, redacted_report};
 use crate::viewer::{
-    self, ConnectRequest, DisplayStateDelta, MultiTrackSink, RemoteCursorSlot, Route,
-    ViewerSession, ViewerSinks,
+    self, ConnectRequest, DisplayStateDelta, MultiTrackSink, RemoteCursorSlot,
+    RemoteCursorSnapshot, Route, ViewerSession, ViewerSinks,
 };
 
 #[path = "cursor_cache.rs"]
@@ -637,8 +637,8 @@ struct Viewer {
     satellites_open: bool,
     /// Subscribed `(track_id, display_id)` set last applied to the satellite windows.
     satellite_track_displays: Vec<(u16, u32)>,
-    /// Last cursor tuple `(surface_id, x, y, shape_hash, visible)` forwarded to satellite windows.
-    last_cursor_seq_sent: (u64, i32, i32, u64, bool),
+    /// Last cursor dedup key forwarded to satellite windows, if any.
+    last_cursor_key_sent: Option<SatelliteCursorDedupKey>,
     /// Display `surface_id` most recently targeted by the pointer.
     surface_id: u64,
     /// Last ordered preferred display IDs seen in the host topology, used to detect hotplug.
@@ -2189,7 +2189,7 @@ impl DesktopApp {
                         satellites_rx: sat_rx,
                         satellites_open: false,
                         satellite_track_displays: Vec::new(),
-                        last_cursor_seq_sent: (u64::MAX, 0, 0, 0, false),
+                        last_cursor_key_sent: None,
                         surface_id: primary_surface,
                         last_topology_display_ids: initial_display_ids,
                         privacy_mode_active: false,
@@ -2599,9 +2599,15 @@ impl DesktopApp {
             // Synchronize the hardware cursor with native satellite windows.
             if viewer.satellites_open {
                 let cur = viewer.remote.cursor.snapshot();
-                let cur_key = (cur.surface_id, cur.x, cur.y, cur.shape_hash, cur.visible);
-                if cur.has_updates && cur_key != viewer.last_cursor_seq_sent {
-                    viewer.last_cursor_seq_sent = cur_key;
+                let window_generation = u32::try_from(cur.surface_id)
+                    .ok()
+                    .and_then(|display_id| viewer.satellites.window_generation(display_id));
+                if let Some(cur_key) = satellite_cursor_update_due(
+                    &cur,
+                    viewer.last_cursor_key_sent,
+                    window_generation,
+                ) {
+                    viewer.last_cursor_key_sent = Some(cur_key);
                     viewer.satellites.update_cursor(SatelliteCursorUpdate {
                         surface_id: cur.surface_id,
                         x: cur.x,
@@ -5434,6 +5440,54 @@ fn selection_label(selection: DisplaySelection) -> String {
     }
 }
 
+/// Deduplication key for cursor updates forwarded to native satellite windows.
+///
+/// Includes whether a decoded bitmap was available so a later refresh for the same shape hash
+/// is forwarded, and the target window generation so a replaced or recreated window receives
+/// the current cursor even when pointer position and shape are unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SatelliteCursorDedupKey {
+    surface_id: u64,
+    x: i32,
+    y: i32,
+    shape_hash: u64,
+    shape_available: bool,
+    visible: bool,
+    window_generation: Option<u64>,
+}
+
+impl SatelliteCursorDedupKey {
+    /// Builds a dedup key from a cursor snapshot and the target window generation.
+    fn from_snapshot(snapshot: &RemoteCursorSnapshot, window_generation: Option<u64>) -> Self {
+        Self {
+            surface_id: snapshot.surface_id,
+            x: snapshot.x,
+            y: snapshot.y,
+            shape_hash: snapshot.shape_hash,
+            shape_available: snapshot.shape.is_some(),
+            visible: snapshot.visible,
+            window_generation,
+        }
+    }
+}
+
+/// Returns the new dedup key when a cursor snapshot must be forwarded to satellite windows.
+///
+/// Snapshots without any update yet are never forwarded. Otherwise the key changes when
+/// position, visibility, shape hash, bitmap availability (for example a refresh restoring a
+/// previously missing bitmap) or the current window generation changes.
+fn satellite_cursor_update_due(
+    snapshot: &RemoteCursorSnapshot,
+    previous: Option<SatelliteCursorDedupKey>,
+    window_generation: Option<u64>,
+) -> Option<SatelliteCursorDedupKey> {
+    if !snapshot.has_updates {
+        return None;
+    }
+    let key = SatelliteCursorDedupKey::from_snapshot(snapshot, window_generation);
+    (previous != Some(key)).then_some(key)
+}
+
 /// Returns whether open satellite windows must resynchronize after a mapping receipt, a
 /// usable-display-set change, or a remote topology / local monitor change.
 fn should_resync_satellites(
@@ -6716,6 +6770,91 @@ mod tests {
         assert_eq!(chord_received[0], chord);
         assert_eq!(chord_received[1], chord_releases);
         assert_eq!(chord_received[2], chord);
+    }
+
+    #[test]
+    fn satellite_cursor_dedup_key_tracks_bitmap_availability_and_window_generation() {
+        use crate::viewer::DecodedCursorShape;
+
+        let shape = Arc::new(DecodedCursorShape {
+            width: 4,
+            height: 4,
+            hotspot_x: 1,
+            hotspot_y: 1,
+            rgba: vec![255; 4 * 4 * 4],
+        });
+        let snapshot = |shape_hash: u64,
+                        shape: Option<Arc<DecodedCursorShape>>,
+                        visible: bool| RemoteCursorSnapshot {
+            has_updates: true,
+            surface_id: 10,
+            x: 100,
+            y: 200,
+            visible,
+            shape_hash,
+            shape,
+        };
+
+        // No cursor update has arrived yet, so nothing is forwarded.
+        assert_eq!(
+            satellite_cursor_update_due(&RemoteCursorSnapshot::default(), None, Some(1)),
+            None
+        );
+
+        // The first update records shape availability and the current window generation.
+        let first_snapshot = snapshot(77, None, true);
+        let first_key = satellite_cursor_update_due(&first_snapshot, None, Some(1))
+            .expect("first cursor update is forwarded");
+        assert!(!first_key.shape_available);
+        assert_eq!(first_key.window_generation, Some(1));
+        assert_eq!(
+            satellite_cursor_update_due(&first_snapshot, Some(first_key), Some(1)),
+            None,
+            "identical snapshot and window generation stay deduplicated"
+        );
+
+        // A bitmap refresh for the same shape hash (None -> Some) must be forwarded.
+        let refreshed = snapshot(77, Some(Arc::clone(&shape)), true);
+        let refreshed_key = satellite_cursor_update_due(&refreshed, Some(first_key), Some(1))
+            .expect("bitmap availability change must resend");
+        assert!(refreshed_key.shape_available);
+        assert_eq!(refreshed_key.shape_hash, 77);
+
+        // Losing the bitmap for the same hash must be forwarded so the window falls back.
+        let missing = snapshot(77, None, true);
+        let missing_key = satellite_cursor_update_due(&missing, Some(refreshed_key), Some(1))
+            .expect("losing the bitmap must resend for the default-arrow fallback");
+        assert!(!missing_key.shape_available);
+
+        // A replaced satellite window (new generation) receives the same cursor again.
+        let replaced = satellite_cursor_update_due(&missing, Some(missing_key), Some(2))
+            .expect("new window generation must receive the current cursor");
+        assert_eq!(replaced.window_generation, Some(2));
+        assert_eq!(
+            satellite_cursor_update_due(&missing, Some(replaced), Some(2)),
+            None
+        );
+
+        // Remote-initiated hiding remains a distinct update with visible=false preserved.
+        let hidden = snapshot(77, None, false);
+        let hidden_key = satellite_cursor_update_due(&hidden, Some(replaced), Some(2))
+            .expect("visibility change must be forwarded");
+        assert!(!hidden_key.visible);
+        assert_eq!(
+            satellite_cursor_update_due(&hidden, Some(hidden_key), Some(2)),
+            None
+        );
+
+        // Window generation presence (open vs absent) and pointer position both participate.
+        assert!(
+            satellite_cursor_update_due(&hidden, Some(hidden_key), None).is_some(),
+            "window generation presence participates in the dedup key"
+        );
+        let moved = RemoteCursorSnapshot {
+            x: 101,
+            ..hidden.clone()
+        };
+        assert!(satellite_cursor_update_due(&moved, Some(hidden_key), Some(2)).is_some());
     }
 
     #[test]

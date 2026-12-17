@@ -117,6 +117,101 @@ pub struct SatelliteCursorUpdate {
     pub shape: Option<SatelliteCursorBitmap>,
 }
 
+/// Owned native cursor handle stored in the per-window FIFO cache.
+///
+/// The raw handle is copied out for `SetCursor`; the owned value destroys the native resource
+/// when its cache entry is evicted, replaced, or cleared during teardown.
+trait OwnedCursorHandle: Sized {
+    /// Copyable native handle used by the window procedure.
+    type Raw: Copy + PartialEq;
+
+    /// Creates an owned handle from a decoded bitmap, returning `None` when invalid or on
+    /// native resource creation failure.
+    fn create(bitmap: &SatelliteCursorBitmap) -> Option<Self>;
+
+    /// Returns the raw native handle.
+    fn raw(&self) -> Self::Raw;
+}
+
+/// Per-window satellite cursor visibility and shape-handle cache.
+///
+/// The cache follows the same 64-entry FIFO policy as the host sender and UI receiver: a new
+/// shape hash at capacity evicts exactly the oldest entry (destroying its native handle), and
+/// existing entries keep their insertion order. An update whose shape hash is not cached always
+/// selects `default_arrow` instead of leaving a stale cursor active.
+struct SatelliteCursorState<T: OwnedCursorHandle> {
+    /// Whether the remote host currently wants the cursor visible.
+    visible: bool,
+    /// Raw handle currently selected for `WM_SETCURSOR`.
+    current: T::Raw,
+    /// Shared stock arrow used as the default and cache-miss fallback.
+    default_arrow: T::Raw,
+    /// Owned handle FIFO keyed by shape hash (capacity 64 by default).
+    cache: crate::ui::cursor_cache::CursorShapeFifo<T>,
+}
+
+impl<T: OwnedCursorHandle> SatelliteCursorState<T> {
+    /// Creates an empty cursor state selecting `default_arrow`.
+    fn new(default_arrow: T::Raw) -> Self {
+        Self {
+            visible: true,
+            current: default_arrow,
+            default_arrow,
+            cache: crate::ui::cursor_cache::CursorShapeFifo::default(),
+        }
+    }
+
+    /// Applies one cursor update, caching a new bitmap when present and selecting the cached
+    /// handle for its hash or falling back to the default arrow on a miss.
+    fn apply(&mut self, cur: &SatelliteCursorUpdate) {
+        self.visible = cur.visible;
+        if let Some(bitmap) = &cur.shape
+            && self.cache.get(cur.shape_hash).is_none()
+            && let Some(handle) = T::create(bitmap)
+        {
+            if let Some((_evicted_hash, evicted)) = self.cache.insert(cur.shape_hash, handle) {
+                if self.current == evicted.raw() {
+                    self.current = self.default_arrow;
+                }
+                // `evicted` drops here, releasing its native icon handle.
+            }
+        }
+        self.current = self
+            .cache
+            .get(cur.shape_hash)
+            .map(|cached| cached.raw())
+            .unwrap_or(self.default_arrow);
+    }
+
+    /// Returns whether the host currently wants the cursor shown.
+    fn visible(&self) -> bool {
+        self.visible
+    }
+
+    /// Returns the raw handle selected for the current shape or the default arrow fallback.
+    fn current(&self) -> T::Raw {
+        self.current
+    }
+
+    /// Drops every cached shape handle and restores the default arrow.
+    fn clear(&mut self) {
+        self.cache.clear();
+        self.current = self.default_arrow;
+    }
+
+    /// Returns the number of cached shape handles.
+    #[cfg(test)]
+    fn cached_len(&self) -> usize {
+        self.cache.len()
+    }
+
+    /// Returns whether `shape_hash` has a cached handle.
+    #[cfg(test)]
+    fn is_cached(&self, shape_hash: u64) -> bool {
+        self.cache.get(shape_hash).is_some()
+    }
+}
+
 /// Stable identity plus full rectangle of one local physical monitor.
 ///
 /// Two placements compare equal only when the same physical display identity still occupies the
@@ -894,6 +989,33 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
         }
     }
 
+    /// Owned Win32 `HCURSOR` cached by shape hash; destroys the icon when evicted or cleared.
+    struct OwnedCursor(HCURSOR);
+
+    impl super::OwnedCursorHandle for OwnedCursor {
+        type Raw = HCURSOR;
+
+        fn create(bitmap: &SatelliteCursorBitmap) -> Option<Self> {
+            create_win32_hcursor(bitmap).map(Self)
+        }
+
+        fn raw(&self) -> HCURSOR {
+            self.0
+        }
+    }
+
+    impl Drop for OwnedCursor {
+        fn drop(&mut self) {
+            if !self.0.0.is_null() {
+                // SAFETY: the handle was created by `create_win32_hcursor` and is owned solely
+                // by this cache entry; destroying it exactly once here releases the OS resource.
+                unsafe {
+                    let _ = DestroyIcon(HICON(self.0.0));
+                }
+            }
+        }
+    }
+
     /// Mutable per-HWND state owned strictly by the window's thread and referenced via `GWLP_USERDATA`.
     struct WndProcState {
         /// Remote display identifier for emitted events and window updates.
@@ -933,14 +1055,8 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
         ime_caret_client: POINT,
         /// Bitmask of pressed mouse buttons that currently hold `SetCapture`.
         buttons_mask: u8,
-        /// Whether the OS cursor should be shown over the client area.
-        cursor_visible: bool,
-        /// `HCURSOR` currently selected on `WM_SETCURSOR`.
-        current_cursor: HCURSOR,
-        /// Shared stock arrow cursor used as the fallback and default.
-        default_arrow: HCURSOR,
-        /// Shape-hash to owned `HCURSOR` cache; entries are destroyed on eviction/teardown.
-        cursor_cache: HashMap<u64, HCURSOR>,
+        /// Visibility, selected handle and 64-entry FIFO shape cache for hardware cursors.
+        cursor_state: super::SatelliteCursorState<OwnedCursor>,
     }
 
     impl WndProcState {
@@ -960,22 +1076,6 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
             };
             self.viewport =
                 compute_aspect_viewport(self.client_w.max(1), self.client_h.max(1), fw, fh);
-        }
-
-        /// Destroys every cached `HCURSOR` (they are owned by this window) and resets the current
-        /// cursor to the default arrow.
-        fn destroy_cached_cursors(&mut self) {
-            for (_, hcur) in self.cursor_cache.drain() {
-                if !hcur.0.is_null() {
-                    // SAFETY: each cached handle was created by `CreateIconIndirect` in
-                    // `create_win32_hcursor` and is not selected into any window class or
-                    // currently displayed cursor after this point.
-                    unsafe {
-                        let _ = DestroyIcon(HICON(hcur.0));
-                    }
-                }
-            }
-            self.current_cursor = self.default_arrow;
         }
     }
 
@@ -1429,7 +1529,7 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
             mailbox.present_done.notify_all();
         }
         drop(presenter);
-        wnd_state.destroy_cached_cursors();
+        wnd_state.cursor_state.clear();
         // SAFETY: this thread owns `hwnd`; clearing `GWLP_USERDATA` prevents messages generated
         // during `DestroyWindow` from reaching the soon-to-be-dropped `WndProcState`.
         unsafe {
@@ -1561,10 +1661,7 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
                 y: (init_ch / 2) as i32,
             },
             buttons_mask: 0,
-            cursor_visible: true,
-            current_cursor: default_arrow,
-            default_arrow,
-            cursor_cache: HashMap::new(),
+            cursor_state: super::SatelliteCursorState::new(default_arrow),
         });
 
         let title_w = to_utf16_nul(&spec.window_title());
@@ -1854,27 +1951,15 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
         }
     }
 
-    /// Applies a cursor shape/visibility update to the window's cached `HCURSOR` state and asks
-    /// the window to repaint its cursor immediately.
+    /// Applies a cursor shape/visibility update to the window's cursor state and asks the
+    /// window to repaint its cursor immediately.
     ///
-    /// Caches up to 64 cursors keyed by `shape_hash`; reaching the limit destroys all cached
-    /// handles before inserting the new one. The posted `WM_SETCURSOR` with `HTCLIENT` forces
-    /// `SetCursor` to run again even if the mouse has not moved.
+    /// Shape handles are kept in the shared 64-entry FIFO cache: a new hash at capacity evicts
+    /// only the oldest handle, and a hash that is not cached falls back to the default arrow.
+    /// The posted `WM_SETCURSOR` with `HTCLIENT` forces `SetCursor` to run again even if the
+    /// mouse has not moved.
     fn apply_cursor_update(hwnd: HWND, state: &mut WndProcState, cur: SatelliteCursorUpdate) {
-        state.cursor_visible = cur.visible;
-        if let Some(bmp) = cur.shape {
-            if !state.cursor_cache.contains_key(&cur.shape_hash)
-                && let Some(hcur) = create_win32_hcursor(&bmp)
-            {
-                if state.cursor_cache.len() >= 64 {
-                    state.destroy_cached_cursors();
-                }
-                state.cursor_cache.insert(cur.shape_hash, hcur);
-            }
-        }
-        if let Some(&cached) = state.cursor_cache.get(&cur.shape_hash) {
-            state.current_cursor = cached;
-        }
+        state.cursor_state.apply(&cur);
         // Trigger immediate cursor refresh if the pointer is currently inside this window.
         // SAFETY: `hwnd` is live and posting `WM_SETCURSOR` with `HTCLIENT` simply re-runs the
         // window procedure's cursor selection; failure is ignored.
@@ -2094,8 +2179,8 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
             WM_SETCURSOR => {
                 let hit_test = (lparam.0 & 0xFFFF) as u32;
                 if hit_test == HTCLIENT {
-                    if st.cursor_visible {
-                        SetCursor(Some(st.current_cursor));
+                    if st.cursor_state.visible() {
+                        SetCursor(Some(st.cursor_state.current()));
                     } else {
                         SetCursor(None);
                     }
@@ -3623,6 +3708,134 @@ mod tests {
         assert_eq!(decode_ime_result_utf16(&[], 8), "");
         // Unpaired surrogates decode to U+FFFD instead of failing.
         assert_eq!(decode_ime_result_utf16(&[0xD83D], 2), "\u{FFFD}");
+    }
+
+    #[test]
+    fn satellite_cursor_cache_evicts_only_oldest_and_selects_default_arrow_on_miss() {
+        use std::cell::RefCell;
+
+        thread_local! {
+            static NEXT_RAW: RefCell<u64> = RefCell::new(0x100);
+            static DESTROYED: RefCell<Vec<u64>> = RefCell::new(Vec::new());
+        }
+        NEXT_RAW.with(|next| *next.borrow_mut() = 0x100);
+        DESTROYED.with(|destroyed| destroyed.borrow_mut().clear());
+
+        struct TestCursor(u64);
+
+        impl OwnedCursorHandle for TestCursor {
+            type Raw = u64;
+
+            fn create(bitmap: &SatelliteCursorBitmap) -> Option<Self> {
+                if bitmap.width == 0 || bitmap.height == 0 {
+                    return None;
+                }
+                let raw = NEXT_RAW.with(|next| {
+                    let mut next = next.borrow_mut();
+                    let raw = *next;
+                    *next += 1;
+                    raw
+                });
+                Some(Self(raw))
+            }
+
+            fn raw(&self) -> u64 {
+                self.0
+            }
+        }
+
+        impl Drop for TestCursor {
+            fn drop(&mut self) {
+                DESTROYED.with(|destroyed| destroyed.borrow_mut().push(self.0));
+            }
+        }
+
+        let bitmap = |width: u16, height: u16| SatelliteCursorBitmap {
+            width,
+            height,
+            hotspot_x: 0,
+            hotspot_y: 0,
+            rgba: vec![255; usize::from(width) * usize::from(height) * 4],
+        };
+        let update = |shape_hash: u64, shape: Option<SatelliteCursorBitmap>, visible: bool| {
+            SatelliteCursorUpdate {
+                surface_id: 7,
+                x: 10,
+                y: 20,
+                visible,
+                shape_hash,
+                shape,
+            }
+        };
+
+        const DEFAULT: u64 = 0x1234;
+        let mut state = SatelliteCursorState::<TestCursor>::new(DEFAULT);
+        assert!(state.visible());
+        assert_eq!(state.current(), DEFAULT);
+
+        // A shapeless update for an unknown hash falls back to the default arrow.
+        state.apply(&update(1, None, true));
+        assert_eq!(state.current(), DEFAULT);
+        assert!(!state.is_cached(1));
+
+        // A bitmap rejected by the handle backend also falls back to the default arrow.
+        state.apply(&update(2, Some(bitmap(0, 4)), true));
+        assert_eq!(state.current(), DEFAULT);
+        assert!(!state.is_cached(2));
+
+        // 64 distinct shapes fill the cache; each becomes the selected handle.
+        let mut raws = Vec::new();
+        for hash in 100..164u64 {
+            state.apply(&update(hash, Some(bitmap(4, 4)), true));
+            let raw = state.current();
+            assert_ne!(raw, DEFAULT);
+            assert!(state.is_cached(hash));
+            raws.push(raw);
+        }
+        assert_eq!(state.cached_len(), 64);
+
+        // A 65th shape evicts exactly the oldest handle (hash 100), not the whole table.
+        state.apply(&update(164, Some(bitmap(4, 4)), true));
+        assert_eq!(state.cached_len(), 64);
+        assert!(!state.is_cached(100));
+        assert!(state.is_cached(101));
+        assert!(state.is_cached(164));
+        let new_raw = state.current();
+        DESTROYED.with(|destroyed| {
+            assert_eq!(destroyed.borrow().as_slice(), &[raws[0]]);
+        });
+
+        // A miss for the evicted hash falls back to the default arrow instead of keeping the
+        // previous shape active; a still-cached hash resolves its original handle.
+        state.apply(&update(100, None, true));
+        assert_eq!(state.current(), DEFAULT);
+        state.apply(&update(101, None, true));
+        assert_eq!(state.current(), raws[1]);
+
+        // Re-supplying the evicted bitmap caches it again and evicts only the next oldest.
+        state.apply(&update(100, Some(bitmap(4, 4)), true));
+        assert!(state.is_cached(100));
+        assert!(!state.is_cached(101));
+        assert!(state.is_cached(102));
+        assert_eq!(state.cached_len(), 64);
+
+        // Visibility is tracked independently so a remote-initiated hide still resolves the
+        // cached shape and `WM_SETCURSOR` can hide the OS cursor.
+        state.apply(&update(164, None, false));
+        assert!(!state.visible());
+        assert_eq!(state.current(), new_raw);
+        state.apply(&update(164, None, true));
+        assert!(state.visible());
+
+        // Teardown clears every cached handle and restores the default arrow.
+        state.clear();
+        assert_eq!(state.cached_len(), 0);
+        assert_eq!(state.current(), DEFAULT);
+        DESTROYED.with(|destroyed| {
+            assert_eq!(destroyed.borrow().len(), 66);
+            assert_eq!(destroyed.borrow()[0], raws[0]);
+            assert_eq!(destroyed.borrow()[1], raws[1]);
+        });
     }
 
     #[cfg(windows)]
