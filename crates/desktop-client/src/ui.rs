@@ -40,6 +40,10 @@ use tokio::sync::mpsc;
 use tracing::warn;
 
 use crate::audio_out::{AudioPlayer, AvSyncClock};
+use crate::clipboard_dispatch::{
+    ClipboardDispatchScope, ClipboardOrigin, ClipboardTarget, dispatch_local_clipboard,
+    format_push_notice, paste_key_targets,
+};
 use crate::config::{
     self, AppConfig, MAX_SUPPORTED_BITRATE_KBPS, MAX_SUPPORTED_FPS, MIN_SUPPORTED_BITRATE_KBPS,
     MIN_SUPPORTED_FPS, ManualPeer, RoleMode, ServerSettings, generate_random_password,
@@ -49,6 +53,9 @@ use crate::discovery::{Beacon, DiscoveredPeer, Discovery};
 use crate::host::{HostAgent, HostStatus, backend_factory, settings_from_config};
 use crate::hotkey_grab::{GrabbedEvent, OperatorHotkeyAction, SystemChordGrabber};
 use crate::input::{self, HeldInputTracker, PointerTracker};
+use crate::input_target::{
+    FocusOwner, InputRoute, InputTargetState, ReleaseTargets, SessionId, release_targets,
+};
 use crate::satellite_win::{
     SatelliteCursorBitmap, SatelliteCursorUpdate, SatelliteInputEvent, SatelliteWindowManager,
 };
@@ -320,6 +327,8 @@ struct Notice {
 
 /// One active remote-control session inside the multi-session operator cockpit.
 struct Viewer {
+    /// Stable session identifier used to keep input targeting independent of tab indices.
+    session_id: SessionId,
     /// Underlying session with its video tracks, audio packets, clipboard queue and cursor slot.
     remote: ViewerSession,
     /// Cached remote cursor texture and the shape hash it was uploaded for.
@@ -352,8 +361,6 @@ struct Viewer {
     satellites_rx: std_mpsc::Receiver<SatelliteInputEvent>,
     /// Whether native satellite windows are currently open for this session.
     satellites_open: bool,
-    /// Display id of the satellite window that currently holds OS focus, if any.
-    satellite_focused_display: Option<u32>,
     /// Last cursor tuple `(surface_id, x, y, shape_hash, visible)` forwarded to satellite windows.
     last_cursor_seq_sent: (u64, i32, i32, u64, bool),
     /// Display `surface_id` most recently targeted by the pointer.
@@ -403,6 +410,31 @@ enum WorkerEvent {
     Failed(String),
 }
 
+/// Adapts one connected viewer's live clipboard policy and underlying client session to the
+/// pure per-target clipboard dispatcher.
+struct SessionClipboardTarget<'a> {
+    /// Policy chosen in the live remote toolbar for this session.
+    policy: ClipboardPolicy,
+    /// Underlying session whose checked `send_clipboard` enforces policy and size limits.
+    session: &'a Arc<prismadesk_client_core::ClientSession>,
+}
+
+impl ClipboardTarget for SessionClipboardTarget<'_> {
+    fn clipboard_policy(&self) -> ClipboardPolicy {
+        self.policy
+    }
+
+    fn send_clipboard(
+        &self,
+        payload: ClipboardPayload,
+    ) -> Result<(), prismadesk_client_core::ClientError> {
+        // Keep the session's firewall policy in sync with the toolbar selection before the
+        // checked send so a policy changed in this frame cannot leave a stale permit window.
+        self.session.set_clipboard_policy(self.policy);
+        self.session.send_clipboard(payload)
+    }
+}
+
 /// Root `eframe::App` state for the desktop operator cockpit.
 pub struct DesktopApp {
     /// Active configuration, replaced from `draft` when the settings page is saved.
@@ -431,6 +463,10 @@ pub struct DesktopApp {
     sessions: Vec<Viewer>,
     /// Index into `sessions` of the session shown on the remote page.
     active_session_idx: usize,
+    /// Monotonic allocator for stable per-session identifiers.
+    next_session_id: u64,
+    /// Connected session order, active tab and focus claims used for input/chord routing.
+    input_targets: InputTargetState,
     /// Simultaneous Broadcast Mode (`Ctrl+Alt+Shift+B`): dispatches keyboard, chords, IME, and
     /// clipboard paste across ALL connected sessions in parallel.
     broadcast_input: bool,
@@ -558,6 +594,8 @@ impl DesktopApp {
             last_refresh: None,
             sessions: Vec::new(),
             active_session_idx: 0,
+            next_session_id: 1,
+            input_targets: InputTargetState::new(),
             broadcast_input: false,
             connecting: None,
             pending_manual_pin: None,
@@ -882,17 +920,9 @@ impl DesktopApp {
         if let Some(grabber) = &self.chord_grabber {
             grabber.set_grab_enabled(false);
         }
+        let force = self.broadcast_input;
         for viewer in &mut self.sessions {
-            let mut held_batch = viewer.held_inputs.release_all();
-            let mut should_release =
-                viewer.captured || self.broadcast_input || held_batch.len() > 1;
-            let session = Arc::clone(&viewer.remote.session);
-            uncapture_with_release(&mut should_release, |mod_batch| {
-                let mut out = std::mem::take(&mut held_batch);
-                out.extend(mod_batch);
-                let _ = session.send_input_batch(out);
-            });
-            viewer.captured = false;
+            release_viewer_input(viewer, force);
         }
     }
 
@@ -964,21 +994,27 @@ impl DesktopApp {
 
     /// Disconnects and removes the session at `idx`.
     ///
-    /// Releases modifiers if the session was captured, drops the viewer (which stops its audio
-    /// player and satellite windows) and clamps `active_session_idx`. Leaving the last session
-    /// switches the remote page back to the devices page.
+    /// Releases held inputs and modifiers on the removed session (including satellite-window
+    /// input that did not set `captured`), drops the viewer (which stops its audio player and
+    /// satellite windows) and keeps the active tab on the same stable session when an earlier
+    /// session was removed. Leaving the last session switches the remote page back to the
+    /// devices page.
     fn disconnect_session(&mut self, idx: usize) {
         if idx >= self.sessions.len() {
             return;
         }
+        let removed_id = self.sessions[idx].session_id;
+        let was_active = self.input_targets.active() == Some(removed_id);
+        let was_focused = matches!(
+            self.input_targets.focus_owner(),
+            Some(FocusOwner::Satellite { session, .. }) if session == removed_id
+        );
         let mut viewer = self.sessions.remove(idx);
-        let session = Arc::clone(&viewer.remote.session);
-        uncapture_with_release(&mut viewer.captured, |batch| {
-            let _ = session.send_input_batch(batch);
-        });
+        release_viewer_input(&mut viewer, was_active || was_focused);
         viewer.remote.session.disconnect();
         drop(viewer);
 
+        let new_active = self.input_targets.remove_session(removed_id);
         if self.sessions.is_empty() {
             self.active_session_idx = 0;
             if self.page == Page::Remote {
@@ -986,8 +1022,10 @@ impl DesktopApp {
             }
             // Never leave the operator inside a chrome-less fullscreen with no session.
             self.set_fullscreen(false);
-        } else if self.active_session_idx >= self.sessions.len() {
-            self.active_session_idx = self.sessions.len() - 1;
+        } else {
+            self.active_session_idx = new_active
+                .and_then(|id| self.sessions.iter().position(|v| v.session_id == id))
+                .unwrap_or_else(|| idx.min(self.sessions.len() - 1));
         }
     }
 
@@ -997,6 +1035,7 @@ impl DesktopApp {
         for viewer in self.sessions.drain(..) {
             viewer.remote.session.disconnect();
         }
+        self.input_targets.clear_sessions();
         self.active_session_idx = 0;
         if self.page == Page::Remote {
             self.page = Page::Devices;
@@ -1004,18 +1043,110 @@ impl DesktopApp {
         self.set_fullscreen(false);
     }
 
-    /// Sends a control message to the active session, or broadcasts across ALL connected sessions
-    /// when `self.broadcast_input` is active.
+    /// Resolves the current input destination from the focused window and broadcast flag.
+    fn target_route(&self) -> InputRoute {
+        self.input_targets.resolve(self.broadcast_input)
+    }
+
+    /// Returns the `(active_idx, broadcast)` pair expected by `dispatch_input_to_sinks` for the
+    /// current route; `None` means control is paused and nothing may be sent.
+    fn input_dispatch_target(&self) -> Option<(usize, bool)> {
+        let route = self.target_route();
+        match route {
+            InputRoute::Paused => None,
+            InputRoute::Broadcast => Some((0, true)),
+            InputRoute::Single(_) => {
+                let ids: Vec<SessionId> = self.sessions.iter().map(|v| v.session_id).collect();
+                route
+                    .target_indices(&ids)
+                    .first()
+                    .copied()
+                    .map(|idx| (idx, false))
+            }
+        }
+    }
+
+    /// Keeps `active_session_idx` aligned with the stable active session identifier.
+    fn sync_active_session_idx(&mut self) {
+        if let Some(active_id) = self.input_targets.active()
+            && let Some(idx) = self.sessions.iter().position(|v| v.session_id == active_id)
+        {
+            self.active_session_idx = idx;
+            return;
+        }
+        if self.sessions.is_empty() {
+            self.active_session_idx = 0;
+            return;
+        }
+        let idx = self.active_session_idx.min(self.sessions.len() - 1);
+        self.active_session_idx = idx;
+        let id = self.sessions[idx].session_id;
+        self.input_targets.set_active(id);
+    }
+
+    /// Releases the previous input target(s) after a selection or focus transition.
+    fn release_after_target_change(
+        &mut self,
+        old_route: InputRoute,
+        old_focus: Option<FocusOwner>,
+    ) {
+        let new_route = self.target_route();
+        let new_focus = self.input_targets.focus_owner();
+        match release_targets(old_route, new_route, old_focus != new_focus) {
+            ReleaseTargets::None => {}
+            ReleaseTargets::One(id) => {
+                if let Some(viewer) = self.sessions.iter_mut().find(|v| v.session_id == id) {
+                    release_viewer_input(viewer, true);
+                }
+            }
+            ReleaseTargets::All => {
+                for viewer in &mut self.sessions {
+                    release_viewer_input(viewer, true);
+                }
+            }
+        }
+    }
+
+    /// Updates main-window focus attribution and releases any previous target when it moves.
+    fn handle_main_focus_change(&mut self, focused: bool) {
+        let old_route = self.target_route();
+        let old_focus = self.input_targets.focus_owner();
+        self.input_targets.on_main_focus(focused);
+        self.release_after_target_change(old_route, old_focus);
+    }
+
+    /// Updates satellite-window focus attribution and releases the previous target on change.
+    fn apply_satellite_focus_change(
+        &mut self,
+        session_id: SessionId,
+        display_id: u32,
+        focused: bool,
+    ) {
+        let old_route = self.target_route();
+        let old_focus = self.input_targets.focus_owner();
+        self.input_targets
+            .on_satellite_focus(session_id, display_id, focused);
+        self.release_after_target_change(old_route, old_focus);
+    }
+
+    /// Sends a control message to the focused session, or broadcasts across ALL connected
+    /// sessions when `self.broadcast_input` is active. Paused focus attribution sends nothing.
     ///
     /// Send errors are ignored because a session that has stopped accepting messages is detected
     /// and dropped on a later `poll` pass.
     fn send_target_control(&self, msg: ControlMessage) {
-        if self.broadcast_input {
-            for v in &self.sessions {
-                let _ = v.remote.session.send_control(msg.clone());
+        match self.target_route() {
+            InputRoute::Paused => {}
+            InputRoute::Broadcast => {
+                for v in &self.sessions {
+                    let _ = v.remote.session.send_control(msg.clone());
+                }
             }
-        } else if let Some(v) = self.sessions.get(self.active_session_idx) {
-            let _ = v.remote.session.send_control(msg);
+            InputRoute::Single(id) => {
+                if let Some(v) = self.sessions.iter().find(|v| v.session_id == id) {
+                    let _ = v.remote.session.send_control(msg);
+                }
+            }
         }
     }
 
@@ -1026,18 +1157,57 @@ impl DesktopApp {
         self.send_target_control(ControlMessage::InputBatch(batch));
     }
 
+    /// Builds per-target clipboard adapters for every connected session in tab order.
+    fn clipboard_targets(&self) -> Vec<SessionClipboardTarget<'_>> {
+        self.sessions
+            .iter()
+            .map(|viewer| SessionClipboardTarget {
+                policy: viewer.clipboard_policy,
+                session: &viewer.remote.session,
+            })
+            .collect()
+    }
+
+    /// Resolves which sessions receive a manual local clipboard push or paste.
+    ///
+    /// Broadcast mode targets every connected session; otherwise only the focused session
+    /// (focused satellite window or the active tab), and nothing while focus is unknown.
+    fn clipboard_scope(&self) -> ClipboardDispatchScope {
+        match self.target_route() {
+            InputRoute::Paused => ClipboardDispatchScope::None,
+            InputRoute::Broadcast => ClipboardDispatchScope::All,
+            InputRoute::Single(id) => self
+                .sessions
+                .iter()
+                .position(|v| v.session_id == id)
+                .map_or(ClipboardDispatchScope::None, ClipboardDispatchScope::Active),
+        }
+    }
+
     /// Pushes the local OS clipboard to the active session (or all sessions in Broadcast Mode).
     ///
-    /// The active session's clipboard policy gates the action when it is `Disabled`. On Windows
-    /// the native clipboard manager is tried in image PNG, plain text, then HTML order; other
-    /// platforms fall back to `read_os_clipboard_text` and finally `last_local_clipboard`.
-    /// An error notice is shown when the policy is off or the clipboard is empty.
+    /// Every selected session applies its own clipboard policy and checked size validation through
+    /// `send_clipboard`; `Disabled` sessions receive no payload. On Windows the native clipboard
+    /// manager is tried in image PNG, plain text, then HTML order; other platforms fall back to
+    /// `read_os_clipboard_text` and finally `last_local_clipboard`. The notice reports only the
+    /// number of sessions that actually queued the payload and is an error when none did.
     fn push_local_clipboard_to_targets(&mut self) {
-        let policy = self
-            .sessions
-            .get(self.active_session_idx)
-            .map_or(self.cfg.clipboard_policy, |v| v.clipboard_policy);
-        if policy == ClipboardPolicy::Disabled {
+        if self.sessions.is_empty() {
+            return;
+        }
+        let scope = self.clipboard_scope();
+        let any_allowed = match scope {
+            ClipboardDispatchScope::All => self
+                .sessions
+                .iter()
+                .any(|v| v.clipboard_policy != ClipboardPolicy::Disabled),
+            ClipboardDispatchScope::Active(idx) => self
+                .sessions
+                .get(idx)
+                .is_some_and(|v| v.clipboard_policy != ClipboardPolicy::Disabled),
+            ClipboardDispatchScope::None => false,
+        };
+        if !any_allowed {
             self.notify("当前剪贴板策略为 Off，已阻止发送剪贴板", true);
             return;
         }
@@ -1078,13 +1248,12 @@ impl DesktopApp {
         if let ClipboardPayload::PlainText(ref text) = payload {
             self.last_local_clipboard = text.clone();
         }
-        let count = if self.broadcast_input {
-            self.sessions.len()
-        } else {
-            1
+        let result = {
+            let targets = self.clipboard_targets();
+            dispatch_local_clipboard(&targets, scope, ClipboardOrigin::ManualPush, &payload)
         };
-        self.send_target_control(ControlMessage::Clipboard(payload));
-        self.notify(format!("已推送本地剪贴板到 {count} 台远端主机"), false);
+        let (message, is_error) = format_push_notice(&result);
+        self.notify(message, is_error);
     }
 
     /// Opens or closes native D3D11 satellite windows for the active session.
@@ -1107,13 +1276,14 @@ impl DesktopApp {
         let Some(viewer) = self.sessions.get_mut(self.active_session_idx) else {
             return;
         };
+        let mut closed_satellite_session = None;
         if viewer.satellites_open {
             for (_tid, _meta, slot) in viewer.remote.tracks.track_snapshots() {
                 slot.set_rgba_sink(None);
             }
             viewer.satellites.close_all();
             viewer.satellites_open = false;
-            viewer.satellite_focused_display = None;
+            closed_satellite_session = Some(viewer.session_id);
             self.notify("已关闭原生多屏独立窗口，恢复主控舱内嵌同显", false);
         } else {
             let Some(topo) = viewer.remote.session.topology() else {
@@ -1159,6 +1329,13 @@ impl DesktopApp {
                 ),
                 false,
             );
+        }
+        if let Some(session_id) = closed_satellite_session {
+            let old_route = self.target_route();
+            let old_focus = self.input_targets.focus_owner();
+            self.input_targets
+                .clear_satellite_focus_for_session(session_id);
+            self.release_after_target_change(old_route, old_focus);
         }
         }
     }
@@ -1257,12 +1434,15 @@ impl DesktopApp {
                         .unwrap_or(0);
 
                     self.release_captured_modifiers();
+                    let session_id = SessionId(self.next_session_id);
+                    self.next_session_id = self.next_session_id.saturating_add(1);
                     let av_clock = AvSyncClock::new();
                     let audio_player = AudioPlayer::spawn(av_clock);
                     audio_player.set_muted(!self.cfg.audio_enabled);
                     let (sat_tx, sat_rx) = std_mpsc::channel::<SatelliteInputEvent>();
                     let satellites = SatelliteWindowManager::new(sat_tx);
                     self.sessions.push(Viewer {
+                        session_id,
                         remote,
                         cursor_texture: None,
                         label,
@@ -1279,7 +1459,6 @@ impl DesktopApp {
                         satellites,
                         satellites_rx: sat_rx,
                         satellites_open: false,
-                        satellite_focused_display: None,
                         last_cursor_seq_sent: (u64::MAX, 0, 0, 0, false),
                         surface_id: primary_surface,
                         last_topology_display_count: initial_disp_count,
@@ -1292,7 +1471,11 @@ impl DesktopApp {
                         last_frame_at: None,
                         track_error_reset_at: BTreeMap::new(),
                     });
-                    self.active_session_idx = self.sessions.len() - 1;
+                    self.input_targets.add_session(session_id);
+                    self.active_session_idx = self
+                        .input_targets
+                        .index_of(session_id)
+                        .unwrap_or_else(|| self.sessions.len().saturating_sub(1));
                     self.page = Page::Remote;
                 }
                 WorkerEvent::Failed(err) => {
@@ -1344,6 +1527,38 @@ impl DesktopApp {
         let mut dropped_sessions: Vec<(usize, String)> = Vec::new();
         let mut accepted_remote_clipboards: Vec<ClipboardPayload> = Vec::new();
 
+        // Drain satellite window events before handling grabbed system keys so a focus change
+        // that arrived since the last frame routes this frame's chords to the newly focused
+        // window instead of the previous tab. Non-focus events are replayed in the session loop.
+        let mut deferred_satellite_events: Vec<Vec<SatelliteInputEvent>> =
+            Vec::with_capacity(self.sessions.len());
+        for viewer in &mut self.sessions {
+            let mut events = Vec::new();
+            if viewer.satellites_open {
+                while let Ok(ev) = viewer.satellites_rx.try_recv() {
+                    events.push(ev);
+                }
+            }
+            deferred_satellite_events.push(events);
+        }
+        for (idx, events) in deferred_satellite_events.iter().enumerate() {
+            let session_id = self.sessions[idx].session_id;
+            let focus_changes: Vec<(u32, bool)> = events
+                .iter()
+                .filter_map(|ev| match ev {
+                    SatelliteInputEvent::FocusChanged {
+                        display_id,
+                        focused,
+                    } => Some((*display_id, *focused)),
+                    SatelliteInputEvent::WindowClosed { display_id } => Some((*display_id, false)),
+                    _ => None,
+                })
+                .collect();
+            for (display_id, focused) in focus_changes {
+                self.apply_satellite_focus_change(session_id, display_id, focused);
+            }
+        }
+
         // Sync low-level `WH_KEYBOARD_LL` chord grabber with active capture state and drain grabbed events!
         let should_grab = self.page == Page::Remote
             && self
@@ -1379,9 +1594,10 @@ impl DesktopApp {
                     GrabbedEvent::OperatorAction(action) => op_actions.push(action),
                 }
             }
-            if !remote_keys.is_empty() && !self.sessions.is_empty() {
-                let active_idx = self.active_session_idx.min(self.sessions.len() - 1);
-                let broadcast = self.broadcast_input;
+            if !remote_keys.is_empty()
+                && !self.sessions.is_empty()
+                && let Some((active_idx, broadcast)) = self.input_dispatch_target()
+            {
                 dispatch_input_to_sinks(
                     self.sessions.len(),
                     active_idx,
@@ -1429,16 +1645,12 @@ impl DesktopApp {
                         // The global low-level hook swallows Ctrl+Alt+Shift+F even while a native
                         // satellite window has focus, so route it to that satellite when one is
                         // focused; otherwise toggle the main cockpit window.
-                        let focused_satellite = self
-                            .sessions
-                            .get(self.active_session_idx)
-                            .and_then(|v| {
-                                v.satellites_open
-                                    .then_some(v.satellite_focused_display)
-                                    .flatten()
-                            });
-                        if let Some(display_id) = focused_satellite {
-                            if let Some(viewer) = self.sessions.get(self.active_session_idx) {
+                        if let Some((session_id, display_id)) =
+                            self.input_targets.focused_satellite()
+                        {
+                            if let Some(viewer) =
+                                self.sessions.iter().find(|v| v.session_id == session_id)
+                            {
                                 viewer.satellites.toggle_fullscreen(display_id);
                             }
                         } else {
@@ -1476,17 +1688,13 @@ impl DesktopApp {
             if let ClipboardPayload::PlainText(ref text) = change.payload {
                 self.last_local_clipboard = text.clone();
             }
-            for viewer in &self.sessions {
-                if matches!(
-                    viewer.clipboard_policy,
-                    ClipboardPolicy::Bidirectional | ClipboardPolicy::ClientToHostOnly
-                ) {
-                    let _ = viewer
-                        .remote
-                        .session
-                        .send_control(ControlMessage::Clipboard(change.payload.clone()));
-                }
-            }
+            let targets = self.clipboard_targets();
+            let _ = dispatch_local_clipboard(
+                &targets,
+                ClipboardDispatchScope::All,
+                ClipboardOrigin::AutoSync,
+                &change.payload,
+            );
         }
 
         let session_count = self.sessions.len();
@@ -1528,7 +1736,8 @@ impl DesktopApp {
                     });
                 }
                 let mut sat_direct_events: Vec<InputEvent> = Vec::new();
-                while let Ok(sat_ev) = viewer.satellites_rx.try_recv() {
+                let sat_events = std::mem::take(&mut deferred_satellite_events[idx]);
+                for sat_ev in sat_events {
                     match sat_ev {
                         SatelliteInputEvent::Input { event, .. } => {
                             let is_key = matches!(
@@ -1543,21 +1752,12 @@ impl DesktopApp {
                         }
                         SatelliteInputEvent::WindowClosed { display_id } => {
                             viewer.satellites.close_window(display_id);
-                            if viewer.satellite_focused_display == Some(display_id) {
-                                viewer.satellite_focused_display = None;
-                            }
                             if viewer.satellites.active_display_ids().is_empty() {
                                 viewer.satellites_open = false;
-                                viewer.satellite_focused_display = None;
                             }
                         }
-                        SatelliteInputEvent::FocusChanged { display_id, focused } => {
-                            if focused {
-                                viewer.satellite_focused_display = Some(display_id);
-                            } else if viewer.satellite_focused_display == Some(display_id) {
-                                viewer.satellite_focused_display = None;
-                            }
-                        }
+                        // Focus transitions were already applied before grabbed-key routing.
+                        SatelliteInputEvent::FocusChanged { .. } => {}
                         SatelliteInputEvent::FullscreenToggled { .. } => {}
                     }
                 }
@@ -2579,9 +2779,7 @@ impl DesktopApp {
             ui.label("当前没有远程连接");
             return;
         }
-        if self.active_session_idx >= self.sessions.len() {
-            self.active_session_idx = self.sessions.len() - 1;
-        }
+        self.sync_active_session_idx();
 
         // Fullscreen immersive mode: skip all three fixed control rows (and the global top bar,
         // hidden by `ui`) so the Multi-Screen Wall canvas owns 100% of the window pixels.
@@ -2644,7 +2842,13 @@ impl DesktopApp {
 
         if let Some(next_idx) = switch_to_tab {
             self.release_captured_modifiers();
+            let old_route = self.target_route();
+            let old_focus = self.input_targets.focus_owner();
+            if let Some(viewer) = self.sessions.get(next_idx) {
+                self.input_targets.set_active(viewer.session_id);
+            }
             self.active_session_idx = next_idx;
+            self.release_after_target_change(old_route, old_focus);
         }
         if open_devices_page {
             self.release_captured_modifiers();
@@ -3285,23 +3489,52 @@ impl eframe::App for DesktopApp {
             }
         }
 
-        // 1. If the window loses OS focus while captured, immediately release all modifiers on
-        //    all sessions BEFORE uncapturing so no modifier can get stuck on any remote host!
         let lost_focus = raw_input
             .events
             .iter()
             .any(|ev| matches!(ev, egui::Event::WindowFocused(false)));
+        let gained_focus = raw_input
+            .events
+            .iter()
+            .any(|ev| matches!(ev, egui::Event::WindowFocused(true)));
+        // Real input events only arrive while this viewport owns focus; refresh attribution so a
+        // coalesced OS focus event cannot leave a stale satellite focus claim active.
+        let main_input = raw_input.events.iter().any(|ev| {
+            matches!(
+                ev,
+                egui::Event::PointerButton { .. }
+                    | egui::Event::Key { .. }
+                    | egui::Event::Text(_)
+                    | egui::Event::Ime(_)
+                    | egui::Event::Paste(_)
+                    | egui::Event::MouseWheel { .. }
+            )
+        });
+        if !lost_focus && (gained_focus || main_input) {
+            self.handle_main_focus_change(true);
+        }
+
+        // 1. If the window loses OS focus while captured, immediately release the previous target
+        //    and any held modifiers BEFORE uncapturing so no modifier can get stuck on any remote
+        //    host. Sessions that neither owned input nor held keys stay silent.
         if lost_focus {
-            self.release_captured_modifiers();
+            let old_route = self.target_route();
+            let old_focus = self.input_targets.focus_owner();
+            self.input_targets.on_main_focus(false);
+            if let Some(grabber) = &self.chord_grabber {
+                grabber.set_grab_enabled(false);
+            }
+            self.release_after_target_change(old_route, old_focus);
+            for viewer in &mut self.sessions {
+                release_viewer_input(viewer, false);
+            }
             return;
         }
 
         if self.page != Page::Remote || self.sessions.is_empty() {
             return;
         }
-        if self.active_session_idx >= self.sessions.len() {
-            self.active_session_idx = self.sessions.len() - 1;
-        }
+        self.sync_active_session_idx();
 
         // 2. Global cockpit hotkey `Ctrl+Alt+Shift+B`: toggle Simultaneous Broadcast Mode!
         let toggle_broadcast = raw_input.events.iter().any(|event| {
@@ -3429,7 +3662,6 @@ impl eframe::App for DesktopApp {
             let active = &mut self.sessions[self.active_session_idx];
             let mut pointer = std::mem::take(&mut active.pointer);
             let mut active_surface = active.surface_id;
-            let clip_policy = active.clipboard_policy;
 
             raw_input.events.retain(|event| match event {
                 egui::Event::PointerMoved(pos) | egui::Event::PointerButton { pos, .. } => {
@@ -3500,7 +3732,9 @@ impl eframe::App for DesktopApp {
                     false
                 }
                 egui::Event::Paste(text) => {
-                    if !text.is_empty() && clip_policy != ClipboardPolicy::Disabled {
+                    // Policy is evaluated per target during dispatch, so Off tabs never receive
+                    // the payload or the synthesized paste keystroke while other tabs still can.
+                    if !text.is_empty() {
                         pasted_texts.push(text.clone());
                     }
                     false
@@ -3526,30 +3760,50 @@ impl eframe::App for DesktopApp {
             }
         }
 
-        // Handle OS paste (`Ctrl+V` / `Cmd+V`): push clipboard text + synthesize `V` keystroke.
+        // Handle OS paste (`Ctrl+V` / `Cmd+V`): push clipboard text through each target's
+        // checked clipboard interface, then synthesize `V` only for targets that queued it.
         for text in pasted_texts {
             self.last_local_clipboard = text.clone();
-            self.send_target_control(ControlMessage::Clipboard(ClipboardPayload::PlainText(text)));
-            if let Some(v_key) = input::win32_key(egui::Key::V) {
-                key_and_text_events.push(InputEvent::KeyboardKey {
+            let scope = self.clipboard_scope();
+            let result = {
+                let targets = self.clipboard_targets();
+                dispatch_local_clipboard(
+                    &targets,
+                    scope,
+                    ClipboardOrigin::Paste,
+                    &ClipboardPayload::PlainText(text),
+                )
+            };
+            let Some(v_key) = input::win32_key(egui::Key::V) else {
+                continue;
+            };
+            let v_events = vec![
+                InputEvent::KeyboardKey {
                     scancode: v_key.scancode,
                     vk_code: v_key.vk,
                     pressed: true,
                     is_extended: v_key.extended,
-                });
-                key_and_text_events.push(InputEvent::KeyboardKey {
+                },
+                InputEvent::KeyboardKey {
                     scancode: v_key.scancode,
                     vk_code: v_key.vk,
                     pressed: false,
                     is_extended: v_key.extended,
-                });
+                },
+            ];
+            for &idx in paste_key_targets(&result) {
+                if let Some(viewer) = self.sessions.get_mut(idx) {
+                    viewer.held_inputs.observe_batch(&v_events);
+                    let _ = viewer.remote.session.send_input_batch(v_events.clone());
+                }
             }
         }
 
-        // Dispatch keyboard, chord, and IME events either to active session or simultaneously across ALL sessions!
-        if !key_and_text_events.is_empty() {
-            let active_idx = self.active_session_idx;
-            let broadcast = self.broadcast_input;
+        // Dispatch keyboard, chord, and IME events to the focused target, or across ALL sessions
+        // when broadcast is explicitly enabled; paused focus sends nothing.
+        if !key_and_text_events.is_empty()
+            && let Some((active_idx, broadcast)) = self.input_dispatch_target()
+        {
             dispatch_input_to_sinks(
                 self.sessions.len(),
                 active_idx,
@@ -3636,6 +3890,28 @@ pub fn uncapture_with_release(captured: &mut bool, mut send_fn: impl FnMut(Vec<I
         send_fn(build_modifier_release_batch());
         *captured = false;
     }
+}
+
+/// Releases held inputs and modifiers on one viewer and clears its capture flag.
+///
+/// Every held key/button key-up is followed by all eight modifier key-ups and
+/// `InputEvent::ReleaseAllKeys`. When `force` is false and the viewer is neither captured nor
+/// holding inputs nothing is sent, so unrelated sessions stay silent.
+fn release_viewer_input(viewer: &mut Viewer, force: bool) {
+    let had_held = !viewer.held_inputs.is_empty();
+    let mut held_batch = viewer.held_inputs.release_all();
+    let mut should_release = force || viewer.captured || had_held;
+    let session = Arc::clone(&viewer.remote.session);
+    uncapture_with_release(&mut should_release, |mod_batch| {
+        let mut out = if had_held {
+            std::mem::take(&mut held_batch)
+        } else {
+            Vec::new()
+        };
+        out.extend(mod_batch);
+        let _ = session.send_input_batch(out);
+    });
+    viewer.captured = false;
 }
 
 /// Builds a complete key-down + key-up `InputEvent` sequence for a system chord.
