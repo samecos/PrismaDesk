@@ -2,8 +2,10 @@
 //! and shared `AvSyncClock` with ±2% adaptive linear-interpolation drift resampling.
 //!
 //! Keeps remote audio locked within `< 15ms` of 160Hz+ video presentation without audible pitch
-//! shifts, hard-dropping stale queued audio only if lag exceeds `90ms` and applying a smooth
-//! zero-cross fade on underruns.
+//! shifts, hard-dropping stale queued audio if lag exceeds `90ms` or backlog exceeds `140ms`, and
+//! applying a smooth zero-cross fade on underruns. A video reference that stops changing expires
+//! after `300ms`, letting audio free-run. Recovery with a full backlog is bounded but lossy: older
+//! audio is first dropped to a `20ms` target, then playback continues without repeated mass drops.
 //!
 //! `AudioPlayer` owns a background thread (`prisma-audio-out`) that renders stereo `[f32; 2]`
 //! frames from a bounded queue filled by `AudioPlayer::push_packet`. On Windows it first tries
@@ -496,6 +498,10 @@ impl DriftResampler {
     /// Renders `out.len()` stereo `[L, R]` samples at `dst_rate_hz`, applying adaptive drift
     /// ratio, hard-dropping stale lag > `90ms`, and performing zero-cross fades on underruns.
     ///
+    /// The `140ms` backlog guard stays active when the video reference is stale. Resuming playback
+    /// is therefore bounded recovery, not lossless recovery: older chunks are dropped to roughly
+    /// `20ms` before subsequent blocks continue with the retained audio.
+    ///
     /// When `endpoint_padding_frames` is `Some`, those still-unplayed endpoint frames are counted
     /// as unplayed audio when reporting the playout timestamp to `clock`. Rendered samples
     /// already include the current shared volume, or silence while muted. As a side effect this
@@ -522,8 +528,9 @@ impl DriftResampler {
             return;
         }
 
-        // Check for >90ms lag (`av_skew_ms < -90ms` or >130ms queued jitter pileup) -> hard drop
-        // stale audio down to ~20ms target with a click-free 32-sample crossfade.
+        // Check for >90ms lag or >140ms queued jitter pileup, then hard-drop stale audio down to
+        // ~20ms with a click-free 32-sample crossfade. The backlog branch intentionally remains
+        // independent of video-reference freshness so recovery cannot repeatedly render silence.
         let video_reference_stale = clock.video_reference_is_stale();
         let measured_skew_ms = clock.measured_av_skew_ms();
         let skew_ms = if video_reference_stale {
@@ -1519,6 +1526,60 @@ mod tests {
         clock.record_video_pts(base_pts_us + 10_000);
         assert!(!clock.video_reference_is_stale());
         assert!(clock.av_skew_ms() > 15.0);
+    }
+
+    #[test]
+    fn stale_video_reference_with_over_140ms_backlog_recovers_with_bounded_loss() {
+        let clock = AvSyncClock::new();
+        let mut player = AudioPlayer::spawn_headless(Arc::clone(&clock));
+        player.stop();
+
+        let base_pts_us = 60_000_000u64;
+        for seq in 0..18u32 {
+            player.push_packet(make_48khz_sine_packet(
+                seq,
+                base_pts_us + 100_000 + u64::from(seq) * 10_000,
+                440.0,
+                0.5,
+            ));
+        }
+        assert_eq!(player.shared.queue.lock().total_queued_us, 180_000);
+        clock.record_video_pts(base_pts_us);
+        clock.record_audio_playout(base_pts_us + 100_000, 0);
+        let aged_timestamp_us = clock
+            .monotonic_timestamp_us()
+            .saturating_sub(VIDEO_REFERENCE_STALE_US + 1);
+        clock
+            .video_last_progress_us
+            .store(aged_timestamp_us, Ordering::Release);
+        assert!(clock.video_reference_is_stale());
+
+        let mut resampler = DriftResampler::new();
+        let mut out = [[0.0; 2]; 480];
+        resampler.render_stereo(&player.shared, &clock, 48_000, None, &mut out);
+
+        // The backlog guard drops exactly the oldest 160ms, retaining packets 16 and 17 (20ms).
+        // Packet 16 is rendered immediately; packet 17 remains for the next 10ms render block.
+        assert_eq!(clock.hard_drops(), 1);
+        assert_eq!(clock.audio_pts_us(), Some(base_pts_us + 270_000));
+        assert!(player.shared.queue.lock().chunks.is_empty());
+        assert_eq!(
+            resampler
+                .current
+                .as_ref()
+                .map(|chunk| chunk.start_pts_us),
+            Some(base_pts_us + 270_000)
+        );
+        assert_eq!(player.telemetry().queued_ms, 10.0);
+        assert_eq!(clock.stale_video_wait_skips(), 1);
+
+        // The retained packet plays next: no additional mass drop and no whole-block underrun.
+        resampler.render_stereo(&player.shared, &clock, 48_000, None, &mut out);
+        assert_eq!(clock.hard_drops(), 1);
+        assert_eq!(clock.audio_pts_us(), Some(base_pts_us + 280_000));
+        assert!(resampler.current.is_none());
+        assert_eq!(clock.underruns(), 0);
+        assert_eq!(clock.stale_video_wait_skips(), 2);
     }
 
     #[test]
