@@ -35,6 +35,14 @@ use prismadesk_proto::{
 /// track beyond it. Tracks that are already registered remain usable at the limit.
 pub const MAX_VIDEO_TRACKS: usize = 32;
 
+/// Maximum number of completed Dual-NV12 half-frames staged per track while waiting for the
+/// companion substream. When exceeded, the oldest staged pairs are dropped with an RFI.
+pub(crate) const MAX_PENDING_DUAL_FRAMES: usize = 16;
+
+/// Maximum staged Dual-NV12 payload bytes per track before older pairs are dropped with an RFI.
+/// The pair that just received a half is always kept, so a single large keyframe can still pair.
+pub(crate) const MAX_PENDING_DUAL_BYTES: usize = 8 * 1024 * 1024;
+
 /// Encodes `(VideoCodec, ChromaFormat)` into the 16-bit wire `format_tag`.
 ///
 /// The high nibble holds the codec (`0 = HEVC`, `1 = AV1`, `2 = H264`) and the low nibble the
@@ -214,6 +222,19 @@ struct PendingDualPair {
     primary: Option<CompletedSubstream>,
     /// Completed substream 1 (auxiliary chroma), if it has arrived.
     aux: Option<CompletedSubstream>,
+}
+
+impl PendingDualPair {
+    /// Total payload bytes staged in this pair across both substreams.
+    fn staged_bytes(&self) -> usize {
+        self.primary.as_ref().map_or(0, |s| s.bitstream.len())
+            + self.aux.as_ref().map_or(0, |s| s.bitstream.len())
+    }
+}
+
+/// Total payload bytes staged across all pending Dual-NV12 pairs of one track.
+fn pending_dual_bytes(pending: &BTreeMap<u32, PendingDualPair>) -> usize {
+    pending.values().map(PendingDualPair::staged_bytes).sum()
 }
 
 /// Per-track demuxing state: configuration, FEC assembler, in-flight tracking and frame ordering.
@@ -477,6 +498,19 @@ impl MultiTrackVideoDemuxer {
             .entry(header.track_id)
             .or_insert_with(|| TrackPipelineState::new(header.track_id));
 
+        // Completed substreams keep only dedup state. Ignore late duplicate shards so they cannot
+        // re-enter the FEC assembler, emit a frame twice, or generate extra gap feedback.
+        if track
+            .in_flight
+            .get(&(header.substream_id, header.frame_id))
+            .is_some_and(|meta| meta.completed)
+            || track
+                .assembler
+                .is_completed(header.track_id, header.substream_id, header.frame_id)
+        {
+            return Ok(out);
+        }
+
         // Update highest seen frame_id and detect skipped/stalled earlier frames immediately
         if let Some(prev_highest) = track.highest_seen_frame_id {
             if header.frame_id > prev_highest {
@@ -659,8 +693,9 @@ impl MultiTrackVideoDemuxer {
                 } else {
                     pair.aux = Some(completed_sub);
                 }
+                let pair_ready = pair.primary.is_some() && pair.aux.is_some();
 
-                if pair.primary.is_some() && pair.aux.is_some() {
+                if pair_ready {
                     let finished = track.dual_pending.remove(&header.frame_id).expect("exists");
                     let p = finished.primary.expect("primary");
                     let a = finished.aux.expect("aux");
@@ -686,6 +721,35 @@ impl MultiTrackVideoDemuxer {
                         fec_recovered: p.fec_recovered || a.fec_recovered,
                     })
                 } else {
+                    // Bound staged pairs and bytes while the companion substream is missing:
+                    // drop the oldest pairs first (never the pair that just received a half) and
+                    // report each dropped frame as damaged so the Host can refresh references.
+                    while track.dual_pending.len() > MAX_PENDING_DUAL_FRAMES
+                        || (track.dual_pending.len() > 1
+                            && pending_dual_bytes(&track.dual_pending) > MAX_PENDING_DUAL_BYTES)
+                    {
+                        let victim = track
+                            .dual_pending
+                            .iter()
+                            .filter(|&(fid, _)| *fid != header.frame_id)
+                            .min_by_key(|&(fid, pair)| (pair.created_at, *fid))
+                            .map(|(fid, _)| *fid);
+                        let Some(victim) = victim else {
+                            break;
+                        };
+                        track.dual_pending.remove(&victim);
+                        // Completed halves of a dropped pair no longer need tracking metadata;
+                        // the assembler keeps only its small dedup marker.
+                        track
+                            .in_flight
+                            .retain(|&(_, fid), meta| fid != victim || !meta.completed);
+                        out.feedback.push(VideoFeedback::InvalidateReferenceFrame {
+                            track_id: track.track_id,
+                            damaged_frame_id: victim,
+                            last_good_frame_id: track.last_good_frame_id,
+                        });
+                        self.rfi_sent += 1;
+                    }
                     None
                 }
             } else {
@@ -762,14 +826,18 @@ impl MultiTrackVideoDemuxer {
                     continue;
                 }
                 let elapsed = now.saturating_duration_since(meta.first_seen);
-                if elapsed >= self.rfi_timeout && !meta.rfi_sent {
-                    meta.rfi_sent = true;
-                    feedback.push(VideoFeedback::InvalidateReferenceFrame {
-                        track_id: track.track_id,
-                        damaged_frame_id: fid,
-                        last_good_frame_id: track.last_good_frame_id,
-                    });
-                    self.rfi_sent += 1;
+                if elapsed >= self.rfi_timeout {
+                    // Expire incomplete tracking regardless of whether an RFI was already sent
+                    // early (for example through gap detection), so metadata stays bounded.
+                    if !meta.rfi_sent {
+                        meta.rfi_sent = true;
+                        feedback.push(VideoFeedback::InvalidateReferenceFrame {
+                            track_id: track.track_id,
+                            damaged_frame_id: fid,
+                            last_good_frame_id: track.last_good_frame_id,
+                        });
+                        self.rfi_sent += 1;
+                    }
                     expired_keys.push((sub, fid));
                 } else if elapsed >= self.nack_timeout && !meta.nack_sent {
                     let missing = track.assembler.missing_data_shards(track.track_id, sub, fid);
@@ -793,6 +861,10 @@ impl MultiTrackVideoDemuxer {
             }
             for fid in orphaned_dual {
                 track.dual_pending.remove(&fid);
+                // Drop completed-half tracking metadata; the assembler keeps only its dedup marker.
+                track
+                    .in_flight
+                    .retain(|&(_, frame_id), meta| frame_id != fid || !meta.completed);
                 feedback.push(VideoFeedback::InvalidateReferenceFrame {
                     track_id: track.track_id,
                     damaged_frame_id: fid,
@@ -847,5 +919,44 @@ impl MultiTrackVideoDemuxer {
             last_host_encode_us: self.last_host_encode_us,
             last_network_transit_us: self.last_network_transit_us,
         }
+    }
+}
+
+#[cfg(test)]
+impl MultiTrackVideoDemuxer {
+    /// Total per-substream tracking entries across all registered tracks (test-only).
+    pub(crate) fn tracked_substream_entries(&self) -> usize {
+        self.tracks
+            .values()
+            .map(|track| track.in_flight.len())
+            .sum()
+    }
+
+    /// Total staged Dual-NV12 pairs across all registered tracks (test-only).
+    pub(crate) fn pending_dual_pairs(&self) -> usize {
+        self.tracks
+            .values()
+            .map(|track| track.dual_pending.len())
+            .sum()
+    }
+
+    /// Total payload bytes staged in Dual-NV12 pairs across all registered tracks (test-only).
+    pub(crate) fn pending_dual_staged_bytes(&self) -> usize {
+        self.tracks
+            .values()
+            .map(|track| pending_dual_bytes(&track.dual_pending))
+            .sum()
+    }
+
+    /// Per-track assembler counters `(tracked_frames, in_flight_frames, buffered_bytes)`, or
+    /// `None` when the track is not registered (test-only).
+    pub(crate) fn assembler_memory_stats(&self, track_id: u16) -> Option<(usize, usize, usize)> {
+        self.tracks.get(&track_id).map(|track| {
+            (
+                track.assembler.tracked_frame_count(),
+                track.assembler.in_flight_frame_count(),
+                track.assembler.buffered_shard_bytes(),
+            )
+        })
     }
 }

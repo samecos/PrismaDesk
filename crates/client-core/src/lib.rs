@@ -199,6 +199,482 @@ mod tests {
         assert_eq!(paired.height, 2048);
     }
 
+    fn dual_nv12_track_config(track_id: u16) -> VideoTrackConfig {
+        VideoTrackConfig {
+            track_id,
+            target_id: 99,
+            codec: VideoCodec::Hevc,
+            chroma: ChromaFormat::Yuv444DualNv12,
+            bit_depth: ColorBitDepth::Bit8Sdr,
+            quality_mode: EncodeQualityMode::VisualLossless444,
+            width: 2732,
+            height: 2048,
+            target_fps: 120,
+            max_bitrate_kbps: 120_000,
+            intra_refresh: true,
+        }
+    }
+
+    #[test]
+    fn video_pipeline_dual_nv12_interleaved_streams_deliver_all_frames() {
+        let primary_bytes = vec![0x11u8; 4_200];
+        let aux_bytes = vec![0x22u8; 4_200];
+        let tag = encode_format_tag(VideoCodec::Hevc, ChromaFormat::Yuv444DualNv12);
+        for fec in [0u8, 20u8] {
+            for warmup in [0u32, 46, 47, 60] {
+                for aux_first in [false, true] {
+                    let mut demuxer = MultiTrackVideoDemuxer::new();
+                    demuxer.configure_track(dual_nv12_track_config(2));
+                    let packetizer = FecVideoPacketizer::new(fec);
+                    let total_frames = warmup + 1;
+                    let at = if fec == 0 { 1 } else { 2 };
+                    let mut delivered = Vec::new();
+                    let mut last_frame_shards = Vec::new();
+                    for frame_id in 1..=total_frames {
+                        let pts = frame_id as u64 * 8_000;
+                        let mut primary = packetizer
+                            .packetize_frame_with_pts(
+                                2,
+                                0,
+                                frame_id,
+                                true,
+                                false,
+                                700,
+                                tag,
+                                pts,
+                                &primary_bytes,
+                            )
+                            .expect("primary");
+                        let aux = packetizer
+                            .packetize_frame_with_pts(
+                                2, 1, frame_id, true, false, 700, tag, pts, &aux_bytes,
+                            )
+                            .expect("aux");
+                        let shards = if frame_id == total_frames {
+                            if aux_first {
+                                let mut combined = aux;
+                                combined.splice(at..at, primary);
+                                combined
+                            } else {
+                                primary.splice(at..at, aux);
+                                primary
+                            }
+                        } else {
+                            primary.extend(aux);
+                            primary
+                        };
+                        for shard in shards {
+                            let out = demuxer
+                                .push_shard(1000, 1800, shard.header, shard.payload.clone())
+                                .expect("push shard");
+                            let duplicate = demuxer
+                                .push_shard(1000, 1800, shard.header, shard.payload.clone())
+                                .expect("push duplicate shard");
+                            assert!(
+                                duplicate.frames.is_empty(),
+                                "duplicate shard must not emit a frame"
+                            );
+                            delivered.extend(out.frames);
+                            if frame_id == total_frames {
+                                last_frame_shards.push((shard.header, shard.payload));
+                            }
+                        }
+                    }
+                    assert_eq!(
+                        delivered.len(),
+                        total_frames as usize,
+                        "fec={fec} warmup={warmup} aux_first={aux_first}: every dual-NV12 frame must be delivered"
+                    );
+                    for (idx, frame) in delivered.iter().enumerate() {
+                        let expected_id = idx as u32 + 1;
+                        assert_eq!(frame.track_id, 2);
+                        assert_eq!(frame.frame_id, expected_id);
+                        assert_eq!(frame.capture_pts_us, expected_id as u64 * 8_000);
+                        assert_eq!(frame.chroma, ChromaFormat::Yuv444DualNv12);
+                        assert_eq!(frame.primary_bitstream.as_ref(), primary_bytes.as_slice());
+                        assert_eq!(
+                            frame.aux_chroma_bitstream.as_deref(),
+                            Some(aux_bytes.as_slice())
+                        );
+                    }
+                    // Replaying a completed frame must not deliver it a second time.
+                    for (header, payload) in &last_frame_shards {
+                        let replayed = demuxer
+                            .push_shard(1000, 1800, *header, payload.clone())
+                            .expect("replay completed frame");
+                        assert!(
+                            replayed.frames.is_empty(),
+                            "completed frame replay must not emit a frame"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn video_pipeline_timeout_cleanup_expires_incomplete_tracking_after_early_rfi() {
+        let mut demuxer = MultiTrackVideoDemuxer::with_timeouts(
+            Duration::from_millis(12),
+            Duration::from_millis(45),
+        );
+        demuxer.configure_track(dual_nv12_track_config(2));
+        let packetizer = FecVideoPacketizer::new(0);
+        let tag = encode_format_tag(VideoCodec::Hevc, ChromaFormat::Yuv444DualNv12);
+        let payload = vec![0x33u8; 4_200];
+        let frame_one = packetizer
+            .packetize_frame_with_pts(2, 0, 1, true, false, 700, tag, 8_000, &payload)
+            .expect("frame 1");
+        let first_out = demuxer
+            .push_shard(
+                1000,
+                1800,
+                frame_one[0].header,
+                frame_one[0].payload.clone(),
+            )
+            .expect("frame 1 shard");
+        assert!(first_out.feedback.is_empty());
+
+        // Jumping three frames ahead reports incomplete frame 1 through gap detection.
+        let frame_five = packetizer
+            .packetize_frame_with_pts(2, 0, 5, true, false, 700, tag, 40_000, &payload)
+            .expect("frame 5");
+        let gap_out = demuxer
+            .push_shard(
+                1000,
+                1800,
+                frame_five[0].header,
+                frame_five[0].payload.clone(),
+            )
+            .expect("frame 5 shard");
+        assert!(gap_out.feedback.iter().any(|fb| matches!(
+            fb,
+            VideoFeedback::InvalidateReferenceFrame {
+                track_id: 2,
+                damaged_frame_id: 1,
+                last_good_frame_id: 0
+            }
+        )));
+        assert_eq!(demuxer.tracked_substream_entries(), 2);
+
+        let timeout_feedback = demuxer.poll_timeouts(Instant::now() + Duration::from_millis(100));
+        assert!(
+            !timeout_feedback.iter().any(|fb| matches!(
+                fb,
+                VideoFeedback::InvalidateReferenceFrame {
+                    damaged_frame_id: 1,
+                    ..
+                }
+            )),
+            "a frame that already sent its RFI must not send it again"
+        );
+        assert!(timeout_feedback.iter().any(|fb| matches!(
+            fb,
+            VideoFeedback::InvalidateReferenceFrame {
+                damaged_frame_id: 5,
+                ..
+            }
+        )));
+        assert_eq!(
+            demuxer.tracked_substream_entries(),
+            0,
+            "RFI timeout must expire incomplete tracking even after an early RFI"
+        );
+    }
+
+    #[test]
+    fn video_pipeline_multi_track_long_run_keeps_memory_bounded() {
+        let dual_tag = encode_format_tag(VideoCodec::Hevc, ChromaFormat::Yuv444DualNv12);
+        let native_config = VideoTrackConfig {
+            codec: VideoCodec::Hevc,
+            chroma: ChromaFormat::Yuv444Native,
+            ..dual_nv12_track_config(23)
+        };
+        let primary_bytes = vec![0x11u8; 4_200];
+        let aux_bytes = vec![0x22u8; 4_200];
+        let native_bytes = vec![0x44u8; 3_000];
+        let packetizer = FecVideoPacketizer::new(20);
+        let mut demuxer = MultiTrackVideoDemuxer::with_timeouts(
+            Duration::from_millis(12),
+            Duration::from_millis(45),
+        );
+        for track_id in [20u16, 21, 22] {
+            demuxer.configure_track(dual_nv12_track_config(track_id));
+        }
+        demuxer.configure_track(native_config);
+
+        const FRAMES: u32 = 160;
+        let mut delivered_track_20 = Vec::new();
+        let mut delivered_track_23 = Vec::new();
+        let mut gap_rfi_count = 0usize;
+        for frame_id in 1..=FRAMES {
+            let pts = frame_id as u64 * 8_000;
+            // Track 20: healthy Dual-NV12 stream with periodic duplicate shards.
+            for (sub, bytes) in [(0u8, &primary_bytes), (1u8, &aux_bytes)] {
+                let shards = packetizer
+                    .packetize_frame_with_pts(
+                        20, sub, frame_id, true, false, 700, dual_tag, pts, bytes,
+                    )
+                    .expect("track 20 packetize");
+                for shard in shards {
+                    let out = demuxer
+                        .push_shard(1000, 1800, shard.header, shard.payload.clone())
+                        .expect("track 20 push");
+                    delivered_track_20.extend(out.frames);
+                    if frame_id % 17 == 0 {
+                        let duplicate = demuxer
+                            .push_shard(1000, 1800, shard.header, shard.payload)
+                            .expect("track 20 duplicate");
+                        assert!(duplicate.frames.is_empty());
+                    }
+                }
+            }
+            // Track 21: every frame misses shards and never completes.
+            let shards_21 = packetizer
+                .packetize_frame_with_pts(
+                    21,
+                    0,
+                    frame_id,
+                    true,
+                    false,
+                    700,
+                    dual_tag,
+                    pts,
+                    &primary_bytes,
+                )
+                .expect("track 21 packetize");
+            let out_21 = demuxer
+                .push_shard(
+                    1000,
+                    1800,
+                    shards_21[0].header,
+                    shards_21[0].payload.clone(),
+                )
+                .expect("track 21 push");
+            assert!(out_21.frames.is_empty());
+            // Track 22: one partial frame per four frames with two fully skipped frames between,
+            // so the partial frame receives an early gap RFI before timing out.
+            if frame_id % 4 == 1 || frame_id % 4 == 0 {
+                let shards_22 = packetizer
+                    .packetize_frame_with_pts(
+                        22,
+                        0,
+                        frame_id,
+                        true,
+                        false,
+                        700,
+                        dual_tag,
+                        pts,
+                        &primary_bytes,
+                    )
+                    .expect("track 22 packetize");
+                let out_22 = demuxer
+                    .push_shard(
+                        1000,
+                        1800,
+                        shards_22[0].header,
+                        shards_22[0].payload.clone(),
+                    )
+                    .expect("track 22 push");
+                assert!(out_22.frames.is_empty());
+                gap_rfi_count += out_22
+                    .feedback
+                    .iter()
+                    .filter(|fb| {
+                        matches!(
+                            fb,
+                            VideoFeedback::InvalidateReferenceFrame { track_id: 22, .. }
+                        )
+                    })
+                    .count();
+            }
+            // Track 23: healthy single-stream native 4:4:4 track.
+            let shards_23 = packetizer
+                .packetize_frame_with_pts(
+                    23,
+                    0,
+                    frame_id,
+                    true,
+                    false,
+                    700,
+                    0x00,
+                    pts,
+                    &native_bytes,
+                )
+                .expect("track 23 packetize");
+            for shard in shards_23 {
+                let out = demuxer
+                    .push_shard(1000, 1800, shard.header, shard.payload)
+                    .expect("track 23 push");
+                delivered_track_23.extend(out.frames);
+            }
+            if frame_id % 4 == 0 {
+                let timeout_feedback =
+                    demuxer.poll_timeouts(Instant::now() + Duration::from_millis(100));
+                gap_rfi_count += timeout_feedback
+                    .iter()
+                    .filter(|fb| {
+                        matches!(
+                            fb,
+                            VideoFeedback::InvalidateReferenceFrame { track_id: 22, .. }
+                        )
+                    })
+                    .count();
+            }
+        }
+
+        assert_eq!(delivered_track_20.len(), FRAMES as usize);
+        for (idx, frame) in delivered_track_20.iter().enumerate() {
+            let expected_id = idx as u32 + 1;
+            assert_eq!(frame.frame_id, expected_id);
+            assert_eq!(frame.capture_pts_us, expected_id as u64 * 8_000);
+            assert_eq!(frame.primary_bitstream.as_ref(), primary_bytes.as_slice());
+            assert_eq!(
+                frame.aux_chroma_bitstream.as_deref(),
+                Some(aux_bytes.as_slice())
+            );
+        }
+        assert_eq!(delivered_track_23.len(), FRAMES as usize);
+        for (idx, frame) in delivered_track_23.iter().enumerate() {
+            let expected_id = idx as u32 + 1;
+            assert_eq!(frame.frame_id, expected_id);
+            assert_eq!(frame.capture_pts_us, expected_id as u64 * 8_000);
+            assert_eq!(frame.primary_bitstream.as_ref(), native_bytes.as_slice());
+            assert!(frame.aux_chroma_bitstream.is_none());
+        }
+        assert!(gap_rfi_count >= 2 * (FRAMES as usize / 4));
+        assert_eq!(demuxer.pending_dual_pairs(), 0);
+        assert_eq!(demuxer.pending_dual_staged_bytes(), 0);
+        assert!(
+            demuxer.tracked_substream_entries() <= 64,
+            "tracked substream metadata must stay bounded, got {}",
+            demuxer.tracked_substream_entries()
+        );
+        for track_id in [20u16, 21, 22, 23] {
+            let (tracked, in_flight, buffered_bytes) = demuxer
+                .assembler_memory_stats(track_id)
+                .expect("registered track");
+            assert!(tracked <= 48, "track {track_id} tracked {tracked} frames");
+            assert!(in_flight <= 48, "track {track_id} in flight {in_flight}");
+            assert!(
+                buffered_bytes <= 48 * 1_282,
+                "track {track_id} buffered {buffered_bytes} bytes"
+            );
+        }
+        assert_eq!(
+            demuxer.assembler_memory_stats(20),
+            Some((48, 0, 0)),
+            "completed frames must retain only dedup markers"
+        );
+        assert_eq!(demuxer.assembler_memory_stats(23), Some((48, 0, 0)));
+        assert_eq!(
+            demuxer.assembler_memory_stats(21),
+            Some((48, 48, 48 * 1_282))
+        );
+    }
+
+    #[test]
+    fn video_pipeline_dual_pending_is_bounded_by_frames_and_bytes() {
+        let tag = encode_format_tag(VideoCodec::Hevc, ChromaFormat::Yuv444DualNv12);
+        let small_payload = vec![0x55u8; 4_200];
+        let packetizer = FecVideoPacketizer::new(0);
+        let mut demuxer = MultiTrackVideoDemuxer::new();
+        demuxer.configure_track(dual_nv12_track_config(30));
+        let mut rfi_evictions = 0usize;
+        for frame_id in 1..=40u32 {
+            // Primary completes while the auxiliary chroma substream never arrives.
+            let shards = packetizer
+                .packetize_frame_with_pts(
+                    30,
+                    0,
+                    frame_id,
+                    true,
+                    false,
+                    700,
+                    tag,
+                    frame_id as u64 * 8_000,
+                    &small_payload,
+                )
+                .expect("primary packetize");
+            for shard in shards {
+                let out = demuxer
+                    .push_shard(1000, 1800, shard.header, shard.payload)
+                    .expect("primary push");
+                assert!(out.frames.is_empty());
+                rfi_evictions += out
+                    .feedback
+                    .iter()
+                    .filter(|fb| {
+                        matches!(
+                            fb,
+                            VideoFeedback::InvalidateReferenceFrame { track_id: 30, .. }
+                        )
+                    })
+                    .count();
+                assert!(demuxer.pending_dual_pairs() <= MAX_PENDING_DUAL_FRAMES);
+                assert!(demuxer.pending_dual_staged_bytes() <= MAX_PENDING_DUAL_BYTES);
+            }
+        }
+        assert_eq!(demuxer.pending_dual_pairs(), MAX_PENDING_DUAL_FRAMES);
+        assert_eq!(
+            demuxer.pending_dual_staged_bytes(),
+            MAX_PENDING_DUAL_FRAMES * small_payload.len()
+        );
+        assert_eq!(rfi_evictions, 40 - MAX_PENDING_DUAL_FRAMES);
+        assert!(demuxer.tracked_substream_entries() <= MAX_PENDING_DUAL_FRAMES);
+
+        // Advancing past the pairing timeout releases the remaining staged primaries.
+        let timeout_feedback = demuxer.poll_timeouts(Instant::now() + Duration::from_millis(400));
+        assert_eq!(demuxer.pending_dual_pairs(), 0);
+        assert_eq!(demuxer.pending_dual_staged_bytes(), 0);
+        assert_eq!(demuxer.tracked_substream_entries(), 0);
+        assert_eq!(
+            timeout_feedback
+                .iter()
+                .filter(|fb| {
+                    matches!(
+                        fb,
+                        VideoFeedback::InvalidateReferenceFrame { track_id: 30, .. }
+                    )
+                })
+                .count(),
+            MAX_PENDING_DUAL_FRAMES
+        );
+
+        // Byte cap: 1 MiB primaries force the oldest pairs out before the frame count limit.
+        let big_payload = vec![0x66u8; 1024 * 1024];
+        demuxer.configure_track(dual_nv12_track_config(31));
+        let frames_to_stage = MAX_PENDING_DUAL_BYTES / big_payload.len() + 1;
+        for frame_id in 1..=frames_to_stage as u32 {
+            let shards = packetizer
+                .packetize_frame_with_pts(
+                    31,
+                    0,
+                    frame_id,
+                    true,
+                    false,
+                    700,
+                    tag,
+                    frame_id as u64 * 8_000,
+                    &big_payload,
+                )
+                .expect("big primary packetize");
+            for shard in shards {
+                let out = demuxer
+                    .push_shard(1000, 1800, shard.header, shard.payload)
+                    .expect("big primary push");
+                assert!(out.frames.is_empty());
+                assert!(demuxer.pending_dual_pairs() <= MAX_PENDING_DUAL_FRAMES);
+                assert!(demuxer.pending_dual_staged_bytes() <= MAX_PENDING_DUAL_BYTES);
+            }
+        }
+        assert_eq!(
+            demuxer.pending_dual_pairs(),
+            MAX_PENDING_DUAL_BYTES / big_payload.len()
+        );
+        assert_eq!(demuxer.pending_dual_staged_bytes(), MAX_PENDING_DUAL_BYTES);
+    }
+
     #[test]
     fn seamless_window_tree_and_popup_anchor_offsets() {
         let store = SeamlessStateStore::new();
