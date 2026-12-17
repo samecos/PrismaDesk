@@ -10,8 +10,12 @@ use super::{
 
 /// Returns the single compatibility retry after the negotiated stream cannot produce a first
 /// frame. H.264 4:2:0 is the terminal profile: a failure there is returned to the caller instead
-/// of starting another codec/rebuild cycle.
+/// of starting another codec/rebuild cycle. A configuration whose client declared H.264 4:2:0
+/// undecodable has no retry either, because the client could not decode the fallback stream.
 pub(super) fn once(config: &NvencSessionConfig) -> Option<NvencSessionConfig> {
+    if !config.allow_h264_fallback {
+        return None;
+    }
     if config.codec == VideoCodec::H264 && config.chroma == ChromaFormat::Yuv420 {
         return None;
     }
@@ -92,9 +96,15 @@ where
             )));
         }
         let Some(fallback_config) = initial_config.fallback_after_first_frame_failure() else {
-            return Err(self.fail_terminal(format!(
-                "terminal H.264 4:2:0 could not encode its first frame: {first_err}"
-            )));
+            let reason = if initial_config.allow_h264_fallback {
+                format!("terminal H.264 4:2:0 could not encode its first frame: {first_err}")
+            } else {
+                format!(
+                    "first frame failed for negotiated {:?} {:?}; client cannot decode H.264 4:2:0: {first_err}",
+                    initial_config.codec, initial_config.chroma
+                )
+            };
+            return Err(self.fail_terminal(reason));
         };
         self.retry_used = true;
         warn!(

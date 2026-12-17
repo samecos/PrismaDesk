@@ -376,6 +376,13 @@ pub struct NvencSessionConfig {
     pub intra_refresh_duration_frames: u32,
     /// True when two independent NV12 hardware encoder instances encode Stream 0 + Stream 1.
     pub dual_nv12_mode: bool,
+    /// Whether a first-frame failure may retry once with H.264 4:2:0.
+    ///
+    /// Internal negotiation policy (not part of `VideoTrackConfig`): false when the client
+    /// declared H.264 4:2:0 undecodable, so the track becomes terminal instead of switching to
+    /// a stream the client cannot decode. Legacy clients that did not advertise per-codec 4:2:0
+    /// capabilities keep the single H.264 compatibility retry.
+    pub allow_h264_fallback: bool,
 }
 
 impl NvencSessionConfig {
@@ -413,7 +420,7 @@ impl NvencSessionConfig {
             ColorBitDepth::Bit8Sdr
         };
 
-        match requested_mode {
+        let mut config = match requested_mode {
             EncodeQualityMode::HardwareLossless => {
                 if host_gpu.supports_hevc_lossless && client.supports_hevc_444_hw {
                     Self {
@@ -436,6 +443,7 @@ impl NvencSessionConfig {
                         intra_refresh_period_frames: clamped_fps as u32 * 2,
                         intra_refresh_duration_frames: 15,
                         dual_nv12_mode: false,
+                        allow_h264_fallback: true,
                     }
                 } else if client.supports_dual_nv12_shader {
                     match client.supports_420 {
@@ -509,6 +517,7 @@ impl NvencSessionConfig {
                         intra_refresh_period_frames: clamped_fps as u32 * 2,
                         intra_refresh_duration_frames: 20,
                         dual_nv12_mode: false,
+                        allow_h264_fallback: true,
                     }
                 } else if host_gpu.supports_hevc_444 && client.supports_hevc_444_hw {
                     Self {
@@ -531,6 +540,7 @@ impl NvencSessionConfig {
                         intra_refresh_period_frames: clamped_fps as u32 * 2,
                         intra_refresh_duration_frames: 20,
                         dual_nv12_mode: false,
+                        allow_h264_fallback: true,
                     }
                 } else if client.supports_dual_nv12_shader {
                     match client.supports_420 {
@@ -603,6 +613,7 @@ impl NvencSessionConfig {
                         intra_refresh_period_frames: clamped_fps as u32,
                         intra_refresh_duration_frames: 15,
                         dual_nv12_mode: false,
+                        allow_h264_fallback: true,
                     }
                 } else if client.supports_dual_nv12_shader
                     && !client.supports_hevc_444_hw
@@ -663,7 +674,12 @@ impl NvencSessionConfig {
                     }
                 }
             }
-        }
+        };
+
+        // The H.264 4:2:0 retry is only valid when the client can decode it; legacy clients
+        // without per-codec 4:2:0 capabilities keep the historical compatibility retry.
+        config.allow_h264_fallback = client.supports_420.map_or(true, |caps| caps.h264);
+        config
     }
 
     /// Returns whether the host encoder can produce `codec` in 4:2:0.
@@ -786,8 +802,9 @@ impl NvencSessionConfig {
         }
     }
 
-    /// Returns one H.264 4:2:0 retry after first-frame setup failure, or None at the terminal
-    /// compatibility profile. The returned configuration carries an explicit fallback reason.
+    /// Returns one H.264 4:2:0 retry after first-frame setup failure, or None when the current
+    /// configuration is already the terminal H.264 4:2:0 profile or the client declared H.264
+    /// 4:2:0 undecodable. The returned configuration carries an explicit fallback reason.
     pub fn fallback_after_first_frame_failure(&self) -> Option<Self> {
         first_frame_fallback::once(self)
     }
@@ -836,6 +853,7 @@ impl NvencSessionConfig {
             intra_refresh_period_frames: target_fps as u32 * 2,
             intra_refresh_duration_frames: 20,
             dual_nv12_mode: true,
+            allow_h264_fallback: true,
         }
     }
 
@@ -878,6 +896,7 @@ impl NvencSessionConfig {
             intra_refresh_period_frames: target_fps as u32 * 2,
             intra_refresh_duration_frames: 20,
             dual_nv12_mode: false,
+            allow_h264_fallback: true,
         }
     }
 
@@ -960,6 +979,7 @@ impl NvencSessionConfig {
             intra_refresh_period_frames: track.target_fps.max(30) as u32 * 2,
             intra_refresh_duration_frames: 20,
             dual_nv12_mode: is_dual,
+            allow_h264_fallback: true,
         }
     }
 

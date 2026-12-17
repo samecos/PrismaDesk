@@ -6,6 +6,8 @@
 //! profile. The retry forces an IDR and exposes the actual profile so the session can announce
 //! it with `ConfigureVideoTrack`. If H.264 4:2:0 also fails, the track enters a terminal state:
 //! later calls return the same distinguishable error and never rebuild the encoder again.
+//! Clients that declared H.264 4:2:0 undecodable skip the retry: their first-frame failure is
+//! immediately terminal, so no H.264 stream is ever created for them.
 
 use prismadesk_host::capture_dxgi_wgc::CapturedFrame;
 use prismadesk_host::encode_nvenc::{
@@ -154,7 +156,8 @@ impl NvencTrack {
     }
 
     /// Performs the single H.264 4:2:0 retry, or enters the terminal state when the active
-    /// profile is already terminal or the retry also fails.
+    /// profile is already terminal, H.264 4:2:0 is disallowed for the client, or the retry also
+    /// fails.
     fn retry_with_h264_420<F>(
         &mut self,
         frame: &CapturedFrame,
@@ -170,7 +173,16 @@ impl NvencTrack {
             self.encoder.config().fallback_after_first_frame_failure()
         };
         let Some(fallback) = fallback else {
-            return Err(self.enter_terminal(format!("H.264 4:2:0 first frame failed: {first_err}")));
+            let detail = if self.encoder.config().allow_h264_fallback {
+                format!("H.264 4:2:0 first frame failed: {first_err}")
+            } else {
+                format!(
+                    "first frame failed for negotiated {:?} {:?}; client cannot decode H.264 4:2:0: {first_err}",
+                    self.encoder.config().codec,
+                    self.encoder.config().chroma
+                )
+            };
+            return Err(self.enter_terminal(detail));
         };
         self.fallback_attempted = true;
         // Keep the desktop host's actual-tier rule even if the encoder crate's helper still
@@ -234,7 +246,9 @@ mod tests {
     use prismadesk_host::encode_nvenc::{
         ClientCodecCaps, GpuCapabilityProfile, ReferenceInvalidationRecord,
     };
-    use prismadesk_proto::{ChromaFormat, ColorBitDepth, EncodeQualityMode, VideoCodec};
+    use prismadesk_proto::{
+        Chroma420Caps, ChromaFormat, ColorBitDepth, EncodeQualityMode, VideoCodec,
+    };
 
     use super::*;
     use crate::host::backend::{ClientCaps, format_tag};
@@ -748,5 +762,158 @@ mod tests {
             assert_eq!(track.config().codec, VideoCodec::H264);
             assert_eq!(track.config().chroma, ChromaFormat::Yuv420);
         }
+    }
+
+    #[test]
+    fn h264_undecodable_config_first_frame_failure_is_terminal_without_fallback_encoder() {
+        let host = GpuCapabilityProfile::rtx_5070_ti();
+        let hevc_420 = Chroma420Caps {
+            h264: false,
+            hevc: true,
+            av1: false,
+        };
+        let codec_caps = ClientCodecCaps {
+            supports_hevc_444_hw: false,
+            supports_av1_444_hw: false,
+            supports_dual_nv12_shader: false,
+            supports_hdr10: false,
+            max_refresh_hz: 60,
+            supports_420: Some(hevc_420),
+        };
+        let client = ClientCaps {
+            supports_hevc_444_hw: false,
+            supports_av1_444_hw: false,
+            supports_dual_nv12_shader: false,
+            supports_hdr10: false,
+            max_refresh_hz: 60,
+            supports_420: Some(hevc_420),
+        };
+        let cfg = baseline_codec(
+            NvencSessionConfig::negotiate(
+                &host,
+                &codec_caps,
+                EncodeQualityMode::AdaptiveWan,
+                1920,
+                1080,
+                60,
+                20_000,
+            ),
+            &client,
+        );
+        assert_eq!(cfg.codec, VideoCodec::Hevc);
+        assert_eq!(cfg.chroma, ChromaFormat::Yuv420);
+        assert!(!cfg.allow_h264_fallback);
+
+        // baseline_codec rewrites the profile without clearing the negotiation flag.
+        let mut rewritten = cfg.clone();
+        rewritten.codec = VideoCodec::H264;
+        rewritten.chroma = ChromaFormat::Yuv444DualNv12;
+        rewritten.dual_nv12_mode = true;
+        let repaired = baseline_codec(
+            rewritten,
+            &ClientCaps {
+                supports_dual_nv12_shader: true,
+                ..client
+            },
+        );
+        assert_eq!(repaired.codec, VideoCodec::Hevc);
+        assert_eq!(repaired.chroma, ChromaFormat::Yuv444DualNv12);
+        assert!(!repaired.allow_h264_fallback);
+
+        let calls = Arc::new(Mutex::new(FakeCalls {
+            failures_left: 1,
+            ..FakeCalls::default()
+        }));
+        let mut track = NvencTrack::new(Box::new(FakeEncoder::new(cfg, calls.clone())));
+
+        let error = track
+            .encode_frame(&frame(), false, |_| {
+                panic!("a client that cannot decode H.264 must not get an H.264 fallback encoder")
+            })
+            .expect_err("the first-frame failure must be terminal without a fallback");
+        assert!(is_terminal_video_error(&error), "unexpected error: {error}");
+        assert_eq!(track.config().codec, VideoCodec::Hevc);
+        assert_eq!(track.config().chroma, ChromaFormat::Yuv420);
+        assert!(track.take_profile_update().is_none());
+        assert_eq!(calls.lock().unwrap().encode_calls, 1);
+
+        let again = track
+            .encode_frame(&frame(), false, |_| {
+                panic!("terminal track must not rebuild")
+            })
+            .expect_err("terminal state must stay failed");
+        assert_eq!(again, error);
+        assert_eq!(calls.lock().unwrap().encode_calls, 1);
+    }
+
+    #[test]
+    fn allow_h264_fallback_true_preserves_single_hevc_to_h264_retry() {
+        let host = GpuCapabilityProfile::rtx_5070_ti();
+        let legacy_codec_caps = ClientCodecCaps {
+            supports_hevc_444_hw: true,
+            supports_av1_444_hw: false,
+            supports_dual_nv12_shader: false,
+            supports_hdr10: false,
+            max_refresh_hz: 60,
+            supports_420: None,
+        };
+        let legacy_client = ClientCaps {
+            supports_hevc_444_hw: true,
+            supports_av1_444_hw: false,
+            supports_dual_nv12_shader: false,
+            supports_hdr10: false,
+            max_refresh_hz: 60,
+            supports_420: None,
+        };
+        let cfg = baseline_codec(
+            NvencSessionConfig::negotiate(
+                &host,
+                &legacy_codec_caps,
+                EncodeQualityMode::AdaptiveWan,
+                1920,
+                1080,
+                60,
+                20_000,
+            ),
+            &legacy_client,
+        );
+        assert_eq!(cfg.codec, VideoCodec::Hevc);
+        assert_eq!(cfg.chroma, ChromaFormat::Yuv420);
+        assert!(cfg.allow_h264_fallback);
+
+        let original_calls = Arc::new(Mutex::new(FakeCalls {
+            failures_left: 1,
+            ..FakeCalls::default()
+        }));
+        let replacement_calls = Arc::new(Mutex::new(FakeCalls::default()));
+        let mut track = NvencTrack::new(Box::new(FakeEncoder::new(cfg, original_calls)));
+
+        let factory_calls = Arc::new(Mutex::new(Vec::<NvencSessionConfig>::new()));
+        let factory = {
+            let factory_calls = factory_calls.clone();
+            let replacement_calls = replacement_calls.clone();
+            move |cfg: NvencSessionConfig| -> Box<dyn VideoEncoderBackend> {
+                factory_calls.lock().unwrap().push(cfg.clone());
+                Box::new(FakeEncoder::new(cfg, replacement_calls.clone()))
+            }
+        };
+        let step = track
+            .encode_frame(&frame(), false, factory)
+            .expect("the legacy client keeps its single H.264 4:2:0 retry");
+        assert!(step.fallback_applied);
+        assert_eq!(step.outputs.len(), 1);
+        assert!(step.outputs[0].is_keyframe);
+        let created = factory_calls.lock().unwrap();
+        assert_eq!(created.len(), 1);
+        assert_eq!(created[0].codec, VideoCodec::H264);
+        assert_eq!(created[0].chroma, ChromaFormat::Yuv420);
+        assert_eq!(track.config().codec, VideoCodec::H264);
+        assert_eq!(track.config().chroma, ChromaFormat::Yuv420);
+        let profile = track
+            .take_profile_update()
+            .expect("the fallback profile must be re-announced");
+        assert_eq!(profile.codec, VideoCodec::H264);
+        assert_eq!(profile.chroma, ChromaFormat::Yuv420);
+        assert_eq!(replacement_calls.lock().unwrap().encode_calls, 1);
     }
 }

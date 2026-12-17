@@ -1,5 +1,7 @@
 use prismadesk_host::{ClientCodecCaps, GpuCapabilityProfile, NvencSessionConfig};
-use prismadesk_proto::{Chroma420Caps, ChromaFormat, EncodeQualityMode, VideoCodec};
+use prismadesk_proto::{
+    Chroma420Caps, ChromaFormat, ColorBitDepth, EncodeQualityMode, VideoCodec, VideoTrackConfig,
+};
 
 #[derive(Clone, Copy)]
 struct ClientProfile {
@@ -360,4 +362,135 @@ fn e10_first_frame_failure_falls_back_once_with_a_reason() {
         fallback.fallback_after_first_frame_failure().is_none(),
         "the terminal H.264 profile must not trigger another rebuild"
     );
+}
+
+#[test]
+fn e10_h264_undecodable_client_disables_first_frame_fallback_on_every_path() {
+    let hevc_only = Some(Chroma420Caps {
+        h264: false,
+        hevc: true,
+        av1: false,
+    });
+    let modes = [
+        EncodeQualityMode::HardwareLossless,
+        EncodeQualityMode::VisualLossless444,
+        EncodeQualityMode::AdaptiveWan,
+    ];
+
+    // Single-stream HEVC 4:2:0.
+    let single = ClientProfile {
+        name: "HEVC 420 only",
+        hevc_444: false,
+        av1_444: false,
+        dual_nv12: false,
+        supports_420: hevc_only,
+    };
+    for mode in modes {
+        let cfg = negotiate(single, mode);
+        assert_eq!(cfg.codec, VideoCodec::Hevc, "{mode:?}");
+        assert_eq!(cfg.chroma, ChromaFormat::Yuv420, "{mode:?}");
+        assert!(!cfg.allow_h264_fallback, "{mode:?}");
+        assert!(
+            cfg.fallback_after_first_frame_failure().is_none(),
+            "a client that cannot decode H.264 has no first-frame retry / {mode:?}"
+        );
+    }
+
+    // Dual-NV12 substream path.
+    let dual = ClientProfile {
+        dual_nv12: true,
+        ..single
+    };
+    for mode in modes {
+        let cfg = negotiate(dual, mode);
+        assert_eq!(cfg.codec, VideoCodec::Hevc, "{mode:?}");
+        assert_eq!(cfg.chroma, ChromaFormat::Yuv444DualNv12, "{mode:?}");
+        assert!(cfg.dual_nv12_mode, "{mode:?}");
+        assert!(!cfg.allow_h264_fallback, "{mode:?}");
+        assert!(
+            cfg.fallback_after_first_frame_failure().is_none(),
+            "dual-NV12 HEVC has no H.264 retry / {mode:?}"
+        );
+    }
+
+    // Native 4:4:4 path.
+    let native = ClientProfile {
+        name: "native 444 without H264",
+        hevc_444: true,
+        av1_444: true,
+        dual_nv12: false,
+        supports_420: hevc_only,
+    };
+    for mode in modes {
+        let cfg = negotiate(native, mode);
+        assert_eq!(cfg.chroma, ChromaFormat::Yuv444Native, "{mode:?}");
+        assert!(!cfg.allow_h264_fallback, "{mode:?}");
+        assert!(
+            cfg.fallback_after_first_frame_failure().is_none(),
+            "native 4:4:4 has no H.264 retry / {mode:?}"
+        );
+    }
+}
+
+#[test]
+fn e10_legacy_client_keeps_h264_first_frame_fallback() {
+    let legacy = ClientProfile {
+        name: "legacy native 444",
+        hevc_444: true,
+        av1_444: true,
+        dual_nv12: true,
+        supports_420: None,
+    };
+    for mode in [
+        EncodeQualityMode::HardwareLossless,
+        EncodeQualityMode::VisualLossless444,
+        EncodeQualityMode::AdaptiveWan,
+    ] {
+        let cfg = negotiate(legacy, mode);
+        assert_eq!(cfg.chroma, ChromaFormat::Yuv444Native, "{mode:?}");
+        assert!(cfg.allow_h264_fallback, "{mode:?}");
+        let fallback = cfg
+            .fallback_after_first_frame_failure()
+            .expect("legacy clients keep the single H.264 4:2:0 retry");
+        assert_eq!(fallback.codec, VideoCodec::H264, "{mode:?}");
+        assert_eq!(fallback.chroma, ChromaFormat::Yuv420, "{mode:?}");
+        assert!(fallback.allow_h264_fallback, "{mode:?}");
+        assert!(
+            fallback.fallback_after_first_frame_failure().is_none(),
+            "the terminal H.264 profile must not trigger another rebuild / {mode:?}"
+        );
+    }
+}
+
+#[test]
+fn e10_from_track_config_keeps_h264_fallback_enabled() {
+    for (codec, chroma) in [
+        (VideoCodec::Hevc, ChromaFormat::Yuv420),
+        (VideoCodec::Hevc, ChromaFormat::Yuv444Native),
+        (VideoCodec::Hevc, ChromaFormat::Yuv444DualNv12),
+        (VideoCodec::Av1, ChromaFormat::Yuv444Native),
+        (VideoCodec::H264, ChromaFormat::Yuv420),
+    ] {
+        let cfg = NvencSessionConfig::from_track_config(&VideoTrackConfig {
+            track_id: 1,
+            target_id: 1,
+            codec,
+            chroma,
+            bit_depth: ColorBitDepth::Bit8Sdr,
+            quality_mode: EncodeQualityMode::AdaptiveWan,
+            width: 1920,
+            height: 1080,
+            target_fps: 60,
+            max_bitrate_kbps: 40_000,
+            intra_refresh: true,
+        });
+        assert!(cfg.allow_h264_fallback, "{codec:?}/{chroma:?}");
+        if (codec, chroma) != (VideoCodec::H264, ChromaFormat::Yuv420) {
+            let fallback = cfg
+                .fallback_after_first_frame_failure()
+                .unwrap_or_else(|| panic!("{codec:?}/{chroma:?} must keep the legacy fallback"));
+            assert_eq!(fallback.codec, VideoCodec::H264);
+            assert_eq!(fallback.chroma, ChromaFormat::Yuv420);
+        }
+    }
 }
