@@ -414,6 +414,50 @@ type VirtualDisplayOutcome = Result<
     String,
 >;
 
+/// The control loop is the only epoch writer and NACK reader. A capture keeps the epoch of
+/// its SetStreaming command, even if that command was still queued when the mode was rejected.
+struct MediaGate {
+    epoch: AtomicU64,
+    cache: Mutex<OutboundShardRetransmitCache>,
+}
+
+impl MediaGate {
+    fn new() -> Self {
+        Self {
+            epoch: AtomicU64::new(0),
+            cache: Mutex::new(OutboundShardRetransmitCache::new(RETRANSMIT_CACHE_ENTRIES)),
+        }
+    }
+
+    fn current(&self) -> u64 {
+        self.epoch.load(Ordering::Acquire)
+    }
+
+    fn invalidate(&self) {
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+        *self.cache.lock() = OutboundShardRetransmitCache::new(RETRANSMIT_CACHE_ENTRIES);
+    }
+
+    fn record(&self, epoch: u64, shards: &[EncodedVideoShard]) -> bool {
+        // Check under the cache lock so late FEC cannot repopulate the replacement cache.
+        let mut cache = self.cache.lock();
+        if self.current() != epoch {
+            return false;
+        }
+        cache.record_all(shards.to_vec());
+        true
+    }
+
+    // This single egress task also sends the rejection, so any send already started finishes
+    // before the rejection. Check each shard, not just the start of a potentially large burst.
+    async fn send_if_current<T>(&self, epoch: u64, send: impl Future<Output = T>) -> Option<T> {
+        if self.current() != epoch {
+            return None;
+        }
+        Some(send.await)
+    }
+}
+
 /// Commands sent from the control-plane loop to the session's media thread.
 ///
 /// Delivered over a `std::sync::mpsc` channel; commands that need a result carry a `oneshot`
@@ -435,6 +479,7 @@ enum MediaCmd {
     /// pairs, and `fps` sets the capture period (clamped to `15..=360`).
     SetStreaming {
         on: bool,
+        epoch: u64,
         /// `(track_id, display_id)` of every active track.
         tracks: Vec<(u16, u32)>,
         fps: u16,
@@ -497,8 +542,10 @@ struct CtlState {
     caps: ClientCaps,
     /// `track_id -> display_id`.
     tracks: BTreeMap<u16, u32>,
-    /// Whether `MediaCmd::SetStreaming { on: true, .. }` is currently in effect.
+    /// Whether authentication, ownership and the active path allow streaming. An application
+    /// rejection suspends it independently until an explicit desktop switch.
     streaming: bool,
+    media: Arc<MediaGate>,
     /// Set after a `SeamlessApp` request is rejected: no display is selected and audio stays
     /// muted until the peer explicitly switches back to full desktop.
     application_capture_rejected: bool,
@@ -571,21 +618,19 @@ async fn run_inner(
     let settings = Arc::clone(&params.settings);
     let (media_tx, media_rx) = std_mpsc::channel::<MediaCmd>();
     let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel::<ControlMessage>();
-    let (retx_tx, mut retx_rx) = mpsc::unbounded_channel::<EncodedVideoShard>();
-    let (shard_tx, mut shard_rx) = mpsc::unbounded_channel::<Vec<EncodedVideoShard>>();
+    let (retx_tx, mut retx_rx) = mpsc::unbounded_channel::<(u64, EncodedVideoShard)>();
+    let (shard_tx, mut shard_rx) = mpsc::unbounded_channel::<(u64, Vec<EncodedVideoShard>)>();
     let (cursor_tx, mut cursor_rx) =
-        mpsc::unbounded_channel::<prismadesk_proto::CursorFastUpdate>();
-    let (audio_tx, mut audio_rx) = mpsc::unbounded_channel::<AudioPacket>();
+        mpsc::unbounded_channel::<(u64, prismadesk_proto::CursorFastUpdate)>();
+    let (audio_tx, mut audio_rx) = mpsc::unbounded_channel::<(u64, AudioPacket)>();
     let (init_tx, init_rx) = oneshot::channel::<Result<BackendInfo, String>>();
-    let cache = Arc::new(Mutex::new(OutboundShardRetransmitCache::new(
-        RETRANSMIT_CACHE_ENTRIES,
-    )));
+    let media = Arc::new(MediaGate::new());
     let backend_failed = Arc::new(AtomicBool::new(false));
 
     let media_thread = {
         let factory = Arc::clone(&params.backend);
         let settings = Arc::clone(&settings);
-        let cache = Arc::clone(&cache);
+        let media = Arc::clone(&media);
         let backend_failed = Arc::clone(&backend_failed);
         let ctl_tx = ctl_tx.clone();
         let session_id = params.session_id;
@@ -601,7 +646,7 @@ async fn run_inner(
                     cursor_tx,
                     audio_tx,
                     ctl_tx,
-                    cache,
+                    media,
                     backend_failed,
                     init_tx,
                 )
@@ -618,6 +663,7 @@ async fn run_inner(
     // Single sender: control, 0ms cursor fast-path, audio, and retransmits take priority over bulk video shards.
     let egress = {
         let transport = Arc::clone(transport);
+        let media = Arc::clone(&media);
         tokio::spawn(async move {
             let (mut ctl_open, mut cur_open, mut aud_open, mut retx_open, mut shard_open) =
                 (true, true, true, true, true);
@@ -632,27 +678,30 @@ async fn run_inner(
                         None => ctl_open = false,
                     },
                     cursor = cursor_rx.recv(), if cur_open => match cursor {
-                        Some(cursor) => {
-                            let _ = transport.send_cursor(&cursor).await;
+                        Some((epoch, cursor)) => {
+                            let _ = media.send_if_current(epoch, transport.send_cursor(&cursor)).await;
                         }
                         None => cur_open = false,
                     },
                     audio = audio_rx.recv(), if aud_open => match audio {
-                        Some(pkt) => {
-                            let _ = transport.send_audio(&pkt).await;
+                        Some((epoch, pkt)) => {
+                            let _ = media.send_if_current(epoch, transport.send_audio(&pkt)).await;
                         }
                         None => aud_open = false,
                     },
                     shard = retx_rx.recv(), if retx_open => match shard {
-                        Some(shard) => {
-                            let _ = transport.send_video_shard(&shard).await;
+                        Some((epoch, shard)) => {
+                            let _ = media.send_if_current(epoch, transport.send_video_shard(&shard)).await;
                         }
                         None => retx_open = false,
                     },
                     batch = shard_rx.recv(), if shard_open => match batch {
-                        Some(shards) => {
+                        Some((epoch, shards)) => {
                             for (i, shard) in shards.iter().enumerate() {
-                                if let Err(err) = transport.send_video_shard(shard).await {
+                                let Some(result) = media.send_if_current(epoch, transport.send_video_shard(shard)).await else {
+                                    break;
+                                };
+                                if let Err(err) = result {
                                     if !matches!(err, NetError::NoActiveTransportPath) {
                                         warn!("video shard send failed: {err}");
                                     }
@@ -687,6 +736,7 @@ async fn run_inner(
         caps: ClientCaps::default(),
         tracks: BTreeMap::new(),
         streaming: false,
+        media,
         application_capture_rejected: false,
         audio_config: None,
     };
@@ -740,11 +790,7 @@ async fn run_inner(
                     && (is_owner || STREAM_OWNER.load(Ordering::Acquire) == 0);
                 if want != state.streaming {
                     state.streaming = want;
-                    let _ = media_tx.send(MediaCmd::SetStreaming {
-                        on: want,
-                        tracks: state.tracks.iter().map(|(t, d)| (*t, *d)).collect(),
-                        fps: settings.target_fps,
-                    });
+                    state.update_streaming(&media_tx, settings.target_fps);
                     info!(session_id = params.session_id, streaming = want, "video streaming toggled");
                 }
             }
@@ -762,7 +808,7 @@ async fn run_inner(
                         // report the shared relay address and therefore fall back to the
                         // global auth budget only.
                         state.auth_peer = auth_peer_source_from_path(transport.active_path());
-                        match handle_event(params, &settings, &info, &mut state, ev, &media_tx, &ctl_tx, &retx_tx, &cache, now).await {
+                        match handle_event(params, &settings, &info, &mut state, ev, &media_tx, &ctl_tx, &retx_tx, now).await {
                             Ok(()) => {
                                 // Show the banner only after authentication was accepted; rejected
                                 // or unauthenticated connections never reach this state.
@@ -865,8 +911,7 @@ async fn handle_event(
     event: InboundMediaEvent,
     media_tx: &std_mpsc::Sender<MediaCmd>,
     ctl_tx: &mpsc::UnboundedSender<ControlMessage>,
-    retx_tx: &mpsc::UnboundedSender<EncodedVideoShard>,
-    cache: &Arc<Mutex<OutboundShardRetransmitCache>>,
+    retx_tx: &mpsc::UnboundedSender<(u64, EncodedVideoShard)>,
     now: Instant,
 ) -> Result<(), String> {
     let msg = match event {
@@ -1002,6 +1047,10 @@ async fn handle_event(
                 }
             };
             state.authenticated = accepted;
+            if unsupported_mode {
+                reject_application_capture(state, settings, media_tx, ctl_tx).await?;
+                state.streaming = false;
+            }
             let _ = ctl_tx.send(ControlMessage::AuthResult {
                 accepted,
                 reason: reason.clone(),
@@ -1033,7 +1082,11 @@ async fn handle_event(
                 frame_id,
                 missing_shards,
             } => {
-                let found = cache.lock().lookup(track_id, frame_id, &missing_shards);
+                let found = state
+                    .media
+                    .cache
+                    .lock()
+                    .lookup(track_id, frame_id, &missing_shards);
                 debug!(
                     track_id,
                     frame_id,
@@ -1042,7 +1095,7 @@ async fn handle_event(
                     "selective NACK"
                 );
                 for shard in found {
-                    let _ = retx_tx.send(shard);
+                    let _ = retx_tx.send((state.media.current(), shard));
                 }
             }
             VideoFeedback::SelectiveNackSubstream {
@@ -1051,14 +1104,14 @@ async fn handle_event(
                 frame_id,
                 missing_shards,
             } => {
-                let found = cache.lock().lookup_substream(
+                let found = state.media.cache.lock().lookup_substream(
                     track_id,
                     substream_id,
                     frame_id,
                     &missing_shards,
                 );
                 for shard in found {
-                    let _ = retx_tx.send(shard);
+                    let _ = retx_tx.send((state.media.current(), shard));
                 }
             }
             VideoFeedback::RequestKeyframe { track_id } => {
@@ -1111,14 +1164,7 @@ async fn handle_event(
                     app_id = %app_id,
                     "rejecting unsupported seamless application view mode"
                 );
-                state.application_capture_rejected = true;
-                let _ = media_tx.send(MediaCmd::AudioConfig {
-                    enabled: false,
-                    codec: AudioCodec::PcmI16Lossless,
-                    sample_rate_hz: 48_000,
-                    channels: 2,
-                });
-                sync_tracks(state, settings, media_tx, ctl_tx).await?;
+                reject_application_capture(state, settings, media_tx, ctl_tx).await?;
                 let _ = ctl_tx.send(ControlMessage::SeamlessEvent(
                     SeamlessWindowEvent::AppLaunchFailed {
                         app_id: app_id.clone(),
@@ -1260,6 +1306,35 @@ async fn handle_event(
         ),
     }
     Ok(())
+}
+
+impl CtlState {
+    fn update_streaming(&self, media_tx: &std_mpsc::Sender<MediaCmd>, fps: u16) {
+        let _ = media_tx.send(MediaCmd::SetStreaming {
+            on: self.streaming && !self.application_capture_rejected,
+            epoch: self.media.current(),
+            tracks: self.tracks.iter().map(|(t, d)| (*t, *d)).collect(),
+            fps,
+        });
+    }
+}
+
+/// Revoke in-flight work before announcing either a failed switch or a rejected Authenticate.
+async fn reject_application_capture(
+    state: &mut CtlState,
+    settings: &HostSettings,
+    media_tx: &std_mpsc::Sender<MediaCmd>,
+    ctl_tx: &mpsc::UnboundedSender<ControlMessage>,
+) -> Result<(), String> {
+    state.media.invalidate();
+    state.application_capture_rejected = true;
+    let _ = media_tx.send(MediaCmd::AudioConfig {
+        enabled: false,
+        codec: AudioCodec::PcmI16Lossless,
+        sample_rate_hz: 48_000,
+        channels: 2,
+    });
+    sync_tracks(state, settings, media_tx, ctl_tx).await
 }
 
 /// Announces `RemoveVideoTrack` for every tracked display and clears the track map when the
@@ -1420,12 +1495,7 @@ async fn sync_tracks(
     }
 
     if state.streaming {
-        // The track set or its encoders changed: restart streaming so every track begins on a keyframe.
-        let _ = media_tx.send(MediaCmd::SetStreaming {
-            on: true,
-            tracks: state.tracks.iter().map(|(t, d)| (*t, *d)).collect(),
-            fps: settings.target_fps,
-        });
+        state.update_streaming(media_tx, settings.target_fps);
     }
     Ok(())
 }
@@ -1450,11 +1520,11 @@ fn media_loop(
     factory: BackendFactory,
     settings: Arc<HostSettings>,
     rx: std_mpsc::Receiver<MediaCmd>,
-    shard_tx: mpsc::UnboundedSender<Vec<EncodedVideoShard>>,
-    cursor_tx: mpsc::UnboundedSender<prismadesk_proto::CursorFastUpdate>,
-    audio_tx: mpsc::UnboundedSender<AudioPacket>,
+    shard_tx: mpsc::UnboundedSender<(u64, Vec<EncodedVideoShard>)>,
+    cursor_tx: mpsc::UnboundedSender<(u64, prismadesk_proto::CursorFastUpdate)>,
+    audio_tx: mpsc::UnboundedSender<(u64, AudioPacket)>,
     ctl_tx: mpsc::UnboundedSender<ControlMessage>,
-    cache: Arc<Mutex<OutboundShardRetransmitCache>>,
+    media: Arc<MediaGate>,
     backend_failed: Arc<AtomicBool>,
     init_tx: oneshot::Sender<Result<BackendInfo, String>>,
 ) {
@@ -1477,6 +1547,7 @@ fn media_loop(
     let packetizer = FecVideoPacketizer::new(settings.fec_overhead_percent);
     let session_epoch = Instant::now();
     let mut streaming = false;
+    let mut epoch = 0;
     let mut tracks: Vec<(u16, u32)> = Vec::new();
     let mut period = Duration::from_micros(1_000_000 / 160);
     let mut next_tick = Instant::now();
@@ -1513,14 +1584,16 @@ fn media_loop(
             Ok(MediaCmd::ForceKeyframe { display_id }) => backend.force_keyframe(display_id),
             Ok(MediaCmd::SetStreaming {
                 on,
+                epoch: next_epoch,
                 tracks: next,
                 fps,
             }) => {
-                streaming = on;
+                epoch = next_epoch;
+                streaming = on && epoch == media.current();
                 tracks = next;
                 period = Duration::from_micros((1_000_000 / u64::from(fps.clamp(15, 360))).max(1));
                 next_tick = Instant::now();
-                if on {
+                if streaming {
                     for (_, display_id) in &tracks {
                         backend.force_keyframe(*display_id);
                     }
@@ -1576,6 +1649,9 @@ fn media_loop(
             Err(std_mpsc::RecvTimeoutError::Disconnected) => break,
         }
 
+        if epoch != media.current() {
+            streaming = false;
+        }
         if streaming && Instant::now() >= next_tick {
             next_tick = Instant::now() + period;
             let capture_pts_us = session_epoch.elapsed().as_micros() as u64;
@@ -1594,7 +1670,7 @@ fn media_loop(
                     Ok(frames) => {
                         failures = 0;
                         if let Some(cursor) = backend.take_cursor(display_id) {
-                            let _ = cursor_tx.send(cursor);
+                            let _ = cursor_tx.send((epoch, cursor));
                         }
                         for frame in frames {
                             match packetizer.packetize_frame_with_pts(
@@ -1609,8 +1685,9 @@ fn media_loop(
                                 &frame.bitstream,
                             ) {
                                 Ok(shards) => {
-                                    cache.lock().record_all(shards.clone());
-                                    let _ = shard_tx.send(shards);
+                                    if media.record(epoch, &shards) {
+                                        let _ = shard_tx.send((epoch, shards));
+                                    }
                                 }
                                 Err(err) => warn!(track_id, "FEC packetization failed: {err}"),
                             }
@@ -1643,7 +1720,7 @@ fn media_loop(
                 if pkt.capture_pts_us == 0 {
                     pkt.capture_pts_us = session_epoch.elapsed().as_micros() as u64;
                 }
-                let _ = audio_tx.send(pkt);
+                let _ = audio_tx.send((epoch, pkt));
             }
 
             // Poll local host clipboard changes (echo-suppressed) and emit offer + payload.
@@ -2005,6 +2082,7 @@ mod tests {
             caps: ClientCaps::default(),
             tracks: BTreeMap::new(),
             streaming: false,
+            media: Arc::new(MediaGate::new()),
             application_capture_rejected: false,
             audio_config: None,
         }
@@ -2031,7 +2109,6 @@ mod tests {
         let (media_tx, _media_rx) = std_mpsc::channel::<MediaCmd>();
         let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel();
         let (retx_tx, _retx_rx) = mpsc::unbounded_channel();
-        let cache = Arc::new(Mutex::new(OutboundShardRetransmitCache::new(8)));
 
         // Wrong password: rejected AuthResult is queued and the handler returns Err so the
         // session loop tears the connection down instead of allowing more guesses.
@@ -2047,7 +2124,6 @@ mod tests {
             &media_tx,
             &ctl_tx,
             &retx_tx,
-            &cache,
             t0,
         )
         .await;
@@ -2107,7 +2183,6 @@ mod tests {
             &victim_media_tx,
             &victim_ctl_tx,
             &victim_retx_tx,
-            &cache,
             t0 + Duration::from_secs(1),
         )
         .await;
@@ -2169,7 +2244,6 @@ mod tests {
         let (media_tx, _media_rx) = std_mpsc::channel::<MediaCmd>();
         let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel();
         let (retx_tx, _retx_rx) = mpsc::unbounded_channel();
-        let cache = Arc::new(Mutex::new(OutboundShardRetransmitCache::new(8)));
         let correct = direct_lan_psk("Secret99", session_id);
 
         let blocked = handle_event(
@@ -2181,7 +2255,6 @@ mod tests {
             &media_tx,
             &ctl_tx,
             &retx_tx,
-            &cache,
             t0 + Duration::from_secs(1),
         )
         .await;
@@ -2217,7 +2290,6 @@ mod tests {
             &media_tx,
             &ctl_tx,
             &retx_tx,
-            &cache,
             t0 + AUTH_GLOBAL_BACKOFF_INITIAL,
         )
         .await;
@@ -2493,7 +2565,6 @@ mod tests {
         let (media_tx, media_log, media_thread) = spawn_fake_media_thread();
         let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel();
         let (retx_tx, _retx_rx) = mpsc::unbounded_channel();
-        let cache = Arc::new(Mutex::new(OutboundShardRetransmitCache::new(8)));
         let result = handle_event(
             &params,
             &params.settings,
@@ -2503,7 +2574,6 @@ mod tests {
             &media_tx,
             &ctl_tx,
             &retx_tx,
-            &cache,
             Instant::now(),
         )
         .await;
@@ -2551,6 +2621,74 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn seamless_reauthentication_stops_media_before_rejection_delay() {
+        let (params, _) = test_params(0x6003, "Secret99");
+        let info = f05_info();
+        let mut state = test_state(
+            &info,
+            direct_ip(32),
+            Arc::new(Mutex::new(AuthThrottle::new())),
+        );
+        state.authenticated = true;
+        state.streaming = true;
+        state.tracks = BTreeMap::from([(1, 0), (2, 1)]);
+        let media = Arc::clone(&state.media);
+        let epoch = media.current();
+        let (media_tx, media_rx) = std_mpsc::channel();
+        let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel();
+        let (retx_tx, _) = mpsc::unbounded_channel();
+        let event = f05_fixed_authenticate_event("peer", params.session_id, f05_seamless_mode());
+        {
+            let rejection = handle_event(
+                &params,
+                &params.settings,
+                &info,
+                &mut state,
+                event,
+                &media_tx,
+                &ctl_tx,
+                &retx_tx,
+                Instant::now(),
+            );
+            tokio::pin!(rejection);
+            // Poll through the first suspension (the 300 ms grace period), not teardown.
+            tokio::select! { biased;
+                result = &mut rejection => panic!("expected the rejection delay: {result:?}"),
+                _ = std::future::ready(()) => {}
+            }
+            assert_ne!(epoch, media.current());
+            assert!(matches!(
+                media_rx.try_recv(),
+                Ok(MediaCmd::AudioConfig { enabled: false, .. })
+            ));
+            for display_id in 0..2 {
+                assert!(
+                    matches!(media_rx.try_recv(), Ok(MediaCmd::Close { display_id: id }) if id == display_id)
+                );
+                assert!(matches!(
+                    ctl_rx.try_recv(),
+                    Ok(ControlMessage::RemoveVideoTrack { .. })
+                ));
+            }
+            assert!(
+                matches!(media_rx.try_recv(), Ok(MediaCmd::SetStreaming { on: false, tracks, .. }) if tracks.is_empty())
+            );
+            assert!(
+                matches!(ctl_rx.try_recv(), Ok(ControlMessage::AuthResult { accepted: false, reason, .. }) if reason == SEAMLESS_APP_UNSUPPORTED_REASON)
+            );
+            assert!(
+                media
+                    .send_if_current(epoch, async { panic!("stale audio") })
+                    .await
+                    .is_none()
+            );
+            assert!(rejection.await.is_err());
+        }
+        assert!(state.application_capture_rejected && state.tracks.is_empty());
+        assert!(!state.authenticated && !state.streaming);
+    }
+
+    #[tokio::test]
     async fn seamless_app_switch_stops_tracks_and_audio_until_explicit_desktop_switch() {
         let session_id = 0x6002;
         let (params, _) = test_params(session_id, "Secret99");
@@ -2559,8 +2697,7 @@ mod tests {
         let mut state = test_state(&info, direct_ip(31), throttle);
         let (media_tx, media_log, media_thread) = spawn_fake_media_thread();
         let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel();
-        let (retx_tx, _retx_rx) = mpsc::unbounded_channel();
-        let cache = Arc::new(Mutex::new(OutboundShardRetransmitCache::new(8)));
+        let (retx_tx, mut retx_rx) = mpsc::unbounded_channel();
         let now = Instant::now();
 
         // Establish a full-desktop session with one active track and streaming enabled.
@@ -2573,7 +2710,6 @@ mod tests {
             &media_tx,
             &ctl_tx,
             &retx_tx,
-            &cache,
             now,
         )
         .await
@@ -2599,13 +2735,51 @@ mod tests {
             &media_tx,
             &ctl_tx,
             &retx_tx,
-            &cache,
             now,
         )
         .await
         .expect("audio config");
         flush_fake_media(&media_tx).await;
         media_log.lock().clear();
+
+        // Hold a partially sent burst, a queued retransmit and a drained audio packet.
+        let epoch = state.media.current();
+        let shards = FecVideoPacketizer::new(0)
+            .packetize_frame(1, 0, 42, true, false, 0, 0, &[7; 2048])
+            .unwrap();
+        assert!(state.media.record(epoch, &shards));
+        assert!(
+            state
+                .media
+                .send_if_current(epoch, async { &shards[0] })
+                .await
+                .is_some()
+        );
+        let nack = || {
+            InboundMediaEvent::Control(ControlMessage::VideoFeedback(
+                VideoFeedback::SelectiveNack {
+                    track_id: 1,
+                    frame_id: 42,
+                    missing_shards: vec![0],
+                },
+            ))
+        };
+        handle_event(
+            &params,
+            &params.settings,
+            &info,
+            &mut state,
+            nack(),
+            &media_tx,
+            &ctl_tx,
+            &retx_tx,
+            now,
+        )
+        .await
+        .unwrap();
+        let (retx_epoch, retx) = retx_rx.try_recv().expect("cached NACK reply");
+        let media = Arc::clone(&state.media);
+        let pending_audio = media.send_if_current(epoch, async { "audio" });
 
         // Requesting application capture must be rejected, stop old tracks and mute audio.
         handle_event(
@@ -2617,7 +2791,6 @@ mod tests {
             &media_tx,
             &ctl_tx,
             &retx_tx,
-            &cache,
             now,
         )
         .await
@@ -2666,9 +2839,9 @@ mod tests {
             assert!(
                 recorded.iter().any(|c| matches!(
                     c,
-                    RecordedMediaCmd::SetStreaming { on: true, tracks } if tracks.is_empty()
+                    RecordedMediaCmd::SetStreaming { on: false, tracks } if tracks.is_empty()
                 )),
-                "streaming must be left with no tracks: {recorded:?}"
+                "streaming must stop with no tracks: {recorded:?}"
             );
             assert!(
                 !recorded
@@ -2678,6 +2851,24 @@ mod tests {
             );
         }
         media_log.lock().clear();
+
+        assert!(pending_audio.await.is_none());
+        assert!(
+            media
+                .send_if_current(epoch, async { &shards[1] })
+                .await
+                .is_none()
+        );
+        assert!(
+            media
+                .send_if_current(retx_epoch, async { retx })
+                .await
+                .is_none()
+        );
+        assert!(
+            !media.record(epoch, &shards),
+            "late FEC must not refill the cache"
+        );
 
         // Control traffic while rejected must not revive tracks or system audio.
         handle_event(
@@ -2694,7 +2885,6 @@ mod tests {
             &media_tx,
             &ctl_tx,
             &retx_tx,
-            &cache,
             now,
         )
         .await
@@ -2716,7 +2906,6 @@ mod tests {
             &media_tx,
             &ctl_tx,
             &retx_tx,
-            &cache,
             now,
         )
         .await
@@ -2758,13 +2947,39 @@ mod tests {
             &media_tx,
             &ctl_tx,
             &retx_tx,
-            &cache,
             now,
         )
         .await
         .expect("explicit desktop switch");
         flush_fake_media(&media_tx).await;
         assert_eq!(state.tracks.len(), 1);
+        // Old packets stay revoked when the desktop reuses the same track ID.
+        handle_event(
+            &params,
+            &params.settings,
+            &info,
+            &mut state,
+            nack(),
+            &media_tx,
+            &ctl_tx,
+            &retx_tx,
+            now,
+        )
+        .await
+        .unwrap();
+        assert!(retx_rx.try_recv().is_err());
+        assert!(
+            media
+                .send_if_current(epoch, async { "old" })
+                .await
+                .is_none()
+        );
+        assert_eq!(
+            media
+                .send_if_current(media.current(), async { "new" })
+                .await,
+            Some("new")
+        );
         let messages: Vec<ControlMessage> = std::iter::from_fn(|| ctl_rx.try_recv().ok()).collect();
         assert!(
             messages
