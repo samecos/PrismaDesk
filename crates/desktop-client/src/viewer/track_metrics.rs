@@ -1,6 +1,7 @@
 //! Per-track video stage accounting with injected monotonic timestamps.
 //!
-//! The final stage is called submitted because egui cannot always confirm GPU presentation.
+//! Main-window egui paint submissions and satellite-window present receipts are tracked
+//! separately so an unconfirmed satellite present is never exported as a paint submit.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -30,9 +31,45 @@ pub struct TrackMetricsSnapshot {
     pub received: StageSnapshot,
     pub decoded: StageSnapshot,
     pub uploaded: StageSnapshot,
+    /// Main-window submissions into egui's paint queue.
     pub submitted: StageSnapshot,
+    /// Satellite-window swap-chain presents confirmed by successful receipts in the current
+    /// window generation.
+    pub presented: StageSnapshot,
+    /// Satellite-window generation of the latest receipt; zero before any satellite receipt.
+    pub presented_generation: u64,
+    /// Cumulative satellite presents across every window generation, kept separately from the
+    /// current generation's `presented.total`.
+    pub presented_history_total: u64,
     pub activity: TrackActivity,
+    /// Which output path currently drives `activity`.
+    pub presentation_path: PresentationPath,
     pub has_present_receipt: bool,
+}
+
+/// One satellite-window present receipt tagged with the generation of the window that produced
+/// its cumulative `total`, so a rebuilt window starts from zero instead of inheriting old counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PresentReceipt {
+    /// Monotonic satellite-window generation; a replaced window always uses a new generation.
+    pub generation: u64,
+    /// Cumulative successfully presented frames for that window instance.
+    pub total: u64,
+}
+
+impl TrackMetricsSnapshot {
+    /// Returns whether the satellite path is selected but no successful present has arrived.
+    pub fn awaiting_present_receipt(&self) -> bool {
+        self.presentation_path == PresentationPath::SatellitePresent && !self.has_present_receipt
+    }
+
+    /// Returns the age of the latest event on the output path that drives `activity`.
+    pub fn output_age_ms(&self) -> Option<u64> {
+        match self.presentation_path {
+            PresentationPath::PaintSubmit => self.submitted.age_ms,
+            PresentationPath::SatellitePresent => self.presented.age_ms,
+        }
+    }
 }
 
 impl Default for TrackMetricsSnapshot {
@@ -42,7 +79,11 @@ impl Default for TrackMetricsSnapshot {
             decoded: StageSnapshot::default(),
             uploaded: StageSnapshot::default(),
             submitted: StageSnapshot::default(),
+            presented: StageSnapshot::default(),
+            presented_generation: 0,
+            presented_history_total: 0,
             activity: TrackActivity::WaitingForFirstFrame,
+            presentation_path: PresentationPath::PaintSubmit,
             has_present_receipt: false,
         }
     }
@@ -62,7 +103,7 @@ impl RateCounter {
         self.record_delta(1, now);
     }
 
-    fn observe_total(&mut self, total: u64, now: Instant) {
+    fn observe_total(&mut self, total: u64, now: Instant) -> u64 {
         let delta = self
             .observed_total
             .map_or(total, |previous| total.saturating_sub(previous));
@@ -70,6 +111,7 @@ impl RateCounter {
         if delta > 0 {
             self.record_delta(delta, now);
         }
+        delta
     }
 
     fn record_delta(&mut self, delta: u64, now: Instant) {
@@ -97,10 +139,13 @@ impl RateCounter {
     }
 }
 
+/// Output path whose receipts drive a track's liveness state.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-enum PresentationPath {
+pub enum PresentationPath {
+    /// The main egui window paints the track; submissions cannot confirm GPU presentation.
     #[default]
     PaintSubmit,
+    /// A native satellite window owns output; presents require a swap-chain receipt.
     SatellitePresent,
 }
 
@@ -111,6 +156,8 @@ pub struct TrackMetrics {
     uploaded: RateCounter,
     submitted: RateCounter,
     presented: RateCounter,
+    presented_generation: u64,
+    presented_history_total: u64,
     awaiting_submission: bool,
     hidden: bool,
     presentation_path: PresentationPath,
@@ -159,12 +206,27 @@ impl TrackMetrics {
         }
     }
 
-    pub fn observe_presented(&mut self, total: u64, now: Instant) {
-        self.select_presentation_path(PresentationPath::SatellitePresent, now);
-        let previous_total = self.presented.total;
-        self.presented.observe_total(total, now);
-        if self.presented.total > previous_total {
+    /// Records a satellite-window receipt, returning whether it confirmed a new present.
+    ///
+    /// A new window generation clears the current generation's presented counter, receipt and
+    /// wait start while leaving `presented_history_total` intact.
+    pub fn observe_presented(&mut self, generation: u64, total: u64, now: Instant) -> bool {
+        if self.presented_generation != generation {
+            self.presented_generation = generation;
+            self.presented = RateCounter::default();
+            self.presentation_path = PresentationPath::SatellitePresent;
+            self.output_pending = true;
+            self.output_path_since = Some(now);
+        } else {
+            self.select_presentation_path(PresentationPath::SatellitePresent, now);
+        }
+        let delta = self.presented.observe_total(total, now);
+        self.presented_history_total = self.presented_history_total.saturating_add(delta);
+        if delta > 0 {
             self.output_pending = false;
+            true
+        } else {
+            false
         }
     }
 
@@ -176,23 +238,25 @@ impl TrackMetrics {
         let received = self.received.snapshot(now);
         let decoded = self.decoded.snapshot(now);
         let uploaded = self.uploaded.snapshot(now);
-        let submitted = match self.presentation_path {
-            PresentationPath::PaintSubmit => self.submitted.snapshot(now),
-            PresentationPath::SatellitePresent => self.presented.snapshot(now),
+        let submitted = self.submitted.snapshot(now);
+        let presented = self.presented.snapshot(now);
+        let output = match self.presentation_path {
+            PresentationPath::PaintSubmit => submitted,
+            PresentationPath::SatellitePresent => presented,
         };
         let quiet = |stage: &StageSnapshot| {
             stage
                 .age_ms
                 .is_none_or(|age| age >= STALL_AFTER.as_millis() as u64)
         };
-        let stale_submit = submitted
+        let stale_submit = output
             .age_ms
             .is_none_or(|age| age >= STALL_AFTER.as_millis() as u64);
         let first_submit_timed_out = if self.output_pending {
             self.output_path_since
                 .is_some_and(|since| now.saturating_duration_since(since) >= STALL_AFTER)
         } else {
-            submitted.total == 0
+            output.total == 0
                 && self
                     .received
                     .first_at
@@ -205,11 +269,10 @@ impl TrackMetrics {
         } else if quiet(&received) && quiet(&decoded) {
             TrackActivity::StaticSource
         } else if !quiet(&received)
-            && (!self.output_pending && stale_submit && submitted.total > 0
-                || first_submit_timed_out)
+            && (!self.output_pending && stale_submit && output.total > 0 || first_submit_timed_out)
         {
             TrackActivity::Stalled
-        } else if self.output_pending || submitted.total == 0 {
+        } else if self.output_pending || output.total == 0 {
             TrackActivity::Starting
         } else {
             TrackActivity::Live
@@ -219,36 +282,80 @@ impl TrackMetrics {
             decoded,
             uploaded,
             submitted,
+            presented,
+            presented_generation: self.presented_generation,
+            presented_history_total: self.presented_history_total,
             activity,
+            presentation_path: self.presentation_path,
             has_present_receipt: self.presentation_path == PresentationPath::SatellitePresent
-                && self.presented.total > 0,
+                && presented.total > 0,
         }
     }
 }
 
 impl super::MultiTrackSink {
     /// Supplies the UI output path without inferring visibility from incoming frame activity.
+    ///
+    /// Returns whether the update confirmed a newly presented satellite frame.
     pub fn update_output_state(
         &self,
         track_id: u16,
         visible: bool,
-        satellite_presented: Option<u64>,
-    ) {
-        let now = Instant::now();
-        if let Some(sink) = self.tracks.lock().get_mut(&track_id) {
-            sink.metrics.set_visible(visible, now);
-            match satellite_presented {
-                Some(total) => sink.metrics.observe_presented(total, now),
-                None => sink.metrics.use_paint_submit(now),
+        satellite_presented: Option<PresentReceipt>,
+        now: Instant,
+    ) -> bool {
+        let mut tracks = self.tracks.lock();
+        let Some(sink) = tracks.get_mut(&track_id) else {
+            return false;
+        };
+        sink.metrics.set_visible(visible, now);
+        match satellite_presented {
+            Some(receipt) => sink
+                .metrics
+                .observe_presented(receipt.generation, receipt.total, now),
+            None => {
+                sink.metrics.use_paint_submit(now);
+                false
             }
         }
     }
+
+    /// Returns one track's metrics at an injected timestamp without waiting for wall-clock time.
+    #[cfg(test)]
+    pub fn track_metrics_at(&self, track_id: u16, now: Instant) -> Option<TrackMetricsSnapshot> {
+        self.tracks
+            .lock()
+            .get_mut(&track_id)
+            .map(|sink| sink.metrics.snapshot(now))
+    }
+}
+
+/// Creates an isolated multi-track sink with detached frame channels for UI tests.
+#[cfg(test)]
+pub(crate) fn test_sink() -> std::sync::Arc<super::MultiTrackSink> {
+    use crate::decode::FrameSlot;
+    use std::sync::mpsc as std_mpsc;
+
+    super::MultiTrackSink::with_spawner(std::sync::Arc::new(|_track_id| {
+        let (tx, _rx) = std_mpsc::channel::<super::EncodedChunk>();
+        (
+            super::TrackFrameSender::unbounded(tx),
+            FrameSlot::new(None),
+            None,
+        )
+    }))
 }
 
 pub fn redacted_report(tracks: &[(u16, TrackMetricsSnapshot)]) -> String {
     let has_present_receipts = tracks.iter().any(|(_, track)| track.has_present_receipt);
+    let awaiting_receipts = tracks
+        .iter()
+        .any(|(_, track)| track.awaiting_present_receipt());
     let mut out = String::from(if has_present_receipts {
-        "PrismaDesk track metrics; final stage=present-receipt where marked, otherwise paint-submit
+        "PrismaDesk track metrics; final stage=present-receipt where marked, otherwise paint-submit or awaiting-receipt
+"
+    } else if awaiting_receipts {
+        "PrismaDesk track metrics; final stage=awaiting-receipt where marked, otherwise paint-submit (not present receipt)
 "
     } else {
         "PrismaDesk track metrics; final stage=paint-submit (not present receipt)
@@ -257,11 +364,13 @@ pub fn redacted_report(tracks: &[(u16, TrackMetricsSnapshot)]) -> String {
     for (index, (_, track)) in tracks.iter().enumerate() {
         let final_stage = if track.has_present_receipt {
             "present-receipt"
+        } else if track.awaiting_present_receipt() {
+            "awaiting-receipt"
         } else {
             "paint-submit"
         };
         out.push_str(&format!(
-            "track[{}] final_stage={} receive={:.1}fps decode={:.1}fps upload={:.1}fps submit={:.1}fps receive_age_ms={} decode_age_ms={} upload_age_ms={} submit_age_ms={} state={:?}
+            "track[{}] final_stage={} receive={:.1}fps decode={:.1}fps upload={:.1}fps submit={:.1}fps present={:.1}fps receive_age_ms={} decode_age_ms={} upload_age_ms={} submit_age_ms={} present_age_ms={} state={:?}
 ",
             index,
             final_stage,
@@ -269,10 +378,12 @@ pub fn redacted_report(tracks: &[(u16, TrackMetricsSnapshot)]) -> String {
             track.decoded.fps,
             track.uploaded.fps,
             track.submitted.fps,
+            track.presented.fps,
             track.received.age_ms.map_or_else(|| "n/a".into(), |age| age.to_string()),
             track.decoded.age_ms.map_or_else(|| "n/a".into(), |age| age.to_string()),
             track.uploaded.age_ms.map_or_else(|| "n/a".into(), |age| age.to_string()),
             track.submitted.age_ms.map_or_else(|| "n/a".into(), |age| age.to_string()),
+            track.presented.age_ms.map_or_else(|| "n/a".into(), |age| age.to_string()),
             track.activity,
         ));
     }
@@ -387,11 +498,17 @@ mod tests {
         metrics.note_uploaded(base);
         metrics.note_submitted(base);
         let snapshot = metrics.snapshot(base);
+        assert_eq!(snapshot.presentation_path, PresentationPath::PaintSubmit);
         assert!(!snapshot.has_present_receipt);
+        assert!(!snapshot.awaiting_present_receipt());
+        assert_eq!(snapshot.submitted.total, 1);
+        assert_eq!(snapshot.presented.total, 0);
         let report = redacted_report(&[(42, snapshot)]);
         assert!(report.contains("track[0]"));
         assert!(report.contains("paint-submit"));
         assert!(report.contains("final_stage=paint-submit"));
+        assert!(report.contains("submit=1.0fps"));
+        assert!(report.contains("present=0.0fps"));
         assert!(!report.contains("42"));
         assert!(!report.contains("present receipt) receive"));
     }
@@ -434,8 +551,8 @@ mod tests {
             metrics.note_uploaded(base);
             assert!(metrics.note_submitted(base));
         }
-        after_success.observe_presented(1, base);
-        before_success.observe_presented(0, base);
+        after_success.observe_presented(1, 1, base);
+        before_success.observe_presented(1, 0, base);
         for frame in 1..=180 {
             let now = at(base, frame);
             for metrics in [&mut after_success, &mut before_success] {
@@ -444,8 +561,8 @@ mod tests {
                 metrics.note_uploaded(now);
                 assert!(!metrics.note_submitted(now));
             }
-            after_success.observe_presented(1, now);
-            before_success.observe_presented(0, now);
+            after_success.observe_presented(1, 1, now);
+            before_success.observe_presented(1, 0, now);
         }
 
         let end = base + Duration::from_secs(3);
@@ -453,13 +570,24 @@ mod tests {
         let before = before_success.snapshot(end);
         assert_eq!(after.activity, TrackActivity::Stalled);
         assert_eq!(before.activity, TrackActivity::Stalled);
+        assert_eq!(after.presentation_path, PresentationPath::SatellitePresent);
+        assert_eq!(before.presentation_path, PresentationPath::SatellitePresent);
         assert!(after.has_present_receipt);
         assert!(!before.has_present_receipt);
+        assert!(!after.awaiting_present_receipt());
+        assert!(before.awaiting_present_receipt());
+        // Paint submissions stay separate from satellite presents on both tracks.
         assert_eq!(after.submitted.total, 1);
         assert_eq!(after.submitted.fps, 0.0);
         assert_eq!(after.submitted.age_ms, Some(3_000));
-        assert_eq!(before.submitted.total, 0);
-        assert_eq!(before.submitted.age_ms, None);
+        assert_eq!(before.submitted.total, 1);
+        assert_eq!(before.submitted.age_ms, Some(3_000));
+        assert_eq!(after.presented.total, 1);
+        assert_eq!(after.presented.fps, 0.0);
+        assert_eq!(after.presented.age_ms, Some(3_000));
+        assert_eq!(before.presented.total, 0);
+        assert_eq!(before.presented.fps, 0.0);
+        assert_eq!(before.presented.age_ms, None);
     }
 
     #[test]
@@ -471,15 +599,25 @@ mod tests {
             metrics.note_received(now);
             metrics.observe_decoded(frame + 1, now);
             metrics.note_uploaded(now);
-            metrics.observe_presented(frame + 1, now);
+            metrics.observe_presented(1, frame + 1, now);
         }
         let snapshot = metrics.snapshot(base + Duration::from_secs(1));
         assert_eq!(snapshot.activity, TrackActivity::Live);
+        assert_eq!(
+            snapshot.presentation_path,
+            PresentationPath::SatellitePresent
+        );
         assert!(snapshot.has_present_receipt);
-        assert_eq!(snapshot.submitted.total, 60);
-        assert_eq!(snapshot.submitted.fps, 60.0);
+        assert!(!snapshot.awaiting_present_receipt());
+        assert_eq!(snapshot.submitted.total, 0);
+        assert_eq!(snapshot.submitted.fps, 0.0);
+        assert_eq!(snapshot.presented.total, 60);
+        assert_eq!(snapshot.presented.fps, 60.0);
         let report = redacted_report(&[(42, snapshot)]);
         assert!(report.contains("final_stage=present-receipt"));
+        assert!(report.contains("submit=0.0fps"));
+        assert!(report.contains("present=60.0fps"));
+        assert!(!report.contains("submit=60.0fps"));
         assert!(!report.contains("42"));
     }
 
@@ -490,18 +628,296 @@ mod tests {
         metrics.note_received(base);
         metrics.observe_decoded(1, base);
         metrics.note_uploaded(base);
-        metrics.observe_presented(0, base);
+        metrics.observe_presented(1, 0, base);
         let waiting = metrics.snapshot(base);
+        assert_eq!(
+            waiting.presentation_path,
+            PresentationPath::SatellitePresent
+        );
         assert!(!waiting.has_present_receipt);
+        assert!(waiting.awaiting_present_receipt());
         assert_eq!(waiting.submitted.total, 0);
+        assert_eq!(waiting.presented.total, 0);
         let report = redacted_report(&[(42, waiting)]);
-        assert!(report.contains("final_stage=paint-submit"));
+        assert!(report.contains("final_stage=awaiting-receipt"));
+        assert!(report.contains("submit=0.0fps"));
+        assert!(report.contains("present=0.0fps"));
+        assert!(!report.contains("final_stage=paint-submit"));
         assert!(!report.contains("final_stage=present-receipt"));
 
         let first_present_at = base + Duration::from_millis(16);
-        metrics.observe_presented(1, first_present_at);
+        metrics.observe_presented(1, 1, first_present_at);
         let presented = metrics.snapshot(first_present_at);
         assert!(presented.has_present_receipt);
-        assert_eq!(presented.submitted.total, 1);
+        assert!(!presented.awaiting_present_receipt());
+        assert_eq!(presented.submitted.total, 0);
+        assert_eq!(presented.presented.total, 1);
+        let report = redacted_report(&[(42, presented)]);
+        assert!(report.contains("final_stage=present-receipt"));
+        assert!(report.contains("submit=0.0fps"));
+        assert!(report.contains("present=1.0fps"));
+    }
+
+    #[test]
+    fn production_output_state_keeps_paint_submit_and_satellite_presents_separate() {
+        use crate::decode::FrameSlot;
+        use crate::viewer::{EncodedChunk, MultiTrackSink, TrackFrameSender};
+        use bytes::Bytes;
+        use prismadesk_proto::{ChromaFormat, VideoCodec};
+        use std::sync::Arc;
+        use std::sync::mpsc as std_mpsc;
+
+        let sink = MultiTrackSink::with_spawner(Arc::new(|_track_id| {
+            let (tx, _rx) = std_mpsc::channel::<EncodedChunk>();
+            (TrackFrameSender::unbounded(tx), FrameSlot::new(None), None)
+        }));
+        sink.push_chunk(
+            EncodedChunk {
+                track_id: 7,
+                frame_id: 1,
+                bitstream: Bytes::from_static(&[0]),
+                aux_chroma_bitstream: None,
+                width: 640,
+                height: 480,
+                is_keyframe: true,
+                is_intra_refresh: false,
+                codec: VideoCodec::Hevc,
+                chroma: ChromaFormat::Yuv420,
+            },
+            100,
+        );
+        sink.note_uploaded(7);
+
+        // An open satellite window with zero successful presents is awaiting a receipt, not a
+        // zero-valued paint submission.
+        let base = Instant::now();
+        sink.update_output_state(
+            7,
+            true,
+            Some(PresentReceipt {
+                generation: 1,
+                total: 0,
+            }),
+            base,
+        );
+        let awaiting = sink.track_metrics(7).expect("awaiting track metrics");
+        assert_eq!(
+            awaiting.presentation_path,
+            PresentationPath::SatellitePresent
+        );
+        assert!(!awaiting.has_present_receipt);
+        assert!(awaiting.awaiting_present_receipt());
+        assert_eq!(awaiting.submitted.total, 0);
+        assert_eq!(awaiting.presented.total, 0);
+        let awaiting_report = redacted_report(&[(7, awaiting)]);
+        assert!(awaiting_report.contains("final_stage=awaiting-receipt"));
+        assert!(awaiting_report.contains("submit=0.0fps"));
+        assert!(awaiting_report.contains("present=0.0fps"));
+        assert!(!awaiting_report.contains("final_stage=paint-submit"));
+
+        // The first confirmed present fills only the presented counter.
+        sink.update_output_state(
+            7,
+            true,
+            Some(PresentReceipt {
+                generation: 1,
+                total: 1,
+            }),
+            base,
+        );
+        let confirmed = sink.track_metrics(7).expect("confirmed track metrics");
+        assert!(confirmed.has_present_receipt);
+        assert!(!confirmed.awaiting_present_receipt());
+        assert_eq!(confirmed.submitted.total, 0);
+        assert_eq!(confirmed.presented.total, 1);
+        let confirmed_report = redacted_report(&[(7, confirmed)]);
+        assert!(confirmed_report.contains("final_stage=present-receipt"));
+        assert!(confirmed_report.contains("submit=0.0fps"));
+        assert!(confirmed_report.contains("present="));
+
+        // Returning to the main-window path records paint submissions without discarding the
+        // historical satellite present count.
+        sink.update_output_state(7, true, None, base);
+        assert!(sink.note_submitted(7));
+        let paint = sink.track_metrics(7).expect("paint track metrics");
+        assert_eq!(paint.presentation_path, PresentationPath::PaintSubmit);
+        assert!(!paint.has_present_receipt);
+        assert!(!paint.awaiting_present_receipt());
+        assert_eq!(paint.submitted.total, 1);
+        assert_eq!(paint.presented.total, 1);
+        let paint_report = redacted_report(&[(7, paint)]);
+        assert!(paint_report.contains("final_stage=paint-submit"));
+        assert!(!paint_report.contains("final_stage=awaiting-receipt"));
+        assert!(paint_report.contains("submit="));
+        assert!(paint_report.contains("present="));
+    }
+
+    #[test]
+    fn satellite_window_generation_switch_resets_receipt_and_keeps_history() {
+        let base = Instant::now();
+        let mut metrics = TrackMetrics::default();
+        for frame in 0..60 {
+            let now = at(base, frame);
+            metrics.note_received(now);
+            metrics.observe_decoded(frame + 1, now);
+            metrics.note_uploaded(now);
+            metrics.observe_presented(1, frame + 1, now);
+        }
+        let first_window_at = base + Duration::from_secs(1);
+        let first = metrics.snapshot(first_window_at);
+        assert_eq!(first.presented_generation, 1);
+        assert_eq!(first.presented.total, 60);
+        assert_eq!(first.presented_history_total, 60);
+        assert!(first.has_present_receipt);
+        assert_eq!(first.activity, TrackActivity::Live);
+
+        // Rebuilding the satellite window starts a fresh generation with zero presented frames
+        // and arms a new wait start instead of reusing the old window's receipt.
+        let replaced_at = at(base, 60);
+        metrics.observe_presented(2, 0, replaced_at);
+        let replaced = metrics.snapshot(replaced_at);
+        assert_eq!(replaced.presented_generation, 2);
+        assert_eq!(replaced.presented.total, 0);
+        assert_eq!(replaced.presented.fps, 0.0);
+        assert_eq!(replaced.presented.age_ms, None);
+        assert_eq!(replaced.presented_history_total, 60);
+        assert!(!replaced.has_present_receipt);
+        assert!(replaced.awaiting_present_receipt());
+        assert_eq!(replaced.activity, TrackActivity::Starting);
+        assert_eq!(replaced.output_age_ms(), None);
+
+        // The new window's count starts from one rather than continuing at 61.
+        let first_new_present = at(base, 61);
+        metrics.note_received(first_new_present);
+        metrics.observe_decoded(62, first_new_present);
+        metrics.note_uploaded(first_new_present);
+        assert!(metrics.observe_presented(2, 1, first_new_present));
+        let confirmed = metrics.snapshot(first_new_present);
+        assert_eq!(confirmed.presented_generation, 2);
+        assert_eq!(confirmed.presented.total, 1);
+        assert_eq!(confirmed.presented.fps, 1.0);
+        assert_eq!(confirmed.presented_history_total, 61);
+        assert!(confirmed.has_present_receipt);
+        assert!(!confirmed.awaiting_present_receipt());
+        assert_eq!(confirmed.activity, TrackActivity::Live);
+        // Re-observing the same cumulative total is not a new present and does not double count.
+        assert!(!metrics.observe_presented(2, 1, at(base, 62)));
+        let steady = metrics.snapshot(at(base, 62));
+        assert_eq!(steady.presented.total, 1);
+        assert_eq!(steady.presented_history_total, 61);
+    }
+
+    #[test]
+    fn satellite_window_replacement_restarts_stall_wait_from_replacement_time() {
+        let base = Instant::now();
+        let mut metrics = TrackMetrics::default();
+        for frame in 0..=60 {
+            let now = at(base, frame);
+            metrics.note_received(now);
+            metrics.observe_decoded(frame + 1, now);
+            metrics.note_uploaded(now);
+            if frame < 60 {
+                metrics.observe_presented(1, frame + 1, now);
+            }
+        }
+        let replaced_at = at(base, 60);
+        assert_eq!(metrics.snapshot(replaced_at).activity, TrackActivity::Live);
+        metrics.observe_presented(2, 0, replaced_at);
+        let just_before_timeout = replaced_at + STALL_AFTER - Duration::from_millis(1);
+        assert_eq!(
+            metrics.snapshot(just_before_timeout).activity,
+            TrackActivity::Starting
+        );
+        // Keep frames arriving through the new window's wait period.
+        for frame in 61..=180 {
+            let now = at(base, frame);
+            metrics.note_received(now);
+            metrics.observe_decoded(frame + 1, now);
+            metrics.note_uploaded(now);
+        }
+        let timeout_at = replaced_at + STALL_AFTER;
+        let stalled = metrics.snapshot(timeout_at);
+        assert_eq!(stalled.activity, TrackActivity::Stalled);
+        assert_eq!(stalled.presented_generation, 2);
+        assert_eq!(stalled.presented.total, 0);
+        assert_eq!(stalled.presented_history_total, 60);
+        assert!(stalled.awaiting_present_receipt());
+        // A first present after the timeout recovers the track immediately.
+        let recovered_at = timeout_at + Duration::from_millis(1);
+        assert!(metrics.observe_presented(2, 1, recovered_at));
+        let recovered = metrics.snapshot(recovered_at);
+        assert_eq!(recovered.activity, TrackActivity::Live);
+        assert_eq!(recovered.presented.total, 1);
+        assert_eq!(recovered.presented_history_total, 61);
+        assert!(recovered.has_present_receipt);
+    }
+
+    #[test]
+    fn production_sink_isolates_present_counts_per_window_generation() {
+        use crate::decode::FrameSlot;
+        use crate::viewer::{EncodedChunk, MultiTrackSink, TrackFrameSender};
+        use bytes::Bytes;
+        use prismadesk_proto::{ChromaFormat, VideoCodec};
+        use std::sync::Arc;
+        use std::sync::mpsc as std_mpsc;
+
+        let sink = MultiTrackSink::with_spawner(Arc::new(|_track_id| {
+            let (tx, _rx) = std_mpsc::channel::<EncodedChunk>();
+            (TrackFrameSender::unbounded(tx), FrameSlot::new(None), None)
+        }));
+        sink.push_chunk(
+            EncodedChunk {
+                track_id: 7,
+                frame_id: 1,
+                bitstream: Bytes::from_static(&[0]),
+                aux_chroma_bitstream: None,
+                width: 640,
+                height: 480,
+                is_keyframe: true,
+                is_intra_refresh: false,
+                codec: VideoCodec::Hevc,
+                chroma: ChromaFormat::Yuv420,
+            },
+            100,
+        );
+        sink.note_uploaded(7);
+        let base = Instant::now();
+        let receipt = |generation, total| PresentReceipt { generation, total };
+
+        assert!(!sink.update_output_state(7, true, Some(receipt(1, 0)), base));
+        assert!(sink.update_output_state(7, true, Some(receipt(1, 1)), base));
+        assert!(sink.update_output_state(7, true, Some(receipt(1, 3)), base));
+        assert!(!sink.update_output_state(7, true, Some(receipt(1, 3)), base));
+        let first = sink
+            .track_metrics_at(7, base)
+            .expect("first window metrics");
+        assert_eq!(first.presented_generation, 1);
+        assert_eq!(first.presented.total, 3);
+        assert_eq!(first.presented_history_total, 3);
+        assert!(first.has_present_receipt);
+
+        assert!(!sink.update_output_state(7, true, Some(receipt(2, 0)), base));
+        let rebuilt = sink
+            .track_metrics_at(7, base)
+            .expect("rebuilt window metrics");
+        assert_eq!(rebuilt.presented_generation, 2);
+        assert_eq!(rebuilt.presented.total, 0);
+        assert_eq!(rebuilt.presented.fps, 0.0);
+        assert_eq!(rebuilt.presented_history_total, 3);
+        assert!(!rebuilt.has_present_receipt);
+        assert!(rebuilt.awaiting_present_receipt());
+        assert_eq!(
+            rebuilt.presentation_path,
+            PresentationPath::SatellitePresent
+        );
+
+        assert!(sink.update_output_state(7, true, Some(receipt(2, 2)), base));
+        let second = sink
+            .track_metrics_at(7, base)
+            .expect("second window metrics");
+        assert_eq!(second.presented_generation, 2);
+        assert_eq!(second.presented.total, 2);
+        assert_eq!(second.presented_history_total, 5);
+        assert!(second.has_present_receipt);
     }
 }

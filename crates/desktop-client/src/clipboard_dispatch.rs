@@ -15,6 +15,13 @@ use prismadesk_proto::{ClipboardPayload, ClipboardPolicy};
 pub trait ClipboardTarget {
     /// Returns the session's live clipboard policy.
     fn clipboard_policy(&self) -> ClipboardPolicy;
+    /// Returns whether this target's display switch is currently pausing remote input.
+    ///
+    /// `Paste` must not queue the clipboard payload or synthesize its paste key while paused;
+    /// manual push and automatic synchronization ignore this flag.
+    fn is_display_switch_paused(&self) -> bool {
+        false
+    }
     /// Sanitizes and queues a clipboard payload for the host.
     fn send_clipboard(&self, payload: ClipboardPayload) -> Result<(), ClientError>;
 }
@@ -46,7 +53,8 @@ pub enum ClipboardDispatchScope {
 pub struct ClipboardDispatchResult {
     /// Indices of targets whose clipboard payload was accepted and queued, ascending.
     pub queued: Vec<usize>,
-    /// Targets skipped because their clipboard policy forbids this transfer.
+    /// Targets skipped because their policy forbids this transfer or, for `Paste`, because
+    /// their display switch is currently pausing input.
     pub skipped: usize,
     /// Targets whose checked send failed (oversized payload, unsafe paths, disconnected session).
     pub failed: usize,
@@ -98,8 +106,10 @@ pub fn format_push_notice(result: &ClipboardDispatchResult) -> (String, bool) {
 ///
 /// Every selected target is checked individually:
 /// - `ManualPush` and `Paste` skip targets whose policy is `Disabled`;
-/// - `AutoSync` additionally skips policies that do not allow automatic client-to-host sync
-///   (`ExplicitPullFromHost` and `Disabled`);
+/// - `Paste` also skips targets whose display switch is currently pausing input before any
+///   payload is queued, keeping the text and synthesized paste key in sync;
+/// - `AutoSync` is an independent background policy and additionally skips policies that do not
+///   allow automatic client-to-host sync (`ExplicitPullFromHost` and `Disabled`);
 /// - every remaining target goes through the checked `send_clipboard` interface, so oversized
 ///   payloads and disconnected sessions fail without enqueueing anything.
 pub fn dispatch_local_clipboard<T: ClipboardTarget>(
@@ -127,8 +137,10 @@ pub fn dispatch_local_clipboard<T: ClipboardTarget>(
                 target.clipboard_policy(),
                 ClipboardPolicy::Bidirectional | ClipboardPolicy::ClientToHostOnly
             ),
-            ClipboardOrigin::ManualPush | ClipboardOrigin::Paste => {
+            ClipboardOrigin::ManualPush => target.clipboard_policy() != ClipboardPolicy::Disabled,
+            ClipboardOrigin::Paste => {
                 target.clipboard_policy() != ClipboardPolicy::Disabled
+                    && !target.is_display_switch_paused()
             }
         };
         if !allowed {
@@ -153,15 +165,21 @@ mod tests {
     struct FakeClipboardSession {
         policy: ClipboardPolicy,
         connected: bool,
+        display_switch_paused: bool,
         queued: RefCell<Vec<ClipboardPayload>>,
         paste_keys: RefCell<Vec<InputEvent>>,
     }
 
     impl FakeClipboardSession {
         fn new(policy: ClipboardPolicy, connected: bool) -> Self {
+            Self::with_pause(policy, connected, false)
+        }
+
+        fn with_pause(policy: ClipboardPolicy, connected: bool, paused: bool) -> Self {
             Self {
                 policy,
                 connected,
+                display_switch_paused: paused,
                 queued: RefCell::new(Vec::new()),
                 paste_keys: RefCell::new(Vec::new()),
             }
@@ -174,6 +192,9 @@ mod tests {
     impl ClipboardTarget for FakeClipboardSession {
         fn clipboard_policy(&self) -> ClipboardPolicy {
             self.policy
+        }
+        fn is_display_switch_paused(&self) -> bool {
+            self.display_switch_paused
         }
         fn send_clipboard(&self, payload: ClipboardPayload) -> Result<(), ClientError> {
             if self.policy == ClipboardPolicy::Disabled {
@@ -371,6 +392,90 @@ mod tests {
         );
         assert_eq!(push, ClipboardDispatchResult::default());
         assert_eq!(total_queued(&targets), 0);
+    }
+
+    #[test]
+    fn paste_skips_display_switch_paused_targets_before_sending_payload() {
+        let payload = ClipboardPayload::PlainText("paste clip".into());
+
+        // Broadcast paste: paused and Off targets are skipped before any payload is queued, so
+        // they receive neither the text nor a synthesized paste key.
+        let targets = vec![
+            FakeClipboardSession::new(ClipboardPolicy::Bidirectional, true),
+            FakeClipboardSession::with_pause(ClipboardPolicy::Bidirectional, true, true),
+            FakeClipboardSession::new(ClipboardPolicy::Disabled, true),
+            FakeClipboardSession::with_pause(ClipboardPolicy::ClientToHostOnly, true, true),
+        ];
+        let paste = dispatch_local_clipboard(
+            &targets,
+            ClipboardDispatchScope::All,
+            ClipboardOrigin::Paste,
+            &payload,
+        );
+        assert_eq!(paste.queued, vec![0]);
+        assert_eq!(paste.skipped, 3);
+        assert_eq!(paste.failed, 0);
+        assert_eq!(paste_key_targets(&paste), &[0]);
+        assert_eq!(total_queued(&targets), 1);
+        assert_eq!(targets[0].queued_len(), 1);
+        assert_eq!(targets[1].queued_len(), 0);
+        assert_eq!(targets[3].queued_len(), 0);
+        apply_paste_keys(&targets, &paste);
+        assert_eq!(targets[0].paste_keys.borrow().len(), 2);
+        assert!(targets[1].paste_keys.borrow().is_empty());
+        assert!(targets[3].paste_keys.borrow().is_empty());
+
+        // Single focused paste target paused by a pending display switch: nothing is queued.
+        let targets = vec![
+            FakeClipboardSession::new(ClipboardPolicy::Bidirectional, true),
+            FakeClipboardSession::with_pause(ClipboardPolicy::Bidirectional, true, true),
+        ];
+        let active_paste = dispatch_local_clipboard(
+            &targets,
+            ClipboardDispatchScope::Active(1),
+            ClipboardOrigin::Paste,
+            &payload,
+        );
+        assert_eq!(
+            active_paste,
+            ClipboardDispatchResult {
+                queued: Vec::new(),
+                skipped: 1,
+                failed: 0,
+            }
+        );
+        assert_eq!(total_queued(&targets), 0);
+        apply_paste_keys(&targets, &active_paste);
+        assert!(targets[1].paste_keys.borrow().is_empty());
+
+        // Manual push and automatic synchronization stay independent of the display-switch pause.
+        let manual_targets = vec![
+            FakeClipboardSession::new(ClipboardPolicy::Bidirectional, true),
+            FakeClipboardSession::with_pause(ClipboardPolicy::Bidirectional, true, true),
+        ];
+        let manual = dispatch_local_clipboard(
+            &manual_targets,
+            ClipboardDispatchScope::All,
+            ClipboardOrigin::ManualPush,
+            &payload,
+        );
+        assert_eq!(manual.queued, vec![0, 1]);
+        assert_eq!(manual.skipped, 0);
+        assert_eq!(total_queued(&manual_targets), 2);
+
+        let sync_targets = vec![
+            FakeClipboardSession::new(ClipboardPolicy::Bidirectional, true),
+            FakeClipboardSession::with_pause(ClipboardPolicy::Bidirectional, true, true),
+        ];
+        let sync = dispatch_local_clipboard(
+            &sync_targets,
+            ClipboardDispatchScope::All,
+            ClipboardOrigin::AutoSync,
+            &payload,
+        );
+        assert_eq!(sync.queued, vec![0, 1]);
+        assert_eq!(sync.skipped, 0);
+        assert_eq!(total_queued(&sync_targets), 2);
     }
 
     #[test]

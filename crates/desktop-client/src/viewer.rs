@@ -33,7 +33,7 @@ use prismadesk_client_core::{
 use prismadesk_net::DeviceIdentity;
 use prismadesk_proto::{
     AudioCodec, AudioPacket, ChromaFormat, ClientMonitorSpec, ClipboardPayload, ControlMessage,
-    CursorFastUpdate, CursorPixelFormat, CursorShapePayload, DisplayMappingReport,
+    CursorFastUpdate, CursorPixelFormat, CursorShapePayload, DisplayDescriptor, DisplayMappingReport,
     DisplayMappingStatus, DisplayTopology, ServerClusterConfig, SessionViewMode, VideoCodec,
     VideoFeedback, VirtualDisplayCommand,
 };
@@ -45,6 +45,8 @@ pub(crate) mod track_metrics;
 
 use crate::config::AppConfig;
 use crate::decode::{DecodeGate, Decoder, FrameSlot, KeyframeCallback};
+use crate::satellite_win::LocalMonitorRect;
+use crate::ui::display_switch::DisplaySubscription;
 
 /// How long to wait for the host to answer `Authenticate` before giving up.
 const AUTH_WAIT: Duration = Duration::from_secs(10);
@@ -156,6 +158,8 @@ pub struct EncodedChunk {
 pub struct TrackMetadata {
     /// Remote display track identifier.
     pub track_id: u16,
+    /// Monotonically increasing local generation for this track id.
+    pub generation: u64,
     /// Most recent frame width in pixels.
     pub width: u32,
     /// Most recent frame height in pixels.
@@ -278,6 +282,8 @@ pub struct MultiTrackSink {
     tracks: Mutex<BTreeMap<u16, TrackSink>>,
     /// Tombstones for removed tracks that reject late frames until `allow_track` clears them.
     removed_tracks: Mutex<BTreeSet<u16>>,
+    /// Local generations survive decoder removal so a reused numeric track id is distinguishable.
+    generations: Mutex<BTreeMap<u16, u64>>,
     /// Factory that creates a per-track consumer, slot, and decoder on first frame.
     spawner: TrackDecoderSpawner,
     /// Session keyframe/RFI recovery callback, attached after the session connects.
@@ -313,6 +319,7 @@ impl MultiTrackSink {
         Arc::new(Self {
             tracks: Mutex::new(BTreeMap::new()),
             removed_tracks: Mutex::new(BTreeSet::new()),
+            generations: Mutex::new(BTreeMap::new()),
             spawner,
             keyframe_cb,
             decode_gate: Mutex::new(DecodeGate::permissive()),
@@ -325,6 +332,7 @@ impl MultiTrackSink {
         Arc::new(Self {
             tracks: Mutex::new(BTreeMap::new()),
             removed_tracks: Mutex::new(BTreeSet::new()),
+            generations: Mutex::new(BTreeMap::new()),
             spawner,
             keyframe_cb: Arc::new(Mutex::new(None)),
             decode_gate: Mutex::new(DecodeGate::permissive()),
@@ -400,6 +408,8 @@ impl MultiTrackSink {
             if removed.contains(&track_id) {
                 return;
             }
+            let mut generations = self.generations.lock();
+            let generation = *generations.entry(track_id).or_insert(0);
             let mut guard = self.tracks.lock();
             let sink = guard.entry(track_id).or_insert_with(|| {
                 let (tx, slot, decoder) = (self.spawner)(track_id);
@@ -409,6 +419,7 @@ impl MultiTrackSink {
                     _decoder: decoder,
                     meta: TrackMetadata {
                         track_id,
+                        generation,
                         width: chunk.width,
                         height: chunk.height,
                         codec: chunk.codec,
@@ -532,14 +543,27 @@ impl MultiTrackSink {
             .map(|s| Arc::clone(&s.slot))
     }
 
-    /// Allows a newly configured generation of a previously removed track.
+    /// Starts a newly configured generation and invalidates every slot from the previous one.
     pub fn allow_track(&self, track_id: u16) {
-        self.removed_tracks.lock().remove(&track_id);
+        let mut removed = self.removed_tracks.lock();
+        let mut generations = self.generations.lock();
+        let generation = generations.entry(track_id).or_insert(0);
+        *generation = generation.saturating_add(1);
+        self.tracks.lock().remove(&track_id);
+        removed.remove(&track_id);
+    }
+
+    /// Returns the active generation for a track, or `None` after it was removed.
+    pub fn track_generation(&self, track_id: u16) -> Option<u64> {
+        self.tracks.lock().get(&track_id).map(|sink| sink.meta.generation)
     }
 
     /// Removes a closed track, stops its decoder thread, and rejects all late frames.
     pub fn remove_track(&self, track_id: u16) {
         self.removed_tracks.lock().insert(track_id);
+        let mut generations = self.generations.lock();
+        let generation = generations.entry(track_id).or_insert(0);
+        *generation = generation.saturating_add(1);
         self.tracks.lock().remove(&track_id);
     }
 
@@ -555,6 +579,9 @@ impl MultiTrackSink {
             // documented lock order (`removed_tracks` before `tracks`).
             let mut removed_tracks = self.removed_tracks.lock();
             removed_tracks.remove(&track_id);
+            let mut generations = self.generations.lock();
+            let generation = generations.entry(track_id).or_insert(0);
+            *generation = generation.saturating_add(1);
             let mut tracks = self.tracks.lock();
             tracks.remove(&track_id)
         };
@@ -905,6 +932,10 @@ pub struct ViewerSession {
     pub recovery: connection_recovery::RecoveryState,
     /// Last route and credentials retained solely for explicit or policy-approved reconnects.
     retry_request: ConnectRequest,
+    /// Independent remote/local display state generations and mapping report validity.
+    display_state: Mutex<DisplayStateTracker>,
+    /// Actual display set currently subscribed on the host session.
+    display_subscription: Mutex<DisplaySubscription>,
 }
 
 /// Returns the applied display IDs from a reconciliation report in client layout order.
@@ -922,6 +953,205 @@ pub fn display_ids_from_mapping_report(report: &DisplayMappingReport) -> Vec<u32
         .map(|display| display.display_id)
         .filter(|display_id| seen.insert(*display_id))
         .collect()
+}
+
+/// Result of observing remote display topology and local monitor state for one poll iteration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DisplayStateDelta {
+    /// Remote display topology changed since the previous observation.
+    pub remote_changed: bool,
+    /// Local monitor identity or geometry changed since the previous observation.
+    pub local_changed: bool,
+    /// A new mapping report receipt was bound to the current display state.
+    pub mapping_receipt_changed: bool,
+}
+
+/// Generations and fingerprints a mapping report receipt was received under.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MappingReportBinding {
+    /// Report request id bound to this state snapshot.
+    request_id: u64,
+    /// Remote display topology generation at binding time.
+    remote_generation: u64,
+    /// Local monitor topology generation at binding time.
+    local_generation: u64,
+    /// Fingerprint of the remote display topology at binding time.
+    remote_fingerprint: Option<u64>,
+    /// Fingerprint of the local monitor layout at binding time.
+    local_fingerprint: Option<u64>,
+}
+
+/// Maintains independent remote/local display generations and the validity of the latest
+/// display-mapping report receipt.
+#[derive(Debug, Default)]
+struct DisplayStateTracker {
+    /// Monotonic generation of the observed remote display topology.
+    remote_generation: u64,
+    /// Monotonic generation of the observed local monitor layout.
+    local_generation: u64,
+    /// Fingerprint of the last observed remote display topology.
+    remote_fingerprint: Option<u64>,
+    /// Fingerprint of the last observed local monitor layout.
+    local_fingerprint: Option<u64>,
+    /// Request id of the most recent mapping report receipt already observed.
+    last_report_request_id: Option<u64>,
+    /// Display state snapshot the most recent mapping report receipt is valid for.
+    bound_report: Option<MappingReportBinding>,
+}
+
+impl DisplayStateTracker {
+    /// Observes the current remote topology, local monitors and cached mapping report.
+    ///
+    /// The first observed remote/local snapshot establishes a baseline generation without
+    /// reporting a change. Later identity or geometry changes bump their own generation and
+    /// clear the mapping report binding; a mapping report with a new request id is then bound
+    /// to the current generations and fingerprints.
+    fn observe(
+        &mut self,
+        topology: Option<&DisplayTopology>,
+        local_monitors: &[LocalMonitorRect],
+        report: Option<&DisplayMappingReport>,
+    ) -> DisplayStateDelta {
+        let next_remote = topology.map(remote_topology_fingerprint);
+        let next_local = local_monitors_fingerprint(local_monitors);
+        let remote_changed = update_display_fingerprint(
+            &mut self.remote_fingerprint,
+            &mut self.remote_generation,
+            next_remote,
+        );
+        let local_changed = update_display_fingerprint(
+            &mut self.local_fingerprint,
+            &mut self.local_generation,
+            next_local,
+        );
+        if remote_changed || local_changed {
+            self.bound_report = None;
+        }
+        let mut mapping_receipt_changed = false;
+        if let Some(report) = report
+            && self.last_report_request_id != Some(report.request_id)
+        {
+            self.last_report_request_id = Some(report.request_id);
+            self.bound_report = Some(MappingReportBinding {
+                request_id: report.request_id,
+                remote_generation: self.remote_generation,
+                local_generation: self.local_generation,
+                remote_fingerprint: self.remote_fingerprint,
+                local_fingerprint: self.local_fingerprint,
+            });
+            mapping_receipt_changed = true;
+        }
+        DisplayStateDelta {
+            remote_changed,
+            local_changed,
+            mapping_receipt_changed,
+        }
+    }
+
+    /// Returns whether the mapping report with `request_id` still matches the current state.
+    fn report_is_valid(&self, request_id: u64) -> bool {
+        self.bound_report.is_some_and(|binding| {
+            binding.request_id == request_id
+                && binding.remote_generation == self.remote_generation
+                && binding.local_generation == self.local_generation
+                && binding.remote_fingerprint == self.remote_fingerprint
+                && binding.local_fingerprint == self.local_fingerprint
+        })
+    }
+}
+
+/// Updates a display fingerprint/generation pair and reports whether an established state changed.
+///
+/// The first fingerprint establishes a baseline generation without reporting a change; a state
+/// that disappears or reappears after a baseline exists counts as a change.
+fn update_display_fingerprint(
+    fingerprint: &mut Option<u64>,
+    generation: &mut u64,
+    next: Option<u64>,
+) -> bool {
+    match (*fingerprint, next) {
+        (None, None) => false,
+        (None, Some(next)) => {
+            *fingerprint = Some(next);
+            if *generation == 0 {
+                *generation = 1;
+                false
+            } else {
+                *generation += 1;
+                true
+            }
+        }
+        (Some(current), Some(next)) if current == next => false,
+        (Some(_), Some(next)) => {
+            *fingerprint = Some(next);
+            *generation += 1;
+            true
+        }
+        (Some(_), None) => {
+            *fingerprint = None;
+            *generation += 1;
+            true
+        }
+    }
+}
+
+/// Mixes bytes into an FNV-1a 64-bit hash accumulator.
+fn fingerprint_bytes(hash: &mut u64, bytes: &[u8]) {
+    for &byte in bytes {
+        *hash ^= u64::from(byte);
+        *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+}
+
+/// Fingerprints the remote display topology geometry and capabilities.
+fn remote_topology_fingerprint(topology: &DisplayTopology) -> u64 {
+    let mut displays: Vec<&DisplayDescriptor> = topology.displays.iter().collect();
+    displays.sort_by_key(|display| display.display_id);
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    fingerprint_bytes(&mut hash, &(displays.len() as u64).to_le_bytes());
+    for display in displays {
+        fingerprint_bytes(&mut hash, &display.display_id.to_le_bytes());
+        fingerprint_bytes(
+            &mut hash,
+            &[
+                u8::from(display.is_primary),
+                u8::from(display.is_virtual_idd),
+                u8::from(display.is_seamless_sandbox),
+            ],
+        );
+        fingerprint_bytes(&mut hash, &display.desktop_x.to_le_bytes());
+        fingerprint_bytes(&mut hash, &display.desktop_y.to_le_bytes());
+        fingerprint_bytes(&mut hash, &display.width.to_le_bytes());
+        fingerprint_bytes(&mut hash, &display.height.to_le_bytes());
+        fingerprint_bytes(&mut hash, &display.refresh_hz.to_le_bytes());
+        fingerprint_bytes(&mut hash, &display.dpi_scale_percent.to_le_bytes());
+        fingerprint_bytes(&mut hash, &[u8::from(display.hdr_enabled)]);
+    }
+    hash
+}
+
+/// Fingerprints local monitor identities, rectangles, work areas and primary flags.
+fn local_monitors_fingerprint(monitors: &[LocalMonitorRect]) -> Option<u64> {
+    if monitors.is_empty() {
+        return None;
+    }
+    let mut monitors = monitors.to_vec();
+    monitors.sort_by_key(|monitor| (monitor.left, monitor.top, monitor.device_id));
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    fingerprint_bytes(&mut hash, &(monitors.len() as u64).to_le_bytes());
+    for monitor in monitors {
+        fingerprint_bytes(&mut hash, &monitor.device_id.to_le_bytes());
+        fingerprint_bytes(&mut hash, &monitor.left.to_le_bytes());
+        fingerprint_bytes(&mut hash, &monitor.top.to_le_bytes());
+        fingerprint_bytes(&mut hash, &monitor.right.to_le_bytes());
+        fingerprint_bytes(&mut hash, &monitor.bottom.to_le_bytes());
+        fingerprint_bytes(&mut hash, &monitor.work_left.to_le_bytes());
+        fingerprint_bytes(&mut hash, &monitor.work_top.to_le_bytes());
+        fingerprint_bytes(&mut hash, &monitor.work_right.to_le_bytes());
+        fingerprint_bytes(&mut hash, &monitor.work_bottom.to_le_bytes());
+        fingerprint_bytes(&mut hash, &[u8::from(monitor.is_primary)]);
+    }
+    Some(hash)
 }
 
 impl ViewerSession {
@@ -952,14 +1182,59 @@ impl ViewerSession {
         out
     }
 
-    /// Returns the displays accepted by the newest topology reconciliation, in client layout order.
-    /// `Some(vec![])` is meaningful: the host answered, but none of the requested screens could map.
-    pub fn mapped_display_ids(&self) -> Option<Vec<u32>> {
+    /// Returns the newest mapping report only while it still matches the observed display state.
+    ///
+    /// A report receipt stays valid until either the remote display topology or the local
+    /// monitor layout changes after it was bound; stale reports are ignored so a mapped display
+    /// subset can never survive a hotplug or monitor move.
+    pub fn active_display_mapping_report(&self) -> Option<DisplayMappingReport> {
         let report = self.session.display_mapping_report()?;
+        let tracker = self.display_state.lock();
+        tracker.report_is_valid(report.request_id).then_some(report)
+    }
+
+    /// Observes the current remote topology and local monitors for one poll iteration.
+    ///
+    /// Returns which independent state changed and binds any new mapping report receipt to the
+    /// current remote/local generations and fingerprints.
+    pub fn observe_display_state(
+        &self,
+        topology: Option<&DisplayTopology>,
+        local_monitors: &[LocalMonitorRect],
+    ) -> DisplayStateDelta {
+        let report = self.session.display_mapping_report();
+        let mut tracker = self.display_state.lock();
+        tracker.observe(topology, local_monitors, report.as_ref())
+    }
+
+    /// Returns the display set currently subscribed on the host session.
+    pub fn display_subscription(&self) -> DisplaySubscription {
+        self.display_subscription.lock().clone()
+    }
+
+    /// Sends an explicit full-desktop display subscription and records it as the active set.
+    ///
+    /// The recorded subscription is updated only after the host command was queued
+    /// successfully, so a failed send never makes callers believe the new set is active.
+    pub fn set_display_subscription(&self, display_ids: Vec<u32>) -> Result<(), String> {
+        self.session
+            .switch_view_mode(SessionViewMode::FullDesktop {
+                active_display_ids: display_ids.clone(),
+            })
+            .map_err(|err| err.to_string())?;
+        *self.display_subscription.lock() = DisplaySubscription::from_active_ids(display_ids);
+        Ok(())
+    }
+
+    /// Returns the displays accepted by a still-valid topology reconciliation, in client layout
+    /// order. `Some(vec![])` is meaningful: the host answered, but none of the requested screens
+    /// could map.
+    pub fn mapped_display_ids(&self) -> Option<Vec<u32>> {
+        let report = self.active_display_mapping_report()?;
         Some(display_ids_from_mapping_report(&report))
     }
 
-    /// Uses a reconciled session subset when present; otherwise exposes every non-sandbox display.
+    /// Uses a valid reconciled session subset when present; otherwise exposes every non-sandbox display.
     pub fn preferred_display_ids(&self, topology: &DisplayTopology) -> Vec<u32> {
         self.mapped_display_ids()
             .unwrap_or_else(|| all_non_sandbox_display_ids(topology))
@@ -973,9 +1248,7 @@ impl ViewerSession {
         let topo = self.session.topology()?;
         let ids = self.preferred_display_ids(&topo);
         if !ids.is_empty() {
-            let _ = self.session.switch_view_mode(SessionViewMode::FullDesktop {
-                active_display_ids: ids.clone(),
-            });
+            let _ = self.set_display_subscription(ids.clone());
         }
         Some(ids)
     }
@@ -1269,6 +1542,8 @@ pub(crate) async fn connect_with_recovery(
         audio_last_pts_us,
         recovery,
         retry_request,
+        display_state: Mutex::new(DisplayStateTracker::default()),
+        display_subscription: Mutex::new(DisplaySubscription::All),
     };
 
     if !cfg.multi_screen_all_at_once {
@@ -1277,11 +1552,7 @@ pub(crate) async fn connect_with_recovery(
             .topology()
             .and_then(|topology| crate::ui::display_switch::initial_single_display(&topology));
         if let Some(display_id) = primary {
-            let _ = viewer_session
-                .session
-                .switch_view_mode(SessionViewMode::FullDesktop {
-                    active_display_ids: vec![display_id],
-                });
+            let _ = viewer_session.set_display_subscription(vec![display_id]);
         }
     }
 
@@ -1522,9 +1793,12 @@ mod tests {
         };
         sink.push_chunk(chunk.clone(), 100);
         assert_eq!(sink.track_ids(), vec![7]);
+        let first_generation = sink.track_generation(7).expect("active generation");
+        let first_slot = sink.slot_for(7).expect("first decoder slot");
 
         sink.remove_track(7);
         assert!(sink.track_ids().is_empty());
+        assert_eq!(sink.track_generation(7), None);
         sink.push_chunk(chunk.clone(), 101);
         assert!(
             sink.track_ids().is_empty(),
@@ -1532,8 +1806,22 @@ mod tests {
         );
 
         sink.allow_track(7);
-        sink.push_chunk(chunk, 102);
+        sink.push_chunk(chunk.clone(), 102);
         assert_eq!(sink.track_ids(), vec![7]);
+        let second_generation = sink.track_generation(7).expect("new generation");
+        assert!(second_generation > first_generation);
+        let second_slot = sink.slot_for(7).expect("second decoder slot");
+        assert!(!Arc::ptr_eq(&first_slot, &second_slot));
+
+        // Re-allowing the same numeric id also invalidates its decoder and all prior PTS state.
+        sink.allow_track(7);
+        assert_eq!(sink.track_generation(7), None);
+        sink.push_chunk(chunk, 103);
+        assert!(sink.track_generation(7).unwrap() > second_generation);
+        assert!(!Arc::ptr_eq(
+            &second_slot,
+            &sink.slot_for(7).expect("third decoder slot")
+        ));
     }
 
     #[test]
@@ -2081,6 +2369,263 @@ mod tests {
             connection_recovery::FailureClass::Identity,
             "rendered identity message must keep its classification for the UI"
         );
+    }
+
+    #[test]
+    fn display_state_generations_are_independent_and_mapping_report_expires_on_change() {
+        use crate::satellite_win::LocalMonitorRect;
+        use prismadesk_proto::{DisplayMappingReport, DisplayTopology};
+
+        let descriptor =
+            |display_id: u32, desktop_x: i32, width: u32, height: u32| DisplayDescriptor {
+                display_id,
+                name: format!("DISPLAY{display_id}"),
+                gpu_adapter_name: "test".into(),
+                is_primary: display_id == 10,
+                is_virtual_idd: false,
+                is_seamless_sandbox: false,
+                desktop_x,
+                desktop_y: 0,
+                width,
+                height,
+                refresh_hz: 60,
+                dpi_scale_percent: 100,
+                hdr_enabled: false,
+            };
+        let topology = |displays: Vec<DisplayDescriptor>| DisplayTopology {
+            displays,
+            privacy_blank_screen: false,
+        };
+        let monitor = |device_id: u64, left: i32, top: i32| LocalMonitorRect {
+            device_id,
+            left,
+            top,
+            right: left + 1920,
+            bottom: top + 1080,
+            work_left: left,
+            work_top: top,
+            work_right: left + 1920,
+            work_bottom: top + 1040,
+            is_primary: left == 0,
+        };
+        let report = |request_id: u64| DisplayMappingReport {
+            request_id,
+            entries: Vec::new(),
+        };
+
+        let mut tracker = DisplayStateTracker::default();
+        let mut displays = vec![
+            descriptor(10, 0, 1920, 1080),
+            descriptor(20, 1920, 1920, 1080),
+        ];
+        let topo = topology(displays.clone());
+        let monitors = vec![monitor(1, 0, 0), monitor(2, 1920, 0)];
+
+        // The first observation establishes independent baselines without reporting a change.
+        let delta = tracker.observe(Some(&topo), &monitors, None);
+        assert_eq!(delta, DisplayStateDelta::default());
+        assert_eq!((tracker.remote_generation, tracker.local_generation), (1, 1));
+        assert!(!tracker.report_is_valid(7));
+
+        // A new report request id binds to the current remote/local generations.
+        let receipt = report(7);
+        let delta = tracker.observe(Some(&topo), &monitors, Some(&receipt));
+        assert_eq!(
+            delta,
+            DisplayStateDelta {
+                mapping_receipt_changed: true,
+                ..Default::default()
+            }
+        );
+        assert!(tracker.report_is_valid(7));
+        assert!(!tracker.report_is_valid(8));
+
+        // Re-observing the same state and same report id is not a new receipt.
+        let delta = tracker.observe(Some(&topo), &monitors, Some(&receipt));
+        assert_eq!(delta, DisplayStateDelta::default());
+        assert!(tracker.report_is_valid(7));
+
+        // A remote geometry change bumps only the remote generation and expires the report.
+        displays[1].desktop_x = 2560;
+        let changed_topo = topology(displays.clone());
+        let delta = tracker.observe(Some(&changed_topo), &monitors, Some(&receipt));
+        assert!(delta.remote_changed);
+        assert!(!delta.local_changed);
+        assert!(!delta.mapping_receipt_changed);
+        assert_eq!((tracker.remote_generation, tracker.local_generation), (2, 1));
+        assert!(!tracker.report_is_valid(7));
+
+        // A fresh report after the remote change binds to the new remote generation.
+        let receipt_after_remote = report(8);
+        let delta = tracker.observe(Some(&changed_topo), &monitors, Some(&receipt_after_remote));
+        assert_eq!(
+            delta,
+            DisplayStateDelta {
+                mapping_receipt_changed: true,
+                ..Default::default()
+            }
+        );
+        assert!(tracker.report_is_valid(8));
+        assert!(!tracker.report_is_valid(7));
+
+        // A local monitor move bumps only the local generation and expires the report.
+        let moved_monitors = vec![monitor(1, 0, 0), monitor(2, 1920, 120)];
+        let delta = tracker.observe(
+            Some(&changed_topo),
+            &moved_monitors,
+            Some(&receipt_after_remote),
+        );
+        assert!(!delta.remote_changed);
+        assert!(delta.local_changed);
+        assert!(!delta.mapping_receipt_changed);
+        assert_eq!((tracker.remote_generation, tracker.local_generation), (2, 2));
+        assert!(!tracker.report_is_valid(8));
+
+        // Replacing a monitor with another physical display at the same rectangle also expires.
+        let replaced_monitors = vec![monitor(1, 0, 0), monitor(3, 1920, 120)];
+        let delta = tracker.observe(
+            Some(&changed_topo),
+            &replaced_monitors,
+            Some(&receipt_after_remote),
+        );
+        assert!(delta.local_changed);
+        assert_eq!((tracker.remote_generation, tracker.local_generation), (2, 3));
+        assert!(!tracker.report_is_valid(8));
+
+        // A new report binds to the local-changed state; reordering remote displays or toggling
+        // privacy_blank_screen is not a topology change and keeps the report valid.
+        let receipt_after_local = report(9);
+        let delta = tracker.observe(
+            Some(&changed_topo),
+            &replaced_monitors,
+            Some(&receipt_after_local),
+        );
+        assert!(delta.mapping_receipt_changed);
+        assert!(tracker.report_is_valid(9));
+        let mut reordered = topology(displays.clone());
+        reordered.displays.reverse();
+        reordered.privacy_blank_screen = true;
+        let delta = tracker.observe(
+            Some(&reordered),
+            &replaced_monitors,
+            Some(&receipt_after_local),
+        );
+        assert_eq!(delta, DisplayStateDelta::default());
+        assert_eq!((tracker.remote_generation, tracker.local_generation), (2, 3));
+        assert!(tracker.report_is_valid(9));
+
+        // Removing local monitors clears the local fingerprint; reappearing after a baseline
+        // bumps the local generation again and counts as a change.
+        let delta = tracker.observe(Some(&reordered), &[], Some(&receipt_after_local));
+        assert!(delta.local_changed);
+        assert_eq!((tracker.remote_generation, tracker.local_generation), (2, 4));
+        assert!(!tracker.report_is_valid(9));
+        let delta = tracker.observe(
+            Some(&reordered),
+            &replaced_monitors,
+            Some(&receipt_after_local),
+        );
+        assert!(delta.local_changed);
+        assert_eq!((tracker.remote_generation, tracker.local_generation), (2, 5));
+    }
+
+    #[test]
+    fn local_monitor_move_resize_and_work_area_changes_only_expire_the_local_generation() {
+        use crate::satellite_win::LocalMonitorRect;
+        use prismadesk_proto::{DisplayMappingReport, DisplayTopology};
+
+        let descriptor = |display_id: u32, desktop_x: i32| DisplayDescriptor {
+            display_id,
+            name: format!("DISPLAY{display_id}"),
+            gpu_adapter_name: "test".into(),
+            is_primary: display_id == 10,
+            is_virtual_idd: false,
+            is_seamless_sandbox: false,
+            desktop_x,
+            desktop_y: 0,
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60,
+            dpi_scale_percent: 100,
+            hdr_enabled: false,
+        };
+        let topology = DisplayTopology {
+            displays: vec![descriptor(10, 0), descriptor(20, 1920)],
+            privacy_blank_screen: false,
+        };
+        let monitor = |device_id: u64,
+                       left: i32,
+                       top: i32,
+                       right: i32,
+                       bottom: i32,
+                       work_bottom: i32| LocalMonitorRect {
+            device_id,
+            left,
+            top,
+            right,
+            bottom,
+            work_left: left,
+            work_top: top,
+            work_right: right,
+            work_bottom,
+            is_primary: left == 0,
+        };
+        let report = |request_id: u64| DisplayMappingReport {
+            request_id,
+            entries: Vec::new(),
+        };
+        let mut tracker = DisplayStateTracker::default();
+        let baseline = vec![
+            monitor(1, 0, 0, 1920, 1080, 1040),
+            monitor(2, 1920, 0, 3840, 1080, 1040),
+        ];
+        assert_eq!(
+            tracker.observe(Some(&topology), &baseline, None),
+            DisplayStateDelta::default()
+        );
+        let first = report(11);
+        let delta = tracker.observe(Some(&topology), &baseline, Some(&first));
+        assert_eq!(
+            delta,
+            DisplayStateDelta {
+                mapping_receipt_changed: true,
+                ..Default::default()
+            }
+        );
+        assert!(tracker.report_is_valid(11));
+
+        // Moving a local monitor expires only local state and the bound mapping report.
+        let moved = vec![
+            monitor(1, 0, 0, 1920, 1080, 1040),
+            monitor(2, 1920, 60, 3840, 1140, 1100),
+        ];
+        let delta = tracker.observe(Some(&topology), &moved, Some(&first));
+        assert!(delta.local_changed && !delta.remote_changed && !delta.mapping_receipt_changed);
+        assert!(!tracker.report_is_valid(11));
+
+        // Resizing a local monitor after a fresh report does the same.
+        let second = report(12);
+        let delta = tracker.observe(Some(&topology), &moved, Some(&second));
+        assert!(delta.mapping_receipt_changed);
+        let resized = vec![
+            monitor(1, 0, 0, 1920, 1080, 1040),
+            monitor(2, 1920, 60, 4480, 1380, 1340),
+        ];
+        let delta = tracker.observe(Some(&topology), &resized, Some(&second));
+        assert!(delta.local_changed && !delta.remote_changed && !delta.mapping_receipt_changed);
+        assert!(!tracker.report_is_valid(12));
+
+        // Changing only a work area (for example a taskbar) also expires only local state.
+        let third = report(13);
+        let delta = tracker.observe(Some(&topology), &resized, Some(&third));
+        assert!(delta.mapping_receipt_changed);
+        let work_area = vec![
+            monitor(1, 0, 0, 1920, 1080, 1020),
+            monitor(2, 1920, 60, 4480, 1380, 1340),
+        ];
+        let delta = tracker.observe(Some(&topology), &work_area, Some(&third));
+        assert!(delta.local_changed && !delta.remote_changed && !delta.mapping_receipt_changed);
+        assert!(!tracker.report_is_valid(13));
     }
 
     #[test]
