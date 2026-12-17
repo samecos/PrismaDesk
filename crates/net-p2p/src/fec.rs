@@ -491,15 +491,18 @@ struct InFlightFrame {
     frame_data_shards: usize,
     /// Data shards per block in the balanced layout (the last block may have fewer).
     block_data_shards: usize,
-    /// Per-block reassembly state in block order.
+    /// Per-block reassembly state in block order; empty once the frame completed and only the
+    /// dedup marker is kept.
     blocks: Vec<InFlightBlock>,
     /// `true` once every block completed and the frame was emitted.
     completed: bool,
+    /// Monotonic arrival sequence assigned by the assembler when the frame was first tracked.
+    arrival_seq: u64,
 }
 
 impl InFlightFrame {
     /// Allocates empty per-block state from the first received shard header.
-    fn new(header: &VideoShardHeader) -> Self {
+    fn new(header: &VideoShardHeader, arrival_seq: u64) -> Self {
         let frame_data_shards = (header.frame_data_shards as usize).max(1);
         let block_count = (header.fec_block_count as usize).max(1);
         let block_data_shards = frame_data_shards.div_ceil(block_count);
@@ -517,6 +520,7 @@ impl InFlightFrame {
             block_data_shards,
             blocks,
             completed: false,
+            arrival_seq,
         }
     }
 
@@ -551,11 +555,13 @@ impl InFlightFrame {
 
 /// Client-side zero-stall video frame assembler with GF(2^8) erasure recovery and NACK detection.
 pub struct FecFrameAssembler {
-    /// In-flight frames keyed by `(track_id, substream_id, frame_id)`; when full, the smallest
-    /// key in this map order is evicted.
-    frames: BTreeMap<(u16, u8, u32), InFlightFrame>,
+    /// Tracked frames keyed by `(track_id, substream_id, frame_id)`. Completed frames keep only
+    /// a small dedup marker and release their shard buffers.
+    frames: HashMap<(u16, u8, u32), InFlightFrame>,
     /// Maximum number of frames tracked simultaneously, at least 4.
     max_tracked_frames: usize,
+    /// Monotonic arrival sequence assigned to each newly tracked frame for eviction ordering.
+    next_arrival_seq: u64,
 }
 
 impl Default for FecFrameAssembler {
@@ -569,8 +575,32 @@ impl FecFrameAssembler {
     /// Creates an assembler tracking at most `max_tracked_frames` frames, clamped to at least 4.
     pub fn new(max_tracked_frames: usize) -> Self {
         Self {
-            frames: BTreeMap::new(),
+            frames: HashMap::new(),
             max_tracked_frames: max_tracked_frames.max(4),
+            next_arrival_seq: 0,
+        }
+    }
+
+    /// Frees one tracking slot when the table is full.
+    ///
+    /// Completed frames hold only dedup state, so they are reclaimed before any in-flight frame;
+    /// within each group the frame that arrived first is evicted. Ordering by completion state
+    /// and arrival time instead of key order keeps a freshly started frame (for example
+    /// substream 0 of a Dual-NV12 frame) alive while older frames are still being reassembled.
+    fn evict_for_capacity(&mut self) {
+        let victim = self
+            .frames
+            .iter()
+            .filter(|(_, frame)| frame.completed)
+            .min_by_key(|(_, frame)| frame.arrival_seq)
+            .or_else(|| {
+                self.frames
+                    .iter()
+                    .min_by_key(|(_, frame)| frame.arrival_seq)
+            })
+            .map(|(key, _)| *key);
+        if let Some(victim) = victim {
+            self.frames.remove(&victim);
         }
     }
 
@@ -578,9 +608,11 @@ impl FecFrameAssembler {
     /// frame has any `data_shards` distinct shards (data or parity).
     ///
     /// The first shard for a new `(track_id, substream_id, frame_id)` allocates frame state; when
-    /// the table is full, the smallest key in `BTreeMap` order is evicted first. Duplicate
-    /// shards for an already received block-local index are ignored (the first copy is kept), and
-    /// shards for an already completed frame return `Ok(None)`.
+    /// the table is full, the oldest completed frame (holding only dedup state) is evicted first,
+    /// and only when every tracked frame is still in flight is the oldest arrival evicted.
+    /// Completed frames release their shard buffers and keep only a dedup marker, so duplicate
+    /// shards for an already received block-local index or for a completed frame return
+    /// `Ok(None)`.
     ///
     /// # Errors
     ///
@@ -593,17 +625,17 @@ impl FecFrameAssembler {
     ) -> Result<Option<Bytes>, NetError> {
         let key = (header.track_id, header.substream_id, header.frame_id);
 
-        // BTreeMap orders by key, so the first entry is the smallest (track, substream, frame_id).
-        if self.frames.len() >= self.max_tracked_frames && !self.frames.contains_key(&key) {
-            if let Some(oldest) = self.frames.keys().next().cloned() {
-                self.frames.remove(&oldest);
+        if !self.frames.contains_key(&key) {
+            if self.frames.len() >= self.max_tracked_frames {
+                self.evict_for_capacity();
             }
+            let arrival_seq = self.next_arrival_seq;
+            self.next_arrival_seq = self.next_arrival_seq.wrapping_add(1);
+            self.frames
+                .insert(key, InFlightFrame::new(&header, arrival_seq));
         }
 
-        let entry = self
-            .frames
-            .entry(key)
-            .or_insert_with(|| InFlightFrame::new(&header));
+        let entry = self.frames.get_mut(&key).expect("frame tracked above");
 
         if entry.completed {
             return Ok(None);
@@ -639,19 +671,53 @@ impl FecFrameAssembler {
         }
 
         entry.completed = true;
-        let total: usize = entry
-            .blocks
+        // Completed frames only keep their key as a dedup marker; release all shard buffers.
+        let finished_blocks = std::mem::take(&mut entry.blocks);
+        let total: usize = finished_blocks
             .iter()
             .filter_map(|b| b.completed.as_ref())
             .map(Bytes::len)
             .sum();
         let mut out = BytesMut::with_capacity(total);
-        for block in &entry.blocks {
+        for block in &finished_blocks {
             if let Some(bytes) = block.completed.as_ref() {
                 out.extend_from_slice(bytes);
             }
         }
         Ok(Some(out.freeze()))
+    }
+
+    /// Returns `true` when the frame has already been assembled and is still remembered as a
+    /// completed dedup marker.
+    pub fn is_completed(&self, track_id: u16, substream_id: u8, frame_id: u32) -> bool {
+        self.frames
+            .get(&(track_id, substream_id, frame_id))
+            .is_some_and(|frame| frame.completed)
+    }
+
+    /// Returns the number of frames currently tracked (in-flight frames plus completed dedup
+    /// markers), never more than the configured maximum.
+    pub fn tracked_frame_count(&self) -> usize {
+        self.frames.len()
+    }
+
+    /// Returns the number of tracked frames that are still assembling and retaining shard bytes.
+    pub fn in_flight_frame_count(&self) -> usize {
+        self.frames
+            .values()
+            .filter(|frame| !frame.completed)
+            .count()
+    }
+
+    /// Returns the total shard payload bytes still retained by incomplete frames.
+    pub fn buffered_shard_bytes(&self) -> usize {
+        self.frames
+            .values()
+            .filter(|frame| !frame.completed)
+            .flat_map(|frame| frame.blocks.iter())
+            .flat_map(|block| block.received.values())
+            .map(|(_, payload)| payload.len())
+            .sum()
     }
 
     /// Returns frame-wide indices of missing data shards for a partially received frame so the
@@ -790,5 +856,195 @@ impl OutboundShardRetransmitCache {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn packetize_stream(
+        packetizer: &FecVideoPacketizer,
+        substream_id: u8,
+        frame_id: u32,
+        bytes: &[u8],
+    ) -> Vec<EncodedVideoShard> {
+        packetizer
+            .packetize_frame(7, substream_id, frame_id, true, false, 500, 0x01, bytes)
+            .expect("packetize")
+    }
+
+    #[test]
+    fn completed_frames_release_payloads_and_ignore_duplicates() {
+        let packetizer = FecVideoPacketizer::new(20);
+        let frame: Vec<u8> = (0..4_200).map(|i| ((i * 17 + 3) & 0xFF) as u8).collect();
+        let shards = packetize_stream(&packetizer, 0, 1, &frame);
+        let mut assembler = FecFrameAssembler::new(8);
+        let mut delivered = None;
+        for shard in &shards {
+            if let Some(bytes) = assembler
+                .push_shard(shard.header, shard.payload.clone())
+                .expect("push")
+            {
+                delivered = Some(bytes);
+            }
+        }
+        assert_eq!(delivered.as_deref(), Some(frame.as_slice()));
+        assert!(assembler.is_completed(7, 0, 1));
+        assert_eq!(assembler.tracked_frame_count(), 1);
+        assert_eq!(assembler.in_flight_frame_count(), 0);
+        assert_eq!(
+            assembler.buffered_shard_bytes(),
+            0,
+            "completed frames must keep only dedup markers, not shard buffers"
+        );
+        for shard in &shards {
+            assert!(
+                assembler
+                    .push_shard(shard.header, shard.payload.clone())
+                    .expect("duplicate push")
+                    .is_none(),
+                "duplicates of a completed frame must be ignored"
+            );
+        }
+        assert_eq!(assembler.tracked_frame_count(), 1);
+        assert_eq!(assembler.buffered_shard_bytes(), 0);
+    }
+
+    #[test]
+    fn interleaved_dual_streams_keep_in_flight_frames_over_completed_markers() {
+        let packetizer = FecVideoPacketizer::new(0);
+        let primary: Vec<u8> = vec![0x11; 4_200];
+        let aux: Vec<u8> = vec![0x22; 4_200];
+        let mut assembler = FecFrameAssembler::new(8);
+        let mut warm_delivered = 0usize;
+        for frame_id in 1..=8u32 {
+            for shard in packetize_stream(&packetizer, 0, frame_id, &primary) {
+                warm_delivered += usize::from(
+                    assembler
+                        .push_shard(shard.header, shard.payload)
+                        .expect("warm primary")
+                        .is_some(),
+                );
+            }
+            for shard in packetize_stream(&packetizer, 1, frame_id, &aux) {
+                warm_delivered += usize::from(
+                    assembler
+                        .push_shard(shard.header, shard.payload)
+                        .expect("warm aux")
+                        .is_some(),
+                );
+            }
+        }
+        assert_eq!(warm_delivered, 16);
+        assert_eq!(assembler.tracked_frame_count(), 8);
+        assert_eq!(assembler.buffered_shard_bytes(), 0);
+
+        // The table is full of completed markers. Start frame 9 with a primary shard, deliver
+        // the whole auxiliary substream, then the remaining primary shards. Neither in-flight
+        // frame may be evicted by the other.
+        let mut primary_shards = packetize_stream(&packetizer, 0, 9, &primary);
+        let aux_shards = packetize_stream(&packetizer, 1, 9, &aux);
+        let mut queue = Vec::new();
+        queue.push(primary_shards.remove(0));
+        queue.extend(aux_shards);
+        queue.extend(primary_shards);
+        let mut primary_out = None;
+        let mut aux_out = None;
+        for shard in queue {
+            if let Some(bytes) = assembler
+                .push_shard(shard.header, shard.payload)
+                .expect("interleaved push")
+            {
+                match shard.header.substream_id {
+                    0 => primary_out = Some(bytes),
+                    1 => aux_out = Some(bytes),
+                    other => panic!("unexpected substream {other}"),
+                }
+            }
+        }
+        assert_eq!(primary_out.as_deref(), Some(primary.as_slice()));
+        assert_eq!(aux_out.as_deref(), Some(aux.as_slice()));
+        assert!(assembler.tracked_frame_count() <= 8);
+        assert_eq!(assembler.buffered_shard_bytes(), 0);
+    }
+
+    #[test]
+    fn all_in_flight_frames_evict_oldest_arrival_and_stay_bounded() {
+        let packetizer = FecVideoPacketizer::new(0);
+        let payload = vec![0x5A; 4_200];
+        let mut assembler = FecFrameAssembler::new(4);
+        // Arrive out of frame-id order; eviction must follow arrival order, not key order.
+        for frame_id in [50u32, 10, 20, 30] {
+            let shard = &packetize_stream(&packetizer, 0, frame_id, &payload)[0];
+            assert!(
+                assembler
+                    .push_shard(shard.header, shard.payload.clone())
+                    .expect("incomplete push")
+                    .is_none()
+            );
+        }
+        assert_eq!(assembler.tracked_frame_count(), 4);
+        assert_eq!(assembler.in_flight_frame_count(), 4);
+        assert_eq!(assembler.buffered_shard_bytes(), 4 * 1_282);
+
+        let shard = &packetize_stream(&packetizer, 0, 40, &payload)[0];
+        assembler
+            .push_shard(shard.header, shard.payload.clone())
+            .expect("fifth incomplete push");
+        assert_eq!(assembler.tracked_frame_count(), 4);
+        assert_eq!(
+            assembler.missing_data_shards(7, 0, 50),
+            Vec::<u16>::new(),
+            "oldest arrival (frame 50) must be evicted first"
+        );
+        for kept in [10u32, 20, 30, 40] {
+            assert!(
+                !assembler.missing_data_shards(7, 0, kept).is_empty(),
+                "frame {kept} must remain tracked"
+            );
+        }
+        assert_eq!(assembler.buffered_shard_bytes(), 4 * 1_282);
+    }
+
+    #[test]
+    fn completed_markers_are_evicted_before_in_flight_frames() {
+        let packetizer = FecVideoPacketizer::new(0);
+        let payload = vec![0x6B; 4_200];
+        let mut assembler = FecFrameAssembler::new(4);
+        let partial = packetize_stream(&packetizer, 0, 1, &payload);
+        assert!(
+            assembler
+                .push_shard(partial[0].header, partial[0].payload.clone())
+                .unwrap()
+                .is_none()
+        );
+        let mut aux_completed = None;
+        for shard in packetize_stream(&packetizer, 1, 1, &payload) {
+            aux_completed = assembler
+                .push_shard(shard.header, shard.payload)
+                .expect("complete slot");
+        }
+        assert!(aux_completed.is_some());
+        // Slot 1 is a completed marker; the other slots are incomplete frames 1..=3.
+        for frame_id in 2..=4u32 {
+            let shard = &packetize_stream(&packetizer, 0, frame_id, &payload)[0];
+            assert!(
+                assembler
+                    .push_shard(shard.header, shard.payload.clone())
+                    .expect("incomplete push")
+                    .is_none()
+            );
+        }
+        assert_eq!(assembler.tracked_frame_count(), 4);
+        assert_eq!(assembler.in_flight_frame_count(), 4);
+        assert!(!assembler.is_completed(7, 1, 1));
+        for frame_id in 1..=4u32 {
+            assert!(
+                !assembler.missing_data_shards(7, 0, frame_id).is_empty(),
+                "in-flight primary frame {frame_id} must survive completion eviction"
+            );
+        }
+        assert_eq!(assembler.buffered_shard_bytes(), 4 * 1_282);
     }
 }
