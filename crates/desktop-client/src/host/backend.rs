@@ -713,7 +713,7 @@ pub trait HostBackend: Send {
 
     /// Polls the next captured host audio packet, if available.
     ///
-    /// The session stamps packets whose `capture_pts_us` is `0` with its own monotonic clock.
+    /// The session rebases every packet onto its monotonic clock and tags the capture generation.
     /// The default returns `None`.
     fn poll_audio(&mut self) -> Option<AudioPacket> {
         None

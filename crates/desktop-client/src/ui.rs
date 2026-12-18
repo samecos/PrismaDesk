@@ -1070,10 +1070,12 @@ impl Viewer {
 /// boundary. On unmute the viewer's 256-packet receive queue is drained through
 /// [`AudioPlayer::discard_packet`] while the player stays muted, so queued old packets are
 /// never played in arrival order and only packets whose PTS is still ahead of the watermark
-/// are accepted afterwards. This drain covers only the viewer receive queue: it does not clear
-/// client-core callbacks, net-p2p `ready_events`, TCP inbound queues or data already in flight
-/// in the OS. Protocol-level stream generation tags remain the long-term fix and are a separate
-/// decision.
+/// are accepted afterwards. For generation-aware senders, client-core rejects older non-zero
+/// generations before this callback and the player atomically flushes when a newer generation
+/// arrives, including packets already queued in the network or in flight. This drain still covers
+/// same-generation backlog. Legacy generation-zero senders retain the old limitation: queued or
+/// in-flight data outside this viewer queue is handled only by the PTS watermark, not generation
+/// isolation.
 fn resume_audio_after_backlog_discard(
     audio_player: &AudioPlayer,
     backlog: Vec<prismadesk_proto::AudioPacket>,
@@ -10596,6 +10598,7 @@ mod tests {
             frame_duration_us: 10_000,
             capture_pts_us,
             payload,
+            generation: 0,
         }
     }
 

@@ -780,8 +780,10 @@ pub struct HostSessionEngine {
     seamless: SeamlessAppController,
     /// Audio capture backend shared with blocking-pool drain and lifecycle operations.
     audio: Arc<Mutex<Box<dyn AudioCaptureBackend>>>,
-    /// Scope change deferred so WASAPI COM calls never run under the engine lock.
-    pending_audio_scope: Option<AudioCaptureScope>,
+    /// Latest requested scope, including a request still waiting for the lifecycle executor.
+    audio_scope: AudioCaptureScope,
+    /// Scope change and its generation deferred so WASAPI COM calls never run under the engine lock.
+    pending_audio_scope: Option<(u64, AudioCaptureScope)>,
     /// Remote input injector.
     input: Win32InputInjector,
     /// Host power command handler.
@@ -803,10 +805,9 @@ unsafe impl Send for HostSessionEngine {}
 
 /// The engine lock pairs a capture (or NACK lookup) with its epoch and cache. Video and
 /// control share one sender, but direct audio/cursor sends must also finish before rejection.
-#[derive(Default)]
 struct MediaGate {
     epoch: AtomicU64,
-    /// Independent audio generation; changing video tracks must not restart audio.
+    /// Independent wire generation; changing video tracks must not restart audio.
     audio_epoch: AtomicU64,
     /// Backend generation whose enable/disable transition has completed on the lifecycle
     /// executor. Draining is gated on this matching the current audio generation.
@@ -817,6 +818,20 @@ struct MediaGate {
     /// Reason the egress task ended because a critical reliable control message could not be
     /// admitted after its bounded retry budget. Read by the control loop to end the host session.
     egress_termination_reason: Mutex<Option<String>>,
+}
+
+impl Default for MediaGate {
+    fn default() -> Self {
+        Self {
+            epoch: AtomicU64::new(0),
+            // The capturer constructed with the engine is already generation one.
+            audio_epoch: AtomicU64::new(1),
+            audio_applied_epoch: AtomicU64::new(1),
+            direct_sends: tokio::sync::RwLock::new(()),
+            recovery_tracks: Mutex::new(BTreeSet::new()),
+            egress_termination_reason: Mutex::new(None),
+        }
+    }
 }
 
 impl MediaGate {
@@ -913,6 +928,7 @@ enum AudioLifecycleRequest {
     },
     /// Reconfigure the capture source (for example seamless process-isolated audio).
     ReconfigureScope {
+        epoch: u64,
         scope: AudioCaptureScope,
         audio: Arc<Mutex<Box<dyn AudioCaptureBackend>>>,
     },
@@ -950,15 +966,18 @@ impl AudioLifecycle {
                 let mut requests: Vec<AudioLifecycleRequest> = Vec::with_capacity(batch.len());
                 for request in batch {
                     match request {
-                        AudioLifecycleRequest::ReconfigureScope { scope, audio } => {
+                        AudioLifecycleRequest::ReconfigureScope { epoch, scope, audio } => {
                             if let Some(AudioLifecycleRequest::ReconfigureScope {
+                                epoch: previous_epoch,
                                 scope: previous,
                                 ..
                             }) = requests.last_mut()
                             {
+                                *previous_epoch = epoch;
                                 *previous = scope;
                             } else {
                                 requests.push(AudioLifecycleRequest::ReconfigureScope {
+                                    epoch,
                                     scope,
                                     audio,
                                 });
@@ -993,7 +1012,8 @@ impl AudioLifecycle {
                             }
                             media.publish_audio_applied_epoch(epoch);
                         }
-                        AudioLifecycleRequest::ReconfigureScope { scope, audio } => {
+                        AudioLifecycleRequest::ReconfigureScope { epoch, scope, audio } => {
+                            media.wait_for_direct_sends().await;
                             match tokio::task::spawn_blocking(move || {
                                 audio.lock().reconfigure_scope(scope)
                             })
@@ -1007,6 +1027,7 @@ impl AudioLifecycle {
                                     warn!(?scope, "audio lifecycle scope task failed: {err}");
                                 }
                             }
+                            media.publish_audio_applied_epoch(epoch);
                         }
                         #[cfg(test)]
                         AudioLifecycleRequest::Flush(done) => {
@@ -1035,8 +1056,15 @@ impl AudioLifecycle {
         });
     }
 
-    fn request_scope(&self, scope: AudioCaptureScope, audio: Arc<Mutex<Box<dyn AudioCaptureBackend>>>) {
-        let _ = self.tx.send(AudioLifecycleRequest::ReconfigureScope { scope, audio });
+    fn request_scope(
+        &self,
+        epoch: u64,
+        scope: AudioCaptureScope,
+        audio: Arc<Mutex<Box<dyn AudioCaptureBackend>>>,
+    ) {
+        let _ = self.tx.send(AudioLifecycleRequest::ReconfigureScope {
+            epoch, scope, audio,
+        });
     }
 
     #[cfg(test)]
@@ -2557,6 +2585,7 @@ impl HostSessionEngine {
     ) -> Result<Self, HostError> {
         let session_origin = Instant::now();
         audio.set_pts_origin(session_origin);
+        let audio_scope = audio.current_scope();
 
         let is_synthetic = d3d11_device.is_none();
         let initial_topology = capture.enumerate_displays()?;
@@ -2620,6 +2649,7 @@ impl HostSessionEngine {
             virtual_display,
             seamless: SeamlessAppController::new(),
             audio: Arc::new(Mutex::new(audio)),
+            audio_scope,
             pending_audio_scope: None,
             input,
             power,
@@ -2694,8 +2724,17 @@ impl HostSessionEngine {
         std::mem::take(&mut self.pending_audio_transitions)
     }
 
-    fn take_pending_audio_scope(&mut self) -> Option<AudioCaptureScope> {
+    fn take_pending_audio_scope(&mut self) -> Option<(u64, AudioCaptureScope)> {
         self.pending_audio_scope.take()
+    }
+
+    fn request_audio_scope(&mut self, scope: AudioCaptureScope) {
+        if self.audio_scope == scope {
+            return;
+        }
+        self.audio_scope = scope;
+        let epoch = self.media.advance_audio_epoch();
+        self.pending_audio_scope = Some((epoch, scope));
     }
 
     fn record_drained_audio_packets(&mut self, packets: &[AudioPacket]) {
@@ -3283,7 +3322,7 @@ impl HostSessionEngine {
             } = &ev
             {
                 if isolate_audio_requested {
-                    self.pending_audio_scope = Some(AudioCaptureScope::ProcessIsolated {
+                    self.request_audio_scope(AudioCaptureScope::ProcessIsolated {
                         root_pid: *root_process_id,
                     });
                 }
@@ -5010,7 +5049,7 @@ impl HostSessionEngine {
                 // Queued video and cached shards belong to the previous view; fence them before
                 // the new track layout starts streaming.
                 self.invalidate_media_state();
-                self.pending_audio_scope = Some(AudioCaptureScope::SystemGlobal);
+                self.request_audio_scope(AudioCaptureScope::SystemGlobal);
                 actions.extend(self.ensure_tracks_with_invalidation(false));
             }
             ControlMessage::VirtualDisplay(cmd) => {
@@ -6393,10 +6432,10 @@ fn submit_pending_audio_scope(engine: &Arc<Mutex<HostSessionEngine>>, lifecycle:
         let mut guard = engine.lock();
         guard
             .take_pending_audio_scope()
-            .map(|scope| (scope, guard.audio_handle()))
+            .map(|(epoch, scope)| (epoch, scope, guard.audio_handle()))
     };
-    if let Some((scope, audio)) = pending {
-        lifecycle.request_scope(scope, audio);
+    if let Some((epoch, scope, audio)) = pending {
+        lifecycle.request_scope(epoch, scope, audio);
     }
 }
 
@@ -6436,13 +6475,15 @@ async fn apply_audio_config_command(
 async fn forward_audio_packets<'a, F, Fut, T>(
     media: &MediaGate,
     audio_epoch: u64,
-    packets: &'a [AudioPacket],
+    packets: &'a mut [AudioPacket],
     mut send: F,
 ) where
     F: FnMut(&'a AudioPacket) -> Fut,
     Fut: Future<Output = T>,
 {
     for packet in packets {
+        // The drained batch belongs to this capture epoch, even if a later config races the send.
+        packet.generation = u32::try_from(audio_epoch).unwrap_or(u32::MAX);
         if media
             .send_audio_direct(audio_epoch, send(packet))
             .await
@@ -7194,7 +7235,7 @@ async fn run_peer_session(
                         sync,
                     )
                 };
-                let audio_packets = if audio_allowed {
+                let mut audio_packets = if audio_allowed {
                     let audio = Arc::clone(&audio_handle);
                     let drain_media = Arc::clone(&media);
                     match tokio::task::spawn_blocking(move || {
@@ -7230,7 +7271,7 @@ async fn run_peer_session(
                         guard.record_drained_audio_packets(&audio_packets);
                     }
                 }
-                forward_audio_packets(&media, epoch, &audio_packets, |packet| {
+                forward_audio_packets(&media, epoch, &mut audio_packets, |packet| {
                     transport.send_audio(packet)
                 })
                 .await;
@@ -9298,7 +9339,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn audio_mute_and_resume_clear_old_capture_generations() {
+    async fn audio_mute_resume_and_scope_advance_wire_generations_once() {
         let state = Arc::new(Mutex::new(AudioGenerationState::default()));
         let gpu = GpuCapabilityProfile::rtx_5070_ti();
         let capture = SyntheticTestCaptureBackend::new(640, 360, gpu.adapter_name.clone());
@@ -9323,6 +9364,9 @@ mod tests {
             .handle_control_message(auth_message("audio-generation", [0; 32]))
             .expect("authenticate");
         settle_legacy_caps(&mut engine);
+        let media = Arc::clone(&engine.media);
+        let initial_epoch = media.current_audio_epoch();
+        assert_eq!(initial_epoch, 1);
         let audio_config = |enabled| ControlMessage::AudioConfig {
             enabled,
             codec: AudioCodec::PcmI16Lossless,
@@ -9337,6 +9381,13 @@ mod tests {
             .expect("mute audio");
         assert!(!engine.lock().audio_enabled);
         assert_eq!(state.lock().pending_old_packets, 0);
+        let muted_epoch = media.current_audio_epoch();
+        assert_eq!(muted_epoch, initial_epoch + 1);
+        apply_audio_config_command(&engine, audio_config(false))
+            .await
+            .expect("duplicate audio disable");
+        assert_eq!(media.current_audio_epoch(), muted_epoch);
+        assert_eq!(state.lock().transitions, vec![false]);
         assert!(
             engine
                 .lock()
@@ -9351,9 +9402,12 @@ mod tests {
             .expect("resume audio");
         assert!(engine.lock().audio_enabled);
         assert_eq!(state.lock().pending_old_packets, 0);
+        let resumed_epoch = media.current_audio_epoch();
+        assert_eq!(resumed_epoch, muted_epoch + 1);
         apply_audio_config_command(&engine, audio_config(true))
             .await
             .expect("duplicate audio enable");
+        assert_eq!(media.current_audio_epoch(), resumed_epoch);
         assert_eq!(state.lock().transitions, vec![false, true]);
         assert!(
             engine
@@ -9362,6 +9416,23 @@ mod tests {
                 .expect("new generation drain")
                 .is_empty()
         );
+
+        let isolated = AudioCaptureScope::ProcessIsolated { root_pid: 42 };
+        engine.lock().request_audio_scope(isolated);
+        let scope_epoch = media.current_audio_epoch();
+        assert_eq!(scope_epoch, resumed_epoch + 1);
+        assert!(!media.audio_is_ready());
+        let lifecycle = AudioLifecycle::spawn(Arc::clone(&media));
+        submit_pending_audio_scope(&engine, &lifecycle);
+        lifecycle.flush_future().await;
+        assert_eq!(media.audio_applied_epoch(), scope_epoch);
+        assert!(media.audio_is_ready());
+        let audio = engine.lock().audio_handle();
+        assert_eq!(audio.lock().current_scope(), isolated);
+        engine.lock().request_audio_scope(isolated);
+        assert_eq!(media.current_audio_epoch(), scope_epoch);
+        assert!(engine.lock().take_pending_audio_scope().is_none());
+        lifecycle.abort();
     }
 
     fn session_mode() -> SessionViewMode {
@@ -18039,6 +18110,7 @@ mod tests {
             frame_duration_us: 20_000,
             capture_pts_us: u64::from(sequence) * 20_000,
             payload: vec![sequence as u8; 8],
+            generation: 0,
         }
     }
 
@@ -18178,7 +18250,7 @@ mod tests {
             queued_audio_packet(102),
             queued_audio_packet(103),
         ]);
-        let queued = audio_handle.lock().drain_packets().expect("drain queued audio");
+        let mut queued = audio_handle.lock().drain_packets().expect("drain queued audio");
         assert_eq!(
             queued
                 .iter()
@@ -18186,7 +18258,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![101, 102, 103]
         );
-        let forward = forward_audio_packets(&media, epoch0, &queued, |packet| {
+        let forward = forward_audio_packets(&media, epoch0, &mut queued, |packet| {
             send_paused_audio(
                 packet.sequence,
                 Arc::clone(&sent),
@@ -18262,7 +18334,7 @@ mod tests {
             queued_audio_packet(104),
             queued_audio_packet(105),
         ]);
-        let disabled_generation = audio_handle
+        let mut disabled_generation = audio_handle
             .lock()
             .drain_packets()
             .expect("drain disabled-window audio");
@@ -18273,7 +18345,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![104, 105]
         );
-        forward_audio_packets(&media, epoch0, &disabled_generation, |packet| {
+        forward_audio_packets(&media, epoch0, &mut disabled_generation, |packet| {
             send_paused_audio(
                 packet.sequence,
                 Arc::clone(&sent),
@@ -18308,7 +18380,7 @@ mod tests {
                 .expect("resumed drain")
                 .is_empty()
         );
-        forward_audio_packets(&media, epoch0, &disabled_generation, |packet| {
+        forward_audio_packets(&media, epoch0, &mut disabled_generation, |packet| {
             send_paused_audio(
                 packet.sequence,
                 Arc::clone(&sent),
@@ -18333,11 +18405,11 @@ mod tests {
             queued_audio_packet(202),
             queued_audio_packet(203),
         ]);
-        let rapid_packets = audio_handle
+        let mut rapid_packets = audio_handle
             .lock()
             .drain_packets()
             .expect("drain rapid packets");
-        let forward = forward_audio_packets(&media, epoch_before_rapid, &rapid_packets, |packet| {
+        let forward = forward_audio_packets(&media, epoch_before_rapid, &mut rapid_packets, |packet| {
             send_paused_audio(
                 packet.sequence,
                 Arc::clone(&sent),
@@ -18433,7 +18505,7 @@ mod tests {
 
         // A packet from the final generation is delivered normally.
         state.lock().queued.push_back(queued_audio_packet(301));
-        let fresh = audio_handle.lock().drain_packets().expect("drain fresh packet");
+        let mut fresh = audio_handle.lock().drain_packets().expect("drain fresh packet");
         assert_eq!(
             fresh
                 .iter()
@@ -18443,7 +18515,7 @@ mod tests {
         );
         let epoch_now = media.current_audio_epoch();
         gate.add_permits(1);
-        forward_audio_packets(&media, epoch_now, &fresh, |packet| {
+        forward_audio_packets(&media, epoch_now, &mut fresh, |packet| {
             send_paused_audio(
                 packet.sequence,
                 Arc::clone(&sent),
@@ -18455,6 +18527,11 @@ mod tests {
         .await;
         assert_eq!(*sent.lock(), vec![101, 201, 301]);
         assert_eq!(starts.load(Ordering::Relaxed), 3);
+        assert_eq!(
+            fresh[0].generation,
+            u32::try_from(epoch_now).expect("wire generation"),
+            "the packet keeps the epoch of the stream that produced it"
+        );
         apply_audio_config_command(&engine, audio_config(true))
             .await
             .expect("duplicate enable");
@@ -18463,6 +18540,7 @@ mod tests {
             vec![false, true, false, true],
             "repeated enable must not restart the backend"
         );
+        assert_eq!(media.current_audio_epoch(), epoch_now);
         lifecycle.abort();
     }
 
@@ -18751,7 +18829,7 @@ mod tests {
                 release_rx: Mutex::new(release_rx),
                 pause: false,
                 fail: true,
-                scope: AudioCaptureScope::SystemGlobal,
+                scope: AudioCaptureScope::ProcessIsolated { root_pid: 42 },
             }),
             gpu,
             None,

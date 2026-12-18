@@ -365,6 +365,10 @@ pub struct AudioTelemetry {
     pub queued_ms: f32,
     /// Number of audio packets accepted by `push_packet`.
     pub packets_received: u64,
+    /// Packets rejected by the non-zero capture-generation fence.
+    pub generation_dropped_packets: u64,
+    /// Advances between non-zero capture generations observed by this player.
+    pub generation_switches: u64,
     /// Cumulative underrun count from the shared clock.
     pub underruns: u64,
     /// Cumulative hard-drop count from the shared clock.
@@ -398,8 +402,14 @@ struct SharedAudioQueue {
     chunks: VecDeque<QueuedChunk>,
     /// Sum of `duration_us()` across `chunks`, maintained on every push and pop.
     total_queued_us: u64,
-    /// Highest packet PTS observed, retained across flushes to reject late and old-generation data.
+    /// Highest packet PTS observed, retained across flushes to reject late packets.
     latest_packet_pts_us: Option<u64>,
+    /// Highest non-zero capture generation observed by this player.
+    capture_generation: Option<u32>,
+    /// Packets rejected because their non-zero generation was stale.
+    generation_dropped_packets: u64,
+    /// Advances between non-zero capture generations.
+    generation_switches: u64,
 }
 
 impl SharedAudioQueue {
@@ -409,6 +419,9 @@ impl SharedAudioQueue {
             chunks: VecDeque::with_capacity(32),
             total_queued_us: 0,
             latest_packet_pts_us: None,
+            capture_generation: None,
+            generation_dropped_packets: 0,
+            generation_switches: 0,
         }
     }
 }
@@ -417,7 +430,7 @@ impl SharedAudioQueue {
 struct AudioSharedState {
     /// Pending decoded audio chunks.
     queue: Mutex<SharedAudioQueue>,
-    /// Incremented when a mute transition invalidates pending and currently rendered chunks.
+    /// Incremented when mute or a capture-generation switch invalidates rendered chunks.
     flush_generation: AtomicU64,
     /// Human-readable backend label exposed through telemetry.
     backend_name: Mutex<String>,
@@ -834,14 +847,52 @@ impl AudioPlayer {
         }
     }
 
+    /// Applies the capture-generation fence and atomically flushes stale queued audio on advance.
+    fn accept_generation_locked(&self, q: &mut SharedAudioQueue, generation: u32) -> bool {
+        if generation == 0 {
+            return true;
+        }
+        let advance = match q.capture_generation {
+            Some(current) if generation < current => {
+                q.generation_dropped_packets = q.generation_dropped_packets.saturating_add(1);
+                return false;
+            }
+            Some(current) if generation == current => false,
+            Some(_) => true,
+            None => {
+                q.capture_generation = Some(generation);
+                false
+            }
+        };
+        if advance {
+            q.capture_generation = Some(generation);
+            q.generation_switches = q.generation_switches.saturating_add(1);
+            self.shared.packets_received_at_flush.store(
+                self.shared.packets_received.load(Ordering::Relaxed),
+                Ordering::Relaxed,
+            );
+            self.shared.flush_generation.fetch_add(1, Ordering::AcqRel);
+            q.chunks.clear();
+            q.total_queued_us = 0;
+            self.shared.queued_us_atomic.store(0, Ordering::Relaxed);
+            // Keep the PTS watermark and every AvSyncClock skew/playout field unchanged.
+        }
+        true
+    }
+
     /// Enqueues an incoming [`AudioPacket`] for playback.
     ///
     /// Only `PcmI16Lossless` packets are decoded; packets with another codec, an empty payload,
     /// or a zero sample rate or channel count are ignored. The queue is bounded at about `250ms`
     /// by dropping the oldest chunks (counting each as a hard drop on the shared clock). This
     /// blocks only on the shared queue mutex. Packets more than 1ms behind the highest observed
-    /// PTS are dropped; the high-water mark survives mute flushes to reject old-generation tails.
+    /// PTS are dropped. A newer non-zero generation atomically clears pending audio first;
+    /// older generations cannot decode, enqueue, or advance PTS. Generation zero is legacy.
     pub fn push_packet(&self, packet: AudioPacket) {
+        let mut q = self.shared.queue.lock();
+        if !self.accept_generation_locked(&mut q, packet.generation) {
+            return;
+        }
         if packet.payload.is_empty() || packet.sample_rate_hz == 0 || packet.channels == 0 {
             return;
         }
@@ -863,10 +914,9 @@ impl AudioPlayer {
             frames,
         };
         let dur_us = chunk.duration_us();
-        let mut q = self.shared.queue.lock();
         // Check while holding the queue lock so a concurrent mute either clears this packet or
         // makes the muted check fail before it can become stale pending audio. Observe PTS even
-        // while muted so the old generation's drained tail advances the rejection watermark.
+        // while muted so the accepted generation's drained tail advances the rejection watermark.
         let is_late = q.latest_packet_pts_us.is_some_and(|latest_pts_us| {
             packet
                 .capture_pts_us
@@ -898,18 +948,19 @@ impl AudioPlayer {
 
     /// Advances the packet PTS high-water mark without decoding or enqueueing `packet`.
     ///
-    /// Unmuting drains the viewer receive queue through this method while the player is
-    /// muted, so backlogged packets are discarded instead of played in arrival order while
-    /// the high-water mark still rejects late packets from an older source generation.
+    /// Unmuting drains the viewer receive queue through this method while the player is muted.
+    /// Generation filtering still applies, so a stale packet cannot advance the watermark.
     pub fn discard_packet(&self, packet: &AudioPacket) {
         let mut q = self.shared.queue.lock();
+        if !self.accept_generation_locked(&mut q, packet.generation) {
+            return;
+        }
         q.latest_packet_pts_us = Some(
             q.latest_packet_pts_us
                 .unwrap_or(packet.capture_pts_us)
                 .max(packet.capture_pts_us),
         );
     }
-
 
     /// Sets playback volume percentage (`0..=150`, where `100` = unity gain).
     ///
@@ -935,7 +986,7 @@ impl AudioPlayer {
         self.shared.flush_generation.fetch_add(1, Ordering::AcqRel);
         queue.chunks.clear();
         queue.total_queued_us = 0;
-        // Keep `latest_packet_pts_us`: it is the generation boundary for delayed old packets.
+        // Keep `latest_packet_pts_us`: it is the late-packet boundary for the accepted stream.
         drop(queue);
         self.shared.queued_us_atomic.store(0, Ordering::Relaxed);
         self.clock.clear_audio_playout();
@@ -976,6 +1027,10 @@ impl AudioPlayer {
     /// Locks `backend_name` only to clone the label; all other fields come from relaxed atomic
     /// loads.
     pub fn telemetry(&self) -> AudioTelemetry {
+        let (generation_dropped_packets, generation_switches) = {
+            let queue = self.shared.queue.lock();
+            (queue.generation_dropped_packets, queue.generation_switches)
+        };
         AudioTelemetry {
             backend: self.shared.backend_name.lock().clone(),
             is_headless_fallback: self.shared.is_headless.load(Ordering::Relaxed),
@@ -986,6 +1041,8 @@ impl AudioPlayer {
             rms_level: self.rms_level(),
             queued_ms: self.shared.queued_us_atomic.load(Ordering::Relaxed) as f32 / 1000.0,
             packets_received: self.shared.packets_received.load(Ordering::Relaxed),
+            generation_dropped_packets,
+            generation_switches,
             underruns: self.clock.underruns(),
             hard_drops: self.clock.hard_drops(),
             stale_video_wait_skips: self.clock.stale_video_wait_skips(),
@@ -1414,6 +1471,7 @@ mod tests {
             frame_duration_us: 10_000,
             capture_pts_us,
             payload,
+            generation: 0,
         }
     }
 
@@ -1682,6 +1740,70 @@ mod tests {
         assert_eq!(queue.chunks[0].start_pts_us, 60_030_000);
         drop(queue);
         assert_eq!(player.telemetry().packets_received, 1);
+    }
+
+    #[test]
+    fn audio_generation_switch_flushes_atomically_and_rejects_higher_pts_stale_packets() {
+        let clock = AvSyncClock::new();
+        let mut player = AudioPlayer::spawn_headless(clock);
+        player.stop();
+        player.clock.record_audio_playout(59_990_000, 0);
+        let sync_pts_before = player.clock.audio_pts_us();
+        let sync_ratio_before = player.clock.adaptive_resample_ratio();
+
+        let mut first = make_48khz_sine_packet(1, 60_000_000, 440.0, 0.5);
+        first.generation = 1;
+        player.push_packet(first);
+        let mut same = make_48khz_sine_packet(2, 60_010_000, 440.0, 0.5);
+        same.generation = 1;
+        player.push_packet(same);
+        assert_eq!(player.shared.queue.lock().chunks.len(), 2);
+
+        let flush_before = player.shared.flush_generation.load(Ordering::Acquire);
+        let mut next = make_48khz_sine_packet(3, 60_020_000, 440.0, 0.5);
+        next.generation = 2;
+        player.push_packet(next);
+        {
+            let queue = player.shared.queue.lock();
+            assert_eq!(queue.chunks.len(), 1, "old chunks are cleared before the new chunk");
+            assert_eq!(queue.chunks[0].start_pts_us, 60_020_000);
+            assert_eq!(queue.latest_packet_pts_us, Some(60_020_000));
+        }
+        assert!(player.shared.flush_generation.load(Ordering::Acquire) > flush_before);
+        assert_eq!(player.telemetry().generation_switches, 1);
+        assert_eq!(player.clock.audio_pts_us(), sync_pts_before);
+        assert_eq!(player.clock.adaptive_resample_ratio(), sync_ratio_before);
+
+        // New, old, new: the old packet has a much higher PTS but cannot raise the watermark.
+        let mut stale = make_48khz_sine_packet(4, 360_000_000, 440.0, 0.5);
+        stale.generation = 1;
+        player.push_packet(stale.clone());
+        player.discard_packet(&stale);
+        {
+            let queue = player.shared.queue.lock();
+            assert_eq!(queue.chunks.len(), 1);
+            assert_eq!(queue.latest_packet_pts_us, Some(60_020_000));
+        }
+        let telemetry = player.telemetry();
+        assert_eq!(telemetry.packets_received, 3);
+        assert_eq!(telemetry.generation_dropped_packets, 2);
+        assert_eq!(telemetry.generation_switches, 1);
+
+        let mut current = make_48khz_sine_packet(5, 60_030_000, 440.0, 0.5);
+        current.generation = 2;
+        player.push_packet(current);
+        assert_eq!(player.shared.queue.lock().latest_packet_pts_us, Some(60_030_000));
+        assert_eq!(player.telemetry().generation_switches, 1);
+
+        // A legacy sender remains PTS-based and is not rejected merely because generation two exists.
+        let legacy = make_48khz_sine_packet(6, 60_040_000, 440.0, 0.5);
+        assert_eq!(legacy.generation, 0);
+        player.push_packet(legacy);
+        let telemetry = player.telemetry();
+        assert_eq!(telemetry.packets_received, 5);
+        assert_eq!(telemetry.generation_dropped_packets, 2);
+        assert_eq!(telemetry.generation_switches, 1);
+        assert_eq!(player.shared.queue.lock().latest_packet_pts_us, Some(60_040_000));
     }
 
     #[test]

@@ -1033,25 +1033,35 @@ async fn full_e2ee_session_and_large_48khz_audio_over_tcp443_relay_when_udp_bloc
             h_tx.send_video_shard(s).await.unwrap();
         }
 
-        h_tx.send_audio(&AudioPacket {
-            sequence: 7,
-            codec: AudioCodec::PcmI16Lossless,
-            scope: AudioCaptureScope::SystemGlobal,
-            sample_rate_hz: 48_000,
-            channels: 2,
-            frame_duration_us: 20_000,
-            capture_pts_us: 555_000,
-            payload: expected_audio_clone,
-        })
-        .await
-        .unwrap();
+        // Generation five supersedes four. The late generation-four packet has the highest PTS
+        // and must be filtered by client-core before the callback or any consumer PTS accounting.
+        for (sequence, generation, capture_pts_us) in [
+            (7, 4, 555_000),
+            (8, 5, 565_000),
+            (9, 4, 999_000_000),
+            (10, 5, 575_000),
+        ] {
+            h_tx.send_audio(&AudioPacket {
+                sequence,
+                codec: AudioCodec::PcmI16Lossless,
+                scope: AudioCaptureScope::SystemGlobal,
+                sample_rate_hz: 48_000,
+                channels: 2,
+                frame_duration_us: 20_000,
+                capture_pts_us,
+                payload: expected_audio_clone.clone(),
+                generation,
+            })
+            .await
+            .unwrap();
+        }
 
         // Keep host transport alive briefly for ACKs
         tokio::time::sleep(Duration::from_millis(150)).await;
     });
 
     let got_frames = Arc::new(AtomicUsize::new(0));
-    let got_audio: Arc<Mutex<Option<AudioPacket>>> = Arc::new(Mutex::new(None));
+    let got_audio: Arc<Mutex<Vec<AudioPacket>>> = Arc::new(Mutex::new(Vec::new()));
     let gf = Arc::clone(&got_frames);
     let ga = Arc::clone(&got_audio);
 
@@ -1079,7 +1089,7 @@ async fn full_e2ee_session_and_large_48khz_audio_over_tcp443_relay_when_udp_bloc
                 gf.fetch_add(1, Ordering::SeqCst);
             })),
             on_audio: Some(Arc::new(move |a| {
-                *ga.lock() = Some(a.clone());
+                ga.lock().push(a.clone());
             })),
             ..SessionCallbacks::default()
         },
@@ -1091,7 +1101,7 @@ async fn full_e2ee_session_and_large_48khz_audio_over_tcp443_relay_when_udp_bloc
     for _ in 0..100 {
         if session.stats().state == SessionConnectionState::Connected
             && got_frames.load(Ordering::SeqCst) >= 1
-            && got_audio.lock().is_some()
+            && got_audio.lock().len() >= 3
         {
             break;
         }
@@ -1106,12 +1116,27 @@ async fn full_e2ee_session_and_large_48khz_audio_over_tcp443_relay_when_udp_bloc
     assert_eq!(st.remote_endpoint, relay_tcp_addr.to_string());
     assert_eq!(got_frames.load(Ordering::SeqCst), 1);
 
-    let received_audio = got_audio
-        .lock()
-        .clone()
-        .expect("received fragmented 48kHz audio");
-    assert_eq!(received_audio.payload, expected_audio_payload);
-    assert_eq!(received_audio.capture_pts_us, 555_000);
+    assert_eq!(st.audio_generation_dropped_packets, 1);
+    assert_eq!(st.audio_generation_switches, 1);
+    let received_audio = got_audio.lock().clone();
+    assert_eq!(received_audio.len(), 3);
+    assert_eq!(
+        received_audio
+            .iter()
+            .map(|packet| packet.generation)
+            .collect::<Vec<_>>(),
+        vec![4, 5, 5]
+    );
+    assert_eq!(
+        received_audio
+            .iter()
+            .map(|packet| packet.capture_pts_us)
+            .collect::<Vec<_>>(),
+        vec![555_000, 565_000, 575_000]
+    );
+    for packet in &received_audio {
+        assert_eq!(packet.payload, expected_audio_payload);
+    }
 
     host_task.await.unwrap();
     session.disconnect();

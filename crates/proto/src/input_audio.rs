@@ -6,7 +6,10 @@
 //! video shards. These types are serialized with bincode, so field order and enum variant order are
 //! compatibility-sensitive.
 
+use bytes::Bytes;
 use serde::{Deserialize, Serialize};
+
+use crate::{ProtoError, encode_bincode};
 
 /// Pixel layout of a cursor bitmap stored in [`CursorShapePayload`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -273,4 +276,199 @@ pub struct AudioPacket {
     pub capture_pts_us: u64,
     /// Encoded audio bytes. For `PcmI16Lossless`, interleaved little-endian 16-bit PCM samples.
     pub payload: Vec<u8>,
+    /// Capture-stream generation. Zero means a legacy sender without generation information;
+    /// values of at least one identify the capture stream that produced the packet. Legacy
+    /// receivers ignore this trailing field and therefore do not provide generation isolation.
+    #[serde(with = "generation_le")]
+    pub generation: u32,
+}
+
+// Keep the generation tail fixed-width even though the standard bincode config uses varints.
+mod generation_le {
+    pub fn serialize<S>(value: &u32, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serde::Serialize::serialize(&value.to_le_bytes(), serializer)
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<u32, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let bytes = <[u8; 4] as serde::Deserialize>::deserialize(deserializer)?;
+        Ok(u32::from_le_bytes(bytes))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+struct LegacyAudioPacketPrefix {
+    sequence: u32,
+    codec: AudioCodec,
+    scope: AudioCaptureScope,
+    sample_rate_hz: u32,
+    channels: u8,
+    frame_duration_us: u32,
+    capture_pts_us: u64,
+    payload: Vec<u8>,
+}
+
+/// Encodes an audio packet as its legacy prefix followed by a four-byte little-endian generation.
+///
+/// # Errors
+///
+/// Returns [`ProtoError::Encode`] if serialization fails.
+pub fn encode_audio_packet(packet: &AudioPacket) -> Result<Bytes, ProtoError> {
+    encode_bincode(packet)
+}
+
+/// Decodes a strict legacy audio prefix followed by either no tail or a four-byte generation.
+///
+/// Generation zero denotes a legacy sender. A legacy receiver ignores the four-byte tail when
+/// decoding the old prefix, so it remains wire-compatible but cannot isolate old generations.
+/// Truncated prefixes, partial generations, and all other tail lengths are errors; no decode
+/// failure is reinterpreted as a legacy packet.
+///
+/// # Errors
+///
+/// Returns [`ProtoError::Decode`] for a malformed prefix or an invalid generation tail length.
+pub fn decode_audio_packet(bytes: &[u8]) -> Result<AudioPacket, ProtoError> {
+    let (prefix, consumed): (LegacyAudioPacketPrefix, usize) =
+        bincode::serde::decode_from_slice(bytes, bincode::config::standard())
+            .map_err(|e| ProtoError::Decode(e.to_string()))?;
+    let tail = &bytes[consumed..];
+    let generation = match tail.len() {
+        0 => 0,
+        4 => u32::from_le_bytes(tail.try_into().expect("four-byte generation tail")),
+        other => {
+            return Err(ProtoError::Decode(format!(
+                "invalid audio generation tail length: {other}"
+            )));
+        }
+    };
+    Ok(AudioPacket {
+        sequence: prefix.sequence,
+        codec: prefix.codec,
+        scope: prefix.scope,
+        sample_rate_hz: prefix.sample_rate_hz,
+        channels: prefix.channels,
+        frame_duration_us: prefix.frame_duration_us,
+        capture_pts_us: prefix.capture_pts_us,
+        payload: prefix.payload,
+        generation,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::decode_bincode;
+
+    // Hand-encoded with the legacy field order and bincode standard varint prefix encoding.
+    const LEGACY_PACKET: &[u8] = &[
+        0x07, 0x01, 0x01, 0x2a, 0xfb, 0x80, 0xbb, 0x02, 0xfb, 0x10, 0x27, 0xfc, 0x40, 0xe2, 0x01,
+        0x00, 0x03, 0x11, 0x22, 0x33,
+    ];
+
+    fn expected_prefix() -> LegacyAudioPacketPrefix {
+        LegacyAudioPacketPrefix {
+            sequence: 7,
+            codec: AudioCodec::PcmI16Lossless,
+            scope: AudioCaptureScope::ProcessIsolated { root_pid: 42 },
+            sample_rate_hz: 48_000,
+            channels: 2,
+            frame_duration_us: 10_000,
+            capture_pts_us: 123_456,
+            payload: vec![0x11, 0x22, 0x33],
+        }
+    }
+
+    fn expected_packet(generation: u32) -> AudioPacket {
+        let prefix = expected_prefix();
+        AudioPacket {
+            sequence: prefix.sequence,
+            codec: prefix.codec,
+            scope: prefix.scope,
+            sample_rate_hz: prefix.sample_rate_hz,
+            channels: prefix.channels,
+            frame_duration_us: prefix.frame_duration_us,
+            capture_pts_us: prefix.capture_pts_us,
+            payload: prefix.payload,
+            generation,
+        }
+    }
+
+    #[test]
+    fn legacy_fixed_audio_fixture_decodes_with_generation_zero() {
+        let decoded = decode_audio_packet(LEGACY_PACKET).expect("decode legacy fixture");
+        assert_eq!(decoded, expected_packet(0));
+    }
+
+    #[test]
+    fn new_audio_fixture_is_legacy_prefix_plus_fixed_generation_tail() {
+        let packet = expected_packet(0x0102_0304);
+        let encoded = encode_audio_packet(&packet).expect("encode new fixture");
+        assert_eq!(&encoded[..LEGACY_PACKET.len()], LEGACY_PACKET);
+        assert_eq!(
+            &encoded[LEGACY_PACKET.len()..],
+            &0x0102_0304_u32.to_le_bytes()
+        );
+
+        let legacy: LegacyAudioPacketPrefix =
+            decode_bincode(&encoded).expect("legacy decoder ignores generation tail");
+        assert_eq!(legacy, expected_prefix());
+        assert_eq!(
+            decode_audio_packet(&encoded).expect("decode new fixture"),
+            packet
+        );
+    }
+
+    #[test]
+    fn audio_generation_zero_roundtrip_uses_explicit_zero_tail() {
+        let packet = expected_packet(0);
+        let encoded = encode_audio_packet(&packet).expect("encode generation zero");
+        assert_eq!(encoded.len(), LEGACY_PACKET.len() + 4);
+        assert_eq!(&encoded[LEGACY_PACKET.len()..], &[0; 4]);
+        assert_eq!(
+            decode_audio_packet(&encoded).expect("decode generation zero"),
+            packet
+        );
+    }
+
+    #[test]
+    fn malformed_audio_truncation_and_tail_garbage_are_rejected() {
+        for end in 0..LEGACY_PACKET.len() {
+            assert!(
+                decode_audio_packet(&LEGACY_PACKET[..end]).is_err(),
+                "truncated legacy prefix at {end} must fail"
+            );
+        }
+
+        let generation = 0x0102_0304_u32.to_le_bytes();
+        for tail_len in 1..4 {
+            let mut truncated = LEGACY_PACKET.to_vec();
+            truncated.extend_from_slice(&generation[..tail_len]);
+            assert!(
+                decode_audio_packet(&truncated).is_err(),
+                "partial generation of {tail_len} bytes must fail"
+            );
+        }
+
+        let encoded = encode_audio_packet(&expected_packet(9)).expect("encode new packet");
+        for garbage_len in [1, 2, 3, 5, 8] {
+            let mut legacy_with_garbage = LEGACY_PACKET.to_vec();
+            legacy_with_garbage.extend(std::iter::repeat_n(0xa5, garbage_len));
+            assert!(
+                decode_audio_packet(&legacy_with_garbage).is_err(),
+                "legacy prefix with {garbage_len} garbage bytes must fail"
+            );
+
+            let mut new_with_garbage = encoded.to_vec();
+            new_with_garbage.extend(std::iter::repeat_n(0xa5, garbage_len));
+            assert!(
+                decode_audio_packet(&new_with_garbage).is_err(),
+                "new packet with {garbage_len} garbage bytes must fail"
+            );
+        }
+    }
 }

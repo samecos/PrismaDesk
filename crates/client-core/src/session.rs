@@ -382,6 +382,12 @@ pub struct SessionStats {
     /// `Host terminated the session: ...` after authentication.
     #[serde(default)]
     pub last_failure_detail: Option<String>,
+    /// Audio packets dropped because their non-zero capture generation was stale.
+    #[serde(default)]
+    pub audio_generation_dropped_packets: u64,
+    /// Advances between non-zero audio capture generations in this connection.
+    #[serde(default)]
+    pub audio_generation_switches: u64,
 }
 
 impl Default for SessionStats {
@@ -408,6 +414,8 @@ impl Default for SessionStats {
             network_transit_ms: 0.0,
             rejected_reverse_commands: 0,
             last_failure_detail: None,
+            audio_generation_dropped_packets: 0,
+            audio_generation_switches: 0,
         }
     }
 }
@@ -704,6 +712,41 @@ pub type VideoFrameSink = Arc<dyn Fn(&AssembledVideoFrame) + Send + Sync>;
 pub type CursorSink = Arc<dyn Fn(&CursorFastUpdate) + Send + Sync>;
 /// Callback invoked synchronously on the inbound task for each audio packet.
 pub type AudioSink = Arc<dyn Fn(&AudioPacket) + Send + Sync>;
+
+#[derive(Default)]
+struct AudioGenerationFilter {
+    current: Option<u32>,
+}
+
+/// Applies the per-connection audio generation fence before any consumer callback or PTS accounting.
+fn accept_audio_generation(
+    filter: &mut AudioGenerationFilter,
+    stats: &mut SessionStats,
+    generation: u32,
+) -> bool {
+    // Legacy senders always use zero and retain their existing PTS-only behavior.
+    if generation == 0 {
+        return true;
+    }
+    match filter.current {
+        Some(current) if generation < current => {
+            stats.audio_generation_dropped_packets =
+                stats.audio_generation_dropped_packets.saturating_add(1);
+            false
+        }
+        Some(current) if generation == current => true,
+        Some(_) => {
+            filter.current = Some(generation);
+            stats.audio_generation_switches = stats.audio_generation_switches.saturating_add(1);
+            true
+        }
+        None => {
+            filter.current = Some(generation);
+            true
+        }
+    }
+}
+
 /// Callback invoked for each structured UI event.
 pub type UiEventSink = Arc<dyn Fn(UiEvent) + Send + Sync>;
 
@@ -2273,6 +2316,8 @@ impl ClientSession {
         let rx_keyframe_recovery = Arc::clone(&keyframe_recovery);
 
         let inbound_task = tokio::spawn(async move {
+            // A fresh filter belongs to this connection; the next connection starts unknown again.
+            let mut audio_generation = AudioGenerationFilter::default();
             let mut burst_count: u8 = 0;
             while rx_running.load(Ordering::Relaxed) {
                 match rx_transport.recv_event().await {
@@ -2320,7 +2365,15 @@ impl ClientSession {
                                 }
                             }
                             InboundMediaEvent::Audio(audio) => {
-                                if let Some(audio_cb) = &rx_callbacks.on_audio {
+                                let accepted = {
+                                    let mut stats = rx_stats.write();
+                                    accept_audio_generation(
+                                        &mut audio_generation,
+                                        &mut stats,
+                                        audio.generation,
+                                    )
+                                };
+                                if accepted && let Some(audio_cb) = &rx_callbacks.on_audio {
                                     audio_cb(&audio);
                                 }
                             }
@@ -3090,10 +3143,12 @@ impl ClientSession {
     /// # Errors
     /// Returns [`ClientError::Disconnected`] when the session is not `Connected`, has been
     /// stopped, or the outbound task has exited.
-    pub fn send_reverse_audio(&self, packet: AudioPacket) -> Result<(), ClientError> {
+    pub fn send_reverse_audio(&self, mut packet: AudioPacket) -> Result<(), ClientError> {
         if !self.accepts_outbound() {
             return Err(ClientError::Disconnected);
         }
+        // Reverse capture has no rebuild lifecycle in this API; use one generation per connection.
+        packet.generation = 1;
         self.tx_cmd
             .send(OutboundSessionCmd::Audio(packet))
             .map_err(|_| ClientError::Disconnected)
@@ -5301,5 +5356,33 @@ fn dispatch_inbound_control(
         assert!(!host_supports_display_reconciliation(
             "NVIDIA NotDisplayReconcileV1"
         ));
+    }
+
+    #[test]
+    fn audio_generation_filter_drops_stale_packets_and_resets_per_connection() {
+        let mut filter = AudioGenerationFilter::default();
+        let mut stats = SessionStats::default();
+        assert!(accept_audio_generation(&mut filter, &mut stats, 1));
+        assert!(accept_audio_generation(&mut filter, &mut stats, 3));
+        assert_eq!(stats.audio_generation_switches, 1);
+
+        // New, old, new: the stale packet is counted and never reaches a consumer.
+        assert!(!accept_audio_generation(&mut filter, &mut stats, 2));
+        assert!(accept_audio_generation(&mut filter, &mut stats, 3));
+        assert_eq!(stats.audio_generation_dropped_packets, 1);
+        assert_eq!(stats.audio_generation_switches, 1);
+
+        // Legacy zero-generation packets bypass the fence without changing its current value.
+        assert!(accept_audio_generation(&mut filter, &mut stats, 0));
+        assert_eq!(filter.current, Some(3));
+        assert_eq!(stats.audio_generation_dropped_packets, 1);
+
+        // A new connection starts unknown, so generation one is not compared with the old three.
+        let mut next_connection = AudioGenerationFilter::default();
+        let mut next_stats = SessionStats::default();
+        assert!(accept_audio_generation(&mut next_connection, &mut next_stats, 1));
+        assert_eq!(next_connection.current, Some(1));
+        assert_eq!(next_stats.audio_generation_dropped_packets, 0);
+        assert_eq!(next_stats.audio_generation_switches, 0);
     }
 }

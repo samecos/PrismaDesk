@@ -6,17 +6,35 @@
 /// after the previous generation's last PTS when that is later. Later packets keep their original
 /// relative spacing. The last emitted PTS survives restarts so a new capturer cannot make the
 /// outgoing audio timeline move backwards.
-#[derive(Default)]
 pub(super) struct AudioPtsRebaser {
     capture_origin_pts_us: Option<u64>,
     session_origin_pts_us: u64,
     last_pts_us: Option<u64>,
+    generation: u32,
+}
+
+impl Default for AudioPtsRebaser {
+    fn default() -> Self {
+        Self {
+            capture_origin_pts_us: None,
+            session_origin_pts_us: 0,
+            last_pts_us: None,
+            // The capturer created with the backend is already the first generation.
+            generation: 1,
+        }
+    }
 }
 
 impl AudioPtsRebaser {
     /// Starts a new capturer generation without clearing the session monotonicity guard.
     pub(super) fn restart(&mut self) {
         self.capture_origin_pts_us = None;
+        self.generation = self.generation.saturating_add(1);
+    }
+
+    /// Returns the non-zero generation of the current capturer.
+    pub(super) fn generation(&self) -> u32 {
+        self.generation
     }
 
     /// Returns a session-relative PTS for one captured packet.
@@ -66,6 +84,7 @@ mod tests {
                 frame_duration_us: 5_000,
                 capture_pts_us,
                 payload: vec![0; 960],
+                generation: 0,
             }
         }
     }
@@ -73,14 +92,16 @@ mod tests {
     #[test]
     fn audio_pts_rebases_delayed_start_and_five_capture_restarts() {
         let mut rebaser = AudioPtsRebaser::default();
+        assert_eq!(rebaser.generation(), 1);
         let mut session_pts_us = 60_000_000u64;
         let mut last_pts_us = 0u64;
         let mut stable_skews_us = Vec::new();
 
         // One initially delayed start followed by five mute/reopen cycles. Each generation
         // models 30 seconds of stable 5 ms packets without sleeping or opening an audio device.
-        for _generation in 0..=5 {
+        for generation in 0..=5 {
             rebaser.restart();
+            assert_eq!(rebaser.generation(), generation + 2);
             let mut capturer = FakeAudioCapturer { next_pts_us: 1 };
             for packet_index in 0..6_000u64 {
                 if packet_index > 0 {
@@ -88,6 +109,8 @@ mod tests {
                 }
                 let mut packet = capturer.next_packet();
                 packet.capture_pts_us = rebaser.stamp(packet.capture_pts_us, session_pts_us);
+                packet.generation = rebaser.generation();
+                assert_eq!(packet.generation, generation + 2);
                 assert!(packet.capture_pts_us > last_pts_us);
                 assert_eq!(packet.capture_pts_us, session_pts_us);
                 last_pts_us = packet.capture_pts_us;
