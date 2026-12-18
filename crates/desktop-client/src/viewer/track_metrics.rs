@@ -297,10 +297,13 @@ impl TrackMetrics {
 impl super::MultiTrackSink {
     /// Supplies the UI output path without inferring visibility from incoming frame activity.
     ///
+    /// The update is rejected without touching the metrics or returning a new present when the
+    /// live slot no longer belongs to `expected_generation`, verified under the `tracks` lock.
     /// Returns whether the update confirmed a newly presented satellite frame.
     pub fn update_output_state(
         &self,
         track_id: u16,
+        expected_generation: u64,
         visible: bool,
         satellite_presented: Option<PresentReceipt>,
         now: Instant,
@@ -309,6 +312,9 @@ impl super::MultiTrackSink {
         let Some(sink) = tracks.get_mut(&track_id) else {
             return false;
         };
+        if !sink.matches_generation(expected_generation) {
+            return false;
+        }
         sink.metrics.set_visible(visible, now);
         match satellite_presented {
             Some(receipt) => sink
@@ -688,13 +694,16 @@ mod tests {
             },
             100,
         );
-        sink.note_uploaded(7);
+        let generation = sink.track_generation(7).expect("track generation");
+        assert_ne!(generation, 0);
+        sink.note_uploaded(7, generation);
 
         // An open satellite window with zero successful presents is awaiting a receipt, not a
         // zero-valued paint submission.
         let base = Instant::now();
         sink.update_output_state(
             7,
+            generation,
             true,
             Some(PresentReceipt {
                 generation: 1,
@@ -720,6 +729,7 @@ mod tests {
         // The first confirmed present fills only the presented counter.
         sink.update_output_state(
             7,
+            generation,
             true,
             Some(PresentReceipt {
                 generation: 1,
@@ -739,8 +749,8 @@ mod tests {
 
         // Returning to the main-window path records paint submissions without discarding the
         // historical satellite present count.
-        sink.update_output_state(7, true, None, base);
-        assert!(sink.note_submitted(7));
+        sink.update_output_state(7, generation, true, None, base);
+        assert!(sink.note_submitted(7, generation));
         let paint = sink.track_metrics(7).expect("paint track metrics");
         assert_eq!(paint.presentation_path, PresentationPath::PaintSubmit);
         assert!(!paint.has_present_receipt);
@@ -882,14 +892,16 @@ mod tests {
             },
             100,
         );
-        sink.note_uploaded(7);
+        let track_generation = sink.track_generation(7).expect("track generation");
+        assert_ne!(track_generation, 0);
+        sink.note_uploaded(7, track_generation);
         let base = Instant::now();
         let receipt = |generation, total| PresentReceipt { generation, total };
 
-        assert!(!sink.update_output_state(7, true, Some(receipt(1, 0)), base));
-        assert!(sink.update_output_state(7, true, Some(receipt(1, 1)), base));
-        assert!(sink.update_output_state(7, true, Some(receipt(1, 3)), base));
-        assert!(!sink.update_output_state(7, true, Some(receipt(1, 3)), base));
+        assert!(!sink.update_output_state(7, track_generation, true, Some(receipt(1, 0)), base));
+        assert!(sink.update_output_state(7, track_generation, true, Some(receipt(1, 1)), base));
+        assert!(sink.update_output_state(7, track_generation, true, Some(receipt(1, 3)), base));
+        assert!(!sink.update_output_state(7, track_generation, true, Some(receipt(1, 3)), base));
         let first = sink
             .track_metrics_at(7, base)
             .expect("first window metrics");
@@ -898,7 +910,7 @@ mod tests {
         assert_eq!(first.presented_history_total, 3);
         assert!(first.has_present_receipt);
 
-        assert!(!sink.update_output_state(7, true, Some(receipt(2, 0)), base));
+        assert!(!sink.update_output_state(7, track_generation, true, Some(receipt(2, 0)), base));
         let rebuilt = sink
             .track_metrics_at(7, base)
             .expect("rebuilt window metrics");
@@ -913,7 +925,7 @@ mod tests {
             PresentationPath::SatellitePresent
         );
 
-        assert!(sink.update_output_state(7, true, Some(receipt(2, 2)), base));
+        assert!(sink.update_output_state(7, track_generation, true, Some(receipt(2, 2)), base));
         let second = sink
             .track_metrics_at(7, base)
             .expect("second window metrics");
@@ -975,5 +987,92 @@ mod tests {
         assert_eq!(back.presentation_path, PresentationPath::PaintSubmit);
         assert_eq!(back.submitted.total, 5);
         assert_eq!(back.presented.total, 2);
+    }
+
+    #[test]
+    fn stale_generation_metric_and_output_commits_are_rejected_after_slot_rebuild() {
+        use crate::viewer::EncodedChunk;
+        use bytes::Bytes;
+        use prismadesk_proto::{ChromaFormat, VideoCodec};
+
+        let sink = test_sink();
+        let chunk = |frame_id: u32| EncodedChunk {
+            track_id: 7,
+            frame_id,
+            bitstream: Bytes::from_static(&[0]),
+            aux_chroma_bitstream: None,
+            width: 640,
+            height: 480,
+            is_keyframe: true,
+            is_intra_refresh: false,
+            codec: VideoCodec::Hevc,
+            chroma: ChromaFormat::Yuv420,
+        };
+        sink.push_chunk(chunk(1), 100);
+        let sampled = sink.track_metadata(7).expect("sampled metadata");
+        assert_ne!(sampled.generation, 0);
+
+        // Rebuild the same track slot after the metadata snapshot was sampled.
+        assert!(sink.reset_track(7));
+        sink.push_chunk(chunk(2), 200);
+        let rebuilt = sink.track_metadata(7).expect("rebuilt metadata");
+        assert_ne!(rebuilt.generation, sampled.generation);
+
+        let base = Instant::now();
+        // Commits carrying the stale sampled generation are rejected without touching the
+        // rebuilt slot metrics or recovery-facing output state.
+        assert!(!sink.observe_decoded(7, 1, sampled.generation));
+        assert!(!sink.note_uploaded(7, sampled.generation));
+        assert!(!sink.note_submitted(7, sampled.generation));
+        assert!(!sink.update_output_state(
+            7,
+            sampled.generation,
+            true,
+            Some(PresentReceipt {
+                generation: 1,
+                total: 1,
+            }),
+            base,
+        ));
+        let untouched = sink.track_metrics_at(7, base).expect("untouched metrics");
+        assert_eq!(untouched.decoded.total, 0);
+        assert_eq!(untouched.uploaded.total, 0);
+        assert_eq!(untouched.submitted.total, 0);
+        assert_eq!(untouched.presented.total, 0);
+        assert_eq!(untouched.presented_history_total, 0);
+        assert!(!untouched.has_present_receipt);
+        assert_eq!(untouched.presentation_path, PresentationPath::PaintSubmit);
+
+        // The rebuilt generation still accepts its own commits.
+        assert!(sink.observe_decoded(7, 1, rebuilt.generation));
+        assert!(sink.note_uploaded(7, rebuilt.generation));
+        assert!(sink.note_submitted(7, rebuilt.generation));
+        assert!(!sink.update_output_state(
+            7,
+            rebuilt.generation,
+            true,
+            Some(PresentReceipt {
+                generation: 1,
+                total: 0,
+            }),
+            base,
+        ));
+        assert!(sink.update_output_state(
+            7,
+            rebuilt.generation,
+            true,
+            Some(PresentReceipt {
+                generation: 1,
+                total: 1,
+            }),
+            base,
+        ));
+        let committed = sink.track_metrics_at(7, base).expect("committed metrics");
+        assert_eq!(committed.decoded.total, 1);
+        assert_eq!(committed.uploaded.total, 1);
+        assert_eq!(committed.submitted.total, 1);
+        assert_eq!(committed.presented.total, 1);
+        assert_eq!(committed.presented_history_total, 1);
+        assert!(committed.has_present_receipt);
     }
 }
