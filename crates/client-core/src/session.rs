@@ -620,6 +620,11 @@ pub enum UiEvent {
     VideoTrackConfigured {
         /// Track identifier that now has a configuration.
         track_id: u16,
+        /// Whether the viewer must discard the track's decoder slot and any pending frame
+        /// because the configuration is incompatible with media decoded before it arrived
+        /// (`Restarted`), relying on the new lifecycle's keyframe recovery instead.
+        #[serde(default)]
+        reset_decoder: bool,
     },
     /// The host removed a video track.
     VideoTrackRemoved {
@@ -2669,7 +2674,10 @@ impl ClientSession {
                                 // The first compatible takeover binds the retained decoder
                                 // lifecycle once; exact duplicate announcements stay silent and
                                 // keep their generation.
-                                callbacks.emit_ui(UiEvent::VideoTrackConfigured { track_id });
+                                callbacks.emit_ui(UiEvent::VideoTrackConfigured {
+                                    track_id,
+                                    reset_decoder: false,
+                                });
                             }
                         }
                     }
@@ -2677,7 +2685,10 @@ impl ClientSession {
                         // A new lifecycle generation starts; any recovery from an older use of
                         // this track id is stale and cannot be admitted.
                         keyframe_recovery.lock().begin_lifecycle(track_id, None);
-                        callbacks.emit_ui(UiEvent::VideoTrackConfigured { track_id });
+                        callbacks.emit_ui(UiEvent::VideoTrackConfigured {
+                            track_id,
+                            reset_decoder: false,
+                        });
                     }
                     TrackConfigurationUpdate::Restarted => {
                         // A configuration change starts a new lifecycle generation, discarding
@@ -2686,7 +2697,10 @@ impl ClientSession {
                         keyframe_recovery
                             .lock()
                             .begin_lifecycle(track_id, Some((0, 0)));
-                        callbacks.emit_ui(UiEvent::VideoTrackConfigured { track_id });
+                        callbacks.emit_ui(UiEvent::VideoTrackConfigured {
+                            track_id,
+                            reset_decoder: true,
+                        });
                     }
                 }
             }
@@ -4003,7 +4017,11 @@ fn dispatch_inbound_control(
         let checks_sink = Arc::clone(&checks);
         let callbacks = SessionCallbacks {
             on_ui_event: Some(Arc::new(move |event| {
-                let UiEvent::VideoTrackConfigured { track_id } = event else {
+                let UiEvent::VideoTrackConfigured {
+                    track_id,
+                    reset_decoder,
+                } = event
+                else {
                     return;
                 };
                 // Public readers (`track_config` / `active_track_ids`) take the same
@@ -4015,7 +4033,9 @@ fn dispatch_inbound_control(
                 let active = guard.active_track_ids();
                 let config_present = guard.track_config(track_id).is_some();
                 drop(guard);
-                checks_sink.lock().push((active, config_present));
+                checks_sink
+                    .lock()
+                    .push((active, config_present, reset_decoder));
             })),
             ..SessionCallbacks::default()
         };
@@ -4030,6 +4050,10 @@ fn dispatch_inbound_control(
         assert_eq!(checks.len(), 1);
         assert_eq!(checks[0].0, vec![7]);
         assert!(checks[0].1);
+        assert!(
+            !checks[0].2,
+            "a freshly started track configuration must not reset the decoder"
+        );
     }
 
     #[test]
@@ -4090,6 +4114,16 @@ fn dispatch_inbound_control(
             "first compatible takeover notifies once"
         );
         {
+            let recorded = events.lock();
+            assert!(matches!(
+                recorded.as_slice(),
+                [UiEvent::VideoTrackConfigured {
+                    track_id: 7,
+                    reset_decoder: false,
+                }]
+            ));
+        }
+        {
             let guard = recovery.lock();
             assert_eq!(
                 guard.lifecycles.get(&7),
@@ -4137,6 +4171,22 @@ fn dispatch_inbound_control(
             &callbacks,
         );
         assert_eq!(events.lock().len(), 2, "restart notifies a new generation");
+        {
+            let recorded = events.lock();
+            assert!(matches!(
+                recorded.as_slice(),
+                [
+                    UiEvent::VideoTrackConfigured {
+                        track_id: 7,
+                        reset_decoder: false,
+                    },
+                    UiEvent::VideoTrackConfigured {
+                        track_id: 7,
+                        reset_decoder: true,
+                    },
+                ]
+            ));
+        }
         {
             let guard = recovery.lock();
             assert!(matches!(

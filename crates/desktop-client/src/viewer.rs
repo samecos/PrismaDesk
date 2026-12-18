@@ -160,6 +160,8 @@ pub struct TrackMetadata {
     pub track_id: u16,
     /// Monotonically increasing local generation for this track id.
     pub generation: u64,
+    /// Whether a configuration event has formally bound this decoder slot and its generation.
+    pub bound: bool,
     /// Most recent frame width in pixels.
     pub width: u32,
     /// Most recent frame height in pixels.
@@ -206,7 +208,7 @@ impl TrackFrameSender {
     }
 
     #[cfg(test)]
-    fn unbounded(tx: std_mpsc::Sender<EncodedChunk>) -> Self {
+    pub(crate) fn unbounded(tx: std_mpsc::Sender<EncodedChunk>) -> Self {
         Self {
             inner: TrackFrameSenderInner::Unbounded(tx),
         }
@@ -263,12 +265,23 @@ struct TrackSink {
     _decoder: Option<Decoder>,
     /// Live metadata recomputed on each routed chunk.
     meta: TrackMetadata,
+    /// Decoder generation awaiting the one-time satellite replay of its preserved pending
+    /// frame; set atomically by the first compatible `allow_track` takeover and consumed by
+    /// the UI under the `tracks` lock.
+    takeover_generation: Option<u64>,
     /// Arrival timestamps within the trailing one-second FPS window.
     recent_arrivals: VecDeque<Instant>,
     /// Independent receive, decode, upload and paint-submit accounting.
     metrics: track_metrics::TrackMetrics,
     /// Last local queue-overflow recovery request, rate-limited independently per track.
     last_queue_recovery: Option<Instant>,
+}
+
+impl TrackSink {
+    /// Returns whether this slot still belongs to `generation`.
+    fn matches_generation(&self, generation: u64) -> bool {
+        self.meta.generation == generation
+    }
 }
 
 /// Concurrent multi-track video sink: automatically spawns and feeds a dedicated `Decoder` +
@@ -283,6 +296,8 @@ pub struct MultiTrackSink {
     removed_tracks: Mutex<BTreeSet<u16>>,
     /// Local generations survive decoder removal so a reused numeric track id is distinguishable.
     generations: Mutex<BTreeMap<u16, u64>>,
+    /// Locally observed `VideoTrackConfigured` ids whose next decoder slot is formally bound.
+    configured_tracks: Mutex<BTreeSet<u16>>,
     /// Factory that creates a per-track consumer, slot, and decoder on first frame.
     spawner: TrackDecoderSpawner,
     /// Session keyframe/RFI recovery callback, attached after the session connects.
@@ -328,6 +343,7 @@ impl MultiTrackSink {
             tracks: Mutex::new(BTreeMap::new()),
             removed_tracks: Mutex::new(BTreeSet::new()),
             generations: Mutex::new(BTreeMap::new()),
+            configured_tracks: Mutex::new(BTreeSet::new()),
             spawner,
             keyframe_cb,
             decode_gate: Mutex::new(DecodeGate::permissive()),
@@ -342,6 +358,7 @@ impl MultiTrackSink {
             tracks: Mutex::new(BTreeMap::new()),
             removed_tracks: Mutex::new(BTreeSet::new()),
             generations: Mutex::new(BTreeMap::new()),
+            configured_tracks: Mutex::new(BTreeSet::new()),
             spawner,
             keyframe_cb: Arc::new(Mutex::new(None)),
             decode_gate: Mutex::new(DecodeGate::permissive()),
@@ -414,9 +431,24 @@ impl MultiTrackSink {
                 return;
             }
             let mut generations = self.generations.lock();
-            let generation = *generations.entry(track_id).or_insert(0);
+            let configured = self.configured_tracks.lock();
+            let is_configured = configured.contains(&track_id);
             let mut guard = self.tracks.lock();
             let sink = guard.entry(track_id).or_insert_with(|| {
+                // Media can arrive before its configuration event for a preconfigured slot.
+                // Reserve a nonzero generation for that prebound slot so the UI never sees
+                // generation 0, and so the first compatible takeover can reuse this decoder
+                // and advance its generation instead of rebuilding it.
+                let entry = generations.entry(track_id).or_insert(0);
+                let generation = if is_configured {
+                    if *entry == 0 {
+                        *entry = 1;
+                    }
+                    *entry
+                } else {
+                    *entry = entry.saturating_add(1).max(1);
+                    *entry
+                };
                 let (tx, slot, decoder) = (self.spawner)(track_id);
                 TrackSink {
                     tx,
@@ -425,6 +457,7 @@ impl MultiTrackSink {
                     meta: TrackMetadata {
                         track_id,
                         generation,
+                        bound: is_configured,
                         width: chunk.width,
                         height: chunk.height,
                         codec: chunk.codec,
@@ -435,6 +468,7 @@ impl MultiTrackSink {
                         frames_routed: 0,
                         aux_chroma_frames: 0,
                     },
+                    takeover_generation: None,
                     recent_arrivals: VecDeque::with_capacity(256),
                     metrics: track_metrics::TrackMetrics::default(),
                     last_queue_recovery: None,
@@ -518,25 +552,48 @@ impl MultiTrackSink {
     }
 
     /// Records the decoder's cumulative publish counter without inferring decode from arrival.
-    pub fn observe_decoded(&self, track_id: u16, total: u64) {
-        if let Some(sink) = self.tracks.lock().get_mut(&track_id) {
-            sink.metrics.observe_decoded(total, Instant::now());
+    ///
+    /// The commit is rejected when the live slot no longer belongs to `expected_generation`,
+    /// verified under the same `tracks` lock that guards the metric write.
+    pub fn observe_decoded(&self, track_id: u16, total: u64, expected_generation: u64) -> bool {
+        let mut tracks = self.tracks.lock();
+        let Some(sink) = tracks.get_mut(&track_id) else {
+            return false;
+        };
+        if !sink.matches_generation(expected_generation) {
+            return false;
         }
+        sink.metrics.observe_decoded(total, Instant::now());
+        true
     }
 
     /// Records a completed texture upload for one track.
-    pub fn note_uploaded(&self, track_id: u16) {
-        if let Some(sink) = self.tracks.lock().get_mut(&track_id) {
-            sink.metrics.note_uploaded(Instant::now());
+    ///
+    /// Returns `false` without committing when the slot generation no longer equals
+    /// `expected_generation`.
+    pub fn note_uploaded(&self, track_id: u16, expected_generation: u64) -> bool {
+        let mut tracks = self.tracks.lock();
+        let Some(sink) = tracks.get_mut(&track_id) else {
+            return false;
+        };
+        if !sink.matches_generation(expected_generation) {
+            return false;
         }
+        sink.metrics.note_uploaded(Instant::now());
+        true
     }
 
-    /// Records a new frame's first paint submission, returning false for an old-texture repaint.
-    pub fn note_submitted(&self, track_id: u16) -> bool {
-        self.tracks
-            .lock()
-            .get_mut(&track_id)
-            .is_some_and(|sink| sink.metrics.note_submitted(Instant::now()))
+    /// Records a new frame's first paint submission, returning false for an old-texture
+    /// repaint or when the slot generation no longer equals `expected_generation`.
+    pub fn note_submitted(&self, track_id: u16, expected_generation: u64) -> bool {
+        let mut tracks = self.tracks.lock();
+        let Some(sink) = tracks.get_mut(&track_id) else {
+            return false;
+        };
+        if !sink.matches_generation(expected_generation) {
+            return false;
+        }
+        sink.metrics.note_submitted(Instant::now())
     }
 
     /// Returns the decoded-frame slot for one active track (used by tests).
@@ -548,14 +605,58 @@ impl MultiTrackSink {
             .map(|s| Arc::clone(&s.slot))
     }
 
-    /// Starts a newly configured generation and invalidates every slot from the previous one.
-    pub fn allow_track(&self, track_id: u16) {
+    /// Starts a newly configured generation for `track_id`.
+    ///
+    /// Only the first compatible takeover of a prebound slot (`reset_decoder == false` on a
+    /// slot that received media before configuration) keeps the decoder, slot and pending
+    /// frame, marks the slot as formally bound, advances its generation and atomically
+    /// registers a one-time takeover replay marker carrying that generation. An incompatible
+    /// `Restarted` configuration (`reset_decoder == true`) or a later configuration for an
+    /// already bound or absent slot discards the decoder, slot and pending frame so the next
+    /// frame builds a decoder under the new bound generation and the session's fresh keyframe
+    /// recovery supplies the first frame.
+    pub fn allow_track(&self, track_id: u16, reset_decoder: bool) {
         let mut removed = self.removed_tracks.lock();
         let mut generations = self.generations.lock();
-        let generation = generations.entry(track_id).or_insert(0);
-        *generation = generation.saturating_add(1);
-        self.tracks.lock().remove(&track_id);
+        let mut configured = self.configured_tracks.lock();
+        let entry = generations.entry(track_id).or_insert(0);
+        *entry = entry.saturating_add(1).max(1);
+        let generation = *entry;
+        configured.insert(track_id);
+        let mut tracks = self.tracks.lock();
+        if !reset_decoder
+            && let Some(sink) = tracks.get_mut(&track_id)
+            && !sink.meta.bound
+        {
+            // First compatible takeover: keep the decoder, slot and pending frame, bind the
+            // generation, and register the takeover replay marker in the same locked section.
+            sink.meta.bound = true;
+            sink.meta.generation = generation;
+            sink.takeover_generation = Some(generation);
+        } else {
+            // Incompatible restart or later configuration: drop the slot, decoder and any
+            // pending frame instead of replaying pre-restart geometry under the new generation.
+            tracks.remove(&track_id);
+        }
         removed.remove(&track_id);
+    }
+
+    /// Consumes the one-time takeover replay marker for `expected_generation`.
+    ///
+    /// Returns `true` only when the live slot still belongs to `expected_generation` and its
+    /// preserved pending frame has not yet been replayed to a satellite window.
+    pub fn take_takeover_replay(&self, track_id: u16, expected_generation: u64) -> bool {
+        let mut tracks = self.tracks.lock();
+        let Some(sink) = tracks.get_mut(&track_id) else {
+            return false;
+        };
+        if !sink.matches_generation(expected_generation)
+            || sink.takeover_generation != Some(expected_generation)
+        {
+            return false;
+        }
+        sink.takeover_generation = None;
+        true
     }
 
     /// Returns the active generation for a track, or `None` after it was removed.
@@ -567,8 +668,9 @@ impl MultiTrackSink {
     pub fn remove_track(&self, track_id: u16) {
         self.removed_tracks.lock().insert(track_id);
         let mut generations = self.generations.lock();
-        let generation = generations.entry(track_id).or_insert(0);
-        *generation = generation.saturating_add(1);
+        let entry = generations.entry(track_id).or_insert(0);
+        *entry = entry.saturating_add(1).max(1);
+        self.configured_tracks.lock().remove(&track_id);
         self.tracks.lock().remove(&track_id);
     }
 
@@ -585,8 +687,8 @@ impl MultiTrackSink {
             let mut removed_tracks = self.removed_tracks.lock();
             removed_tracks.remove(&track_id);
             let mut generations = self.generations.lock();
-            let generation = generations.entry(track_id).or_insert(0);
-            *generation = generation.saturating_add(1);
+            let entry = generations.entry(track_id).or_insert(0);
+            *entry = entry.saturating_add(1).max(1);
             let mut tracks = self.tracks.lock();
             tracks.remove(&track_id)
         };
@@ -1605,8 +1707,11 @@ pub fn build_callbacks(
         })),
         on_ui_event: Some(Arc::new(move |event| {
             match event {
-                UiEvent::VideoTrackConfigured { track_id } => {
-                    track_control.allow_track(track_id);
+                UiEvent::VideoTrackConfigured {
+                    track_id,
+                    reset_decoder,
+                } => {
+                    track_control.allow_track(track_id, reset_decoder);
                 }
                 UiEvent::VideoTrackRemoved { track_id } => {
                     track_control.remove_track(track_id);
@@ -1680,6 +1785,42 @@ fn describe_error(raw: &str) -> String {
         "连接失败：对方拒绝了访问密码，请核对对方设备页显示的访问密码。".to_string()
     } else {
         format!("连接失败：{raw}")
+    }
+}
+
+/// Builds a minimal viewer session around an already-established session for UI tests.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn test_viewer_session(
+    session: Arc<ClientSession>,
+    tracks: Arc<MultiTrackSink>,
+    cursor: Arc<RemoteCursorSlot>,
+    events: Arc<Mutex<Vec<UiEvent>>>,
+    clipboard_inbox: Arc<Mutex<VecDeque<ClipboardPayload>>>,
+    audio_rx: std_mpsc::Receiver<AudioPacket>,
+    audio_packets_received: Arc<AtomicU64>,
+    audio_packets_dropped: Arc<AtomicU64>,
+    audio_last_pts_us: Arc<AtomicU64>,
+    retry_request: ConnectRequest,
+) -> ViewerSession {
+    let now = Instant::now();
+    let mut recovery = connection_recovery::RecoveryState::new(retry_request.route.describe(), now);
+    recovery.authenticating(now);
+    recovery.authenticated(now);
+    ViewerSession {
+        session,
+        tracks,
+        cursor,
+        events,
+        clipboard_inbox,
+        audio_rx: Mutex::new(audio_rx),
+        audio_packets_received,
+        audio_packets_dropped,
+        audio_last_pts_us,
+        recovery,
+        retry_request,
+        display_state: Mutex::new(DisplayStateTracker::default()),
+        display_subscription: Mutex::new(DisplaySubscription::All),
     }
 }
 
@@ -1792,7 +1933,7 @@ mod tests {
             "a late frame must not recreate a removed decoder"
         );
 
-        sink.allow_track(7);
+        sink.allow_track(7, false);
         sink.push_chunk(chunk.clone(), 102);
         assert_eq!(sink.track_ids(), vec![7]);
         let second_generation = sink.track_generation(7).expect("new generation");
@@ -1801,7 +1942,7 @@ mod tests {
         assert!(!Arc::ptr_eq(&first_slot, &second_slot));
 
         // Re-allowing the same numeric id also invalidates its decoder and all prior PTS state.
-        sink.allow_track(7);
+        sink.allow_track(7, false);
         assert_eq!(sink.track_generation(7), None);
         sink.push_chunk(chunk, 103);
         assert!(sink.track_generation(7).unwrap() > second_generation);
@@ -1809,6 +1950,172 @@ mod tests {
             &second_slot,
             &sink.slot_for(7).expect("third decoder slot")
         ));
+    }
+
+    #[test]
+    fn prebound_slot_takeover_keeps_decoder_and_advances_generation_on_first_configure() {
+        let spawns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let spawn_counter = Arc::clone(&spawns);
+        let sink = MultiTrackSink::with_spawner(Arc::new(move |_track_id| {
+            spawn_counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let (tx, _rx) = std_mpsc::channel::<EncodedChunk>();
+            (TrackFrameSender::unbounded(tx), FrameSlot::new(None), None)
+        }));
+        let chunk = |frame_id: u32| EncodedChunk {
+            track_id: 7,
+            frame_id,
+            bitstream: Bytes::from_static(&[0]),
+            aux_chroma_bitstream: None,
+            width: 640,
+            height: 480,
+            is_keyframe: true,
+            is_intra_refresh: false,
+            codec: VideoCodec::Hevc,
+            chroma: ChromaFormat::Yuv420,
+        };
+
+        // Media arrives before its configuration event: the prebound slot gets a nonzero
+        // generation and is marked unbound.
+        sink.push_chunk(chunk(1), 100);
+        let prebound = sink.track_metadata(7).expect("prebound metadata");
+        assert_ne!(
+            prebound.generation, 0,
+            "a prebound slot must never expose generation 0"
+        );
+        assert!(!prebound.bound);
+        assert_eq!(sink.track_generation(7), Some(prebound.generation));
+        let prebound_slot = sink.slot_for(7).expect("prebound slot");
+        assert_eq!(spawns.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // The first configuration event takes over the existing decoder slot in place and
+        // advances its generation instead of rebuilding the decoder.
+        sink.allow_track(7, false);
+        let bound = sink.track_metadata(7).expect("bound metadata");
+        assert!(bound.bound);
+        assert!(bound.generation > prebound.generation);
+        assert_eq!(spawns.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(
+            Arc::ptr_eq(&prebound_slot, &sink.slot_for(7).expect("retained slot")),
+            "first compatible takeover must keep the decoder slot and its pending frame"
+        );
+        assert!(
+            !sink.take_takeover_replay(7, prebound.generation),
+            "takeover replay marker must target the newly bound generation"
+        );
+        assert!(
+            sink.take_takeover_replay(7, bound.generation),
+            "first compatible takeover registers the pending replay at the binding transition"
+        );
+        assert!(
+            !sink.take_takeover_replay(7, bound.generation),
+            "takeover replay marker is consumed exactly once"
+        );
+
+        // A later configuration event for an already bound slot invalidates it so the next
+        // frame rebuilds the decoder and starts a new bound generation.
+        sink.allow_track(7, false);
+        assert_eq!(sink.track_generation(7), None);
+        sink.push_chunk(chunk(2), 200);
+        let rebuilt = sink.track_metadata(7).expect("rebuilt metadata");
+        assert!(rebuilt.bound);
+        assert!(rebuilt.generation > bound.generation);
+        assert_eq!(spawns.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert!(!Arc::ptr_eq(
+            &prebound_slot,
+            &sink.slot_for(7).expect("rebuilt slot")
+        ));
+
+        // Removal drops the bound flag; the next configuration is a fresh bound slot that
+        // rejects frames arriving in between.
+        sink.remove_track(7);
+        assert!(sink.track_metadata(7).is_none());
+        sink.push_chunk(chunk(3), 300);
+        assert!(
+            sink.track_metadata(7).is_none(),
+            "removed track rejects late frames"
+        );
+        sink.allow_track(7, false);
+        sink.push_chunk(chunk(4), 400);
+        let reconfigured = sink.track_metadata(7).expect("reconfigured metadata");
+        assert!(reconfigured.bound);
+        assert!(reconfigured.generation > rebuilt.generation);
+    }
+
+    #[test]
+    fn incompatible_restart_discards_prebound_slot_without_registering_takeover() {
+        let spawns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let spawn_counter = Arc::clone(&spawns);
+        let sink = MultiTrackSink::with_spawner(Arc::new(move |_track_id| {
+            spawn_counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let (tx, _rx) = std_mpsc::channel::<EncodedChunk>();
+            (TrackFrameSender::unbounded(tx), FrameSlot::new(None), None)
+        }));
+        let chunk = |frame_id: u32| EncodedChunk {
+            track_id: 7,
+            frame_id,
+            bitstream: Bytes::from_static(&[0]),
+            aux_chroma_bitstream: None,
+            width: 640,
+            height: 480,
+            is_keyframe: true,
+            is_intra_refresh: false,
+            codec: VideoCodec::Hevc,
+            chroma: ChromaFormat::Yuv420,
+        };
+
+        // Media arrives before configuration, creating the unbound prebound slot.
+        sink.push_chunk(chunk(1), 100);
+        let prebound = sink.track_metadata(7).expect("prebound metadata");
+        assert!(!prebound.bound);
+        let old_slot = sink.slot_for(7).expect("prebound slot");
+        old_slot.publish_color32_with_meta(
+            7,
+            1,
+            500,
+            2,
+            2,
+            vec![egui::Color32::from_rgb(1, 2, 3); 4],
+        );
+        assert_eq!(old_slot.decoded(), 1);
+        assert_eq!(spawns.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // An incompatible Restarted configuration (reset_decoder = true) discards the
+        // pre-bound decoder, its slot and the pending frame instead of keeping them.
+        sink.allow_track(7, true);
+        assert!(sink.track_ids().is_empty());
+        assert_eq!(sink.track_generation(7), None);
+        assert!(sink.slot_for(7).is_none());
+        assert!(
+            !sink.take_takeover_replay(7, prebound.generation),
+            "an incompatible restart must not register a replay marker"
+        );
+        assert_eq!(
+            spawns.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "a restart does not spawn a decoder before the next frame"
+        );
+
+        // The next frame builds a fresh bound decoder under the new configuration; no
+        // takeover marker is armed and no old pending frame survives in the new slot.
+        sink.push_chunk(chunk(2), 900);
+        let restarted = sink.track_metadata(7).expect("restarted metadata");
+        assert!(restarted.bound);
+        assert!(restarted.generation > prebound.generation);
+        assert_eq!(spawns.load(std::sync::atomic::Ordering::SeqCst), 2);
+        let new_slot = sink.slot_for(7).expect("restarted slot");
+        assert!(!Arc::ptr_eq(&old_slot, &new_slot));
+        assert!(
+            !sink.take_takeover_replay(7, restarted.generation),
+            "restarted tracks rely on keyframe recovery, not a preserved-frame replay"
+        );
+        assert!(new_slot.take().is_none());
+        assert_eq!(
+            old_slot
+                .take()
+                .expect("detached prebound frame stays out of the viewer")
+                .capture_pts_us,
+            500
+        );
     }
 
     #[test]
