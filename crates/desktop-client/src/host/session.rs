@@ -625,7 +625,7 @@ struct MediaGateState {
     control_isolated_tracks: Vec<TrackFailure>,
 }
 
-/// Test-only observation of one completed media-loop poll for acceptance measurements.
+/// Test-only observation of one completed media-loop poll for scheduling-load measurements.
 #[cfg(test)]
 #[derive(Debug, Clone, Copy)]
 struct TrackPollObservation {
@@ -655,7 +655,7 @@ struct MediaGate {
     /// Wakes tests waiting for the first failed critical control admission attempt.
     #[cfg(test)]
     critical_admission_failure_notify: tokio::sync::Notify,
-    /// Per-poll observations for acceptance tests; `None` outside tests.
+    /// Per-poll observations for scheduling-load tests; `None` outside tests.
     #[cfg(test)]
     track_probe: Mutex<Option<TrackProbe>>,
 }
@@ -4449,8 +4449,15 @@ fn finish_control_isolation(
 /// [`media_flow::TrackScheduler`] from injected time. A poll past its budget cools for at least
 /// 32 ticks and 500 ms (scaled by its observed duration), resumes behind a forced keyframe and is
 /// reported `Slow`; a slow producer that still yields frames is never quarantined. Isolation
-/// requires consecutive overruns without admitted output or a single call past the hard cap, and
-/// never changes the independent failure-budget accounting.
+/// requires three consecutive overruns classified as `NoOutput` or `Failure`, or a single call
+/// past the hard cap, and never changes the independent failure-budget accounting. Send-queue
+/// backpressure (`QueueRejected`) and a pending replacement Configure (`AdmissionPending`) mean
+/// the encoder produced a valid frame: an overrun still cools the track but resets the no-output
+/// streak and never isolates it. Real asynchronous encoders can return success without a frame
+/// while warming up; warm-up polls within budget reset the streak, but three consecutive
+/// no-output warm-up polls that each exceed the soft budget quarantine the track as `Overruns`.
+/// That is an intentional trade-off to isolate stuck backends, not a guarantee that warm-up can
+/// never be misclassified.
 ///
 /// Each track has an independent failure budget and capture-time / failure-rate report. A failing
 /// track is quarantined without stopping healthy tracks and reported to the control layer and the
@@ -7229,6 +7236,9 @@ mod tests {
         failing_displays: BTreeSet<u32>,
         retry_deferred_displays: BTreeSet<u32>,
         alternate_empty_displays: BTreeSet<u32>,
+        /// Initial capture calls per display that succeed with no frames, modelling an
+        /// asynchronous encoder that has accepted input during warm-up but has no output yet.
+        empty_warmup_polls: BTreeMap<u32, usize>,
         fallback_display: Option<u32>,
         fallback_profile: Option<TrackProfile>,
         fallback_emitted: bool,
@@ -7272,6 +7282,7 @@ mod tests {
                 failing_displays: BTreeSet::new(),
                 retry_deferred_displays: BTreeSet::new(),
                 alternate_empty_displays: BTreeSet::new(),
+                empty_warmup_polls: BTreeMap::new(),
                 fallback_display: None,
                 fallback_profile: None,
                 fallback_emitted: false,
@@ -7459,6 +7470,12 @@ mod tests {
                 ));
             }
             if state.alternate_empty_displays.contains(&display_id) && display_calls % 2 == 0 {
+                return Ok(Vec::new());
+            }
+            if let Some(remaining) = state.empty_warmup_polls.get_mut(&display_id)
+                && *remaining > 0
+            {
+                *remaining -= 1;
                 return Ok(Vec::new());
             }
             if state.terminal_displays.contains(&display_id) {
@@ -8381,6 +8398,182 @@ mod tests {
         assert!(queued.quarantined_now.is_none());
     }
 
+    /// Production media-loop coverage for real asynchronous encoder warm-up: FFmpeg and Media
+    /// Foundation can return success with no frame while they warm up. Display 0 (track 1)
+    /// returns four quick empty polls inside the latency budget; display 1 (track 2) returns
+    /// three empty polls that each block 30 ms, above the two-track soft budget (4 ms wait +
+    /// 16 ms encode margin) and below the 250 ms hard cap. The test records the actual policy:
+    /// within-budget warm-up stays Healthy and resumes Output, over-budget warm-up cools after
+    /// the first two overruns and is quarantined as Overruns on the third, after which recovery
+    /// output cannot resume the removed track.
+    #[tokio::test]
+    async fn s04_async_encoder_warmup_empty_polls_are_healthy_within_budget_and_quarantine_on_third_overrun()
+     {
+        let state = Arc::new(Mutex::new({
+            let mut state =
+                FakeMediaBackendState::new(e10_profile(VideoCodec::H264, ChromaFormat::Yuv420));
+            state.keyframe_period = 1_000;
+            state.empty_warmup_polls.insert(0, 4);
+            state.empty_warmup_polls.insert(1, 3);
+            state.capture_delay.insert(1, Duration::from_millis(30));
+            state
+        }));
+        let mut media = FakeMediaLoop::start(Arc::clone(&state)).await;
+        media.configure_track(1, 0).await;
+        media.configure_track(2, 1).await;
+        media.set_streaming_at_fps(vec![(1, 0), (2, 1)], 144);
+
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let mut display0_output = false;
+        loop {
+            let observations = media.track_probe.lock().clone();
+            let display1_polls = observations
+                .iter()
+                .filter(|observation| observation.track_id == 2)
+                .count();
+            let display1_quarantined = observations.iter().any(|observation| {
+                observation.track_id == 2
+                    && observation.quarantined_now
+                        == Some(media_flow::TrackQuarantineReason::Overruns)
+            });
+            if observations.iter().any(|observation| {
+                observation.track_id == 1
+                    && observation.result == media_flow::CaptureResult::Output
+            }) {
+                display0_output = true;
+            }
+            if display0_output && display1_quarantined && display1_polls >= 3 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "warm-up scenario did not complete: {observations:?}"
+            );
+            // Drain admitted batches so the healthy display's post-warm-up frames stay real
+            // Output admissions instead of queue backpressure.
+            match tokio::time::timeout(Duration::from_millis(5), media.shard_rx.recv()).await {
+                Ok(Some(_batch)) => {}
+                Ok(None) => panic!("video queue closed unexpectedly"),
+                Err(_) => {}
+            }
+        }
+        media.shutdown();
+        let observations = media.track_probe.lock().clone();
+        let display0: Vec<_> = observations
+            .iter()
+            .filter(|observation| observation.track_id == 1)
+            .collect();
+        let display1: Vec<_> = observations
+            .iter()
+            .filter(|observation| observation.track_id == 2)
+            .collect();
+
+        // Within-budget warm-up: empty polls are idle polls, never overruns or isolation.
+        assert!(display0.len() > 4, "display 0 must keep polling: {display0:?}");
+        let warmup0 = &display0[..4];
+        assert!(
+            warmup0
+                .iter()
+                .all(|observation| observation.result == media_flow::CaptureResult::NoOutput),
+            "first four display-0 polls must be successful empty warm-up polls: {warmup0:?}"
+        );
+        assert!(
+            warmup0.iter().all(|observation| {
+                observation.health.overruns == 0
+                    && observation.health.consecutive_no_output_overruns == 0
+                    && observation.health.state == TrackHealthState::Healthy
+                    && !observation.health.quarantined
+                    && observation.quarantined_now.is_none()
+            }),
+            "within-budget warm-up must stay Healthy: {warmup0:?}"
+        );
+        assert!(
+            display0.iter().any(|observation| {
+                observation.result == media_flow::CaptureResult::Output
+                    && observation.health.attempts >= 1
+            }),
+            "display 0 must resume Output after warm-up: {display0:?}"
+        );
+        assert!(
+            display0.iter().all(|observation| {
+                !observation.health.quarantined && observation.quarantined_now.is_none()
+            }),
+            "within-budget warm-up must never isolate display 0: {display0:?}"
+        );
+
+        // Over-budget warm-up: two slow empty polls cool, the third quarantines as Overruns.
+        assert_eq!(
+            display1.len(),
+            3,
+            "the quarantined display must not be polled again: {display1:?}"
+        );
+        for (index, observation) in display1.iter().enumerate() {
+            assert_eq!(
+                observation.result,
+                media_flow::CaptureResult::NoOutput,
+                "warm-up poll {} must classify as NoOutput: {observation:?}",
+                index + 1
+            );
+            assert_eq!(observation.health.attempts, 0);
+            assert_eq!(observation.health.failures, 0);
+            assert_eq!(
+                observation.health.consecutive_no_output_overruns,
+                index as u32 + 1
+            );
+            assert_eq!(observation.health.overruns, index as u64 + 1);
+            if index < 2 {
+                assert_eq!(observation.health.state, TrackHealthState::Slow);
+                assert!(!observation.health.quarantined);
+                assert_eq!(observation.quarantined_now, None);
+            } else {
+                assert_eq!(observation.health.state, TrackHealthState::Quarantined);
+                assert!(observation.health.quarantined);
+                assert_eq!(
+                    observation.health.quarantine_reason,
+                    Some(media_flow::TrackQuarantineReason::Overruns)
+                );
+                assert_eq!(
+                    observation.quarantined_now,
+                    Some(media_flow::TrackQuarantineReason::Overruns)
+                );
+            }
+        }
+
+        let snapshot = state.lock();
+        assert_eq!(
+            snapshot
+                .capture_calls
+                .iter()
+                .filter(|display| **display == 1)
+                .count(),
+            3,
+            "recovery output must not resume a quarantined track"
+        );
+        assert!(
+            snapshot.close_calls.contains(&1),
+            "quarantine must close the backend encoder: {:?}",
+            snapshot.close_calls
+        );
+        drop(snapshot);
+        let control: Vec<ControlMessage> =
+            std::iter::from_fn(|| media.ctl_rx.try_recv().ok()).collect();
+        assert!(
+            control.iter().any(|message| matches!(
+                message,
+                ControlMessage::RemoveVideoTrack { track_id } if *track_id == 2
+            )),
+            "quarantined display 1 must be announced for removal: {control:?}"
+        );
+        assert!(
+            control.iter().all(|message| !matches!(
+                message,
+                ControlMessage::RemoveVideoTrack { track_id } if *track_id == 1
+            )),
+            "healthy display 0 must not be removed: {control:?}"
+        );
+        assert!(!media.media.has_all_tracks_failed());
+    }
+
     #[tokio::test]
     async fn media_loop_samples_cursor_once_per_tick_across_multiple_tracks() {
         let (started_tx, started_rx) = std_mpsc::channel();
@@ -8937,7 +9130,8 @@ mod tests {
         let state = Arc::new(Mutex::new({
             let mut state =
                 FakeMediaBackendState::new(e10_profile(VideoCodec::H264, ChromaFormat::Yuv420));
-            // Exercise non-keyframe sequences with a fixed keyframe period in acceptance runs.
+            // Exercise non-keyframe sequences with a fixed keyframe period in scheduling-load
+            // runs.
             state.keyframe_period = 24;
             match mode {
                 RealtimeMode::Baseline => {}
@@ -9121,6 +9315,12 @@ mod tests {
         }
     }
 
+    /// Realtime scheduling-load test: drives the production media loop, `TrackScheduler` and
+    /// bounded shared queue against a fake backend on wall-clock time. It measures scheduler
+    /// throttling and frame-batch delivery from the send queue under this synthetic load. It is
+    /// not an end-to-end acceptance test: it does not measure client decode/render presentation
+    /// latency (so it supports no p95 degradation percentage) and it does not exercise production
+    /// input delivery or loss.
     #[tokio::test]
     async fn s04_realtime_load_cools_slow_producers_and_isolates_timeout_while_healthy_track_streams()
      {
@@ -9201,14 +9401,17 @@ mod tests {
             slow_producer.healthy_polls * 100 >= baseline.healthy_polls * 85,
             "healthy track must keep being polled: {slow_producer:?} vs {baseline:?}"
         );
+        // Batch counts measure frames delivered from the production send queue to this test's
+        // consumer under the fake-backend scheduling load; they are not decoded/rendered client
+        // presentation and do not establish an end-to-end p95 degradation bound.
         assert!(
             slow_producer.healthy_batches * 100 >= baseline.healthy_batches * 80,
-            "healthy track must keep emitting frames: {slow_producer:?} vs {baseline:?}"
+            "healthy track must keep emitting admitted batches: {slow_producer:?} vs {baseline:?}"
         );
         assert!(slow_producer.healthy_batches >= min_ticks);
         assert!(
             slow_producer.healthy_last_batch_ms + 300 >= duration_ms,
-            "healthy track must still present near the end of the run: {slow_producer:?}"
+            "healthy track must still deliver batches near the end of the run: {slow_producer:?}"
         );
         assert!(
             slow_producer.healthy_start_delay_p99_us <= 90_000,
@@ -9278,7 +9481,7 @@ mod tests {
         assert!(slow_failure.healthy_batches >= min_ticks);
         assert!(
             slow_failure.healthy_last_batch_ms + 300 >= duration_ms,
-            "healthy track must still present near the end of the run: {slow_failure:?}"
+            "healthy track must still deliver batches near the end of the run: {slow_failure:?}"
         );
         assert!(slow_failure.healthy_start_delay_p99_us <= 90_000);
         assert!(slow_failure.healthy_start_delay_max_us <= 150_000);

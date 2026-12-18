@@ -23,7 +23,7 @@ pub struct QueueLimits {
 /// Production host video queue limits: 4 logical frames, 64 MiB payload and 100 ms max age.
 ///
 /// Mirrored by `host::session::HOST_VIDEO_QUEUE_LIMITS` and reused by the ten-minute
-/// acceptance simulation so load tests exercise the real queue bounds.
+/// simulated scheduling load test so load tests exercise the real queue bounds.
 pub const HOST_VIDEO_QUEUE_LIMITS: QueueLimits = QueueLimits {
     max_frames: 4,
     max_bytes: 64 * 1024 * 1024,
@@ -645,6 +645,14 @@ pub const SLOW_TRACK_COOLDOWN_MIN: Duration = Duration::from_millis(500);
 /// 1/17 (~6%) of the shared media thread: `cooldown >= 16 * elapsed`.
 pub const SLOW_TRACK_COOLDOWN_DURATION_FACTOR: u32 = 16;
 /// Consecutive overrun polls without admitted output before a track is quarantined.
+///
+/// This is a deliberate trade-off, not a guarantee that encoder warm-up can never be
+/// misclassified. Real asynchronous encoders (FFmpeg and Media Foundation) can return success
+/// with no frame while they warm up. Warm-up polls within the latency budget are idle polls that
+/// reset the streak, but three consecutive no-output polls that each exceed the soft budget
+/// (even when every one stays below the hard cap) quarantine the track as `Overruns`. Output
+/// returning after one or two overruns clears the streak; once the third overrun quarantines the
+/// track, later output cannot lift it and the media loop removes it until a fresh Configure.
 pub const SLOW_TRACK_MAX_CONSECUTIVE_NO_OUTPUT_OVERRUNS: u32 = 3;
 /// A single poll longer than `max(4 ticks, 250 ms)` is past the hard cap. The first
 /// hard-cap overrun of a track episode (its first poll after configuration or streaming start,
@@ -880,6 +888,10 @@ impl TrackScheduler {
                         }
                         CaptureResult::NoOutput | CaptureResult::Failure => {
                             // Overruns without output form the only slow-track isolation streak.
+                            // This includes async encoder warm-up polls that return success with
+                            // no frame: three consecutive over-budget warm-up polls quarantine
+                            // by design (see SLOW_TRACK_MAX_CONSECUTIVE_NO_OUTPUT_OVERRUNS),
+                            // while a within-budget poll resets the streak.
                             schedule.consecutive_no_output_overruns =
                                 schedule.consecutive_no_output_overruns.saturating_add(1);
                             if schedule.consecutive_no_output_overruns
@@ -2535,6 +2547,7 @@ mod tests {
         faulty_max_capture_ms: u128,
         faulty_capture_polls: u64,
         faulty_resume_keyframes: u64,
+        faulty_resume_keyframe_frames: u64,
         faulty_output_frames: u64,
         faulty_forgotten: bool,
         inputs: Vec<u32>,
@@ -2647,6 +2660,10 @@ mod tests {
         // sleeps. The tick mirrors the media loop: it waits for the planned tick and starts
         // immediately after an overrun; the gap between the planned and actual start of the
         // healthy track's poll is the scheduling delay measured below.
+        // A resume poll applies its `resume_keyframe` flag to the simulated frame, matching the
+        // media loop calling `force_keyframe` before the resume capture. This test proves only
+        // scheduler/queue behaviour under injected load, not end-to-end client presentation or
+        // production input delivery.
         let period = Duration::from_micros(1_000_000 / 144);
         let period_us = period.as_micros() as u64;
         let queue_limits = HOST_VIDEO_QUEUE_LIMITS;
@@ -2671,6 +2688,7 @@ mod tests {
         let mut healthy_delayed_outputs = 0u64;
         let mut faulty_capture_polls = 0u64;
         let mut faulty_resume_keyframes = 0u64;
+        let mut faulty_resume_keyframe_frames = 0u64;
         let mut faulty_output_frames = 0u64;
         let mut faulty_quarantine = None;
         while sim.now_us < SIM_END_US {
@@ -2690,7 +2708,9 @@ mod tests {
                 next_input_second += 1;
             }
             // Reliable control is always drained before any video burst; no video drop policy is
-            // applied to key presses, key releases or their ordering.
+            // applied to key presses, key releases or their ordering. These markers are injected
+            // and drained inside this local simulation loop only; they verify local drain order,
+            // not end-to-end input delivery or loss on a real transport.
             while let Some(input) = reliable_inputs.pop_front() {
                 delivered_inputs.push(input);
             }
@@ -2698,7 +2718,8 @@ mod tests {
             for plan in plans {
                 let track_id = plan.track_id;
                 let poll_started_us = sim.now_us;
-                if plan.resume_keyframe && track_id == 144 {
+                let forced_keyframe = plan.resume_keyframe;
+                if forced_keyframe && track_id == 144 {
                     faulty_resume_keyframes += 1;
                 }
                 let elapsed_us: u64;
@@ -2725,7 +2746,7 @@ mod tests {
                         healthy_skipped_slots += u64::from(due_slots.saturating_sub(1));
                         let seq = healthy_seq;
                         healthy_seq += 1;
-                        emitted = Some((seq, seq % 120 == 0));
+                        emitted = Some((seq, forced_keyframe || seq % 120 == 0));
                         result = CaptureResult::Output;
                         healthy_output_frames += 1;
                     } else {
@@ -2742,7 +2763,7 @@ mod tests {
                                 }
                                 let seq = faulty_seq;
                                 faulty_seq += 1;
-                                emitted = Some((seq, seq % 120 == 0));
+                                emitted = Some((seq, forced_keyframe || seq % 120 == 0));
                                 result = CaptureResult::Output;
                             } else {
                                 emitted = None;
@@ -2758,7 +2779,7 @@ mod tests {
                             result = CaptureResult::Output;
                             let seq = faulty_seq;
                             faulty_seq += 1;
-                            emitted = Some((seq, seq % 120 == 0));
+                            emitted = Some((seq, forced_keyframe || seq % 120 == 0));
                             faulty_capture_polls += 1;
                             faulty_output_frames += 1;
                         }
@@ -2772,6 +2793,13 @@ mod tests {
                     }
                 }
                 sim.run_consumers_until(sim.now_us + elapsed_us);
+                if let Some((_, is_keyframe)) = emitted
+                    && track_id == 144
+                    && forced_keyframe
+                    && is_keyframe
+                {
+                    faulty_resume_keyframe_frames += 1;
+                }
                 if let Some((seq, is_keyframe)) = emitted {
                     let admitted = sim.queue.push(
                         track_id,
@@ -2889,6 +2917,7 @@ mod tests {
             faulty_max_capture_ms: faulty.max_capture.as_millis(),
             faulty_capture_polls,
             faulty_resume_keyframes,
+            faulty_resume_keyframe_frames,
             faulty_output_frames,
             faulty_forgotten,
             inputs: delivered_inputs,
@@ -2897,6 +2926,13 @@ mod tests {
         }
     }
 
+    /// Deterministic 600-second injected-time scheduling load test for `TrackScheduler` and
+    /// the bounded shared queue with production queue limits. It proves queue bounds,
+    /// slow-track cooldowns and no-output isolation for this synthetic topology only. It is not
+    /// an end-to-end acceptance test: the printed `present_*` values are intervals between
+    /// simulated 30 Hz queue-consumer pops and the `inputs` are locally injected ordering
+    /// markers, so this test supports no claim about real client presentation p95 or lossless
+    /// production input delivery.
     #[test]
     fn s04_simulated_ten_minutes_bounds_queues_cools_slow_producers_and_isolates_timeout() {
         let production_limits = QueueLimits {
@@ -2916,6 +2952,8 @@ mod tests {
             assert!(report.high_water_frames <= 4);
             assert!(report.high_water_bytes <= 64 * 1024 * 1024);
             assert_eq!(report.inputs.len(), 1200);
+            // Locally injected control markers drained by the simulation loop: this only checks
+            // local ordering, not production input delivery or loss on a real transport.
             assert!(
                 report
                     .inputs
@@ -2927,10 +2965,12 @@ mod tests {
             assert_eq!(report.healthy_failures, 0);
             assert_eq!(report.healthy_overruns, 0);
             assert_eq!(report.healthy_max_capture_ms, 2);
+            // Simulated consumer metrics: a dequeue from the shared queue, not rendered client
+            // presentation.
             assert!(report.healthy_presented > 0);
             assert!(
                 report.healthy_last_present_us >= 597_000_000,
-                "healthy track must keep presenting through the ten-minute run: {report:?}"
+                "healthy track must keep reaching the simulated queue consumer through the ten-minute run: {report:?}"
             );
             assert_eq!(
                 report.healthy_polls,
@@ -2958,11 +2998,13 @@ mod tests {
             assert!(report.healthy_output_frames >= 33_000, "{report:?}");
             assert!(report.healthy_admitted_frames <= report.healthy_output_frames);
             assert!(report.healthy_admitted_frames > 0);
-            // Presentation intervals under this load are dominated by the keyframe cadence:
-            // once the shared queue latches on keyframes, the healthy track presents only
-            // keyframes, so present_interval_p95_us and present_non_keyframe_p95_us are not
-            // independent evidence. They stay printed as secondary metrics; the scheduling
-            // delay and poll interval assertions above are authoritative.
+            // The simulated 30 Hz consumer delivery intervals printed below are secondary
+            // diagnostics, not end-to-end presentation latency. Under this load they are
+            // dominated by the keyframe cadence: once the shared queue latches on keyframes,
+            // the healthy track delivers only keyframes, so present_interval_p95_us and
+            // present_non_keyframe_p95_us are not independent evidence of presentation
+            // quality. They are printed only; only the scheduling delay and poll interval
+            // bounds above are asserted for scheduler isolation.
         }
         assert_eq!(baseline.schedule_delay_over_threshold, 0);
         assert_eq!(baseline.poll_interval_over_threshold, 0);
@@ -2971,6 +3013,7 @@ mod tests {
         assert_eq!(baseline.faulty_failures, 0);
         assert_eq!(baseline.faulty_overruns, 0);
         assert_eq!(baseline.faulty_quarantine_reason, None);
+        assert_eq!(baseline.faulty_resume_keyframe_frames, 0);
         assert!(!baseline.faulty_forgotten);
         assert!(baseline.faulty_presented > 0);
         assert!(baseline.healthy_output_frames >= 35_500);
@@ -2995,6 +3038,10 @@ mod tests {
         assert_eq!(slow.faulty_output_frames, slow.faulty_capture_polls);
         assert_eq!(slow.faulty_max_capture_ms, 30);
         assert!(slow.faulty_resume_keyframes >= slow.faulty_capture_polls - 1);
+        assert_eq!(
+            slow.faulty_resume_keyframe_frames, slow.faulty_resume_keyframes,
+            "every simulated resume poll must emit a keyframe when resume_keyframe is set"
+        );
         assert!(!slow.faulty_forgotten);
         assert!(slow.faulty_presented > 0);
         assert!(slow.schedule_delay_over_threshold > 0);
@@ -3032,6 +3079,7 @@ mod tests {
         assert_eq!(timeout.faulty_overruns, 3);
         assert_eq!(timeout.faulty_failures, 3);
         assert_eq!(timeout.faulty_max_capture_ms, 30);
+        assert_eq!(timeout.faulty_resume_keyframe_frames, 0);
         assert!(timeout.faulty_forgotten);
         assert_eq!(timeout.schedule_delay_over_threshold, 3);
         assert_eq!(timeout.poll_interval_over_threshold, 3);
@@ -3059,7 +3107,7 @@ mod tests {
             baseline.inputs.len(),
         );
         println!(
-            "S04 simulated slow_producer: delay_p95_us={} delay_p99_us={} delay_max_us={} delay_over_threshold={} interval_p95_us={} interval_p99_us={} interval_max_us={} interval_over_threshold={} healthy_polls={} healthy_output_frames={} healthy_presented={} affected_permille={} slow_polls={} slow_resume_keyframes={} slow_state={:?} slow_reason={:?} slow_quarantined={} present_p95_us={} present_max_us={} present_over_100ms={} present_non_keyframe_p95_us={} high_water={}f/{}B inputs={}",
+            "S04 simulated slow_producer: delay_p95_us={} delay_p99_us={} delay_max_us={} delay_over_threshold={} interval_p95_us={} interval_p99_us={} interval_max_us={} interval_over_threshold={} healthy_polls={} healthy_output_frames={} healthy_presented={} affected_permille={} slow_polls={} slow_resume_keyframes={} slow_resume_keyframe_frames={} slow_state={:?} slow_reason={:?} slow_quarantined={} present_p95_us={} present_max_us={} present_over_100ms={} present_non_keyframe_p95_us={} high_water={}f/{}B inputs={}",
             slow.schedule_delay_p95_us,
             slow.schedule_delay_p99_us,
             slow.schedule_delay_max_us,
@@ -3074,6 +3122,7 @@ mod tests {
             slow.affected_permille,
             slow.faulty_capture_polls,
             slow.faulty_resume_keyframes,
+            slow.faulty_resume_keyframe_frames,
             slow.faulty_state,
             slow.faulty_quarantine_reason,
             slow.faulty_quarantined,
@@ -3204,5 +3253,565 @@ mod tests {
             assert_eq!(report.quarantined_now, None);
             assert!(!scheduler.is_quarantined(9));
         }
+    }
+
+    /// Real asynchronous encoders (FFmpeg and Media Foundation) may submit work successfully and
+    /// return no frame while they warm up. A warm-up poll within the latency budget is an idle
+    /// poll: it resets the no-output streak and cooldown, so any number of within-budget empty
+    /// polls stays Healthy and the first frame admitted by the shared queue resumes normal output.
+    #[test]
+    fn s04_async_warmup_within_budget_never_isolates_and_admitted_output_resumes() {
+        let period = Duration::from_micros(1_000_000 / 144);
+        let t0 = Instant::now();
+        let mut scheduler = TrackScheduler::new(60);
+        let (queue_tx, _queue_rx) = async_video_queue::<u32>(HOST_VIDEO_QUEUE_LIMITS);
+        let mut now = t0;
+        for poll in 1..=5u32 {
+            let plan = scheduler.poll_plan(&[9], now, period)[0];
+            assert!(!plan.resume_keyframe, "within-budget idle polls never cool");
+            assert!(
+                Duration::from_millis(2) <= plan.budget,
+                "the synthetic warm-up poll must stay inside the budget"
+            );
+            now += Duration::from_millis(2);
+            let report = scheduler.record_result(
+                9,
+                now,
+                period,
+                &plan,
+                CaptureResult::NoOutput,
+                Duration::from_millis(2),
+            );
+            assert!(!report.overrun, "poll {poll} stayed within the budget");
+            assert!(!report.cooling, "poll {poll} must not cool");
+            assert_eq!(report.health.consecutive_no_output_overruns, 0);
+            assert_eq!(report.health.overruns, 0);
+            assert_eq!(report.health.attempts, 0);
+            assert_eq!(report.health.failures, 0);
+            assert_eq!(report.health.state, TrackHealthState::Healthy);
+            assert!(!report.health.quarantined);
+            assert_eq!(report.quarantined_now, None);
+            assert!(!scheduler.is_quarantined(9));
+        }
+        // Warm-up finishes: the encoder emits a complete frame and the production shared queue
+        // admits it, so accounting moves from empty polls to a real send success.
+        let plan = scheduler.poll_plan(&[9], now, period)[0];
+        now += Duration::from_millis(2);
+        assert!(queue_tx.push(9, 0, 4096, true, now));
+        let report = scheduler.record_result(
+            9,
+            now,
+            period,
+            &plan,
+            CaptureResult::Output,
+            Duration::from_millis(2),
+        );
+        assert_eq!(report.health.attempts, 1);
+        assert_eq!(report.health.consecutive_no_output_overruns, 0);
+        assert_eq!(report.health.state, TrackHealthState::Healthy);
+        assert!(!scheduler.is_quarantined(9));
+        assert_eq!(queue_tx.stats().high_water_frames, 1);
+    }
+
+    /// Over-budget asynchronous warm-up (successful call with no frame, elapsed above the soft
+    /// budget but below the hard cap): two consecutive no-output overruns cool the track, and a
+    /// resume poll that delivers an admitted frame clears both the cooldown and the streak.
+    #[test]
+    fn s04_async_warmup_over_budget_recovers_when_output_returns_before_third_overrun() {
+        let period = Duration::from_micros(1_000_000 / 144);
+        let t0 = Instant::now();
+        let mut scheduler = TrackScheduler::new(60);
+        let (queue_tx, _queue_rx) = async_video_queue::<u32>(HOST_VIDEO_QUEUE_LIMITS);
+        let elapsed = Duration::from_millis(30);
+        let mut now = t0;
+        for streak in 1..=2u32 {
+            let plan = scheduler.poll_plan(&[9], now, period)[0];
+            assert!(
+                elapsed > plan.budget && elapsed <= plan.hard_cap,
+                "warm-up poll must exceed the soft budget without crossing the hard cap"
+            );
+            let finished = now + elapsed;
+            let report = scheduler.record_result(
+                9,
+                finished,
+                period,
+                &plan,
+                CaptureResult::NoOutput,
+                elapsed,
+            );
+            assert!(report.overrun);
+            assert!(report.cooling);
+            assert_eq!(report.health.state, TrackHealthState::Slow);
+            assert_eq!(report.health.consecutive_no_output_overruns, streak);
+            assert_eq!(report.health.overruns, u64::from(streak));
+            assert_eq!(report.health.attempts, 0);
+            assert_eq!(report.health.failures, 0);
+            assert_eq!(report.health.cooldown_remaining, Duration::from_millis(500));
+            assert!(!report.health.quarantined);
+            assert_eq!(report.quarantined_now, None);
+            now = finished + Duration::from_millis(500);
+            let resume = scheduler.poll_plan(&[9], now, period);
+            assert_eq!(resume.len(), 1);
+            assert!(resume[0].resume_keyframe);
+        }
+        // Third poll completes warm-up: the resume poll produces a frame admitted by the shared
+        // queue within budget and clears cooldown and the no-output streak.
+        let plan = scheduler.poll_plan(&[9], now, period)[0];
+        assert!(plan.resume_keyframe);
+        let finished = now + Duration::from_millis(2);
+        assert!(queue_tx.push(9, 0, 4096, true, finished));
+        let report = scheduler.record_result(
+            9,
+            finished,
+            period,
+            &plan,
+            CaptureResult::Output,
+            Duration::from_millis(2),
+        );
+        assert!(!report.overrun);
+        assert!(!report.cooling);
+        assert_eq!(report.health.state, TrackHealthState::Healthy);
+        assert_eq!(report.health.consecutive_no_output_overruns, 0);
+        assert_eq!(report.health.overruns, 2);
+        assert_eq!(report.health.attempts, 1);
+        assert_eq!(report.health.failures, 0);
+        assert!(!report.health.quarantined);
+        assert_eq!(report.quarantined_now, None);
+        assert!(!scheduler.is_quarantined(9));
+    }
+
+    /// Over-budget asynchronous warm-up that keeps returning success with no frame is
+    /// quarantined on the third consecutive no-output overrun (established policy, an explicit
+    /// trade-off documented on SLOW_TRACK_MAX_CONSECUTIVE_NO_OUTPUT_OVERRUNS). Output arriving
+    /// afterwards does not lift the isolation: the scheduler stops planning the track and the
+    /// media loop removes it until a fresh Configure.
+    #[test]
+    fn s04_async_warmup_over_budget_isolates_on_third_overrun_and_output_cannot_lift_it() {
+        let period = Duration::from_micros(1_000_000 / 144);
+        let t0 = Instant::now();
+        let mut scheduler = TrackScheduler::new(60);
+        let elapsed = Duration::from_millis(30);
+        let mut now = t0;
+        let mut third_plan = None;
+        for streak in 1..=3u32 {
+            let plan = scheduler.poll_plan(&[9], now, period)[0];
+            assert!(elapsed > plan.budget && elapsed <= plan.hard_cap);
+            let finished = now + elapsed;
+            let report = scheduler.record_result(
+                9,
+                finished,
+                period,
+                &plan,
+                CaptureResult::NoOutput,
+                elapsed,
+            );
+            assert!(report.overrun);
+            assert_eq!(report.health.consecutive_no_output_overruns, streak);
+            assert_eq!(report.health.overruns, u64::from(streak));
+            assert_eq!(report.health.attempts, 0);
+            assert_eq!(report.health.failures, 0);
+            if streak < 3 {
+                assert!(report.cooling);
+                assert_eq!(report.health.state, TrackHealthState::Slow);
+                assert_eq!(report.quarantined_now, None);
+                assert!(!report.health.quarantined);
+                assert_eq!(report.health.cooldown_remaining, Duration::from_millis(500));
+                now = finished + Duration::from_millis(500);
+                let resume = scheduler.poll_plan(&[9], now, period);
+                assert_eq!(resume.len(), 1);
+                assert!(resume[0].resume_keyframe);
+            } else {
+                assert!(!report.cooling);
+                assert_eq!(report.health.state, TrackHealthState::Quarantined);
+                assert_eq!(
+                    report.health.quarantine_reason,
+                    Some(TrackQuarantineReason::Overruns)
+                );
+                assert_eq!(
+                    report.quarantined_now,
+                    Some(TrackQuarantineReason::Overruns)
+                );
+                assert_eq!(report.health.cooldown_remaining, Duration::ZERO);
+                assert!(report.health.quarantined);
+                assert!(scheduler.is_quarantined(9));
+                third_plan = Some(plan);
+            }
+        }
+        let later = now + Duration::from_secs(1);
+        assert!(scheduler.poll_plan(&[9], later, period).is_empty());
+        let plan = third_plan.expect("third warm-up poll plan");
+        let report = scheduler.record_result(
+            9,
+            later,
+            period,
+            &plan,
+            CaptureResult::Output,
+            Duration::from_millis(2),
+        );
+        assert!(
+            scheduler.is_quarantined(9),
+            "output arriving after the third overrun must not lift isolation"
+        );
+        let snapshot = scheduler.snapshot(9, later).expect("quarantined snapshot");
+        assert_eq!(snapshot.state, TrackHealthState::Quarantined);
+        assert_eq!(
+            snapshot.quarantine_reason,
+            Some(TrackQuarantineReason::Overruns)
+        );
+        assert_eq!(report.health.state, TrackHealthState::Quarantined);
+        assert_eq!(report.quarantined_now, None);
+    }
+
+    /// Mirrors the production media-loop send accounting: an encoded logical frame is offered to
+    /// the production shared queue with `HOST_VIDEO_QUEUE_LIMITS`; admission is `Output`,
+    /// rejection by send-queue backpressure is `QueueRejected` (never `NoOutput`). Four
+    /// consecutive over-budget rejections in a two-track session cool the backpressured track but
+    /// keep the no-output streak at zero and never isolate it; a healthy track polled in the same
+    /// ticks also reports `QueueRejected` without cooling or losing health. Once queue entries
+    /// expire, the next resumed keyframe is admitted and counts as a real send success.
+    #[test]
+    fn s04_queue_backpressure_overruns_cool_but_never_count_as_no_output_or_isolate() {
+        let period = Duration::from_micros(1_000_000 / 144);
+        let t0 = Instant::now();
+        let mut scheduler = TrackScheduler::new(60);
+        let (queue_tx, _queue_rx) = async_video_queue::<u32>(HOST_VIDEO_QUEUE_LIMITS);
+        let elapsed = Duration::from_millis(30);
+        let mut now = t0;
+        let mut slow_seq = 0u32;
+        let mut healthy_seq = 0u32;
+        for cycle in 0..4u64 {
+            let plan = scheduler
+                .poll_plan(&[60, 9], now, period)
+                .into_iter()
+                .find(|plan| plan.track_id == 9)
+                .expect("backpressured track is pollable");
+            assert!(elapsed > plan.budget && elapsed <= plan.hard_cap);
+            let finished = now + elapsed;
+            // Fill the production shared queue through the same AsyncVideoSender the media loop
+            // uses; four fresh frames model a consumer that is momentarily behind.
+            assert!(queue_tx.push(60, healthy_seq, 4096, true, finished));
+            healthy_seq += 1;
+            for _ in 0..3 {
+                assert!(queue_tx.push(60, healthy_seq, 4096, false, finished));
+                healthy_seq += 1;
+            }
+            assert_eq!(queue_tx.stats().high_water_frames, 4);
+            let admitted = queue_tx.push(9, slow_seq, 4096, plan.resume_keyframe, finished);
+            slow_seq += 1;
+            assert!(
+                !admitted,
+                "cycle {cycle}: a full shared queue must reject the produced frame"
+            );
+            let outcome = if admitted {
+                CaptureResult::Output
+            } else {
+                CaptureResult::QueueRejected
+            };
+            let report = scheduler.record_result(9, finished, period, &plan, outcome, elapsed);
+            assert!(report.overrun);
+            assert_eq!(
+                report.health.consecutive_no_output_overruns, 0,
+                "backpressure produced a frame and is not a backend no-output timeout"
+            );
+            assert_eq!(report.health.failures, 0);
+            assert_eq!(report.health.consecutive_failures, 0);
+            assert_eq!(
+                report.health.attempts, 0,
+                "rejected frames are not send successes"
+            );
+            assert_eq!(report.health.overruns, cycle + 1);
+            assert!(report.cooling);
+            assert_eq!(report.health.state, TrackHealthState::Slow);
+            assert_eq!(report.health.cooldown_remaining, Duration::from_millis(500));
+            assert!(!report.health.quarantined);
+            assert_eq!(report.quarantined_now, None);
+            assert!(!scheduler.is_quarantined(9));
+            // Interleave the healthy track in the same tick: it stays within budget but its
+            // produced frame is rejected by the same full shared queue.
+            let healthy_plan = scheduler
+                .poll_plan(&[60, 9], finished, period)
+                .into_iter()
+                .find(|plan| plan.track_id == 60)
+                .expect("healthy track stays pollable while track 9 cools");
+            let healthy_finished = finished + Duration::from_millis(2);
+            assert!(!queue_tx.push(60, healthy_seq, 4096, false, healthy_finished));
+            healthy_seq += 1;
+            let healthy_report = scheduler.record_result(
+                60,
+                healthy_finished,
+                period,
+                &healthy_plan,
+                CaptureResult::QueueRejected,
+                Duration::from_millis(2),
+            );
+            assert!(!healthy_report.overrun);
+            assert!(!healthy_report.cooling);
+            assert_eq!(healthy_report.health.state, TrackHealthState::Healthy);
+            assert_eq!(healthy_report.health.consecutive_no_output_overruns, 0);
+            assert_eq!(healthy_report.health.attempts, 0);
+            assert_eq!(healthy_report.health.failures, 0);
+            assert!(!healthy_report.health.quarantined);
+            assert_eq!(healthy_report.quarantined_now, None);
+            assert!(!scheduler.is_quarantined(60));
+            now = finished + Duration::from_millis(500);
+            assert!(
+                scheduler
+                    .poll_plan(&[60, 9], now, period)
+                    .iter()
+                    .any(|plan| plan.track_id == 9 && plan.resume_keyframe),
+                "cycle {cycle}: cooldown must end behind a forced keyframe"
+            );
+        }
+        // Recovery: the earlier queue entries are older than the 100 ms max age, so the resumed
+        // keyframe is admitted and counts as a real send success that clears cooldown.
+        let plan = scheduler
+            .poll_plan(&[60, 9], now, period)
+            .into_iter()
+            .find(|plan| plan.track_id == 9)
+            .expect("backpressured track resumes after cooldown");
+        assert!(plan.resume_keyframe);
+        let finished = now + Duration::from_millis(2);
+        assert!(
+            queue_tx.push(9, slow_seq, 4096, true, finished),
+            "expired queue entries must free capacity for the resumed keyframe"
+        );
+        let report = scheduler.record_result(
+            9,
+            finished,
+            period,
+            &plan,
+            CaptureResult::Output,
+            Duration::from_millis(2),
+        );
+        assert!(!report.overrun);
+        assert!(!report.cooling);
+        assert_eq!(report.health.state, TrackHealthState::Healthy);
+        assert_eq!(report.health.consecutive_no_output_overruns, 0);
+        assert_eq!(report.health.attempts, 1);
+        assert_eq!(report.health.failures, 0);
+        assert_eq!(report.health.overruns, 4);
+        assert!(!scheduler.is_quarantined(9));
+        assert!(!scheduler.is_quarantined(60));
+        assert!(queue_tx.stats().rejected_frames >= 8);
+    }
+
+    /// Deterministic interleaving of production send backpressure with slow-track scheduling.
+    /// Track 60 is healthy at 60 Hz; track 144 blocks the serial media thread for 30 ms per poll
+    /// and produces a frame each time. A 10 Hz simulated queue consumer keeps the bounded shared
+    /// queue under backpressure, so the healthy track accumulates many `QueueRejected` results
+    /// (produced frames rejected by the full queue) while the slow producer's resumed keyframes
+    /// are admitted and cool it. Across five simulated seconds the slow track is cooled and
+    /// resumed repeatedly behind a forced keyframe and is never isolated; the healthy track
+    /// absorbs backpressure without being isolated and without recording failures or no-output
+    /// overruns, and its scheduling delay stays inside the existing scheduler bounds. The
+    /// focused queue-backpressure test above covers the slow track's own rejected overruns.
+    /// This is a scheduling/queue simulation only; it makes no end-to-end presentation or
+    /// production input-delivery claim.
+    #[test]
+    fn s04_send_backpressure_interleaves_with_slow_producer_without_isolating_or_stalling_healthy_track()
+     {
+        const RUN_US: u64 = 5 * 1_000_000;
+        let period = Duration::from_micros(1_000_000 / 144);
+        let period_us = period.as_micros() as u64;
+        let t0 = Instant::now();
+        let mut queue = BoundedVideoQueue::new(HOST_VIDEO_QUEUE_LIMITS);
+        let mut scheduler = TrackScheduler::new(60);
+        let active_tracks = [60u16, 144u16];
+        let mut now_us = 0u64;
+        let mut next_tick_us = 0u64;
+        let mut next_consume_us = 0u64;
+        let mut next_healthy_us = 0u64;
+        let mut healthy_seq = 0u32;
+        let mut slow_seq = 0u32;
+        let mut healthy_schedule_delays_us = Vec::new();
+        let mut healthy_poll_intervals_us = Vec::new();
+        let mut healthy_last_start_us: Option<u64> = None;
+        let mut healthy_polls = 0u64;
+        let mut healthy_admitted = 0u64;
+        let mut healthy_rejected = 0u64;
+        let mut slow_polls = 0u64;
+        let mut slow_admitted = 0u64;
+        let mut slow_rejected = 0u64;
+        let mut slow_resume_keyframes = 0u64;
+        let mut slow_resume_keyframe_frames = 0u64;
+        while now_us < RUN_US {
+            let tick_planned_us = next_tick_us;
+            if now_us < next_tick_us {
+                now_us = next_tick_us;
+            }
+            if now_us >= RUN_US {
+                break;
+            }
+            let tick_started_us = now_us;
+            next_tick_us = tick_started_us + period_us;
+            let plans =
+                scheduler.poll_plan(&active_tracks, t0 + Duration::from_micros(now_us), period);
+            for plan in plans {
+                let track_id = plan.track_id;
+                let poll_started_us = now_us;
+                let forced_keyframe = plan.resume_keyframe;
+                let elapsed_us: u64;
+                let emitted: Option<(u32, bool)>;
+                if track_id == 60 {
+                    healthy_polls += 1;
+                    healthy_schedule_delays_us
+                        .push(poll_started_us.saturating_sub(tick_planned_us));
+                    if let Some(previous) = healthy_last_start_us.replace(poll_started_us) {
+                        healthy_poll_intervals_us.push(poll_started_us - previous);
+                    }
+                    elapsed_us = 2_000;
+                    if now_us >= next_healthy_us {
+                        while next_healthy_us <= now_us {
+                            next_healthy_us += 1_000_000 / 60;
+                        }
+                        let seq = healthy_seq;
+                        healthy_seq += 1;
+                        // A 12-frame GOP at 60 Hz refreshes the healthy track's dependency
+                        // chain about every 200 ms so the shared queue stays under real
+                        // backpressure instead of latching on a 2 s keyframe cadence.
+                        emitted = Some((seq, forced_keyframe || seq % 12 == 0));
+                    } else {
+                        emitted = None;
+                    }
+                } else {
+                    elapsed_us = 30_000;
+                    if forced_keyframe {
+                        slow_resume_keyframes += 1;
+                    }
+                    let seq = slow_seq;
+                    slow_seq += 1;
+                    emitted = Some((seq, forced_keyframe || seq % 120 == 0));
+                    slow_polls += 1;
+                }
+                let finished_us = now_us + elapsed_us;
+                // Simulated 10 Hz consumer pops every due 100 ms slot on its own cadence while
+                // the serial media thread is inside capture, then the produced frame is offered
+                // to the bounded shared queue with production limits.
+                while next_consume_us <= finished_us {
+                    queue.pop_front(t0 + Duration::from_micros(next_consume_us));
+                    next_consume_us += 100_000;
+                }
+                now_us = finished_us;
+                let outcome = if let Some((seq, is_keyframe)) = emitted {
+                    let admitted = queue.push(
+                        track_id,
+                        (track_id, seq),
+                        4096,
+                        is_keyframe,
+                        t0 + Duration::from_micros(finished_us),
+                    );
+                    if track_id == 60 {
+                        if admitted {
+                            healthy_admitted += 1;
+                        } else {
+                            healthy_rejected += 1;
+                        }
+                    } else {
+                        if admitted {
+                            slow_admitted += 1;
+                        } else {
+                            slow_rejected += 1;
+                        }
+                        if forced_keyframe && is_keyframe {
+                            slow_resume_keyframe_frames += 1;
+                        }
+                    }
+                    if admitted {
+                        CaptureResult::Output
+                    } else {
+                        CaptureResult::QueueRejected
+                    }
+                } else {
+                    CaptureResult::NoOutput
+                };
+                let report = scheduler.record_result(
+                    track_id,
+                    t0 + Duration::from_micros(now_us),
+                    period,
+                    &plan,
+                    outcome,
+                    Duration::from_micros(elapsed_us),
+                );
+                assert!(
+                    report.quarantined_now.is_none(),
+                    "backpressure interleaving must not isolate track {track_id}: {report:?}"
+                );
+            }
+        }
+        let end_now = t0 + Duration::from_micros(RUN_US);
+        let healthy = scheduler.snapshot(60, end_now).expect("healthy snapshot");
+        let slow = scheduler.snapshot(144, end_now).expect("slow snapshot");
+        assert!(
+            healthy_rejected >= 3,
+            "the healthy track must absorb at least three backpressure rejections: {healthy_rejected}"
+        );
+        assert_eq!(slow_admitted + slow_rejected, slow_polls);
+        assert!(healthy_admitted > 0);
+        assert_eq!(healthy.state, TrackHealthState::Healthy);
+        assert_eq!(healthy.failures, 0);
+        assert_eq!(healthy.consecutive_failures, 0);
+        assert_eq!(healthy.overruns, 0);
+        assert_eq!(healthy.consecutive_no_output_overruns, 0);
+        assert_eq!(healthy.attempts, healthy_admitted);
+        assert!(!healthy.quarantined);
+        assert!(!scheduler.is_quarantined(60));
+        assert_eq!(slow.state, TrackHealthState::Slow);
+        assert_eq!(slow.failures, 0);
+        assert_eq!(slow.consecutive_failures, 0);
+        assert_eq!(slow.consecutive_no_output_overruns, 0);
+        assert_eq!(slow.overruns, slow_polls);
+        assert_eq!(slow.attempts, slow_admitted);
+        assert_eq!(slow.quarantine_reason, None);
+        assert!(!slow.quarantined);
+        assert!(!scheduler.is_quarantined(144));
+        assert!(
+            slow_polls >= 6 && slow_polls <= 12,
+            "slow_polls={slow_polls}"
+        );
+        assert!(slow_resume_keyframes >= slow_polls - 1);
+        assert_eq!(
+            slow_resume_keyframe_frames, slow_resume_keyframes,
+            "every resumed slow poll must emit a keyframe when resume_keyframe is set"
+        );
+        let delay_threshold_us = period_us * 2;
+        let delay_over_threshold = healthy_schedule_delays_us
+            .iter()
+            .filter(|delay| **delay > delay_threshold_us)
+            .count();
+        let delay_p95_us = percentile(&mut healthy_schedule_delays_us, 95);
+        let delay_max_us = healthy_schedule_delays_us.last().copied().unwrap_or(0);
+        let interval_over_threshold = healthy_poll_intervals_us
+            .iter()
+            .filter(|interval| **interval > delay_threshold_us)
+            .count();
+        let interval_p95_us = percentile(&mut healthy_poll_intervals_us, 95);
+        let interval_max_us = healthy_poll_intervals_us.last().copied().unwrap_or(0);
+        assert!(
+            delay_p95_us <= 2_000,
+            "healthy scheduling delay p95 must stay bounded: {delay_p95_us}"
+        );
+        assert!(
+            delay_max_us <= 60_000,
+            "healthy scheduling delay max must stay bounded by one slow poll: {delay_max_us}"
+        );
+        assert!(
+            delay_over_threshold <= slow_polls as usize,
+            "healthy scheduling stalls must be bounded by the throttled slow polls"
+        );
+        assert!(
+            interval_p95_us <= 20_000,
+            "healthy poll interval p95 must stay bounded: {interval_p95_us}"
+        );
+        assert!(
+            interval_max_us <= 60_000,
+            "healthy poll interval max must stay bounded by one slow poll: {interval_max_us}"
+        );
+        assert!(
+            interval_over_threshold <= slow_polls as usize,
+            "stretched healthy intervals must be bounded by the throttled slow polls"
+        );
+        println!(
+            "S04 backpressure interleaving simulation: healthy_polls={healthy_polls} healthy_admitted={healthy_admitted} healthy_rejected={healthy_rejected} slow_polls={slow_polls} slow_admitted={slow_admitted} slow_rejected={slow_rejected} slow_resume_keyframes={slow_resume_keyframes} slow_resume_keyframe_frames={slow_resume_keyframe_frames} delay_p95_us={delay_p95_us} delay_max_us={delay_max_us} interval_p95_us={interval_p95_us} interval_max_us={interval_max_us}"
+        );
     }
 }
