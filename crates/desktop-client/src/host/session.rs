@@ -8401,8 +8401,8 @@ mod tests {
     /// Production media-loop coverage for real asynchronous encoder warm-up: FFmpeg and Media
     /// Foundation can return success with no frame while they warm up. Display 0 (track 1)
     /// returns four quick empty polls inside the latency budget; display 1 (track 2) returns
-    /// three empty polls that each block 30 ms, above the two-track soft budget (4 ms wait +
-    /// 16 ms encode margin) and below the 250 ms hard cap. The test records the actual policy:
+    /// three empty polls that each block 30 ms, above the two-track soft budget (1 ms wait +
+    /// 16 ms encode margin = 17 ms) and below the 250 ms hard cap. The test records the actual policy:
     /// within-budget warm-up stays Healthy and resumes Output, over-budget warm-up cools after
     /// the first two overruns and is quarantined as Overruns on the third, after which recovery
     /// output cannot resume the removed track.
