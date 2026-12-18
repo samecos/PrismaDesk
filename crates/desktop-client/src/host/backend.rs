@@ -380,8 +380,9 @@ pub trait HostBackend: Send {
     /// Backends that sample one global cursor per tick return at most one update regardless of
     /// how many displays are active; backends with per-display buffered snapshots can drain
     /// every active display from the current tick instead of rotating a single anchor across
-    /// ticks. The default implementation preserves the existing `take_cursor` behavior and
-    /// samples at most the first active display.
+    /// ticks. The default implementation samples at most the first active display, which is the
+    /// conservative choice for backends whose `take_cursor` samples one global cursor per call;
+    /// a backend that buffers per-display updates must override this method.
     fn take_cursor_updates(&mut self, active_displays: &[u32]) -> Vec<CursorFastUpdate> {
         active_displays
             .first()

@@ -1568,8 +1568,10 @@ struct CtlState {
     deferred_all_tracks_failed: Option<AllTracksFailed>,
     /// Fresh all-tracks-failed summary built by the control layer's own track sync.
     ///
-    /// Consumed by the immediately following absorb pass as a fresh summary that always starts
-    /// a new confirmation request generation, even if an older request was still pending.
+    /// Consumed by the immediately following absorb pass as a fresh summary. It starts a new
+    /// confirmation request generation when it begins a new request or replaces one that is
+    /// still pending; when only an existing candidate covers the failure and no request is
+    /// pending, the candidate's own debounce still governs.
     pending_control_all_tracks_failed: Option<AllTracksFailed>,
     /// Replaced with each privacy request so queued observations cannot overtake its result.
     privacy_updates: Option<std_mpsc::Receiver<(bool, PrivacyComponents)>>,
