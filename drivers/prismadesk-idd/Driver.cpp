@@ -41,6 +41,39 @@ EVT_WDF_OBJECT_CONTEXT_CLEANUP IddMonitorCleanup;
 
 namespace
 {
+/// Runs a cleanup callback on scope exit, including stack unwinding, and never throws.
+///
+/// The callback is stored by value in the guard so constructing it cannot allocate; the only
+/// cleanup work must therefore be exception-safe itself.
+template <typename Fn>
+class ScopeExit
+{
+public:
+    explicit ScopeExit(Fn fn) : m_Fn(std::move(fn)) {}
+    ScopeExit(const ScopeExit&) = delete;
+    ScopeExit& operator=(const ScopeExit&) = delete;
+    ~ScopeExit()
+    {
+        try
+        {
+            m_Fn();
+        }
+        catch (...)
+        {
+        }
+    }
+
+private:
+    Fn m_Fn;
+};
+
+/// Creates a scope-exit guard from a lambda without relying on class template argument deduction.
+template <typename Fn>
+ScopeExit<Fn> OnScopeExit(Fn fn)
+{
+    return ScopeExit<Fn>(std::move(fn));
+}
+
 /// Width in pixels of the monitor created automatically on a headless adapter.
 constexpr UINT kDefaultHeadlessWidth = 1920;
 /// Height in pixels of the monitor created automatically on a headless adapter.
@@ -85,8 +118,10 @@ std::map<MonitorOwnerKey, std::string> g_monitorOwners;
 /// Publishes one lease before IddCx side effects begin.
 void SetMonitorOwner(const IndirectDeviceContext* context, UINT displayId, const std::string& owner)
 {
+    // Copy before inserting so an allocation failure cannot leave an empty side-table entry.
+    std::string owned(owner);
     const std::lock_guard<std::mutex> lock(g_monitorOwnersMutex);
-    g_monitorOwners[{context, displayId}] = owner;
+    g_monitorOwners.insert_or_assign({context, displayId}, std::move(owned));
 }
 
 /// Returns a copy because removal may clear the slot and erase the map entry.
@@ -1293,7 +1328,10 @@ bool IndirectDeviceContext::RemoveMonitorFromSlot(UINT slotIndex)
 /// On creation failure with a previously present monitor, recreates previousConfig as a
 /// rollback and logs the outcome. The response always preserves the requested replacement's
 /// failure (ok=false and identity fields stripped), even if the rollback succeeded and the
-/// slot now holds a fresh arrival identity.
+/// slot now holds a fresh arrival identity. An exception-safe cleanup guard inspects the final
+/// live slot on every exit (including stack unwinding) and erases the owner lease only when no
+/// monitor for the owner display id remains, so normal replacement and successful rollback keep
+/// the legitimate lease.
 ControlResponse IndirectDeviceContext::ReplaceMonitorInSlot(
     UINT slotIndex,
     const std::shared_ptr<MonitorConfig>& config)
@@ -1307,11 +1345,18 @@ ControlResponse IndirectDeviceContext::ReplaceMonitorInSlot(
 
     std::shared_ptr<MonitorConfig> previousConfig = m_Slots[slotIndex].Config;
     const bool hadMonitor = m_Slots[slotIndex].HasMonitor;
+    const UINT ownerDisplayId = previousConfig ? previousConfig->DisplayId : config->DisplayId;
+    [[maybe_unused]] const auto cleanupOwnerLease = OnScopeExit([this, ownerDisplayId]() {
+        const int liveSlot = FindSlotByDisplayId(ownerDisplayId);
+        if (liveSlot < 0 || !m_Slots[liveSlot].HasMonitor || m_Slots[liveSlot].Monitor == nullptr)
+        {
+            EraseMonitorOwner(this, ownerDisplayId);
+        }
+    });
     if (!RemoveMonitorFromSlot(slotIndex))
     {
         // The departure call consumed the old object. Do not create a possible duplicate on the
         // same connector when the OS did not confirm departure.
-        EraseMonitorOwner(this, previousConfig ? previousConfig->DisplayId : config->DisplayId);
         ClearSlot(slotIndex);
         response.error = "iddcx_monitor_departure_failed";
         return response;
@@ -1341,10 +1386,10 @@ ControlResponse IndirectDeviceContext::ReplaceMonitorInSlot(
                 rollback.error.c_str());
         }
     }
-    // Clear the slot when neither the requested nor the previous display ended up present.
-    if (FindSlotByDisplayId(previousConfig ? previousConfig->DisplayId : config->DisplayId) < 0)
+    // Clear the slot when neither the requested nor the previous display ended up present; the
+    // cleanup guard erases the lease based on the final live-slot state on every exit path.
+    if (FindSlotByDisplayId(ownerDisplayId) < 0)
     {
-        EraseMonitorOwner(this, previousConfig ? previousConfig->DisplayId : config->DisplayId);
         ClearSlot(slotIndex);
     }
 

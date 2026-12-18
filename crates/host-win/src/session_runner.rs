@@ -60,8 +60,8 @@ use crate::audio_wasapi::{
     AudioCaptureBackend, AudioCaptureConfig, VirtualSilentAudioCapturer, create_best_audio_capturer,
 };
 use crate::capture_dxgi_wgc::{
-    CaptureError, CaptureTarget, FrameCaptureBackend, IddOsIdentity, PhysicalTopologyObservation,
-    PhysicalTopologyRefresh, SyntheticTestCaptureBackend,
+    BatchDisplayBinding, CaptureError, CaptureTarget, FrameCaptureBackend, IddOsIdentity,
+    PhysicalTopologyObservation, PhysicalTopologyRefresh, SyntheticTestCaptureBackend,
 };
 use crate::clipboard_win::{ClipboardError, WinClipboardManager};
 use crate::control_banner::{ControlBannerGuard, show_control_banner};
@@ -1910,8 +1910,9 @@ fn carry_forward_non_os_display_flags(actual: &mut DisplayTopology, provisional:
 /// flags, geometry, mode and layout).
 ///
 /// Only the public descriptor is compared; it carries no adapter LUID, monitor path, ContainerId
-/// or OS target ID. Identity changes confined to those private fields are not detected here and
-/// rely on the per-target capture binding checks.
+/// or OS target ID. Identity changes confined to those private fields are not detected here; the
+/// capture backend's final binding verification detects them against the immutable batch identity
+/// snapshot before the validated topology is committed.
 fn same_display_generation(left: &DisplayTopology, right: &DisplayTopology) -> bool {
     if left.displays.len() != right.displays.len() {
         return false;
@@ -1923,27 +1924,23 @@ fn same_display_generation(left: &DisplayTopology, right: &DisplayTopology) -> b
     left_displays == right_displays
 }
 
-/// Final same-generation read-back barrier run after the per-target capture rebindings and
-/// before any refreshed topology is committed.
+/// Final same-generation read-back and capture-binding verification barrier run after the batched
+/// capture bindings and before any refreshed topology is committed.
 ///
 /// Re-enumerates the OS once and rejects the commit when the snapshot no longer matches the
 /// refreshed generation (or when a snapshot that claimed completeness read back incomplete).
-/// Then confirms each target whose rebinding succeeded by re-issuing `reconfigure_target`.
-///
-/// That confirmation only proves each target was still bindable when its own check ran. The
-/// checks are sequential and each real `reconfigure_target` re-enumerates and prunes existing
-/// bindings against the latest identities, so a target confirmed earlier can lose its binding
-/// while a later target is confirmed. This loop does not prove that every target remains
-/// simultaneously bound once the loop finishes; that guarantee requires batched binding over an
-/// immutable identity snapshot in the capture backend.
+/// The public descriptor comparison is an additional generation barrier: it carries no adapter
+/// LUID, monitor path, ContainerId or target ID, so it cannot prove that private capture bindings
+/// still exist. The authoritative guarantee that every successfully bound target is still bound
+/// to the exact identity captured from the immutable batch snapshot comes from the capture
+/// backend's one-shot [`FrameCaptureBackend::verify_desktop_display_bindings`] call below.
 fn verify_refreshed_idd_capture_generation(
     capture: &mut dyn FrameCaptureBackend,
     provisional: &DisplayTopology,
     actual: &DisplayTopology,
-    validated: &DisplayTopology,
     os_complete: bool,
     identities: &[IddOsIdentity],
-    capture_confirmed_ids: &BTreeSet<u32>,
+    confirmed_binding: &BatchDisplayBinding,
 ) -> Result<(), crate::virtual_display::VirtualDisplayError> {
     let final_refresh = capture
         .refresh_display_topology_with_idd_identities_complete(identities)
@@ -1964,21 +1961,9 @@ fn verify_refreshed_idd_capture_generation(
             "final IDD topology read-back was incomplete before commit".into(),
         ));
     }
-    for display in &validated.displays {
-        if !capture_confirmed_ids.contains(&display.display_id) {
-            continue;
-        }
-        capture
-            .reconfigure_target(CaptureTarget::DesktopDisplay {
-                display_id: display.display_id,
-            })
-            .map_err(|err| {
-                crate::virtual_display::VirtualDisplayError::DriverIo(format!(
-                    "capture binding for display {} disappeared after IDD rebinding: {err}",
-                    display.display_id
-                ))
-            })?;
-    }
+    capture
+        .verify_desktop_display_bindings(confirmed_binding)
+        .map_err(|err| crate::virtual_display::VirtualDisplayError::DriverIo(err.to_string()))?;
     Ok(())
 }
 
@@ -2008,15 +1993,14 @@ fn complete_refreshed_idd_update(
             .map(|display| display.display_id)
             .collect::<BTreeSet<u32>>()
     });
-    // Replace provisional descriptors in the pending report with the actual OS generation
-    // before committing it for input and tracks. Reuse the same guard for target validation and
-    // remember every target whose rebinding succeeded for the final binding verification.
+    // Freeze the actual targets from the same assignment revalidation will use, bind them from
+    // one immutable identity snapshot, then reuse the batch results while revalidating the report.
+    let targets = virtual_display.pending_capture_validation_display_ids(&actual);
+    let batch_binding = capture.bind_desktop_displays_batch(&targets);
     let mut capture_confirmed_ids = BTreeSet::new();
     let validation = virtual_display
         .try_revalidate_pending_display_mapping_with_capture(&actual, |display_id| {
-            let result = capture
-                .reconfigure_target(CaptureTarget::DesktopDisplay { display_id })
-                .map_err(|err| err.to_string());
+            let result = batch_binding.result_for(display_id);
             if result.is_ok() {
                 capture_confirmed_ids.insert(display_id);
             }
@@ -2032,15 +2016,16 @@ fn complete_refreshed_idd_update(
         complete_observed_display_ids,
     };
     let result = match validation {
-        Ok(validated) => match verify_refreshed_idd_capture_generation(
-            capture,
-            provisional,
-            &actual,
-            &validated,
-            os_complete,
-            identities,
-            &capture_confirmed_ids,
-        ) {
+        Ok(validated) => {
+            let confirmed_binding = batch_binding.confirmed_subset(&capture_confirmed_ids);
+            match verify_refreshed_idd_capture_generation(
+                capture,
+                provisional,
+                &actual,
+                os_complete,
+                identities,
+                &confirmed_binding,
+            ) {
             Ok(()) => {
                 virtual_display.commit_display_topology_with_observed_and_completeness(
                     &actual,
@@ -2049,12 +2034,13 @@ fn complete_refreshed_idd_update(
                 );
                 Ok(virtual_display.topology().clone())
             }
-            Err(error) => {
-                // A stale generation or lost binding is not removal evidence.
-                evidence.complete_observed_display_ids = None;
-                Err(error)
+                Err(error) => {
+                    // A stale generation or lost binding is not removal evidence.
+                    evidence.complete_observed_display_ids = None;
+                    Err(error)
+                }
             }
-        },
+        }
         Err(error) => Err(error),
     };
     RefreshedIddUpdate { result, evidence }
@@ -21063,6 +21049,287 @@ mod tests {
             );
         }
         lifecycle.abort();
+    }
+
+    fn generation_bound_identity(
+        display: &DisplayDescriptor,
+    ) -> crate::capture_dxgi_wgc::BoundDisplayIdentity {
+        crate::capture_dxgi_wgc::BoundDisplayIdentity {
+            display_id: display.display_id,
+            adapter_luid_high: 0,
+            adapter_luid_low: 100 + display.display_id,
+            device_name: display.name.clone(),
+            monitor_device_path: Some(format!("monitor-{}", display.display_id)),
+            container_id: Some((display.display_id as u128) + 1),
+            os_target_id: Some(display.display_id),
+            is_prismadesk_idd: display.is_virtual_idd,
+        }
+    }
+
+    struct GenerationBatchCapture {
+        topology: DisplayTopology,
+        identities: BTreeMap<u32, crate::capture_dxgi_wgc::BoundDisplayIdentity>,
+        bound: BTreeMap<u32, crate::capture_dxgi_wgc::BoundDisplayIdentity>,
+        batch_targets: Vec<Vec<u32>>,
+        verify_bindings: Vec<BatchDisplayBinding>,
+        reconfigure_calls: Vec<u32>,
+        refresh_calls: usize,
+        lose_binding_on_readback: Option<u32>,
+    }
+
+    impl GenerationBatchCapture {
+        fn new(topology: DisplayTopology) -> Self {
+            let identities = topology
+                .displays
+                .iter()
+                .map(|display| (display.display_id, generation_bound_identity(display)))
+                .collect();
+            Self {
+                topology,
+                identities,
+                bound: BTreeMap::new(),
+                batch_targets: Vec::new(),
+                verify_bindings: Vec::new(),
+                reconfigure_calls: Vec::new(),
+                refresh_calls: 0,
+                lose_binding_on_readback: None,
+            }
+        }
+    }
+
+    impl FrameCaptureBackend for GenerationBatchCapture {
+        fn enumerate_displays(&self) -> Result<DisplayTopology, CaptureError> {
+            Ok(self.topology.clone())
+        }
+
+        fn refresh_display_topology_with_idd_identities_complete(
+            &mut self,
+            _identities: &[IddOsIdentity],
+        ) -> Result<PhysicalTopologyRefresh, CaptureError> {
+            self.refresh_calls += 1;
+            if let Some(display_id) = self.lose_binding_on_readback.take() {
+                self.bound.remove(&display_id);
+            }
+            Ok(PhysicalTopologyRefresh {
+                topology: self.topology.clone(),
+                complete: true,
+            })
+        }
+
+        fn capture_next_frame(
+            &mut self,
+            _target: CaptureTarget,
+            _timeout_ms: u32,
+        ) -> Result<Option<CapturedFrame>, CaptureError> {
+            Ok(None)
+        }
+
+        fn reconfigure_target(&mut self, target: CaptureTarget) -> Result<(), CaptureError> {
+            let display_id = match target {
+                CaptureTarget::DesktopDisplay { display_id } => display_id,
+                CaptureTarget::SeamlessWindow { .. } => {
+                    return Err(CaptureError::Platform("unexpected window target".into()));
+                }
+            };
+            self.reconfigure_calls.push(display_id);
+            let Some(identity) = self.identities.get(&display_id).cloned() else {
+                return Err(CaptureError::Platform(format!(
+                    "display {display_id} has no identity"
+                )));
+            };
+            // Model the real backend: per-target re-enumeration prunes every other binding.
+            self.bound.clear();
+            self.bound.insert(display_id, identity);
+            Ok(())
+        }
+
+        fn bind_desktop_displays_batch(&mut self, display_ids: &[u32]) -> BatchDisplayBinding {
+            self.batch_targets.push(display_ids.to_vec());
+            let frozen = self.identities.clone();
+            let mut result = BatchDisplayBinding::default();
+            for display_id in display_ids.iter().copied() {
+                if result.bound.contains_key(&display_id) || result.failed.contains_key(&display_id) {
+                    continue;
+                }
+                if let Some(identity) = frozen.get(&display_id) {
+                    self.bound.insert(display_id, identity.clone());
+                    result.bound.insert(display_id, identity.clone());
+                } else {
+                    result.failed.insert(
+                        display_id,
+                        format!("display {display_id} has no resolvable OS identity in the frozen snapshot"),
+                    );
+                }
+            }
+            result
+        }
+
+        fn verify_desktop_display_bindings(
+            &mut self,
+            binding: &BatchDisplayBinding,
+        ) -> Result<(), CaptureError> {
+            self.verify_bindings.push(binding.clone());
+            for (display_id, expected) in &binding.bound {
+                if self.bound.get(display_id) != Some(expected) {
+                    return Err(CaptureError::Platform(format!(
+                        "capture binding for display {display_id} disappeared after IDD rebinding: bound output is absent or changed"
+                    )));
+                }
+                if self.identities.get(display_id) != Some(expected) {
+                    return Err(CaptureError::Platform(format!(
+                        "capture binding for display {display_id} disappeared after IDD rebinding: current OS identity changed"
+                    )));
+                }
+            }
+            Ok(())
+        }
+    }
+
+    fn two_target_reconciled_controller() -> (VirtualDisplayController, DisplayTopology) {
+        let initial = DisplayTopology {
+            displays: vec![
+                hotplug_descriptor(0, 0, 0, 1920, 1080),
+                hotplug_virtual_descriptor(100, 1920, 0, 1920, 1080),
+            ],
+            privacy_blank_screen: false,
+        };
+        let mut controller = VirtualDisplayController::new(initial.clone()).with_dry_run(true);
+        let specs = initial
+            .displays
+            .iter()
+            .enumerate()
+            .map(|(index, display)| prismadesk_proto::ClientMonitorSpec {
+                display_index: index as u32,
+                desktop_x: display.desktop_x,
+                desktop_y: display.desktop_y,
+                width: display.width,
+                height: display.height,
+                refresh_hz: display.refresh_hz,
+                dpi_scale_percent: display.dpi_scale_percent,
+                is_primary: display.is_primary,
+            })
+            .collect();
+        controller
+            .apply_command(VirtualDisplayCommand::ReconcileClientDisplays {
+                request_id: 77,
+                displays: specs,
+                restore_on_disconnect: true,
+            })
+            .expect("dry-run reconciliation");
+        let provisional = controller.topology().clone();
+        (controller, provisional)
+    }
+
+    #[test]
+    fn e06_generation_batch_binding_keeps_all_targets_verified_together() {
+        let (mut controller, provisional) = two_target_reconciled_controller();
+        let actual = provisional.clone();
+        let mut capture = GenerationBatchCapture::new(actual.clone());
+        let update = complete_refreshed_idd_update(
+            &mut controller,
+            &mut capture,
+            &provisional,
+            actual,
+            true,
+            &[],
+        );
+        let committed = update.result.expect("refreshed IDD update commits");
+        assert_eq!(capture.batch_targets.len(), 1);
+        let mut targets = capture.batch_targets[0].clone();
+        targets.sort_unstable();
+        assert_eq!(targets, vec![0, 100]);
+        assert!(
+            capture.reconfigure_calls.is_empty(),
+            "batch binding must not fall back to per-target reconfiguration: {:?}",
+            capture.reconfigure_calls
+        );
+        assert_eq!(capture.refresh_calls, 1);
+        assert_eq!(capture.verify_bindings.len(), 1);
+        let verified_keys: Vec<u32> = capture.verify_bindings[0].bound.keys().copied().collect();
+        assert_eq!(verified_keys, vec![0, 100]);
+        assert_eq!(capture.bound.len(), 2);
+        assert_eq!(committed.displays.len(), 2);
+        assert!(update.evidence.complete_observed_display_ids.is_some());
+    }
+
+    #[test]
+    fn e06_final_binding_loss_before_verification_does_not_commit() {
+        let (mut controller, provisional) = two_target_reconciled_controller();
+        let mut actual = provisional.clone();
+        actual.displays[1].desktop_x = 2560;
+        let mut capture = GenerationBatchCapture::new(actual.clone());
+        capture.lose_binding_on_readback = Some(100);
+        let update = complete_refreshed_idd_update(
+            &mut controller,
+            &mut capture,
+            &provisional,
+            actual,
+            true,
+            &[],
+        );
+        let error = update
+            .result
+            .expect_err("a binding lost before final verification must fail");
+        let message = error.to_string();
+        assert!(
+            message.contains("capture binding for display 100 disappeared after IDD rebinding"),
+            "{message}"
+        );
+        assert_eq!(capture.refresh_calls, 1);
+        assert_eq!(capture.batch_targets.len(), 1);
+        assert_eq!(capture.verify_bindings.len(), 1);
+        assert!(capture.reconfigure_calls.is_empty());
+        assert!(update.evidence.complete_observed_display_ids.is_none());
+        assert_eq!(
+            controller.topology().displays[1].desktop_x, 1920,
+            "failed final verification must not commit the refreshed generation"
+        );
+    }
+
+    #[test]
+    fn e06_unverifiable_batch_target_does_not_get_success_mapping() {
+        let (mut controller, provisional) = two_target_reconciled_controller();
+        let actual = provisional.clone();
+        let mut capture = GenerationBatchCapture::new(actual.clone());
+        capture.identities.remove(&100);
+        let update = complete_refreshed_idd_update(
+            &mut controller,
+            &mut capture,
+            &provisional,
+            actual,
+            true,
+            &[],
+        );
+        let committed = update
+            .result
+            .expect("the healthy target still commits the partial validated view");
+        assert_eq!(
+            committed
+                .displays
+                .iter()
+                .map(|display| display.display_id)
+                .collect::<Vec<_>>(),
+            vec![0]
+        );
+        assert_eq!(capture.batch_targets.len(), 1);
+        assert_eq!(capture.verify_bindings.len(), 1);
+        assert_eq!(
+            capture.verify_bindings[0]
+                .bound
+                .keys()
+                .copied()
+                .collect::<Vec<_>>(),
+            vec![0]
+        );
+        assert_eq!(capture.refresh_calls, 1);
+        let report = controller
+            .take_display_mapping_report()
+            .expect("mapping report remains available");
+        assert_eq!(report.entries.len(), 2);
+        assert_eq!(report.entries[0].status, DisplayMappingStatus::Exact);
+        assert_eq!(report.entries[1].status, DisplayMappingStatus::Failed);
+        assert!(report.entries[1].applied.is_none());
+        assert!(report.entries[1].detail.contains("capture binding failed"));
     }
 
     #[tokio::test]

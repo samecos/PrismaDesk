@@ -801,6 +801,128 @@ fn overlay_latest_physical_displays(
     command_topology
 }
 
+/// Returns whether the name has the stable Win32 monitor device form `\\.\DISPLAYn`.
+fn is_stable_gdi_device_name(device_name: &str) -> bool {
+    let bytes = device_name.as_bytes();
+    bytes.len() > 4 && bytes.starts_with(b"\\\\.\\")
+}
+
+/// Positively verifies that a GDI resize target is a physical output before any mode change.
+///
+/// This is the host's own identity gate for the `ChangeDisplaySettingsExW` path, which bypasses
+/// the IDD driver's lease authorization. It does not mean the driver lease itself is weaker: IDD
+/// outputs remain protected by their lease on the IDD path and are rejected here because this
+/// path verifies no driver lease. Any output without positive physical identity proof is refused.
+fn check_gdi_resize_physical_identity<F>(
+    topology: &DisplayTopology,
+    display_id: u32,
+    classify: F,
+) -> Result<(), String>
+where
+    F: FnOnce(
+        &str,
+    ) -> prismadesk_host::capture_dxgi_wgc::windows_dxgi::GdiDisplayIdentity,
+{
+    let Some(display) = topology
+        .displays
+        .iter()
+        .find(|display| display.display_id == display_id)
+    else {
+        return Err(format!(
+            "GDI resize target {display_id} is absent from the current topology"
+        ));
+    };
+    if display.is_virtual_idd {
+        return Err(format!(
+            "GDI capture has no verified IDD driver identity; virtual-display resize of display {display_id} is forbidden"
+        ));
+    }
+    if !is_stable_gdi_device_name(&display.name) {
+        return Err(format!(
+            "GDI resize target {display_id} ({:?}) does not carry a stable Win32 device name; refusing physical mode change",
+            display.name
+        ));
+    }
+    let identity = classify(&display.name);
+    if !identity.is_physical() {
+        return Err(format!(
+            "GDI resize target {display_id} ({}) could not be positively identified as a physical output: {}",
+            display.name,
+            identity.detail()
+        ));
+    }
+    Ok(())
+}
+
+/// Binds and commits a refreshed DXGI/IDD topology from one immutable capture identity snapshot.
+///
+/// Carries the non-OS flags forward from the provisional command topology, asks the capture
+/// backend to bind every pending target in one batch, revalidates the mapping report, then runs
+/// the final same-generation read-back and one final backend binding verification before commit.
+/// The backend batch guarantees later targets never prune earlier bindings; final verification is
+/// the only proof that every successful target is still bound to its captured identity. The public
+/// descriptor comparison is an additional generation barrier and cannot prove private bindings.
+fn bind_refreshed_dxgi_displays(
+    capture: &mut dyn FrameCaptureBackend,
+    virtual_display: &mut VirtualDisplayController,
+    provisional: &DisplayTopology,
+    mut actual: DisplayTopology,
+) -> Result<DisplayTopology, String> {
+    actual.privacy_blank_screen = provisional.privacy_blank_screen;
+    for display in &mut actual.displays {
+        if provisional.displays.iter().any(|previous| {
+            previous.display_id == display.display_id && previous.is_seamless_sandbox
+        }) {
+            display.is_seamless_sandbox = true;
+        }
+    }
+    let targets = virtual_display.pending_capture_validation_display_ids(&actual);
+    let batch_binding = capture.bind_desktop_displays_batch(&targets);
+    let mut capture_confirmed_ids = BTreeSet::new();
+    let validated = virtual_display
+        .try_revalidate_pending_display_mapping_with_capture(&actual, |display_id| {
+            let result = batch_binding.result_for(display_id);
+            if result.is_ok() {
+                capture_confirmed_ids.insert(display_id);
+            }
+            result
+        })
+        .map_err(|err| err.to_string())?;
+    let final_refresh = match capture.refresh_physical_display_topology() {
+        Ok(refresh) => refresh,
+        Err(error) => {
+            let _ = virtual_display.take_display_mapping_report();
+            return Err(format!("DXGI final topology verification failed: {error}"));
+        }
+    };
+    let mut final_actual = final_refresh.topology;
+    final_actual.privacy_blank_screen = provisional.privacy_blank_screen;
+    for display in &mut final_actual.displays {
+        if provisional.displays.iter().any(|previous| {
+            previous.display_id == display.display_id && previous.is_seamless_sandbox
+        }) {
+            display.is_seamless_sandbox = true;
+        }
+    }
+    if !final_refresh.complete
+        || final_actual.displays != actual.displays
+        || !virtual_display.pending_display_mapping_outputs_present(&final_actual)
+        || !virtual_display.idd_output_ids_match_actual(&final_actual)
+    {
+        let _ = virtual_display.take_display_mapping_report();
+        return Err("DXGI topology generation changed during batch capture binding".into());
+    }
+    let confirmed_binding = batch_binding.confirmed_subset(&capture_confirmed_ids);
+    if let Err(error) = capture.verify_desktop_display_bindings(&confirmed_binding) {
+        let _ = virtual_display.take_display_mapping_report();
+        return Err(format!(
+            "DXGI final capture binding verification failed: {error}"
+        ));
+    }
+    virtual_display.commit_display_topology_with_observed(&final_actual, validated.clone());
+    Ok(validated)
+}
+
 /// GDI enumeration ordinals are not IDD ownership identities. Fail closed before any driver call.
 fn check_gdi_virtual_display_permission(
     topology: &DisplayTopology,
@@ -1469,6 +1591,15 @@ impl HostBackend for WinBackend {
         );
         if matches!(self.capture, Capture::Gdi(_)) {
             check_gdi_virtual_display_permission(&self.topology, &cmd)?;
+            if !self._dry_run
+                && let VirtualDisplayCommand::ResizeMonitor { display_id, .. } = &cmd
+            {
+                check_gdi_resize_physical_identity(&self.topology, *display_id, |device_name| {
+                    prismadesk_host::capture_dxgi_wgc::windows_dxgi::classify_gdi_display_device(
+                        device_name,
+                    )
+                })?;
+            }
         }
         let virtual_display = self.virtual_display.get_mut();
         let mut topo = virtual_display
@@ -1508,7 +1639,7 @@ impl HostBackend for WinBackend {
                     }
                 }
             }
-            let Some(mut actual) = refreshed else {
+            let Some(actual) = refreshed else {
                 let _ = virtual_display.take_display_mapping_report();
                 if !is_reconcile {
                     // No output can be considered present or capturable after total refresh failure.
@@ -1527,46 +1658,7 @@ impl HostBackend for WinBackend {
                     "OS display topology did not stabilize after IDD changes: {last_error}"
                 ));
             };
-            actual.privacy_blank_screen = topo.privacy_blank_screen;
-            for display in &mut actual.displays {
-                if topo.displays.iter().any(|previous| {
-                    previous.display_id == display.display_id && previous.is_seamless_sandbox
-                }) {
-                    display.is_seamless_sandbox = true;
-                }
-            }
-            let validated = virtual_display
-                .try_revalidate_pending_display_mapping_with_capture(&actual, |display_id| {
-                    dxgi.reconfigure_target(CaptureTarget::DesktopDisplay { display_id })
-                        .map_err(|err| err.to_string())
-                })
-                .map_err(|err| err.to_string())?;
-            let final_refresh = match dxgi.refresh_physical_display_topology() {
-                Ok(refresh) => refresh,
-                Err(error) => {
-                    let _ = virtual_display.take_display_mapping_report();
-                    return Err(format!("DXGI final topology verification failed: {error}"));
-                }
-            };
-            let mut final_actual = final_refresh.topology;
-            final_actual.privacy_blank_screen = topo.privacy_blank_screen;
-            for display in &mut final_actual.displays {
-                if topo.displays.iter().any(|previous| {
-                    previous.display_id == display.display_id && previous.is_seamless_sandbox
-                }) {
-                    display.is_seamless_sandbox = true;
-                }
-            }
-            if !final_refresh.complete
-                || final_actual.displays != actual.displays
-                || !virtual_display.pending_display_mapping_outputs_present(&final_actual)
-                || !virtual_display.idd_output_ids_match_actual(&final_actual)
-            {
-                let _ = virtual_display.take_display_mapping_report();
-                return Err("DXGI topology generation changed during batch capture binding".into());
-            }
-            virtual_display.commit_display_topology_with_observed(&final_actual, validated.clone());
-            topo = validated;
+            topo = bind_refreshed_dxgi_displays(dxgi.as_mut(), virtual_display, &topo, actual)?;
         }
 
         if let Capture::Gdi(ref mut gdi) = self.capture {
@@ -1989,6 +2081,10 @@ struct RawEnumMonitor {
     /// DPI scale percentage derived from the mode width over the monitor rect width, clamped
     /// to `100..=400`.
     dpi_scale_percent: u16,
+    /// True only when the host identity check positively classifies this output as
+    /// indirect/virtual. Unresolved outputs stay false and are still refused by the pre-mode
+    /// positive physical-identity gate.
+    is_virtual_idd: bool,
 }
 
 /// State shared with the `EnumDisplayMonitors` callback during one enumeration pass.
@@ -2110,6 +2206,7 @@ fn enumerate_physical_gdi_monitors() -> Result<Vec<RawEnumMonitor>, String> {
                 height,
                 refresh_hz,
                 dpi_scale_percent,
+                is_virtual_idd: false,
             });
         }
         BOOL::from(true)
@@ -2142,6 +2239,16 @@ fn enumerate_physical_gdi_monitors() -> Result<Vec<RawEnumMonitor>, String> {
     let mut monitors = state.monitors;
     // Deterministic spatial ordering: primary first if desired or top-to-bottom, left-to-right.
     monitors.sort_by_key(|m| (!m.is_primary, m.desktop_y, m.desktop_x));
+    let identities =
+        prismadesk_host::capture_dxgi_wgc::windows_dxgi::classify_gdi_display_devices(
+            &monitors
+                .iter()
+                .map(|monitor| monitor.device_name.clone())
+                .collect::<Vec<_>>(),
+        );
+    for (monitor, identity) in monitors.iter_mut().zip(identities) {
+        monitor.is_virtual_idd = identity.is_indirect();
+    }
     Ok(monitors)
 }
 
@@ -2171,7 +2278,7 @@ fn gdi_topology_from_observation(
                 name,
                 gpu_adapter_name: adapter_name.to_string(),
                 is_primary: m.is_primary || idx == 0,
-                is_virtual_idd: false,
+                is_virtual_idd: m.is_virtual_idd,
                 is_seamless_sandbox: false,
                 desktop_x: m.desktop_x,
                 desktop_y: m.desktop_y,
@@ -3124,10 +3231,381 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
     use std::sync::{Arc, Mutex};
 
-    use prismadesk_host::capture_dxgi_wgc::{CapturedFrame, CapturedPixelSource};
+    use prismadesk_host::capture_dxgi_wgc::windows_dxgi::GdiDisplayIdentity;
+    use prismadesk_host::capture_dxgi_wgc::{
+        BatchDisplayBinding, BoundDisplayIdentity, CaptureError, CapturedFrame, CapturedPixelSource,
+        PhysicalTopologyRefresh,
+    };
     use prismadesk_host::encode_nvenc::{
         EncodedFrameOutput, EncoderError, ReferenceInvalidationRecord, VideoEncoderBackend,
     };
+
+    fn batch_test_descriptor(id: u32, name: &str, is_virtual_idd: bool) -> DisplayDescriptor {
+        DisplayDescriptor {
+            display_id: id,
+            name: name.into(),
+            gpu_adapter_name: if is_virtual_idd {
+                "PrismaDesk Indirect Display Driver (IDD)".into()
+            } else {
+                "Test GPU".into()
+            },
+            is_primary: id == 0,
+            is_virtual_idd,
+            is_seamless_sandbox: false,
+            desktop_x: if id == 0 { 0 } else { 1920 },
+            desktop_y: 0,
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60,
+            dpi_scale_percent: 100,
+            hdr_enabled: false,
+        }
+    }
+
+    fn batch_test_identity(display: &DisplayDescriptor) -> BoundDisplayIdentity {
+        BoundDisplayIdentity {
+            display_id: display.display_id,
+            adapter_luid_high: 0,
+            adapter_luid_low: 100 + display.display_id,
+            device_name: display.name.clone(),
+            monitor_device_path: Some(format!("monitor-{}", display.display_id)),
+            container_id: Some((display.display_id as u128) + 1),
+            os_target_id: Some(display.display_id),
+            is_prismadesk_idd: display.is_virtual_idd,
+        }
+    }
+
+    struct DesktopBatchFakeCapture {
+        topology: DisplayTopology,
+        identities: BTreeMap<u32, BoundDisplayIdentity>,
+        bound: BTreeMap<u32, BoundDisplayIdentity>,
+        batch_targets: Vec<Vec<u32>>,
+        verify_bindings: Vec<BatchDisplayBinding>,
+        reconfigure_calls: Vec<u32>,
+        final_refreshes: usize,
+        lose_binding_on_final_refresh: Option<u32>,
+    }
+
+    impl DesktopBatchFakeCapture {
+        fn new(topology: DisplayTopology) -> Self {
+            let identities = topology
+                .displays
+                .iter()
+                .map(|display| (display.display_id, batch_test_identity(display)))
+                .collect();
+            Self {
+                topology,
+                identities,
+                bound: BTreeMap::new(),
+                batch_targets: Vec::new(),
+                verify_bindings: Vec::new(),
+                reconfigure_calls: Vec::new(),
+                final_refreshes: 0,
+                lose_binding_on_final_refresh: None,
+            }
+        }
+    }
+
+    impl FrameCaptureBackend for DesktopBatchFakeCapture {
+        fn enumerate_displays(&self) -> Result<DisplayTopology, CaptureError> {
+            Ok(self.topology.clone())
+        }
+
+        fn capture_next_frame(
+            &mut self,
+            _target: CaptureTarget,
+            _timeout_ms: u32,
+        ) -> Result<Option<CapturedFrame>, CaptureError> {
+            Ok(None)
+        }
+
+        fn reconfigure_target(&mut self, target: CaptureTarget) -> Result<(), CaptureError> {
+            let display_id = match target {
+                CaptureTarget::DesktopDisplay { display_id } => display_id,
+                CaptureTarget::SeamlessWindow { .. } => {
+                    return Err(CaptureError::Platform("unexpected window target".into()));
+                }
+            };
+            self.reconfigure_calls.push(display_id);
+            let Some(identity) = self.identities.get(&display_id).cloned() else {
+                return Err(CaptureError::Platform(format!(
+                    "display {display_id} has no identity"
+                )));
+            };
+            // Model the real DXGI backend: per-target re-enumeration prunes every other binding.
+            self.bound.clear();
+            self.bound.insert(display_id, identity);
+            Ok(())
+        }
+
+        fn bind_desktop_displays_batch(&mut self, display_ids: &[u32]) -> BatchDisplayBinding {
+            self.batch_targets.push(display_ids.to_vec());
+            let frozen = self.identities.clone();
+            let mut result = BatchDisplayBinding::default();
+            for display_id in display_ids.iter().copied() {
+                if result.bound.contains_key(&display_id) || result.failed.contains_key(&display_id) {
+                    continue;
+                }
+                if let Some(identity) = frozen.get(&display_id) {
+                    self.bound.insert(display_id, identity.clone());
+                    result.bound.insert(display_id, identity.clone());
+                } else {
+                    result.failed.insert(
+                        display_id,
+                        format!("display {display_id} has no resolvable OS identity in the frozen snapshot"),
+                    );
+                }
+            }
+            result
+        }
+
+        fn verify_desktop_display_bindings(
+            &mut self,
+            binding: &BatchDisplayBinding,
+        ) -> Result<(), CaptureError> {
+            self.verify_bindings.push(binding.clone());
+            for (display_id, expected) in &binding.bound {
+                if self.bound.get(display_id) != Some(expected) {
+                    return Err(CaptureError::Platform(format!(
+                        "capture binding for display {display_id} disappeared after IDD rebinding: bound output is absent or changed"
+                    )));
+                }
+                if self.identities.get(display_id) != Some(expected) {
+                    return Err(CaptureError::Platform(format!(
+                        "capture binding for display {display_id} disappeared after IDD rebinding: current OS identity changed"
+                    )));
+                }
+            }
+            Ok(())
+        }
+
+        fn refresh_physical_display_topology(
+            &mut self,
+        ) -> Result<PhysicalTopologyRefresh, CaptureError> {
+            self.final_refreshes += 1;
+            if let Some(display_id) = self.lose_binding_on_final_refresh.take() {
+                self.bound.remove(&display_id);
+            }
+            Ok(PhysicalTopologyRefresh {
+                topology: self.topology.clone(),
+                complete: true,
+            })
+        }
+    }
+
+    fn reconcile_two_target_controller() -> (VirtualDisplayController, DisplayTopology) {
+        let initial = DisplayTopology {
+            displays: vec![
+                batch_test_descriptor(0, r"\\.\DISPLAY1", false),
+                batch_test_descriptor(100, r"\\.\PRISMA_EXTERNAL_100", true),
+            ],
+            privacy_blank_screen: false,
+        };
+        let mut controller = VirtualDisplayController::new(initial.clone()).with_dry_run(true);
+        let specs = initial
+            .displays
+            .iter()
+            .enumerate()
+            .map(|(index, display)| prismadesk_proto::ClientMonitorSpec {
+                display_index: index as u32,
+                desktop_x: display.desktop_x,
+                desktop_y: display.desktop_y,
+                width: display.width,
+                height: display.height,
+                refresh_hz: display.refresh_hz,
+                dpi_scale_percent: display.dpi_scale_percent,
+                is_primary: display.is_primary,
+            })
+            .collect();
+        controller
+            .apply_command(VirtualDisplayCommand::ReconcileClientDisplays {
+                request_id: 81,
+                displays: specs,
+                restore_on_disconnect: true,
+            })
+            .expect("dry-run reconciliation");
+        let topo = controller.topology().clone();
+        (controller, topo)
+    }
+
+    #[test]
+    fn gdi_resize_physical_identity_gate_requires_positive_physical_proof() {
+        let topology = DisplayTopology {
+            displays: vec![
+                batch_test_descriptor(0, r"\\.\DISPLAY1", false),
+                batch_test_descriptor(1, "DISPLAY1", false),
+                batch_test_descriptor(100, r"\\.\PRISMA_EXTERNAL_100", true),
+            ],
+            privacy_blank_screen: false,
+        };
+        assert!(check_gdi_resize_physical_identity(&topology, 0, |name| {
+            assert_eq!(name, r"\\.\DISPLAY1");
+            GdiDisplayIdentity::Physical
+        })
+        .is_ok());
+        let indirect = check_gdi_resize_physical_identity(&topology, 0, |_| {
+            GdiDisplayIdentity::Indirect("fixture indirect".into())
+        })
+        .expect_err("indirect identity must be refused");
+        assert!(indirect.contains("fixture indirect"), "{indirect}");
+        let unresolved = check_gdi_resize_physical_identity(&topology, 0, |_| {
+            GdiDisplayIdentity::Unresolved("qdc unavailable".into())
+        })
+        .expect_err("unresolved identity must be refused");
+        assert!(unresolved.contains("qdc unavailable"), "{unresolved}");
+        let virtual_err = check_gdi_resize_physical_identity(&topology, 100, |_| -> GdiDisplayIdentity {
+            panic!("virtual outputs must be rejected before classification")
+        })
+        .expect_err("virtual identity must be refused");
+        assert!(virtual_err.contains("virtual-display resize"), "{virtual_err}");
+        let unstable = check_gdi_resize_physical_identity(&topology, 1, |_| {
+            GdiDisplayIdentity::Physical
+        })
+        .expect_err("unstable device name must be refused");
+        assert!(unstable.contains("stable Win32 device name"), "{unstable}");
+        let absent = check_gdi_resize_physical_identity(&topology, 99, |_| {
+            GdiDisplayIdentity::Physical
+        })
+        .expect_err("absent target must be refused");
+        assert!(absent.contains("absent"), "{absent}");
+    }
+
+    #[test]
+    fn gdi_observation_marks_identified_indirect_output_and_blocks_resize() {
+        let monitors = vec![
+            RawEnumMonitor {
+                device_name: r"\\.\DISPLAY1".into(),
+                is_primary: true,
+                desktop_x: 0,
+                desktop_y: 0,
+                width: 1920,
+                height: 1080,
+                refresh_hz: 60,
+                dpi_scale_percent: 100,
+                is_virtual_idd: false,
+            },
+            RawEnumMonitor {
+                device_name: r"\\.\DISPLAY2".into(),
+                is_primary: false,
+                desktop_x: 1920,
+                desktop_y: 0,
+                width: 1920,
+                height: 1080,
+                refresh_hz: 60,
+                dpi_scale_percent: 100,
+                is_virtual_idd: true,
+            },
+        ];
+        let topology = gdi_topology_from_observation("test-gdi", Ok(monitors), None, false)
+            .expect("synthetic GDI observation");
+        assert!(!topology.displays[0].is_virtual_idd);
+        assert!(topology.displays[1].is_virtual_idd);
+        let command = VirtualDisplayCommand::ResizeMonitor {
+            display_id: 1,
+            width: 1280,
+            height: 720,
+            refresh_hz: 60,
+            dpi_scale_percent: 100,
+        };
+        let error = check_gdi_virtual_display_permission(&topology, &command)
+            .expect_err("identified indirect output must be refused before resize");
+        assert!(error.contains("virtual-display"), "{error}");
+    }
+
+    #[test]
+    fn dxgi_batch_binding_keeps_every_target_and_verifies_once() {
+        let (mut controller, topo) = reconcile_two_target_controller();
+        let mut fake = DesktopBatchFakeCapture::new(topo.clone());
+        let validated = bind_refreshed_dxgi_displays(&mut fake, &mut controller, &topo, topo.clone())
+            .expect("batch binding and verification succeed");
+        assert_eq!(fake.batch_targets.len(), 1);
+        let mut targets = fake.batch_targets[0].clone();
+        targets.sort_unstable();
+        assert_eq!(targets, vec![0, 100]);
+        assert!(
+            fake.reconfigure_calls.is_empty(),
+            "batch binding must not fall back to per-target reconfiguration: {:?}",
+            fake.reconfigure_calls
+        );
+        assert_eq!(fake.final_refreshes, 1);
+        assert_eq!(fake.verify_bindings.len(), 1);
+        let verified_keys: Vec<u32> = fake.verify_bindings[0].bound.keys().copied().collect();
+        assert_eq!(verified_keys, vec![0, 100]);
+        assert_eq!(fake.bound.len(), 2);
+        assert_eq!(validated.displays.len(), 2);
+        assert_eq!(controller.topology().displays.len(), 2);
+    }
+
+    #[test]
+    fn dxgi_final_binding_loss_prevents_commit_and_clears_report() {
+        let (mut controller, topo) = reconcile_two_target_controller();
+        let mut actual = topo.clone();
+        actual.displays[1].desktop_x = 2560;
+        let mut fake = DesktopBatchFakeCapture::new(actual.clone());
+        fake.lose_binding_on_final_refresh = Some(100);
+        let error = bind_refreshed_dxgi_displays(&mut fake, &mut controller, &topo, actual)
+            .expect_err("a binding lost before final verification must fail");
+        assert!(
+            error.contains("DXGI final capture binding verification failed"),
+            "{error}"
+        );
+        assert!(
+            error.contains("capture binding for display 100 disappeared after IDD rebinding"),
+            "{error}"
+        );
+        assert_eq!(fake.final_refreshes, 1);
+        assert_eq!(fake.verify_bindings.len(), 1);
+        assert!(fake.reconfigure_calls.is_empty());
+        assert_eq!(
+            controller.topology().displays[1].desktop_x, 1920,
+            "failed final verification must not commit the refreshed generation"
+        );
+        assert!(
+            controller.take_display_mapping_report().is_none(),
+            "failed final verification must clear the pending report"
+        );
+    }
+
+    #[test]
+    fn dxgi_unverifiable_batch_target_does_not_get_success_mapping() {
+        let (mut controller, topo) = reconcile_two_target_controller();
+        let mut fake = DesktopBatchFakeCapture::new(topo.clone());
+        fake.identities.remove(&100);
+        let validated =
+            bind_refreshed_dxgi_displays(&mut fake, &mut controller, &topo, topo.clone())
+                .expect("the healthy target still maps successfully");
+        assert_eq!(
+            validated
+                .displays
+                .iter()
+                .map(|display| display.display_id)
+                .collect::<Vec<_>>(),
+            vec![0]
+        );
+        assert_eq!(fake.verify_bindings.len(), 1);
+        assert_eq!(
+            fake.verify_bindings[0]
+                .bound
+                .keys()
+                .copied()
+                .collect::<Vec<_>>(),
+            vec![0]
+        );
+        let report = controller
+            .take_display_mapping_report()
+            .expect("mapping report remains available");
+        assert_eq!(report.entries.len(), 2);
+        assert_eq!(
+            report.entries[0].status,
+            prismadesk_proto::DisplayMappingStatus::Exact
+        );
+        assert_eq!(
+            report.entries[1].status,
+            prismadesk_proto::DisplayMappingStatus::Failed
+        );
+        assert!(report.entries[1].applied.is_none());
+        assert!(report.entries[1].detail.contains("capture binding failed"));
+    }
 
     struct AsyncFakeEncoder {
         restarts: usize,
@@ -4703,6 +5181,7 @@ mod tests {
                 height: 1080,
                 refresh_hz: 120,
                 dpi_scale_percent: 150,
+                is_virtual_idd: false,
             },
             RawEnumMonitor {
                 device_name: "\\\\.\\DISPLAY2".into(),
@@ -4713,6 +5192,7 @@ mod tests {
                 height: 1440,
                 refresh_hz: 60,
                 dpi_scale_percent: 100,
+                is_virtual_idd: false,
             },
         ];
         let observed = gdi_topology_from_observation(

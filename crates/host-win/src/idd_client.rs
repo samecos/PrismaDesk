@@ -10,7 +10,10 @@
 //! never written (`NotSent`), a write-only legacy pipe (`AcceptedUnverified`), a duplex write
 //! without a validated matching result (`WrittenUnverified`), and a matching `ok = true` result
 //! (`Applied`). Only `Applied` is a driver confirmation; pipe I/O success is never treated as
-//! monitor arrival or session ownership.
+//! monitor arrival or session ownership. A baseline driver's unknown-owned-verb envelope is
+//! recognized as a pre-execution rejection only when the raw JSON explicitly carries
+//! `display_id = 0`, `ok = false`, the matching owned `op` and `error = "invalid_command"`;
+//! omitted fields keep the write unverified because default values cannot prove rejection.
 //!
 //! On non-Windows targets `send_command` only returns an error, because the control pipe is a
 //! Windows named pipe.
@@ -191,12 +194,43 @@ pub fn parse_control_response(
     Ok(response)
 }
 
+/// Returns whether `raw` explicitly carries the exact baseline-driver rejection envelope for
+/// an unknown owned verb: raw JSON fields `display_id = 0`, `ok = false`, matching owned `op`
+/// and `error = "invalid_command"`, with the already-validated non-zero matching `request_id`.
+///
+/// The parsed response struct applies `#[serde(default)]`; checking the raw object is required
+/// so an omitted `display_id` or `ok` field cannot masquerade as an explicit rejection.
+fn is_explicit_legacy_owned_rejection(
+    raw: &serde_json::Value,
+    response: &IddControlResponse,
+    expected_op: &str,
+) -> bool {
+    let Some(object) = raw.as_object() else {
+        return false;
+    };
+    matches!(
+        expected_op,
+        "create_owned" | "resize_owned" | "remove_owned"
+    ) && object.get("display_id").and_then(serde_json::Value::as_u64) == Some(0)
+        && object.get("ok").and_then(serde_json::Value::as_bool) == Some(false)
+        && object.get("op").and_then(serde_json::Value::as_str) == Some(expected_op)
+        && object.get("error").and_then(serde_json::Value::as_str) == Some("invalid_command")
+        && response.request_id != 0
+        && !response.ok
+        && response.display_id == 0
+        && response.op == expected_op
+        && response.error == "invalid_command"
+}
+
 /// Classifies one newline-terminated duplex response line against the request identity.
 ///
 /// A response with a matching non-zero `request_id`, matching `op` and `display_id`, and
 /// `ok = true` becomes [`IddCommandOutcome::Applied`]. A fully matching `ok = false` response is
-/// [`IddCommandOutcome::Rejected`]. Any other response after the write was attempted is
-/// [`IddCommandOutcome::WrittenUnverified`] because the driver may already have acted.
+/// [`IddCommandOutcome::Rejected`], except that the baseline driver's unknown-owned-verb
+/// envelope maps to the stable [`IDD_OWNERSHIP_PROTOCOL_UNSUPPORTED`] pre-execution rejection
+/// only when every field of that envelope is explicitly present in the raw JSON. Any other
+/// response after the write was attempted is [`IddCommandOutcome::WrittenUnverified`] because
+/// the driver may already have acted.
 #[cfg(any(windows, test))]
 pub(crate) fn classify_control_response_line(
     line: &str,
@@ -204,7 +238,13 @@ pub(crate) fn classify_control_response_line(
     expected_op: &str,
     expected_display_id: u32,
 ) -> IddCommandOutcome {
-    let response: IddControlResponse = match serde_json::from_str(line.trim()) {
+    let raw: serde_json::Value = match serde_json::from_str(line.trim()) {
+        Ok(raw) => raw,
+        Err(err) => {
+            return IddCommandOutcome::WrittenUnverified(format!("invalid IDD response: {err}"));
+        }
+    };
+    let response: IddControlResponse = match serde_json::from_value(raw.clone()) {
         Ok(response) => response,
         Err(err) => {
             return IddCommandOutcome::WrittenUnverified(format!("invalid IDD response: {err}"));
@@ -221,17 +261,10 @@ pub(crate) fn classify_control_response_line(
             response.request_id
         ));
     }
-    // Baseline parsers reject an unknown owned op before decoding display_id. Only this exact
-    // envelope proves pre-execution rejection; all other identity mismatches remain unverified.
-    if !response.ok
-        && response.display_id == 0
-        && response.op == expected_op
-        && matches!(
-            expected_op,
-            "create_owned" | "resize_owned" | "remove_owned"
-        )
-        && response.error == "invalid_command"
-    {
+    // Baseline parsers reject an unknown owned op before decoding display_id. Only the exact
+    // envelope with explicitly present fields proves pre-execution rejection; omitted fields
+    // and all other identity mismatches remain unverified.
+    if is_explicit_legacy_owned_rejection(&raw, &response, expected_op) {
         return IddCommandOutcome::Rejected(IDD_OWNERSHIP_PROTOCOL_UNSUPPORTED.into());
     }
     if let Err(err) = validate_response_identity(&response, expected_op, expected_display_id) {
@@ -586,6 +619,122 @@ mod tests {
                 matches!(outcome, IddCommandOutcome::WrittenUnverified(_)),
                 "only the exact baseline failure envelope is compatible: {line}"
             );
+        }
+    }
+
+    #[test]
+    fn legacy_owned_envelope_requires_explicit_display_id_and_ok_fields() {
+        // Every owned verb must keep the full explicit baseline envelope classified as a
+        // pre-execution rejection, while any omitted field falls back to WrittenUnverified
+        // instead of relying on serde defaults for `display_id` and `ok`.
+        let envelopes = [
+            (
+                "create_owned",
+                r#"{"request_id":42,"op":"create_owned","display_id":0,"ok":false,"error":"invalid_command"}"#,
+            ),
+            (
+                "resize_owned",
+                r#"{"request_id":42,"op":"resize_owned","display_id":0,"ok":false,"error":"invalid_command"}"#,
+            ),
+            (
+                "remove_owned",
+                r#"{"request_id":42,"op":"remove_owned","display_id":0,"ok":false,"error":"invalid_command"}"#,
+            ),
+        ];
+        for (op, full) in envelopes {
+            let full_outcome = classify_control_response_line(full, 42, op, 100);
+            assert!(
+                matches!(&full_outcome, IddCommandOutcome::Rejected(reason) if reason == IDD_OWNERSHIP_PROTOCOL_UNSUPPORTED),
+                "{op} full explicit envelope must stay the narrow pre-execution rejection"
+            );
+
+            let missing_single = [
+                (
+                    "display_id",
+                    r#"{"request_id":42,"op":"OP","ok":false,"error":"invalid_command"}"#,
+                ),
+                (
+                    "ok",
+                    r#"{"request_id":42,"op":"OP","display_id":0,"error":"invalid_command"}"#,
+                ),
+                (
+                    "op",
+                    r#"{"request_id":42,"display_id":0,"ok":false,"error":"invalid_command"}"#,
+                ),
+                (
+                    "error",
+                    r#"{"request_id":42,"op":"OP","display_id":0,"ok":false}"#,
+                ),
+                (
+                    "request_id",
+                    r#"{"op":"OP","display_id":0,"ok":false,"error":"invalid_command"}"#,
+                ),
+            ];
+            for (field, template) in missing_single {
+                let line = template.replace("OP", op);
+                let outcome = classify_control_response_line(&line, 42, op, 100);
+                assert!(
+                    matches!(&outcome, IddCommandOutcome::WrittenUnverified(_)),
+                    "{op} missing {field} must remain WrittenUnverified: {line}"
+                );
+                assert!(!outcome.is_confirmed(), "{op} missing {field} must not confirm");
+                assert!(
+                    !outcome.is_pre_execution_rejection(),
+                    "{op} missing {field} must not claim a pre-execution rejection"
+                );
+            }
+
+            let missing_double = [
+                (
+                    "display_id+ok",
+                    r#"{"request_id":42,"op":"OP","error":"invalid_command"}"#,
+                ),
+                (
+                    "display_id+error",
+                    r#"{"request_id":42,"op":"OP","ok":false}"#,
+                ),
+                (
+                    "ok+error",
+                    r#"{"request_id":42,"op":"OP","display_id":0}"#,
+                ),
+            ];
+            for (fields, template) in missing_double {
+                let line = template.replace("OP", op);
+                let outcome = classify_control_response_line(&line, 42, op, 100);
+                assert!(
+                    matches!(&outcome, IddCommandOutcome::WrittenUnverified(_)),
+                    "{op} missing {fields} must remain WrittenUnverified: {line}"
+                );
+                assert!(!outcome.is_pre_execution_rejection());
+            }
+
+            // Wrong JSON types must not satisfy the explicit-field requirements either.
+            for (label, line) in [
+                (
+                    "string display_id",
+                    format!(
+                        r#"{{"request_id":42,"op":"{op}","display_id":"0","ok":false,"error":"invalid_command"}}"#
+                    ),
+                ),
+                (
+                    "numeric ok",
+                    format!(
+                        r#"{{"request_id":42,"op":"{op}","display_id":0,"ok":0,"error":"invalid_command"}}"#
+                    ),
+                ),
+                (
+                    "null ok",
+                    format!(
+                        r#"{{"request_id":42,"op":"{op}","display_id":0,"ok":null,"error":"invalid_command"}}"#
+                    ),
+                ),
+            ] {
+                let outcome = classify_control_response_line(&line, 42, op, 100);
+                assert!(
+                    matches!(&outcome, IddCommandOutcome::WrittenUnverified(_)),
+                    "{op} {label} must remain WrittenUnverified: {line}"
+                );
+            }
         }
     }
 
