@@ -6801,6 +6801,11 @@ enum TrackSlotReadiness {
 }
 
 /// Decides whether one sampled track snapshot may upload and bind to its target display.
+///
+/// Coverage note: the `Prebound` branch is exercised by the loopback takeover tests, while
+/// `Stale` is only reachable when the slot generation is replaced between sampling and this
+/// call and has no direct unit test; the generation checks at every commit point are what
+/// keep a stale sample from being uploaded or bound.
 fn track_slot_readiness(
     tracks: &MultiTrackSink,
     configured_target_id: Option<u32>,
