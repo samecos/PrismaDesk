@@ -936,8 +936,13 @@ impl Viewer {
             // Consume the takeover marker under the tracks lock and take the preserved pending
             // frame before the sink is attached. The marker is registered by `allow_track`
             // itself, so a compatible takeover is replayed even when the UI never sampled
-            // `Prebound`; taking before attaching ensures a frame published after sink
-            // attachment is delivered by the sink and never explicitly replayed a second time.
+            // `Prebound`; taking before attaching ensures that a frame published after this
+            // function attaches the sink is delivered by the sink and not replayed by it as
+            // well. The satellite sync that runs earlier in the same UI tick can already have
+            // attached the sink, so a frame published between that sync and this take can
+            // still reach the satellite window twice (once through the sink, once through the
+            // explicit replay); it carries the current track generation, so no stale frame or
+            // wrong-generation receipt is involved.
             let takeover_replay = self
                 .remote
                 .tracks

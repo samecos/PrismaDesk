@@ -996,6 +996,10 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
     /// Maximum time the manager blocks waiting for a window thread to finish teardown.
     const WINDOW_SHUTDOWN_WAIT: Duration = Duration::from_millis(150);
     /// Maximum number of timed-out window threads retained for background reaping.
+    ///
+    /// This only bounds how many retired threads are kept for reaping and therefore when a
+    /// new window thread may be spawned. It does not terminate threads that are already stuck
+    /// and is not a hard cap on the total number of window threads.
     const MAX_UNREAPED_WINDOW_THREADS: usize = 16;
 
     /// One window thread that outlived the bounded join budget and must be reaped later.
