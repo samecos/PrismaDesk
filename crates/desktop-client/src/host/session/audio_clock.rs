@@ -11,12 +11,19 @@ pub(super) struct AudioPtsRebaser {
     capture_origin_pts_us: Option<u64>,
     session_origin_pts_us: u64,
     last_pts_us: Option<u64>,
+    generation: u32,
 }
 
 impl AudioPtsRebaser {
     /// Starts a new capturer generation without clearing the session monotonicity guard.
     pub(super) fn restart(&mut self) {
         self.capture_origin_pts_us = None;
+        self.generation = self.generation.saturating_add(1);
+    }
+
+    /// Returns the non-zero generation of the current capturer, or zero before the first restart.
+    pub(super) fn generation(&self) -> u32 {
+        self.generation
     }
 
     /// Returns a session-relative PTS for one captured packet.
@@ -66,6 +73,7 @@ mod tests {
                 frame_duration_us: 5_000,
                 capture_pts_us,
                 payload: vec![0; 960],
+                generation: 0,
             }
         }
     }
@@ -79,8 +87,9 @@ mod tests {
 
         // One initially delayed start followed by five mute/reopen cycles. Each generation
         // models 30 seconds of stable 5 ms packets without sleeping or opening an audio device.
-        for _generation in 0..=5 {
+        for generation in 0..=5 {
             rebaser.restart();
+            assert_eq!(rebaser.generation(), generation + 1);
             let mut capturer = FakeAudioCapturer { next_pts_us: 1 };
             for packet_index in 0..6_000u64 {
                 if packet_index > 0 {
@@ -88,6 +97,8 @@ mod tests {
                 }
                 let mut packet = capturer.next_packet();
                 packet.capture_pts_us = rebaser.stamp(packet.capture_pts_us, session_pts_us);
+                packet.generation = rebaser.generation();
+                assert_eq!(packet.generation, generation + 1);
                 assert!(packet.capture_pts_us > last_pts_us);
                 assert_eq!(packet.capture_pts_us, session_pts_us);
                 last_pts_us = packet.capture_pts_us;

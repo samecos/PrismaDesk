@@ -611,6 +611,8 @@ impl AudioCaptureBackend for VirtualSilentAudioCapturer {
             frame_duration_us: self.config.frame_duration_us,
             capture_pts_us: pts,
             payload,
+            // The session transport stamps the capture epoch before sending.
+            generation: 0,
         }))
     }
 }
@@ -1024,6 +1026,8 @@ pub mod windows_wasapi {
                 frame_duration_us: self.resampler.frame_duration_us(),
                 capture_pts_us: monotonic_pts,
                 payload,
+                // The session transport stamps the capture epoch before sending.
+                generation: 0,
             }))
         }
     }

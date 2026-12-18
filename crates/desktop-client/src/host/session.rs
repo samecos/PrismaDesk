@@ -4774,9 +4774,12 @@ fn media_loop<S: ControlSend + Send + 'static>(
                 sample_rate_hz,
                 channels,
             }) => {
-                audio_pts.restart();
-                if let Err(err) = backend.configure_audio(enabled, codec, sample_rate_hz, channels)
-                {
+                let configured = backend.configure_audio(enabled, codec, sample_rate_hz, channels);
+                if configured.is_ok() && enabled {
+                    // The old capturer and its buffers were dropped by configure_audio.
+                    audio_pts.restart();
+                }
+                if let Err(err) = configured {
                     warn!("configure_audio failed: {err}");
                 }
             }
@@ -5335,6 +5338,7 @@ fn media_loop<S: ControlSend + Send + 'static>(
                 };
                 let session_pts_us = session_epoch.elapsed().as_micros() as u64;
                 pkt.capture_pts_us = audio_pts.stamp(pkt.capture_pts_us, session_pts_us);
+                pkt.generation = audio_pts.generation();
                 let _ = audio_tx.try_send((epoch, pkt));
             }
 
