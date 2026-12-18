@@ -76,7 +76,7 @@ use prismadesk_proto::{
     AudioPacket, ChannelKind, ControlAckPacket, ControlMessage, CursorFastUpdate,
     EndpointCandidate, InputEvent, NatType, ProtoError, RelayAllocation, RelayControlPacket,
     ReliableControlHeader, StunProbeMessage, TransportTier, VideoShardHeader, WireHeader,
-    decode_bincode, encode_bincode,
+    decode_audio_packet, decode_bincode, encode_audio_packet, encode_bincode,
 };
 
 use crate::{
@@ -1383,7 +1383,9 @@ impl HybridSessionTransport {
     /// `MAX_FRAGMENTED_MESSAGE_BYTES` or the reliable send queue is full, and send errors from
     /// the active path.
     pub async fn send_control(&self, msg: &ControlMessage) -> Result<(), NetError> {
-        self.send_control_with_admission(msg).await?.first_send_result
+        self.send_control_with_admission(msg)
+            .await?
+            .first_send_result
     }
 
     /// Admits a reliable recovery control message, distinguishing pre-admission rejection from
@@ -1604,7 +1606,7 @@ impl HybridSessionTransport {
     ///
     /// Propagates encoding, size-limit and send errors.
     pub async fn send_audio(&self, audio: &AudioPacket) -> Result<(), NetError> {
-        let body = encode_bincode(audio)?;
+        let body = encode_audio_packet(audio)?;
         self.send_fragmentable(ChannelKind::AudioFrame, true, &body)
             .await
     }
@@ -2267,7 +2269,7 @@ impl HybridSessionTransport {
                         } else {
                             plain
                         };
-                        let audio: AudioPacket = decode_bincode(&body)?;
+                        let audio = decode_audio_packet(&body)?;
                         Ok(Some(InboundMediaEvent::Audio(audio)))
                     }
                     ChannelKind::CursorFastPath => {
@@ -2596,7 +2598,7 @@ pub fn uses_unreliable_control_path(msg: &ControlMessage) -> bool {
 mod tests {
     use super::*;
     use crate::DeviceIdentity;
-    use prismadesk_proto::VideoFeedback;
+    use prismadesk_proto::{AudioCaptureScope, AudioCodec, VideoFeedback};
 
     fn reliable_control_datagram(
         cipher: &SessionCipher,
@@ -2630,6 +2632,177 @@ mod tests {
         )
     }
 
+    #[derive(serde::Serialize)]
+    struct LegacyAudioPacket {
+        sequence: u32,
+        codec: AudioCodec,
+        scope: AudioCaptureScope,
+        sample_rate_hz: u32,
+        channels: u8,
+        frame_duration_us: u32,
+        capture_pts_us: u64,
+        payload: Vec<u8>,
+    }
+
+    fn generation_test_packet(scope: AudioCaptureScope, generation: u32) -> AudioPacket {
+        AudioPacket {
+            sequence: 80,
+            codec: AudioCodec::PcmI16Lossless,
+            scope,
+            sample_rate_hz: 48_000,
+            channels: 2,
+            frame_duration_us: 10_000,
+            capture_pts_us: 900_000,
+            payload: vec![1, 2, 3, 4],
+            generation,
+        }
+    }
+
+    fn sealed_audio_datagram(
+        cipher: &SessionCipher,
+        session_id: u64,
+        packet_seq: u64,
+        body: &[u8],
+    ) -> Bytes {
+        let header = WireHeader::new(
+            ChannelKind::AudioFrame,
+            WireHeader::FLAG_ENCRYPTED | WireHeader::FLAG_URGENT,
+            session_id,
+            packet_seq,
+            0,
+        );
+        Bytes::from(
+            cipher
+                .seal_datagram(header, body)
+                .expect("seal audio datagram"),
+        )
+    }
+
+    #[tokio::test]
+    async fn audio_generation_survives_udp_and_tcp_relay_receive_paths() {
+        let client_key = DeviceIdentity::generate();
+        let host_key = DeviceIdentity::generate();
+        let session_id = 0x0A0D_0E04;
+        let client_sock = Arc::new(HybridSessionTransport::bind_any_ipv4(0).unwrap());
+        let host_sock = Arc::new(HybridSessionTransport::bind_any_ipv4(0).unwrap());
+        let client_addr = SocketAddr::new(
+            Ipv4Addr::LOCALHOST.into(),
+            client_sock.local_addr().unwrap().port(),
+        );
+        let host_addr = SocketAddr::new(
+            Ipv4Addr::LOCALHOST.into(),
+            host_sock.local_addr().unwrap().port(),
+        );
+        let client_cipher = Arc::new(
+            SessionCipher::from_ecdh(&client_key, &host_key.public_bytes(), session_id, true)
+                .unwrap(),
+        );
+        let host_cipher = Arc::new(
+            SessionCipher::from_ecdh(&host_key, &client_key.public_bytes(), session_id, false)
+                .unwrap(),
+        );
+        let client_tx = Arc::new(HybridSessionTransport::new(
+            client_sock,
+            session_id,
+            "client",
+            Arc::clone(&client_cipher),
+            7,
+        ));
+        let host_tx = Arc::new(HybridSessionTransport::new(
+            host_sock,
+            session_id,
+            "host",
+            Arc::clone(&host_cipher),
+            7,
+        ));
+        client_tx.set_direct_peer(host_addr, TransportTier::LanDirect);
+        host_tx.set_direct_peer(client_addr, TransportTier::LanDirect);
+
+        // A legacy reverse-audio packet keeps its prefix and decodes as generation zero over UDP.
+        let legacy_reverse = LegacyAudioPacket {
+            sequence: 77,
+            codec: AudioCodec::PcmI16Lossless,
+            scope: AudioCaptureScope::ClientMicrophoneReverse,
+            sample_rate_hz: 48_000,
+            channels: 2,
+            frame_duration_us: 10_000,
+            capture_pts_us: 800_000,
+            payload: vec![7, 7],
+        };
+        client_tx
+            .send_fragmentable(
+                ChannelKind::AudioFrame,
+                true,
+                &encode_bincode(&legacy_reverse).expect("encode legacy reverse audio"),
+            )
+            .await
+            .expect("send legacy reverse audio over UDP");
+        let event = tokio::time::timeout(Duration::from_secs(2), host_tx.recv_event())
+            .await
+            .expect("legacy UDP audio")
+            .expect("decode legacy UDP audio");
+        match event {
+            InboundMediaEvent::Audio(packet) => {
+                assert_eq!(packet.sequence, 77);
+                assert_eq!(packet.scope, AudioCaptureScope::ClientMicrophoneReverse);
+                assert_eq!(packet.generation, 0);
+            }
+            other => panic!("expected legacy UDP audio, got {other:?}"),
+        }
+
+        let udp_packet = generation_test_packet(AudioCaptureScope::SystemGlobal, 4);
+        host_tx
+            .send_audio(&udp_packet)
+            .await
+            .expect("send generation audio over UDP");
+        let event = tokio::time::timeout(Duration::from_secs(2), client_tx.recv_event())
+            .await
+            .expect("new UDP audio")
+            .expect("decode new UDP audio");
+        match event {
+            InboundMediaEvent::Audio(packet) => assert_eq!(packet, udp_packet),
+            other => panic!("expected new UDP audio, got {other:?}"),
+        }
+
+        // Feed the same post-framing queue used by RelayTls443 so recv_event takes Step::Tcp.
+        let (tcp_tx, tcp_rx) = mpsc::channel(2);
+        *host_tx.tcp_inbound_rx.lock().await = Some(tcp_rx);
+        let relay_addr: SocketAddr = "127.0.0.1:24443".parse().unwrap();
+        let legacy_body = encode_bincode(&legacy_reverse).expect("encode legacy TCP audio");
+        tcp_tx
+            .send((
+                sealed_audio_datagram(&client_cipher, session_id, 100, &legacy_body),
+                relay_addr,
+            ))
+            .await
+            .expect("queue legacy TCP audio");
+        let new_tcp_packet = generation_test_packet(AudioCaptureScope::ClientMicrophoneReverse, 6);
+        let new_body = encode_audio_packet(&new_tcp_packet).expect("encode new TCP audio");
+        tcp_tx
+            .send((
+                sealed_audio_datagram(&client_cipher, session_id, 101, &new_body),
+                relay_addr,
+            ))
+            .await
+            .expect("queue new TCP audio");
+
+        let event = tokio::time::timeout(Duration::from_secs(2), host_tx.recv_event())
+            .await
+            .expect("legacy TCP audio")
+            .expect("decode legacy TCP audio");
+        match event {
+            InboundMediaEvent::Audio(packet) => assert_eq!(packet.generation, 0),
+            other => panic!("expected legacy TCP audio, got {other:?}"),
+        }
+        let event = tokio::time::timeout(Duration::from_secs(2), host_tx.recv_event())
+            .await
+            .expect("new TCP audio")
+            .expect("decode new TCP audio");
+        match event {
+            InboundMediaEvent::Audio(packet) => assert_eq!(packet, new_tcp_packet),
+            other => panic!("expected new TCP audio, got {other:?}"),
+        }
+    }
 
     #[tokio::test]
     async fn recovery_admission_rejects_unreliable_messages_without_sending() {
@@ -2659,7 +2832,12 @@ mod tests {
             }]),
         ];
         for message in messages {
-            assert!(transport.admit_control_for_recovery(&message).await.is_err());
+            assert!(
+                transport
+                    .admit_control_for_recovery(&message)
+                    .await
+                    .is_err()
+            );
         }
         let mut datagram = [0u8; 2_048];
         assert!(
@@ -2670,11 +2848,17 @@ mod tests {
         assert_eq!(transport.next_reliable_control_seq_for_test(), 1);
 
         // The unchanged legacy API still sends the same Ping through its unreliable liveness path.
-        transport.send_control(&ping).await.expect("legacy Ping send");
-        tokio::time::timeout(Duration::from_millis(200), receiver.recv_from(&mut datagram))
+        transport
+            .send_control(&ping)
             .await
-            .expect("legacy Ping datagram")
-            .expect("receive legacy Ping");
+            .expect("legacy Ping send");
+        tokio::time::timeout(
+            Duration::from_millis(200),
+            receiver.recv_from(&mut datagram),
+        )
+        .await
+        .expect("legacy Ping datagram")
+        .expect("receive legacy Ping");
         assert_eq!(transport.pending_reliable_control_count(), 0);
         assert_eq!(transport.next_reliable_control_seq_for_test(), 1);
     }
@@ -2703,11 +2887,18 @@ mod tests {
                     },
                 );
             }
-            transport.has_pending_reliable.store(true, Ordering::Release);
+            transport
+                .has_pending_reliable
+                .store(true, Ordering::Release);
         }
         let message = ControlMessage::VideoFeedback(VideoFeedback::RequestKeyframe { track_id: 9 });
 
-        assert!(transport.admit_control_for_recovery(&message).await.is_err());
+        assert!(
+            transport
+                .admit_control_for_recovery(&message)
+                .await
+                .is_err()
+        );
         assert_eq!(
             transport.pending_reliable_control_count(),
             MAX_PENDING_RELIABLE_CONTROL_MESSAGES

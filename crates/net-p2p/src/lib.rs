@@ -805,6 +805,7 @@ mod tests {
             frame_duration_us: 20_000,
             capture_pts_us: 123_456_789,
             payload: pcm_payload,
+            generation: 9,
         };
         let expected_audio = audio.clone();
         client_tx.send_audio(&audio).await.unwrap();
