@@ -197,6 +197,7 @@ typedef void (*PrismaCursorCallback)(
  * @param frame_duration_us  Frame duration in microseconds.
  * @param data_ptr           Encoded audio payload, valid only during the call.
  * @param data_len           Length of `data_ptr` in bytes.
+ * @param generation         Capture generation; 0 = legacy sender without generation isolation.
  */
 typedef void (*PrismaAudioCallback)(
     void* user_data,
@@ -206,7 +207,8 @@ typedef void (*PrismaAudioCallback)(
     uint8_t channels,
     uint32_t frame_duration_us,
     const uint8_t* data_ptr,
-    size_t data_len
+    size_t data_len,
+    uint32_t generation
 );
 
 /* Lifecycle */

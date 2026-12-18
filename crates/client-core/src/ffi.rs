@@ -116,7 +116,8 @@ pub type PrismaCursorCallback = extern "C" fn(
 /// Invoked on a session runtime thread; `data_ptr` is valid only during the call. `user_data`
 /// is passed back from registration; `codec` is `0 = Opus` or `1 = PcmI16Lossless`; `sequence` is
 /// the frame sequence number, `sample_rate_hz` the sample rate, `channels` the channel count,
-/// and `frame_duration_us` the frame duration in microseconds.
+/// and `frame_duration_us` the frame duration in microseconds. `generation` is zero for a
+/// legacy sender and otherwise identifies the capture stream after client-core filtering.
 pub type PrismaAudioCallback = extern "C" fn(
     user_data: *mut c_void,
     sequence: u32,
@@ -126,6 +127,7 @@ pub type PrismaAudioCallback = extern "C" fn(
     frame_duration_us: u32,
     data_ptr: *const u8,
     data_len: usize,
+    generation: u32,
 );
 
 /// Stored video callback and its opaque user data; absence of a registration is `None` in the
@@ -324,6 +326,7 @@ impl PrismaClientHandle {
                         audio.frame_duration_us,
                         audio.payload.as_ptr(),
                         audio.payload.len(),
+                        audio.generation,
                     );
                 }
             })),

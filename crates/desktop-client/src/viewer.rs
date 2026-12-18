@@ -1713,12 +1713,21 @@ pub fn build_callbacks(
     });
 
     let track_control = Arc::clone(&tracks);
+    let audio_generation = Arc::new(Mutex::new(None::<u32>));
     SessionCallbacks {
         on_video_frame: Some(Arc::new(move |frame| {
             tracks.push_assembled_frame(frame);
         })),
         on_cursor,
         on_audio: Some(Arc::new(move |pkt| {
+            if pkt.generation != 0 {
+                let mut current = audio_generation.lock();
+                match *current {
+                    Some(generation) if pkt.generation < generation => return,
+                    Some(generation) if pkt.generation == generation => {}
+                    Some(_) | None => *current = Some(pkt.generation),
+                }
+            }
             audio_packets_received.fetch_add(1, Ordering::Relaxed);
             audio_last_pts_us.store(pkt.capture_pts_us, Ordering::Relaxed);
             if audio_tx.try_send(pkt.clone()).is_err() {
@@ -2611,10 +2620,27 @@ mod tests {
             frame_duration_us: 10_000,
             capture_pts_us: 987_654,
             payload: vec![1, 2, 3, 4],
+            generation: 2,
         });
         assert_eq!(audio_recv.load(Ordering::Relaxed), 1);
         assert_eq!(audio_pts.load(Ordering::Relaxed), 987_654);
         assert_eq!(audio_rx.try_recv().expect("queued audio").sequence, 7);
+
+        // A direct callback regression check: stale generations do not update counters or PTS.
+        audio_cb(&AudioPacket {
+            sequence: 8,
+            codec: AudioCodec::Opus,
+            scope: AudioCaptureScope::SystemGlobal,
+            sample_rate_hz: 48_000,
+            channels: 2,
+            frame_duration_us: 10_000,
+            capture_pts_us: 999_999_999,
+            payload: vec![5, 6],
+            generation: 1,
+        });
+        assert_eq!(audio_recv.load(Ordering::Relaxed), 1);
+        assert_eq!(audio_pts.load(Ordering::Relaxed), 987_654);
+        assert!(audio_rx.try_recv().is_err());
 
         callbacks.emit_ui(UiEvent::ClipboardReceived {
             payload: ClipboardPayload::PlainText("matrix-clipboard".into()),
