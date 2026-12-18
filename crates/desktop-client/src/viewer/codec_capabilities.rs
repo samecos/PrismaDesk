@@ -79,7 +79,9 @@ fn declared_420_caps(probe: Decoder420Probe) -> Chroma420Caps {
 mod tests {
     use super::*;
     use crate::decode::DecodeSupport::{Supported, Unknown, Unsupported};
-    use crate::decode::Decoder420Probe;
+    use crate::decode::{DecodeGate, Decoder420Probe, decode_capabilities_for_host};
+    use crate::viewer::EncodedChunk;
+    use prismadesk_proto::{ChromaFormat, VideoCodec};
 
     fn probe(
         h264: DecodeSupport,
@@ -282,6 +284,53 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn legacy_host_gate_ignores_unsent_v2_bits_for_unknown_h264_with_confirmed_hevc() {
+        let spec = non_macos(
+            60,
+            false,
+            true,
+            false,
+            probe(Unknown, Supported, Unsupported),
+        );
+        assert_eq!(
+            spec.supports_420,
+            Some(Chroma420Caps {
+                h264: false,
+                hevc: true,
+                av1: false,
+            })
+        );
+        let accepts = |capabilities, codec, chroma| {
+            let chunk = EncodedChunk {
+                track_id: 1,
+                frame_id: 1,
+                bitstream: Vec::new().into(),
+                aux_chroma_bitstream: None,
+                width: 64,
+                height: 64,
+                is_keyframe: true,
+                is_intra_refresh: false,
+                codec,
+                chroma,
+            };
+            DecodeGate::from_capabilities(Some(capabilities)).accepts(&chunk)
+        };
+
+        let legacy = decode_capabilities_for_host(spec, Some("Legacy GPU"));
+        assert!(accepts(legacy, VideoCodec::H264, ChromaFormat::Yuv420));
+        assert!(accepts(
+            legacy,
+            VideoCodec::H264,
+            ChromaFormat::Yuv444DualNv12
+        ));
+
+        let v2 = decode_capabilities_for_host(spec, Some("Test GPU;caps=420v2"));
+        assert!(!accepts(v2, VideoCodec::H264, ChromaFormat::Yuv420));
+        assert!(!accepts(v2, VideoCodec::H264, ChromaFormat::Yuv444DualNv12));
+        assert!(accepts(v2, VideoCodec::Hevc, ChromaFormat::Yuv420));
     }
 
     #[test]

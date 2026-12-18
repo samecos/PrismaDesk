@@ -44,7 +44,9 @@ mod media_flow;
 pub(crate) mod track_metrics;
 
 use crate::config::AppConfig;
-use crate::decode::{DecodeGate, Decoder, FrameSlot, KeyframeCallback};
+use crate::decode::{
+    DecodeGate, Decoder, FrameSlot, KeyframeCallback, decode_capabilities_for_host,
+};
 use crate::satellite_win::LocalMonitorRect;
 use crate::ui::display_switch::DisplaySubscription;
 
@@ -1480,7 +1482,10 @@ pub(crate) async fn connect_with_recovery(
         cfg.max_fps,
         crate::decode::find_ffmpeg(&cfg.ffmpeg).is_some(),
     );
-    sinks.tracks.set_decode_capabilities(capabilities);
+    // The peer type is unknown until AuthResult; start with the legacy-compatible gate view.
+    sinks
+        .tracks
+        .set_decode_capabilities(decode_capabilities_for_host(capabilities, None));
     let view_mode = SessionViewMode::FullDesktop {
         active_display_ids: Vec::new(),
     };
@@ -1580,7 +1585,13 @@ pub(crate) async fn connect_with_recovery(
         // write; the callback copy above is only a fallback.
         let snapshot = session.stats();
         match snapshot.state {
-            SessionConnectionState::Connected => break,
+            SessionConnectionState::Connected => {
+                tracks.set_decode_capabilities(decode_capabilities_for_host(
+                    capabilities,
+                    Some(&snapshot.host_gpu_name),
+                ));
+                break;
+            }
             SessionConnectionState::Failed | SessionConnectionState::Disconnected => {
                 session.disconnect();
                 let detail = snapshot

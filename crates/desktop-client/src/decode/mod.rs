@@ -304,7 +304,7 @@ impl RunSubmissionTokens {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)]
+#[cfg(test)]
 pub enum DualSubmissionMatch {
     /// Both callbacks belong to the chunk currently being decoded.
     Current,
@@ -315,7 +315,7 @@ pub enum DualSubmissionMatch {
 }
 
 /// Matches callback tags generated from one shared outer Dual-NV12 submission token.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn match_dual_submissions(
     primary_submission: u64,
     aux_submission: u64,
@@ -976,6 +976,23 @@ pub fn probe_420_decoders() -> Option<Decoder420Probe> {
     }
 }
 
+/// Returns the decode-capability view actually advertised to one host.
+///
+/// Before authentication the peer type is unknown, so the initial gate uses legacy inference.
+/// Hosts without the V2 capability marker receive only legacy fields, so their local gates must
+/// also ignore unsent explicit V2 bits. V2 hosts are gated by the explicit bits verbatim.
+pub(crate) fn decode_capabilities_for_host(
+    mut spec: ClientCodecCapabilitiesSpec,
+    host_gpu_name: Option<&str>,
+) -> ClientCodecCapabilitiesSpec {
+    let host_supports_v2 =
+        host_gpu_name.is_some_and(prismadesk_proto::host_supports_client_codec_caps_v2);
+    if !host_supports_v2 {
+        spec.supports_420 = None;
+    }
+    spec
+}
+
 /// Decode-side snapshot of the capabilities this client advertised to the host.
 ///
 /// Mirrors the host negotiator's view of the same bits, so the decode gate drops exactly the
@@ -1412,6 +1429,165 @@ mod tests {
         assert!(!v2_none.allows_format_tag(0x22));
         assert!(!v2_none.allows_format_tag(0x02));
         assert!(!v2_none.allows_format_tag(0x12));
+    }
+
+    #[test]
+    fn decode_gate_host_views_match_legacy_and_v2_advertisements() {
+        let spec = ClientCodecCapabilitiesSpec {
+            supports_hevc_444_hw: true,
+            supports_av1_444_hw: false,
+            supports_dual_nv12_shader: true,
+            supports_hdr10: false,
+            max_refresh_hz: 120,
+            supports_420: Some(Chroma420Caps {
+                h264: false,
+                hevc: false,
+                av1: true,
+            }),
+        };
+        let legacy_spec = decode_capabilities_for_host(spec, Some("Legacy GPU"));
+        let v2_spec = decode_capabilities_for_host(spec, Some("Test GPU;caps=420v2"));
+        assert_eq!(legacy_spec.supports_420, None);
+        assert_eq!(v2_spec, spec);
+
+        let cases = [
+            (VideoCodec::H264, ChromaFormat::Yuv420, true, false),
+            (VideoCodec::Hevc, ChromaFormat::Yuv420, true, false),
+            (VideoCodec::Av1, ChromaFormat::Yuv420, false, true),
+            (
+                VideoCodec::H264,
+                ChromaFormat::Yuv444DualNv12,
+                true,
+                false,
+            ),
+            (
+                VideoCodec::Hevc,
+                ChromaFormat::Yuv444DualNv12,
+                true,
+                false,
+            ),
+            (
+                VideoCodec::Av1,
+                ChromaFormat::Yuv444DualNv12,
+                false,
+                true,
+            ),
+            (
+                VideoCodec::H264,
+                ChromaFormat::Yuv444Native,
+                false,
+                false,
+            ),
+            (
+                VideoCodec::Hevc,
+                ChromaFormat::Yuv444Native,
+                true,
+                true,
+            ),
+            (
+                VideoCodec::Av1,
+                ChromaFormat::Yuv444Native,
+                false,
+                false,
+            ),
+        ];
+        for (codec, chroma, legacy_expected, v2_expected) in cases {
+            let frame = chunk(codec, chroma);
+            let mut legacy = DecodeGate::from_capabilities(Some(legacy_spec));
+            let mut v2 = DecodeGate::from_capabilities(Some(v2_spec));
+            assert_eq!(
+                legacy.accepts(&frame),
+                legacy_expected,
+                "legacy gate mismatch for {codec:?} {chroma:?}"
+            );
+            assert_eq!(
+                v2.accepts(&frame),
+                v2_expected,
+                "V2 gate mismatch for {codec:?} {chroma:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn decode_gate_host_view_without_explicit_bits_preserves_legacy_inference() {
+        let spec = ClientCodecCapabilitiesSpec {
+            supports_hevc_444_hw: true,
+            supports_av1_444_hw: false,
+            supports_dual_nv12_shader: true,
+            supports_hdr10: false,
+            max_refresh_hz: 120,
+            supports_420: None,
+        };
+        for host in [None, Some("Legacy GPU"), Some("Test GPU;caps=420v2")] {
+            let view = decode_capabilities_for_host(spec, host);
+            assert_eq!(view, spec, "host view changed for {host:?}");
+            for (codec, chroma, expected) in [
+                (VideoCodec::H264, ChromaFormat::Yuv420, true),
+                (VideoCodec::Hevc, ChromaFormat::Yuv420, true),
+                (VideoCodec::Av1, ChromaFormat::Yuv420, false),
+                (VideoCodec::H264, ChromaFormat::Yuv444DualNv12, true),
+                (VideoCodec::Hevc, ChromaFormat::Yuv444DualNv12, true),
+                (VideoCodec::Av1, ChromaFormat::Yuv444DualNv12, false),
+                (VideoCodec::H264, ChromaFormat::Yuv444Native, false),
+                (VideoCodec::Hevc, ChromaFormat::Yuv444Native, true),
+                (VideoCodec::Av1, ChromaFormat::Yuv444Native, false),
+            ] {
+                let mut gate = DecodeGate::from_capabilities(Some(view));
+                assert_eq!(
+                    gate.accepts(&chunk(codec, chroma)),
+                    expected,
+                    "legacy inference mismatch for {host:?} {codec:?} {chroma:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn decode_gate_re_evaluates_host_view_before_auth_and_across_reconnects() {
+        let spec = ClientCodecCapabilitiesSpec {
+            supports_hevc_444_hw: false,
+            supports_av1_444_hw: false,
+            supports_dual_nv12_shader: true,
+            supports_hdr10: false,
+            max_refresh_hz: 60,
+            supports_420: Some(Chroma420Caps {
+                h264: false,
+                hevc: true,
+                av1: false,
+            }),
+        };
+        let h264 = chunk(VideoCodec::H264, ChromaFormat::Yuv420);
+        let h264_dual = chunk(VideoCodec::H264, ChromaFormat::Yuv444DualNv12);
+        let hevc = chunk(VideoCodec::Hevc, ChromaFormat::Yuv420);
+        let v2 = Some("Test GPU;caps=420v2");
+
+        let mut gate =
+            DecodeGate::from_capabilities(Some(decode_capabilities_for_host(spec, None)));
+        assert!(gate.accepts(&h264), "pre-auth must keep legacy H.264");
+        assert!(
+            gate.accepts(&h264_dual),
+            "pre-auth must keep legacy Dual-NV12"
+        );
+        assert!(
+            !gate.accepts(&hevc),
+            "pre-auth HEVC follows its native 4:4:4 bit"
+        );
+
+        for (host, h264_expected, hevc_expected) in [
+            (v2, false, true),
+            (Some("Legacy GPU"), true, false),
+            (v2, false, true),
+            (None, true, false),
+        ] {
+            gate.set_declared(decode_capabilities_for_host(spec, host));
+            assert_eq!(gate.accepts(&h264), h264_expected, "H.264 for {host:?}");
+            assert_eq!(
+                gate.accepts(&h264_dual),
+                h264_expected,
+                "H.264 Dual-NV12 for {host:?}"
+            );
+            assert_eq!(gate.accepts(&hevc), hevc_expected, "HEVC for {host:?}");
+        }
     }
 
     #[test]
