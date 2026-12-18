@@ -984,6 +984,7 @@ pub mod windows_dxgi {
     use std::cell::RefCell;
     use std::collections::{BTreeMap, BTreeSet};
     use std::ffi::c_void;
+    use std::sync::{Mutex, OnceLock};
 
     use prismadesk_proto::{
         CursorFastUpdate, CursorPixelFormat, CursorShapePayload, DirtyRect, DisplayDescriptor,
@@ -1656,29 +1657,86 @@ pub mod windows_dxgi {
 
     /// Finds the unique QDC path whose source is the given DXGI adapter LUID and GDI name.
     ///
-    /// Zero matches and duplicate/ambiguous matches both fail closed: an output without exactly
-    /// one active path cannot be positively associated with a monitor identity.
+    /// The adapter LUID and the GDI name normally both have to match. Some machines report a
+    /// different adapter LUID for the same output through DXGI than through QueryDisplayConfig
+    /// (one GPU enumerated under several LUIDs, for example), so when no active path carries the
+    /// DXGI adapter LUID the unique path with the same GDI source name is used instead. GDI source
+    /// names are unique among the active paths of a session, and the caller still proves the
+    /// monitor identity from the returned path's monitor device path and ContainerId, so zero
+    /// matches and duplicate/ambiguous matches keep failing closed.
     fn find_monitor_path_for_dxgi_output(
         paths: &[QdcMonitorPath],
         adapter_luid: &LUID,
         device_name: &str,
     ) -> Result<QdcMonitorPath, String> {
-        let matches: Vec<&QdcMonitorPath> = paths
+        let on_adapter: Vec<&QdcMonitorPath> = paths
             .iter()
             .filter(|path| {
                 same_luid(&path.source_adapter_luid, adapter_luid)
                     && path.source_device_name.eq_ignore_ascii_case(device_name)
             })
             .collect();
-        match matches.as_slice() {
-            [path] => Ok((*path).clone()),
+        match on_adapter.as_slice() {
+            [path] => return Ok((*path).clone()),
+            [] => {}
+            _ => {
+                return Err(format!(
+                    "DXGI output {device_name} has {} ambiguous QDC monitor paths",
+                    on_adapter.len()
+                ));
+            }
+        }
+        let by_name: Vec<&QdcMonitorPath> = paths
+            .iter()
+            .filter(|path| path.source_device_name.eq_ignore_ascii_case(device_name))
+            .collect();
+        match by_name.as_slice() {
+            [path] => {
+                report_adapter_luid_mismatch(device_name, adapter_luid, &path.source_adapter_luid);
+                Ok((*path).clone())
+            }
             [] => Err(format!(
                 "DXGI output {device_name} has no active QDC monitor path"
             )),
             _ => Err(format!(
-                "DXGI output {device_name} has {} ambiguous QDC monitor paths",
-                matches.len()
+                "DXGI output {device_name} has {} ambiguous QDC monitor paths on other adapter LUIDs",
+                by_name.len()
             )),
+        }
+    }
+
+    /// Adapter-LUID mismatches already reported at `warn` level. A machine that always needs the
+    /// name fallback would otherwise log every output again on each topology refresh.
+    static REPORTED_LUID_MISMATCHES: OnceLock<Mutex<BTreeSet<(i32, u32, i32, u32, String)>>> =
+        OnceLock::new();
+
+    /// Reports one output's adapter-LUID mismatch at `warn` level the first time it is seen and at
+    /// `debug` level afterwards.
+    fn report_adapter_luid_mismatch(device_name: &str, dxgi_luid: &LUID, qdc_luid: &LUID) {
+        let key = (
+            dxgi_luid.HighPart,
+            dxgi_luid.LowPart,
+            qdc_luid.HighPart,
+            qdc_luid.LowPart,
+            device_name.to_string(),
+        );
+        let first = REPORTED_LUID_MISMATCHES
+            .get_or_init(|| Mutex::new(BTreeSet::new()))
+            .lock()
+            .map(|mut reported| reported.insert(key))
+            .unwrap_or(true);
+        if first {
+            warn!(
+                output = %device_name,
+                dxgi_adapter_luid = ?dxgi_luid,
+                qdc_source_adapter_luid = ?qdc_luid,
+                "DXGI and QueryDisplayConfig disagree on this output's adapter LUID; using the unique active path with the same GDI source name"
+            );
+        } else {
+            debug!(
+                output = %device_name,
+                "reusing the unique active QDC path with the same GDI source name"
+            );
         }
     }
 
@@ -3778,9 +3836,9 @@ pub mod windows_dxgi {
             BatchDisplayBinding, BoundDisplayIdentity, CursorState, DirectIddPathResolution,
             DisplayTopologySnapshotBuilder, DxgiOutputIdentity, GdiDisplayIdentity,
             GdiPhysicalDisplayProof, OutputFailure, QdcMonitorPath, build_direct_idd_paths,
-            correlate_gdi_display_identity, correlate_gdi_display_identity_with_proof, output_key,
-            resolve_output_identity_with_lookup, retain_current_display_bindings,
-            win32_cursor_on_display,
+            correlate_gdi_display_identity, correlate_gdi_display_identity_with_proof,
+            find_monitor_path_for_dxgi_output, output_key, resolve_output_identity_with_lookup,
+            retain_current_display_bindings, win32_cursor_on_display,
         };
         use crate::capture_dxgi_wgc::{CaptureError, IddOsIdentity};
         use crate::virtual_display::VirtualDisplayController;
@@ -4066,6 +4124,87 @@ pub mod windows_dxgi {
         }
 
         const PHYSICAL_CONTAINER_ID: u128 = 0x0102_0304_0506_0708_090A_0B0C_0D0E_0F10;
+
+        #[test]
+        fn dxgi_output_uses_unique_qdc_path_by_name_when_adapter_luid_differs() {
+            let device = r"\\.\DISPLAY289";
+            let mut path = qdc_path(
+                device,
+                DISPLAYCONFIG_OUTPUT_TECHNOLOGY_OTHER.0,
+                "monitor-289",
+            );
+            path.source_adapter_luid = luid(0, 0xd15c64e9);
+            let paths = vec![path];
+
+            let resolved = find_monitor_path_for_dxgi_output(&paths, &luid(0, 0x00017109), device)
+                .expect("the unique active path with the same GDI source name resolves");
+            assert_eq!(resolved.monitor_device_path, "monitor-289");
+
+            let err =
+                find_monitor_path_for_dxgi_output(&paths, &luid(0, 0x00017109), r"\\.\DISPLAY290")
+                    .err()
+                    .expect("a different GDI source name stays unresolved");
+            assert!(err.contains("no active QDC monitor path"), "{err}");
+        }
+
+        #[test]
+        fn dxgi_output_prefers_its_own_adapter_luid_and_refuses_ambiguous_names() {
+            let device = r"\\.\DISPLAY9";
+            let own = qdc_path(
+                device,
+                DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI.0,
+                "monitor-own",
+            );
+            let mut other = qdc_path(
+                device,
+                DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI.0,
+                "monitor-other",
+            );
+            other.source_adapter_luid = luid(9, 9);
+
+            let resolved = find_monitor_path_for_dxgi_output(
+                &[other.clone(), own.clone()],
+                &luid(1, 2),
+                device,
+            )
+            .expect("the path on the DXGI adapter LUID wins");
+            assert_eq!(resolved.monitor_device_path, "monitor-own");
+
+            let err = find_monitor_path_for_dxgi_output(&[other, own], &luid(7, 7), device)
+                .err()
+                .expect("two paths with the same name on other adapter LUIDs stay unresolved");
+            assert!(
+                err.contains("ambiguous QDC monitor paths on other adapter LUIDs"),
+                "{err}"
+            );
+        }
+
+        #[test]
+        fn adapter_luid_mismatch_still_requires_the_monitor_container_id() {
+            let device = r"\\.\DISPLAY289";
+            let mut path = qdc_path(
+                device,
+                DISPLAYCONFIG_OUTPUT_TECHNOLOGY_OTHER.0,
+                "monitor-289",
+            );
+            path.source_adapter_luid = luid(0, 0xd15c64e9);
+            let qdc = Ok(vec![path]);
+
+            let mut direct = DirectIddPathResolution::new();
+            let mut lookup = |_path: &str| Ok(None);
+            let err = resolve_output_identity_with_lookup(
+                5,
+                luid(0, 0x00017109),
+                device,
+                "NVIDIA GeForce RTX",
+                &qdc,
+                &mut direct,
+                &mut lookup,
+            )
+            .err()
+            .expect("a missing ContainerId must still refuse the output");
+            assert!(err.contains("ContainerId unavailable"), "{err}");
+        }
 
         #[test]
         fn gdi_display_identity_correlation_requires_positive_physical_proof() {
