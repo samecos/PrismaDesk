@@ -444,7 +444,9 @@ impl UnknownJobTicket {
 /// publishes the final sequence. The preferred sequence is the value sampled by
 /// [`execute_prepared_write`] while the clipboard lock was still held. Only when no nonzero
 /// lock-held sample exists does the guard sample once more after the lock was released, through
-/// the closure supplied at construction.
+/// the closure supplied at construction. Because that fallback sample happens after lock
+/// release, a genuine local copy landing in that tiny window can be folded into the final
+/// sequence and go unreported; this conservative false-negative does not affect safety.
 #[cfg(any(windows, test))]
 struct UnknownJobCompletionGuard<S: FnOnce() -> u32> {
     ticket: UnknownJobTicket,
@@ -474,6 +476,9 @@ impl<S: FnOnce() -> u32> UnknownJobCompletionGuard<S> {
 #[cfg(any(windows, test))]
 impl<S: FnOnce() -> u32> Drop for UnknownJobCompletionGuard<S> {
     fn drop(&mut self) {
+        // The post-release fallback is conservative: a genuine local copy that lands before
+        // this sample may be swallowed by the rebase, but an unknown job's write is never
+        // leaked as a local copy.
         let final_sequence = self.preferred_sequence.or_else(|| {
             self.sample_after_release
                 .take()
@@ -1790,6 +1795,11 @@ pub struct WinClipboardManager {
     dry_run_slot: Option<ClipboardPayload>,
     /// Wrapping simulated clipboard sequence number for `dry_run` mode; 0 means "empty".
     dry_run_seq: u32,
+    /// Test-only override for the sequence sample taken when leaving `dry_run` mode.
+    /// Production builds always call `GetClipboardSequenceNumber`; tests use this override to
+    /// inject a zero or sentinel sample without depending on the real clipboard state.
+    #[cfg(test)]
+    test_sequence_sample: Option<u32>,
 }
 
 impl Default for WinClipboardManager {
@@ -1819,6 +1829,8 @@ impl WinClipboardManager {
             pending_unknown_job: None,
             dry_run_slot: None,
             dry_run_seq: 0,
+            #[cfg(test)]
+            test_sequence_sample: None,
         }
     }
 
@@ -1835,29 +1847,45 @@ impl WinClipboardManager {
 
     /// Enables or disables `dry_run` mode, forcing it on for non-Windows targets.
     ///
-    /// Turning `dry_run` off re-baselines `last_observed_seq` to the current OS sequence number
-    /// (a read-only `GetClipboardSequenceNumber` query that does not open the clipboard, read
-    /// its contents, or modify it) so clipboard changes made while dry-run was active are not
-    /// emitted afterwards. When no unknown owner job is unfinished, it also clears any pending
-    /// restore rebase and a completed unknown ticket because the fresh baseline already covers
-    /// the clipboard. While an unknown owner job is still unfinished, both protections stay
-    /// armed: the late job may still modify the clipboard, so polling keeps reporting and
-    /// reading nothing until the ticket completes and rebases to its final sequence.
+    /// Turning `dry_run` off first checks whether an unknown owner job is still unfinished,
+    /// before sampling any sequence number. If it is unfinished, both protections stay armed
+    /// even if the job completes while this call proceeds, and the baseline is not sampled;
+    /// polling keeps reporting and reading nothing until the ticket completes and rebases to
+    /// its final sequence. Only when the ticket was already completed or absent does this
+    /// re-baseline `last_observed_seq` to the current OS sequence number (a read-only
+    /// `GetClipboardSequenceNumber` query that does not open the clipboard, read its contents,
+    /// or modify it), so clipboard changes made while dry-run was active are not emitted
+    /// afterwards, and clear a completed unknown ticket and pending restore rebase. If that
+    /// sample is 0 (for example when the window station lacks clipboard access), the baseline is
+    /// left unchanged and protections are not cleared: any completed unknown ticket is kept and
+    /// the deferred rebase flag is armed so the next nonzero observation only rebases instead
+    /// of reporting.
     pub fn set_dry_run(&mut self, dry_run: bool) {
         self.dry_run = dry_run || !cfg!(windows);
-        if !self.dry_run {
-            self.last_observed_seq = Self::os_sequence_number();
-            #[cfg(any(windows, test))]
-            let unknown_job_unfinished = self.has_unfinished_unknown_job();
-            #[cfg(not(any(windows, test)))]
-            let unknown_job_unfinished = false;
-            if !unknown_job_unfinished {
-                self.pending_baseline_rebase = false;
-                #[cfg(any(windows, test))]
-                {
-                    self.pending_unknown_job = None;
-                }
+        if self.dry_run {
+            return;
+        }
+        // Decide on the ticket state before sampling: if the owner job is still unfinished
+        // here, keep both protections armed even if it completes while this call proceeds.
+        #[cfg(any(windows, test))]
+        {
+            if self.has_unfinished_unknown_job() {
+                return;
             }
+        }
+        let sampled_sequence = self.sequence_sample_for_rebase();
+        if sampled_sequence == 0 {
+            // A zero sample is not a usable baseline. Keep any completed unknown ticket and arm
+            // the deferred rebase so the next nonzero observation only rebases instead of
+            // reporting changes made during dry-run.
+            self.pending_baseline_rebase = true;
+            return;
+        }
+        self.last_observed_seq = sampled_sequence;
+        self.pending_baseline_rebase = false;
+        #[cfg(any(windows, test))]
+        {
+            self.pending_unknown_job = None;
         }
     }
 
@@ -1869,6 +1897,19 @@ impl WinClipboardManager {
     /// Returns the OS clipboard sequence number recorded after the last `write_payload`.
     pub fn last_written_seq(&self) -> Option<u32> {
         self.last_written_seq
+    }
+
+    /// Samples the sequence number used to re-baseline when leaving dry-run mode.
+    ///
+    /// Production calls the read-only `GetClipboardSequenceNumber`; tests can inject a
+    /// deterministic sample through the test-only override so zero samples and "must not sample"
+    /// paths are exercised without depending on the real desktop clipboard state.
+    fn sequence_sample_for_rebase(&self) -> u32 {
+        #[cfg(test)]
+        if let Some(sequence) = self.test_sequence_sample {
+            return sequence;
+        }
+        Self::os_sequence_number()
     }
 
     /// Returns the Win32 clipboard sequence number, or `0` on non-Windows targets.
@@ -2155,51 +2196,57 @@ impl WinClipboardManager {
         sequence: u32,
         read_payload: impl FnOnce() -> Option<(Vec<ClipboardFormatKind>, ClipboardPayload)>,
     ) -> Option<ClipboardChange> {
-        // Unknown owner-job completion takes precedence over every other observation,
-        // including sequence 0: while its ticket is incomplete nothing is reported, read, or
-        // cleared; once complete, rebase once to the owner-published final sequence (or fall
-        // back to the current observation when no final sequence is available).
-        let pending_completion = self
-            .pending_unknown_job
-            .as_ref()
-            .map(UnknownJobTicket::completion);
-        match pending_completion {
-            Some(None) => return None,
-            Some(Some(final_sequence)) => {
-                self.pending_unknown_job = None;
-                match final_sequence {
-                    Some(final_sequence) => {
-                        // The final sequence was sampled after the job released the lock, so it
-                        // also covers any earlier zero-sequence restore attempt: clearing both
-                        // protections here is safe and not premature.
-                        self.pending_baseline_rebase = false;
-                        self.last_observed_seq = final_sequence;
-                        if sequence <= final_sequence {
+        // This ticket path exists only when the owner-thread write path is compiled (Windows
+        // or tests). On non-Windows non-test builds the field and ticket types are absent, and
+        // the manager has no unknown owner job to track.
+        #[cfg(any(windows, test))]
+        {
+            // Unknown owner-job completion takes precedence over every other observation,
+            // including sequence 0: while its ticket is incomplete nothing is reported, read,
+            // or cleared; once complete, rebase once to the owner-published final sequence
+            // (or fall back to the current observation when no final sequence is available).
+            let pending_completion = self
+                .pending_unknown_job
+                .as_ref()
+                .map(UnknownJobTicket::completion);
+            match pending_completion {
+                Some(None) => return None,
+                Some(Some(final_sequence)) => {
+                    self.pending_unknown_job = None;
+                    match final_sequence {
+                        Some(final_sequence) => {
+                            // The final sequence was sampled after the job released the lock,
+                            // so it also covers any earlier zero-sequence restore attempt:
+                            // clearing both protections here is safe and not premature.
+                            self.pending_baseline_rebase = false;
+                            self.last_observed_seq = final_sequence;
+                            if sequence <= final_sequence {
+                                return None;
+                            }
+                            // The observed sequence is beyond the job's final published
+                            // sequence, so it is a later change (for example a genuine local
+                            // copy) and falls through to the normal path below.
+                        }
+                        None => {
+                            if sequence == 0 {
+                                // No final sequence and no nonzero observation to rebase to;
+                                // defer the fallback rebase so the next nonzero observation is
+                                // swallowed instead of reported.
+                                self.pending_baseline_rebase = true;
+                                return None;
+                            }
+                            self.pending_baseline_rebase = false;
+                            self.last_observed_seq = sequence;
+                            // Degenerate fallback: with no final sequence from the owner
+                            // thread, rebase to the currently observed sequence and swallow
+                            // this change without reading. This may swallow one genuine local
+                            // copy that followed immediately after the unknown job completed.
                             return None;
                         }
-                        // The observed sequence is beyond the job's final published sequence,
-                        // so it is a later change (for example a genuine local copy) and falls
-                        // through to the normal path below.
-                    }
-                    None => {
-                        if sequence == 0 {
-                            // No final sequence and no nonzero observation to rebase to; defer
-                            // the fallback rebase so the next nonzero observation is swallowed
-                            // instead of reported.
-                            self.pending_baseline_rebase = true;
-                            return None;
-                        }
-                        self.pending_baseline_rebase = false;
-                        self.last_observed_seq = sequence;
-                        // Degenerate fallback: with no final sequence from the owner thread,
-                        // rebase to the currently observed sequence and swallow this change
-                        // without reading. This may swallow one genuine local copy that
-                        // followed immediately after the unknown job completed.
-                        return None;
                     }
                 }
+                None => {}
             }
-            None => {}
         }
         if sequence == 0 {
             return None;
@@ -3044,7 +3091,9 @@ mod win32_clip {
     ///
     /// Returns the sequence number sampled by `execute_prepared_write` while the clipboard lock
     /// was still held, or `None` when the outcome has no lock-held sample (`Untouched` or
-    /// `Unknown`).
+    /// `Unknown`). When this returns `None`, the completion guard falls back to sampling after
+    /// lock release; a genuine local copy landing just before that sample may be rebased past
+    /// and missed, a conservative false-negative that never leaks the job's own write.
     fn lock_held_sequence(outcome: &ClipboardWriteOutcome) -> Option<u32> {
         match outcome {
             ClipboardWriteOutcome::Written { sequence } => Some(*sequence),
@@ -3068,6 +3117,8 @@ mod win32_clip {
     /// sequence sampled while the lock was held (`Written` / `RestoreAttempted`) is preferred;
     /// when no such sample exists (including `Untouched` or a panic before the outcome was
     /// returned), the guard samples `GetClipboardSequenceNumber` once after lock release.
+    /// That fallback sample is conservative: it may miss one adjacent genuine local copy, but
+    /// it never misreports the job's own write as a local copy.
     fn run_prepared_write_on_owner(
         prepared: PreparedClipboardWrite,
         ticket: UnknownJobTicket,
@@ -4194,6 +4245,7 @@ mod tests {
             pending_unknown_job: None,
             dry_run_slot: None,
             dry_run_seq: 0,
+            test_sequence_sample: None,
         }
     }
 
@@ -5760,11 +5812,14 @@ mod tests {
         assert!(mgr.pending_unknown_job.is_none());
 
         // With no unfinished unknown owner job, turning dry_run off clears the pending restore
-        // rebase because the fresh baseline covers the clipboard. `GetClipboardSequenceNumber`
-        // is a read-only query: it does not open the clipboard, read its contents, or modify
-        // the clipboard contents or sequence number.
+        // rebase because the fresh nonzero baseline covers the clipboard. The test-only override
+        // makes the sample deterministic without querying the real clipboard; production uses
+        // the read-only `GetClipboardSequenceNumber` query, which does not open the clipboard,
+        // read its contents, or modify either the contents or the sequence number.
+        mgr.test_sequence_sample = Some(12);
         let mgr = mgr.with_dry_run(false);
         assert!(!mgr.is_dry_run());
+        assert_eq!(mgr.last_observed_seq, 12);
         assert!(!mgr.pending_baseline_rebase);
     }
 
@@ -5796,10 +5851,17 @@ mod tests {
         assert!(mgr.pending_baseline_rebase);
         assert!(mgr.pending_unknown_job.is_some());
 
-        // `GetClipboardSequenceNumber` is a read-only query: it does not open the clipboard,
-        // read its contents, or modify it; no real clipboard content is touched here.
+        // The test-only sample override is a sentinel: if the mode switch sampled the baseline
+        // while the ticket was unfinished, `last_observed_seq` would change from 10 to 99. The
+        // production path uses the read-only `GetClipboardSequenceNumber` query and never touches
+        // real clipboard content here.
+        mgr.test_sequence_sample = Some(99);
         mgr.set_dry_run(false);
         assert!(!mgr.is_dry_run());
+        assert_eq!(
+            mgr.last_observed_seq, 10,
+            "the baseline must not be sampled while the unknown ticket is unfinished"
+        );
         assert!(
             mgr.pending_unknown_job.is_some(),
             "the unfinished unknown job must keep its protection across a mode switch"
@@ -5840,6 +5902,143 @@ mod tests {
             .observe_change_at_sequence(43, || Some(plain_text_read("fresh local copy")))
             .expect("a genuine local copy after the unknown job completes must be reported");
         assert_eq!(change.sequence, 43);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn with_dry_run_false_keeps_protection_while_unknown_job_unfinished() {
+        let mut mgr = manager_with_observed_sequence(10);
+        let _ = mgr
+            .apply_write_outcome(
+                ClipboardWriteOutcome::RestoreAttempted {
+                    error: ClipboardError::Platform("fake primary commit failure".into()),
+                    post_restore_sequence: 0,
+                },
+                hash_clipboard_payload(&ClipboardPayload::PlainText("failed attempt".into())),
+            )
+            .expect_err("the original commit error must be preserved");
+        let ticket = UnknownJobTicket::new();
+        let _ = mgr
+            .apply_write_outcome(
+                ClipboardWriteOutcome::Unknown {
+                    error: ClipboardError::Platform("fake wait failure".into()),
+                    ticket: ticket.clone(),
+                },
+                hash_clipboard_payload(&ClipboardPayload::PlainText("unknown attempt".into())),
+            )
+            .expect_err("the original wait error must be preserved");
+        assert!(mgr.pending_unknown_job.is_some());
+        assert!(mgr.pending_baseline_rebase);
+
+        // `with_dry_run(false)` delegates to `set_dry_run(false)` and must return before
+        // sampling while the unknown ticket is unfinished; the sentinel 99 proves the baseline
+        // stays at 10 instead of being sampled.
+        mgr.test_sequence_sample = Some(99);
+        let mgr = mgr.with_dry_run(false);
+        assert!(!mgr.is_dry_run());
+        assert_eq!(
+            mgr.last_observed_seq, 10,
+            "with_dry_run(false) must not sample the baseline while the ticket is unfinished"
+        );
+        assert!(mgr.pending_unknown_job.is_some());
+        assert!(mgr.pending_baseline_rebase);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn set_dry_run_false_zero_sequence_sample_does_not_clear_protection() {
+        // Case 1: restore protection only; a zero sample must not overwrite the baseline with 0
+        // or clear the deferred rebase flag.
+        let mut mgr = manager_with_observed_sequence(10);
+        let _ = mgr
+            .apply_write_outcome(
+                ClipboardWriteOutcome::RestoreAttempted {
+                    error: ClipboardError::Platform("fake primary commit failure".into()),
+                    post_restore_sequence: 0,
+                },
+                hash_clipboard_payload(&ClipboardPayload::PlainText("failed attempt".into())),
+            )
+            .expect_err("the original commit error must be preserved");
+        assert!(mgr.pending_baseline_rebase);
+        mgr.test_sequence_sample = Some(0);
+        mgr.set_dry_run(false);
+        assert!(!mgr.is_dry_run());
+        assert_eq!(
+            mgr.last_observed_seq, 10,
+            "a zero sample must not replace the baseline with 0"
+        );
+        assert!(
+            mgr.pending_baseline_rebase,
+            "a zero sample must keep the restore protection armed"
+        );
+        let mut reads = 0usize;
+        assert!(
+            mgr.observe_change_at_sequence(11, || {
+                reads += 1;
+                Some(plain_text_read("changes made during dry-run"))
+            })
+            .is_none()
+        );
+        assert_eq!(reads, 0);
+        assert_eq!(mgr.last_observed_seq, 11);
+        assert!(!mgr.pending_baseline_rebase);
+        let change = mgr
+            .observe_change_at_sequence(12, || Some(plain_text_read("fresh local copy")))
+            .expect("a genuine local copy after the deferred rebase must be reported");
+        assert_eq!(change.sequence, 12);
+
+        // Case 2: a completed unknown ticket; a zero sample must keep the ticket (and arms the
+        // deferred rebase) instead of clearing protection, so the observation path can still
+        // rebase to the job's final sequence.
+        let mut mgr = manager_with_observed_sequence(10);
+        let ticket = UnknownJobTicket::new();
+        ticket.complete(Some(42));
+        let _ = mgr
+            .apply_write_outcome(
+                ClipboardWriteOutcome::Unknown {
+                    error: ClipboardError::Platform("fake wait failure".into()),
+                    ticket: ticket.clone(),
+                },
+                hash_clipboard_payload(&ClipboardPayload::PlainText("unknown attempt".into())),
+            )
+            .expect_err("the original wait error must be preserved");
+        assert!(mgr.pending_unknown_job.is_some());
+        mgr.test_sequence_sample = Some(0);
+        let mut mgr = mgr.with_dry_run(false);
+        assert!(!mgr.is_dry_run());
+        assert_eq!(mgr.last_observed_seq, 10);
+        assert!(
+            mgr.pending_unknown_job.is_some(),
+            "a zero sample must not clear a completed unknown ticket"
+        );
+        assert!(mgr.pending_baseline_rebase);
+        let mut reads = 0usize;
+        assert!(
+            mgr.observe_change_at_sequence(42, || {
+                reads += 1;
+                Some(plain_text_read("late remote commit or restored secret"))
+            })
+            .is_none()
+        );
+        assert_eq!(reads, 0);
+        assert_eq!(mgr.last_observed_seq, 42);
+        assert!(mgr.pending_unknown_job.is_none());
+        assert!(!mgr.pending_baseline_rebase);
+        let change = mgr
+            .observe_change_at_sequence(43, || Some(plain_text_read("fresh local copy")))
+            .expect("a genuine local copy after the final sequence rebase must be reported");
+        assert_eq!(change.sequence, 43);
+
+        // Case 3: no prior protection at all; a zero sample arms the deferred rebase rather
+        // than silently leaving a stale baseline and no protection.
+        let mut mgr = manager_with_observed_sequence(10);
+        mgr.test_sequence_sample = Some(0);
+        mgr.set_dry_run(false);
+        assert_eq!(mgr.last_observed_seq, 10);
+        assert!(
+            mgr.pending_baseline_rebase,
+            "a zero sample with no ticket must arm the deferred rebase"
+        );
     }
 
     #[test]
