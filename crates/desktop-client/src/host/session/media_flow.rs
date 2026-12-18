@@ -634,8 +634,9 @@ pub fn track_capture_timeout_ms(track_count: usize, period: Duration) -> u32 {
 /// One 60 Hz frame is the margin: hardware encode completion for a 1080p frame is normally a
 /// few milliseconds, and a single capture call that runs a whole frame past its wait budget is
 /// already delaying every other track on the shared media thread. The margin only controls how
-/// often a slow producer enters cooldown; an overrun that still produced output never
-/// quarantines the track.
+/// often a slow producer enters cooldown; an overrun that still produced output never enters
+/// the no-output streak or the failure budget, but a second hard-cap overrun without an
+/// intervening within-budget poll still quarantines it as `Blocking`.
 pub const TRACK_ENCODE_MARGIN: Duration = Duration::from_millis(16);
 /// Minimum cooldown measured in polling ticks after an overrun.
 pub const SLOW_TRACK_COOLDOWN_TICKS: u32 = 32;

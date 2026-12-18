@@ -4448,9 +4448,11 @@ fn finish_control_isolation(
 /// latency budget, cooldown and slow-track isolation are decided by
 /// [`media_flow::TrackScheduler`] from injected time. A poll past its budget cools for at least
 /// 32 ticks and 500 ms (scaled by its observed duration), resumes behind a forced keyframe and is
-/// reported `Slow`; a slow producer that still yields frames is never quarantined. Isolation
-/// requires three consecutive overruns classified as `NoOutput` or `Failure`, or a single call
-/// past the hard cap, and never changes the independent failure-budget accounting. Send-queue
+/// reported `Slow`. Isolation requires three consecutive overruns classified as `NoOutput` or
+/// `Failure`, or a second hard-cap overrun without an intervening within-budget poll (the first
+/// hard-cap overrun consumes a one-time grace and only cools), and never changes the independent
+/// failure-budget accounting. A lone active track that still yields frames is not cooled for an
+/// overrun below the hard cap. Send-queue
 /// backpressure (`QueueRejected`) and a pending replacement Configure (`AdmissionPending`) mean
 /// the encoder produced a valid frame: an overrun still cools the track but resets the no-output
 /// streak and never isolates it. Real asynchronous encoders can return success without a frame
