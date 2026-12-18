@@ -1398,8 +1398,10 @@ mod codec_capabilities;
 /// `PRISMADESK_FORCE_DUAL_NV12=1` disables the 4:4:4 hardware codecs in favor of Dual-NV12.
 /// Elsewhere, 4:4:4 support requires Windows with FFmpeg and is disabled when D3D11 Dual-NV12 is
 /// available unless `PRISMADESK_FORCE_FFMPEG_444=1` forces the software path. HDR10 is not
-/// advertised on any platform. `supports_420` is populated only when a real decoder probe shows
-/// that H.264 4:2:0 cannot be decoded; inconclusive probes keep the legacy advertisement.
+/// advertised on any platform. `supports_420` carries explicit 4:2:0 bits only when they differ
+/// from the legacy inference: a codec is declared only when its probe confirmed support, and an
+/// unknown HEVC or AV1 probe is never declared. With no confirmed support at all, an unknown
+/// H.264 probe keeps the legacy optimistic advertisement. See `viewer::codec_capabilities`.
 pub fn capabilities(max_fps: u16, has_ffmpeg: bool) -> ClientCodecCapabilitiesSpec {
     #[cfg(target_os = "macos")]
     {
