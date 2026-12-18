@@ -1898,6 +1898,15 @@ pub mod windows_dxgi {
         }
     }
 
+    /// Positive physical-display identity proof captured when a GDI output is classified.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct GdiPhysicalDisplayProof {
+        /// Monitor device interface path reported by the QDC target for the output.
+        pub monitor_device_path: String,
+        /// Monitor device ContainerId parsed from SetupAPI, verified not to belong to PrismaDesk.
+        pub container_id: u128,
+    }
+
     /// Correlates one GDI device name against QDC paths, DXGI adapters and SetupAPI ContainerId.
     ///
     /// This is the host's positive physical-identity check for mode changes performed through
@@ -1905,62 +1914,98 @@ pub mod windows_dxgi {
     /// host-side identity classification gate, not a claim that the driver lease authorization
     /// itself is weaker: IDD outputs remain protected by the driver lease on their own path and
     /// are refused here because no driver lease has been verified by this path.
+    #[cfg(test)]
     fn correlate_gdi_display_identity(
         device_name: &str,
         qdc_paths: &Result<Vec<QdcMonitorPath>, String>,
         adapters: &Result<BTreeMap<(i32, u32), String>, String>,
         container_lookup: &mut dyn FnMut(&str) -> Result<Option<u128>, String>,
     ) -> GdiDisplayIdentity {
+        correlate_gdi_display_identity_with_proof(device_name, qdc_paths, adapters, container_lookup).0
+    }
+
+    /// Correlates one GDI device name and also returns the monitor device path and ContainerId
+    /// proof when the verdict is [`GdiDisplayIdentity::Physical`].
+    fn correlate_gdi_display_identity_with_proof(
+        device_name: &str,
+        qdc_paths: &Result<Vec<QdcMonitorPath>, String>,
+        adapters: &Result<BTreeMap<(i32, u32), String>, String>,
+        container_lookup: &mut dyn FnMut(&str) -> Result<Option<u128>, String>,
+    ) -> (GdiDisplayIdentity, Option<GdiPhysicalDisplayProof>) {
         if !is_stable_gdi_device_name(device_name) {
-            return GdiDisplayIdentity::Unresolved(format!(
-                "device name {device_name:?} is not a stable Win32 monitor name"
-            ));
+            return (
+                GdiDisplayIdentity::Unresolved(format!(
+                    "device name {device_name:?} is not a stable Win32 monitor name"
+                )),
+                None,
+            );
         }
         let paths = match qdc_paths {
             Ok(paths) => paths,
             Err(err) => {
-                return GdiDisplayIdentity::Unresolved(format!(
-                    "QueryDisplayConfig failed for {device_name}: {err}"
-                ));
+                return (
+                    GdiDisplayIdentity::Unresolved(format!(
+                        "QueryDisplayConfig failed for {device_name}: {err}"
+                    )),
+                    None,
+                );
             }
         };
         let mut matches = paths
             .iter()
             .filter(|path| path.source_device_name.eq_ignore_ascii_case(device_name));
         let Some(path) = matches.next() else {
-            return GdiDisplayIdentity::Unresolved(format!(
-                "no active QDC path maps to {device_name}"
-            ));
+            return (
+                GdiDisplayIdentity::Unresolved(format!(
+                    "no active QDC path maps to {device_name}"
+                )),
+                None,
+            );
         };
         if matches.next().is_some() {
-            return GdiDisplayIdentity::Unresolved(format!(
-                "multiple active QDC paths map to {device_name}"
-            ));
+            return (
+                GdiDisplayIdentity::Unresolved(format!(
+                    "multiple active QDC paths map to {device_name}"
+                )),
+                None,
+            );
         }
         let technology = path.output_technology;
         if technology == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL.0
             || technology == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_WIRED.0
         {
-            return GdiDisplayIdentity::Indirect(format!(
-                "QDC output technology {technology} for {device_name} is an indirect display path"
-            ));
+            return (
+                GdiDisplayIdentity::Indirect(format!(
+                    "QDC output technology {technology} for {device_name} is an indirect display path"
+                )),
+                None,
+            );
         }
         if technology == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_MIRACAST.0 {
-            return GdiDisplayIdentity::Indirect(format!(
-                "QDC output technology {technology} for {device_name} is a Miracast path"
-            ));
+            return (
+                GdiDisplayIdentity::Indirect(format!(
+                    "QDC output technology {technology} for {device_name} is a Miracast path"
+                )),
+                None,
+            );
         }
         if !is_physical_output_technology(technology) {
-            return GdiDisplayIdentity::Unresolved(format!(
-                "QDC output technology {technology} for {device_name} is not a positively known physical output technology"
-            ));
+            return (
+                GdiDisplayIdentity::Unresolved(format!(
+                    "QDC output technology {technology} for {device_name} is not a positively known physical output technology"
+                )),
+                None,
+            );
         }
         let adapter_map = match adapters {
             Ok(adapters) => adapters,
             Err(err) => {
-                return GdiDisplayIdentity::Unresolved(format!(
-                    "DXGI adapter enumeration failed for {device_name}: {err}"
-                ));
+                return (
+                    GdiDisplayIdentity::Unresolved(format!(
+                        "DXGI adapter enumeration failed for {device_name}: {err}"
+                    )),
+                    None,
+                );
             }
         };
         let source_key = (
@@ -1973,42 +2018,66 @@ pub mod windows_dxgi {
         );
         for (label, key) in [("source", source_key), ("target", target_key)] {
             let Some(description) = adapter_map.get(&key) else {
-                return GdiDisplayIdentity::Unresolved(format!(
-                    "{label} adapter LUID {:08x}:{:08x} for {device_name} is missing from DXGI adapters",
-                    key.0, key.1
-                ));
+                return (
+                    GdiDisplayIdentity::Unresolved(format!(
+                        "{label} adapter LUID {:08x}:{:08x} for {device_name} is missing from DXGI adapters",
+                        key.0, key.1
+                    )),
+                    None,
+                );
             };
             if is_indirect_adapter_description(description) {
-                return GdiDisplayIdentity::Indirect(format!(
-                    "{label} adapter for {device_name} is indirect: {description}"
-                ));
+                return (
+                    GdiDisplayIdentity::Indirect(format!(
+                        "{label} adapter for {device_name} is indirect: {description}"
+                    )),
+                    None,
+                );
             }
         }
         if path.monitor_device_path.trim().is_empty() {
-            return GdiDisplayIdentity::Unresolved(format!(
-                "QDC path for {device_name} has no monitor device interface path"
-            ));
+            return (
+                GdiDisplayIdentity::Unresolved(format!(
+                    "QDC path for {device_name} has no monitor device interface path"
+                )),
+                None,
+            );
         }
         let container_id = match container_lookup(&path.monitor_device_path) {
             Ok(Some(container_id)) => container_id,
             Ok(None) => {
-                return GdiDisplayIdentity::Unresolved(format!(
-                    "monitor interface {:?} for {device_name} has no present ContainerId",
-                    path.monitor_device_path
-                ));
+                return (
+                    GdiDisplayIdentity::Unresolved(format!(
+                        "monitor interface {:?} for {device_name} has no present ContainerId",
+                        path.monitor_device_path
+                    )),
+                    None,
+                );
             }
             Err(err) => {
-                return GdiDisplayIdentity::Unresolved(format!(
-                    "monitor ContainerId query failed for {device_name}: {err}"
-                ));
+                return (
+                    GdiDisplayIdentity::Unresolved(format!(
+                        "monitor ContainerId query failed for {device_name}: {err}"
+                    )),
+                    None,
+                );
             }
         };
         if let Some(display_id) = prismadesk_display_id_from_container_id(container_id) {
-            return GdiDisplayIdentity::Indirect(format!(
-                "monitor ContainerId for {device_name} belongs to PrismaDesk virtual display {display_id}"
-            ));
+            return (
+                GdiDisplayIdentity::Indirect(format!(
+                    "monitor ContainerId for {device_name} belongs to PrismaDesk virtual display {display_id}"
+                )),
+                None,
+            );
         }
-        GdiDisplayIdentity::Physical
+        (
+            GdiDisplayIdentity::Physical,
+            Some(GdiPhysicalDisplayProof {
+                monitor_device_path: path.monitor_device_path.clone(),
+                container_id,
+            }),
+        )
     }
 
     /// Reads adapter LUID-to-description pairs from all DXGI adapters.
@@ -2047,7 +2116,14 @@ pub mod windows_dxgi {
         }
 
         fn classify(&self, device_name: &str) -> GdiDisplayIdentity {
-            correlate_gdi_display_identity(
+            self.classify_with_proof(device_name).0
+        }
+
+        fn classify_with_proof(
+            &self,
+            device_name: &str,
+        ) -> (GdiDisplayIdentity, Option<GdiPhysicalDisplayProof>) {
+            correlate_gdi_display_identity_with_proof(
                 device_name,
                 &self.qdc_paths,
                 &self.adapters,
@@ -2062,7 +2138,26 @@ pub mod windows_dxgi {
     /// [`GdiDisplayIdentity::is_physical`]. Any other result means the host could not positively
     /// prove the output is physical and must fail closed.
     pub fn classify_gdi_display_device(device_name: &str) -> GdiDisplayIdentity {
-        GdiIdentitySnapshot::collect().classify(device_name)
+        classify_gdi_display_device_with_proof(device_name).0
+    }
+
+    /// Positively classifies one GDI device name and returns the monitor device path and
+    /// ContainerId proof when the verdict is [`GdiDisplayIdentity::Physical`].
+    ///
+    /// Unstable device names fail closed without querying QDC or DXGI adapters because they can
+    /// never be positively matched to a physical output.
+    pub fn classify_gdi_display_device_with_proof(
+        device_name: &str,
+    ) -> (GdiDisplayIdentity, Option<GdiPhysicalDisplayProof>) {
+        if !is_stable_gdi_device_name(device_name) {
+            return (
+                GdiDisplayIdentity::Unresolved(format!(
+                    "device name {device_name:?} is not a stable Win32 monitor name"
+                )),
+                None,
+            );
+        }
+        GdiIdentitySnapshot::collect().classify_with_proof(device_name)
     }
 
     /// Classifies a batch of GDI device names using one shared QDC/DXGI adapter snapshot.
@@ -3681,8 +3776,9 @@ pub mod windows_dxgi {
 
         use super::{
             BatchDisplayBinding, BoundDisplayIdentity, CursorState, DirectIddPathResolution,
-            DisplayTopologySnapshotBuilder, DxgiOutputIdentity, GdiDisplayIdentity, OutputFailure,
-            QdcMonitorPath, build_direct_idd_paths, correlate_gdi_display_identity, output_key,
+            DisplayTopologySnapshotBuilder, DxgiOutputIdentity, GdiDisplayIdentity,
+            GdiPhysicalDisplayProof, OutputFailure, QdcMonitorPath, build_direct_idd_paths,
+            correlate_gdi_display_identity, correlate_gdi_display_identity_with_proof, output_key,
             resolve_output_identity_with_lookup, retain_current_display_bindings,
             win32_cursor_on_display,
         };
@@ -4062,6 +4158,44 @@ pub mod windows_dxgi {
                 correlate_gdi_display_identity("DISPLAY1", &physical_path, &adapters, &mut lookup),
                 GdiDisplayIdentity::Unresolved(_)
             ));
+        }
+
+        #[test]
+        fn gdi_display_identity_proof_captures_monitor_path_and_container_id() {
+            let device = r"\\.\DISPLAY1";
+            let paths = Ok(vec![qdc_path(
+                device,
+                DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI.0,
+                "monitor-1",
+            )]);
+            let adapters = Ok(physical_adapter_map());
+            let mut lookup = |_path: &str| Ok(Some(PHYSICAL_CONTAINER_ID));
+            let (identity, proof) =
+                correlate_gdi_display_identity_with_proof(device, &paths, &adapters, &mut lookup);
+            assert_eq!(identity, GdiDisplayIdentity::Physical);
+            assert_eq!(
+                proof,
+                Some(GdiPhysicalDisplayProof {
+                    monitor_device_path: "monitor-1".into(),
+                    container_id: PHYSICAL_CONTAINER_ID,
+                })
+            );
+
+            let mut indirect_lookup = |_path: &str| Ok(Some(prisma_container_id(100)));
+            let (identity, proof) = correlate_gdi_display_identity_with_proof(
+                device,
+                &paths,
+                &adapters,
+                &mut indirect_lookup,
+            );
+            assert!(identity.is_indirect());
+            assert!(proof.is_none(), "indirect outputs never produce physical proof");
+
+            let mut missing = |_path: &str| Ok(None);
+            let (identity, proof) =
+                correlate_gdi_display_identity_with_proof(device, &paths, &adapters, &mut missing);
+            assert!(matches!(identity, GdiDisplayIdentity::Unresolved(_)));
+            assert!(proof.is_none(), "unresolved outputs never produce physical proof");
         }
 
         #[test]

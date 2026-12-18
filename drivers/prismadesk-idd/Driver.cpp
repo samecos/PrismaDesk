@@ -20,6 +20,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <utility>
 
 using namespace PrismaDeskIdd;
 using namespace Microsoft::WRL;

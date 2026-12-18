@@ -134,6 +134,7 @@ impl IddCommandOutcome {
 ///
 /// An empty `expected_op` skips the operation-name check. Returns an error string describing the
 /// first mismatch.
+#[cfg(any(windows, test))]
 fn validate_response_identity(
     response: &IddControlResponse,
     expected_op: &str,
@@ -200,6 +201,7 @@ pub fn parse_control_response(
 ///
 /// The parsed response struct applies `#[serde(default)]`; checking the raw object is required
 /// so an omitted `display_id` or `ok` field cannot masquerade as an explicit rejection.
+#[cfg(any(windows, test))]
 fn is_explicit_legacy_owned_rejection(
     raw: &serde_json::Value,
     response: &IddControlResponse,
@@ -226,11 +228,12 @@ fn is_explicit_legacy_owned_rejection(
 ///
 /// A response with a matching non-zero `request_id`, matching `op` and `display_id`, and
 /// `ok = true` becomes [`IddCommandOutcome::Applied`]. A fully matching `ok = false` response is
-/// [`IddCommandOutcome::Rejected`], except that the baseline driver's unknown-owned-verb
-/// envelope maps to the stable [`IDD_OWNERSHIP_PROTOCOL_UNSUPPORTED`] pre-execution rejection
-/// only when every field of that envelope is explicitly present in the raw JSON. Any other
-/// response after the write was attempted is [`IddCommandOutcome::WrittenUnverified`] because
-/// the driver may already have acted.
+/// [`IddCommandOutcome::Rejected`] only when the raw JSON explicitly carries a boolean `ok`
+/// field; omitted or non-boolean `ok` values keep the outcome unverified. The baseline driver's
+/// unknown-owned-verb envelope maps to the stable [`IDD_OWNERSHIP_PROTOCOL_UNSUPPORTED`]
+/// pre-execution rejection only when every field of that envelope is explicitly present in the
+/// raw JSON. Any other response after the write was attempted is
+/// [`IddCommandOutcome::WrittenUnverified`] because the driver may already have acted.
 #[cfg(any(windows, test))]
 pub(crate) fn classify_control_response_line(
     line: &str,
@@ -269,6 +272,17 @@ pub(crate) fn classify_control_response_line(
     }
     if let Err(err) = validate_response_identity(&response, expected_op, expected_display_id) {
         return IddCommandOutcome::WrittenUnverified(err);
+    }
+    // The parsed struct defaults `ok` to false; only an explicit JSON boolean proves the
+    // matching request was rejected instead of having its acknowledgement field omitted.
+    let explicit_ok = raw
+        .as_object()
+        .and_then(|object| object.get("ok"))
+        .is_some_and(serde_json::Value::is_boolean);
+    if !explicit_ok {
+        return IddCommandOutcome::WrittenUnverified(
+            "IDD response is missing an explicit boolean ok field".into(),
+        );
     }
     if !response.ok {
         let reason = if response.error.is_empty() {
@@ -736,6 +750,60 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn matching_identity_missing_explicit_ok_stays_written_unverified() {
+        // Without an explicit boolean `ok` field the serde default false cannot prove a
+        // rejection, even when display_id, op and request_id match the request.
+        for (op, line) in [
+            (
+                "create_owned",
+                r#"{"request_id":42,"op":"create_owned","display_id":100,"error":"invalid_command"}"#,
+            ),
+            (
+                "resize_owned",
+                r#"{"request_id":42,"op":"resize_owned","display_id":100,"error":"invalid_command"}"#,
+            ),
+            (
+                "remove_owned",
+                r#"{"request_id":42,"op":"remove_owned","display_id":100,"error":"invalid_command"}"#,
+            ),
+            (
+                "create_owned",
+                r#"{"request_id":42,"op":"create_owned","display_id":100}"#,
+            ),
+        ] {
+            let outcome = classify_control_response_line(line, 42, op, 100);
+            assert!(
+                matches!(&outcome, IddCommandOutcome::WrittenUnverified(reason) if reason.contains("explicit boolean ok")),
+                "{op} missing ok must stay WrittenUnverified: {outcome:?}"
+            );
+            assert!(!outcome.is_confirmed(), "{op} missing ok must not confirm");
+            assert!(
+                !outcome.is_pre_execution_rejection(),
+                "{op} missing ok must not claim a pre-execution rejection"
+            );
+        }
+
+        let rejected = classify_control_response_line(
+            r#"{"request_id":42,"op":"create_owned","display_id":100,"ok":false,"error":"invalid_command"}"#,
+            42,
+            "create_owned",
+            100,
+        );
+        assert!(
+            matches!(&rejected, IddCommandOutcome::Rejected(reason) if reason == "invalid_command"),
+            "explicit ok=false with matching identity must still be rejected: {rejected:?}"
+        );
+
+        let applied = classify_control_response_line(
+            r#"{"request_id":42,"op":"create_owned","display_id":100,"ok":true,"error":""}"#,
+            42,
+            "create_owned",
+            100,
+        );
+        assert!(applied.is_confirmed(), "explicit ok=true must stay confirmed");
     }
 
     struct PartialThenFailWriter {

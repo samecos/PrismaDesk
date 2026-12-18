@@ -963,6 +963,10 @@ where
 }
 
 fn verify_gdi_display(gdi: &mut GdiCapture, display: &DisplayDescriptor) -> Result<(), String> {
+    #[cfg(test)]
+    if let Some(result) = &gdi.capture_verification {
+        return result.clone();
+    }
     verify_gdi_capture_with(
         gdi,
         |gdi| {
@@ -992,17 +996,22 @@ fn gdi_observation_has_stable_identities(topology: &DisplayTopology) -> bool {
         })
 }
 
-/// Requires a stable-name edge for every expected GDI output; display-id-only matches are invalid.
+/// Requires a stable-name edge for every expected physical GDI output; display-id-only matches
+/// are invalid. Expected outputs already identified as indirect/virtual are skipped because an
+/// unrelated indirect output must not reject a physical ResizeMonitor.
 fn gdi_observation_matches_expected_identities(
     expected: &DisplayTopology,
     actual: &DisplayTopology,
 ) -> bool {
-    expected.displays.iter().all(|expected| {
-        !expected.is_virtual_idd
-            && actual.displays.iter().any(|actual| {
+    expected
+        .displays
+        .iter()
+        .filter(|expected| !expected.is_virtual_idd)
+        .all(|expected| {
+            actual.displays.iter().any(|actual| {
                 !actual.is_virtual_idd && !expected.name.is_empty() && actual.name == expected.name
             })
-    })
+        })
 }
 
 impl HostBackend for WinBackend {
@@ -2587,6 +2596,12 @@ struct GdiCapture {
     cursor_states: BTreeMap<u32, GdiCursorState>,
     /// Single global cursor owner; other displays never publish a competing snapshot.
     active_cursor_display: Option<u32>,
+    /// Test-only injected observation returned by `observe_displays` instead of Win32 enumeration.
+    #[cfg(test)]
+    observed_topology: Option<DisplayTopology>,
+    /// Test-only capture verification outcome returned by `verify_gdi_display` instead of BitBlt.
+    #[cfg(test)]
+    capture_verification: Option<Result<(), String>>,
 }
 
 // SAFETY: GDI handles are owned by this value and only used from the media thread.
@@ -2647,6 +2662,10 @@ impl GdiCapture {
                 surfaces: BTreeMap::new(),
                 cursor_states: BTreeMap::new(),
                 active_cursor_display: None,
+                #[cfg(test)]
+                observed_topology: None,
+                #[cfg(test)]
+                capture_verification: None,
             };
             let topo = this.refresh_displays()?;
             if topo.displays.is_empty() {
@@ -2678,6 +2697,10 @@ impl GdiCapture {
     /// an error; a successful empty enumeration with no captureable desktop is a genuine empty
     /// topology.
     fn observe_displays(&self) -> Result<DisplayTopology, String> {
+        #[cfg(test)]
+        if let Some(observed) = &self.observed_topology {
+            return Ok(observed.clone());
+        }
         gdi_topology_from_observation(
             &self.adapter_name,
             enumerate_physical_gdi_monitors(),
@@ -3239,6 +3262,196 @@ mod tests {
     use prismadesk_host::encode_nvenc::{
         EncodedFrameOutput, EncoderError, ReferenceInvalidationRecord, VideoEncoderBackend,
     };
+
+    #[test]
+    fn gdi_physical_resize_succeeds_beside_identified_indirect_output() {
+        let physical = batch_test_descriptor(0, r"\\.\DISPLAY1", false);
+        let indirect = batch_test_descriptor(1, r"\\.\DISPLAY2", true);
+        let initial = DisplayTopology {
+            displays: vec![physical.clone(), indirect],
+            privacy_blank_screen: false,
+        };
+        let mut resized_physical = physical;
+        resized_physical.width = 1280;
+        resized_physical.height = 720;
+        let mut moved_indirect = initial.displays[1].clone();
+        moved_indirect.desktop_x = 1280;
+        let observed = DisplayTopology {
+            displays: vec![resized_physical, moved_indirect],
+            privacy_blank_screen: false,
+        };
+        let gdi = GdiCapture {
+            adapter_name: "test-gdi".into(),
+            screen_dc: ptr::null_mut(),
+            displays: initial.displays.clone(),
+            surfaces: BTreeMap::new(),
+            cursor_states: BTreeMap::new(),
+            active_cursor_display: None,
+            observed_topology: Some(observed.clone()),
+            capture_verification: Some(Ok(())),
+        };
+        let mut input = Win32InputInjector::new().with_dry_run(true);
+        input.mapper_mut().update_from_topology(&initial);
+        let mut backend = WinBackend {
+            capture: Capture::Gdi(gdi),
+            gpu: GpuCapabilityProfile {
+                adapter_name: "test-gdi".into(),
+                ..GpuCapabilityProfile::detect_from_adapter_name("software")
+            },
+            d3d11_device: ptr::null_mut(),
+            topology: initial.clone(),
+            virtual_display: RefCell::new(
+                VirtualDisplayController::new(initial.clone()).with_dry_run(true),
+            ),
+            software: SoftwareEncoder::Mf,
+            tracks: BTreeMap::new(),
+            latest_cursor: BTreeMap::new(),
+            keyframe_recovery: KeyframeRecovery::new(),
+            quality_reports: BTreeMap::new(),
+            profiles: BTreeMap::new(),
+            gdi_last_frame_ids: BTreeMap::new(),
+            input,
+            power: PowerManager::new(true),
+            clipboard: WinClipboardManager::new().with_dry_run(true),
+            audio: None,
+            audio_enabled: false,
+            _dry_run: true,
+            ffmpeg: None,
+        };
+
+        let topology = backend
+            .apply_virtual_display(VirtualDisplayCommand::ResizeMonitor {
+                display_id: 0,
+                width: 1280,
+                height: 720,
+                refresh_hz: 60,
+                dpi_scale_percent: 100,
+            })
+            .expect("a physical GDI resize beside an identified indirect output must succeed");
+        assert_eq!(topology.displays.len(), 2);
+        let resized = topology
+            .displays
+            .iter()
+            .find(|display| display.display_id == 0)
+            .expect("resized physical display");
+        assert_eq!(
+            (resized.width, resized.height, resized.is_virtual_idd),
+            (1280, 720, false)
+        );
+        let indirect_after = topology
+            .displays
+            .iter()
+            .find(|display| display.display_id == 1)
+            .expect("indirect output stays advertised");
+        assert!(indirect_after.is_virtual_idd);
+        assert_eq!(indirect_after.desktop_x, 1280);
+        assert_eq!(
+            topology.displays, observed.displays,
+            "the host commits the refreshed OS generation"
+        );
+        assert_eq!(
+            backend.topology().displays, topology.displays,
+            "the host topology must match the successful command result so it is broadcast"
+        );
+        assert_eq!(
+            backend.virtual_display.borrow().topology().displays,
+            topology.displays
+        );
+        assert!(backend.take_display_mapping_report().is_none());
+
+        let mut without_physical = observed.clone();
+        without_physical
+            .displays
+            .retain(|display| display.display_id != 0);
+        assert!(!gdi_observation_matches_expected_identities(
+            &topology,
+            &without_physical
+        ));
+        assert!(gdi_observation_matches_expected_identities(
+            &topology, &observed
+        ));
+        assert!(gdi_observation_has_stable_identities(&observed));
+    }
+
+    #[test]
+    fn dxgi_unconfirmed_resize_degrades_to_filtered_view_and_keeps_host_topology_consistent() {
+        let (capture, _capture_calls) = FakeDxgiCapture::static_desktop(None);
+        let calls = Arc::new(Mutex::new(FakeNvencCalls::default()));
+        let mut backend = dxgi_test_backend(capture, Arc::clone(&calls), false);
+        let created = backend
+            .apply_virtual_display(VirtualDisplayCommand::CreateMonitor {
+                width: 1280,
+                height: 720,
+                refresh_hz: 60,
+                dpi_scale_percent: 100,
+                hdr: false,
+                for_seamless_sandbox: false,
+            })
+            .expect("dry-run owned virtual create");
+        assert!(created
+            .displays
+            .iter()
+            .any(|display| display.display_id == 100));
+        backend
+            .virtual_display
+            .get_mut()
+            .push_forced_idd_outcome(
+                prismadesk_host::idd_client::IddCommandOutcome::WrittenUnverified(
+                    "resize timeout".into(),
+                ),
+            );
+        let topology = backend
+            .apply_virtual_display(VirtualDisplayCommand::ResizeMonitor {
+                display_id: 100,
+                width: 800,
+                height: 600,
+                refresh_hz: 60,
+                dpi_scale_percent: 100,
+            })
+            .expect("an unconfirmed resize must degrade to a filtered success view");
+        assert!(topology
+            .displays
+            .iter()
+            .all(|display| display.display_id != 100));
+        assert_eq!(backend.topology().displays, topology.displays);
+        assert_eq!(
+            backend.virtual_display.borrow().topology().displays,
+            topology.displays
+        );
+        assert!(backend.virtual_display.borrow().owns_display(100));
+        assert!(backend.take_display_mapping_report().is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dxgi_physical_identity_refusal_leaves_host_and_controller_topology_unchanged() {
+        let (capture, _capture_calls) = FakeDxgiCapture::static_desktop(None);
+        let calls = Arc::new(Mutex::new(FakeNvencCalls::default()));
+        let mut backend = dxgi_test_backend(capture, Arc::clone(&calls), false);
+        let before = backend.topology().clone();
+        backend._dry_run = false;
+        backend.virtual_display = RefCell::new(VirtualDisplayController::new(before.clone()));
+        assert!(!backend.virtual_display.borrow().is_dry_run());
+        let error = backend
+            .apply_virtual_display(VirtualDisplayCommand::ResizeMonitor {
+                display_id: 0,
+                width: 1024,
+                height: 768,
+                refresh_hz: 60,
+                dpi_scale_percent: 100,
+            })
+            .expect_err("an unverified physical identity must be refused before any mode change");
+        assert!(
+            error.contains("physical display identity verification failed"),
+            "{error}"
+        );
+        assert_eq!(backend.topology().displays, before.displays);
+        assert_eq!(
+            backend.virtual_display.borrow().topology().displays,
+            before.displays
+        );
+        assert!(backend.take_display_mapping_report().is_none());
+    }
 
     fn batch_test_descriptor(id: u32, name: &str, is_virtual_idd: bool) -> DisplayDescriptor {
         DisplayDescriptor {
@@ -4646,6 +4859,8 @@ mod tests {
             surfaces: BTreeMap::new(),
             cursor_states: BTreeMap::new(),
             active_cursor_display: None,
+            observed_topology: None,
+            capture_verification: None,
         };
         let mut input = Win32InputInjector::new().with_dry_run(true);
         input.mapper_mut().update_from_topology(&topology);
@@ -5106,6 +5321,8 @@ mod tests {
             surfaces: BTreeMap::new(),
             cursor_states: BTreeMap::new(),
             active_cursor_display: None,
+            observed_topology: None,
+            capture_verification: None,
         };
         let surface = GdiMonitorSurface::new(ptr::null_mut(), 0, 0, 4, 4)
             .expect("create a tiny off-screen DIB surface without touching the desktop");
@@ -5231,6 +5448,8 @@ mod tests {
             surfaces: BTreeMap::new(),
             cursor_states: BTreeMap::new(),
             active_cursor_display: None,
+            observed_topology: None,
+            capture_verification: None,
         };
         gdi.surfaces.insert(
             existing.display_id,

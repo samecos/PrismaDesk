@@ -116,20 +116,34 @@ pub enum VirtualDisplayError {
     PhysicalIdentityUnverified(String),
 }
 
+/// Snapshot of one physical display's pre-session mode and the positive physical identity proof
+/// captured when the snapshot was taken.
+#[cfg(windows)]
+struct SavedPhysicalDisplayMode {
+    /// Original `DEVMODEW` to restore.
+    devmode: windows::Win32::Graphics::Gdi::DEVMODEW,
+    /// Monitor device interface path and ContainerId verified at snapshot time. `None` only for
+    /// dry-run fallback snapshots, which never reach `apply_devmode`.
+    physical_identity: Option<crate::capture_dxgi_wgc::windows_dxgi::GdiPhysicalDisplayProof>,
+}
+
 /// RAII guard that snapshots each physical monitor's original `DEVMODEW` before any session mode
 /// change and automatically restores original resolution & refresh rate when dropped (if enabled).
 ///
 /// Modes are keyed by Win32 device name and snapshotted once per session; the first snapshot is
-/// preserved even if later commands change the mode again. Dry-run mode is always forced on
-/// non-Windows targets and makes `restore_now` a no-op.
+/// preserved even if later commands change the mode again. On Windows, each snapshot also records
+/// the positively verified monitor device path and ContainerId, and `restore_now` re-classifies
+/// the output and skips the mode change with a warning unless that proof still matches. Dry-run
+/// mode is always forced on non-Windows targets and makes `restore_now` a no-op.
 pub struct DisplayModeRestoreGuard {
     /// When true, no Win32 calls are made; snapshots only record the fallback tuple.
     dry_run: bool,
     /// Whether `Drop` calls `restore_now`.
     restore_on_drop: bool,
-    /// Original `DEVMODEW` of each physical display, keyed by Win32 device name.
+    /// Original `DEVMODEW` and verified physical identity of each physical display, keyed by
+    /// Win32 device name.
     #[cfg(windows)]
-    saved_modes: BTreeMap<String, windows::Win32::Graphics::Gdi::DEVMODEW>,
+    saved_modes: BTreeMap<String, SavedPhysicalDisplayMode>,
     /// Fallback `(width, height, refresh_hz)` record used on non-Windows targets.
     #[cfg(not(windows))]
     saved_modes: BTreeMap<String, (u32, u32, u16)>,
@@ -175,7 +189,9 @@ impl DisplayModeRestoreGuard {
     /// same session preserve the initial pre-session mode).
     ///
     /// In dry-run mode the `fallback` `(width, height, refresh_hz)` tuple is stored instead of
-    /// querying Windows. On Windows a failed `DEVMODEW` query records nothing, so a later call can
+    /// querying Windows. Outside dry-run mode on Windows, the snapshot is only recorded when the
+    /// output is positively classified as physical and its monitor device path and ContainerId are
+    /// available; a failed `DEVMODEW` query or missing proof records nothing, so a later call can
     /// retry.
     pub fn snapshot_original_if_needed(&mut self, device_name: &str, fallback: (u32, u32, u16)) {
         if self.saved_modes.contains_key(device_name) {
@@ -192,28 +208,79 @@ impl DisplayModeRestoreGuard {
                     dmDisplayFrequency: fallback.2 as u32,
                     ..Default::default()
                 };
-                self.saved_modes.insert(device_name.to_string(), dm);
+                self.saved_modes.insert(
+                    device_name.to_string(),
+                    SavedPhysicalDisplayMode {
+                        devmode: dm,
+                        physical_identity: None,
+                    },
+                );
             }
             return;
         }
 
         #[cfg(windows)]
-        if let Some(orig) = win32_modes::query_current_devmode(device_name) {
-            self.saved_modes.insert(device_name.to_string(), orig);
+        {
+            let (identity, physical_identity) =
+                crate::capture_dxgi_wgc::windows_dxgi::classify_gdi_display_device_with_proof(
+                    device_name,
+                );
+            if !identity.is_physical() {
+                warn!(
+                    device = %device_name,
+                    reason = %identity.detail(),
+                    "not snapshotting physical display mode without positive physical identity proof"
+                );
+                return;
+            }
+            let Some(physical_identity) = physical_identity else {
+                warn!(
+                    device = %device_name,
+                    "not snapshotting physical display mode because monitor path and ContainerId proof is unavailable"
+                );
+                return;
+            };
+            if let Some(orig) = win32_modes::query_current_devmode(device_name) {
+                self.saved_modes.insert(
+                    device_name.to_string(),
+                    SavedPhysicalDisplayMode {
+                        devmode: orig,
+                        physical_identity: Some(physical_identity),
+                    },
+                );
+            }
         }
     }
 
     /// Immediately restores all modified physical displays back to their pre-session `DEVMODEW`.
     ///
-    /// Drains the snapshot map first, so entries are not retried if applying a mode fails. Does
-    /// nothing in dry-run mode or when no modes were saved.
+    /// Drains the snapshot map first, so entries are not retried if applying a mode fails. Before
+    /// each `ChangeDisplaySettingsExW` the output is positively re-classified as physical and its
+    /// monitor device path and ContainerId must still match the snapshot; otherwise the restore is
+    /// skipped with a warning. Does nothing in dry-run mode or when no modes were saved.
     pub fn restore_now(&mut self) {
         let drained = std::mem::take(&mut self.saved_modes);
         if self.dry_run || drained.is_empty() {
             return;
         }
         #[cfg(windows)]
-        for (device_name, dm) in drained {
+        for (device_name, saved) in drained {
+            let Some(snapshot_identity) = saved.physical_identity.as_ref() else {
+                warn!(
+                    device = %device_name,
+                    "skipping physical display mode restore without a verified physical identity snapshot"
+                );
+                continue;
+            };
+            if !restore_physical_identity_matches(&device_name, snapshot_identity) {
+                warn!(
+                    device = %device_name,
+                    monitor_device_path = %snapshot_identity.monitor_device_path,
+                    "skipping physical display mode restore because the output no longer positively matches the snapshotted physical identity"
+                );
+                continue;
+            }
+            let dm = saved.devmode;
             if win32_modes::apply_devmode(&device_name, &dm) {
                 info!(
                     device = %device_name,
@@ -230,6 +297,18 @@ impl DisplayModeRestoreGuard {
             }
         }
     }
+}
+
+/// Re-runs the positive physical-identity classification and checks that the output still matches
+/// the snapshotted monitor device path and ContainerId before a restore mode change.
+#[cfg(windows)]
+fn restore_physical_identity_matches(
+    device_name: &str,
+    snapshot: &crate::capture_dxgi_wgc::windows_dxgi::GdiPhysicalDisplayProof,
+) -> bool {
+    let (identity, current) =
+        crate::capture_dxgi_wgc::windows_dxgi::classify_gdi_display_device_with_proof(device_name);
+    identity.is_physical() && current.as_ref() == Some(snapshot)
 }
 
 impl Drop for DisplayModeRestoreGuard {
@@ -366,8 +445,8 @@ pub struct VirtualDisplayController {
     /// Test-only recorder of IDD control payloads (including dry-run commands).
     #[cfg(test)]
     command_log: Option<std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>>,
-    /// Test-only queue of forced IDD command outcomes consumed before the dry-run simulation.
-    #[cfg(test)]
+    /// Test-support queue of forced IDD command outcomes consumed before the dry-run simulation.
+    #[cfg(any(test, debug_assertions))]
     forced_idd_outcomes: std::collections::VecDeque<IddCommandOutcome>,
 }
 
@@ -403,7 +482,7 @@ impl VirtualDisplayController {
             pending_capture_validation: None,
             #[cfg(test)]
             command_log: None,
-            #[cfg(test)]
+            #[cfg(any(test, debug_assertions))]
             forced_idd_outcomes: std::collections::VecDeque::new(),
         }
     }
@@ -1324,15 +1403,18 @@ impl VirtualDisplayController {
                         ..Default::default()
                     });
                     if phase != IddCommandPhase::Confirmed {
+                        // Degrade to the baseline filtered success view: the output stays
+                        // withheld from the advertised topology (it is already absent here and
+                        // `pending_capture_validation.removed` filters it), while the command
+                        // must not end either host session. Confirmed ownership is kept so
+                        // teardown still attempts to unload it.
                         warn!(
                             display_id,
                             phase = ?phase,
                             reason = %reason,
-                            "IDD driver did not confirm resize of a session-owned display hidden from the advertised topology"
+                            "IDD driver did not confirm resize of a session-owned display hidden from the advertised topology; keeping the filtered success view"
                         );
-                        return Err(VirtualDisplayError::DriverIo(format!(
-                            "IDD driver did not confirm resize command for display {display_id} ({phase:?}): {reason}"
-                        )));
+                        return Ok(self.topology.clone());
                     }
                     info!(
                         display_id,
@@ -1368,21 +1450,21 @@ impl VirtualDisplayController {
                         .unwrap_or("driver result rejected");
                     if phase != IddCommandPhase::Confirmed {
                         // The driver is unavailable or did not confirm the resize: drop the monitor
-                        // instead of advertising a stale entry. Confirmed session ownership is kept
+                        // from the advertised topology instead of advertising a stale entry and
+                        // return the baseline filtered success view so the command degrades
+                        // without ending either host session. Confirmed session ownership is kept
                         // so teardown still attempts to unload it if the driver returns before this
                         // controller drops.
                         warn!(
                             display_id,
                             phase = ?phase,
                             reason = %reason,
-                            "IDD driver did not confirm resize; removing virtual monitor instead of advertising it"
+                            "IDD driver did not confirm resize; removing virtual monitor from the advertised topology and continuing"
                         );
                         self.topology.displays.remove(idx);
                         capture_validation.removed.insert(display_id);
                         self.pending_capture_validation = Some(capture_validation);
-                        return Err(VirtualDisplayError::DriverIo(format!(
-                            "IDD driver did not confirm resize command for display {display_id} ({phase:?}): {reason}"
-                        )));
+                        return Ok(self.topology.clone());
                     }
                     let disp = &mut self.topology.displays[idx];
                     disp.width = width;
@@ -1947,9 +2029,13 @@ impl VirtualDisplayController {
         self.command_log = Some(log);
     }
 
-    /// Test-only: forces the next IDD command outcomes before the dry-run simulation.
-    #[cfg(test)]
-    pub(crate) fn push_forced_idd_outcome(&mut self, outcome: IddCommandOutcome) {
+    /// Test-support hook: forces the next IDD command outcomes before the dry-run simulation.
+    ///
+    /// Available in unit tests and debug builds so host crates can exercise unconfirmed-driver
+    /// paths without a live IDD pipe; release builds do not compile this hook.
+    #[cfg(any(test, debug_assertions))]
+    #[doc(hidden)]
+    pub fn push_forced_idd_outcome(&mut self, outcome: IddCommandOutcome) {
         self.forced_idd_outcomes.push_back(outcome);
     }
 
@@ -2050,7 +2136,7 @@ impl VirtualDisplayController {
             .and_then(serde_json::Value::as_str)
             .unwrap_or_default()
             .to_string();
-        #[cfg(test)]
+        #[cfg(any(test, debug_assertions))]
         if let Some(outcome) = self.forced_idd_outcomes.pop_front() {
             let confirmed = self.record_idd_command_outcome(&op, display_id, outcome.clone());
             if !confirmed {
@@ -4421,14 +4507,14 @@ mod tests {
     }
 
     #[test]
-    fn unconfirmed_resize_returns_error_with_reason_and_withholds_output() {
+    fn unconfirmed_resize_degrades_to_filtered_success_view_and_keeps_ownership() {
         let mut controller =
             VirtualDisplayController::new(topology(vec![physical_display(0)])).with_dry_run(true);
         controller.apply_command(create_command()).unwrap();
         controller.push_forced_idd_outcome(IddCommandOutcome::WrittenUnverified(
             "resize timeout".into(),
         ));
-        let error = controller
+        let filtered = controller
             .apply_command(VirtualDisplayCommand::ResizeMonitor {
                 display_id: 100,
                 width: 800,
@@ -4436,14 +4522,11 @@ mod tests {
                 refresh_hz: 60,
                 dpi_scale_percent: 100,
             })
-            .expect_err("unconfirmed resize must fail instead of returning a filtered success view");
-        match error {
-            VirtualDisplayError::DriverIo(message) => {
-                assert!(message.contains("did not confirm resize command for display 100"), "{message}");
-                assert!(message.contains("resize timeout"), "{message}");
-            }
-            other => panic!("unexpected error: {other:?}"),
-        }
+            .expect("unconfirmed resize must degrade to a filtered success view instead of failing");
+        assert!(filtered
+            .displays
+            .iter()
+            .all(|display| display.display_id != 100));
         assert!(!controller
             .topology()
             .displays
@@ -4461,7 +4544,7 @@ mod tests {
         hidden.push_forced_idd_outcome(IddCommandOutcome::WrittenUnverified(
             "hidden resize timeout".into(),
         ));
-        let error = hidden
+        let filtered = hidden
             .apply_command(VirtualDisplayCommand::ResizeMonitor {
                 display_id: 100,
                 width: 800,
@@ -4469,20 +4552,85 @@ mod tests {
                 refresh_hz: 60,
                 dpi_scale_percent: 100,
             })
-            .expect_err("unconfirmed hidden owned resize must fail");
-        match error {
-            VirtualDisplayError::DriverIo(message) => {
-                assert!(message.contains("did not confirm resize command for display 100"), "{message}");
-                assert!(message.contains("hidden resize timeout"), "{message}");
-            }
-            other => panic!("unexpected error: {other:?}"),
-        }
+            .expect("unconfirmed hidden owned resize must degrade to a filtered success view");
+        assert!(filtered
+            .displays
+            .iter()
+            .all(|display| display.display_id != 100));
         assert!(hidden.owns_virtual_display(100));
         assert!(hidden
             .topology()
             .displays
             .iter()
             .all(|display| display.display_id != 100));
+        assert!(hidden
+            .pending_capture_validation
+            .as_ref()
+            .is_some_and(|validation| validation.removed.contains(&100)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn physical_identity_refusal_leaves_controller_topology_and_guard_unchanged() {
+        let mut display = physical_display(0);
+        // An unstable device name fails closed before QDC/DXGI or ChangeDisplaySettingsExW.
+        display.name = "DISPLAY0".into();
+        let mut controller = VirtualDisplayController::new(topology(vec![display]));
+        assert!(!controller.is_dry_run());
+        let before = controller.topology().clone();
+        let error = controller
+            .apply_command(VirtualDisplayCommand::ResizeMonitor {
+                display_id: 0,
+                width: 1280,
+                height: 720,
+                refresh_hz: 60,
+                dpi_scale_percent: 100,
+            })
+            .expect_err("unstable physical name must be refused");
+        match error {
+            VirtualDisplayError::PhysicalIdentityUnverified(detail) => {
+                assert!(detail.contains("not a stable Win32 monitor name"), "{detail}");
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+        assert_eq!(controller.topology().displays, before.displays);
+        assert_eq!(controller.mode_restore_guard.saved_device_count(), 0);
+        assert!(controller.pending_capture_validation.is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn restore_now_rechecks_physical_identity_before_applying_saved_mode() {
+        use crate::capture_dxgi_wgc::windows_dxgi::GdiPhysicalDisplayProof;
+
+        let snapshot = GdiPhysicalDisplayProof {
+            monitor_device_path: "monitor-fixture".into(),
+            container_id: 0x0102_0304_0506_0708_090A_0B0C_0D0E_0F10,
+        };
+        assert!(
+            !restore_physical_identity_matches("DISPLAY1", &snapshot),
+            "an unstable device name must never match a snapshotted physical identity"
+        );
+
+        for physical_identity in [None, Some(snapshot)] {
+            let mut guard = DisplayModeRestoreGuard {
+                dry_run: false,
+                restore_on_drop: false,
+                saved_modes: BTreeMap::from([(
+                    "DISPLAY1".to_string(),
+                    SavedPhysicalDisplayMode {
+                        devmode: windows::Win32::Graphics::Gdi::DEVMODEW::default(),
+                        physical_identity,
+                    },
+                )]),
+            };
+            guard.restore_now();
+            assert_eq!(
+                guard.saved_device_count(),
+                0,
+                "restore_now drains the snapshot without calling apply_devmode when identity proof fails"
+            );
+        }
     }
 
     #[test]

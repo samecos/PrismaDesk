@@ -2856,15 +2856,20 @@ impl HostSessionEngine {
             .retain(|display| !self.excluded_display_ids.contains(&display.display_id));
     }
 
-    /// Handles a controller-level command failure before any controller state changed.
+    /// Handles a controller-level command failure as a command-level failure or mapping report.
     ///
-    /// `RemoveMonitor` is idempotent: a target that is already absent, is not a virtual display
-    /// or is not owned by this session is ignored without side effects. `ResizeMonitor` treats
-    /// the same command-level failures (`DisplayNotFound`, `NotVirtualDisplay`,
-    /// `NotOwnedVirtualDisplay`) as a harmless no-op with a log instead of ending the session;
-    /// other resize errors (invalid geometry, driver I/O) keep their existing behavior. Other
-    /// controller errors (including invalid `ReconcileClientDisplays` geometry) still fail as
-    /// before.
+    /// Failures are not guaranteed to leave controller state untouched: some errors are raised
+    /// after controller bookkeeping changed, and unconfirmed standalone resizes now degrade inside
+    /// the controller to a filtered success view. `RemoveMonitor` is idempotent: a target that is
+    /// already absent, is not a virtual display or is not owned by this session is ignored
+    /// without side effects. `ResizeMonitor` treats the same command-level failures
+    /// (`DisplayNotFound`, `NotVirtualDisplay`, `NotOwnedVirtualDisplay`) as harmless no-ops with
+    /// a log, and also treats `PhysicalIdentityUnverified` as a harmless command-level failure
+    /// because the identity check refuses the mode change before any mode is applied. Other
+    /// resize errors (invalid geometry, driver I/O on a visible target) keep their existing
+    /// behavior. Other controller errors (including invalid `ReconcileClientDisplays` geometry)
+    /// still fail as before; a failed `ReconcileClientDisplays` maps to a failed mapping report
+    /// instead of ending the session.
     fn finish_idd_controller_failure(
         &mut self,
         context: &IddCommandContext,
@@ -2875,6 +2880,10 @@ impl HostSessionEngine {
             crate::virtual_display::VirtualDisplayError::DisplayNotFound(_)
                 | crate::virtual_display::VirtualDisplayError::NotVirtualDisplay(_)
                 | crate::virtual_display::VirtualDisplayError::NotOwnedVirtualDisplay(_)
+        );
+        let physical_identity_unverified = matches!(
+            &error,
+            crate::virtual_display::VirtualDisplayError::PhysicalIdentityUnverified(_)
         );
         if let Some(display_id) = context.requested_removal
             && benign_id_lookup_failure
@@ -2887,13 +2896,21 @@ impl HostSessionEngine {
             return Ok(Vec::new());
         }
         if let Some(display_id) = context.requested_resize
-            && benign_id_lookup_failure
+            && (benign_id_lookup_failure || physical_identity_unverified)
         {
-            warn!(
-                ?error,
-                display_id,
-                "ignoring ResizeMonitor target that is unknown, non-virtual or unowned"
-            );
+            if physical_identity_unverified {
+                warn!(
+                    ?error,
+                    display_id,
+                    "ignoring ResizeMonitor refused before any physical mode change because physical display identity was not verified"
+                );
+            } else {
+                warn!(
+                    ?error,
+                    display_id,
+                    "ignoring ResizeMonitor target that is unknown, non-virtual or unowned"
+                );
+            }
             return Ok(Vec::new());
         }
         if let Some((request_id, displays)) = &context.reconcile_request {
@@ -3064,6 +3081,10 @@ impl HostSessionEngine {
         evidence: &IddRemovalEvidence,
         error: crate::virtual_display::VirtualDisplayError,
     ) -> Result<Vec<SessionOutboundAction>, HostError> {
+        // Validation failed before the refreshed generation could be committed. Drop any pending
+        // reconciliation report so a later standalone command cannot bind, or re-emit, targets
+        // from the stale request; both the failed-report branch and the error return need this.
+        let _ = self.virtual_display.take_display_mapping_report();
         if context.changes_idd_outputs {
             apply_idd_ownership_transitions(
                 &context.virtual_ids_before,
@@ -21626,6 +21647,392 @@ mod tests {
         assert!(engine.owned_virtual_display_ids.is_empty());
         assert!(engine.virtual_display.find_display(0).is_some());
         assert!(engine.virtual_display.find_display(5).is_some());
+    }
+
+    #[tokio::test]
+    async fn e06_unconfirmed_owned_resize_degrades_and_session_continues() {
+        let initial = DisplayTopology {
+            displays: vec![hotplug_descriptor(0, 0, 0, 640, 480)],
+            privacy_blank_screen: false,
+        };
+        let (mut engine, refresh_state) = scripted_refresh_engine(initial);
+        authenticate_passwordless_engine(&mut engine, 0xE094, vec![0]);
+        engine.d3d11_device = Some(std::ptr::null_mut());
+        let capture_handle = engine.capture_handle();
+        let media = Arc::clone(&engine.media);
+        let lifecycle = AudioLifecycle::spawn(Arc::clone(&media));
+        engine.set_audio_lifecycle(lifecycle.clone());
+        let engine = Arc::new(Mutex::new(engine));
+
+        let mut virtual_100 = hotplug_virtual_descriptor(100, 640, 0, 1280, 720);
+        virtual_100.refresh_hz = 60;
+        virtual_100.dpi_scale_percent = 100;
+        {
+            let mut state = refresh_state.lock();
+            state.default_topology = DisplayTopology {
+                displays: vec![hotplug_descriptor(0, 0, 0, 640, 480), virtual_100],
+                privacy_blank_screen: false,
+            };
+        }
+        let created = process_inbound_control_off_lock(
+            &engine,
+            &capture_handle,
+            &lifecycle,
+            AuthPeerSource::SharedOrUnknown,
+            deferred_create_message(1280, 720),
+        )
+        .await
+        .expect("owned virtual create succeeds");
+        assert!(created.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::Control(ControlMessage::DisplayTopologyChanged(topology))
+                if topology.displays.iter().any(|display| display.display_id == 100)
+        )));
+
+        {
+            let mut state = refresh_state.lock();
+            state.default_topology = DisplayTopology {
+                displays: vec![hotplug_descriptor(0, 0, 0, 640, 480)],
+                privacy_blank_screen: false,
+            };
+            state.refresh_calls = 0;
+            state.reconfigure_calls.clear();
+        }
+        engine
+            .lock()
+            .virtual_display
+            .push_forced_idd_outcome(crate::idd_client::IddCommandOutcome::WrittenUnverified(
+                "resize timeout".into(),
+            ));
+        let actions = process_inbound_control_off_lock(
+            &engine,
+            &capture_handle,
+            &lifecycle,
+            AuthPeerSource::SharedOrUnknown,
+            ControlMessage::VirtualDisplay(VirtualDisplayCommand::ResizeMonitor {
+                display_id: 100,
+                width: 800,
+                height: 600,
+                refresh_hz: 60,
+                dpi_scale_percent: 100,
+            }),
+        )
+        .await
+        .expect("an unconfirmed resize must degrade to a filtered success view without ending the session");
+        assert!(!actions.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::CloseSession
+                | SessionOutboundAction::Control(ControlMessage::AuthResult {
+                    accepted: false,
+                    ..
+                })
+        )));
+        let topology = actions
+            .iter()
+            .find_map(|action| match action {
+                SessionOutboundAction::Control(ControlMessage::DisplayTopologyChanged(topology)) => {
+                    Some(topology.clone())
+                }
+                _ => None,
+            })
+            .expect("the degraded resize still broadcasts the filtered topology");
+        assert_eq!(
+            topology
+                .displays
+                .iter()
+                .map(|display| display.display_id)
+                .collect::<Vec<_>>(),
+            vec![0],
+            "the unconfirmed display must be withheld from the advertised topology"
+        );
+        {
+            let guard = engine.lock();
+            assert!(guard.virtual_display.owns_display(100));
+            assert!(guard.virtual_display.find_display(100).is_none());
+            // The complete OS observation confirms 100 absent while session ownership is kept
+            // for teardown, so the existing tombstone transition records it as excluded.
+            assert!(guard.excluded_display_ids.contains(&100));
+        }
+        {
+            let state = refresh_state.lock();
+            assert_eq!(state.refresh_calls, 2);
+            assert!(
+                state.reconfigure_calls.is_empty(),
+                "an unconfirmed resize must not bind the withheld display: {:?}",
+                state.reconfigure_calls
+            );
+        }
+
+        let mut virtual_101 = hotplug_virtual_descriptor(101, 640, 0, 1024, 768);
+        virtual_101.refresh_hz = 60;
+        virtual_101.dpi_scale_percent = 100;
+        {
+            let mut state = refresh_state.lock();
+            state.default_topology = DisplayTopology {
+                displays: vec![hotplug_descriptor(0, 0, 0, 640, 480), virtual_101],
+                privacy_blank_screen: false,
+            };
+            state.refresh_calls = 0;
+            state.reconfigure_calls.clear();
+        }
+        let follow_up = process_inbound_control_off_lock(
+            &engine,
+            &capture_handle,
+            &lifecycle,
+            AuthPeerSource::SharedOrUnknown,
+            ControlMessage::VirtualDisplay(VirtualDisplayCommand::CreateMonitor {
+                width: 1024,
+                height: 768,
+                refresh_hz: 60,
+                dpi_scale_percent: 100,
+                hdr: false,
+                for_seamless_sandbox: false,
+            }),
+        )
+        .await
+        .expect("a follow-up command must still be processed after an unconfirmed resize");
+        assert!(!follow_up.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::CloseSession
+        )));
+        let follow_topology = follow_up
+            .iter()
+            .find_map(|action| match action {
+                SessionOutboundAction::Control(ControlMessage::DisplayTopologyChanged(topology)) => {
+                    Some(topology.clone())
+                }
+                _ => None,
+            })
+            .expect("the follow-up command broadcasts its topology");
+        assert!(
+            follow_topology
+                .displays
+                .iter()
+                .any(|display| display.display_id == 101
+                    && display.width == 1024
+                    && display.height == 768),
+            "{follow_topology:?}"
+        );
+        assert!(engine.lock().virtual_display.owns_display(101));
+        lifecycle.abort();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn e06_physical_identity_unverified_resize_is_harmless_and_session_continues() {
+        let mut physical = hotplug_descriptor(0, 0, 0, 640, 480);
+        // An unstable device name fails the physical identity classifier before QDC/DXGI or
+        // ChangeDisplaySettingsExW is touched.
+        physical.name = "DISPLAY0".into();
+        let initial = DisplayTopology {
+            displays: vec![physical],
+            privacy_blank_screen: false,
+        };
+        let (mut engine, refresh_state) = scripted_refresh_engine(initial);
+        authenticate_passwordless_engine(&mut engine, 0xE095, vec![0]);
+        engine.d3d11_device = Some(std::ptr::null_mut());
+        let placeholder = VirtualDisplayController::new(DisplayTopology {
+            displays: Vec::new(),
+            privacy_blank_screen: false,
+        });
+        let controller = std::mem::replace(&mut engine.virtual_display, placeholder);
+        engine.virtual_display = controller.with_dry_run(false);
+        assert!(!engine.virtual_display.is_dry_run());
+        let before = engine.virtual_display.topology().clone();
+        let capture_handle = engine.capture_handle();
+        let media = Arc::clone(&engine.media);
+        let lifecycle = AudioLifecycle::spawn(Arc::clone(&media));
+        engine.set_audio_lifecycle(lifecycle.clone());
+        let engine = Arc::new(Mutex::new(engine));
+
+        for attempt in 0..2 {
+            let actions = process_inbound_control_off_lock(
+                &engine,
+                &capture_handle,
+                &lifecycle,
+                AuthPeerSource::SharedOrUnknown,
+                ControlMessage::VirtualDisplay(VirtualDisplayCommand::ResizeMonitor {
+                    display_id: 0,
+                    width: 800,
+                    height: 600,
+                    refresh_hz: 60,
+                    dpi_scale_percent: 100,
+                }),
+            )
+            .await
+            .unwrap_or_else(|err| {
+                panic!(
+                    "PhysicalIdentityUnverified ResizeMonitor attempt {attempt} must not end the session: {err:?}"
+                )
+            });
+            assert!(!actions.iter().any(|action| matches!(
+                action,
+                SessionOutboundAction::CloseSession
+                    | SessionOutboundAction::Control(ControlMessage::AuthResult {
+                        accepted: false,
+                        ..
+                    })
+            )));
+        }
+        {
+            let guard = engine.lock();
+            assert_eq!(guard.virtual_display.topology().displays, before.displays);
+        }
+        {
+            let state = refresh_state.lock();
+            assert_eq!(state.refresh_calls, 0);
+            assert!(state.reconfigure_calls.is_empty());
+        }
+        lifecycle.abort();
+    }
+
+    #[tokio::test]
+    async fn e06_reconcile_validation_failure_does_not_leak_stale_report_into_next_resize() {
+        let initial = DisplayTopology {
+            displays: vec![hotplug_descriptor(0, 0, 0, 640, 480)],
+            privacy_blank_screen: false,
+        };
+        let (mut engine, refresh_state) = scripted_refresh_engine(initial);
+        authenticate_passwordless_engine(&mut engine, 0xE096, vec![0]);
+        engine.d3d11_device = Some(std::ptr::null_mut());
+        let capture_handle = engine.capture_handle();
+        let media = Arc::clone(&engine.media);
+        let lifecycle = AudioLifecycle::spawn(Arc::clone(&media));
+        engine.set_audio_lifecycle(lifecycle.clone());
+        let engine = Arc::new(Mutex::new(engine));
+
+        let mut virtual_100 = hotplug_virtual_descriptor(100, 640, 0, 1280, 720);
+        virtual_100.refresh_hz = 60;
+        virtual_100.dpi_scale_percent = 100;
+        {
+            let mut state = refresh_state.lock();
+            state.default_topology = DisplayTopology {
+                displays: vec![hotplug_descriptor(0, 0, 0, 640, 480), virtual_100],
+                privacy_blank_screen: false,
+            };
+            state.reconfigure_outcomes.insert(
+                100,
+                VecDeque::from([Ok(()), Err("injected binding loss".into())]),
+            );
+        }
+        let actions = process_inbound_control_off_lock(
+            &engine,
+            &capture_handle,
+            &lifecycle,
+            AuthPeerSource::SharedOrUnknown,
+            ControlMessage::VirtualDisplay(VirtualDisplayCommand::ReconcileClientDisplays {
+                request_id: 901,
+                displays: vec![
+                    prismadesk_proto::ClientMonitorSpec {
+                        display_index: 0,
+                        desktop_x: 0,
+                        desktop_y: 0,
+                        width: 640,
+                        height: 480,
+                        refresh_hz: 120,
+                        dpi_scale_percent: 150,
+                        is_primary: true,
+                    },
+                    prismadesk_proto::ClientMonitorSpec {
+                        display_index: 1,
+                        desktop_x: 640,
+                        desktop_y: 0,
+                        width: 1280,
+                        height: 720,
+                        refresh_hz: 60,
+                        dpi_scale_percent: 100,
+                        is_primary: false,
+                    },
+                ],
+                restore_on_disconnect: true,
+            }),
+        )
+        .await
+        .expect("failed reconcile validation still returns a failed mapping report");
+        let report = actions
+            .iter()
+            .find_map(|action| match action {
+                SessionOutboundAction::Control(ControlMessage::DisplayMappingReport(report)) => {
+                    Some(report.clone())
+                }
+                _ => None,
+            })
+            .expect("the failed reconcile validation emits its failure report");
+        assert_eq!(report.request_id, 901);
+        assert!(report
+            .entries
+            .iter()
+            .all(|entry| entry.status == prismadesk_proto::DisplayMappingStatus::Failed));
+        {
+            let guard = engine.lock();
+            assert!(guard.virtual_display.owns_display(100));
+            assert!(guard.virtual_display.find_display(100).is_some());
+        }
+
+        let mut resized_100 = hotplug_virtual_descriptor(100, 640, 0, 1024, 640);
+        resized_100.refresh_hz = 60;
+        resized_100.dpi_scale_percent = 100;
+        {
+            let mut state = refresh_state.lock();
+            state.default_topology = DisplayTopology {
+                displays: vec![hotplug_descriptor(0, 0, 0, 640, 480), resized_100],
+                privacy_blank_screen: false,
+            };
+            state.refresh_calls = 0;
+            state.reconfigure_calls.clear();
+            state.reconfigure_outcomes.remove(&100);
+        }
+        let actions = process_inbound_control_off_lock(
+            &engine,
+            &capture_handle,
+            &lifecycle,
+            AuthPeerSource::SharedOrUnknown,
+            ControlMessage::VirtualDisplay(VirtualDisplayCommand::ResizeMonitor {
+                display_id: 100,
+                width: 1024,
+                height: 640,
+                refresh_hz: 60,
+                dpi_scale_percent: 100,
+            }),
+        )
+        .await
+        .expect("a standalone resize after a failed reconcile validation must succeed");
+        assert!(
+            !actions.iter().any(|action| matches!(
+                action,
+                SessionOutboundAction::Control(ControlMessage::DisplayMappingReport(_))
+            )),
+            "the stale reconcile report must not be re-emitted: {actions:?}"
+        );
+        let topology = actions
+            .iter()
+            .find_map(|action| match action {
+                SessionOutboundAction::Control(ControlMessage::DisplayTopologyChanged(topology)) => {
+                    Some(topology.clone())
+                }
+                _ => None,
+            })
+            .expect("the standalone resize broadcasts its updated topology");
+        assert!(topology.displays.iter().any(|display| display.display_id == 100
+            && display.width == 1024
+            && display.height == 640));
+        {
+            let state = refresh_state.lock();
+            assert_eq!(
+                state.reconfigure_calls,
+                vec![100, 100],
+                "binding and final verification must target only the new standalone resize output"
+            );
+            assert_eq!(state.refresh_calls, 2);
+        }
+        {
+            let mut guard = engine.lock();
+            assert!(
+                guard.virtual_display.take_display_mapping_report().is_none(),
+                "no stale mapping report may remain pending after the standalone resize"
+            );
+        }
+        lifecycle.abort();
     }
 
     #[tokio::test]
