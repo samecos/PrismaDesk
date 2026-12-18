@@ -116,8 +116,10 @@ pub enum VirtualDisplayError {
     PhysicalIdentityUnverified(String),
     /// An IDD resize command was not confirmed by the driver.
     ///
-    /// The controller leaves its topology, ownership and pending validation state unchanged so
-    /// an unconfirmed command never hides or removes an output that may still be live.
+    /// The controller leaves its topology and ownership unchanged and records an
+    /// unconfirmed-resize marker, so an unconfirmed command never hides or removes an output
+    /// that may still be live. `apply_command` still clears its routine pending validation
+    /// state at entry.
     #[error("IDD resize was not confirmed (phase {phase:?}): {reason}")]
     UnconfirmedResize {
         /// Confirmation phase reached by the control-pipe command.
@@ -4726,7 +4728,7 @@ mod tests {
     }
 
     #[test]
-    fn unconfirmed_resize_mode_exemption_requires_identity_and_clears_on_commit() {
+    fn unconfirmed_resize_marker_excludes_display_from_matching_and_clears_on_commit() {
         let mut controller = VirtualDisplayController::new(topology(vec![
             physical_display(0),
             preexisting_virtual_display(5, false),
