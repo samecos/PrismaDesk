@@ -21776,8 +21776,10 @@ mod tests {
             );
         }
 
-        // Simulate the driver having applied the unconfirmed resize before the next command:
-        // the OS now reports output 100 at the requested 800x600 mode with the same identity.
+        // Simulate the driver having applied the unconfirmed resize and recreated the output
+        // under a new device name before the next command: the OS now reports output 100 at
+        // the requested 800x600 mode with a changed device name.
+        virtual_100.name = r"\\.\PRISMA_IDD_100_RENUMBERED".into();
         virtual_100.width = 800;
         virtual_100.height = 600;
 
@@ -21831,10 +21833,11 @@ mod tests {
                 .displays
                 .iter()
                 .any(|display| display.display_id == 100
+                    && display.name == r"\\.\PRISMA_IDD_100_RENUMBERED"
                     && display.width == 800
                     && display.height == 600
                     && display.refresh_hz == 60),
-            "output 100 is reconciled to the observed mode on the next successful command: {follow_topology:?}"
+            "output 100 is reconciled to the observed name and mode on the next successful command: {follow_topology:?}"
         );
         assert!(
             follow_topology
@@ -21855,9 +21858,27 @@ mod tests {
                 guard
                     .virtual_display
                     .find_display(100)
-                    .map(|display| (display.width, display.height)),
-                Some((800, 600)),
-                "the successful command must adopt the observed mode for output 100"
+                    .map(|display| (
+                        display.name.as_str(),
+                        display.width,
+                        display.height,
+                    )),
+                Some((r"\\.\PRISMA_IDD_100_RENUMBERED", 800, 600)),
+                "the successful command must adopt the observed device name and mode for output 100"
+            );
+            let mut stale_topology = follow_topology.clone();
+            let stale_100 = stale_topology
+                .displays
+                .iter_mut()
+                .find(|display| display.display_id == 100)
+                .expect("output 100 is in the follow-up topology");
+            stale_100.width = 1280;
+            stale_100.height = 720;
+            assert!(
+                !guard
+                    .virtual_display
+                    .idd_output_ids_match_actual(&stale_topology),
+                "the marker is cleared, so a stale mode is rejected strictly again"
             );
         }
         {
@@ -21870,6 +21891,186 @@ mod tests {
         lifecycle.abort();
     }
 
+    #[tokio::test]
+    async fn e06_unconfirmed_owned_resize_reconciles_observed_absence_on_next_command() {
+        let initial = DisplayTopology {
+            displays: vec![hotplug_descriptor(0, 0, 0, 640, 480)],
+            privacy_blank_screen: false,
+        };
+        let (mut engine, refresh_state) = scripted_refresh_engine(initial);
+        authenticate_passwordless_engine(&mut engine, 0xE097, vec![0]);
+        engine.d3d11_device = Some(std::ptr::null_mut());
+        let capture_handle = engine.capture_handle();
+        let media = Arc::clone(&engine.media);
+        let lifecycle = AudioLifecycle::spawn(Arc::clone(&media));
+        engine.set_audio_lifecycle(lifecycle.clone());
+        let engine = Arc::new(Mutex::new(engine));
+
+        let mut virtual_100 = hotplug_virtual_descriptor(100, 640, 0, 1280, 720);
+        virtual_100.refresh_hz = 60;
+        virtual_100.dpi_scale_percent = 100;
+        {
+            let mut state = refresh_state.lock();
+            state.default_topology = DisplayTopology {
+                displays: vec![
+                    hotplug_descriptor(0, 0, 0, 640, 480),
+                    virtual_100.clone(),
+                ],
+                privacy_blank_screen: false,
+            };
+        }
+        let created = process_inbound_control_off_lock(
+            &engine,
+            &capture_handle,
+            &lifecycle,
+            AuthPeerSource::SharedOrUnknown,
+            deferred_create_message(1280, 720),
+        )
+        .await
+        .expect("owned virtual create succeeds");
+        assert!(created.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::Control(ControlMessage::DisplayTopologyChanged(topology))
+                if topology.displays.iter().any(|display| display.display_id == 100)
+        )));
+
+        {
+            let mut state = refresh_state.lock();
+            state.refresh_calls = 0;
+            state.reconfigure_calls.clear();
+        }
+        engine
+            .lock()
+            .virtual_display
+            .push_forced_idd_outcome(crate::idd_client::IddCommandOutcome::WrittenUnverified(
+                "resize timeout".into(),
+            ));
+        let actions = process_inbound_control_off_lock(
+            &engine,
+            &capture_handle,
+            &lifecycle,
+            AuthPeerSource::SharedOrUnknown,
+            ControlMessage::VirtualDisplay(VirtualDisplayCommand::ResizeMonitor {
+                display_id: 100,
+                width: 800,
+                height: 600,
+                refresh_hz: 60,
+                dpi_scale_percent: 100,
+            }),
+        )
+        .await
+        .expect("an unconfirmed resize is a harmless command-level failure");
+        assert!(!actions.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::CloseSession
+        )));
+        assert!(!actions.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::Control(ControlMessage::DisplayTopologyChanged(_))
+        )));
+        {
+            let guard = engine.lock();
+            assert!(guard.virtual_display.find_display(100).is_some());
+            assert!(guard.virtual_display.owns_display(100));
+            assert!(!guard.excluded_display_ids.contains(&100));
+        }
+        {
+            let state = refresh_state.lock();
+            assert_eq!(state.refresh_calls, 0);
+            assert!(state.reconfigure_calls.is_empty());
+        }
+
+        // Simulate the driver having departed output 100 without a replacement arrival: the OS
+        // no longer enumerates it, while a follow-up create arrives as output 101.
+        let mut virtual_101 = hotplug_virtual_descriptor(101, 640, 0, 1024, 768);
+        virtual_101.refresh_hz = 60;
+        virtual_101.dpi_scale_percent = 100;
+        {
+            let mut state = refresh_state.lock();
+            state.default_topology = DisplayTopology {
+                displays: vec![hotplug_descriptor(0, 0, 0, 640, 480), virtual_101],
+                privacy_blank_screen: false,
+            };
+            state.refresh_calls = 0;
+            state.reconfigure_calls.clear();
+        }
+        let follow_up = process_inbound_control_off_lock(
+            &engine,
+            &capture_handle,
+            &lifecycle,
+            AuthPeerSource::SharedOrUnknown,
+            ControlMessage::VirtualDisplay(VirtualDisplayCommand::CreateMonitor {
+                width: 1024,
+                height: 768,
+                refresh_hz: 60,
+                dpi_scale_percent: 100,
+                hdr: false,
+                for_seamless_sandbox: false,
+            }),
+        )
+        .await
+        .expect("a follow-up command must succeed when a marked display is absent from the OS");
+        assert!(!follow_up.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::CloseSession
+        )));
+        let follow_topology = follow_up
+            .iter()
+            .find_map(|action| match action {
+                SessionOutboundAction::Control(ControlMessage::DisplayTopologyChanged(topology)) => {
+                    Some(topology.clone())
+                }
+                _ => None,
+            })
+            .expect("the follow-up command broadcasts its topology");
+        assert!(
+            follow_topology
+                .displays
+                .iter()
+                .all(|display| display.display_id != 100),
+            "the absent marked display leaves the advertised topology: {follow_topology:?}"
+        );
+        assert!(
+            follow_topology
+                .displays
+                .iter()
+                .any(|display| display.display_id == 101
+                    && display.width == 1024
+                    && display.height == 768),
+            "{follow_topology:?}"
+        );
+        {
+            let guard = engine.lock();
+            assert!(
+                guard.virtual_display.find_display(100).is_none(),
+                "the committed controller topology no longer contains output 100"
+            );
+            assert!(
+                guard.virtual_display.owns_display(100),
+                "existing ownership retention keeps the confirmed display owned"
+            );
+            assert!(guard.virtual_display.find_display(101).is_some());
+            assert!(guard.virtual_display.owns_display(101));
+            assert!(guard.owned_virtual_display_ids.contains(&100));
+            assert!(guard.owned_virtual_display_ids.contains(&101));
+        }
+        {
+            let state = refresh_state.lock();
+            assert_eq!(
+                state.refresh_calls, 2,
+                "the successful follow-up needs only one refresh and one final read-back"
+            );
+        }
+        // The marker was cleared by the commit: bringing output 100 back into the observation
+        // is rejected strictly because the controller no longer expects it.
+        let mut reappeared = follow_topology;
+        reappeared.displays.push(virtual_100);
+        assert!(!engine
+            .lock()
+            .virtual_display
+            .idd_output_ids_match_actual(&reappeared));
+        lifecycle.abort();
+    }
     #[cfg(windows)]
     #[tokio::test]
     async fn e06_physical_identity_unverified_resize_is_harmless_and_session_continues() {

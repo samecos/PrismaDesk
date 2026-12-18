@@ -3341,13 +3341,15 @@ mod tests {
     fn gdi_physical_resize_succeeds_beside_identified_indirect_output() {
         let physical = batch_test_descriptor(0, r"\\.\DISPLAY1", false);
         let indirect = batch_test_descriptor(1, r"\\.\DISPLAY2", true);
-        // Production GDI enumeration always reports `is_virtual_idd: false`, and the GDI backend
-        // rejects Create/Remove/Match/Reconcile through `check_gdi_virtual_display_permission`,
-        // so an expected indirect output is unreachable on today's production GDI path. This
-        // fixture pins the identity predicate defensively for a future GDI topology that could
-        // contain one: `gdi_observation_matches_expected_identities` skips virtual expected
-        // outputs, so if that ever becomes reachable, `validated = actual` would silently drop
-        // such an output unless the permission gate is extended to cover it.
+        // Production GDI enumeration marks recognised indirect outputs as `is_virtual_idd: true`
+        // (`identity.is_indirect()`), so the earlier assumption that production GDI always
+        // reports `false` and this topology is unreachable does not hold: an identified indirect
+        // output beside a physical monitor is reachable (only Create/Remove/Match/Reconcile are
+        // rejected by `check_gdi_virtual_display_permission`). This fixture pins the identity
+        // predicate for that topology: `gdi_observation_matches_expected_identities` skips
+        // virtual expected outputs and only constrains non-virtual expected identities, while
+        // `validated = actual` keeps the device from the OS snapshot but drops the expected
+        // virtual-marker semantics because the predicate never checks them.
         let initial = DisplayTopology {
             displays: vec![physical.clone(), indirect],
             privacy_blank_screen: false,
@@ -3658,8 +3660,9 @@ mod tests {
         assert_eq!(backend.topology().displays, before.displays);
         assert_eq!(refresh_calls.load(Ordering::SeqCst), 0);
 
-        // Simulate the driver having applied the unconfirmed resize: the fake DXGI observation
-        // now reports output 100 at 800x600 with the same virtual and device identity.
+        // Simulate the driver having applied the unconfirmed resize and recreated the output
+        // under a new device name: the fake DXGI observation now reports output 100 at 800x600
+        // with a changed device name.
         {
             let mut obs = observed.lock().unwrap();
             let display_100 = obs
@@ -3667,6 +3670,7 @@ mod tests {
                 .iter_mut()
                 .find(|display| display.display_id == 100)
                 .expect("observed output 100");
+            display_100.name = "PRISMA_IDD_100_RENUMBERED".into();
             display_100.width = 800;
             display_100.height = 600;
             let mut virtual_101 = win_test_virtual_descriptor(101, 1280 + 800);
@@ -3702,9 +3706,13 @@ mod tests {
             .find(|display| display.display_id == 100)
             .expect("output 100 stays advertised");
         assert_eq!(
-            (display_100.width, display_100.height),
-            (800, 600),
-            "the controller adopts the observed mode on the next successful command"
+            (
+                display_100.name.as_str(),
+                display_100.width,
+                display_100.height,
+            ),
+            ("PRISMA_IDD_100_RENUMBERED", 800, 600),
+            "the controller adopts the observed device name and mode on the next successful command"
         );
         assert!(reconciled
             .displays
@@ -3720,7 +3728,7 @@ mod tests {
         assert_eq!(
             backend.virtual_display.borrow().topology().displays,
             reconciled.displays,
-            "controller topology matches the host topology and adopted mode"
+            "controller topology matches the host topology and adopted identity and mode"
         );
         assert_eq!(
             refresh_calls.load(Ordering::SeqCst),
@@ -3728,8 +3736,12 @@ mod tests {
             "one identification refresh plus one final generation read-back, not a 10x retry storm"
         );
         assert!(backend.take_display_mapping_report().is_none());
+        assert!(backend
+            .virtual_display
+            .borrow()
+            .idd_output_ids_match_actual(&observed.lock().unwrap().clone()));
 
-        // The marker was cleared by the commit, so the mode requirement is active again.
+        // The marker was cleared by the commit, so the strict mode requirement is active again.
         let mut stale_observed = observed.lock().unwrap().clone();
         let stale_100 = stale_observed
             .displays
@@ -3744,6 +3756,150 @@ mod tests {
             .idd_output_ids_match_actual(&stale_observed));
     }
 
+    #[cfg(debug_assertions)]
+    #[test]
+    fn dxgi_unconfirmed_resize_reconciles_observed_absence_on_next_command() {
+        let observed = Arc::new(Mutex::new(FakeDxgiCapture::empty_topology()));
+        let (capture, _capture_calls, refresh_calls) =
+            FakeDxgiCapture::with_observed_topology(None, Arc::clone(&observed));
+        let calls = Arc::new(Mutex::new(FakeNvencCalls::default()));
+        let mut backend = dxgi_test_backend(capture, Arc::clone(&calls), false);
+        let created = backend
+            .apply_virtual_display(VirtualDisplayCommand::CreateMonitor {
+                width: 1280,
+                height: 720,
+                refresh_hz: 60,
+                dpi_scale_percent: 100,
+                hdr: false,
+                for_seamless_sandbox: false,
+            })
+            .expect("dry-run owned virtual create");
+        assert!(created
+            .displays
+            .iter()
+            .any(|display| display.display_id == 100));
+
+        // Switch the host and controller to the real non-dry-run DXGI verification path while
+        // keeping the owned output created above.
+        backend._dry_run = false;
+        let placeholder_topology = backend.topology().clone();
+        let controller = std::mem::replace(
+            &mut backend.virtual_display,
+            RefCell::new(VirtualDisplayController::new(placeholder_topology)),
+        )
+        .into_inner()
+        .with_dry_run(false);
+        backend.virtual_display = RefCell::new(controller);
+        let before = backend.topology().clone();
+        *observed.lock().unwrap() = before.clone();
+
+        backend
+            .virtual_display
+            .borrow_mut()
+            .push_forced_idd_outcome(
+                prismadesk_host::idd_client::IddCommandOutcome::WrittenUnverified(
+                    "resize timeout".into(),
+                ),
+            );
+        let error = backend
+            .apply_virtual_display(VirtualDisplayCommand::ResizeMonitor {
+                display_id: 100,
+                width: 800,
+                height: 600,
+                refresh_hz: 60,
+                dpi_scale_percent: 100,
+            })
+            .expect_err("an unconfirmed resize must return a harmless error");
+        assert!(error.contains("IDD resize was not confirmed"), "{error}");
+        assert_eq!(backend.topology().displays, before.displays);
+        assert_eq!(refresh_calls.load(Ordering::SeqCst), 0);
+
+        // Simulate the driver having departed output 100 without a replacement arrival: the
+        // fake DXGI observation no longer enumerates it while a follow-up create is reported
+        // as arrived.
+        {
+            let mut obs = observed.lock().unwrap();
+            obs.displays.retain(|display| display.display_id != 100);
+            let mut virtual_101 = win_test_virtual_descriptor(101, 1280);
+            virtual_101.width = 1024;
+            virtual_101.height = 768;
+            obs.displays.push(virtual_101);
+        }
+        backend
+            .virtual_display
+            .borrow_mut()
+            .push_forced_idd_outcome(prismadesk_host::idd_client::IddCommandOutcome::Applied(
+                prismadesk_host::idd_client::IddControlResponse {
+                    op: "create_owned".into(),
+                    display_id: 101,
+                    ok: true,
+                    has_os_identity: false,
+                    ..Default::default()
+                },
+            ));
+        let reconciled = backend
+            .apply_virtual_display(VirtualDisplayCommand::CreateMonitor {
+                width: 1024,
+                height: 768,
+                refresh_hz: 60,
+                dpi_scale_percent: 100,
+                hdr: false,
+                for_seamless_sandbox: false,
+            })
+            .expect("the next IDD command must succeed when a marked display is absent from the OS");
+        assert!(
+            reconciled
+                .displays
+                .iter()
+                .all(|display| display.display_id != 100),
+            "the absent marked display leaves the topology: {reconciled:?}"
+        );
+        assert!(reconciled
+            .displays
+            .iter()
+            .any(|display| display.display_id == 101
+                && display.width == 1024
+                && display.height == 768));
+        assert_eq!(
+            backend.topology().displays,
+            reconciled.displays,
+            "host topology matches the successful command result"
+        );
+        assert_eq!(
+            backend.virtual_display.borrow().topology().displays,
+            reconciled.displays,
+            "controller topology drops the absent marked display and matches the host"
+        );
+        assert!(!backend
+            .virtual_display
+            .borrow()
+            .topology()
+            .displays
+            .iter()
+            .any(|display| display.display_id == 100));
+        assert_eq!(
+            refresh_calls.load(Ordering::SeqCst),
+            2,
+            "one identification refresh plus one final generation read-back, not a 10x retry storm"
+        );
+        assert!(backend.take_display_mapping_report().is_none());
+
+        // The marker was cleared by the commit: if the OS later enumerates output 100 again it
+        // is an unexpected virtual output and the strict check rejects it.
+        let mut observed_with_100 = observed.lock().unwrap().clone();
+        observed_with_100.displays.push(
+            before
+                .displays
+                .iter()
+                .find(|display| display.display_id == 100)
+                .cloned()
+                .expect("pre-resize output 100"),
+        );
+        assert!(!backend
+            .virtual_display
+            .borrow()
+            .idd_output_ids_match_actual(&observed_with_100));
+    }
     #[cfg(windows)]
     #[test]
     fn dxgi_physical_identity_refusal_leaves_host_and_controller_topology_unchanged() {

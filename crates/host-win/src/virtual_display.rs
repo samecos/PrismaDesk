@@ -111,7 +111,7 @@ pub enum VirtualDisplayError {
     #[error("IDD driver transport error: {0}")]
     DriverIo(String),
     /// A physical mode change was refused because the host could not positively prove the
-    /// output is a physical display.
+    /// output is a physical display, or because the original mode snapshot could not be saved.
     #[error("physical display identity verification failed: {0}")]
     PhysicalIdentityUnverified(String),
     /// An IDD resize command was not confirmed by the driver.
@@ -487,11 +487,13 @@ pub struct VirtualDisplayController {
     pending_idd_cleanup: BTreeMap<u32, PendingIddCleanup>,
     /// Virtual display IDs whose most recent resize command was not confirmed by the driver.
     ///
-    /// While present, `idd_output_ids_match_actual` skips the mode equality requirement for that
-    /// display (still requiring the same virtual display ID and non-empty matching device name)
-    /// so the next successful OS refresh can adopt the mode the driver actually applied. The
-    /// marker is cleared by a confirmed resize, by a topology commit that adopts observed
-    /// descriptors, or when the display leaves the topology.
+    /// While present, `idd_output_ids_match_actual` and
+    /// `pending_display_mapping_outputs_present` exclude that display from both the expected and
+    /// observed sets, so its presence, absence, mode changes or device-name changes cannot block
+    /// reconciliation; the next commit adopts the observed descriptor (or drops the display when
+    /// absent) and clears the marker, restoring strict checking. The marker is also cleared by a
+    /// confirmed resize, by a topology commit that adopts observed descriptors, or when the
+    /// display leaves the topology.
     unconfirmed_resize_modes: BTreeSet<u32>,
     /// Real capture validation state for standalone and legacy commands without a mapping report.
     pending_capture_validation: Option<PendingCaptureValidation>,
@@ -675,7 +677,7 @@ impl VirtualDisplayController {
         });
         self.topology = validated;
         // Every retained descriptor was adopted from the observed OS snapshot, and any display
-        // absent from it left the advertised topology, so unconfirmed-resize exemptions are
+        // absent from it left the advertised topology, so unconfirmed-resize markers are
         // reconciled by this commit.
         self.unconfirmed_resize_modes.clear();
     }
@@ -778,20 +780,6 @@ impl VirtualDisplayController {
             && expected.dpi_scale_percent == actual.dpi_scale_percent
     }
 
-    /// Returns whether two descriptors identify the same virtual output for a mode-exempt
-    /// (unconfirmed-resize) comparison: both are IDD virtual outputs with the same display ID
-    /// and a non-empty matching device name.
-    fn virtual_output_identity_matches(
-        expected: &DisplayDescriptor,
-        actual: &DisplayDescriptor,
-    ) -> bool {
-        expected.is_virtual_idd
-            && actual.is_virtual_idd
-            && expected.display_id == actual.display_id
-            && !expected.name.is_empty()
-            && expected.name == actual.name
-    }
-
     /// Assigns provisional outputs one-to-one to distinct actual OS outputs.
     ///
     /// Returns an index into `actuals` for each provisional. Each actual output can be assigned
@@ -804,43 +792,15 @@ impl VirtualDisplayController {
         actuals: &[&DisplayDescriptor],
         require_mode: bool,
     ) -> Vec<Option<usize>> {
-        Self::assign_outputs_one_to_one_with_mode_exemptions(
-            provisionals,
-            actuals,
-            require_mode,
-            &BTreeSet::new(),
-        )
-    }
-
-    /// Same one-to-one assignment as [`Self::assign_outputs_one_to_one`], but virtual outputs
-    /// whose display ID is in `mode_exempt_display_ids` skip the mode equality requirement.
-    ///
-    /// The exemption never relaxes identity: an exempted provisional must still match the
-    /// actual output as the same virtual output (same display ID and non-empty matching device
-    /// name), and callers still require equal expected and observed virtual output set sizes.
-    fn assign_outputs_one_to_one_with_mode_exemptions(
-        provisionals: &[&DisplayDescriptor],
-        actuals: &[&DisplayDescriptor],
-        require_mode: bool,
-        mode_exempt_display_ids: &BTreeSet<u32>,
-    ) -> Vec<Option<usize>> {
         let edges: Vec<Vec<(u8, usize)>> = provisionals
             .iter()
             .map(|provisional| {
-                let mode_exempt = provisional.is_virtual_idd
-                    && mode_exempt_display_ids.contains(&provisional.display_id);
                 let mut candidates: Vec<(u8, usize)> = actuals
                     .iter()
                     .enumerate()
                     .filter_map(|(actual_index, actual)| {
                         let rank = Self::output_identity_match_rank(provisional, actual)?;
-                        if mode_exempt {
-                            if !Self::virtual_output_identity_matches(provisional, actual) {
-                                return None;
-                            }
-                        } else if require_mode
-                            && !Self::output_mode_matches(provisional, actual)
-                        {
+                        if require_mode && !Self::output_mode_matches(provisional, actual) {
                             return None;
                         }
                         Some((rank, actual_index))
@@ -902,10 +862,14 @@ impl VirtualDisplayController {
     /// Returns true when every applied report entry has a distinct matching output in `actual`
     /// that reports the target geometry and mode.
     ///
-    /// A missing report or entries already failed without an output do not delay completion. Each
-    /// actual output can satisfy at most one applied entry. An incomplete snapshot, or a same-ID
-    /// output still enumerating an old mode, returns false so the host can retry while IDD arrival
-    /// and mode changes are asynchronous.
+    /// Displays carrying an unconfirmed-resize marker are excluded from both the applied entries
+    /// and the observed outputs, so their presence, absence, mode changes or device-name changes
+    /// cannot block reconciliation; the subsequent commit adopts the observed descriptor (or drops
+    /// the display) and clears the marker, restoring strict checking. A missing report or entries
+    /// already failed without an output do not delay completion. Each actual output can satisfy
+    /// at most one applied entry. An incomplete snapshot, or a same-ID output still enumerating an
+    /// old mode, returns false so the host can retry while IDD arrival and mode changes are
+    /// asynchronous.
     pub fn pending_display_mapping_outputs_present(&self, actual: &DisplayTopology) -> bool {
         let Some(report) = self.pending_display_mapping_report.as_ref() else {
             return true;
@@ -914,8 +878,19 @@ impl VirtualDisplayController {
             .entries
             .iter()
             .filter_map(|entry| entry.applied.as_ref())
+            .filter(|display| {
+                !(display.is_virtual_idd
+                    && self.unconfirmed_resize_modes.contains(&display.display_id))
+            })
             .collect();
-        let actual_outputs: Vec<&DisplayDescriptor> = actual.displays.iter().collect();
+        let actual_outputs: Vec<&DisplayDescriptor> = actual
+            .displays
+            .iter()
+            .filter(|display| {
+                !(display.is_virtual_idd
+                    && self.unconfirmed_resize_modes.contains(&display.display_id))
+            })
+            .collect();
         Self::assign_outputs_one_to_one(&provisionals, &actual_outputs, true)
             .into_iter()
             .all(|assigned| assigned.is_some())
@@ -924,19 +899,24 @@ impl VirtualDisplayController {
     /// Returns whether the actual snapshot contains exactly the currently expected IDD outputs
     /// at their expected geometry and modes.
     ///
-    /// Unlike a driver write/acknowledgement, this checks delayed arrival, delayed removal, a
-    /// same-ID output still reporting its previous mode after a resize, and extra or duplicate
-    /// IDD outputs. Physical outputs are deliberately excluded; their per-request presence is
-    /// checked by [`Self::pending_display_mapping_outputs_present`]. Displays whose last resize
-    /// was unconfirmed skip the mode equality requirement while still requiring the same
-    /// virtual display ID and non-empty matching device name; every other display keeps the
-    /// mode requirement.
+    /// Displays carrying an unconfirmed-resize marker are excluded from both the expected and
+    /// observed virtual output sets, so their presence, absence, mode changes or device-name
+    /// changes cannot make this check fail; the subsequent commit adopts the observed descriptor
+    /// (or drops the display when absent) and clears the marker, restoring strict checking for
+    /// every retained display. Unlike a driver write/acknowledgement, this checks delayed
+    /// arrival, delayed removal, a same-ID output still reporting its previous mode after a
+    /// resize, and extra or duplicate IDD outputs. Physical outputs are deliberately excluded;
+    /// their per-request presence is checked by
+    /// [`Self::pending_display_mapping_outputs_present`].
     pub fn idd_output_ids_match_actual(&self, actual: &DisplayTopology) -> bool {
         let expected: Vec<&DisplayDescriptor> = self
             .topology
             .displays
             .iter()
-            .filter(|display| display.is_virtual_idd)
+            .filter(|display| {
+                display.is_virtual_idd
+                    && !self.unconfirmed_resize_modes.contains(&display.display_id)
+            })
             .collect();
         let observed: Vec<&DisplayDescriptor> = actual
             .displays
@@ -944,19 +924,15 @@ impl VirtualDisplayController {
             .filter(|display| {
                 display.is_virtual_idd
                     && !self.pending_idd_cleanup.contains_key(&display.display_id)
+                    && !self.unconfirmed_resize_modes.contains(&display.display_id)
             })
             .collect();
         if expected.len() != observed.len() {
             return false;
         }
-        Self::assign_outputs_one_to_one_with_mode_exemptions(
-            &expected,
-            &observed,
-            true,
-            &self.unconfirmed_resize_modes,
-        )
-        .into_iter()
-        .all(|assigned| assigned.is_some())
+        Self::assign_outputs_one_to_one(&expected, &observed, true)
+            .into_iter()
+            .all(|assigned| assigned.is_some())
     }
 
     /// Returns the actual OS display ids that the next capture revalidation will ask the backend
@@ -1453,7 +1429,8 @@ impl VirtualDisplayController {
     /// Returns `InvalidGeometry` for out-of-range geometry, `DisplayNotFound` for an unknown
     /// display ID, `NotVirtualDisplay` when removing a physical monitor, `DriverIo` when the
     /// IDD driver does not confirm a create command, and `UnconfirmedResize` when an IDD resize
-    /// is not confirmed (controller state is left unchanged).
+    /// is not confirmed (topology and ownership are unchanged and an unconfirmed-resize marker
+    /// is recorded).
     pub fn apply_command(
         &mut self,
         cmd: VirtualDisplayCommand,
@@ -4780,6 +4757,7 @@ mod tests {
         assert_eq!(controller.find_display(100), Some(&confirmed));
 
         let mut driver_applied = confirmed.clone();
+        driver_applied.name = r"\\.\PRISMA_IDD_100_RENUMBERED".into();
         driver_applied.width = 2560;
         driver_applied.height = 1440;
         driver_applied.refresh_hz = 120;
@@ -4791,7 +4769,7 @@ mod tests {
         ]);
         assert!(
             controller.idd_output_ids_match_actual(&observed_new_mode),
-            "a marked display accepts an observed mode change with matching identity"
+            "a marked display is excluded from both sides, so an observed name and mode change is accepted"
         );
 
         let mut other_id = driver_applied.clone();
@@ -4803,11 +4781,14 @@ mod tests {
         ])));
         let mut other_name = driver_applied.clone();
         other_name.name = r"\\.\PRISMA_IDD_999".into();
-        assert!(!controller.idd_output_ids_match_actual(&topology(vec![
-            physical_display(0),
-            external.clone(),
-            other_name,
-        ])));
+        assert!(
+            controller.idd_output_ids_match_actual(&topology(vec![
+                physical_display(0),
+                external.clone(),
+                other_name,
+            ])),
+            "a marked display device-name change is excluded from both sides and cannot fail the check"
+        );
 
         let mut changed_external = external.clone();
         changed_external.width += 1;
@@ -4827,17 +4808,135 @@ mod tests {
         assert!(!controller.unconfirmed_resize_modes.contains(&100));
         assert_eq!(
             controller.find_display(100).map(|display| (
+                display.name.as_str(),
                 display.width,
                 display.height,
                 display.refresh_hz,
                 display.dpi_scale_percent,
             )),
-            Some((2560, 1440, 120, 150)),
-            "the commit adopts the observed descriptor"
+            Some((r"\\.\PRISMA_IDD_100_RENUMBERED", 2560, 1440, 120, 150)),
+            "the commit adopts the observed name and mode descriptor"
         );
         assert!(controller.idd_output_ids_match_actual(&observed_new_mode));
         let old_mode_observed = topology(vec![physical_display(0), external, confirmed]);
         assert!(!controller.idd_output_ids_match_actual(&old_mode_observed));
+    }
+
+    #[test]
+    fn unconfirmed_resize_marker_excludes_display_from_wait_predicates_and_clears_on_absence_commit() {
+        use prismadesk_proto::{ClientMonitorSpec, DisplayMappingEntry, DisplayMappingReport};
+
+        let mut controller = VirtualDisplayController::new(topology(vec![
+            physical_display(0),
+            preexisting_virtual_display(5, false),
+        ]))
+        .with_dry_run(true);
+        controller.apply_command(create_command()).unwrap();
+        let confirmed_100 = controller
+            .find_display(100)
+            .cloned()
+            .expect("created output 100 is advertised");
+        let external = controller
+            .find_display(5)
+            .cloned()
+            .expect("pre-existing output 5 is advertised");
+        let physical = controller
+            .find_display(0)
+            .cloned()
+            .expect("physical output 0 is advertised");
+        let requested = ClientMonitorSpec {
+            display_index: 0,
+            desktop_x: 0,
+            desktop_y: 0,
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60,
+            dpi_scale_percent: 100,
+            is_primary: true,
+        };
+        let entry = |applied: DisplayDescriptor| DisplayMappingEntry {
+            display_index: 0,
+            requested: requested.clone(),
+            applied: Some(applied),
+            status: DisplayMappingStatus::Degraded,
+            detail: "pending".into(),
+        };
+        controller.pending_display_mapping_report = Some(DisplayMappingReport {
+            request_id: 94,
+            entries: vec![entry(physical.clone()), entry(confirmed_100.clone())],
+        });
+        controller.push_forced_idd_outcome(IddCommandOutcome::WrittenUnverified(
+            "resize timeout".into(),
+        ));
+        controller
+            .apply_command(VirtualDisplayCommand::ResizeMonitor {
+                display_id: 100,
+                width: 800,
+                height: 600,
+                refresh_hz: 60,
+                dpi_scale_percent: 100,
+            })
+            .expect_err("unconfirmed resize must return UnconfirmedResize");
+        assert!(controller.unconfirmed_resize_modes.contains(&100));
+
+        // Absent from the OS observation: the marked display is excluded from both sides of
+        // both wait predicates, so reconciliation is not blocked.
+        let observed_absent = topology(vec![physical.clone(), external.clone()]);
+        assert!(controller.idd_output_ids_match_actual(&observed_absent));
+        assert!(controller.pending_display_mapping_outputs_present(&observed_absent));
+
+        // Still present with a changed device name and mode: the marked display is excluded
+        // from both predicates, while unmarked applied entries stay strict.
+        let mut renamed_100 = confirmed_100.clone();
+        renamed_100.name = r"\\.\PRISMA_IDD_100_RENUMBERED".into();
+        renamed_100.width = 800;
+        renamed_100.height = 600;
+        let observed_renamed = topology(vec![
+            physical.clone(),
+            external.clone(),
+            renamed_100.clone(),
+        ]);
+        assert!(controller.idd_output_ids_match_actual(&observed_renamed));
+        assert!(controller.pending_display_mapping_outputs_present(&observed_renamed));
+        let mut changed_physical = physical.clone();
+        changed_physical.width += 1;
+        assert!(
+            !controller.pending_display_mapping_outputs_present(&topology(vec![
+                changed_physical,
+                external.clone(),
+                renamed_100.clone(),
+            ])),
+            "an unmarked applied output still requires its target mode while another display is marked"
+        );
+        let mut unexpected_101 = confirmed_100.clone();
+        unexpected_101.display_id = 101;
+        unexpected_101.name = r"\\.\PRISMA_IDD_101".into();
+        assert!(!controller.idd_output_ids_match_actual(&topology(vec![
+            physical.clone(),
+            external.clone(),
+            renamed_100,
+            unexpected_101,
+        ])));
+
+        let _ = controller.take_display_mapping_report();
+        controller.commit_display_topology_with_observed(
+            &observed_absent,
+            observed_absent.clone(),
+        );
+        assert!(!controller.unconfirmed_resize_modes.contains(&100));
+        assert!(controller.find_display(100).is_none());
+        assert_eq!(topology_display_ids(&controller), vec![0, 5]);
+        // Strict checking is restored after the marker is cleared: the committed absence is
+        // accepted, while an observation that brings output 100 back is rejected.
+        assert!(controller.idd_output_ids_match_actual(&observed_absent));
+        let mut reappeared_100 = confirmed_100;
+        reappeared_100.width = 800;
+        reappeared_100.height = 600;
+        assert!(!controller.idd_output_ids_match_actual(&topology(vec![
+            physical,
+            external,
+            reappeared_100,
+        ])));
     }
 
     #[test]
