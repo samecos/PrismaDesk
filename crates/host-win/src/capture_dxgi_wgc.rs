@@ -5,8 +5,10 @@
 //! The capture thread owns a [`FrameCaptureBackend`] and polls it per track; frames expose either
 //! a borrowed GPU texture pointer (`CapturedPixelSource::GpuD3d11Texture`) or a CPU BGRA buffer.
 //! On Windows each real or IDD virtual display is identified by its monitor ContainerId and
-//! adapter LUID rather than by DXGI output ordinal, and a PrismaDesk virtual display that cannot
-//! be resolved to a validated identity is refused instead of being exposed under an ordinal id.
+//! adapter LUID rather than by DXGI output ordinal. Physical outputs must also resolve a unique
+//! active QDC path and monitor ContainerId before the DXGI ordinal may serve as their logical
+//! compatibility id; any output whose identity cannot be positively established is refused
+//! instead of being exposed under an ordinal id.
 //!
 //! [`capture_next_frame`]: FrameCaptureBackend::capture_next_frame
 
@@ -50,7 +52,8 @@ pub enum CaptureError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CaptureTarget {
     /// Captures a whole monitor. `display_id` is the stable logical id derived from the monitor
-    /// ContainerId, or a DXGI ordinal only for physical outputs without a usable container id.
+    /// ContainerId, or the DXGI ordinal used as a physical compatibility id only after a unique
+    /// QDC path and monitor ContainerId positively verified that physical output.
     DesktopDisplay { display_id: u32 },
     /// Captures one Seamless App window. `hwnd` is the raw window handle value and
     /// `borderless_win11` requests suppressing the Windows 11 capture border.
@@ -474,6 +477,72 @@ impl From<PhysicalTopologyRefresh> for PhysicalTopologyObservation {
     }
 }
 
+/// Immutable capture binding identity recorded for one display during a batch bind.
+///
+/// These are the full private OS identity fields available at bind time. Callers only pass the
+/// keys returned as successfully bound to final verification; comparison is exact so any
+/// adapter LUID, device name, monitor path, ContainerId, target id or IDD marker change fails.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BoundDisplayIdentity {
+    /// Logical display id used for capture targets.
+    pub display_id: u32,
+    /// High signed part of the adapter LUID.
+    pub adapter_luid_high: i32,
+    /// Low unsigned part of the adapter LUID.
+    pub adapter_luid_low: u32,
+    /// Win32 device name such as `\\.\DISPLAY1`.
+    pub device_name: String,
+    /// QDC monitor device interface path when available.
+    pub monitor_device_path: Option<String>,
+    /// Monitor device ContainerId when available.
+    pub container_id: Option<u128>,
+    /// OS target id from the active QDC path when available.
+    pub os_target_id: Option<u32>,
+    /// True when the bound output is known to be a PrismaDesk IDD output.
+    pub is_prismadesk_idd: bool,
+}
+
+/// Result of binding a set of display targets from one immutable identity snapshot.
+///
+/// `bound` records the exact identity each successful target was bound against and `failed`
+/// records the concrete per-target failure reason. Revalidation reads results through
+/// [`Self::result_for`] and final verification receives only the confirmed subset.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BatchDisplayBinding {
+    /// Targets that were successfully bound, keyed by logical display id.
+    pub bound: BTreeMap<u32, BoundDisplayIdentity>,
+    /// Targets whose bind failed, keyed by logical display id.
+    pub failed: BTreeMap<u32, String>,
+}
+
+impl BatchDisplayBinding {
+    /// Returns `Ok(())` only when `display_id` was successfully bound in this batch.
+    pub fn result_for(&self, display_id: u32) -> Result<(), String> {
+        if let Some(detail) = self.failed.get(&display_id) {
+            return Err(detail.clone());
+        }
+        if self.bound.contains_key(&display_id) {
+            return Ok(());
+        }
+        Err(format!(
+            "display {display_id} was not included in the batch capture binding"
+        ))
+    }
+
+    /// Returns a binding containing only targets present in `confirmed_ids`.
+    pub fn confirmed_subset(&self, confirmed_ids: &BTreeSet<u32>) -> Self {
+        let mut subset = Self::default();
+        for display_id in confirmed_ids {
+            if let Some(identity) = self.bound.get(display_id) {
+                subset.bound.insert(*display_id, identity.clone());
+            } else if let Some(detail) = self.failed.get(display_id) {
+                subset.failed.insert(*display_id, detail.clone());
+            }
+        }
+        subset
+    }
+}
+
 /// Abstract frame capture backend implemented by DXGI/WGC on Windows and synthetic 4K pattern generator for tests.
 pub trait FrameCaptureBackend: Send {
     /// Enumerates the current displays and returns the OS topology snapshot.
@@ -561,6 +630,58 @@ pub trait FrameCaptureBackend: Send {
 
     /// Switches the backend to `target` and prepares its capture resources.
     fn reconfigure_target(&mut self, target: CaptureTarget) -> Result<(), CaptureError>;
+
+    /// Binds every target in `display_ids` from one immutable identity snapshot.
+    ///
+    /// Real backends must override this to bind from a frozen snapshot without re-enumerating or
+    /// pruning other already-bound targets. This default implementation exists only for synthetic
+    /// and scripted backends without private binding state; it forwards each unique target to
+    /// [`Self::reconfigure_target`] once.
+    fn bind_desktop_displays_batch(&mut self, display_ids: &[u32]) -> BatchDisplayBinding {
+        let mut binding = BatchDisplayBinding::default();
+        let mut seen = BTreeSet::new();
+        for display_id in display_ids.iter().copied() {
+            if !seen.insert(display_id) {
+                continue;
+            }
+            match self.reconfigure_target(CaptureTarget::DesktopDisplay { display_id }) {
+                Ok(()) => {
+                    binding.bound.insert(
+                        display_id,
+                        BoundDisplayIdentity {
+                            display_id,
+                            ..Default::default()
+                        },
+                    );
+                }
+                Err(err) => {
+                    binding.failed.insert(display_id, err.to_string());
+                }
+            }
+        }
+        binding
+    }
+
+    /// Performs one final verification that every target in `binding` is still bound to the
+    /// same immutable identity when the caller is about to commit.
+    ///
+    /// Real backends must override this to compare each bound output against the batch identity
+    /// and the current OS identity snapshot after the final read-back. The default implementation
+    /// keeps scripted backends working by re-issuing one `reconfigure_target` per bound target.
+    fn verify_desktop_display_bindings(
+        &mut self,
+        binding: &BatchDisplayBinding,
+    ) -> Result<(), CaptureError> {
+        for display_id in binding.bound.keys().copied() {
+            self.reconfigure_target(CaptureTarget::DesktopDisplay { display_id })
+                .map_err(|err| {
+                    CaptureError::Platform(format!(
+                        "capture binding for display {display_id} disappeared after IDD rebinding: {err}"
+                    ))
+                })?;
+        }
+        Ok(())
+    }
 
     /// Returns a decoupled hardware-cursor update that exists without a new desktop image:
     /// the initial cursor state on a static screen, a pointer-only DXGI frame, or a low-rate
@@ -878,7 +999,21 @@ pub mod windows_dxgi {
     };
     use windows::Win32::Devices::Display::{
         DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
-        DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO,
+        DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_MODE_INFO,
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_COMPONENT_VIDEO,
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_COMPOSITE_VIDEO,
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED,
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EXTERNAL,
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_USB_TUNNEL,
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DVI, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_D_JPN,
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HD15, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI,
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL,
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_WIRED,
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_LVDS,
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_MIRACAST, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_SDI,
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_SVIDEO,
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EMBEDDED,
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EXTERNAL, DISPLAYCONFIG_PATH_INFO,
         DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME,
         DisplayConfigGetDeviceInfo, GUID_DEVINTERFACE_MONITOR, GetDisplayConfigBufferSizes,
         QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
@@ -924,10 +1059,10 @@ pub mod windows_dxgi {
     use windows::core::{GUID, Interface, PCWSTR};
 
     use super::{
-        CaptureError, CaptureTarget, CapturedFrame, CapturedPixelSource, CursorShapeCache,
-        FrameCaptureBackend, IddOsIdentity, PhysicalOutputIdentity, PhysicalTopologyObservation,
-        PhysicalTopologyRefresh, WgcWindowCaptureConfig, now_us,
-        prismadesk_display_id_from_container_id,
+        BatchDisplayBinding, BoundDisplayIdentity, CaptureError, CaptureTarget, CapturedFrame,
+        CapturedPixelSource, CursorShapeCache, FrameCaptureBackend, IddOsIdentity,
+        PhysicalOutputIdentity, PhysicalTopologyObservation, PhysicalTopologyRefresh,
+        WgcWindowCaptureConfig, now_us, prismadesk_display_id_from_container_id,
     };
 
     #[link(name = "user32")]
@@ -1106,6 +1241,7 @@ pub mod windows_dxgi {
     }
 
     /// One active display path resolved from QueryDisplayConfig.
+    #[derive(Clone)]
     struct QdcMonitorPath {
         /// Adapter LUID of the path's source (the DXGI output's adapter).
         source_adapter_luid: LUID,
@@ -1115,6 +1251,8 @@ pub mod windows_dxgi {
         target_adapter_luid: LUID,
         /// OS target id (`DISPLAYCONFIG_PATH_TARGET_INFO.id`) of the path.
         target_id: u32,
+        /// QDC output technology (`DISPLAYCONFIG_VIDEO_OUTPUT_TECHNOLOGY.0`).
+        output_technology: i32,
         /// Monitor device interface path reported for the target.
         monitor_device_path: String,
     }
@@ -1282,6 +1420,31 @@ pub mod windows_dxgi {
         gpu_name.to_ascii_lowercase().contains("prismadesk")
     }
 
+    /// Returns `true` when an adapter description identifies an indirect/virtual display adapter.
+    ///
+    /// This is a positively conservative denylist used both for DXGI virtual-flag classification
+    /// and for refusing GDI physical mode changes on adapters that are not proven physical.
+    fn is_indirect_adapter_description(description: &str) -> bool {
+        let lower = description.to_ascii_lowercase();
+        ["prismadesk", "indirect", "iddsample", "virtual display"]
+            .iter()
+            .any(|marker| lower.contains(marker))
+    }
+
+    /// Snapshots one DXGI output identity into its cross-platform batch-binding record.
+    fn bound_identity_from_dxgi(identity: &DxgiOutputIdentity) -> BoundDisplayIdentity {
+        BoundDisplayIdentity {
+            display_id: identity.display_id,
+            adapter_luid_high: identity.adapter_luid.HighPart,
+            adapter_luid_low: identity.adapter_luid.LowPart,
+            device_name: identity.device_name.clone(),
+            monitor_device_path: identity.monitor_device_path.clone(),
+            container_id: identity.container_id,
+            os_target_id: identity.os_target_id,
+            is_prismadesk_idd: identity.is_prismadesk_idd,
+        }
+    }
+
     /// Reads all active display paths from QueryDisplayConfig, resolving source and target names.
     ///
     /// Retries up to four times when the buffer size becomes stale because displays changed
@@ -1380,6 +1543,7 @@ pub mod windows_dxgi {
                 source_device_name: wide_z(&source.viewGdiDeviceName),
                 target_adapter_luid: path.targetInfo.adapterId,
                 target_id: path.targetInfo.id,
+                output_technology: path.targetInfo.outputTechnology.0,
                 monitor_device_path: wide_z(&target.monitorDevicePath),
             });
         }
@@ -1490,30 +1654,32 @@ pub mod windows_dxgi {
         Ok(resolution)
     }
 
-    /// Finds the monitor device path whose QDC source is the given DXGI adapter LUID and GDI name.
+    /// Finds the unique QDC path whose source is the given DXGI adapter LUID and GDI name.
     ///
-    /// Returns `Ok(None)` when no path matches and an error when cloned outputs make the path
-    /// ambiguous (more than one distinct monitor path for the same source).
+    /// Zero matches and duplicate/ambiguous matches both fail closed: an output without exactly
+    /// one active path cannot be positively associated with a monitor identity.
     fn find_monitor_path_for_dxgi_output(
         paths: &[QdcMonitorPath],
         adapter_luid: &LUID,
         device_name: &str,
-    ) -> Result<Option<String>, String> {
-        let mut matches = BTreeSet::new();
-        let mut original_path = None;
-        for path in paths.iter().filter(|path| {
-            same_luid(&path.source_adapter_luid, adapter_luid)
-                && path.source_device_name.eq_ignore_ascii_case(device_name)
-        }) {
-            matches.insert(path.monitor_device_path.to_ascii_lowercase());
-            original_path = Some(path.monitor_device_path.clone());
+    ) -> Result<QdcMonitorPath, String> {
+        let matches: Vec<&QdcMonitorPath> = paths
+            .iter()
+            .filter(|path| {
+                same_luid(&path.source_adapter_luid, adapter_luid)
+                    && path.source_device_name.eq_ignore_ascii_case(device_name)
+            })
+            .collect();
+        match matches.as_slice() {
+            [path] => Ok((*path).clone()),
+            [] => Err(format!(
+                "DXGI output {device_name} has no active QDC monitor path"
+            )),
+            _ => Err(format!(
+                "DXGI output {device_name} has {} ambiguous QDC monitor paths",
+                matches.len()
+            )),
         }
-        if matches.len() > 1 {
-            return Err(format!(
-                "DXGI output {device_name} has ambiguous cloned QDC monitor paths"
-            ));
-        }
-        Ok(original_path.filter(|_| !matches.is_empty()))
     }
 
     /// RAII wrapper that destroys a SetupAPI device information set on drop.
@@ -1672,14 +1838,348 @@ pub mod windows_dxgi {
         Ok(None)
     }
 
+    /// Returns `true` for the stable Win32 monitor device-name form `\\.\DISPLAYn`.
+    fn is_stable_gdi_device_name(device_name: &str) -> bool {
+        let bytes = device_name.as_bytes();
+        bytes.len() > 4 && bytes.starts_with(b"\\\\.\\")
+    }
+
+    /// Returns `true` only for QDC output technologies that represent a physical connector.
+    fn is_physical_output_technology(technology: i32) -> bool {
+        [
+            DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HD15.0,
+            DISPLAYCONFIG_OUTPUT_TECHNOLOGY_SVIDEO.0,
+            DISPLAYCONFIG_OUTPUT_TECHNOLOGY_COMPOSITE_VIDEO.0,
+            DISPLAYCONFIG_OUTPUT_TECHNOLOGY_COMPONENT_VIDEO.0,
+            DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DVI.0,
+            DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI.0,
+            DISPLAYCONFIG_OUTPUT_TECHNOLOGY_LVDS.0,
+            DISPLAYCONFIG_OUTPUT_TECHNOLOGY_D_JPN.0,
+            DISPLAYCONFIG_OUTPUT_TECHNOLOGY_SDI.0,
+            DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EXTERNAL.0,
+            DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED.0,
+            DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EXTERNAL.0,
+            DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EMBEDDED.0,
+            DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_USB_TUNNEL.0,
+            DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL.0,
+        ]
+        .contains(&technology)
+    }
+
+    /// Positive identity verdict for one GDI monitor device name.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum GdiDisplayIdentity {
+        /// A unique active QDC path, known physical output technology, non-indirect adapters and
+        /// a non-PrismaDesk monitor ContainerId positively identify a physical output.
+        Physical,
+        /// The output is known to be indirect/virtual and must never be resized through GDI.
+        Indirect(String),
+        /// The identity could not be positively established; callers must fail closed.
+        Unresolved(String),
+    }
+
+    impl GdiDisplayIdentity {
+        /// Returns `true` only when physical output identity was positively established.
+        pub fn is_physical(&self) -> bool {
+            matches!(self, Self::Physical)
+        }
+
+        /// Returns `true` when the output is known to be indirect/virtual.
+        pub fn is_indirect(&self) -> bool {
+            matches!(self, Self::Indirect(_))
+        }
+
+        /// Returns a human-readable detail for logs and refusal diagnostics.
+        pub fn detail(&self) -> &str {
+            match self {
+                Self::Physical => "verified physical display identity",
+                Self::Indirect(detail) | Self::Unresolved(detail) => detail,
+            }
+        }
+    }
+
+    /// Positive physical-display identity proof captured when a GDI output is classified.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct GdiPhysicalDisplayProof {
+        /// Monitor device interface path reported by the QDC target for the output.
+        pub monitor_device_path: String,
+        /// Monitor device ContainerId parsed from SetupAPI, verified not to belong to PrismaDesk.
+        pub container_id: u128,
+    }
+
+    /// Correlates one GDI device name against QDC paths, DXGI adapters and SetupAPI ContainerId.
+    ///
+    /// This is the host's positive physical-identity check for mode changes performed through
+    /// `ChangeDisplaySettingsExW`, which bypasses the IDD driver's lease authorization. It is a
+    /// host-side identity classification gate, not a claim that the driver lease authorization
+    /// itself is weaker: IDD outputs remain protected by the driver lease on their own path and
+    /// are refused here because no driver lease has been verified by this path.
+    #[cfg(test)]
+    fn correlate_gdi_display_identity(
+        device_name: &str,
+        qdc_paths: &Result<Vec<QdcMonitorPath>, String>,
+        adapters: &Result<BTreeMap<(i32, u32), String>, String>,
+        container_lookup: &mut dyn FnMut(&str) -> Result<Option<u128>, String>,
+    ) -> GdiDisplayIdentity {
+        correlate_gdi_display_identity_with_proof(device_name, qdc_paths, adapters, container_lookup).0
+    }
+
+    /// Correlates one GDI device name and also returns the monitor device path and ContainerId
+    /// proof when the verdict is [`GdiDisplayIdentity::Physical`].
+    fn correlate_gdi_display_identity_with_proof(
+        device_name: &str,
+        qdc_paths: &Result<Vec<QdcMonitorPath>, String>,
+        adapters: &Result<BTreeMap<(i32, u32), String>, String>,
+        container_lookup: &mut dyn FnMut(&str) -> Result<Option<u128>, String>,
+    ) -> (GdiDisplayIdentity, Option<GdiPhysicalDisplayProof>) {
+        if !is_stable_gdi_device_name(device_name) {
+            return (
+                GdiDisplayIdentity::Unresolved(format!(
+                    "device name {device_name:?} is not a stable Win32 monitor name"
+                )),
+                None,
+            );
+        }
+        let paths = match qdc_paths {
+            Ok(paths) => paths,
+            Err(err) => {
+                return (
+                    GdiDisplayIdentity::Unresolved(format!(
+                        "QueryDisplayConfig failed for {device_name}: {err}"
+                    )),
+                    None,
+                );
+            }
+        };
+        let mut matches = paths
+            .iter()
+            .filter(|path| path.source_device_name.eq_ignore_ascii_case(device_name));
+        let Some(path) = matches.next() else {
+            return (
+                GdiDisplayIdentity::Unresolved(format!(
+                    "no active QDC path maps to {device_name}"
+                )),
+                None,
+            );
+        };
+        if matches.next().is_some() {
+            return (
+                GdiDisplayIdentity::Unresolved(format!(
+                    "multiple active QDC paths map to {device_name}"
+                )),
+                None,
+            );
+        }
+        let technology = path.output_technology;
+        if technology == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL.0
+            || technology == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_WIRED.0
+        {
+            return (
+                GdiDisplayIdentity::Indirect(format!(
+                    "QDC output technology {technology} for {device_name} is an indirect display path"
+                )),
+                None,
+            );
+        }
+        if technology == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_MIRACAST.0 {
+            return (
+                GdiDisplayIdentity::Indirect(format!(
+                    "QDC output technology {technology} for {device_name} is a Miracast path"
+                )),
+                None,
+            );
+        }
+        if !is_physical_output_technology(technology) {
+            return (
+                GdiDisplayIdentity::Unresolved(format!(
+                    "QDC output technology {technology} for {device_name} is not a positively known physical output technology"
+                )),
+                None,
+            );
+        }
+        let adapter_map = match adapters {
+            Ok(adapters) => adapters,
+            Err(err) => {
+                return (
+                    GdiDisplayIdentity::Unresolved(format!(
+                        "DXGI adapter enumeration failed for {device_name}: {err}"
+                    )),
+                    None,
+                );
+            }
+        };
+        let source_key = (
+            path.source_adapter_luid.HighPart,
+            path.source_adapter_luid.LowPart,
+        );
+        let target_key = (
+            path.target_adapter_luid.HighPart,
+            path.target_adapter_luid.LowPart,
+        );
+        for (label, key) in [("source", source_key), ("target", target_key)] {
+            let Some(description) = adapter_map.get(&key) else {
+                return (
+                    GdiDisplayIdentity::Unresolved(format!(
+                        "{label} adapter LUID {:08x}:{:08x} for {device_name} is missing from DXGI adapters",
+                        key.0, key.1
+                    )),
+                    None,
+                );
+            };
+            if is_indirect_adapter_description(description) {
+                return (
+                    GdiDisplayIdentity::Indirect(format!(
+                        "{label} adapter for {device_name} is indirect: {description}"
+                    )),
+                    None,
+                );
+            }
+        }
+        if path.monitor_device_path.trim().is_empty() {
+            return (
+                GdiDisplayIdentity::Unresolved(format!(
+                    "QDC path for {device_name} has no monitor device interface path"
+                )),
+                None,
+            );
+        }
+        let container_id = match container_lookup(&path.monitor_device_path) {
+            Ok(Some(container_id)) => container_id,
+            Ok(None) => {
+                return (
+                    GdiDisplayIdentity::Unresolved(format!(
+                        "monitor interface {:?} for {device_name} has no present ContainerId",
+                        path.monitor_device_path
+                    )),
+                    None,
+                );
+            }
+            Err(err) => {
+                return (
+                    GdiDisplayIdentity::Unresolved(format!(
+                        "monitor ContainerId query failed for {device_name}: {err}"
+                    )),
+                    None,
+                );
+            }
+        };
+        if let Some(display_id) = prismadesk_display_id_from_container_id(container_id) {
+            return (
+                GdiDisplayIdentity::Indirect(format!(
+                    "monitor ContainerId for {device_name} belongs to PrismaDesk virtual display {display_id}"
+                )),
+                None,
+            );
+        }
+        (
+            GdiDisplayIdentity::Physical,
+            Some(GdiPhysicalDisplayProof {
+                monitor_device_path: path.monitor_device_path.clone(),
+                container_id,
+            }),
+        )
+    }
+
+    /// Reads adapter LUID-to-description pairs from all DXGI adapters.
+    fn collect_dxgi_adapter_descriptions() -> Result<BTreeMap<(i32, u32), String>, String> {
+        // SAFETY: returns an owned COM factory on success; no pointers are passed in.
+        let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }
+            .map_err(|err| format!("CreateDXGIFactory1: {err}"))?;
+        let mut adapters = BTreeMap::new();
+        let mut adapter_idx = 0_u32;
+        // SAFETY: enumeration stops at the adapter count; returned interfaces are owned.
+        while let Ok(adapter) = unsafe { factory.EnumAdapters1(adapter_idx) } {
+            // SAFETY: GetDesc1 fills an owned descriptor value.
+            let desc = unsafe { adapter.GetDesc1() }
+                .map_err(|err| format!("GetDesc1(adapter {adapter_idx}): {err}"))?;
+            adapters.insert(
+                (desc.AdapterLuid.HighPart, desc.AdapterLuid.LowPart),
+                wide_z(&desc.Description),
+            );
+            adapter_idx += 1;
+        }
+        Ok(adapters)
+    }
+
+    /// One read-only QDC, DXGI-adapter and SetupAPI snapshot used to classify GDI outputs.
+    struct GdiIdentitySnapshot {
+        qdc_paths: Result<Vec<QdcMonitorPath>, String>,
+        adapters: Result<BTreeMap<(i32, u32), String>, String>,
+    }
+
+    impl GdiIdentitySnapshot {
+        fn collect() -> Self {
+            Self {
+                qdc_paths: query_display_config_paths(),
+                adapters: collect_dxgi_adapter_descriptions(),
+            }
+        }
+
+        fn classify(&self, device_name: &str) -> GdiDisplayIdentity {
+            self.classify_with_proof(device_name).0
+        }
+
+        fn classify_with_proof(
+            &self,
+            device_name: &str,
+        ) -> (GdiDisplayIdentity, Option<GdiPhysicalDisplayProof>) {
+            correlate_gdi_display_identity_with_proof(
+                device_name,
+                &self.qdc_paths,
+                &self.adapters,
+                &mut |path| query_monitor_container_id(path),
+            )
+        }
+    }
+
+    /// Positively classifies one GDI device name against fresh OS identity sources.
+    ///
+    /// Callers must only perform a physical mode change when the result
+    /// [`GdiDisplayIdentity::is_physical`]. Any other result means the host could not positively
+    /// prove the output is physical and must fail closed.
+    pub fn classify_gdi_display_device(device_name: &str) -> GdiDisplayIdentity {
+        classify_gdi_display_device_with_proof(device_name).0
+    }
+
+    /// Positively classifies one GDI device name and returns the monitor device path and
+    /// ContainerId proof when the verdict is [`GdiDisplayIdentity::Physical`].
+    ///
+    /// Unstable device names fail closed without querying QDC or DXGI adapters because they can
+    /// never be positively matched to a physical output.
+    pub fn classify_gdi_display_device_with_proof(
+        device_name: &str,
+    ) -> (GdiDisplayIdentity, Option<GdiPhysicalDisplayProof>) {
+        if !is_stable_gdi_device_name(device_name) {
+            return (
+                GdiDisplayIdentity::Unresolved(format!(
+                    "device name {device_name:?} is not a stable Win32 monitor name"
+                )),
+                None,
+            );
+        }
+        GdiIdentitySnapshot::collect().classify_with_proof(device_name)
+    }
+
+    /// Classifies a batch of GDI device names using one shared QDC/DXGI adapter snapshot.
+    pub fn classify_gdi_display_devices(device_names: &[String]) -> Vec<GdiDisplayIdentity> {
+        let snapshot = GdiIdentitySnapshot::collect();
+        device_names
+            .iter()
+            .map(|device_name| snapshot.classify(device_name))
+            .collect()
+    }
+
     /// Resolves the stable identity of a DXGI output.
     ///
     /// An output claimed by an IDD arrival hint is verified against the monitor's current
     /// ContainerId. A stale or unverifiable hint is recorded against its logical display and the
     /// output falls back to its own QDC/ContainerId lookup so an unrelated output is not dropped
-    /// with it. Physical outputs fall back to their DXGI ordinal when QDC/ContainerId lookup is
-    /// unavailable; outputs on a PrismaDesk adapter never take that fallback and must yield a
-    /// valid IDD ContainerId.
+    /// with it.
+    ///
+    /// Every output, including physical outputs, must resolve exactly one active QDC path and a
+    /// present monitor ContainerId. Only after those private identity fields are positively
+    /// established may the DXGI ordinal serve as the logical compatibility id for a physical
+    /// output; outputs on a PrismaDesk adapter must additionally yield a valid IDD ContainerId.
     ///
     /// Returns the resolved identity or an error string describing why this output is skipped.
     fn resolve_output_identity(
@@ -1690,9 +2190,30 @@ pub mod windows_dxgi {
         qdc_paths: &Result<Vec<QdcMonitorPath>, String>,
         direct_paths: &mut DirectIddPathResolution,
     ) -> Result<DxgiOutputIdentity, String> {
+        resolve_output_identity_with_lookup(
+            dxgi_ordinal,
+            adapter_luid,
+            device_name,
+            gpu_name,
+            qdc_paths,
+            direct_paths,
+            &mut |path| query_monitor_container_id(path),
+        )
+    }
+
+    /// Pure lookup-injected form of [`resolve_output_identity`] used by unit tests.
+    fn resolve_output_identity_with_lookup(
+        dxgi_ordinal: u32,
+        adapter_luid: LUID,
+        device_name: &str,
+        gpu_name: &str,
+        qdc_paths: &Result<Vec<QdcMonitorPath>, String>,
+        direct_paths: &mut DirectIddPathResolution,
+        container_lookup: &mut dyn FnMut(&str) -> Result<Option<u128>, String>,
+    ) -> Result<DxgiOutputIdentity, String> {
         let key = output_key(&adapter_luid, device_name);
         if let Some(direct) = direct_paths.paths.get(&key).cloned() {
-            match query_monitor_container_id(&direct.monitor_device_path) {
+            match container_lookup(&direct.monitor_device_path) {
                 Ok(Some(actual_container)) if actual_container == direct.container_id => {
                     return Ok(DxgiOutputIdentity {
                         display_id: direct.display_id,
@@ -1735,42 +2256,24 @@ pub mod windows_dxgi {
         }
 
         let prismadesk_adapter = is_prismadesk_adapter(gpu_name);
-        let monitor_path = match qdc_paths {
-            Ok(paths) => match find_monitor_path_for_dxgi_output(paths, &adapter_luid, device_name)
-            {
-                Ok(path) => path,
-                Err(err) if prismadesk_adapter => return Err(err),
-                Err(err) => {
-                    warn!(device = %device_name, "QDC monitor identity unavailable; using compatibility display id: {err}");
-                    None
-                }
-            },
-            Err(err) if prismadesk_adapter => {
-                return Err(format!(
-                    "PrismaDesk adapter output {device_name} cannot use an ordinal fallback: {err}"
-                ));
-            }
-            Err(err) => {
-                debug!(device = %device_name, "QDC unavailable; using compatibility display id: {err}");
-                None
-            }
-        };
-        let container_id = match monitor_path.as_deref() {
-            Some(path) => match query_monitor_container_id(path) {
-                Ok(value) => value,
-                Err(err) if prismadesk_adapter => {
-                    return Err(format!(
-                        "PrismaDesk monitor ContainerId query failed for {device_name}: {err}"
-                    ));
-                }
-                Err(err) => {
-                    debug!(device = %device_name, "monitor ContainerId unavailable; using compatibility display id: {err}");
-                    None
-                }
-            },
-            None => None,
-        };
-        let driver_display_id = container_id.and_then(prismadesk_display_id_from_container_id);
+        let paths = qdc_paths.as_ref().map_err(|err| {
+            format!("QDC display paths unavailable for {device_name}: {err}")
+        })?;
+        let path = find_monitor_path_for_dxgi_output(paths, &adapter_luid, device_name)?;
+        let container_id = container_lookup(&path.monitor_device_path)
+            .map_err(|err| {
+                format!(
+                    "monitor ContainerId query failed for {device_name} ({}): {err}",
+                    path.monitor_device_path
+                )
+            })?
+            .ok_or_else(|| {
+                format!(
+                    "monitor ContainerId unavailable for {device_name} ({}); refusing ordinal-only identity",
+                    path.monitor_device_path
+                )
+            })?;
+        let driver_display_id = prismadesk_display_id_from_container_id(container_id);
         if let Some(display_id) = driver_display_id
             && let Some(reason) = direct_paths.rejected_displays.get(&display_id)
         {
@@ -1783,13 +2286,15 @@ pub mod windows_dxgi {
                 "PrismaDesk adapter output {device_name} did not yield a valid IDD ContainerId; refusing to expose DXGI ordinal {dxgi_ordinal} as its display id"
             ));
         }
+        // The DXGI ordinal is only a physical compatibility id after the unique QDC path and
+        // present monitor ContainerId above have positively proven this output's identity.
         Ok(DxgiOutputIdentity {
             display_id: driver_display_id.unwrap_or(dxgi_ordinal),
             adapter_luid,
             device_name: device_name.to_string(),
-            monitor_device_path: monitor_path,
-            container_id,
-            os_target_id: None,
+            monitor_device_path: Some(path.monitor_device_path),
+            container_id: Some(container_id),
+            os_target_id: Some(path.target_id),
             is_prismadesk_idd: driver_display_id.is_some(),
         })
     }
@@ -2638,9 +3143,10 @@ pub mod windows_dxgi {
         /// display ids, is recorded against that output and skipped so the remaining healthy
         /// outputs still return a real snapshot; if DXGI enumerated outputs but none yielded a
         /// reliable identity, the enumeration fails instead of returning an empty topology.
-        /// Physical displays get is_virtual_idd when the identity is an IDD or the adapter name
-        /// contains "Indirect"/"IddSample". Missing QDC/ContainerId data only degrades physical
-        /// outputs; a PrismaDesk adapter output without a valid IDD ContainerId fails that output.
+        /// Displays get is_virtual_idd when the identity is an IDD or the adapter description
+        /// identifies an indirect/virtual adapter. Every output, including physical outputs, must
+        /// resolve a unique active QDC path and present monitor ContainerId; missing QDC or
+        /// ContainerId data skips that output (never falls back to an ordinal identity).
         fn collect_display_topology_snapshot(
             &self,
         ) -> Result<DisplayTopologySnapshot, CaptureError> {
@@ -2649,8 +3155,9 @@ pub mod windows_dxgi {
                 CreateDXGIFactory1()
                     .map_err(|e| CaptureError::Platform(format!("CreateDXGIFactory1: {e}")))?
             };
-            // Physical outputs retain the legacy ordinal-ID fallback. A PrismaDesk output is
-            // rejected later by resolve_output_identity instead of silently using that path.
+            // Every output must pass QDC and ContainerId identity proof in
+            // resolve_output_identity; an unresolved physical output is skipped, never bound by
+            // ordinal alone.
             let qdc_paths = query_display_config_paths();
             let mut direct_paths = build_direct_idd_paths(&qdc_paths, &self.idd_os_identities)
                 .map_err(CaptureError::Platform)?;
@@ -2716,8 +3223,7 @@ pub mod windows_dxgi {
                         )
                         .unwrap_or((fallback_w, fallback_h, 60, 100));
                     let is_virtual_idd = identity.is_prismadesk_idd
-                        || gpu_name.contains("Indirect")
-                        || gpu_name.contains("IddSample");
+                        || is_indirect_adapter_description(&gpu_name);
                     builder.record_resolved(
                         identity,
                         DisplayDescriptor {
@@ -2933,9 +3439,6 @@ pub mod windows_dxgi {
             // Always re-resolve before a bind. In particular, display 100 is an IDD logical id,
             // not the 100th DXGI output, and a previous target id may have departed.
             self.refresh_display_topology()?;
-            if self.outputs.contains_key(&display_id) {
-                return Ok(());
-            }
             let identity = self
                 .display_identities
                 .borrow()
@@ -2944,6 +3447,27 @@ pub mod windows_dxgi {
                 .ok_or(CaptureError::TargetNotFound(
                     CaptureTarget::DesktopDisplay { display_id },
                 ))?;
+            self.bind_dxgi_output_with_identity(display_id, identity)
+        }
+
+        /// Binds one DXGI output against an already-resolved immutable identity.
+        ///
+        /// This never re-enumerates and never prunes other bound targets. An output already bound
+        /// to the same identity is reused; an output bound to a different identity is replaced
+        /// individually. Batch binding calls this for each target against one frozen snapshot so
+        /// confirming a later target can never remove an earlier target's binding.
+        fn bind_dxgi_output_with_identity(
+            &mut self,
+            display_id: u32,
+            identity: DxgiOutputIdentity,
+        ) -> Result<(), CaptureError> {
+            if let Some(existing) = self.outputs.get(&display_id) {
+                if existing.identity == identity {
+                    return Ok(());
+                }
+                self.outputs.remove(&display_id);
+                self.pending_cursors.remove(&display_id);
+            }
             sync_thread_to_input_desktop();
             // SAFETY: returns an owned COM factory on success; no pointers are passed in.
             let factory: IDXGIFactory1 = unsafe {
@@ -3068,6 +3592,85 @@ pub mod windows_dxgi {
             )))
         }
 
+        /// Binds every requested display against one frozen identity snapshot.
+        ///
+        /// The snapshot is cloned once before any target is bound. Binding a target reuses or
+        /// replaces only that target's own output entry, so a later target cannot prune an earlier
+        /// target's binding. Targets absent from the snapshot are recorded as failures.
+        pub fn bind_desktop_displays_batch(
+            &mut self,
+            display_ids: &[u32],
+        ) -> BatchDisplayBinding {
+            let snapshot = self.display_identities.borrow().clone();
+            let mut binding = BatchDisplayBinding::default();
+            let mut seen = BTreeSet::new();
+            for display_id in display_ids.iter().copied() {
+                if !seen.insert(display_id) {
+                    continue;
+                }
+                let Some(identity) = snapshot.get(&display_id).cloned() else {
+                    binding.failed.insert(
+                        display_id,
+                        format!(
+                            "display {display_id} has no validated OS identity in the current DXGI snapshot"
+                        ),
+                    );
+                    continue;
+                };
+                match self.bind_dxgi_output_with_identity(display_id, identity.clone()) {
+                    Ok(()) => {
+                        binding
+                            .bound
+                            .insert(display_id, bound_identity_from_dxgi(&identity));
+                    }
+                    Err(err) => {
+                        binding.failed.insert(display_id, err.to_string());
+                    }
+                }
+            }
+            binding
+        }
+
+        /// Verifies every target in `binding` is still bound to the same immutable identity.
+        ///
+        /// Call this once after the final OS read-back. `refresh_physical_display_topology` and
+        /// the IDD refresh entries prune stale bindings and install the final identity snapshot;
+        /// comparing both the bound output's stored identity and the current snapshot identity
+        /// against the batch record makes this check authoritative for "every successful target
+        /// remains simultaneously bound at commit". A public descriptor comparison cannot prove
+        /// that because adapters, monitor paths, ContainerIds and target ids are private fields.
+        pub fn verify_desktop_display_bindings(
+            &mut self,
+            binding: &BatchDisplayBinding,
+        ) -> Result<(), CaptureError> {
+            let current_identities = self.display_identities.borrow();
+            for (display_id, expected) in &binding.bound {
+                let Some(output) = self.outputs.get(display_id) else {
+                    return Err(CaptureError::Platform(format!(
+                        "capture binding for display {display_id} disappeared after IDD rebinding: DXGI output is no longer bound"
+                    )));
+                };
+                let bound_identity = bound_identity_from_dxgi(&output.identity);
+                if &bound_identity != expected {
+                    return Err(CaptureError::Platform(format!(
+                        "capture binding for display {display_id} disappeared after IDD rebinding: bound output identity changed from {expected:?} to {bound_identity:?}"
+                    )));
+                }
+                let Some(current_identity) = current_identities.get(display_id) else {
+                    return Err(CaptureError::Platform(format!(
+                        "capture binding for display {display_id} disappeared after IDD rebinding: current OS identity is absent"
+                    )));
+                };
+                let current_identity = bound_identity_from_dxgi(current_identity);
+                if &current_identity != expected {
+                    return Err(CaptureError::Platform(format!(
+                        "capture binding for display {display_id} disappeared after IDD rebinding: current OS identity changed from {expected:?} to {current_identity:?}"
+                    )));
+                }
+            }
+            Ok(())
+        }
+
         /// Records a failed bind for `display_id`, delaying the next retry by 100 ms.
         ///
         /// Logs a warning at most once per five seconds per display, independently of the retry
@@ -3169,11 +3772,14 @@ pub mod windows_dxgi {
 
     #[cfg(test)]
     mod identity_degradation_tests {
-        use std::collections::BTreeMap;
+        use std::collections::{BTreeMap, BTreeSet};
 
         use super::{
-            CursorState, DisplayTopologySnapshotBuilder, DxgiOutputIdentity, OutputFailure,
-            QdcMonitorPath, build_direct_idd_paths, output_key, retain_current_display_bindings,
+            BatchDisplayBinding, BoundDisplayIdentity, CursorState, DirectIddPathResolution,
+            DisplayTopologySnapshotBuilder, DxgiOutputIdentity, GdiDisplayIdentity,
+            GdiPhysicalDisplayProof, OutputFailure, QdcMonitorPath, build_direct_idd_paths,
+            correlate_gdi_display_identity, correlate_gdi_display_identity_with_proof, output_key,
+            resolve_output_identity_with_lookup, retain_current_display_bindings,
             win32_cursor_on_display,
         };
         use crate::capture_dxgi_wgc::{CaptureError, IddOsIdentity};
@@ -3181,6 +3787,11 @@ pub mod windows_dxgi {
         use prismadesk_proto::{
             ClientMonitorSpec, DisplayDescriptor, DisplayMappingStatus, DisplayTopology,
             VirtualDisplayCommand,
+        };
+        use windows::Win32::Devices::Display::{
+            DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL,
+            DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_WIRED, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_MIRACAST,
+            DISPLAYCONFIG_OUTPUT_TECHNOLOGY_OTHER,
         };
         use windows::Win32::Foundation::{LUID, RECT};
 
@@ -3404,6 +4015,7 @@ pub mod windows_dxgi {
                 source_device_name: r"\\.\DISPLAY9".into(),
                 target_adapter_luid: luid(1, 2),
                 target_id: 7,
+                output_technology: DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI.0,
                 monitor_device_path: "monitor-100".into(),
             }];
             let healthy = idd_hint(100, 7, "64");
@@ -3420,6 +4032,315 @@ pub mod windows_dxgi {
             assert!(resolution.rejected_displays.contains_key(&101));
             assert!(resolution.rejected_displays.contains_key(&102));
             assert!(!resolution.rejected_displays.contains_key(&100));
+        }
+
+        fn qdc_path(
+            source_device_name: &str,
+            output_technology: i32,
+            monitor_device_path: &str,
+        ) -> QdcMonitorPath {
+            QdcMonitorPath {
+                source_adapter_luid: luid(1, 2),
+                source_device_name: source_device_name.into(),
+                target_adapter_luid: luid(3, 4),
+                target_id: 7,
+                output_technology,
+                monitor_device_path: monitor_device_path.into(),
+            }
+        }
+
+        fn physical_adapter_map() -> BTreeMap<(i32, u32), String> {
+            BTreeMap::from([
+                ((1, 2), "NVIDIA GeForce RTX".to_string()),
+                ((3, 4), "Intel Graphics".to_string()),
+            ])
+        }
+
+        const fn prisma_container_id(display_id: u32) -> u128 {
+            (0x5052_4953_u128 << 96)
+                | (0x4D41_u128 << 80)
+                | (0x4445_u128 << 64)
+                | (0x53_u128 << 56)
+                | (0x4B_u128 << 48)
+                | ((display_id as u128) << 16)
+        }
+
+        const PHYSICAL_CONTAINER_ID: u128 = 0x0102_0304_0506_0708_090A_0B0C_0D0E_0F10;
+
+        #[test]
+        fn gdi_display_identity_correlation_requires_positive_physical_proof() {
+            let device = r"\\.\DISPLAY1";
+            let physical_path = Ok(vec![qdc_path(device, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI.0, "monitor-1")]);
+            let adapters = Ok(physical_adapter_map());
+            let mut physical_lookup = |_path: &str| Ok(Some(PHYSICAL_CONTAINER_ID));
+            assert_eq!(
+                correlate_gdi_display_identity(device, &physical_path, &adapters, &mut physical_lookup),
+                GdiDisplayIdentity::Physical
+            );
+
+            for technology in [
+                DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL.0,
+                DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_WIRED.0,
+                DISPLAYCONFIG_OUTPUT_TECHNOLOGY_MIRACAST.0,
+            ] {
+                let paths = Ok(vec![qdc_path(device, technology, "monitor-1")]);
+                let mut lookup = |_path: &str| Ok(Some(PHYSICAL_CONTAINER_ID));
+                let identity = correlate_gdi_display_identity(device, &paths, &adapters, &mut lookup);
+                assert!(identity.is_indirect(), "technology {technology}: {identity:?}");
+            }
+
+            let mut indirect_adapters = physical_adapter_map();
+            indirect_adapters.insert((1, 2), "PrismaDesk Indirect Display Driver (IDD)".into());
+            let mut lookup = |_path: &str| Ok(Some(PHYSICAL_CONTAINER_ID));
+            let identity = correlate_gdi_display_identity(
+                device,
+                &physical_path,
+                &Ok(indirect_adapters),
+                &mut lookup,
+            );
+            assert!(identity.is_indirect(), "{identity:?}");
+
+            let mut prisma_lookup = |_path: &str| Ok(Some(prisma_container_id(100)));
+            let identity = correlate_gdi_display_identity(device, &physical_path, &adapters, &mut prisma_lookup);
+            assert!(identity.is_indirect(), "{identity:?}");
+
+            let mut lookup = |_path: &str| Ok(Some(PHYSICAL_CONTAINER_ID));
+            assert!(matches!(
+                correlate_gdi_display_identity(device, &Err("qdc down".into()), &adapters, &mut lookup),
+                GdiDisplayIdentity::Unresolved(_)
+            ));
+            let unmatched = Ok(vec![qdc_path(r"\\.\DISPLAY2", DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI.0, "monitor-1")]);
+            let mut lookup = |_path: &str| Ok(Some(PHYSICAL_CONTAINER_ID));
+            assert!(matches!(
+                correlate_gdi_display_identity(device, &unmatched, &adapters, &mut lookup),
+                GdiDisplayIdentity::Unresolved(_)
+            ));
+            let duplicated = Ok(vec![
+                qdc_path(device, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI.0, "monitor-1"),
+                qdc_path(device, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI.0, "monitor-2"),
+            ]);
+            let mut lookup = |_path: &str| Ok(Some(PHYSICAL_CONTAINER_ID));
+            assert!(matches!(
+                correlate_gdi_display_identity(device, &duplicated, &adapters, &mut lookup),
+                GdiDisplayIdentity::Unresolved(_)
+            ));
+            let unknown_technology = Ok(vec![qdc_path(device, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_OTHER.0, "monitor-1")]);
+            let mut lookup = |_path: &str| Ok(Some(PHYSICAL_CONTAINER_ID));
+            assert!(matches!(
+                correlate_gdi_display_identity(device, &unknown_technology, &adapters, &mut lookup),
+                GdiDisplayIdentity::Unresolved(_)
+            ));
+            let mut missing_adapter = physical_adapter_map();
+            missing_adapter.remove(&(3, 4));
+            let mut lookup = |_path: &str| Ok(Some(PHYSICAL_CONTAINER_ID));
+            assert!(matches!(
+                correlate_gdi_display_identity(device, &physical_path, &Ok(missing_adapter), &mut lookup),
+                GdiDisplayIdentity::Unresolved(_)
+            ));
+            let empty_monitor_path = Ok(vec![qdc_path(device, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI.0, "   ")]);
+            let mut lookup = |_path: &str| Ok(Some(PHYSICAL_CONTAINER_ID));
+            assert!(matches!(
+                correlate_gdi_display_identity(device, &empty_monitor_path, &adapters, &mut lookup),
+                GdiDisplayIdentity::Unresolved(_)
+            ));
+            let mut missing_container = |_path: &str| Ok(None);
+            assert!(matches!(
+                correlate_gdi_display_identity(device, &physical_path, &adapters, &mut missing_container),
+                GdiDisplayIdentity::Unresolved(_)
+            ));
+            let mut failed_container = |_path: &str| Err("setupapi failed".to_string());
+            assert!(matches!(
+                correlate_gdi_display_identity(device, &physical_path, &adapters, &mut failed_container),
+                GdiDisplayIdentity::Unresolved(_)
+            ));
+            let mut lookup = |_path: &str| Ok(Some(PHYSICAL_CONTAINER_ID));
+            assert!(matches!(
+                correlate_gdi_display_identity("DISPLAY1", &physical_path, &adapters, &mut lookup),
+                GdiDisplayIdentity::Unresolved(_)
+            ));
+        }
+
+        #[test]
+        fn gdi_display_identity_proof_captures_monitor_path_and_container_id() {
+            let device = r"\\.\DISPLAY1";
+            let paths = Ok(vec![qdc_path(
+                device,
+                DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI.0,
+                "monitor-1",
+            )]);
+            let adapters = Ok(physical_adapter_map());
+            let mut lookup = |_path: &str| Ok(Some(PHYSICAL_CONTAINER_ID));
+            let (identity, proof) =
+                correlate_gdi_display_identity_with_proof(device, &paths, &adapters, &mut lookup);
+            assert_eq!(identity, GdiDisplayIdentity::Physical);
+            assert_eq!(
+                proof,
+                Some(GdiPhysicalDisplayProof {
+                    monitor_device_path: "monitor-1".into(),
+                    container_id: PHYSICAL_CONTAINER_ID,
+                })
+            );
+
+            let mut indirect_lookup = |_path: &str| Ok(Some(prisma_container_id(100)));
+            let (identity, proof) = correlate_gdi_display_identity_with_proof(
+                device,
+                &paths,
+                &adapters,
+                &mut indirect_lookup,
+            );
+            assert!(identity.is_indirect());
+            assert!(proof.is_none(), "indirect outputs never produce physical proof");
+
+            let mut missing = |_path: &str| Ok(None);
+            let (identity, proof) =
+                correlate_gdi_display_identity_with_proof(device, &paths, &adapters, &mut missing);
+            assert!(matches!(identity, GdiDisplayIdentity::Unresolved(_)));
+            assert!(proof.is_none(), "unresolved outputs never produce physical proof");
+        }
+
+        #[test]
+        fn resolve_output_identity_requires_qdc_and_container_id_and_keeps_private_identity() {
+            let device = r"\\.\DISPLAY9";
+            let source_luid = luid(1, 2);
+            let qdc = Ok(vec![qdc_path(device, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI.0, "monitor-1")]);
+
+            let mut direct = DirectIddPathResolution::new();
+            let mut lookup = |_path: &str| Ok(Some(PHYSICAL_CONTAINER_ID));
+            let resolved = resolve_output_identity_with_lookup(
+                5,
+                source_luid,
+                device,
+                "NVIDIA GeForce RTX",
+                &qdc,
+                &mut direct,
+                &mut lookup,
+            )
+            .expect("positively identified physical output keeps its DXGI compatibility id");
+            assert_eq!(resolved.display_id, 5);
+            assert_eq!(resolved.adapter_luid, source_luid);
+            assert_eq!(resolved.monitor_device_path.as_deref(), Some("monitor-1"));
+            assert_eq!(resolved.container_id, Some(PHYSICAL_CONTAINER_ID));
+            assert_eq!(resolved.os_target_id, Some(7));
+            assert!(!resolved.is_prismadesk_idd);
+
+            let mut direct = DirectIddPathResolution::new();
+            let mut lookup = |_path: &str| Ok(Some(PHYSICAL_CONTAINER_ID));
+            let err = resolve_output_identity_with_lookup(
+                5,
+                source_luid,
+                device,
+                "NVIDIA GeForce RTX",
+                &Err("QueryDisplayConfig failed".into()),
+                &mut direct,
+                &mut lookup,
+            )
+            .err()
+            .expect("QDC failure must refuse an ordinal identity");
+            assert!(err.contains("QDC display paths unavailable"), "{err}");
+
+            let mut direct = DirectIddPathResolution::new();
+            let empty = Ok(Vec::new());
+            let mut lookup = |_path: &str| Ok(Some(PHYSICAL_CONTAINER_ID));
+            let err = resolve_output_identity_with_lookup(
+                5,
+                source_luid,
+                device,
+                "NVIDIA GeForce RTX",
+                &empty,
+                &mut direct,
+                &mut lookup,
+            )
+            .err()
+            .expect("missing QDC path must refuse an ordinal identity");
+            assert!(err.contains("no active QDC monitor path"), "{err}");
+
+            let mut direct = DirectIddPathResolution::new();
+            let mut lookup = |_path: &str| Ok(None);
+            let err = resolve_output_identity_with_lookup(
+                5,
+                source_luid,
+                device,
+                "NVIDIA GeForce RTX",
+                &qdc,
+                &mut direct,
+                &mut lookup,
+            )
+            .err()
+            .expect("missing ContainerId must refuse an ordinal identity");
+            assert!(err.contains("ContainerId unavailable"), "{err}");
+
+            let mut direct = DirectIddPathResolution::new();
+            let mut lookup = |_path: &str| Err("setupapi failed".to_string());
+            let err = resolve_output_identity_with_lookup(
+                5,
+                source_luid,
+                device,
+                "NVIDIA GeForce RTX",
+                &qdc,
+                &mut direct,
+                &mut lookup,
+            )
+            .err()
+            .expect("ContainerId query failure must refuse an ordinal identity");
+            assert!(err.contains("ContainerId query failed"), "{err}");
+
+            let mut direct = DirectIddPathResolution::new();
+            let mut lookup = |_path: &str| Ok(Some(prisma_container_id(100)));
+            let resolved = resolve_output_identity_with_lookup(
+                9,
+                source_luid,
+                device,
+                "PrismaDesk Indirect Display Driver (IDD)",
+                &qdc,
+                &mut direct,
+                &mut lookup,
+            )
+            .expect("validated IDD container yields the logical display id");
+            assert_eq!(resolved.display_id, 100);
+            assert!(resolved.is_prismadesk_idd);
+            assert_eq!(resolved.container_id, Some(prisma_container_id(100)));
+            assert_eq!(resolved.os_target_id, Some(7));
+
+            let mut direct = DirectIddPathResolution::new();
+            let mut lookup = |_path: &str| Ok(Some(PHYSICAL_CONTAINER_ID));
+            let err = resolve_output_identity_with_lookup(
+                9,
+                source_luid,
+                device,
+                "PrismaDesk Indirect Display Driver (IDD)",
+                &qdc,
+                &mut direct,
+                &mut lookup,
+            )
+            .err()
+            .expect("PrismaDesk adapter without a valid IDD container must fail");
+            assert!(err.contains("did not yield a valid IDD ContainerId"), "{err}");
+        }
+
+        #[test]
+        fn batch_binding_subset_and_result_lookup_are_exact() {
+            let identity = BoundDisplayIdentity {
+                display_id: 0,
+                adapter_luid_high: 1,
+                adapter_luid_low: 2,
+                device_name: r"\\.\DISPLAY1".into(),
+                monitor_device_path: Some("monitor-1".into()),
+                container_id: Some(PHYSICAL_CONTAINER_ID),
+                os_target_id: Some(7),
+                is_prismadesk_idd: false,
+            };
+            let mut binding = BatchDisplayBinding::default();
+            binding.bound.insert(0, identity.clone());
+            binding.failed.insert(1, "bind failed".into());
+            assert_eq!(binding.result_for(0), Ok(()));
+            assert_eq!(binding.result_for(1), Err("bind failed".into()));
+            assert!(binding.result_for(2).expect_err("missing target").contains("not included"));
+            let subset = binding.confirmed_subset(&BTreeSet::from([0, 1, 2]));
+            assert_eq!(subset.bound.len(), 1);
+            assert_eq!(subset.bound.get(&0), Some(&identity));
+            assert_eq!(subset.failed.len(), 1);
+            assert!(subset.failed.contains_key(&1));
+            assert!(!subset.bound.contains_key(&1));
         }
 
         #[test]
@@ -3822,6 +4743,22 @@ pub mod windows_dxgi {
                     capture_cursor_in_video: false,
                 }),
             }
+        }
+
+        /// Forwards batch binding to the immutable-snapshot implementation.
+        fn bind_desktop_displays_batch(
+            &mut self,
+            display_ids: &[u32],
+        ) -> BatchDisplayBinding {
+            DxgiWgcCaptureBackend::bind_desktop_displays_batch(self, display_ids)
+        }
+
+        /// Forwards final binding verification to the real DXGI binding check.
+        fn verify_desktop_display_bindings(
+            &mut self,
+            binding: &BatchDisplayBinding,
+        ) -> Result<(), CaptureError> {
+            DxgiWgcCaptureBackend::verify_desktop_display_bindings(self, binding)
         }
 
         /// Returns a pending cursor update queued by a pointer-only frame, otherwise emits an

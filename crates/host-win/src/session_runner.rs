@@ -60,8 +60,8 @@ use crate::audio_wasapi::{
     AudioCaptureBackend, AudioCaptureConfig, VirtualSilentAudioCapturer, create_best_audio_capturer,
 };
 use crate::capture_dxgi_wgc::{
-    CaptureError, CaptureTarget, FrameCaptureBackend, IddOsIdentity, PhysicalTopologyObservation,
-    PhysicalTopologyRefresh, SyntheticTestCaptureBackend,
+    BatchDisplayBinding, CaptureError, CaptureTarget, FrameCaptureBackend, IddOsIdentity,
+    PhysicalTopologyObservation, PhysicalTopologyRefresh, SyntheticTestCaptureBackend,
 };
 use crate::clipboard_win::{ClipboardError, WinClipboardManager};
 use crate::control_banner::{ControlBannerGuard, show_control_banner};
@@ -1910,8 +1910,9 @@ fn carry_forward_non_os_display_flags(actual: &mut DisplayTopology, provisional:
 /// flags, geometry, mode and layout).
 ///
 /// Only the public descriptor is compared; it carries no adapter LUID, monitor path, ContainerId
-/// or OS target ID. Identity changes confined to those private fields are not detected here and
-/// rely on the per-target capture binding checks.
+/// or OS target ID. Identity changes confined to those private fields are not detected here; the
+/// capture backend's final binding verification detects them against the immutable batch identity
+/// snapshot before the validated topology is committed.
 fn same_display_generation(left: &DisplayTopology, right: &DisplayTopology) -> bool {
     if left.displays.len() != right.displays.len() {
         return false;
@@ -1923,27 +1924,23 @@ fn same_display_generation(left: &DisplayTopology, right: &DisplayTopology) -> b
     left_displays == right_displays
 }
 
-/// Final same-generation read-back barrier run after the per-target capture rebindings and
-/// before any refreshed topology is committed.
+/// Final same-generation read-back and capture-binding verification barrier run after the batched
+/// capture bindings and before any refreshed topology is committed.
 ///
 /// Re-enumerates the OS once and rejects the commit when the snapshot no longer matches the
 /// refreshed generation (or when a snapshot that claimed completeness read back incomplete).
-/// Then confirms each target whose rebinding succeeded by re-issuing `reconfigure_target`.
-///
-/// That confirmation only proves each target was still bindable when its own check ran. The
-/// checks are sequential and each real `reconfigure_target` re-enumerates and prunes existing
-/// bindings against the latest identities, so a target confirmed earlier can lose its binding
-/// while a later target is confirmed. This loop does not prove that every target remains
-/// simultaneously bound once the loop finishes; that guarantee requires batched binding over an
-/// immutable identity snapshot in the capture backend.
+/// The public descriptor comparison is an additional generation barrier: it carries no adapter
+/// LUID, monitor path, ContainerId or target ID, so it cannot prove that private capture bindings
+/// still exist. The authoritative guarantee that every successfully bound target is still bound
+/// to the exact identity captured from the immutable batch snapshot comes from the capture
+/// backend's one-shot [`FrameCaptureBackend::verify_desktop_display_bindings`] call below.
 fn verify_refreshed_idd_capture_generation(
     capture: &mut dyn FrameCaptureBackend,
     provisional: &DisplayTopology,
     actual: &DisplayTopology,
-    validated: &DisplayTopology,
     os_complete: bool,
     identities: &[IddOsIdentity],
-    capture_confirmed_ids: &BTreeSet<u32>,
+    confirmed_binding: &BatchDisplayBinding,
 ) -> Result<(), crate::virtual_display::VirtualDisplayError> {
     let final_refresh = capture
         .refresh_display_topology_with_idd_identities_complete(identities)
@@ -1964,21 +1961,9 @@ fn verify_refreshed_idd_capture_generation(
             "final IDD topology read-back was incomplete before commit".into(),
         ));
     }
-    for display in &validated.displays {
-        if !capture_confirmed_ids.contains(&display.display_id) {
-            continue;
-        }
-        capture
-            .reconfigure_target(CaptureTarget::DesktopDisplay {
-                display_id: display.display_id,
-            })
-            .map_err(|err| {
-                crate::virtual_display::VirtualDisplayError::DriverIo(format!(
-                    "capture binding for display {} disappeared after IDD rebinding: {err}",
-                    display.display_id
-                ))
-            })?;
-    }
+    capture
+        .verify_desktop_display_bindings(confirmed_binding)
+        .map_err(|err| crate::virtual_display::VirtualDisplayError::DriverIo(err.to_string()))?;
     Ok(())
 }
 
@@ -2008,15 +1993,14 @@ fn complete_refreshed_idd_update(
             .map(|display| display.display_id)
             .collect::<BTreeSet<u32>>()
     });
-    // Replace provisional descriptors in the pending report with the actual OS generation
-    // before committing it for input and tracks. Reuse the same guard for target validation and
-    // remember every target whose rebinding succeeded for the final binding verification.
+    // Freeze the actual targets from the same assignment revalidation will use, bind them from
+    // one immutable identity snapshot, then reuse the batch results while revalidating the report.
+    let targets = virtual_display.pending_capture_validation_display_ids(&actual);
+    let batch_binding = capture.bind_desktop_displays_batch(&targets);
     let mut capture_confirmed_ids = BTreeSet::new();
     let validation = virtual_display
         .try_revalidate_pending_display_mapping_with_capture(&actual, |display_id| {
-            let result = capture
-                .reconfigure_target(CaptureTarget::DesktopDisplay { display_id })
-                .map_err(|err| err.to_string());
+            let result = batch_binding.result_for(display_id);
             if result.is_ok() {
                 capture_confirmed_ids.insert(display_id);
             }
@@ -2032,15 +2016,16 @@ fn complete_refreshed_idd_update(
         complete_observed_display_ids,
     };
     let result = match validation {
-        Ok(validated) => match verify_refreshed_idd_capture_generation(
-            capture,
-            provisional,
-            &actual,
-            &validated,
-            os_complete,
-            identities,
-            &capture_confirmed_ids,
-        ) {
+        Ok(validated) => {
+            let confirmed_binding = batch_binding.confirmed_subset(&capture_confirmed_ids);
+            match verify_refreshed_idd_capture_generation(
+                capture,
+                provisional,
+                &actual,
+                os_complete,
+                identities,
+                &confirmed_binding,
+            ) {
             Ok(()) => {
                 virtual_display.commit_display_topology_with_observed_and_completeness(
                     &actual,
@@ -2049,12 +2034,13 @@ fn complete_refreshed_idd_update(
                 );
                 Ok(virtual_display.topology().clone())
             }
-            Err(error) => {
-                // A stale generation or lost binding is not removal evidence.
-                evidence.complete_observed_display_ids = None;
-                Err(error)
+                Err(error) => {
+                    // A stale generation or lost binding is not removal evidence.
+                    evidence.complete_observed_display_ids = None;
+                    Err(error)
+                }
             }
-        },
+        }
         Err(error) => Err(error),
     };
     RefreshedIddUpdate { result, evidence }
@@ -2870,15 +2856,21 @@ impl HostSessionEngine {
             .retain(|display| !self.excluded_display_ids.contains(&display.display_id));
     }
 
-    /// Handles a controller-level command failure before any controller state changed.
+    /// Handles a controller-level command failure as a command-level failure or mapping report.
     ///
-    /// `RemoveMonitor` is idempotent: a target that is already absent, is not a virtual display
-    /// or is not owned by this session is ignored without side effects. `ResizeMonitor` treats
-    /// the same command-level failures (`DisplayNotFound`, `NotVirtualDisplay`,
-    /// `NotOwnedVirtualDisplay`) as a harmless no-op with a log instead of ending the session;
-    /// other resize errors (invalid geometry, driver I/O) keep their existing behavior. Other
-    /// controller errors (including invalid `ReconcileClientDisplays` geometry) still fail as
-    /// before.
+    /// Failures are not guaranteed to leave controller state untouched: some errors are raised
+    /// after controller bookkeeping changed. `RemoveMonitor` is idempotent: a target that is
+    /// already absent, is not a virtual display or is not owned by this session is ignored
+    /// without side effects. `ResizeMonitor` treats the same command-level failures
+    /// (`DisplayNotFound`, `NotVirtualDisplay`, `NotOwnedVirtualDisplay`) as harmless no-ops with
+    /// a log. It also treats `PhysicalIdentityUnverified` and `UnconfirmedResize` as harmless
+    /// command-level failures: the identity check refuses the mode change before any mode is
+    /// applied, and an unconfirmed IDD resize leaves the controller topology, ownership and last
+    /// confirmed output mode untouched so the session and its broadcast topology stay live.
+    /// Other resize errors (invalid geometry, driver I/O on a visible target) keep their existing
+    /// behavior. Other controller errors (including invalid `ReconcileClientDisplays` geometry)
+    /// still fail as before; a failed `ReconcileClientDisplays` maps to a failed mapping report
+    /// instead of ending the session.
     fn finish_idd_controller_failure(
         &mut self,
         context: &IddCommandContext,
@@ -2889,6 +2881,14 @@ impl HostSessionEngine {
             crate::virtual_display::VirtualDisplayError::DisplayNotFound(_)
                 | crate::virtual_display::VirtualDisplayError::NotVirtualDisplay(_)
                 | crate::virtual_display::VirtualDisplayError::NotOwnedVirtualDisplay(_)
+        );
+        let physical_identity_unverified = matches!(
+            &error,
+            crate::virtual_display::VirtualDisplayError::PhysicalIdentityUnverified(_)
+        );
+        let unconfirmed_resize = matches!(
+            &error,
+            crate::virtual_display::VirtualDisplayError::UnconfirmedResize { .. }
         );
         if let Some(display_id) = context.requested_removal
             && benign_id_lookup_failure
@@ -2901,13 +2901,27 @@ impl HostSessionEngine {
             return Ok(Vec::new());
         }
         if let Some(display_id) = context.requested_resize
-            && benign_id_lookup_failure
+            && (benign_id_lookup_failure || physical_identity_unverified || unconfirmed_resize)
         {
-            warn!(
-                ?error,
-                display_id,
-                "ignoring ResizeMonitor target that is unknown, non-virtual or unowned"
-            );
+            if unconfirmed_resize {
+                warn!(
+                    ?error,
+                    display_id,
+                    "ignoring unconfirmed ResizeMonitor; keeping the last confirmed output state and session alive"
+                );
+            } else if physical_identity_unverified {
+                warn!(
+                    ?error,
+                    display_id,
+                    "ignoring ResizeMonitor refused before any physical mode change because physical display identity was not verified"
+                );
+            } else {
+                warn!(
+                    ?error,
+                    display_id,
+                    "ignoring ResizeMonitor target that is unknown, non-virtual or unowned"
+                );
+            }
             return Ok(Vec::new());
         }
         if let Some((request_id, displays)) = &context.reconcile_request {
@@ -3078,6 +3092,10 @@ impl HostSessionEngine {
         evidence: &IddRemovalEvidence,
         error: crate::virtual_display::VirtualDisplayError,
     ) -> Result<Vec<SessionOutboundAction>, HostError> {
+        // Validation failed before the refreshed generation could be committed. Drop any pending
+        // reconciliation report so a later standalone command cannot bind, or re-emit, targets
+        // from the stale request; both the failed-report branch and the error return need this.
+        let _ = self.virtual_display.take_display_mapping_report();
         if context.changes_idd_outputs {
             apply_idd_ownership_transitions(
                 &context.virtual_ids_before,
@@ -21065,6 +21083,287 @@ mod tests {
         lifecycle.abort();
     }
 
+    fn generation_bound_identity(
+        display: &DisplayDescriptor,
+    ) -> crate::capture_dxgi_wgc::BoundDisplayIdentity {
+        crate::capture_dxgi_wgc::BoundDisplayIdentity {
+            display_id: display.display_id,
+            adapter_luid_high: 0,
+            adapter_luid_low: 100 + display.display_id,
+            device_name: display.name.clone(),
+            monitor_device_path: Some(format!("monitor-{}", display.display_id)),
+            container_id: Some((display.display_id as u128) + 1),
+            os_target_id: Some(display.display_id),
+            is_prismadesk_idd: display.is_virtual_idd,
+        }
+    }
+
+    struct GenerationBatchCapture {
+        topology: DisplayTopology,
+        identities: BTreeMap<u32, crate::capture_dxgi_wgc::BoundDisplayIdentity>,
+        bound: BTreeMap<u32, crate::capture_dxgi_wgc::BoundDisplayIdentity>,
+        batch_targets: Vec<Vec<u32>>,
+        verify_bindings: Vec<BatchDisplayBinding>,
+        reconfigure_calls: Vec<u32>,
+        refresh_calls: usize,
+        lose_binding_on_readback: Option<u32>,
+    }
+
+    impl GenerationBatchCapture {
+        fn new(topology: DisplayTopology) -> Self {
+            let identities = topology
+                .displays
+                .iter()
+                .map(|display| (display.display_id, generation_bound_identity(display)))
+                .collect();
+            Self {
+                topology,
+                identities,
+                bound: BTreeMap::new(),
+                batch_targets: Vec::new(),
+                verify_bindings: Vec::new(),
+                reconfigure_calls: Vec::new(),
+                refresh_calls: 0,
+                lose_binding_on_readback: None,
+            }
+        }
+    }
+
+    impl FrameCaptureBackend for GenerationBatchCapture {
+        fn enumerate_displays(&self) -> Result<DisplayTopology, CaptureError> {
+            Ok(self.topology.clone())
+        }
+
+        fn refresh_display_topology_with_idd_identities_complete(
+            &mut self,
+            _identities: &[IddOsIdentity],
+        ) -> Result<PhysicalTopologyRefresh, CaptureError> {
+            self.refresh_calls += 1;
+            if let Some(display_id) = self.lose_binding_on_readback.take() {
+                self.bound.remove(&display_id);
+            }
+            Ok(PhysicalTopologyRefresh {
+                topology: self.topology.clone(),
+                complete: true,
+            })
+        }
+
+        fn capture_next_frame(
+            &mut self,
+            _target: CaptureTarget,
+            _timeout_ms: u32,
+        ) -> Result<Option<CapturedFrame>, CaptureError> {
+            Ok(None)
+        }
+
+        fn reconfigure_target(&mut self, target: CaptureTarget) -> Result<(), CaptureError> {
+            let display_id = match target {
+                CaptureTarget::DesktopDisplay { display_id } => display_id,
+                CaptureTarget::SeamlessWindow { .. } => {
+                    return Err(CaptureError::Platform("unexpected window target".into()));
+                }
+            };
+            self.reconfigure_calls.push(display_id);
+            let Some(identity) = self.identities.get(&display_id).cloned() else {
+                return Err(CaptureError::Platform(format!(
+                    "display {display_id} has no identity"
+                )));
+            };
+            // Model the real backend: per-target re-enumeration prunes every other binding.
+            self.bound.clear();
+            self.bound.insert(display_id, identity);
+            Ok(())
+        }
+
+        fn bind_desktop_displays_batch(&mut self, display_ids: &[u32]) -> BatchDisplayBinding {
+            self.batch_targets.push(display_ids.to_vec());
+            let frozen = self.identities.clone();
+            let mut result = BatchDisplayBinding::default();
+            for display_id in display_ids.iter().copied() {
+                if result.bound.contains_key(&display_id) || result.failed.contains_key(&display_id) {
+                    continue;
+                }
+                if let Some(identity) = frozen.get(&display_id) {
+                    self.bound.insert(display_id, identity.clone());
+                    result.bound.insert(display_id, identity.clone());
+                } else {
+                    result.failed.insert(
+                        display_id,
+                        format!("display {display_id} has no resolvable OS identity in the frozen snapshot"),
+                    );
+                }
+            }
+            result
+        }
+
+        fn verify_desktop_display_bindings(
+            &mut self,
+            binding: &BatchDisplayBinding,
+        ) -> Result<(), CaptureError> {
+            self.verify_bindings.push(binding.clone());
+            for (display_id, expected) in &binding.bound {
+                if self.bound.get(display_id) != Some(expected) {
+                    return Err(CaptureError::Platform(format!(
+                        "capture binding for display {display_id} disappeared after IDD rebinding: bound output is absent or changed"
+                    )));
+                }
+                if self.identities.get(display_id) != Some(expected) {
+                    return Err(CaptureError::Platform(format!(
+                        "capture binding for display {display_id} disappeared after IDD rebinding: current OS identity changed"
+                    )));
+                }
+            }
+            Ok(())
+        }
+    }
+
+    fn two_target_reconciled_controller() -> (VirtualDisplayController, DisplayTopology) {
+        let initial = DisplayTopology {
+            displays: vec![
+                hotplug_descriptor(0, 0, 0, 1920, 1080),
+                hotplug_virtual_descriptor(100, 1920, 0, 1920, 1080),
+            ],
+            privacy_blank_screen: false,
+        };
+        let mut controller = VirtualDisplayController::new(initial.clone()).with_dry_run(true);
+        let specs = initial
+            .displays
+            .iter()
+            .enumerate()
+            .map(|(index, display)| prismadesk_proto::ClientMonitorSpec {
+                display_index: index as u32,
+                desktop_x: display.desktop_x,
+                desktop_y: display.desktop_y,
+                width: display.width,
+                height: display.height,
+                refresh_hz: display.refresh_hz,
+                dpi_scale_percent: display.dpi_scale_percent,
+                is_primary: display.is_primary,
+            })
+            .collect();
+        controller
+            .apply_command(VirtualDisplayCommand::ReconcileClientDisplays {
+                request_id: 77,
+                displays: specs,
+                restore_on_disconnect: true,
+            })
+            .expect("dry-run reconciliation");
+        let provisional = controller.topology().clone();
+        (controller, provisional)
+    }
+
+    #[test]
+    fn e06_generation_batch_binding_keeps_all_targets_verified_together() {
+        let (mut controller, provisional) = two_target_reconciled_controller();
+        let actual = provisional.clone();
+        let mut capture = GenerationBatchCapture::new(actual.clone());
+        let update = complete_refreshed_idd_update(
+            &mut controller,
+            &mut capture,
+            &provisional,
+            actual,
+            true,
+            &[],
+        );
+        let committed = update.result.expect("refreshed IDD update commits");
+        assert_eq!(capture.batch_targets.len(), 1);
+        let mut targets = capture.batch_targets[0].clone();
+        targets.sort_unstable();
+        assert_eq!(targets, vec![0, 100]);
+        assert!(
+            capture.reconfigure_calls.is_empty(),
+            "batch binding must not fall back to per-target reconfiguration: {:?}",
+            capture.reconfigure_calls
+        );
+        assert_eq!(capture.refresh_calls, 1);
+        assert_eq!(capture.verify_bindings.len(), 1);
+        let verified_keys: Vec<u32> = capture.verify_bindings[0].bound.keys().copied().collect();
+        assert_eq!(verified_keys, vec![0, 100]);
+        assert_eq!(capture.bound.len(), 2);
+        assert_eq!(committed.displays.len(), 2);
+        assert!(update.evidence.complete_observed_display_ids.is_some());
+    }
+
+    #[test]
+    fn e06_final_binding_loss_before_verification_does_not_commit() {
+        let (mut controller, provisional) = two_target_reconciled_controller();
+        let mut actual = provisional.clone();
+        actual.displays[1].desktop_x = 2560;
+        let mut capture = GenerationBatchCapture::new(actual.clone());
+        capture.lose_binding_on_readback = Some(100);
+        let update = complete_refreshed_idd_update(
+            &mut controller,
+            &mut capture,
+            &provisional,
+            actual,
+            true,
+            &[],
+        );
+        let error = update
+            .result
+            .expect_err("a binding lost before final verification must fail");
+        let message = error.to_string();
+        assert!(
+            message.contains("capture binding for display 100 disappeared after IDD rebinding"),
+            "{message}"
+        );
+        assert_eq!(capture.refresh_calls, 1);
+        assert_eq!(capture.batch_targets.len(), 1);
+        assert_eq!(capture.verify_bindings.len(), 1);
+        assert!(capture.reconfigure_calls.is_empty());
+        assert!(update.evidence.complete_observed_display_ids.is_none());
+        assert_eq!(
+            controller.topology().displays[1].desktop_x, 1920,
+            "failed final verification must not commit the refreshed generation"
+        );
+    }
+
+    #[test]
+    fn e06_unverifiable_batch_target_does_not_get_success_mapping() {
+        let (mut controller, provisional) = two_target_reconciled_controller();
+        let actual = provisional.clone();
+        let mut capture = GenerationBatchCapture::new(actual.clone());
+        capture.identities.remove(&100);
+        let update = complete_refreshed_idd_update(
+            &mut controller,
+            &mut capture,
+            &provisional,
+            actual,
+            true,
+            &[],
+        );
+        let committed = update
+            .result
+            .expect("the healthy target still commits the partial validated view");
+        assert_eq!(
+            committed
+                .displays
+                .iter()
+                .map(|display| display.display_id)
+                .collect::<Vec<_>>(),
+            vec![0]
+        );
+        assert_eq!(capture.batch_targets.len(), 1);
+        assert_eq!(capture.verify_bindings.len(), 1);
+        assert_eq!(
+            capture.verify_bindings[0]
+                .bound
+                .keys()
+                .copied()
+                .collect::<Vec<_>>(),
+            vec![0]
+        );
+        assert_eq!(capture.refresh_calls, 1);
+        let report = controller
+            .take_display_mapping_report()
+            .expect("mapping report remains available");
+        assert_eq!(report.entries.len(), 2);
+        assert_eq!(report.entries[0].status, DisplayMappingStatus::Exact);
+        assert_eq!(report.entries[1].status, DisplayMappingStatus::Failed);
+        assert!(report.entries[1].applied.is_none());
+        assert!(report.entries[1].detail.contains("capture binding failed"));
+    }
+
     #[tokio::test]
     async fn e06_idd_final_binding_verification_fails_when_rebound_target_binding_disappears() {
         let initial = DisplayTopology {
@@ -21359,6 +21658,635 @@ mod tests {
         assert!(engine.owned_virtual_display_ids.is_empty());
         assert!(engine.virtual_display.find_display(0).is_some());
         assert!(engine.virtual_display.find_display(5).is_some());
+    }
+
+    #[tokio::test]
+    async fn e06_unconfirmed_owned_resize_reconciles_observed_mode_on_next_command() {
+        let initial = DisplayTopology {
+            displays: vec![hotplug_descriptor(0, 0, 0, 640, 480)],
+            privacy_blank_screen: false,
+        };
+        let (mut engine, refresh_state) = scripted_refresh_engine(initial);
+        authenticate_passwordless_engine(&mut engine, 0xE094, vec![0]);
+        engine.d3d11_device = Some(std::ptr::null_mut());
+        let capture_handle = engine.capture_handle();
+        let media = Arc::clone(&engine.media);
+        let lifecycle = AudioLifecycle::spawn(Arc::clone(&media));
+        engine.set_audio_lifecycle(lifecycle.clone());
+        let engine = Arc::new(Mutex::new(engine));
+
+        let mut virtual_100 = hotplug_virtual_descriptor(100, 640, 0, 1280, 720);
+        virtual_100.refresh_hz = 60;
+        virtual_100.dpi_scale_percent = 100;
+        {
+            let mut state = refresh_state.lock();
+            state.default_topology = DisplayTopology {
+                displays: vec![hotplug_descriptor(0, 0, 0, 640, 480), virtual_100.clone()],
+                privacy_blank_screen: false,
+            };
+        }
+        let created = process_inbound_control_off_lock(
+            &engine,
+            &capture_handle,
+            &lifecycle,
+            AuthPeerSource::SharedOrUnknown,
+            deferred_create_message(1280, 720),
+        )
+        .await
+        .expect("owned virtual create succeeds");
+        assert!(created.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::Control(ControlMessage::DisplayTopologyChanged(topology))
+                if topology.displays.iter().any(|display| display.display_id == 100)
+        )));
+
+        // The OS enumerates output 100 throughout; an unconfirmed resize must not hide it,
+        // tombstone it or trigger a mismatch-refresh retry storm.
+        {
+            let mut state = refresh_state.lock();
+            state.refresh_calls = 0;
+            state.reconfigure_calls.clear();
+        }
+        engine
+            .lock()
+            .virtual_display
+            .push_forced_idd_outcome(crate::idd_client::IddCommandOutcome::WrittenUnverified(
+                "resize timeout".into(),
+            ));
+        let actions = process_inbound_control_off_lock(
+            &engine,
+            &capture_handle,
+            &lifecycle,
+            AuthPeerSource::SharedOrUnknown,
+            ControlMessage::VirtualDisplay(VirtualDisplayCommand::ResizeMonitor {
+                display_id: 100,
+                width: 800,
+                height: 600,
+                refresh_hz: 60,
+                dpi_scale_percent: 100,
+            }),
+        )
+        .await
+        .expect("an unconfirmed resize is a harmless command-level failure");
+        assert!(
+            !actions.iter().any(|action| matches!(
+                action,
+                SessionOutboundAction::CloseSession
+                    | SessionOutboundAction::Control(ControlMessage::AuthResult {
+                        accepted: false,
+                        ..
+                    })
+            )),
+            "an unconfirmed resize must not end the session: {actions:?}"
+        );
+        assert!(
+            !actions.iter().any(|action| matches!(
+                action,
+                SessionOutboundAction::Control(ControlMessage::DisplayTopologyChanged(_))
+            )),
+            "a harmless failed resize must not broadcast a filtered topology: {actions:?}"
+        );
+        {
+            let guard = engine.lock();
+            let kept = guard
+                .virtual_display
+                .find_display(100)
+                .expect("the unconfirmed output stays in the controller topology");
+            assert_eq!(
+                (kept.width, kept.height, kept.refresh_hz, kept.dpi_scale_percent),
+                (1280, 720, 60, 100),
+                "the last confirmed mode must be retained"
+            );
+            assert!(guard.virtual_display.owns_display(100));
+            assert!(
+                !guard.excluded_display_ids.contains(&100),
+                "an unconfirmed resize must not tombstone the output"
+            );
+        }
+        {
+            let state = refresh_state.lock();
+            assert_eq!(
+                state.refresh_calls, 0,
+                "an unconfirmed resize fails before any OS refresh or mismatch retry storm"
+            );
+            assert!(
+                state.reconfigure_calls.is_empty(),
+                "an unconfirmed resize must not bind the unchanged display: {:?}",
+                state.reconfigure_calls
+            );
+        }
+
+        // Simulate the driver having applied the unconfirmed resize and recreated the output
+        // under a new device name before the next command: the OS now reports output 100 at
+        // the requested 800x600 mode with a changed device name.
+        virtual_100.name = r"\\.\PRISMA_IDD_100_RENUMBERED".into();
+        virtual_100.width = 800;
+        virtual_100.height = 600;
+
+        let mut virtual_101 = hotplug_virtual_descriptor(101, 640, 0, 1024, 768);
+        virtual_101.refresh_hz = 60;
+        virtual_101.dpi_scale_percent = 100;
+        {
+            let mut state = refresh_state.lock();
+            state.default_topology = DisplayTopology {
+                displays: vec![
+                    hotplug_descriptor(0, 0, 0, 640, 480),
+                    virtual_100,
+                    virtual_101,
+                ],
+                privacy_blank_screen: false,
+            };
+            state.refresh_calls = 0;
+            state.reconfigure_calls.clear();
+        }
+        let follow_up = process_inbound_control_off_lock(
+            &engine,
+            &capture_handle,
+            &lifecycle,
+            AuthPeerSource::SharedOrUnknown,
+            ControlMessage::VirtualDisplay(VirtualDisplayCommand::CreateMonitor {
+                width: 1024,
+                height: 768,
+                refresh_hz: 60,
+                dpi_scale_percent: 100,
+                hdr: false,
+                for_seamless_sandbox: false,
+            }),
+        )
+        .await
+        .expect("a follow-up command must still be processed after an unconfirmed resize");
+        assert!(!follow_up.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::CloseSession
+        )));
+        let follow_topology = follow_up
+            .iter()
+            .find_map(|action| match action {
+                SessionOutboundAction::Control(ControlMessage::DisplayTopologyChanged(topology)) => {
+                    Some(topology.clone())
+                }
+                _ => None,
+            })
+            .expect("the follow-up command broadcasts its topology");
+        assert!(
+            follow_topology
+                .displays
+                .iter()
+                .any(|display| display.display_id == 100
+                    && display.name == r"\\.\PRISMA_IDD_100_RENUMBERED"
+                    && display.width == 800
+                    && display.height == 600
+                    && display.refresh_hz == 60),
+            "output 100 is reconciled to the observed name and mode on the next successful command: {follow_topology:?}"
+        );
+        assert!(
+            follow_topology
+                .displays
+                .iter()
+                .any(|display| display.display_id == 101
+                    && display.width == 1024
+                    && display.height == 768),
+            "{follow_topology:?}"
+        );
+        {
+            let guard = engine.lock();
+            assert!(guard.virtual_display.owns_display(100));
+            assert!(guard.virtual_display.owns_display(101));
+            assert!(!guard.excluded_display_ids.contains(&100));
+            assert!(!guard.excluded_display_ids.contains(&101));
+            assert_eq!(
+                guard
+                    .virtual_display
+                    .find_display(100)
+                    .map(|display| (
+                        display.name.as_str(),
+                        display.width,
+                        display.height,
+                    )),
+                Some((r"\\.\PRISMA_IDD_100_RENUMBERED", 800, 600)),
+                "the successful command must adopt the observed device name and mode for output 100"
+            );
+            let mut stale_topology = follow_topology.clone();
+            let stale_100 = stale_topology
+                .displays
+                .iter_mut()
+                .find(|display| display.display_id == 100)
+                .expect("output 100 is in the follow-up topology");
+            stale_100.width = 1280;
+            stale_100.height = 720;
+            assert!(
+                !guard
+                    .virtual_display
+                    .idd_output_ids_match_actual(&stale_topology),
+                "the marker is cleared, so a stale mode is rejected strictly again"
+            );
+        }
+        {
+            let state = refresh_state.lock();
+            assert_eq!(
+                state.refresh_calls, 2,
+                "the successful follow-up needs only one refresh and one final read-back"
+            );
+        }
+        lifecycle.abort();
+    }
+
+    #[tokio::test]
+    async fn e06_unconfirmed_owned_resize_reconciles_observed_absence_on_next_command() {
+        let initial = DisplayTopology {
+            displays: vec![hotplug_descriptor(0, 0, 0, 640, 480)],
+            privacy_blank_screen: false,
+        };
+        let (mut engine, refresh_state) = scripted_refresh_engine(initial);
+        authenticate_passwordless_engine(&mut engine, 0xE097, vec![0]);
+        engine.d3d11_device = Some(std::ptr::null_mut());
+        let capture_handle = engine.capture_handle();
+        let media = Arc::clone(&engine.media);
+        let lifecycle = AudioLifecycle::spawn(Arc::clone(&media));
+        engine.set_audio_lifecycle(lifecycle.clone());
+        let engine = Arc::new(Mutex::new(engine));
+
+        let mut virtual_100 = hotplug_virtual_descriptor(100, 640, 0, 1280, 720);
+        virtual_100.refresh_hz = 60;
+        virtual_100.dpi_scale_percent = 100;
+        {
+            let mut state = refresh_state.lock();
+            state.default_topology = DisplayTopology {
+                displays: vec![
+                    hotplug_descriptor(0, 0, 0, 640, 480),
+                    virtual_100.clone(),
+                ],
+                privacy_blank_screen: false,
+            };
+        }
+        let created = process_inbound_control_off_lock(
+            &engine,
+            &capture_handle,
+            &lifecycle,
+            AuthPeerSource::SharedOrUnknown,
+            deferred_create_message(1280, 720),
+        )
+        .await
+        .expect("owned virtual create succeeds");
+        assert!(created.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::Control(ControlMessage::DisplayTopologyChanged(topology))
+                if topology.displays.iter().any(|display| display.display_id == 100)
+        )));
+
+        {
+            let mut state = refresh_state.lock();
+            state.refresh_calls = 0;
+            state.reconfigure_calls.clear();
+        }
+        engine
+            .lock()
+            .virtual_display
+            .push_forced_idd_outcome(crate::idd_client::IddCommandOutcome::WrittenUnverified(
+                "resize timeout".into(),
+            ));
+        let actions = process_inbound_control_off_lock(
+            &engine,
+            &capture_handle,
+            &lifecycle,
+            AuthPeerSource::SharedOrUnknown,
+            ControlMessage::VirtualDisplay(VirtualDisplayCommand::ResizeMonitor {
+                display_id: 100,
+                width: 800,
+                height: 600,
+                refresh_hz: 60,
+                dpi_scale_percent: 100,
+            }),
+        )
+        .await
+        .expect("an unconfirmed resize is a harmless command-level failure");
+        assert!(!actions.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::CloseSession
+        )));
+        assert!(!actions.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::Control(ControlMessage::DisplayTopologyChanged(_))
+        )));
+        {
+            let guard = engine.lock();
+            assert!(guard.virtual_display.find_display(100).is_some());
+            assert!(guard.virtual_display.owns_display(100));
+            assert!(!guard.excluded_display_ids.contains(&100));
+        }
+        {
+            let state = refresh_state.lock();
+            assert_eq!(state.refresh_calls, 0);
+            assert!(state.reconfigure_calls.is_empty());
+        }
+
+        // Simulate the driver having departed output 100 without a replacement arrival: the OS
+        // no longer enumerates it, while a follow-up create arrives as output 101.
+        let mut virtual_101 = hotplug_virtual_descriptor(101, 640, 0, 1024, 768);
+        virtual_101.refresh_hz = 60;
+        virtual_101.dpi_scale_percent = 100;
+        {
+            let mut state = refresh_state.lock();
+            state.default_topology = DisplayTopology {
+                displays: vec![hotplug_descriptor(0, 0, 0, 640, 480), virtual_101],
+                privacy_blank_screen: false,
+            };
+            state.refresh_calls = 0;
+            state.reconfigure_calls.clear();
+        }
+        let follow_up = process_inbound_control_off_lock(
+            &engine,
+            &capture_handle,
+            &lifecycle,
+            AuthPeerSource::SharedOrUnknown,
+            ControlMessage::VirtualDisplay(VirtualDisplayCommand::CreateMonitor {
+                width: 1024,
+                height: 768,
+                refresh_hz: 60,
+                dpi_scale_percent: 100,
+                hdr: false,
+                for_seamless_sandbox: false,
+            }),
+        )
+        .await
+        .expect("a follow-up command must succeed when a marked display is absent from the OS");
+        assert!(!follow_up.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::CloseSession
+        )));
+        let follow_topology = follow_up
+            .iter()
+            .find_map(|action| match action {
+                SessionOutboundAction::Control(ControlMessage::DisplayTopologyChanged(topology)) => {
+                    Some(topology.clone())
+                }
+                _ => None,
+            })
+            .expect("the follow-up command broadcasts its topology");
+        assert!(
+            follow_topology
+                .displays
+                .iter()
+                .all(|display| display.display_id != 100),
+            "the absent marked display leaves the advertised topology: {follow_topology:?}"
+        );
+        assert!(
+            follow_topology
+                .displays
+                .iter()
+                .any(|display| display.display_id == 101
+                    && display.width == 1024
+                    && display.height == 768),
+            "{follow_topology:?}"
+        );
+        {
+            let guard = engine.lock();
+            assert!(
+                guard.virtual_display.find_display(100).is_none(),
+                "the committed controller topology no longer contains output 100"
+            );
+            assert!(
+                guard.virtual_display.owns_display(100),
+                "existing ownership retention keeps the confirmed display owned"
+            );
+            assert!(guard.virtual_display.find_display(101).is_some());
+            assert!(guard.virtual_display.owns_display(101));
+            assert!(guard.owned_virtual_display_ids.contains(&100));
+            assert!(guard.owned_virtual_display_ids.contains(&101));
+        }
+        {
+            let state = refresh_state.lock();
+            assert_eq!(
+                state.refresh_calls, 2,
+                "the successful follow-up needs only one refresh and one final read-back"
+            );
+        }
+        // The marker was cleared by the commit: bringing output 100 back into the observation
+        // is rejected strictly because the controller no longer expects it.
+        let mut reappeared = follow_topology;
+        reappeared.displays.push(virtual_100);
+        assert!(!engine
+            .lock()
+            .virtual_display
+            .idd_output_ids_match_actual(&reappeared));
+        lifecycle.abort();
+    }
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn e06_physical_identity_unverified_resize_is_harmless_and_session_continues() {
+        let mut physical = hotplug_descriptor(0, 0, 0, 640, 480);
+        // An unstable device name fails the physical identity classifier before QDC/DXGI or
+        // ChangeDisplaySettingsExW is touched.
+        physical.name = "DISPLAY0".into();
+        let initial = DisplayTopology {
+            displays: vec![physical],
+            privacy_blank_screen: false,
+        };
+        let (mut engine, refresh_state) = scripted_refresh_engine(initial);
+        authenticate_passwordless_engine(&mut engine, 0xE095, vec![0]);
+        engine.d3d11_device = Some(std::ptr::null_mut());
+        let placeholder = VirtualDisplayController::new(DisplayTopology {
+            displays: Vec::new(),
+            privacy_blank_screen: false,
+        });
+        let controller = std::mem::replace(&mut engine.virtual_display, placeholder);
+        engine.virtual_display = controller.with_dry_run(false);
+        assert!(!engine.virtual_display.is_dry_run());
+        let before = engine.virtual_display.topology().clone();
+        let capture_handle = engine.capture_handle();
+        let media = Arc::clone(&engine.media);
+        let lifecycle = AudioLifecycle::spawn(Arc::clone(&media));
+        engine.set_audio_lifecycle(lifecycle.clone());
+        let engine = Arc::new(Mutex::new(engine));
+
+        for attempt in 0..2 {
+            let actions = process_inbound_control_off_lock(
+                &engine,
+                &capture_handle,
+                &lifecycle,
+                AuthPeerSource::SharedOrUnknown,
+                ControlMessage::VirtualDisplay(VirtualDisplayCommand::ResizeMonitor {
+                    display_id: 0,
+                    width: 800,
+                    height: 600,
+                    refresh_hz: 60,
+                    dpi_scale_percent: 100,
+                }),
+            )
+            .await
+            .unwrap_or_else(|err| {
+                panic!(
+                    "PhysicalIdentityUnverified ResizeMonitor attempt {attempt} must not end the session: {err:?}"
+                )
+            });
+            assert!(!actions.iter().any(|action| matches!(
+                action,
+                SessionOutboundAction::CloseSession
+                    | SessionOutboundAction::Control(ControlMessage::AuthResult {
+                        accepted: false,
+                        ..
+                    })
+            )));
+        }
+        {
+            let guard = engine.lock();
+            assert_eq!(guard.virtual_display.topology().displays, before.displays);
+        }
+        {
+            let state = refresh_state.lock();
+            assert_eq!(state.refresh_calls, 0);
+            assert!(state.reconfigure_calls.is_empty());
+        }
+        lifecycle.abort();
+    }
+
+    #[tokio::test]
+    async fn e06_reconcile_validation_failure_does_not_leak_stale_report_into_next_resize() {
+        let initial = DisplayTopology {
+            displays: vec![hotplug_descriptor(0, 0, 0, 640, 480)],
+            privacy_blank_screen: false,
+        };
+        let (mut engine, refresh_state) = scripted_refresh_engine(initial);
+        authenticate_passwordless_engine(&mut engine, 0xE096, vec![0]);
+        engine.d3d11_device = Some(std::ptr::null_mut());
+        let capture_handle = engine.capture_handle();
+        let media = Arc::clone(&engine.media);
+        let lifecycle = AudioLifecycle::spawn(Arc::clone(&media));
+        engine.set_audio_lifecycle(lifecycle.clone());
+        let engine = Arc::new(Mutex::new(engine));
+
+        let mut virtual_100 = hotplug_virtual_descriptor(100, 640, 0, 1280, 720);
+        virtual_100.refresh_hz = 60;
+        virtual_100.dpi_scale_percent = 100;
+        {
+            let mut state = refresh_state.lock();
+            state.default_topology = DisplayTopology {
+                displays: vec![hotplug_descriptor(0, 0, 0, 640, 480), virtual_100],
+                privacy_blank_screen: false,
+            };
+            state.reconfigure_outcomes.insert(
+                100,
+                VecDeque::from([Ok(()), Err("injected binding loss".into())]),
+            );
+        }
+        let actions = process_inbound_control_off_lock(
+            &engine,
+            &capture_handle,
+            &lifecycle,
+            AuthPeerSource::SharedOrUnknown,
+            ControlMessage::VirtualDisplay(VirtualDisplayCommand::ReconcileClientDisplays {
+                request_id: 901,
+                displays: vec![
+                    prismadesk_proto::ClientMonitorSpec {
+                        display_index: 0,
+                        desktop_x: 0,
+                        desktop_y: 0,
+                        width: 640,
+                        height: 480,
+                        refresh_hz: 120,
+                        dpi_scale_percent: 150,
+                        is_primary: true,
+                    },
+                    prismadesk_proto::ClientMonitorSpec {
+                        display_index: 1,
+                        desktop_x: 640,
+                        desktop_y: 0,
+                        width: 1280,
+                        height: 720,
+                        refresh_hz: 60,
+                        dpi_scale_percent: 100,
+                        is_primary: false,
+                    },
+                ],
+                restore_on_disconnect: true,
+            }),
+        )
+        .await
+        .expect("failed reconcile validation still returns a failed mapping report");
+        let report = actions
+            .iter()
+            .find_map(|action| match action {
+                SessionOutboundAction::Control(ControlMessage::DisplayMappingReport(report)) => {
+                    Some(report.clone())
+                }
+                _ => None,
+            })
+            .expect("the failed reconcile validation emits its failure report");
+        assert_eq!(report.request_id, 901);
+        assert!(report
+            .entries
+            .iter()
+            .all(|entry| entry.status == prismadesk_proto::DisplayMappingStatus::Failed));
+        {
+            let guard = engine.lock();
+            assert!(guard.virtual_display.owns_display(100));
+            assert!(guard.virtual_display.find_display(100).is_some());
+        }
+
+        let mut resized_100 = hotplug_virtual_descriptor(100, 640, 0, 1024, 640);
+        resized_100.refresh_hz = 60;
+        resized_100.dpi_scale_percent = 100;
+        {
+            let mut state = refresh_state.lock();
+            state.default_topology = DisplayTopology {
+                displays: vec![hotplug_descriptor(0, 0, 0, 640, 480), resized_100],
+                privacy_blank_screen: false,
+            };
+            state.refresh_calls = 0;
+            state.reconfigure_calls.clear();
+            state.reconfigure_outcomes.remove(&100);
+        }
+        let actions = process_inbound_control_off_lock(
+            &engine,
+            &capture_handle,
+            &lifecycle,
+            AuthPeerSource::SharedOrUnknown,
+            ControlMessage::VirtualDisplay(VirtualDisplayCommand::ResizeMonitor {
+                display_id: 100,
+                width: 1024,
+                height: 640,
+                refresh_hz: 60,
+                dpi_scale_percent: 100,
+            }),
+        )
+        .await
+        .expect("a standalone resize after a failed reconcile validation must succeed");
+        assert!(
+            !actions.iter().any(|action| matches!(
+                action,
+                SessionOutboundAction::Control(ControlMessage::DisplayMappingReport(_))
+            )),
+            "the stale reconcile report must not be re-emitted: {actions:?}"
+        );
+        let topology = actions
+            .iter()
+            .find_map(|action| match action {
+                SessionOutboundAction::Control(ControlMessage::DisplayTopologyChanged(topology)) => {
+                    Some(topology.clone())
+                }
+                _ => None,
+            })
+            .expect("the standalone resize broadcasts its updated topology");
+        assert!(topology.displays.iter().any(|display| display.display_id == 100
+            && display.width == 1024
+            && display.height == 640));
+        {
+            let state = refresh_state.lock();
+            assert_eq!(
+                state.reconfigure_calls,
+                vec![100, 100],
+                "binding and final verification must target only the new standalone resize output"
+            );
+            assert_eq!(state.refresh_calls, 2);
+        }
+        {
+            let mut guard = engine.lock();
+            assert!(
+                guard.virtual_display.take_display_mapping_report().is_none(),
+                "no stale mapping report may remain pending after the standalone resize"
+            );
+        }
+        lifecycle.abort();
     }
 
     #[tokio::test]

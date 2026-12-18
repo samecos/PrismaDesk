@@ -110,22 +110,53 @@ pub enum VirtualDisplayError {
     /// The IDD control pipe was unavailable or did not confirm the command.
     #[error("IDD driver transport error: {0}")]
     DriverIo(String),
+    /// A physical mode change was refused because the host could not positively prove the
+    /// output is a physical display, or because the original mode snapshot could not be saved.
+    #[error("physical display identity verification failed: {0}")]
+    PhysicalIdentityUnverified(String),
+    /// An IDD resize command was not confirmed by the driver.
+    ///
+    /// The controller leaves its topology and ownership unchanged and records an
+    /// unconfirmed-resize marker, so an unconfirmed command never hides or removes an output
+    /// that may still be live. `apply_command` still clears its routine pending validation
+    /// state at entry.
+    #[error("IDD resize was not confirmed (phase {phase:?}): {reason}")]
+    UnconfirmedResize {
+        /// Confirmation phase reached by the control-pipe command.
+        phase: IddCommandPhase,
+        /// Driver-supplied or synthesized reason the command was not confirmed.
+        reason: String,
+    },
+}
+
+/// Snapshot of one physical display's pre-session mode and the positive physical identity proof
+/// captured when the snapshot was taken.
+#[cfg(windows)]
+struct SavedPhysicalDisplayMode {
+    /// Original `DEVMODEW` to restore.
+    devmode: windows::Win32::Graphics::Gdi::DEVMODEW,
+    /// Monitor device interface path and ContainerId verified at snapshot time. `None` only for
+    /// dry-run fallback snapshots, which never reach `apply_devmode`.
+    physical_identity: Option<crate::capture_dxgi_wgc::windows_dxgi::GdiPhysicalDisplayProof>,
 }
 
 /// RAII guard that snapshots each physical monitor's original `DEVMODEW` before any session mode
 /// change and automatically restores original resolution & refresh rate when dropped (if enabled).
 ///
 /// Modes are keyed by Win32 device name and snapshotted once per session; the first snapshot is
-/// preserved even if later commands change the mode again. Dry-run mode is always forced on
-/// non-Windows targets and makes `restore_now` a no-op.
+/// preserved even if later commands change the mode again. On Windows, each snapshot also records
+/// the positively verified monitor device path and ContainerId, and `restore_now` re-classifies
+/// the output and skips the mode change with a warning unless that proof still matches. Dry-run
+/// mode is always forced on non-Windows targets and makes `restore_now` a no-op.
 pub struct DisplayModeRestoreGuard {
     /// When true, no Win32 calls are made; snapshots only record the fallback tuple.
     dry_run: bool,
     /// Whether `Drop` calls `restore_now`.
     restore_on_drop: bool,
-    /// Original `DEVMODEW` of each physical display, keyed by Win32 device name.
+    /// Original `DEVMODEW` and verified physical identity of each physical display, keyed by
+    /// Win32 device name.
     #[cfg(windows)]
-    saved_modes: BTreeMap<String, windows::Win32::Graphics::Gdi::DEVMODEW>,
+    saved_modes: BTreeMap<String, SavedPhysicalDisplayMode>,
     /// Fallback `(width, height, refresh_hz)` record used on non-Windows targets.
     #[cfg(not(windows))]
     saved_modes: BTreeMap<String, (u32, u32, u16)>,
@@ -171,11 +202,32 @@ impl DisplayModeRestoreGuard {
     /// same session preserve the initial pre-session mode).
     ///
     /// In dry-run mode the `fallback` `(width, height, refresh_hz)` tuple is stored instead of
-    /// querying Windows. On Windows a failed `DEVMODEW` query records nothing, so a later call can
+    /// querying Windows. Outside dry-run mode on Windows, the snapshot is only recorded when the
+    /// output is positively classified as physical and its monitor device path and ContainerId are
+    /// available; a failed `DEVMODEW` query or missing proof records nothing, so a later call can
     /// retry.
-    pub fn snapshot_original_if_needed(&mut self, device_name: &str, fallback: (u32, u32, u16)) {
+    ///
+    /// Returns whether a usable snapshot is available for `device_name` (including one saved by
+    /// an earlier call). Callers that are about to change a physical mode must refuse the change
+    /// when this returns false so the original mode can never be lost.
+    pub fn snapshot_original_if_needed(
+        &mut self,
+        device_name: &str,
+        fallback: (u32, u32, u16),
+    ) -> bool {
         if self.saved_modes.contains_key(device_name) {
-            return;
+            #[cfg(windows)]
+            {
+                return self.dry_run
+                    || self
+                        .saved_modes
+                        .get(device_name)
+                        .is_some_and(|saved| saved.physical_identity.is_some());
+            }
+            #[cfg(not(windows))]
+            {
+                return true;
+            }
         }
         if self.dry_run {
             #[cfg(not(windows))]
@@ -188,28 +240,94 @@ impl DisplayModeRestoreGuard {
                     dmDisplayFrequency: fallback.2 as u32,
                     ..Default::default()
                 };
-                self.saved_modes.insert(device_name.to_string(), dm);
+                self.saved_modes.insert(
+                    device_name.to_string(),
+                    SavedPhysicalDisplayMode {
+                        devmode: dm,
+                        physical_identity: None,
+                    },
+                );
             }
-            return;
+            return true;
         }
 
         #[cfg(windows)]
-        if let Some(orig) = win32_modes::query_current_devmode(device_name) {
-            self.saved_modes.insert(device_name.to_string(), orig);
+        {
+            let (identity, physical_identity) =
+                crate::capture_dxgi_wgc::windows_dxgi::classify_gdi_display_device_with_proof(
+                    device_name,
+                );
+            if !identity.is_physical() {
+                warn!(
+                    device = %device_name,
+                    reason = %identity.detail(),
+                    "not snapshotting physical display mode without positive physical identity proof"
+                );
+                return false;
+            }
+            let Some(physical_identity) = physical_identity else {
+                warn!(
+                    device = %device_name,
+                    "not snapshotting physical display mode because monitor path and ContainerId proof is unavailable"
+                );
+                return false;
+            };
+            if let Some(orig) = win32_modes::query_current_devmode(device_name) {
+                self.saved_modes.insert(
+                    device_name.to_string(),
+                    SavedPhysicalDisplayMode {
+                        devmode: orig,
+                        physical_identity: Some(physical_identity),
+                    },
+                );
+                true
+            } else {
+                warn!(
+                    device = %device_name,
+                    "not snapshotting physical display mode because the current DEVMODEW could not be queried"
+                );
+                false
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            false
         }
     }
 
     /// Immediately restores all modified physical displays back to their pre-session `DEVMODEW`.
     ///
-    /// Drains the snapshot map first, so entries are not retried if applying a mode fails. Does
-    /// nothing in dry-run mode or when no modes were saved.
+    /// Drains the snapshot map first, so entries are not retried if applying a mode fails. Before
+    /// each `ChangeDisplaySettingsExW` the output is positively re-classified as physical and its
+    /// monitor device path and ContainerId must still match the snapshot; otherwise the restore is
+    /// skipped with a warning. Does nothing in dry-run mode or when no modes were saved.
+    ///
+    /// Fail-closed by design: while the display is asleep, disconnected, or QDC/DXGI cannot
+    /// re-prove the snapshotted physical identity, the original mode is not restored rather than
+    /// applying a mode to an unverified output.
     pub fn restore_now(&mut self) {
         let drained = std::mem::take(&mut self.saved_modes);
         if self.dry_run || drained.is_empty() {
             return;
         }
         #[cfg(windows)]
-        for (device_name, dm) in drained {
+        for (device_name, saved) in drained {
+            let Some(snapshot_identity) = saved.physical_identity.as_ref() else {
+                warn!(
+                    device = %device_name,
+                    "skipping physical display mode restore without a verified physical identity snapshot"
+                );
+                continue;
+            };
+            if !restore_physical_identity_matches(&device_name, snapshot_identity) {
+                warn!(
+                    device = %device_name,
+                    monitor_device_path = %snapshot_identity.monitor_device_path,
+                    "skipping physical display mode restore because the output no longer positively matches the snapshotted physical identity"
+                );
+                continue;
+            }
+            let dm = saved.devmode;
             if win32_modes::apply_devmode(&device_name, &dm) {
                 info!(
                     device = %device_name,
@@ -226,6 +344,18 @@ impl DisplayModeRestoreGuard {
             }
         }
     }
+}
+
+/// Re-runs the positive physical-identity classification and checks that the output still matches
+/// the snapshotted monitor device path and ContainerId before a restore mode change.
+#[cfg(windows)]
+fn restore_physical_identity_matches(
+    device_name: &str,
+    snapshot: &crate::capture_dxgi_wgc::windows_dxgi::GdiPhysicalDisplayProof,
+) -> bool {
+    let (identity, current) =
+        crate::capture_dxgi_wgc::windows_dxgi::classify_gdi_display_device_with_proof(device_name);
+    identity.is_physical() && current.as_ref() == Some(snapshot)
 }
 
 impl Drop for DisplayModeRestoreGuard {
@@ -246,7 +376,7 @@ impl Drop for DisplayModeRestoreGuard {
 /// validated matching confirmation. A matching `ok = false` never confirms ownership; its stable
 /// error code determines whether execution-side effects and cleanup remain possible.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum IddCommandPhase {
+pub enum IddCommandPhase {
     /// The request was never written to the IDD control pipe.
     NotSent,
     /// A legacy write-only pipe accepted the write and cannot report a result.
@@ -357,13 +487,23 @@ pub struct VirtualDisplayController {
     idd_ownership: BTreeMap<u32, IddOwnershipState>,
     /// Unconfirmed creates which may have produced an IDD screen and require exact-ID cleanup.
     pending_idd_cleanup: BTreeMap<u32, PendingIddCleanup>,
+    /// Virtual display IDs whose most recent resize command was not confirmed by the driver.
+    ///
+    /// While present, `idd_output_ids_match_actual` and
+    /// `pending_display_mapping_outputs_present` exclude that display from both the expected and
+    /// observed sets, so its presence, absence, mode changes or device-name changes cannot block
+    /// reconciliation; the next commit adopts the observed descriptor (or drops the display when
+    /// absent) and clears the marker, restoring strict checking. The marker is also cleared by a
+    /// confirmed resize, by a topology commit that adopts observed descriptors, or when the
+    /// display leaves the topology.
+    unconfirmed_resize_modes: BTreeSet<u32>,
     /// Real capture validation state for standalone and legacy commands without a mapping report.
     pending_capture_validation: Option<PendingCaptureValidation>,
     /// Test-only recorder of IDD control payloads (including dry-run commands).
     #[cfg(test)]
     command_log: Option<std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>>,
-    /// Test-only queue of forced IDD command outcomes consumed before the dry-run simulation.
-    #[cfg(test)]
+    /// Test-support queue of forced IDD command outcomes consumed before the dry-run simulation.
+    #[cfg(any(test, debug_assertions))]
     forced_idd_outcomes: std::collections::VecDeque<IddCommandOutcome>,
 }
 
@@ -396,10 +536,11 @@ impl VirtualDisplayController {
             idd_identities: BTreeMap::new(),
             idd_ownership: BTreeMap::new(),
             pending_idd_cleanup: BTreeMap::new(),
+            unconfirmed_resize_modes: BTreeSet::new(),
             pending_capture_validation: None,
             #[cfg(test)]
             command_log: None,
-            #[cfg(test)]
+            #[cfg(any(test, debug_assertions))]
             forced_idd_outcomes: std::collections::VecDeque::new(),
         }
     }
@@ -537,6 +678,10 @@ impl VirtualDisplayController {
                 ))
         });
         self.topology = validated;
+        // Every retained descriptor was adopted from the observed OS snapshot, and any display
+        // absent from it left the advertised topology, so unconfirmed-resize markers are
+        // reconciled by this commit.
+        self.unconfirmed_resize_modes.clear();
     }
 
     /// Replaces only physical display descriptors in the committed topology.
@@ -589,15 +734,27 @@ impl VirtualDisplayController {
         validated.displays = adopted;
         validated.privacy_blank_screen = self.topology.privacy_blank_screen;
         self.topology = validated;
+        // Physical hotplug keeps owned virtual descriptors verbatim instead of adopting observed
+        // virtual descriptors, so preserve their markers only while they remain in the topology.
+        let present_virtual_ids: BTreeSet<u32> = self
+            .topology
+            .displays
+            .iter()
+            .filter(|display| display.is_virtual_idd)
+            .map(|display| display.display_id)
+            .collect();
+        self.unconfirmed_resize_modes
+            .retain(|display_id| present_virtual_ids.contains(display_id));
     }
 
     /// Ranks one provisional output against one actual OS output, or returns `None` when they
     /// cannot be the same output.
     ///
     /// Virtual outputs require both sides to be IDD virtual outputs with the same display ID.
-    /// Physical outputs keep the ID/name fallback used by enumeration backends: matching both is
-    /// rank 2, matching only the non-empty device name is rank 1 (a renumbered output), and
-    /// matching only the display ID is rank 0.
+    /// Physical outputs require both display ID and non-empty device name to match (rank 2).
+    /// Matching only a non-empty device name remains rank 1 so a renumbered physical output can
+    /// still match, but an equal display ID with a different or missing name never matches on its
+    /// own: an unverifiable output must not inherit a mapping solely by reusing an ordinal ID.
     fn output_identity_match_rank(
         provisional: &DisplayDescriptor,
         actual: &DisplayDescriptor,
@@ -613,8 +770,7 @@ impl VirtualDisplayController {
         match (id_matches, name_matches) {
             (true, true) => Some(2),
             (false, true) => Some(1),
-            (true, false) => Some(0),
-            (false, false) => None,
+            _ => None,
         }
     }
 
@@ -645,11 +801,11 @@ impl VirtualDisplayController {
                     .iter()
                     .enumerate()
                     .filter_map(|(actual_index, actual)| {
+                        let rank = Self::output_identity_match_rank(provisional, actual)?;
                         if require_mode && !Self::output_mode_matches(provisional, actual) {
                             return None;
                         }
-                        Self::output_identity_match_rank(provisional, actual)
-                            .map(|rank| (rank, actual_index))
+                        Some((rank, actual_index))
                     })
                     .collect();
                 candidates.sort_by(|left, right| right.0.cmp(&left.0).then(left.1.cmp(&right.1)));
@@ -708,10 +864,14 @@ impl VirtualDisplayController {
     /// Returns true when every applied report entry has a distinct matching output in `actual`
     /// that reports the target geometry and mode.
     ///
-    /// A missing report or entries already failed without an output do not delay completion. Each
-    /// actual output can satisfy at most one applied entry. An incomplete snapshot, or a same-ID
-    /// output still enumerating an old mode, returns false so the host can retry while IDD arrival
-    /// and mode changes are asynchronous.
+    /// Displays carrying an unconfirmed-resize marker are excluded from both the applied entries
+    /// and the observed outputs, so their presence, absence, mode changes or device-name changes
+    /// cannot block reconciliation; the subsequent commit adopts the observed descriptor (or drops
+    /// the display) and clears the marker, restoring strict checking. A missing report or entries
+    /// already failed without an output do not delay completion. Each actual output can satisfy
+    /// at most one applied entry. An incomplete snapshot, or a same-ID output still enumerating an
+    /// old mode, returns false so the host can retry while IDD arrival and mode changes are
+    /// asynchronous.
     pub fn pending_display_mapping_outputs_present(&self, actual: &DisplayTopology) -> bool {
         let Some(report) = self.pending_display_mapping_report.as_ref() else {
             return true;
@@ -720,8 +880,19 @@ impl VirtualDisplayController {
             .entries
             .iter()
             .filter_map(|entry| entry.applied.as_ref())
+            .filter(|display| {
+                !(display.is_virtual_idd
+                    && self.unconfirmed_resize_modes.contains(&display.display_id))
+            })
             .collect();
-        let actual_outputs: Vec<&DisplayDescriptor> = actual.displays.iter().collect();
+        let actual_outputs: Vec<&DisplayDescriptor> = actual
+            .displays
+            .iter()
+            .filter(|display| {
+                !(display.is_virtual_idd
+                    && self.unconfirmed_resize_modes.contains(&display.display_id))
+            })
+            .collect();
         Self::assign_outputs_one_to_one(&provisionals, &actual_outputs, true)
             .into_iter()
             .all(|assigned| assigned.is_some())
@@ -730,16 +901,24 @@ impl VirtualDisplayController {
     /// Returns whether the actual snapshot contains exactly the currently expected IDD outputs
     /// at their expected geometry and modes.
     ///
-    /// Unlike a driver write/acknowledgement, this checks delayed arrival, delayed removal, a
-    /// same-ID output still reporting its previous mode after a resize, and extra or duplicate
-    /// IDD outputs. Physical outputs are deliberately excluded; their per-request presence is
-    /// checked by [`Self::pending_display_mapping_outputs_present`].
+    /// Displays carrying an unconfirmed-resize marker are excluded from both the expected and
+    /// observed virtual output sets, so their presence, absence, mode changes or device-name
+    /// changes cannot make this check fail; the subsequent commit adopts the observed descriptor
+    /// (or drops the display when absent) and clears the marker, restoring strict checking for
+    /// every retained display. Unlike a driver write/acknowledgement, this checks delayed
+    /// arrival, delayed removal, a same-ID output still reporting its previous mode after a
+    /// resize, and extra or duplicate IDD outputs. Physical outputs are deliberately excluded;
+    /// their per-request presence is checked by
+    /// [`Self::pending_display_mapping_outputs_present`].
     pub fn idd_output_ids_match_actual(&self, actual: &DisplayTopology) -> bool {
         let expected: Vec<&DisplayDescriptor> = self
             .topology
             .displays
             .iter()
-            .filter(|display| display.is_virtual_idd)
+            .filter(|display| {
+                display.is_virtual_idd
+                    && !self.unconfirmed_resize_modes.contains(&display.display_id)
+            })
             .collect();
         let observed: Vec<&DisplayDescriptor> = actual
             .displays
@@ -747,6 +926,7 @@ impl VirtualDisplayController {
             .filter(|display| {
                 display.is_virtual_idd
                     && !self.pending_idd_cleanup.contains_key(&display.display_id)
+                    && !self.unconfirmed_resize_modes.contains(&display.display_id)
             })
             .collect();
         if expected.len() != observed.len() {
@@ -755,6 +935,47 @@ impl VirtualDisplayController {
         Self::assign_outputs_one_to_one(&expected, &observed, true)
             .into_iter()
             .all(|assigned| assigned.is_some())
+    }
+
+    /// Returns the actual OS display ids that the next capture revalidation will ask the backend
+    /// to bind.
+    ///
+    /// The ids are derived from the same immutable pending mapping report or pending capture
+    /// validation descriptors and the same one-to-one assignment used by revalidation. Hosts pass
+    /// this set to the capture backend before revalidation so every target is bound from one
+    /// identity snapshot instead of per-target re-enumeration. Results follow actual topology
+    /// order and are de-duplicated.
+    pub fn pending_capture_validation_display_ids(&self, actual: &DisplayTopology) -> Vec<u32> {
+        let actual_outputs: Vec<&DisplayDescriptor> = actual.displays.iter().collect();
+        let mut ids = Vec::new();
+        if let Some(report) = self.pending_display_mapping_report.as_ref() {
+            let provisionals: Vec<&DisplayDescriptor> = report
+                .entries
+                .iter()
+                .filter_map(|entry| entry.applied.as_ref())
+                .collect();
+            let assignment = Self::assign_outputs_one_to_one(&provisionals, &actual_outputs, false);
+            for actual_index in assignment.into_iter().flatten() {
+                if let Some(display) = actual.displays.get(actual_index)
+                    && !ids.contains(&display.display_id)
+                {
+                    ids.push(display.display_id);
+                }
+            }
+            return ids;
+        }
+        if let Some(validation) = self.pending_capture_validation.as_ref() {
+            let provisionals: Vec<&DisplayDescriptor> = validation.expected.iter().collect();
+            let assignment = Self::assign_outputs_one_to_one(&provisionals, &actual_outputs, false);
+            for actual_index in assignment.into_iter().flatten() {
+                if let Some(display) = actual.displays.get(actual_index)
+                    && !ids.contains(&display.display_id)
+                {
+                    ids.push(display.display_id);
+                }
+            }
+        }
+        ids
     }
 
     /// Replaces provisional descriptors with the actual OS generation and recomputes each result.
@@ -1016,6 +1237,7 @@ impl VirtualDisplayController {
             .displays
             .retain(|display| display.display_id != display_id);
         self.idd_identities.remove(&display_id);
+        self.unconfirmed_resize_modes.remove(&display_id);
         let outcome = self.remove_owned_idd_display(display_id);
         if IddCommandPhase::from_outcome(&outcome) == IddCommandPhase::Confirmed {
             self.idd_ownership.remove(&display_id);
@@ -1207,8 +1429,10 @@ impl VirtualDisplayController {
     /// # Errors
     ///
     /// Returns `InvalidGeometry` for out-of-range geometry, `DisplayNotFound` for an unknown
-    /// display ID, `NotVirtualDisplay` when removing a physical monitor, and `DriverIo` when the
-    /// IDD driver does not confirm a create command.
+    /// display ID, `NotVirtualDisplay` when removing a physical monitor, `DriverIo` when the
+    /// IDD driver does not confirm a create command, and `UnconfirmedResize` when an IDD resize
+    /// is not confirmed (topology and ownership are unchanged and an unconfirmed-resize marker
+    /// is recorded).
     pub fn apply_command(
         &mut self,
         cmd: VirtualDisplayCommand,
@@ -1270,24 +1494,36 @@ impl VirtualDisplayController {
                     );
                     let phase = IddCommandPhase::from_outcome(&outcome);
                     if phase != IddCommandPhase::Confirmed {
+                        let reason = outcome
+                            .unconfirmed_reason()
+                            .unwrap_or("driver result rejected")
+                            .to_string();
+                        // Leave topology, ownership and pending validation untouched: the
+                        // hidden output keeps its confirmed identity and no
+                        // `pending_capture_validation.removed` evidence is fabricated. The
+                        // marker lets the next OS refresh reconcile an applied mode.
                         warn!(
                             display_id,
                             phase = ?phase,
-                            "IDD driver did not confirm resize of a session-owned display hidden from the advertised topology"
+                            reason = %reason,
+                            "IDD driver did not confirm resize of a session-owned display hidden from the advertised topology; keeping the last confirmed output state"
                         );
-                    } else {
-                        info!(
-                            display_id,
-                            width, height, refresh_hz,
-                            "resized hidden session-owned IDD virtual display"
-                        );
+                        self.unconfirmed_resize_modes.insert(display_id);
+                        return Err(VirtualDisplayError::UnconfirmedResize { phase, reason });
                     }
-                    // Keep the hidden output withheld from this command's validated snapshot;
-                    // `removed` filters advertising only and establishes no removal evidence.
+                    self.unconfirmed_resize_modes.remove(&display_id);
+                    // Confirmed hidden resize keeps the hidden output withheld from this
+                    // command's validated snapshot; `removed` filters advertising only and
+                    // establishes no removal evidence.
                     self.pending_capture_validation = Some(PendingCaptureValidation {
                         removed: BTreeSet::from([display_id]),
                         ..Default::default()
                     });
+                    info!(
+                        display_id,
+                        width, height, refresh_hz,
+                        "resized hidden session-owned IDD virtual display"
+                    );
                     return Ok(self.topology.clone());
                 };
 
@@ -1313,20 +1549,24 @@ impl VirtualDisplayController {
                     );
                     let phase = IddCommandPhase::from_outcome(&outcome);
                     if phase != IddCommandPhase::Confirmed {
-                        // The driver is unavailable or did not confirm the resize: drop the monitor
-                        // instead of advertising a stale entry. Confirmed session ownership is kept
-                        // so teardown still attempts to unload it if the driver returns before this
-                        // controller drops.
+                        let reason = outcome
+                            .unconfirmed_reason()
+                            .unwrap_or("driver result rejected")
+                            .to_string();
+                        // Leave topology, ownership and pending validation untouched: the output
+                        // stays in the topology with its last confirmed mode and no
+                        // `pending_capture_validation.removed` evidence is written. The marker
+                        // lets the next OS refresh reconcile a mode the driver already applied.
                         warn!(
                             display_id,
                             phase = ?phase,
-                            "IDD driver did not confirm resize; removing virtual monitor instead of advertising it"
+                            reason = %reason,
+                            "IDD driver did not confirm resize; keeping the last confirmed output state"
                         );
-                        self.topology.displays.remove(idx);
-                        capture_validation.removed.insert(display_id);
-                        self.pending_capture_validation = Some(capture_validation);
-                        return Ok(self.topology.clone());
+                        self.unconfirmed_resize_modes.insert(display_id);
+                        return Err(VirtualDisplayError::UnconfirmedResize { phase, reason });
                     }
+                    self.unconfirmed_resize_modes.remove(&display_id);
                     let disp = &mut self.topology.displays[idx];
                     disp.width = width;
                     disp.height = height;
@@ -1345,7 +1585,7 @@ impl VirtualDisplayController {
                         height,
                         refresh_hz,
                         dpi_scale_percent,
-                    );
+                    )?;
                     self.reflow_non_sandbox_virtual_displays();
                 }
                 if let Some(display) = self.topology.displays.get(idx) {
@@ -1374,15 +1614,20 @@ impl VirtualDisplayController {
                     return Err(VirtualDisplayError::DisplayNotFound(display_id));
                 }
 
+                self.unconfirmed_resize_modes.remove(&display_id);
                 let outcome = self.remove_owned_idd_display(display_id);
                 let phase = IddCommandPhase::from_outcome(&outcome);
                 if phase == IddCommandPhase::Confirmed {
                     self.idd_ownership.remove(&display_id);
                 } else {
+                    let reason = outcome
+                        .unconfirmed_reason()
+                        .unwrap_or("driver result rejected");
                     self.mark_removal_pending(display_id);
                     warn!(
                         display_id,
                         phase = ?phase,
+                        reason = %reason,
                         "IDD remove command was not confirmed; keeping ownership removal-pending until confirmation or actual disappearance"
                     );
                 }
@@ -1465,21 +1710,34 @@ impl VirtualDisplayController {
                                     disp.height = spec.height;
                                     disp.refresh_hz = spec.refresh_hz;
                                     disp.dpi_scale_percent = clamped_dpi;
+                                    self.unconfirmed_resize_modes.remove(&disp_id);
                                 } else {
+                                    let reason = outcome
+                                        .unconfirmed_reason()
+                                        .unwrap_or("driver result rejected");
+                                    self.unconfirmed_resize_modes.insert(disp_id);
                                     warn!(
                                         display_id = disp_id,
                                         phase = ?phase,
+                                        reason = %reason,
                                         "legacy display match did not receive IDD resize confirmation; keeping previous descriptor"
                                     );
                                 }
                             }
-                        } else {
-                            self.resize_physical_display_at_index(
-                                idx,
-                                spec.width,
-                                spec.height,
-                                spec.refresh_hz,
-                                spec.dpi_scale_percent,
+                        } else if let Err(error) = self.resize_physical_display_at_index(
+                            idx,
+                            spec.width,
+                            spec.height,
+                            spec.refresh_hz,
+                            spec.dpi_scale_percent,
+                        ) {
+                            warn!(
+                                display_id = self.topology.displays[idx].display_id,
+                                device = %self.topology.displays[idx].name,
+                                requested_width = spec.width,
+                                requested_height = spec.height,
+                                requested_refresh_hz = spec.refresh_hz,
+                                "legacy display match refused physical mode change: {error}"
                             );
                         }
                     } else {
@@ -1533,16 +1791,21 @@ impl VirtualDisplayController {
                             .position(|d| d.display_id == vid)
                         {
                             self.topology.displays.remove(pos);
+                            self.unconfirmed_resize_modes.remove(&vid);
                             capture_validation.removed.insert(vid);
                             let outcome = self.remove_owned_idd_display(vid);
                             let phase = IddCommandPhase::from_outcome(&outcome);
                             if phase == IddCommandPhase::Confirmed {
                                 self.idd_ownership.remove(&vid);
                             } else {
+                                let reason = outcome
+                                    .unconfirmed_reason()
+                                    .unwrap_or("driver result rejected");
                                 self.mark_removal_pending(vid);
                                 warn!(
                                     display_id = vid,
                                     phase = ?phase,
+                                    reason = %reason,
                                     "IDD remove command was not confirmed while shrinking the legacy display match; keeping display tracked as removal pending"
                                 );
                             }
@@ -1641,6 +1904,9 @@ impl VirtualDisplayController {
             "sandbox": for_seamless_sandbox,
         }));
         let phase = IddCommandPhase::from_outcome(&outcome);
+        let reason = outcome
+            .unconfirmed_reason()
+            .unwrap_or("driver result rejected");
         if phase != IddCommandPhase::Confirmed {
             // Validation/open failures with a stable pre-execution error need no cleanup. All
             // execution-stage rejections and unknown write results may have created a monitor.
@@ -1657,10 +1923,11 @@ impl VirtualDisplayController {
                 height,
                 refresh_hz,
                 phase = ?phase,
+                reason = %reason,
                 "refusing to advertise an unconfirmed IDD virtual display; no session ownership was recorded"
             );
             return Err(VirtualDisplayError::DriverIo(format!(
-                "IDD driver did not confirm create command for display {display_id} ({phase:?})"
+                "IDD driver did not confirm create command for display {display_id} ({phase:?}): {reason}"
             )));
         }
 
@@ -1681,10 +1948,17 @@ impl VirtualDisplayController {
 
     /// Resizes the physical output at `idx` by negotiating a Win32 mode.
     ///
-    /// Snapshots the original mode first (once per device per session). In dry-run mode only
-    /// the descriptor is updated. On Windows the requested mode is negotiated against the EDID;
-    /// if the panel rejects it, the descriptor keeps the OS's current resolution and refresh
-    /// rate and leaves the DPI scale unchanged.
+    /// Before any snapshot or mode change, the output must pass the host's positive physical
+    /// identity gate. This gate protects the `ChangeDisplaySettingsExW` path, which bypasses the
+    /// IDD driver's lease authorization; it does not mean the driver lease itself is weaker. IDD
+    /// outputs remain protected by their driver lease on the IDD path and are refused here because
+    /// this path verifies no lease. Snapshots the original mode first (once per device per
+    /// session). In dry-run mode only the descriptor is updated. On Windows the requested mode is
+    /// negotiated against the EDID; if the panel rejects it, the descriptor keeps the OS's current
+    /// resolution and refresh rate and leaves the DPI scale unchanged. Returns
+    /// [`VirtualDisplayError::PhysicalIdentityUnverified`] without touching the mode when the
+    /// output cannot be positively identified as physical or when the original mode snapshot
+    /// cannot be saved for restore.
     fn resize_physical_display_at_index(
         &mut self,
         idx: usize,
@@ -1692,27 +1966,54 @@ impl VirtualDisplayController {
         height: u32,
         refresh_hz: u16,
         dpi_scale_percent: u16,
-    ) {
+    ) -> Result<(), VirtualDisplayError> {
+        let display_id = self.topology.displays[idx].display_id;
         let clamped_dpi = dpi_scale_percent.clamp(100, 400);
         let fallback_tuple = {
             let d = &self.topology.displays[idx];
             (d.width, d.height, d.refresh_hz)
         };
         let device_name = self.topology.displays[idx].name.clone();
-        self.mode_restore_guard
-            .snapshot_original_if_needed(&device_name, fallback_tuple);
-
         if self.dry_run {
+            self.mode_restore_guard
+                .snapshot_original_if_needed(&device_name, fallback_tuple);
             let disp = &mut self.topology.displays[idx];
             disp.width = width;
             disp.height = height;
             disp.refresh_hz = refresh_hz;
             disp.dpi_scale_percent = clamped_dpi;
-            return;
+            return Ok(());
         }
 
         #[cfg(windows)]
         {
+            let identity =
+                crate::capture_dxgi_wgc::windows_dxgi::classify_gdi_display_device(&device_name);
+            if !identity.is_physical() {
+                warn!(
+                    display_id,
+                    device = %device_name,
+                    reason = %identity.detail(),
+                    "refusing physical display mode change without positive physical identity proof"
+                );
+                return Err(VirtualDisplayError::PhysicalIdentityUnverified(format!(
+                    "display {display_id} ({device_name}): {}",
+                    identity.detail()
+                )));
+            }
+            if !self
+                .mode_restore_guard
+                .snapshot_original_if_needed(&device_name, fallback_tuple)
+            {
+                warn!(
+                    display_id,
+                    device = %device_name,
+                    "refusing physical display mode change because the original physical mode snapshot could not be saved"
+                );
+                return Err(VirtualDisplayError::PhysicalIdentityUnverified(format!(
+                    "display {display_id} ({device_name}): original physical mode snapshot unavailable"
+                )));
+            }
             match win32_modes::negotiate_and_apply_physical_mode(
                 &device_name,
                 width,
@@ -1748,6 +2049,12 @@ impl VirtualDisplayController {
                     }
                 }
             }
+            Ok(())
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (display_id, fallback_tuple);
+            Ok(())
         }
     }
 
@@ -1839,9 +2146,13 @@ impl VirtualDisplayController {
         self.command_log = Some(log);
     }
 
-    /// Test-only: forces the next IDD command outcomes before the dry-run simulation.
-    #[cfg(test)]
-    pub(crate) fn push_forced_idd_outcome(&mut self, outcome: IddCommandOutcome) {
+    /// Test-support hook: forces the next IDD command outcomes before the dry-run simulation.
+    ///
+    /// Available in unit tests and debug builds so host crates can exercise unconfirmed-driver
+    /// paths without a live IDD pipe; release builds do not compile this hook.
+    #[cfg(any(test, debug_assertions))]
+    #[doc(hidden)]
+    pub fn push_forced_idd_outcome(&mut self, outcome: IddCommandOutcome) {
         self.forced_idd_outcomes.push_back(outcome);
     }
 
@@ -1942,7 +2253,7 @@ impl VirtualDisplayController {
             .and_then(serde_json::Value::as_str)
             .unwrap_or_default()
             .to_string();
-        #[cfg(test)]
+        #[cfg(any(test, debug_assertions))]
         if let Some(outcome) = self.forced_idd_outcomes.pop_front() {
             let confirmed = self.record_idd_command_outcome(&op, display_id, outcome.clone());
             if !confirmed {
@@ -2015,13 +2326,19 @@ impl DisplayReconcileOps for VirtualDisplayController {
 
         // This helper snapshots only the original physical DEVMODE. It never snapshots
         // virtual outputs, and the restore guard's drop behavior remains unchanged.
-        self.resize_physical_display_at_index(
+        if let Err(error) = self.resize_physical_display_at_index(
             index,
             requested.width,
             requested.height,
             requested.refresh_hz,
             requested.dpi_scale_percent,
-        );
+        ) {
+            return PhysicalModeAttempt {
+                actual: current.clone(),
+                exact_mode: false,
+                detail: error.to_string(),
+            };
+        }
         let actual = self.topology.displays[index].clone();
         let exact_mode = actual.width == requested.width
             && actual.height == requested.height
@@ -2084,9 +2401,20 @@ impl DisplayReconcileOps for VirtualDisplayController {
             requested.refresh_hz,
             requested.dpi_scale_percent,
         );
-        if IddCommandPhase::from_outcome(&outcome) != IddCommandPhase::Confirmed {
+        let phase = IddCommandPhase::from_outcome(&outcome);
+        if phase != IddCommandPhase::Confirmed {
+            let reason = outcome
+                .unconfirmed_reason()
+                .unwrap_or("driver result rejected");
+            self.unconfirmed_resize_modes.insert(current.display_id);
+            warn!(
+                display_id = current.display_id,
+                phase = ?phase,
+                reason = %reason,
+                "IDD driver did not accept resize command while reconciling a virtual display"
+            );
             return Err(format!(
-                "IDD driver did not accept resize command for display {}",
+                "IDD driver did not accept resize command for display {} ({phase:?}): {reason}",
                 current.display_id
             ));
         }
@@ -2096,6 +2424,7 @@ impl DisplayReconcileOps for VirtualDisplayController {
         display.height = requested.height;
         display.refresh_hz = requested.refresh_hz;
         display.dpi_scale_percent = requested.dpi_scale_percent;
+        self.unconfirmed_resize_modes.remove(&current.display_id);
         // Do not call the legacy rightward reflow here: target coordinates stay
         // independent, and unapplied OS layout differences are reported as Degraded.
         Ok(display.clone())
@@ -2137,15 +2466,20 @@ impl DisplayReconcileOps for VirtualDisplayController {
             return;
         };
         self.topology.displays.remove(index);
+        self.unconfirmed_resize_modes.remove(&display_id);
         let outcome = self.remove_owned_idd_display(display_id);
         let phase = IddCommandPhase::from_outcome(&outcome);
         if phase == IddCommandPhase::Confirmed {
             self.idd_ownership.remove(&display_id);
         } else {
+            let reason = outcome
+                .unconfirmed_reason()
+                .unwrap_or("driver result rejected");
             self.mark_removal_pending(display_id);
             warn!(
                 display_id,
                 phase = ?phase,
+                reason = %reason,
                 "IDD remove command failed after shrinking the requested topology; keeping display tracked as removal pending"
             );
         }
@@ -2176,6 +2510,7 @@ impl VirtualDisplayController {
                 .displays
                 .retain(|display| !(display.display_id == display_id && display.is_virtual_idd));
             self.idd_identities.remove(&display_id);
+            self.unconfirmed_resize_modes.remove(&display_id);
             let outcome = self.remove_owned_idd_display(display_id);
             let phase = IddCommandPhase::from_outcome(&outcome);
             if phase == IddCommandPhase::Confirmed {
@@ -2185,10 +2520,14 @@ impl VirtualDisplayController {
                     "unloaded session IDD virtual display on controller teardown"
                 );
             } else {
+                let reason = outcome
+                    .unconfirmed_reason()
+                    .unwrap_or("driver result rejected");
                 self.mark_removal_pending(display_id);
                 warn!(
                     display_id,
                     phase = ?phase,
+                    reason = %reason,
                     "IDD remove command was not confirmed during controller teardown; ownership remains removal pending"
                 );
             }
@@ -2211,6 +2550,7 @@ impl VirtualDisplayController {
                 .displays
                 .retain(|display| display.display_id != display_id);
             self.idd_identities.remove(&display_id);
+            self.unconfirmed_resize_modes.remove(&display_id);
             let outcome = self.remove_owned_idd_display(display_id);
             let phase = IddCommandPhase::from_outcome(&outcome);
             if phase == IddCommandPhase::Confirmed {
@@ -4249,6 +4589,480 @@ mod tests {
             "hiding must not discard session ownership"
         );
         observed
+    }
+
+    #[test]
+    fn physical_output_identity_match_rejects_id_only_fallback() {
+        let provisional = physical_display(0);
+        let same = provisional.clone();
+        let mut same_id_other_name = provisional.clone();
+        same_id_other_name.name = r"\\.\DISPLAY9".into();
+        let mut new_id_same_name = provisional.clone();
+        new_id_same_name.display_id = 7;
+        let mut empty_name = provisional.clone();
+        empty_name.name.clear();
+        assert_eq!(
+            VirtualDisplayController::output_identity_match_rank(&provisional, &same),
+            Some(2)
+        );
+        assert_eq!(
+            VirtualDisplayController::output_identity_match_rank(&provisional, &new_id_same_name),
+            Some(1)
+        );
+        assert_eq!(
+            VirtualDisplayController::output_identity_match_rank(&provisional, &same_id_other_name),
+            None,
+            "an equal ordinal with a different device name must not match"
+        );
+        assert_eq!(
+            VirtualDisplayController::output_identity_match_rank(&provisional, &empty_name),
+            None
+        );
+        let actual = topology(vec![same_id_other_name]);
+        let actual_outputs: Vec<&DisplayDescriptor> = actual.displays.iter().collect();
+        let assignment = VirtualDisplayController::assign_outputs_one_to_one(
+            &[&provisional],
+            &actual_outputs,
+            false,
+        );
+        assert_eq!(assignment, vec![None]);
+    }
+
+
+    #[test]
+    fn unconfirmed_resize_keeps_output_state_and_ownership() {
+        let mut visible =
+            VirtualDisplayController::new(topology(vec![physical_display(0)])).with_dry_run(true);
+        visible.apply_command(create_command()).unwrap();
+        let visible_before = visible.topology().clone();
+        let visible_ownership_before = visible.idd_ownership.clone();
+        let confirmed = visible
+            .topology()
+            .displays
+            .iter()
+            .find(|display| display.display_id == 100)
+            .cloned()
+            .expect("created output 100 is advertised");
+        visible.push_forced_idd_outcome(IddCommandOutcome::WrittenUnverified(
+            "resize timeout".into(),
+        ));
+        let error = visible
+            .apply_command(VirtualDisplayCommand::ResizeMonitor {
+                display_id: 100,
+                width: 800,
+                height: 600,
+                refresh_hz: 60,
+                dpi_scale_percent: 100,
+            })
+            .expect_err("an unconfirmed visible resize must not be reported as success");
+        match error {
+            VirtualDisplayError::UnconfirmedResize { phase, reason } => {
+                assert_eq!(phase, IddCommandPhase::WrittenUnverified);
+                assert_eq!(reason, "resize timeout");
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+        assert_eq!(
+            visible.topology().displays,
+            visible_before.displays,
+            "an unconfirmed resize must leave the advertised topology untouched"
+        );
+        let kept = visible
+            .topology()
+            .displays
+            .iter()
+            .find(|display| display.display_id == 100)
+            .expect("the visible output must stay advertised");
+        assert_eq!(kept, &confirmed, "the last confirmed mode must be retained");
+        assert_eq!((kept.width, kept.height, kept.refresh_hz), (1920, 1080, 60));
+        assert!(visible.owns_virtual_display(100));
+        assert!(visible.unconfirmed_resize_modes.contains(&100));
+        assert_eq!(
+            visible.idd_ownership, visible_ownership_before,
+            "an unconfirmed resize must keep the ownership state unchanged"
+        );
+        assert!(visible
+            .pending_capture_validation
+            .as_ref()
+            .is_none_or(|validation| validation.removed.is_empty()));
+
+        let mut hidden =
+            VirtualDisplayController::new(topology(vec![physical_display(0)])).with_dry_run(true);
+        let _observed = hide_owned_display_100(&mut hidden);
+        let hidden_before = hidden.topology().clone();
+        let hidden_ownership_before = hidden.idd_ownership.clone();
+        hidden.push_forced_idd_outcome(IddCommandOutcome::Rejected(
+            "iddcx_monitor_resize_failed".into(),
+        ));
+        let error = hidden
+            .apply_command(VirtualDisplayCommand::ResizeMonitor {
+                display_id: 100,
+                width: 800,
+                height: 600,
+                refresh_hz: 60,
+                dpi_scale_percent: 100,
+            })
+            .expect_err("an unconfirmed hidden owned resize must not be reported as success");
+        match error {
+            VirtualDisplayError::UnconfirmedResize { phase, reason } => {
+                assert_eq!(phase, IddCommandPhase::Rejected);
+                assert_eq!(reason, "iddcx_monitor_resize_failed");
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+        assert_eq!(
+            hidden.topology().displays,
+            hidden_before.displays,
+            "an unconfirmed hidden resize must leave the advertised topology untouched"
+        );
+        assert!(hidden.owns_virtual_display(100));
+        assert!(hidden.unconfirmed_resize_modes.contains(&100));
+        assert_eq!(
+            hidden.idd_ownership, hidden_ownership_before,
+            "an unconfirmed hidden resize must keep the ownership state unchanged"
+        );
+        assert!(hidden
+            .pending_capture_validation
+            .as_ref()
+            .is_none_or(|validation| validation.removed.is_empty()));
+    }
+
+    #[test]
+    fn unconfirmed_resize_marker_excludes_display_from_matching_and_clears_on_commit() {
+        let mut controller = VirtualDisplayController::new(topology(vec![
+            physical_display(0),
+            preexisting_virtual_display(5, false),
+        ]))
+        .with_dry_run(true);
+        controller.apply_command(create_command()).unwrap();
+        let confirmed = controller
+            .find_display(100)
+            .cloned()
+            .expect("created output 100 is advertised");
+        let external = controller
+            .find_display(5)
+            .cloned()
+            .expect("pre-existing output 5 is advertised");
+        controller.push_forced_idd_outcome(IddCommandOutcome::WrittenUnverified(
+            "resize timeout".into(),
+        ));
+        controller
+            .apply_command(VirtualDisplayCommand::ResizeMonitor {
+                display_id: 100,
+                width: 2560,
+                height: 1440,
+                refresh_hz: 120,
+                dpi_scale_percent: 150,
+            })
+            .expect_err("unconfirmed resize must return UnconfirmedResize");
+        assert!(controller.unconfirmed_resize_modes.contains(&100));
+        assert_eq!(controller.find_display(100), Some(&confirmed));
+
+        let mut driver_applied = confirmed.clone();
+        driver_applied.name = r"\\.\PRISMA_IDD_100_RENUMBERED".into();
+        driver_applied.width = 2560;
+        driver_applied.height = 1440;
+        driver_applied.refresh_hz = 120;
+        driver_applied.dpi_scale_percent = 150;
+        let observed_new_mode = topology(vec![
+            physical_display(0),
+            external.clone(),
+            driver_applied.clone(),
+        ]);
+        assert!(
+            controller.idd_output_ids_match_actual(&observed_new_mode),
+            "a marked display is excluded from both sides, so an observed name and mode change is accepted"
+        );
+
+        let mut other_id = driver_applied.clone();
+        other_id.display_id = 101;
+        assert!(!controller.idd_output_ids_match_actual(&topology(vec![
+            physical_display(0),
+            external.clone(),
+            other_id,
+        ])));
+        let mut other_name = driver_applied.clone();
+        other_name.name = r"\\.\PRISMA_IDD_999".into();
+        assert!(
+            controller.idd_output_ids_match_actual(&topology(vec![
+                physical_display(0),
+                external.clone(),
+                other_name,
+            ])),
+            "a marked display device-name change is excluded from both sides and cannot fail the check"
+        );
+
+        let mut changed_external = external.clone();
+        changed_external.width += 1;
+        assert!(
+            !controller.idd_output_ids_match_actual(&topology(vec![
+                physical_display(0),
+                changed_external,
+                driver_applied.clone(),
+            ])),
+            "an unmarked virtual display still requires its expected mode"
+        );
+
+        controller.commit_display_topology_with_observed(
+            &observed_new_mode,
+            observed_new_mode.clone(),
+        );
+        assert!(!controller.unconfirmed_resize_modes.contains(&100));
+        assert_eq!(
+            controller.find_display(100).map(|display| (
+                display.name.as_str(),
+                display.width,
+                display.height,
+                display.refresh_hz,
+                display.dpi_scale_percent,
+            )),
+            Some((r"\\.\PRISMA_IDD_100_RENUMBERED", 2560, 1440, 120, 150)),
+            "the commit adopts the observed name and mode descriptor"
+        );
+        assert!(controller.idd_output_ids_match_actual(&observed_new_mode));
+        let old_mode_observed = topology(vec![physical_display(0), external, confirmed]);
+        assert!(!controller.idd_output_ids_match_actual(&old_mode_observed));
+    }
+
+    #[test]
+    fn unconfirmed_resize_marker_excludes_display_from_wait_predicates_and_clears_on_absence_commit() {
+        use prismadesk_proto::{ClientMonitorSpec, DisplayMappingEntry, DisplayMappingReport};
+
+        let mut controller = VirtualDisplayController::new(topology(vec![
+            physical_display(0),
+            preexisting_virtual_display(5, false),
+        ]))
+        .with_dry_run(true);
+        controller.apply_command(create_command()).unwrap();
+        let confirmed_100 = controller
+            .find_display(100)
+            .cloned()
+            .expect("created output 100 is advertised");
+        let external = controller
+            .find_display(5)
+            .cloned()
+            .expect("pre-existing output 5 is advertised");
+        let physical = controller
+            .find_display(0)
+            .cloned()
+            .expect("physical output 0 is advertised");
+        let requested = ClientMonitorSpec {
+            display_index: 0,
+            desktop_x: 0,
+            desktop_y: 0,
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60,
+            dpi_scale_percent: 100,
+            is_primary: true,
+        };
+        let entry = |applied: DisplayDescriptor| DisplayMappingEntry {
+            display_index: 0,
+            requested: requested.clone(),
+            applied: Some(applied),
+            status: DisplayMappingStatus::Degraded,
+            detail: "pending".into(),
+        };
+        controller.pending_display_mapping_report = Some(DisplayMappingReport {
+            request_id: 94,
+            entries: vec![entry(physical.clone()), entry(confirmed_100.clone())],
+        });
+        controller.push_forced_idd_outcome(IddCommandOutcome::WrittenUnverified(
+            "resize timeout".into(),
+        ));
+        controller
+            .apply_command(VirtualDisplayCommand::ResizeMonitor {
+                display_id: 100,
+                width: 800,
+                height: 600,
+                refresh_hz: 60,
+                dpi_scale_percent: 100,
+            })
+            .expect_err("unconfirmed resize must return UnconfirmedResize");
+        assert!(controller.unconfirmed_resize_modes.contains(&100));
+
+        // Absent from the OS observation: the marked display is excluded from both sides of
+        // both wait predicates, so reconciliation is not blocked.
+        let observed_absent = topology(vec![physical.clone(), external.clone()]);
+        assert!(controller.idd_output_ids_match_actual(&observed_absent));
+        assert!(controller.pending_display_mapping_outputs_present(&observed_absent));
+
+        // Still present with a changed device name and mode: the marked display is excluded
+        // from both predicates, while unmarked applied entries stay strict.
+        let mut renamed_100 = confirmed_100.clone();
+        renamed_100.name = r"\\.\PRISMA_IDD_100_RENUMBERED".into();
+        renamed_100.width = 800;
+        renamed_100.height = 600;
+        let observed_renamed = topology(vec![
+            physical.clone(),
+            external.clone(),
+            renamed_100.clone(),
+        ]);
+        assert!(controller.idd_output_ids_match_actual(&observed_renamed));
+        assert!(controller.pending_display_mapping_outputs_present(&observed_renamed));
+        let mut changed_physical = physical.clone();
+        changed_physical.width += 1;
+        assert!(
+            !controller.pending_display_mapping_outputs_present(&topology(vec![
+                changed_physical,
+                external.clone(),
+                renamed_100.clone(),
+            ])),
+            "an unmarked applied output still requires its target mode while another display is marked"
+        );
+        let mut unexpected_101 = confirmed_100.clone();
+        unexpected_101.display_id = 101;
+        unexpected_101.name = r"\\.\PRISMA_IDD_101".into();
+        assert!(!controller.idd_output_ids_match_actual(&topology(vec![
+            physical.clone(),
+            external.clone(),
+            renamed_100,
+            unexpected_101,
+        ])));
+
+        let _ = controller.take_display_mapping_report();
+        controller.commit_display_topology_with_observed(
+            &observed_absent,
+            observed_absent.clone(),
+        );
+        assert!(!controller.unconfirmed_resize_modes.contains(&100));
+        assert!(controller.find_display(100).is_none());
+        assert_eq!(topology_display_ids(&controller), vec![0, 5]);
+        // Strict checking is restored after the marker is cleared: the committed absence is
+        // accepted, while an observation that brings output 100 back is rejected.
+        assert!(controller.idd_output_ids_match_actual(&observed_absent));
+        let mut reappeared_100 = confirmed_100;
+        reappeared_100.width = 800;
+        reappeared_100.height = 600;
+        assert!(!controller.idd_output_ids_match_actual(&topology(vec![
+            physical,
+            external,
+            reappeared_100,
+        ])));
+    }
+
+    #[test]
+    fn confirmed_resize_and_remove_clear_unconfirmed_resize_marker() {
+        let mut controller =
+            VirtualDisplayController::new(topology(vec![physical_display(0)])).with_dry_run(true);
+        controller.apply_command(create_command()).unwrap();
+        controller.push_forced_idd_outcome(IddCommandOutcome::WrittenUnverified(
+            "resize timeout".into(),
+        ));
+        controller
+            .apply_command(VirtualDisplayCommand::ResizeMonitor {
+                display_id: 100,
+                width: 800,
+                height: 600,
+                refresh_hz: 60,
+                dpi_scale_percent: 100,
+            })
+            .expect_err("unconfirmed resize must return UnconfirmedResize");
+        assert!(controller.unconfirmed_resize_modes.contains(&100));
+
+        controller
+            .apply_command(VirtualDisplayCommand::ResizeMonitor {
+                display_id: 100,
+                width: 1024,
+                height: 640,
+                refresh_hz: 60,
+                dpi_scale_percent: 100,
+            })
+            .expect("confirmed dry-run resize succeeds");
+        assert!(!controller.unconfirmed_resize_modes.contains(&100));
+        let observed = controller.topology().clone();
+        assert!(controller.idd_output_ids_match_actual(&observed));
+        let mut stale = observed;
+        let stale_100 = stale
+            .displays
+            .iter_mut()
+            .find(|display| display.display_id == 100)
+            .expect("output 100 is advertised");
+        stale_100.width = 800;
+        stale_100.height = 600;
+        assert!(!controller.idd_output_ids_match_actual(&stale));
+
+        controller.push_forced_idd_outcome(IddCommandOutcome::WrittenUnverified(
+            "resize timeout again".into(),
+        ));
+        controller
+            .apply_command(VirtualDisplayCommand::ResizeMonitor {
+                display_id: 100,
+                width: 800,
+                height: 600,
+                refresh_hz: 60,
+                dpi_scale_percent: 100,
+            })
+            .expect_err("unconfirmed resize must return UnconfirmedResize");
+        assert!(controller.unconfirmed_resize_modes.contains(&100));
+        controller
+            .apply_command(VirtualDisplayCommand::RemoveMonitor { display_id: 100 })
+            .expect("confirmed dry-run remove succeeds");
+        assert!(!controller.unconfirmed_resize_modes.contains(&100));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn physical_identity_refusal_leaves_controller_topology_and_guard_unchanged() {
+        let mut display = physical_display(0);
+        // An unstable device name fails closed before QDC/DXGI or ChangeDisplaySettingsExW.
+        display.name = "DISPLAY0".into();
+        let mut controller = VirtualDisplayController::new(topology(vec![display]));
+        assert!(!controller.is_dry_run());
+        let before = controller.topology().clone();
+        let error = controller
+            .apply_command(VirtualDisplayCommand::ResizeMonitor {
+                display_id: 0,
+                width: 1280,
+                height: 720,
+                refresh_hz: 60,
+                dpi_scale_percent: 100,
+            })
+            .expect_err("unstable physical name must be refused");
+        match error {
+            VirtualDisplayError::PhysicalIdentityUnverified(detail) => {
+                assert!(detail.contains("not a stable Win32 monitor name"), "{detail}");
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+        assert_eq!(controller.topology().displays, before.displays);
+        assert_eq!(controller.mode_restore_guard.saved_device_count(), 0);
+        assert!(controller.pending_capture_validation.is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn restore_now_rechecks_physical_identity_before_applying_saved_mode() {
+        use crate::capture_dxgi_wgc::windows_dxgi::GdiPhysicalDisplayProof;
+
+        let snapshot = GdiPhysicalDisplayProof {
+            monitor_device_path: "monitor-fixture".into(),
+            container_id: 0x0102_0304_0506_0708_090A_0B0C_0D0E_0F10,
+        };
+        assert!(
+            !restore_physical_identity_matches("DISPLAY1", &snapshot),
+            "an unstable device name must never match a snapshotted physical identity"
+        );
+
+        for physical_identity in [None, Some(snapshot)] {
+            let mut guard = DisplayModeRestoreGuard {
+                dry_run: false,
+                restore_on_drop: false,
+                saved_modes: BTreeMap::from([(
+                    "DISPLAY1".to_string(),
+                    SavedPhysicalDisplayMode {
+                        devmode: windows::Win32::Graphics::Gdi::DEVMODEW::default(),
+                        physical_identity,
+                    },
+                )]),
+            };
+            guard.restore_now();
+            assert_eq!(
+                guard.saved_device_count(),
+                0,
+                "restore_now drains the snapshot without calling apply_devmode when identity proof fails"
+            );
+        }
     }
 
     #[test]
