@@ -330,6 +330,116 @@ pub fn match_dual_submissions(
     }
 }
 
+/// Bounded per-submission pairing cache shared by the Dual-NV12 decoder backends.
+///
+/// Each substream appends decoded outputs tagged with the submission that produced them (a
+/// shared outer token on VideoToolbox, the original `(track_id, frame_id)` key on Media
+/// Foundation). A pair is handed out only when both sides delivered an output for the same key,
+/// and only then are those two entries removed. Capacity trimming runs after pairing, so a fixed
+/// lag between the two decoders cannot evict an entry right before its counterpart arrives in the
+/// same cycle. Consecutive cycles without a matched pair are counted so the caller can bound a
+/// persistent stall with a rebuild, keyframe request or fallback.
+#[allow(dead_code)]
+#[derive(Debug)]
+pub struct DualPairCache<K, T> {
+    /// Unpaired primary-substream outputs in arrival order.
+    primary: VecDeque<(K, T)>,
+    /// Unpaired auxiliary-substream outputs in arrival order.
+    aux: VecDeque<(K, T)>,
+    /// Maximum number of unpaired entries retained per side after trimming.
+    limit: usize,
+    /// Consecutive `note_cycle` calls that reported no matched pair.
+    stale_cycles: u32,
+    /// Number of consecutive stalled cycles that requests recovery.
+    recover_after: u32,
+}
+
+impl<K: Copy + PartialEq, T> DualPairCache<K, T> {
+    /// Creates an empty cache retaining at most `limit` unpaired entries per side and flagging
+    /// recovery after `recover_after` consecutive cycles without a matched pair.
+    pub fn new(limit: usize, recover_after: u32) -> Self {
+        Self {
+            primary: VecDeque::new(),
+            aux: VecDeque::new(),
+            limit: limit.max(1),
+            stale_cycles: 0,
+            recover_after: recover_after.max(1),
+        }
+    }
+
+    /// Appends one primary-substream output without evicting anything.
+    ///
+    /// Call [`Self::pop_pair`] for every available pair and then [`Self::trim`] so capacity
+    /// eviction can never run ahead of pairing.
+    pub fn push_primary(&mut self, key: K, item: T) {
+        self.primary.push_back((key, item));
+    }
+
+    /// Appends one auxiliary-substream output without evicting anything.
+    ///
+    /// Call [`Self::pop_pair`] for every available pair and then [`Self::trim`].
+    pub fn push_aux(&mut self, key: K, item: T) {
+        self.aux.push_back((key, item));
+    }
+
+    /// Removes and returns the oldest primary output whose key also exists on the auxiliary
+    /// side, paired with the oldest auxiliary output carrying that key.
+    pub fn pop_pair(&mut self) -> Option<(K, T, T)> {
+        let (primary_index, aux_index, key) = self
+            .primary
+            .iter()
+            .enumerate()
+            .find_map(|(primary_index, (key, _))| {
+                self.aux
+                    .iter()
+                    .position(|(candidate, _)| candidate == key)
+                    .map(|aux_index| (primary_index, aux_index, *key))
+            })?;
+        let (_, primary) = self.primary.remove(primary_index)?;
+        let (_, aux) = self.aux.remove(aux_index)?;
+        Some((key, primary, aux))
+    }
+
+    /// Drops the oldest entries beyond the per-side bound.
+    ///
+    /// Runs after [`Self::pop_pair`] has drained every matching pair, so remaining keys are
+    /// disjoint between the two sides and evicting an entry cannot orphan a queued counterpart.
+    pub fn trim(&mut self) {
+        while self.primary.len() > self.limit {
+            self.primary.pop_front();
+        }
+        while self.aux.len() > self.limit {
+            self.aux.pop_front();
+        }
+    }
+
+    /// Records the outcome of one Dual-NV12 submission cycle and returns `true` when
+    /// `recover_after` consecutive cycles produced no matched pair.
+    pub fn note_cycle(&mut self, paired: bool) -> bool {
+        if paired {
+            self.stale_cycles = 0;
+            false
+        } else {
+            self.stale_cycles = self.stale_cycles.saturating_add(1);
+            self.stale_cycles >= self.recover_after
+        }
+    }
+
+    /// Drops every queued output and resets the stalled-cycle counter after a paired rebuild.
+    #[allow(dead_code)]
+    pub fn clear(&mut self) {
+        self.primary.clear();
+        self.aux.clear();
+        self.stale_cycles = 0;
+    }
+
+    /// Returns the number of `(primary, auxiliary)` unpaired entries currently retained.
+    #[allow(dead_code)]
+    pub fn pending(&self) -> (usize, usize) {
+        (self.primary.len(), self.aux.len())
+    }
+}
+
 /// Ready-to-upload frame prepared off the UI thread.
 pub struct ReadyFrame {
     /// Logical video track that produced these pixels.
@@ -820,19 +930,24 @@ pub fn supports_d3d11_dual_nv12() -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(dead_code)]
 pub enum DecodeSupport {
-    /// A usable decoder was found and activated.
+    /// A Media Foundation decoder could be enumerated and activated while probing. This does
+    /// not guarantee that a later `attach`, input/output media type negotiation or decode
+    /// succeeds.
     Supported,
     /// Enumeration succeeded and conclusively found no decoder.
     Unsupported,
     /// Probing failed (enumeration, activation, or platform initialisation failure); the result
-    /// is inconclusive and must be treated conservatively.
+    /// is inconclusive. V2 advertisement declares it as supported only for H.264 when no codec
+    /// is confirmed `Supported`; unknown HEVC/AV1 stay false, and any confirmed codec makes
+    /// unknown H.264 false as well.
     Unknown,
 }
 
 /// Media Foundation probe of per-codec 4:2:0 decoder availability.
 ///
 /// Each codec carries its own three-state result. `None` from [`probe_420_decoders`] still means
-/// the platform has no probe (non-Windows), and callers must stay conservative there too.
+/// the platform has no probe (non-Windows); callers keep the legacy-compatible advertisement in
+/// that case.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(dead_code)]
 pub struct Decoder420Probe {
@@ -848,7 +963,7 @@ pub struct Decoder420Probe {
 ///
 /// Returns `None` on targets without a Media Foundation probe (non-Windows). On Windows every
 /// codec has an explicit [`DecodeSupport`] state; transient failures stay [`DecodeSupport::Unknown`]
-/// and are not cached.
+/// and are not cached. A `Supported` result only proves probe-time enumeration/activation.
 #[allow(dead_code)]
 pub fn probe_420_decoders() -> Option<Decoder420Probe> {
     #[cfg(windows)]
@@ -890,6 +1005,7 @@ impl DeclaredDecodeCaps {
 
     /// Whether the client declared `codec` decodable in single-stream 4:2:0.
     ///
+    /// Explicit V2 bits are used verbatim, so unknown HEVC/AV1 are never inferred as supported.
     /// Legacy clients (no V2 advertisement) infer HEVC/AV1 4:2:0 from their native 4:4:4 bits,
     /// exactly like the host backend.
     fn decodes_420(&self, codec: VideoCodec) -> bool {
@@ -1281,6 +1397,21 @@ mod tests {
         assert!(!v2_hevc.allows_format_tag(0x12));
         assert!(!v2_hevc.allows_format_tag(0x20)); // H.264 native 4:4:4 is never advertised
         assert!(!v2_hevc.allows_format_tag(0x00));
+
+        let v2_none = declared(
+            false,
+            false,
+            false,
+            Some(Chroma420Caps {
+                h264: false,
+                hevc: false,
+                av1: false,
+            }),
+        )
+        .expect("declared");
+        assert!(!v2_none.allows_format_tag(0x22));
+        assert!(!v2_none.allows_format_tag(0x02));
+        assert!(!v2_none.allows_format_tag(0x12));
     }
 
     #[test]
@@ -1466,6 +1597,103 @@ mod tests {
             match_dual_submissions(21, 21, 21),
             DualSubmissionMatch::Current
         );
+    }
+
+    #[test]
+    fn dual_pair_cache_pairs_a_fixed_eight_frame_offset_before_trimming() {
+        let mut cache = DualPairCache::new(8, 24);
+        let mut total_pairs = 0u64;
+        let mut last_key = 0u64;
+        for submission in 1u64..=16 {
+            cache.push_primary(submission, submission);
+            if submission > 8 {
+                cache.push_aux(submission - 8, submission - 8);
+            }
+            let mut paired = false;
+            while let Some((key, primary, aux)) = cache.pop_pair() {
+                assert_eq!(key, primary);
+                assert_eq!(key, aux);
+                assert!(key > last_key);
+                last_key = key;
+                total_pairs += 1;
+                paired = true;
+            }
+            cache.trim();
+            let (primary_pending, aux_pending) = cache.pending();
+            assert!(primary_pending <= 8 && aux_pending <= 8);
+            assert!(
+                !cache.note_cycle(paired),
+                "an eight-frame primary lead still pairs every delayed auxiliary frame"
+            );
+        }
+        assert_eq!(total_pairs, 8, "frames 1..=8 must pair with the lagging auxiliary side");
+        assert_eq!(cache.pending(), (8, 0), "frames 9..=16 stay queued within the bound");
+    }
+
+    #[test]
+    fn dual_pair_cache_pairs_by_key_then_trims_oldest_unpaired_entries() {
+        let mut cache = DualPairCache::new(4, 3);
+        cache.push_primary(1, "p1");
+        cache.push_primary(2, "p2");
+        cache.push_aux(2, "a2");
+        cache.push_aux(1, "a1");
+        assert_eq!(cache.pop_pair(), Some((1, "p1", "a1")));
+        assert_eq!(cache.pop_pair(), Some((2, "p2", "a2")));
+        assert_eq!(cache.pop_pair(), None);
+        cache.trim();
+        assert_eq!(cache.pending(), (0, 0));
+
+        // The burst is paired first and trimmed only afterwards, oldest entries first.
+        let mut burst = DualPairCache::<u32, u32>::new(4, 3);
+        for key in 1..=6 {
+            burst.push_primary(key, key);
+        }
+        burst.push_aux(6, 6);
+        assert_eq!(
+            burst.pop_pair(),
+            Some((6, 6, 6)),
+            "pairing must run before capacity eviction"
+        );
+        burst.trim();
+        assert_eq!(burst.pending(), (4, 0));
+        assert_eq!(burst.pop_pair(), None, "trimmed keys cannot pair with stale entries");
+
+        burst.push_aux(61, 61);
+        burst.push_aux(62, 62);
+        burst.push_primary(61, 61);
+        assert_eq!(burst.pop_pair(), Some((61, 61, 61)));
+        burst.trim();
+        assert_eq!(burst.pending(), (4, 1));
+    }
+
+    #[test]
+    fn dual_pair_cache_flags_recovery_only_after_consecutive_unpaired_cycles() {
+        let mut cache = DualPairCache::new(2, 3);
+        assert!(!cache.note_cycle(false));
+        assert!(!cache.note_cycle(false));
+        assert!(
+            cache.note_cycle(false),
+            "the third consecutive stalled cycle requests recovery"
+        );
+
+        cache.push_primary(7, 7);
+        cache.push_aux(7, 7);
+        let paired = cache.pop_pair().is_some();
+        assert!(paired);
+        assert!(!cache.note_cycle(paired), "a matched pair resets the stall counter");
+        assert!(!cache.note_cycle(false));
+
+        cache.push_primary(1, 1);
+        cache.push_primary(2, 2);
+        cache.push_primary(3, 3);
+        cache.trim();
+        assert_eq!(cache.pending(), (2, 0), "unpaired entries stay bounded");
+        assert!(!cache.note_cycle(false));
+        assert!(cache.note_cycle(false), "stall counting continues from the reset");
+
+        cache.clear();
+        assert_eq!(cache.pending(), (0, 0));
+        assert!(!cache.note_cycle(false), "clear resets the stall counter");
     }
 
     #[test]

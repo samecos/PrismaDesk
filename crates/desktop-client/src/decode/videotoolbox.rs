@@ -67,8 +67,8 @@ use tracing::{info, warn};
 
 use super::metal_csc::{ColorHint, MetalConverter};
 use super::{
-    DecodeGate, DecodedFrame, DualSubmissionMatch, FrameSlot, KeyframeCallback, RecvOutcome,
-    RunSubmissionTokens, ffmpeg, match_dual_submissions, recv_allowed,
+    DecodeGate, DecodedFrame, DualPairCache, FrameSlot, KeyframeCallback, RecvOutcome,
+    RunSubmissionTokens, ffmpeg, recv_allowed,
 };
 use crate::annexb::{annex_b_to_avcc, is_parameter_set, nal_type, parameter_sets};
 use crate::av1::{self, Av1SequenceInfo};
@@ -82,6 +82,15 @@ const TIMESCALE: i32 = 120_000;
 
 /// Minimum interval between keyframe recovery requests to avoid flooding the control channel.
 const KEYFRAME_REQUEST_COOLDOWN: Duration = Duration::from_millis(250);
+
+/// Maximum number of unpaired Dual-NV12 callback images retained per substream.
+const DUAL_PAIR_CACHE_LIMIT: usize = 8;
+
+/// Consecutive Dual-NV12 submissions without a matched pair before requesting a paired rebuild.
+const DUAL_PAIR_RECOVERY_AFTER: u32 = 24;
+
+/// Maximum paired rebuilds without progress before handing the stream to FFmpeg (or failing).
+const MAX_DUAL_REBUILDS: u32 = 2;
 
 /// Guards one-time process-wide registration of the system VideoToolbox decoders.
 static REGISTER_DECODERS: Once = Once::new();
@@ -296,8 +305,6 @@ struct DecodedImage {
     image: CFRetained<CVImageBuffer>,
     /// True only when the callback carrying this image belongs to this call's own submission.
     from_current_submission: bool,
-    /// Actual callback submission tag, used to pair Dual-NV12 images from the same input.
-    submission: u64,
 }
 
 impl VtStreamDecoder {
@@ -548,17 +555,51 @@ impl VtStreamDecoder {
         is_keyframe: bool,
         submission: u64,
     ) -> Result<Option<DecodedImage>, String> {
-        self.decode_image_with_submission(codec, bitstream, is_keyframe, submission)
+        if !self.submit_sample(codec, bitstream, is_keyframe, submission)? {
+            return Ok(None);
+        }
+        let Some((tag, image)) = self.drain_callbacks()?.pop() else {
+            return Ok(None);
+        };
+        Ok(Some(DecodedImage {
+            image,
+            from_current_submission: tag == submission,
+        }))
     }
 
-    /// Decodes with an outer shared token so independent Dual-NV12 sessions cannot drift apart.
-    fn decode_image_with_submission(
+    /// Submits one Dual-NV12 substream sample and returns every callback image delivered since
+    /// submission, each tagged with the shared submission token that produced it.
+    ///
+    /// A callback for one session may arrive after a later submission; returning every result
+    /// lets the caller pair outputs by shared token instead of discarding an unmatched image.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the sample buffer cannot be created, `decode_frame` returns a
+    /// non-zero OSStatus, or a callback reported an error without delivering any image.
+    fn decode_images_with_submission(
         &mut self,
         codec: VideoCodec,
         bitstream: &[u8],
         is_keyframe: bool,
         submission: u64,
-    ) -> Result<Option<DecodedImage>, String> {
+    ) -> Result<Vec<(u64, CFRetained<CVImageBuffer>)>, String> {
+        if !self.submit_sample(codec, bitstream, is_keyframe, submission)? {
+            return Ok(Vec::new());
+        }
+        self.drain_callbacks()
+    }
+
+    /// Converts one access unit, tags it with `submission` and submits it to the session without
+    /// draining callback results. Returns `Ok(false)` when the access unit carries no decodable
+    /// sample so no callback will be produced.
+    fn submit_sample(
+        &mut self,
+        codec: VideoCodec,
+        bitstream: &[u8],
+        is_keyframe: bool,
+        submission: u64,
+    ) -> Result<bool, String> {
         self.sample_scratch.clear();
         let converted = match codec {
             VideoCodec::H264 | VideoCodec::Hevc => {
@@ -569,7 +610,7 @@ impl VtStreamDecoder {
             VideoCodec::Av1 => av1::sanitize_sample_for_vt(bitstream, &mut self.sample_scratch),
         };
         if !converted || self.sample_scratch.is_empty() {
-            return Ok(None);
+            return Ok(false);
         }
 
         // SAFETY: `self.sample_scratch` is non-empty and alive for the call; `sample_buffer`
@@ -596,28 +637,29 @@ impl VtStreamDecoder {
         if status != 0 {
             return Err(format!("VideoToolbox 解码失败（OSStatus {status}）"));
         }
+        Ok(true)
+    }
 
-        // One submission may emit zero or more callback results; keep the newest frame, remember
-        // which submission produced it, and keep the last error in case no frame arrived.
-        let mut newest = None;
+    /// Drains every pending callback result from this session in arrival order.
+    ///
+    /// Returns the successful images together with their submission tags. A callback OSStatus
+    /// error is returned only when no image arrived during the same drain; otherwise the
+    /// delivered images win, matching the historical newest-frame behavior.
+    fn drain_callbacks(&mut self) -> Result<Vec<(u64, CFRetained<CVImageBuffer>)>, String> {
+        let mut images = Vec::new();
         let mut last_err = None;
         while let Ok((tag, item)) = self.frames.try_recv() {
             match item {
-                Ok(buf) => newest = Some((tag, buf)),
+                Ok(buf) => images.push((tag, buf)),
                 Err(code) => last_err = Some(code),
             }
         }
-        let Some((tag, image)) = newest else {
-            if let Some(code) = last_err {
-                return Err(format!("VideoToolbox 回调错误（OSStatus {code}）"));
-            }
-            return Ok(None);
-        };
-        Ok(Some(DecodedImage {
-            image,
-            from_current_submission: tag == submission,
-            submission: tag,
-        }))
+        if images.is_empty()
+            && let Some(code) = last_err
+        {
+            return Err(format!("VideoToolbox 回调错误（OSStatus {code}）"));
+        }
+        Ok(images)
     }
 
     /// Wraps `sample_bytes` in a `CMBlockBuffer` and a one-sample `CMSampleBuffer` with the
@@ -952,6 +994,15 @@ fn fourcc_label(code: u32) -> String {
 /// - decodes the chunk, converts the resulting `CVImageBuffer` on the GPU, and publishes the
 ///   pixels into `slot` with decoder telemetry and elapsed decode time.
 ///
+/// Dual-NV12 callback outputs are retained in a bounded per-submission cache (at most
+/// `DUAL_PAIR_CACHE_LIMIT` unpaired images per substream); only outputs carrying the same shared
+/// submission token are paired and removed, and capacity trimming runs after pairing. A matched
+/// pair from an older submission keeps its logical track while its frame id and timestamp are
+/// published as unknown (`0`). After `DUAL_PAIR_RECOVERY_AFTER` consecutive submissions without
+/// a matched pair, both sessions are rebuilt together and a keyframe is requested; once
+/// `MAX_DUAL_REBUILDS` rebuilds make no progress the stream is handed to [`ffmpeg::run`] when
+/// `ffmpeg_path` is set, otherwise an error is reported on `slot`.
+///
 /// Keyframe requests are delivered through `on_need_keyframe` and rate-limited by
 /// `KEYFRAME_REQUEST_COOLDOWN`. Decode errors request a keyframe and increment counters:
 /// Dual-NV12 resets both sessions after 3 consecutive errors, the single-stream primary session is
@@ -986,6 +1037,9 @@ pub fn run(
     let mut aux: Option<VtStreamDecoder> = None;
     let mut newest_keyframe: Option<EncodedChunk> = None;
     let mut submission_tokens = RunSubmissionTokens::new();
+    let mut dual_pairs: DualPairCache<u64, CFRetained<CVImageBuffer>> =
+        DualPairCache::new(DUAL_PAIR_CACHE_LIMIT, DUAL_PAIR_RECOVERY_AFTER);
+    let mut dual_rebuilds: u32 = 0;
     let mut consecutive_errors: u32 = 0;
     let mut keyframe_create_failures: u32 = 0;
     let mut last_kf_request: Option<Instant> = None;
@@ -1014,6 +1068,7 @@ pub fn run(
         let is_dual = chunk.chroma == ChromaFormat::Yuv444DualNv12 && chunk.aux_chroma_bitstream.is_some();
         if !is_dual {
             aux = None;
+            dual_pairs.clear();
         }
         if is_dual && metal.is_none() {
             warn!("Dual-NV12 requires Metal GPU shader; requesting keyframe / handing back");
@@ -1050,6 +1105,7 @@ pub fn run(
                     };
                     slot.set_decoder_info(mode_label, fresh.hardware, "IOSurface");
                     primary = Some(fresh);
+                    dual_pairs.clear();
                     consecutive_errors = 0;
                     keyframe_create_failures = 0;
                 }
@@ -1098,6 +1154,7 @@ pub fn run(
                 ) {
                     Ok(Some(fresh)) => {
                         aux = Some(fresh);
+                        dual_pairs.clear();
                     }
                     Ok(None) => {
                         if aux.is_none() {
@@ -1124,87 +1181,132 @@ pub fn run(
             let Some(aux_bytes) = chunk.aux_chroma_bitstream.as_ref() else {
                 continue;
             };
+            let track_id = chunk.track_id;
+            let frame_id = chunk.frame_id;
+            let (width, height) = (chunk.width, chunk.height);
             let dual_submission = submission_tokens.allocate();
-            match (
-                pri_dec.decode_image_with_submission(
-                    chunk.codec,
-                    &chunk.bitstream,
-                    chunk.is_keyframe,
-                    dual_submission,
-                ),
-                aux_dec.decode_image_with_submission(
-                    chunk.codec,
-                    aux_bytes,
-                    chunk.is_keyframe,
-                    dual_submission,
-                ),
-            ) {
-                (Ok(Some(pri_img)), Ok(Some(aux_img))) => {
-                    consecutive_errors = 0;
-                    // Only attribute this pair to the current chunk when both callbacks carry the
-                    // shared token. Delayed matching images publish unknown metadata; mismatches drop.
-                    let confirmed = match match_dual_submissions(
-                        pri_img.submission,
-                        aux_img.submission,
-                        dual_submission,
-                    ) {
-                        DualSubmissionMatch::Current => true,
-                        DualSubmissionMatch::Delayed => false,
-                        DualSubmissionMatch::Mismatch => continue,
-                    };
-                    let (publish_track, publish_frame, capture_pts_us) = if confirmed {
-                        (
-                            chunk.track_id,
-                            chunk.frame_id,
-                            slot.lookup_pts_hint(chunk.track_id, chunk.frame_id),
-                        )
+            let primary_result = pri_dec.decode_images_with_submission(
+                chunk.codec,
+                &chunk.bitstream,
+                chunk.is_keyframe,
+                dual_submission,
+            );
+            let aux_result = aux_dec.decode_images_with_submission(
+                chunk.codec,
+                aux_bytes,
+                chunk.is_keyframe,
+                dual_submission,
+            );
+            let mut decode_error = None;
+            match primary_result {
+                Ok(images) => {
+                    for (submission, image) in images {
+                        dual_pairs.push_primary(submission, image);
+                    }
+                }
+                Err(err) => decode_error = Some(err),
+            }
+            match aux_result {
+                Ok(images) => {
+                    for (submission, image) in images {
+                        dual_pairs.push_aux(submission, image);
+                    }
+                }
+                Err(err) => decode_error = decode_error.or(Some(err)),
+            }
+            if let Some(err) = decode_error {
+                consecutive_errors += 1;
+                warn!(consecutive_errors, "VideoToolbox Dual-NV12 decode failed: {err}");
+                request_kf(track_id, frame_id, &mut last_kf_request);
+                if consecutive_errors >= 3 {
+                    primary = None;
+                    aux = None;
+                    dual_pairs.clear();
+                    continue;
+                }
+            } else {
+                consecutive_errors = 0;
+            }
+
+            // Match only outputs proven to belong to the same shared submission; matched entries
+            // are removed from the cache, and only then are over-capacity entries trimmed.
+            let mut paired_any = false;
+            while let Some((submission, pri_image, aux_image)) = dual_pairs.pop_pair() {
+                paired_any = true;
+                let (publish_track, publish_frame, capture_pts_us) = if submission == dual_submission {
+                    (
+                        track_id,
+                        frame_id,
+                        slot.lookup_pts_hint(track_id, frame_id),
+                    )
+                } else {
+                    // A matched older submission is still this track's picture; its frame id and
+                    // timestamp are not proven, so they stay unknown (0).
+                    (track_id, 0, 0)
+                };
+                let conv = metal.as_mut().expect("checked above");
+                match conv.convert_dual_nv12_color32(
+                    &pri_image,
+                    &aux_image,
+                    width,
+                    height,
+                ) {
+                    Ok(pixels) => {
+                        let pf = fourcc_label(CVPixelBufferGetPixelFormatType(&pri_image));
+                        slot.set_decoder_info(
+                            format!(
+                                "VideoToolbox {} + Metal Dual-NV12 4:4:4",
+                                if pri_dec.hardware && aux_dec.hardware { "硬解" } else { "解码" }
+                            ),
+                            pri_dec.hardware && aux_dec.hardware,
+                            pf,
+                        );
+                        slot.record_decode_us(started.elapsed().as_micros() as u32);
+                        slot.publish_color32_with_meta(
+                            publish_track,
+                            publish_frame,
+                            capture_pts_us,
+                            width,
+                            height,
+                            pixels,
+                        );
+                    }
+                    Err(err) => {
+                        warn!("Metal Dual-NV12 conversion failed: {err}");
+                    }
+                }
+            }
+            dual_pairs.trim();
+
+            if paired_any {
+                dual_rebuilds = 0;
+            }
+            if dual_pairs.note_cycle(paired_any) {
+                // Persistent mismatch: drop both sessions together and request a keyframe so the
+                // next pair starts from aligned submissions. Rebuilds are bounded per stall; once
+                // exhausted, hand the stream to FFmpeg (or report the error) instead of stalling.
+                dual_pairs.clear();
+                primary = None;
+                aux = None;
+                dual_rebuilds = dual_rebuilds.saturating_add(1);
+                if dual_rebuilds > MAX_DUAL_REBUILDS {
+                    let reason = "VideoToolbox Dual-NV12 两路输出持续无法配对";
+                    if ffmpeg_path.is_some() {
+                        warn!("{reason}; switching to FFmpeg");
+                        let primed = newest_keyframe.or(Some(chunk));
+                        ffmpeg::run(rx, slot, stop, ffmpeg_path, primed, declared);
+                        return;
                     } else {
-                        (0, 0, 0)
-                    };
-                    let pri_image = pri_img.image;
-                    let aux_image = aux_img.image;
-                    let conv = metal.as_mut().expect("checked above");
-                    match conv.convert_dual_nv12_color32(
-                        &pri_image,
-                        &aux_image,
-                        chunk.width,
-                        chunk.height,
-                    ) {
-                        Ok(pixels) => {
-                            let pf = fourcc_label(CVPixelBufferGetPixelFormatType(&pri_image));
-                            slot.set_decoder_info(
-                                format!(
-                                    "VideoToolbox {} + Metal Dual-NV12 4:4:4",
-                                    if pri_dec.hardware && aux_dec.hardware { "硬解" } else { "解码" }
-                                ),
-                                pri_dec.hardware && aux_dec.hardware,
-                                pf,
-                            );
-                            slot.record_decode_us(started.elapsed().as_micros() as u32);
-                            slot.publish_color32_with_meta(
-                                publish_track,
-                                publish_frame,
-                                capture_pts_us,
-                                chunk.width,
-                                chunk.height,
-                                pixels,
-                            );
-                        }
-                        Err(err) => {
-                            warn!("Metal Dual-NV12 conversion failed: {err}");
-                        }
+                        slot.set_error(format!("{reason}，且未安装 ffmpeg"));
+                        return;
                     }
                 }
-                (Err(err), _) | (_, Err(err)) => {
-                    consecutive_errors += 1;
-                    warn!(consecutive_errors, "VideoToolbox Dual-NV12 decode failed: {err}");
-                    request_kf(chunk.track_id, chunk.frame_id, &mut last_kf_request);
-                    if consecutive_errors >= 3 {
-                        primary = None;
-                        aux = None;
-                    }
-                }
-                _ => {}
+                warn!(
+                    dual_rebuilds,
+                    submission = dual_submission,
+                    "VideoToolbox Dual-NV12 outputs stalled; rebuilding both sessions and requesting a keyframe"
+                );
+                request_kf(track_id, frame_id, &mut last_kf_request);
             }
             continue;
         }
@@ -1227,7 +1329,9 @@ pub fn run(
                             slot.lookup_pts_hint(chunk.track_id, chunk.frame_id),
                         )
                     } else {
-                        (0, 0, 0)
+                        // A delayed picture still belongs to this track; its frame id and
+                        // timestamp are not proven, so only those stay unknown (0).
+                        (chunk.track_id, 0, 0)
                     };
                 let img = decoded.image;
                 let pf_code = CVPixelBufferGetPixelFormatType(&img);
@@ -1441,7 +1545,7 @@ mod tests {
         .unwrap();
         drop(tx);
 
-        run(rx, Arc::clone(&slot), stop, crate::decode::find_ffmpeg(""), None);
+        run(rx, Arc::clone(&slot), stop, crate::decode::find_ffmpeg(""), None, None);
         let ready = slot.take().expect("HEVC 4:4:4 lossless frame decoded");
         let info = slot.decoder_info();
         println!("HEVC 4:4:4 Lossless info: {info:?}");
@@ -1506,7 +1610,7 @@ mod tests {
         .unwrap();
         drop(tx);
 
-        run(rx, Arc::clone(&slot), stop, crate::decode::find_ffmpeg(""), None);
+        run(rx, Arc::clone(&slot), stop, crate::decode::find_ffmpeg(""), None, None);
         let ready = slot.take().expect("AV1 4:2:0 OBU frame decoded in hardware");
         let info = slot.decoder_info();
         println!("AV1 4:2:0 HW info: {info:?}");
@@ -1629,7 +1733,7 @@ mod tests {
         .unwrap();
         drop(tx);
 
-        run(rx, Arc::clone(&slot), stop, crate::decode::find_ffmpeg(""), None);
+        run(rx, Arc::clone(&slot), stop, crate::decode::find_ffmpeg(""), None, None);
         let ready = slot.take().expect("Dual-NV12 frame decoded");
         let info = slot.decoder_info();
         println!("Dual-NV12 HW + Metal info: {info:?}");

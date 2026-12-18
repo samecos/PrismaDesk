@@ -813,6 +813,255 @@ impl Viewer {
         self.satellite_sync_backoff = SatelliteSyncBackoff::default();
         self.satellite_sink_tracks.clear();
     }
+
+    /// Advances decoded-frame upload, compatible-takeover replay and track bindings for one
+    /// UI frame, returning decoder errors for the caller to handle.
+    fn update_track_frames(
+        &mut self,
+        idx: usize,
+        ctx: &egui::Context,
+        main_paint_tracks: &[u16],
+        ppp: f32,
+    ) -> Vec<(u16, String)> {
+        let live_track_ids = self.remote.tracks.track_ids();
+        let preferred_track_id = track_for_surface(
+            live_track_ids.iter().filter_map(|track_id| {
+                self.remote
+                    .session
+                    .track_config(*track_id)
+                    .map(|cfg| (*track_id, cfg.target_id))
+            }),
+            self.surface_id,
+        );
+        if let Some(track_id) = preferred_track_id {
+            self.audio_player.clock().set_primary_track(track_id);
+        }
+        self.audio_player
+            .clock()
+            .retain_video_tracks_with_preference(&live_track_ids, preferred_track_id);
+        self.track_textures
+            .retain(|track_id, _| live_track_ids.contains(track_id));
+        self.track_bindings
+            .retain(|track_id, _| live_track_ids.contains(track_id));
+        self.track_sizes
+            .retain(|track_id, _| live_track_ids.contains(track_id));
+        self.track_rects
+            .retain(|track_id, _| live_track_ids.contains(track_id));
+        self.track_error_reset_at
+            .retain(|track_id, _| live_track_ids.contains(track_id));
+
+        // Upload newly decoded frames for ALL active tracks simultaneously (mipmap_mode = None)!
+        let mut track_errors: Vec<(u16, String)> = Vec::new();
+        for (track_id, meta, slot) in self.remote.tracks.track_snapshots() {
+            // A slot that only received media before a reliable configuration event is
+            // prebound: keep its single pending frame untouched and wait for the real target
+            // identity and a formally bound generation before uploading or attaching a sink,
+            // so generation 0 can never reach satellite input gating and no frame is consumed
+            // under a guessed target id.
+            let configured_target_id = self
+                .remote
+                .session
+                .track_config(track_id)
+                .map(|config| config.target_id as u32);
+            match track_slot_readiness(
+                &self.remote.tracks,
+                configured_target_id,
+                track_id,
+                &meta,
+            ) {
+                TrackSlotReadiness::Prebound => {
+                    self.remote
+                        .tracks
+                        .observe_decoded(track_id, slot.decoded(), meta.generation);
+                    continue;
+                }
+                TrackSlotReadiness::Stale => {
+                    update_satellite_slot_sink(
+                        &slot,
+                        track_id,
+                        None,
+                        &mut self.satellite_sink_tracks,
+                    );
+                    continue;
+                }
+                TrackSlotReadiness::Ready => {}
+            }
+            let did = configured_target_id.expect("ready slot has a configured target");
+            let binding = TrackBinding {
+                track_id,
+                target_id: did,
+                generation: meta.generation,
+            };
+            if self.track_bindings.get(&track_id) != Some(&binding) {
+                self.track_bindings.remove(&track_id);
+                self.track_textures.remove(&track_id);
+                self.track_sizes.remove(&track_id);
+                self.track_rects.remove(&track_id);
+            }
+            if !self
+                .remote
+                .tracks
+                .observe_decoded(track_id, slot.decoded(), meta.generation)
+            {
+                continue;
+            }
+            let (window_binding, requested_generation, telemetry) = if self.satellites_open {
+                (
+                    self.satellites.window_track_binding(did),
+                    self.satellites.window_generation(did),
+                    self.satellites.telemetry(did),
+                )
+            } else {
+                (None, None, None)
+            };
+            let upload = satellite_upload_binding(
+                self.satellites_open,
+                window_binding,
+                track_id,
+                meta.generation,
+                requested_generation,
+                telemetry,
+                did,
+            );
+            let satellite_presented = upload.present_receipt;
+            apply_track_output_state(
+                &self.remote.tracks,
+                &mut self.remote.recovery,
+                track_id,
+                meta.generation,
+                satellite_presented.is_some() || main_paint_tracks.contains(&track_id),
+                satellite_presented,
+                Instant::now(),
+            );
+            // Consume the takeover marker under the tracks lock and take the preserved pending
+            // frame before the sink is attached. The marker is registered by `allow_track`
+            // itself, so a compatible takeover is replayed even when the UI never sampled
+            // `Prebound`; taking before attaching ensures that a frame published after this
+            // function attaches the sink is delivered by the sink and not replayed by it as
+            // well. The satellite sync that runs earlier in the same UI tick can already have
+            // attached the sink, so a frame published between that sync and this take can
+            // still reach the satellite window twice (once through the sink, once through the
+            // explicit replay); it carries the current track generation, so no stale frame or
+            // wrong-generation receipt is involved.
+            let takeover_replay = self
+                .remote
+                .tracks
+                .take_takeover_replay(track_id, meta.generation);
+            if !track_output_generation_current(&self.remote.tracks, track_id, meta.generation) {
+                update_satellite_slot_sink(
+                    &slot,
+                    track_id,
+                    None,
+                    &mut self.satellite_sink_tracks,
+                );
+                continue;
+            }
+            let mut preserved_takeover_frame = if takeover_replay {
+                slot.take()
+            } else {
+                None
+            };
+            let tracking_sink = self.satellite_sink_tracks.contains(&track_id);
+            if self.satellites_open || tracking_sink {
+                let sink = if upload.attach_sink {
+                    self.satellites
+                        .make_frame_sink_for(did, track_id, meta.generation)
+                } else {
+                    None
+                };
+                update_satellite_slot_sink(
+                    &slot,
+                    track_id,
+                    sink,
+                    &mut self.satellite_sink_tracks,
+                );
+            }
+            loop {
+                let (ready, replay_takeover) = if let Some(frame) = preserved_takeover_frame.take()
+                {
+                    (frame, true)
+                } else if let Some(frame) = slot.take() {
+                    (frame, false)
+                } else {
+                    break;
+                };
+                // Confirm the slot still belongs to the sampled generation before any receipt,
+                // metric, watermark or binding commit.
+                if !track_output_generation_current(&self.remote.tracks, track_id, meta.generation)
+                {
+                    break;
+                }
+                let pts_us = ready.capture_pts_us;
+                if replay_takeover {
+                    // The prebound slot's pending frame was never pushed to a sink; replay it
+                    // once to the now-confirmed satellite window instead of dropping the only
+                    // frame before binding.
+                    let _ = replay_prebound_takeover_frame(
+                        &self.satellites,
+                        upload.attach_sink,
+                        did,
+                        track_id,
+                        meta.generation,
+                        window_binding,
+                        requested_generation,
+                        &ready,
+                    );
+                }
+                let size = (ready.width, ready.height);
+                let target_rect = self.track_rects.get(&track_id).map(|(_, r)| *r);
+                let tex_options = select_texture_options(size, target_rect, ppp, self.scale_mode);
+                match self.track_textures.get_mut(&track_id) {
+                    Some(tex) => tex.set(ready.image, tex_options),
+                    None => {
+                        let tex = ctx.load_texture(
+                            format!("remote-s{idx}-track-{track_id}"),
+                            ready.image,
+                            tex_options,
+                        );
+                        self.track_textures.insert(track_id, tex);
+                    }
+                }
+                if !self
+                    .remote
+                    .tracks
+                    .note_uploaded(track_id, meta.generation)
+                {
+                    break;
+                }
+                if pts_us > 0 {
+                    self.audio_player
+                        .clock()
+                        .record_track_video_pts(track_id, pts_us);
+                }
+                self.track_sizes.insert(track_id, size);
+                self.track_bindings.insert(track_id, binding);
+                let watermark = self.satellite_input_watermarks.entry(did).or_insert(
+                    SatelliteInputWatermark {
+                        track_id,
+                        track_generation: binding.generation,
+                        first_frame_pts_us: pts_us,
+                    },
+                );
+                if watermark.track_id != track_id
+                    || watermark.track_generation != binding.generation
+                {
+                    *watermark = SatelliteInputWatermark {
+                        track_id,
+                        track_generation: binding.generation,
+                        first_frame_pts_us: pts_us,
+                    };
+                } else if watermark.first_frame_pts_us == 0 && pts_us > 0 {
+                    // The first frame established this track generation; a later nonzero PTS
+                    // only fills in the watermark when the first frame reported none.
+                    watermark.first_frame_pts_us = pts_us;
+                }
+            }
+            if let Some(error) = slot.error() {
+                track_errors.push((track_id, error));
+            }
+        }
+        track_errors
+    }
 }
 
 /// Discards receive-side audio accumulated while muted before unmuting.
@@ -1180,6 +1429,9 @@ pub struct DesktopApp {
     next_session_id: u64,
     /// Connected session order, active tab and focus claims used for input/chord routing.
     input_targets: InputTargetState,
+    /// Sessions that actually received at least one routed input batch and may hold remote
+    /// keys or buttons. Saved before any close/replacement so releases reach every receiver.
+    input_dispatch_targets: BTreeSet<SessionId>,
     /// Simultaneous Broadcast Mode (`Ctrl+Alt+Shift+B`): dispatches keyboard, chords, IME, and
     /// clipboard paste across ALL connected sessions in parallel.
     broadcast_input: bool,
@@ -1320,6 +1572,7 @@ impl DesktopApp {
             active_session_idx: 0,
             next_session_id: 1,
             input_targets: InputTargetState::new(),
+            input_dispatch_targets: BTreeSet::new(),
             broadcast_input: false,
             connecting: None,
             connection_recoveries: BTreeMap::new(),
@@ -1837,12 +2090,12 @@ impl DesktopApp {
         }
     }
 
-    /// Toggles audio output for the active session and sends the updated `AudioConfig`.
+    /// Toggles audio output for one viewer and sends the updated `AudioConfig`.
     ///
     /// Unmuting drains the receive-side backlog through the PTS high-water mark before
     /// playback resumes, so backlogged old packets are discarded instead of played in order.
-    fn toggle_active_audio_mute(&mut self) {
-        if let Some(v) = self.sessions.get_mut(self.active_session_idx) {
+    fn toggle_audio_mute_for_index(&mut self, idx: usize) {
+        if let Some(v) = self.sessions.get_mut(idx) {
             let enabled = !v.audio_enabled;
             set_viewer_audio_enabled(v, enabled);
             let _ = v.remote.session.send_control(ControlMessage::AudioConfig {
@@ -1852,6 +2105,29 @@ impl DesktopApp {
                 channels: 2,
             });
         }
+    }
+
+    /// Toggles audio output for the active tab (local toolbar control).
+    fn toggle_active_audio_mute(&mut self) {
+        self.toggle_audio_mute_for_index(self.active_session_idx);
+    }
+
+    /// Resolves the connected session indices reached by a remote-side operator shortcut
+    /// through the focus- and readiness-gated route.
+    ///
+    /// `target_route()` is `Paused` while the focused satellite has not presented a frame for
+    /// its current generation, so these shortcuts never fall back to the active tab and never
+    /// bypass the satellite input gate.
+    fn routed_operator_target_indices(&self) -> Vec<usize> {
+        let states = self.session_states();
+        let session_ids: Vec<SessionId> = self.sessions.iter().map(|v| v.session_id).collect();
+        target_control_indices(
+            &states,
+            self.target_route(),
+            &session_ids,
+            false,
+            |_| false,
+        )
     }
 
     /// Toggles host privacy mode for the active session.
@@ -1882,6 +2158,7 @@ impl DesktopApp {
         release_viewer_input(&mut viewer, was_active || was_focused);
         viewer.remote.session.disconnect();
         drop(viewer);
+        self.input_dispatch_targets.remove(&removed_id);
 
         let new_active = self.input_targets.remove_session(removed_id);
         if self.sessions.is_empty() {
@@ -1910,6 +2187,7 @@ impl DesktopApp {
             viewer.remote.session.disconnect();
         }
         self.input_targets.clear_sessions();
+        self.input_dispatch_targets.clear();
         self.active_session_idx = 0;
         if self.page == Page::Remote
             && self.connection_recoveries.is_empty()
@@ -2001,6 +2279,7 @@ impl DesktopApp {
                 release_viewer_holds(viewer, true);
             }
         }
+        self.input_dispatch_targets.clear();
     }
 
     fn dispatch_input_batch(&mut self, active_idx: usize, broadcast: bool, batch: &[InputEvent]) {
@@ -2011,6 +2290,7 @@ impl DesktopApp {
             .iter()
             .map(|viewer| viewer.display_switch.is_input_paused())
             .collect();
+        let mut dispatched_ids: Vec<SessionId> = Vec::new();
         dispatch_input_to_connected_sinks(
             &states,
             active_idx,
@@ -2019,6 +2299,7 @@ impl DesktopApp {
             |idx| paused.get(idx).copied().unwrap_or(false),
             |idx, batch| {
                 let viewer = &mut self.sessions[idx];
+                let delivered_id = viewer.session_id;
                 let dispatched_gate = focused_satellite.and_then(|(session, display_id)| {
                     if session != viewer.session_id {
                         return None;
@@ -2029,11 +2310,85 @@ impl DesktopApp {
                 });
                 record_ready_input_dispatch(&mut viewer.satellite_input_gate, dispatched_gate);
                 viewer.held_inputs.observe_batch(batch);
-                if let Err(err) = viewer.remote.session.send_input_batch(batch.to_vec()) {
-                    warn!(session_idx = idx, "input not sent: {err}");
+                match viewer.remote.session.send_input_batch(batch.to_vec()) {
+                    Ok(()) => dispatched_ids.push(delivered_id),
+                    Err(err) => warn!(session_idx = idx, "input not sent: {err}"),
                 }
             },
         );
+        for id in dispatched_ids {
+            self.input_dispatch_targets.insert(id);
+        }
+    }
+
+    /// Releases held input on every session that actually received a routed input batch.
+    ///
+    /// The dispatch set is saved independently of the current route, so closing or replacing
+    /// targets can release exactly the sessions that may hold remote presses even after the
+    /// input gate has disappeared, without re-deriving a stale route.
+    fn release_dispatched_input_targets(&mut self) {
+        let targets = std::mem::take(&mut self.input_dispatch_targets);
+        for id in targets {
+            if let Some(viewer) = self.sessions.iter_mut().find(|v| v.session_id == id) {
+                release_viewer_input(viewer, true);
+            }
+        }
+    }
+
+    /// Processes only cleanup events from a grabber tick that ended with the hook disabled.
+    fn dispatch_disabled_grabber_cleanup(
+        &mut self,
+        events: impl IntoIterator<Item = GrabbedEvent>,
+    ) {
+        let mut pending: Vec<InputEvent> = Vec::new();
+        for event in filter_grabbed_events_for_disabled_grabber(events) {
+            match event {
+                GrabbedEvent::RemoteKey {
+                    scancode,
+                    vk_code,
+                    pressed,
+                    is_extended,
+                } => pending.push(InputEvent::KeyboardKey {
+                    scancode,
+                    vk_code,
+                    pressed,
+                    is_extended,
+                }),
+                GrabbedEvent::OperatorAction(OperatorHotkeyAction::ReleaseCapture) => {
+                    if !pending.is_empty() {
+                        self.send_cleanup_key_releases(&pending);
+                        pending.clear();
+                    }
+                    self.release_captured_modifiers();
+                }
+                _ => {}
+            }
+        }
+        if !pending.is_empty() {
+            self.send_cleanup_key_releases(&pending);
+        }
+    }
+
+    /// Sends key-up cleanup events to every session that actually received routed input,
+    /// bypassing the paused-route filter because releases must always remain deliverable.
+    fn send_cleanup_key_releases(&mut self, batch: &[InputEvent]) {
+        if batch.is_empty() {
+            return;
+        }
+        let targets = self.input_dispatch_targets.clone();
+        for idx in 0..self.sessions.len() {
+            let viewer = &mut self.sessions[idx];
+            if !targets.contains(&viewer.session_id) {
+                continue;
+            }
+            if viewer.remote.session.stats().state != SessionConnectionState::Connected {
+                continue;
+            }
+            viewer.held_inputs.observe_batch(batch);
+            if let Err(err) = viewer.remote.session.send_input_batch(batch.to_vec()) {
+                warn!(session_idx = idx, "cleanup input not sent: {err}");
+            }
+        }
     }
 
     /// Returns the current connection state of every session in tab order.
@@ -2287,7 +2642,22 @@ impl DesktopApp {
         }
         #[cfg(windows)]
         {
-        let Some(viewer) = self.sessions.get_mut(self.active_session_idx) else {
+        // Save the pre-close route/focus and release every session that actually received
+        // routed input before closing windows or clearing the gate: after `close_all` and
+        // `clear_satellite_state` the old route can no longer be derived (it would be Paused).
+        let old_route = self.target_route();
+        let old_focus = self.input_targets.focus_owner();
+        let session_ids: Vec<SessionId> = self.sessions.iter().map(|v| v.session_id).collect();
+        let target_idx = display_switch_target_index(&self.input_targets, &session_ids)
+            .unwrap_or(self.active_session_idx);
+        let closing = self
+            .sessions
+            .get(target_idx)
+            .is_some_and(|viewer| viewer.satellites_open);
+        if closing {
+            self.release_dispatched_input_targets();
+        }
+        let Some(viewer) = self.sessions.get_mut(target_idx) else {
             return;
         };
         let mut closed_satellite_session = None;
@@ -2332,8 +2702,6 @@ impl DesktopApp {
             }
         }
         if let Some(session_id) = closed_satellite_session {
-            let old_route = self.target_route();
-            let old_focus = self.input_targets.focus_owner();
             self.input_targets
                 .clear_satellite_focus_for_session(session_id);
             self.release_after_target_change(old_route, old_focus);
@@ -2503,6 +2871,12 @@ impl DesktopApp {
                     let av_clock = AvSyncClock::new();
                     let audio_player = AudioPlayer::spawn(av_clock);
                     audio_player.set_muted(!self.cfg.audio_enabled);
+                    // Known limitation: the satellite event channel stays unbounded so reliable
+                    // releases, focus and close events are never dropped under a burst (dropping
+                    // a release could stick a remote key and dropping a close could leak focus).
+                    // The window threads only emit on input/focus/window transitions and every
+                    // tick drains all queued events, so the queue cannot grow without bound in
+                    // steady state; a stuck UI thread with continuous input is the residual risk.
                     let (sat_tx, sat_rx) = std_mpsc::channel();
                     let satellites = SatelliteWindowManager::new(sat_tx);
                     self.sessions.push(Viewer {
@@ -2735,6 +3109,10 @@ impl DesktopApp {
                         continue;
                     }
                     self.apply_satellite_focus_change(session_id, display_id, false);
+                    // Release every session that actually received routed input before the
+                    // window/state is removed, so a closing window cannot strand a broadcast
+                    // key-down after the input gate disappears.
+                    self.release_dispatched_input_targets();
                     let viewer = &mut self.sessions[idx];
                     // Release before closing the window so a same-tick focus/gate transition
                     // cannot strand a key-down sent through the old ready generation.
@@ -2767,7 +3145,13 @@ impl DesktopApp {
             Vec::new()
         };
         if !grabbed_events.is_empty() {
-            dispatch_grabbed_events(grabbed_events, self);
+            if should_grab {
+                dispatch_grabbed_events(grabbed_events, self);
+            } else {
+                // The grabber is disabled for this tick (gate closed, page changed or no
+                // capture): only key-up cleanup and ReleaseCapture remain deliverable.
+                self.dispatch_disabled_grabber_cleanup(grabbed_events);
+            }
         }
 
         // In Bidirectional / ClientToHostOnly clipboard mode on Windows, auto-push local OS clipboard edits!
@@ -2796,6 +3180,7 @@ impl DesktopApp {
         let mut satellite_window_updates: Vec<(SessionId, Vec<u32>)> = Vec::new();
         let mut failed_satellite_sessions: Vec<SessionId> = Vec::new();
         let mut satellite_gate_changed = false;
+        let mut release_dispatched_after_sync = false;
         let focused_satellite = self.input_targets.focused_satellite();
         let all_at_once = self.cfg.multi_screen_all_at_once;
         let switch_now = Instant::now();
@@ -3043,6 +3428,7 @@ impl DesktopApp {
                         let active_displays = viewer.satellites.active_display_ids();
                         if active_displays.is_empty() {
                             viewer.clear_satellite_state();
+                            release_dispatched_after_sync = true;
                         }
                         satellite_window_updates.push((viewer.session_id, active_displays));
                         if let Some(err) = sync_error
@@ -3089,41 +3475,6 @@ impl DesktopApp {
                 }
             }
 
-            let live_track_ids = viewer.remote.tracks.track_ids();
-            let preferred_track_id = track_for_surface(
-                live_track_ids.iter().filter_map(|track_id| {
-                    viewer
-                        .remote
-                        .session
-                        .track_config(*track_id)
-                        .map(|cfg| (*track_id, cfg.target_id))
-                }),
-                viewer.surface_id,
-            );
-            if let Some(track_id) = preferred_track_id {
-                viewer.audio_player.clock().set_primary_track(track_id);
-            }
-            viewer
-                .audio_player
-                .clock()
-                .retain_video_tracks_with_preference(&live_track_ids, preferred_track_id);
-            viewer
-                .track_textures
-                .retain(|track_id, _| live_track_ids.contains(track_id));
-            viewer
-                .track_bindings
-                .retain(|track_id, _| live_track_ids.contains(track_id));
-            viewer
-                .track_sizes
-                .retain(|track_id, _| live_track_ids.contains(track_id));
-            viewer
-                .track_rects
-                .retain(|track_id, _| live_track_ids.contains(track_id));
-            viewer
-                .track_error_reset_at
-                .retain(|track_id, _| live_track_ids.contains(track_id));
-
-            // Upload newly decoded frames for ALL active tracks simultaneously (mipmap_mode = None)!
             let main_paint_tracks = if idx == self.active_session_idx && self.page == Page::Remote {
                 collect_viewer_tile_specs(viewer)
                     .into_iter()
@@ -3132,121 +3483,8 @@ impl DesktopApp {
             } else {
                 Vec::new()
             };
-            let mut track_errors: Vec<(u16, String)> = Vec::new();
-            for (track_id, meta, slot) in viewer.remote.tracks.track_snapshots() {
-                let did = viewer
-                    .remote
-                    .session
-                    .track_config(track_id)
-                    .map_or(u32::from(track_id), |c| c.target_id as u32);
-                let binding = TrackBinding {
-                    track_id,
-                    target_id: did,
-                    generation: meta.generation,
-                };
-                if viewer.track_bindings.get(&track_id) != Some(&binding) {
-                    viewer.track_bindings.remove(&track_id);
-                    viewer.track_textures.remove(&track_id);
-                    viewer.track_sizes.remove(&track_id);
-                    viewer.track_rects.remove(&track_id);
-                }
-                viewer
-                    .remote
-                    .tracks
-                    .observe_decoded(track_id, slot.decoded());
-                let (window_binding, requested_generation, telemetry) =
-                    if viewer.satellites_open {
-                        (
-                            viewer.satellites.window_track_binding(did),
-                            viewer.satellites.window_generation(did),
-                            viewer.satellites.telemetry(did),
-                        )
-                    } else {
-                        (None, None, None)
-                    };
-                let upload = satellite_upload_binding(
-                    viewer.satellites_open,
-                    window_binding,
-                    track_id,
-                    meta.generation,
-                    requested_generation,
-                    telemetry,
-                    did,
-                );
-                let satellite_presented = upload.present_receipt;
-                apply_track_output_state(
-                    &viewer.remote.tracks,
-                    &mut viewer.remote.recovery,
-                    track_id,
-                    satellite_presented.is_some() || main_paint_tracks.contains(&track_id),
-                    satellite_presented,
-                    Instant::now(),
-                );
-                let tracking_sink = viewer.satellite_sink_tracks.contains(&track_id);
-                if viewer.satellites_open || tracking_sink {
-                    let sink = if upload.attach_sink {
-                        viewer.satellites.make_frame_sink_for(did, track_id)
-                    } else {
-                        None
-                    };
-                    update_satellite_slot_sink(
-                        &slot,
-                        track_id,
-                        sink,
-                        &mut viewer.satellite_sink_tracks,
-                    );
-                }
-                while let Some(ready) = slot.take() {
-                    let pts_us = ready.capture_pts_us;
-                    if pts_us > 0 {
-                        viewer
-                            .audio_player
-                            .clock()
-                            .record_track_video_pts(track_id, pts_us);
-                    }
-                    let size = (ready.width, ready.height);
-                    viewer.track_sizes.insert(track_id, size);
-                    let target_rect = viewer.track_rects.get(&track_id).map(|(_, r)| *r);
-                    let tex_options =
-                        select_texture_options(size, target_rect, ppp, viewer.scale_mode);
-                    match viewer.track_textures.get_mut(&track_id) {
-                        Some(tex) => tex.set(ready.image, tex_options),
-                        None => {
-                            let tex = self.ctx.load_texture(
-                                format!("remote-s{idx}-track-{track_id}"),
-                                ready.image,
-                                tex_options,
-                            );
-                            viewer.track_textures.insert(track_id, tex);
-                        }
-                    }
-                    viewer.remote.tracks.note_uploaded(track_id);
-                    viewer.track_bindings.insert(track_id, binding);
-                    let watermark = viewer.satellite_input_watermarks.entry(did).or_insert(
-                        SatelliteInputWatermark {
-                            track_id,
-                            track_generation: binding.generation,
-                            first_frame_pts_us: pts_us,
-                        },
-                    );
-                    if watermark.track_id != track_id
-                        || watermark.track_generation != binding.generation
-                    {
-                        *watermark = SatelliteInputWatermark {
-                            track_id,
-                            track_generation: binding.generation,
-                            first_frame_pts_us: pts_us,
-                        };
-                    } else if watermark.first_frame_pts_us == 0 && pts_us > 0 {
-                        // The first frame established this track generation; a later nonzero PTS
-                        // only fills in the watermark when the first frame reported none.
-                        watermark.first_frame_pts_us = pts_us;
-                    }
-                }
-                if let Some(error) = slot.error() {
-                    track_errors.push((track_id, error));
-                }
-            }
+            let track_errors =
+                viewer.update_track_frames(idx, &self.ctx, &main_paint_tracks, ppp);
 
             // A single display's decoder failure must not tear down the whole session: reset just
             // that track's decoder (rate-limited) and request a fresh keyframe for it.
@@ -3362,6 +3600,7 @@ impl DesktopApp {
             // and release every session that may still hold inputs sent to it.
             let old_route = self.target_route();
             let old_focus = self.input_targets.focus_owner();
+            self.release_dispatched_input_targets();
             if let Some(viewer) = self
                 .sessions
                 .iter_mut()
@@ -3380,7 +3619,8 @@ impl DesktopApp {
                 release_viewer_holds(viewer, false);
             }
         }
-        if satellite_gate_changed {
+        if satellite_gate_changed || release_dispatched_after_sync {
+            self.release_dispatched_input_targets();
             for viewer in &mut self.sessions {
                 release_viewer_holds(viewer, false);
             }
@@ -5001,9 +5241,10 @@ impl DesktopApp {
         } else {
             let multi_wall = placements.len() > 1;
             for tile in &placements {
-                let tile_arrived = current_track_binding(viewer, tile.track_id).is_some_and(
-                    |current| viewer.track_bindings.get(&tile.track_id) == Some(&current),
-                );
+                let current_binding = current_track_binding(viewer, tile.track_id);
+                let tile_arrived = current_binding.as_ref().is_some_and(|current| {
+                    viewer.track_bindings.get(&tile.track_id) == Some(current)
+                });
                 if tile_arrived {
                     viewer
                         .track_rects
@@ -5036,7 +5277,10 @@ impl DesktopApp {
                         egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
                         egui::Color32::WHITE,
                     );
-                    if viewer.remote.tracks.note_submitted(tile.track_id) {
+                    if viewer.remote.tracks.note_submitted(
+                        tile.track_id,
+                        current_binding.map(|binding| binding.generation).unwrap_or(0),
+                    ) {
                         viewer.remote.recovery.first_frame(Instant::now());
                     }
 
@@ -5603,6 +5847,26 @@ trait GrabbedEventSink {
     fn apply_operator_action(&mut self, action: OperatorHotkeyAction);
 }
 
+/// Keeps only local cleanup events that must still run after the grabber was disabled for this
+/// tick: remote key releases already recorded by the hook and `ReleaseCapture`.
+///
+/// Remote key presses and every other operator shortcut are dropped so a disabled grabber can
+/// never inject new remote-side operations while the input gate is closed.
+fn filter_grabbed_events_for_disabled_grabber(
+    events: impl IntoIterator<Item = GrabbedEvent>,
+) -> Vec<GrabbedEvent> {
+    events
+        .into_iter()
+        .filter(|event| {
+            matches!(
+                event,
+                GrabbedEvent::RemoteKey { pressed: false, .. }
+                    | GrabbedEvent::OperatorAction(OperatorHotkeyAction::ReleaseCapture)
+            )
+        })
+        .collect()
+}
+
 /// Delivers drained chord events strictly in arrival order.
 ///
 /// Contiguous remote keys accumulate into one batch that is flushed before every operator
@@ -5653,18 +5917,31 @@ impl GrabbedEventSink for DesktopApp {
 
     fn apply_operator_action(&mut self, action: OperatorHotkeyAction) {
         match action {
+            // Local cleanup exception: only releases local capture/grabber state.
             OperatorHotkeyAction::ReleaseCapture => self.release_captured_modifiers(),
+            // Local route exception: toggles the local broadcast scope and releases the
+            // previous target(s) itself without sending a remote payload.
             OperatorHotkeyAction::ToggleBroadcastAll => {
                 self.toggle_broadcast_input();
             }
+            // Remote-side shortcuts resolve their targets through `target_route()` so focus
+            // (focused satellite vs active tab) and satellite readiness gate them; an unready
+            // focused satellite yields no targets instead of falling back to the active tab.
             OperatorHotkeyAction::TogglePrivacyMode => {
-                self.toggle_active_privacy_mode();
+                for idx in self.routed_operator_target_indices() {
+                    if let Some(v) = self.sessions.get_mut(idx) {
+                        request_privacy_mode(v);
+                    }
+                }
             }
             OperatorHotkeyAction::PullRemoteClipboard => {
-                if let Some(v) = self.sessions.get_mut(self.active_session_idx)
-                    && v.remote.session.stats().state == SessionConnectionState::Connected
-                    && v.clipboard_policy != ClipboardPolicy::Disabled
-                {
+                for idx in self.routed_operator_target_indices() {
+                    let Some(v) = self.sessions.get_mut(idx) else {
+                        continue;
+                    };
+                    if v.clipboard_policy == ClipboardPolicy::Disabled {
+                        continue;
+                    }
                     v.allow_next_clipboard_pull = true;
                     let _ = v
                         .remote
@@ -5676,11 +5953,17 @@ impl GrabbedEventSink for DesktopApp {
                 self.push_local_clipboard_to_targets();
             }
             OperatorHotkeyAction::ToggleAudioMute => {
-                self.toggle_active_audio_mute();
+                for idx in self.routed_operator_target_indices() {
+                    self.toggle_audio_mute_for_index(idx);
+                }
             }
+            // Local window-management exception: resolves the focused satellite's session
+            // instead of the active tab and only opens/closes local native windows.
             OperatorHotkeyAction::ToggleNativeSatelliteWindows => {
                 self.toggle_active_satellite_windows();
             }
+            // Local window-management exception: toggles the focused satellite window's
+            // borderless fullscreen or the local cockpit viewport; sends no remote payload.
             OperatorHotkeyAction::ToggleFullscreen => {
                 // The global low-level hook swallows Ctrl+Alt+Shift+F even while a native
                 // satellite window has focus, so route it to that satellite when one is
@@ -5697,6 +5980,9 @@ impl GrabbedEventSink for DesktopApp {
             OperatorHotkeyAction::SendCtrlAltDel => {
                 self.send_target_control(ControlMessage::Power(HostPowerCommand::SendCtrlAltDel));
             }
+            // Local display-selection exception: resolves the focused satellite's session and
+            // switches the local layout/subscription (releasing held input first); not a
+            // direct remote payload.
             OperatorHotkeyAction::SelectDisplay(slot_num) => {
                 let all_at_once = self.cfg.multi_screen_all_at_once;
                 let session_ids: Vec<SessionId> =
@@ -6132,6 +6418,20 @@ trait SatelliteSyncBackend {
     ) -> Result<(), String>;
     /// Returns a frame sink for `display_id`'s current window, or `None` when absent.
     fn make_frame_sink(&self, display_id: u32) -> Option<RgbaFrameSink>;
+    /// Returns a frame sink only when the window's actual binding matches the complete
+    /// `(track_id, track_generation)` pair.
+    ///
+    /// Test backends that only model display availability keep the default delegation; the
+    /// real manager overrides this with the full binding check.
+    fn make_frame_sink_for(
+        &self,
+        display_id: u32,
+        track_id: u16,
+        track_generation: u64,
+    ) -> Option<RgbaFrameSink> {
+        let _ = (track_id, track_generation);
+        self.make_frame_sink(display_id)
+    }
     /// Returns the manager's final bindings after sync, including surviving rollback windows.
     /// Lightweight test backends may infer the target binding from sink availability; the real
     /// manager overrides this with its rollback-aware snapshot.
@@ -6184,6 +6484,15 @@ impl SatelliteSyncBackend for SatelliteWindowManager {
 
     fn make_frame_sink(&self, display_id: u32) -> Option<RgbaFrameSink> {
         SatelliteWindowManager::make_frame_sink(self, display_id)
+    }
+
+    fn make_frame_sink_for(
+        &self,
+        display_id: u32,
+        track_id: u16,
+        track_generation: u64,
+    ) -> Option<RgbaFrameSink> {
+        SatelliteWindowManager::make_frame_sink_for(self, display_id, track_id, track_generation)
     }
 
     fn window_track_bindings(
@@ -6480,6 +6789,89 @@ fn satellite_upload_binding(
     }
 }
 
+/// Readiness of one sampled track slot snapshot for UI upload and satellite binding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrackSlotReadiness {
+    /// No reliable configuration yet or the slot is not formally bound: preserve its frame.
+    Prebound,
+    /// The sampled slot generation was replaced before commit: abandon this sample.
+    Stale,
+    /// Configured, formally bound and current: upload under the confirmed target id.
+    Ready,
+}
+
+/// Decides whether one sampled track snapshot may upload and bind to its target display.
+///
+/// Coverage note: the `Prebound` branch is exercised by the loopback takeover tests, while
+/// `Stale` is only reachable when the slot generation is replaced between sampling and this
+/// call and has no direct unit test; the generation checks at every commit point are what
+/// keep a stale sample from being uploaded or bound.
+fn track_slot_readiness(
+    tracks: &MultiTrackSink,
+    configured_target_id: Option<u32>,
+    track_id: u16,
+    meta: &crate::viewer::TrackMetadata,
+) -> TrackSlotReadiness {
+    if configured_target_id.is_none() || !meta.bound {
+        return TrackSlotReadiness::Prebound;
+    }
+    if !track_output_generation_current(tracks, track_id, meta.generation) {
+        return TrackSlotReadiness::Stale;
+    }
+    TrackSlotReadiness::Ready
+}
+
+/// Returns whether `track_id`'s live decoder slot still belongs to `sampled_generation`.
+///
+/// Guards receipt, metric, watermark and sink commits against a decoder reset or track
+/// reconfiguration that replaced the slot after `track_snapshots` sampled it.
+fn track_output_generation_current(
+    tracks: &MultiTrackSink,
+    track_id: u16,
+    sampled_generation: u64,
+) -> bool {
+    tracks.track_generation(track_id) == Some(sampled_generation)
+}
+
+/// Replays the preserved pending frame of a prebound slot once to its newly bound satellite
+/// window.
+///
+/// Returns `true` when the frame was forwarded. The sink and window must already be bound to
+/// the same `(track_id, track_generation)` with a nonzero requested window generation.
+#[allow(clippy::too_many_arguments)]
+fn replay_prebound_takeover_frame(
+    satellites: &SatelliteWindowManager,
+    attach_sink: bool,
+    display_id: u32,
+    track_id: u16,
+    track_generation: u64,
+    window_binding: Option<(u16, u64)>,
+    requested_generation: Option<u64>,
+    ready: &crate::decode::ReadyFrame,
+) -> bool {
+    if !attach_sink
+        || window_binding != Some((track_id, track_generation))
+        || !requested_generation.is_some_and(|generation| generation != 0)
+    {
+        return false;
+    }
+    let rgba = color_image_rgba(&ready.image);
+    satellites
+        .present_rgba(
+            display_id,
+            ready.width,
+            ready.height,
+            &rgba,
+            ready.capture_pts_us,
+        )
+        .is_ok()
+}
+
+/// Returns an owned RGBA8 copy of a decoded egui image for satellite replay.
+fn color_image_rgba(image: &egui::ColorImage) -> Vec<u8> {
+    image.as_raw().to_vec()
+}
+
 /// Installs or clears one track slot's satellite sink and updates the tracked sink set.
 fn update_satellite_slot_sink(
     slot: &FrameSlot,
@@ -6671,6 +7063,7 @@ fn sync_satellite_windows_with_report(
     displays: &[DisplayDescriptor],
     mapping_report: Option<&DisplayMappingReport>,
     track_displays: &[(u16, u32, u64)],
+    track_snapshot_generations: Option<&[(u16, u64)]>,
     previous_sink_tracks: &BTreeSet<u16>,
     mut set_sink: impl FnMut(u16, Option<RgbaFrameSink>),
     mut request_keyframe: impl FnMut(u16),
@@ -6720,7 +7113,22 @@ fn sync_satellite_windows_with_report(
         let sink = actual_bindings
             .iter()
             .find(|&&(actual_track, _, _)| actual_track == track_id)
-            .and_then(|&(_, display_id, _)| backend.make_frame_sink(display_id));
+            .and_then(|&(actual_track, display_id, track_generation)| {
+                // Only wire a sink when the sampled slot generation still equals the window's
+                // surviving actual binding generation. A same-track generation change clears
+                // the sink instead of feeding new-generation frames into the old binding.
+                if let Some(snapshot_generations) = track_snapshot_generations
+                    && !snapshot_generations.iter().any(
+                        |&(snapshot_track, snapshot_generation)| {
+                            snapshot_track == actual_track
+                                && snapshot_generation == track_generation
+                        },
+                    )
+                {
+                    return None;
+                }
+                backend.make_frame_sink_for(display_id, actual_track, track_generation)
+            });
         set_sink(track_id, sink);
     }
     SatelliteSyncReport {
@@ -6744,6 +7152,7 @@ fn sync_satellite_windows_with(
         displays,
         mapping_report,
         track_displays,
+        None,
         &BTreeSet::new(),
         set_sink,
         request_keyframe,
@@ -6844,12 +7253,17 @@ fn sync_satellite_windows_with_preferred(
     }
     let previous_sink_tracks = viewer.satellite_sink_tracks.clone();
     let snapshots = viewer.remote.tracks.track_snapshots();
+    let snapshot_generations: Vec<(u16, u64)> = snapshots
+        .iter()
+        .map(|(track_id, meta, _)| (*track_id, meta.generation))
+        .collect();
     let mut next_sink_tracks = previous_sink_tracks.clone();
     let report = sync_satellite_windows_with_report(
         &mut viewer.satellites,
         &displays,
         mapping_report.as_ref(),
         &track_bindings,
+        Some(&snapshot_generations),
         &previous_sink_tracks,
         |track_id, sink| match snapshots.iter().find(|(tid, _, _)| *tid == track_id) {
             Some((_, _, slot)) => {
@@ -7050,16 +7464,24 @@ pub fn format_route_tier_badge(tier: Option<TransportTier>) -> &'static str {
 /// window confirms a newly presented frame.
 ///
 /// Main-window paint submissions already drive `RecoveryState::first_frame` from the canvas;
-/// satellite-only output must advance the same first-frame and recovery state.
+/// satellite-only output must advance the same first-frame and recovery state. The commit is
+/// rejected unless the live slot still belongs to `expected_generation` under the tracks lock.
 fn apply_track_output_state(
     tracks: &MultiTrackSink,
     recovery: &mut RecoveryState,
     track_id: u16,
+    expected_generation: u64,
     visible: bool,
     satellite_presented: Option<PresentReceipt>,
     now: Instant,
 ) -> bool {
-    let presented = tracks.update_output_state(track_id, visible, satellite_presented, now);
+    let presented = tracks.update_output_state(
+        track_id,
+        expected_generation,
+        visible,
+        satellite_presented,
+        now,
+    );
     if presented {
         recovery.first_frame(now);
     }
@@ -8508,6 +8930,7 @@ mod tests {
             &displays,
             None,
             &track_displays,
+            None,
             &previous_sink_tracks,
             |track_id, sink| sink_calls.push((track_id, sink.is_some())),
             |_track_id| {},
@@ -9634,7 +10057,9 @@ mod tests {
             },
             100,
         );
-        sink.note_uploaded(7);
+        let generation = sink.track_generation(7).expect("track generation");
+        assert_ne!(generation, 0);
+        sink.note_uploaded(7, generation);
 
         let base = Instant::now();
         let mut recovery = RecoveryState::new("lan".into(), base);
@@ -9650,6 +10075,7 @@ mod tests {
             &sink,
             &mut recovery,
             7,
+            generation,
             true,
             Some(awaiting_receipt),
             base,
@@ -9669,6 +10095,7 @@ mod tests {
             &sink,
             &mut recovery,
             7,
+            generation,
             true,
             Some(first_receipt),
             first_present,
@@ -9686,6 +10113,7 @@ mod tests {
             &sink,
             &mut recovery,
             7,
+            generation,
             true,
             Some(PresentReceipt {
                 generation: first_receipt.generation,
@@ -9706,6 +10134,7 @@ mod tests {
             &sink,
             &mut recovery,
             7,
+            generation,
             true,
             Some(replaced_receipt),
             replaced_at,
@@ -9728,6 +10157,7 @@ mod tests {
             &sink,
             &mut recovery,
             7,
+            generation,
             true,
             Some(rebuilt_receipt),
             rebuilt_present_at,
@@ -9787,7 +10217,10 @@ mod tests {
                 },
                 100,
             );
-            sink.note_uploaded(7);
+            let generation = sink.track_generation(7).expect("track generation");
+            assert_ne!(generation, 0);
+            sink.note_uploaded(7, generation);
+            generation
         };
 
         // The old track already presented 600 frames in window generation 1.
@@ -9801,7 +10234,7 @@ mod tests {
             }
         );
         let old_sink = test_sink();
-        push_frame(&old_sink);
+        let old_generation = push_frame(&old_sink);
         let base = Instant::now();
         let mut old_recovery = RecoveryState::new("lan".into(), base);
         old_recovery.authenticating(base);
@@ -9810,6 +10243,7 @@ mod tests {
             &old_sink,
             &mut old_recovery,
             7,
+            old_generation,
             true,
             Some(old_receipt),
             base,
@@ -9829,7 +10263,7 @@ mod tests {
         // The rebuilt track's first observation must not turn the old window total into a
         // present receipt or advance first_frame.
         let new_sink = test_sink();
-        push_frame(&new_sink);
+        let new_generation = push_frame(&new_sink);
         let mut recovery = RecoveryState::new("lan".into(), base);
         recovery.authenticating(base);
         recovery.authenticated(base);
@@ -9838,6 +10272,7 @@ mod tests {
             &new_sink,
             &mut recovery,
             7,
+            new_generation,
             true,
             Some(reset_receipt),
             reset_at,
@@ -9861,6 +10296,7 @@ mod tests {
             &new_sink,
             &mut recovery,
             7,
+            new_generation,
             true,
             Some(first_receipt),
             presented_at,
@@ -9879,6 +10315,7 @@ mod tests {
             &new_sink,
             &mut recovery,
             7,
+            new_generation,
             true,
             Some(first_receipt),
             repeated_at,
@@ -11153,6 +11590,7 @@ mod tests {
             &displays,
             None,
             &target_bindings,
+            None,
             &BTreeSet::new(),
             |track_id, sink| {
                 sink_calls.push((track_id, sink.is_some()));
@@ -11746,6 +12184,7 @@ mod tests {
             &displays,
             None,
             &target_bindings,
+            None,
             &previous_sink_tracks,
             |track_id, sink| sink_calls.push((track_id, sink.is_some())),
             |track_id| keyframes.push(track_id),
@@ -11771,8 +12210,9 @@ mod tests {
             Some((requested_generation, 7, 3)),
             "the cached frame is replayed under the rollback generation and binding"
         );
-        assert!(backend.manager.make_frame_sink_for(10, 8).is_none());
-        assert!(backend.manager.make_frame_sink_for(10, 7).is_some());
+        assert!(backend.manager.make_frame_sink_for(10, 8, 1).is_none());
+        assert!(backend.manager.make_frame_sink_for(10, 7, 3).is_some());
+        assert!(backend.manager.make_frame_sink_for(10, 7, 1).is_none());
         assert_eq!(
             sink_calls,
             vec![(8, false), (2, false), (7, true), (8, false), (9, false)],
@@ -11799,6 +12239,10 @@ mod tests {
                 100,
             );
         }
+        let generation = sink.track_generation(7).expect("track 7 generation");
+        assert_ne!(generation, 0);
+        let target_generation = sink.track_generation(8).expect("track 8 generation");
+        assert_ne!(target_generation, 0);
         let base = Instant::now();
         let mut recovery = RecoveryState::new("lan".into(), base);
         recovery.authenticating(base);
@@ -11820,6 +12264,7 @@ mod tests {
             &sink,
             &mut recovery,
             8,
+            target_generation,
             false,
             target_upload.present_receipt,
             base,
@@ -11852,6 +12297,7 @@ mod tests {
             &sink,
             &mut recovery,
             7,
+            generation,
             true,
             source_old.present_receipt,
             base,
@@ -11947,6 +12393,7 @@ mod tests {
             &sink,
             &mut recovery,
             7,
+            generation,
             true,
             source_presented.present_receipt,
             presented_at,
@@ -11973,6 +12420,7 @@ mod tests {
             &sink,
             &mut recovery,
             8,
+            target_generation,
             false,
             target_after.present_receipt,
             presented_at,
@@ -11982,5 +12430,1219 @@ mod tests {
             .expect("target metrics after source present");
         assert_eq!(target_after_metrics.presented_history_total, 0);
         assert!(!target_after_metrics.has_present_receipt);
+    }
+
+    #[test]
+    fn stale_track_generation_output_state_does_not_advance_recovery() {
+        use crate::viewer::EncodedChunk;
+        use crate::viewer::track_metrics::test_sink;
+        use bytes::Bytes;
+        use prismadesk_proto::{ChromaFormat, VideoCodec};
+
+        let sink = test_sink();
+        let chunk = |frame_id: u32| EncodedChunk {
+            track_id: 7,
+            frame_id,
+            bitstream: Bytes::from_static(&[0]),
+            aux_chroma_bitstream: None,
+            width: 640,
+            height: 480,
+            is_keyframe: true,
+            is_intra_refresh: false,
+            codec: VideoCodec::Hevc,
+            chroma: ChromaFormat::Yuv420,
+        };
+        sink.push_chunk(chunk(1), 100);
+        let sampled_generation = sink.track_generation(7).expect("sampled generation");
+        assert_ne!(sampled_generation, 0);
+
+        // The slot is rebuilt between the UI sampling its metadata and committing output state.
+        assert!(sink.reset_track(7));
+        sink.push_chunk(chunk(2), 200);
+        let rebuilt_generation = sink.track_generation(7).expect("rebuilt generation");
+        assert_ne!(rebuilt_generation, sampled_generation);
+
+        let base = Instant::now();
+        let mut recovery = RecoveryState::new("lan".into(), base);
+        recovery.authenticating(base);
+        recovery.authenticated(base);
+        assert_eq!(recovery.phase(), ConnectionPhase::AwaitingFirstFrame);
+        let receipt = Some(PresentReceipt {
+            generation: 1,
+            total: 1,
+        });
+        let stale_at = base + Duration::from_millis(16);
+        assert!(
+            !apply_track_output_state(
+                &sink,
+                &mut recovery,
+                7,
+                sampled_generation,
+                true,
+                receipt,
+                stale_at,
+            ),
+            "a stale sampled generation must not commit output state"
+        );
+        assert_eq!(
+            recovery.phase(),
+            ConnectionPhase::AwaitingFirstFrame,
+            "a stale generation must never advance first-frame recovery"
+        );
+        let stale_metrics = sink.track_metrics_at(7, stale_at).expect("rebuilt metrics");
+        assert_eq!(stale_metrics.presented.total, 0);
+        assert_eq!(stale_metrics.presented_history_total, 0);
+        assert!(!stale_metrics.has_present_receipt);
+
+        // The rebuilt slot's own generation commits normally.
+        let fresh_at = base + Duration::from_millis(32);
+        assert!(apply_track_output_state(
+            &sink,
+            &mut recovery,
+            7,
+            rebuilt_generation,
+            true,
+            receipt,
+            fresh_at,
+        ));
+        assert_eq!(recovery.phase(), ConnectionPhase::Displaying);
+        let fresh_metrics = sink.track_metrics_at(7, fresh_at).expect("fresh metrics");
+        assert_eq!(fresh_metrics.presented.total, 1);
+        assert_eq!(fresh_metrics.presented_history_total, 1);
+        assert!(fresh_metrics.has_present_receipt);
+    }
+
+    /// Polls `condition` until it holds or `timeout` elapses.
+    #[cfg(windows)]
+    async fn wait_until_within(
+        timeout: Duration,
+        label: &str,
+        mut condition: impl FnMut() -> bool,
+    ) {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if condition() {
+                return;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for {label}");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// Creates a multi-track sink whose spawner yields a fresh `FrameSlot` per track and keeps
+    /// every slot so tests can publish decoded frames through the real session callbacks.
+    #[cfg(windows)]
+    fn takeover_test_tracks() -> (
+        Arc<MultiTrackSink>,
+        Arc<std::sync::atomic::AtomicUsize>,
+        Arc<Mutex<Vec<Arc<FrameSlot>>>>,
+    ) {
+        use crate::viewer::{EncodedChunk, TrackFrameSender};
+        use std::sync::atomic::AtomicUsize;
+
+        let spawns = Arc::new(AtomicUsize::new(0));
+        let spawn_counter = Arc::clone(&spawns);
+        let slots: Arc<Mutex<Vec<Arc<FrameSlot>>>> = Arc::new(Mutex::new(Vec::new()));
+        let slot_sink = Arc::clone(&slots);
+        let tracks = MultiTrackSink::with_spawner(Arc::new(move |_track_id| {
+            spawn_counter.fetch_add(1, Ordering::SeqCst);
+            let slot = FrameSlot::new(None);
+            slot_sink.lock().push(Arc::clone(&slot));
+            let (tx, _rx) = std_mpsc::channel::<EncodedChunk>();
+            (TrackFrameSender::unbounded(tx), slot, None)
+        }));
+        (tracks, spawns, slots)
+    }
+
+    /// Builds a `Viewer` around an established loopback session and its real callbacks.
+    #[cfg(windows)]
+    #[allow(clippy::too_many_arguments)]
+    fn test_viewer_for(
+        route: Route,
+        session: Arc<prismadesk_client_core::ClientSession>,
+        tracks: Arc<MultiTrackSink>,
+        events: Arc<Mutex<Vec<UiEvent>>>,
+        clipboard_inbox: Arc<Mutex<std::collections::VecDeque<ClipboardPayload>>>,
+        audio_rx: std_mpsc::Receiver<prismadesk_proto::AudioPacket>,
+        audio_packets_received: Arc<std::sync::atomic::AtomicU64>,
+        audio_packets_dropped: Arc<std::sync::atomic::AtomicU64>,
+        audio_last_pts_us: Arc<std::sync::atomic::AtomicU64>,
+    ) -> Viewer {
+        let retry_request = ConnectRequest {
+            route: route.clone(),
+            password: "pw".into(),
+            label: "host".into(),
+            pinned_host_pubkey: None,
+        };
+        let recovery_key = RecoveryKey::new(&route, 1);
+        let remote = crate::viewer::test_viewer_session(
+            session,
+            tracks,
+            RemoteCursorSlot::new(None),
+            events,
+            clipboard_inbox,
+            audio_rx,
+            audio_packets_received,
+            audio_packets_dropped,
+            audio_last_pts_us,
+            retry_request,
+        );
+        let layout_mode = MonitorLayoutMode::SingleDisplay(10);
+        let (sat_tx, sat_rx) = std_mpsc::channel();
+        Viewer {
+            session_id: SessionId(1),
+            recovery_key,
+            remote,
+            cursor_texture: None,
+            label: "host".into(),
+            route: route.describe(),
+            track_textures: BTreeMap::new(),
+            track_bindings: BTreeMap::new(),
+            track_sizes: BTreeMap::new(),
+            track_rects: BTreeMap::new(),
+            layout_mode,
+            display_switch: display_switch::DisplaySwitchState::new(selection_from_layout(
+                layout_mode,
+            )),
+            scale_mode: ScaleMode::FitWindow,
+            captured: false,
+            pointer: PointerTracker::default(),
+            held_inputs: HeldInputTracker::new(),
+            audio_player: AudioPlayer::spawn_headless(AvSyncClock::new()),
+            satellites: SatelliteWindowManager::new(sat_tx),
+            satellites_rx: sat_rx,
+            satellites_open: true,
+            satellite_track_displays: Vec::new(),
+            satellite_track_bindings: Vec::new(),
+            satellite_closed_displays: BTreeSet::new(),
+            satellite_input_watermarks: BTreeMap::new(),
+            satellite_input_gate: None,
+            satellite_sync_backoff: SatelliteSyncBackoff::default(),
+            satellite_sink_tracks: BTreeSet::new(),
+            last_cursor_key_sent: None,
+            surface_id: 10,
+            last_topology_display_ids: vec![10],
+            privacy_mode_active: false,
+            privacy: PrivacyModeState::default(),
+            audio_enabled: false,
+            clipboard_policy: ClipboardPolicy::Bidirectional,
+            allow_next_clipboard_pull: false,
+            last_clipboard_chars: None,
+            track_error_reset_at: BTreeMap::new(),
+        }
+    }
+
+    /// Real loopback session wired through `build_callbacks` into a test `Viewer`.
+    #[cfg(windows)]
+    struct TakeoverTestRig {
+        viewer: Viewer,
+        session: Arc<prismadesk_client_core::ClientSession>,
+        host_tx: Arc<prismadesk_net::HybridSessionTransport>,
+        tracks: Arc<MultiTrackSink>,
+        spawns: Arc<std::sync::atomic::AtomicUsize>,
+        slots: Arc<Mutex<Vec<Arc<FrameSlot>>>>,
+        events: Arc<Mutex<Vec<UiEvent>>>,
+    }
+
+    /// Establishes a real `ClientSession` over in-process loopback UDP with the same callback
+    /// wiring the desktop app uses (`build_callbacks`) and wraps it in a test `Viewer`.
+    #[cfg(windows)]
+    async fn established_takeover_rig() -> TakeoverTestRig {
+        use crate::viewer::build_callbacks;
+        use prismadesk_client_core::{
+            ClientCodecCapabilitiesSpec, ClientSession, SeamlessStateStore,
+        };
+        use prismadesk_net::{HybridSessionTransport, InboundMediaEvent, SessionCipher};
+        use prismadesk_proto::{DisplayTopology, NatType, SessionViewMode};
+        use std::collections::VecDeque;
+        use std::net::SocketAddr;
+        use std::sync::atomic::AtomicU64;
+
+        let (tracks, spawns, slots) = takeover_test_tracks();
+        let events: Arc<Mutex<Vec<UiEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let clipboard_inbox = Arc::new(Mutex::new(VecDeque::new()));
+        let (audio_tx, audio_rx) = std_mpsc::sync_channel(4);
+        let audio_packets_received = Arc::new(AtomicU64::new(0));
+        let audio_packets_dropped = Arc::new(AtomicU64::new(0));
+        let audio_last_pts_us = Arc::new(AtomicU64::new(0));
+        let callbacks = build_callbacks(
+            Arc::clone(&tracks),
+            Arc::clone(&events),
+            None,
+            Arc::clone(&clipboard_inbox),
+            audio_tx,
+            Arc::clone(&audio_packets_received),
+            Arc::clone(&audio_packets_dropped),
+            Arc::clone(&audio_last_pts_us),
+        );
+
+        let session_id = 0x7461_6b65_6f76_6572u64;
+        let client_identity = DeviceIdentity::generate();
+        let host_identity = DeviceIdentity::generate();
+        let client_sock = Arc::new(
+            HybridSessionTransport::bind_dual_stack_any().expect("client loopback socket"),
+        );
+        let host_sock = Arc::new(
+            HybridSessionTransport::bind_dual_stack_any().expect("host loopback socket"),
+        );
+        let client_addr: SocketAddr = format!(
+            "127.0.0.1:{}",
+            client_sock.local_addr().expect("client local addr").port()
+        )
+        .parse()
+        .expect("client loopback addr");
+        let host_addr: SocketAddr = format!(
+            "127.0.0.1:{}",
+            host_sock.local_addr().expect("host local addr").port()
+        )
+        .parse()
+        .expect("host loopback addr");
+        let client_cipher = Arc::new(
+            SessionCipher::from_ecdh(
+                &client_identity,
+                &host_identity.public_bytes(),
+                session_id,
+                true,
+            )
+            .expect("client cipher"),
+        );
+        let host_cipher = Arc::new(
+            SessionCipher::from_ecdh(
+                &host_identity,
+                &client_identity.public_bytes(),
+                session_id,
+                false,
+            )
+            .expect("host cipher"),
+        );
+        let client_tx = Arc::new(HybridSessionTransport::new(
+            client_sock,
+            session_id,
+            "client",
+            client_cipher,
+            11,
+        ));
+        let host_tx = Arc::new(HybridSessionTransport::new(
+            host_sock,
+            session_id,
+            "host",
+            host_cipher,
+            11,
+        ));
+        client_tx.set_direct_peer(host_addr, TransportTier::LanDirect);
+        host_tx.set_direct_peer(client_addr, TransportTier::LanDirect);
+        let initial_path = client_tx.active_path().expect("initial loopback path");
+
+        let session = ClientSession::from_established_transport(
+            client_tx,
+            session_id,
+            "host".into(),
+            "client".into(),
+            NatType::OpenInternet,
+            initial_path,
+            "pw".into(),
+            SessionViewMode::FullDesktop {
+                active_display_ids: vec![10],
+            },
+            ClientCodecCapabilitiesSpec::default(),
+            Arc::new(SeamlessStateStore::new()),
+            callbacks,
+        )
+        .await
+        .expect("established loopback transport must build a session");
+
+        let authenticate = tokio::time::timeout(Duration::from_secs(2), host_tx.recv_event())
+            .await
+            .expect("Authenticate timeout")
+            .expect("Authenticate event");
+        assert!(matches!(
+            authenticate,
+            InboundMediaEvent::Control(ControlMessage::Authenticate { .. })
+        ));
+        host_tx
+            .send_control(&ControlMessage::AuthResult {
+                accepted: true,
+                reason: "ok".into(),
+                host_gpu_name: "PrismaDesk Loopback Host".into(),
+                topology: Some(DisplayTopology {
+                    displays: vec![DisplayDescriptor {
+                        display_id: 10,
+                        name: "DISPLAY10".into(),
+                        gpu_adapter_name: "test".into(),
+                        is_primary: true,
+                        is_virtual_idd: false,
+                        is_seamless_sandbox: false,
+                        desktop_x: 0,
+                        desktop_y: 0,
+                        width: 1920,
+                        height: 1080,
+                        refresh_hz: 60,
+                        dpi_scale_percent: 100,
+                        hdr_enabled: false,
+                    }],
+                    privacy_blank_screen: false,
+                }),
+            })
+            .await
+            .expect("send AuthResult");
+        wait_until_within(
+            Duration::from_secs(2),
+            "session reaches Connected",
+            || session.stats().state == SessionConnectionState::Connected,
+        )
+        .await;
+
+        let route = Route::Lan {
+            addr: host_addr,
+            host_device_id: "host".into(),
+            host_pubkey_x25519: None,
+        };
+        let viewer = test_viewer_for(
+            route,
+            Arc::clone(&session),
+            Arc::clone(&tracks),
+            Arc::clone(&events),
+            clipboard_inbox,
+            audio_rx,
+            audio_packets_received,
+            audio_packets_dropped,
+            audio_last_pts_us,
+        );
+        TakeoverTestRig {
+            viewer,
+            session,
+            host_tx,
+            tracks,
+            spawns,
+            slots,
+            events,
+        }
+    }
+
+    /// Sends one keyframe through the real host transport as an encrypted FEC video shard.
+    #[cfg(windows)]
+    async fn send_test_video_frame(
+        host: &prismadesk_net::HybridSessionTransport,
+        track_id: u16,
+        frame_id: u32,
+        format_tag: u16,
+        payload: &[u8],
+    ) {
+        use prismadesk_net::FecVideoPacketizer;
+
+        let shards = FecVideoPacketizer::new(0)
+            .packetize_frame(track_id, 0, frame_id, true, false, 700, format_tag, payload)
+            .expect("packetize loopback video frame");
+        for shard in shards {
+            host.send_video_shard(&shard)
+                .await
+                .expect("send loopback video shard");
+        }
+    }
+
+    /// Waits until the simulated host observes both keyframe-recovery messages for `track_id`.
+    #[cfg(windows)]
+    async fn wait_for_host_video_feedback(
+        host: &prismadesk_net::HybridSessionTransport,
+        track_id: u16,
+        timeout: Duration,
+    ) -> (bool, bool) {
+        use prismadesk_net::InboundMediaEvent;
+        use prismadesk_proto::VideoFeedback;
+
+        let deadline = Instant::now() + timeout;
+        let mut invalidated = false;
+        let mut keyframe_requested = false;
+        while !(invalidated && keyframe_requested) {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(remaining, host.recv_event()).await {
+                Ok(Ok(InboundMediaEvent::Control(ControlMessage::VideoFeedback(
+                    VideoFeedback::InvalidateReferenceFrame { track_id: id, .. },
+                )))) if id == track_id => invalidated = true,
+                Ok(Ok(InboundMediaEvent::Control(ControlMessage::VideoFeedback(
+                    VideoFeedback::RequestKeyframe { track_id: id },
+                )))) if id == track_id => keyframe_requested = true,
+                Ok(Ok(_)) => {}
+                Ok(Err(_)) | Err(_) => break,
+            }
+        }
+        (invalidated, keyframe_requested)
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn compatible_takeover_without_intermediate_ui_poll_replays_pending_frame_once() {
+        use crate::satellite_win::{SatelliteDisplaySpec, synthetic_monitor};
+        use prismadesk_client_core::encode_format_tag;
+        use prismadesk_proto::{
+            ChromaFormat, ColorBitDepth, EncodeQualityMode, VideoCodec, VideoTrackConfig,
+        };
+
+        let mut rig = established_takeover_rig().await;
+        let format_tag = encode_format_tag(VideoCodec::Hevc, ChromaFormat::Yuv420);
+
+        // Media arrives before the reliable configuration, creating an unbound pre-bound slot.
+        send_test_video_frame(
+            rig.host_tx.as_ref(),
+            7,
+            1,
+            format_tag,
+            &[0, 0, 0, 1, 0x65, 0x11],
+        )
+        .await;
+        wait_until_within(
+            Duration::from_secs(2),
+            "pre-bound frame creates a decoder slot",
+            || rig.tracks.track_metadata(7).is_some(),
+        )
+        .await;
+        let prebound = rig.tracks.track_metadata(7).expect("pre-bound metadata");
+        assert_ne!(prebound.generation, 0);
+        assert!(!prebound.bound);
+        assert_eq!((prebound.width, prebound.height), (1920, 1080));
+        assert_eq!(rig.spawns.load(Ordering::SeqCst), 1);
+        let prebound_slot = rig.tracks.slot_for(7).expect("pre-bound slot");
+        {
+            let slots = rig.slots.lock();
+            assert_eq!(slots.len(), 1);
+            assert!(Arc::ptr_eq(&prebound_slot, &slots[0]));
+        }
+        prebound_slot.publish_color32_with_meta(
+            7,
+            1,
+            500,
+            2,
+            2,
+            vec![egui::Color32::from_rgb(10, 20, 30); 4],
+        );
+        assert_eq!(prebound_slot.decoded(), 1);
+
+        // The matching configuration arrives immediately after the media with no UI poll between.
+        let config = VideoTrackConfig {
+            track_id: 7,
+            target_id: 10,
+            codec: VideoCodec::Hevc,
+            chroma: ChromaFormat::Yuv420,
+            bit_depth: ColorBitDepth::Bit8Sdr,
+            quality_mode: EncodeQualityMode::VisualLossless444,
+            width: 1920,
+            height: 1080,
+            target_fps: 60,
+            max_bitrate_kbps: 20_000,
+            intra_refresh: false,
+        };
+        rig.host_tx
+            .send_control(&ControlMessage::ConfigureVideoTrack(config))
+            .await
+            .expect("send compatible ConfigureVideoTrack");
+        wait_until_within(
+            Duration::from_secs(2),
+            "compatible takeover binds the pre-bound slot",
+            || {
+                rig.session.track_config(7).is_some()
+                    && rig
+                        .tracks
+                        .track_metadata(7)
+                        .is_some_and(|meta| meta.bound)
+                    && rig
+                        .events
+                        .lock()
+                        .iter()
+                        .any(|event| matches!(event, UiEvent::VideoTrackConfigured { .. }))
+            },
+        )
+        .await;
+
+        {
+            let recorded = rig.events.lock();
+            let configured: Vec<UiEvent> = recorded
+                .iter()
+                .filter(|event| matches!(event, UiEvent::VideoTrackConfigured { .. }))
+                .cloned()
+                .collect();
+            assert!(matches!(
+                configured.as_slice(),
+                [UiEvent::VideoTrackConfigured {
+                    track_id: 7,
+                    reset_decoder: false,
+                }]
+            ));
+        }
+        let bound = rig.tracks.track_metadata(7).expect("bound metadata");
+        assert!(bound.bound);
+        assert!(bound.generation > prebound.generation);
+        assert_eq!(rig.spawns.load(Ordering::SeqCst), 1);
+        assert!(Arc::ptr_eq(
+            &prebound_slot,
+            &rig.tracks.slot_for(7).expect("retained slot")
+        ));
+        assert_eq!(
+            prebound_slot.decoded(),
+            1,
+            "the pre-bound pending frame survives until the UI polls"
+        );
+
+        let spec = |track_generation: u64| SatelliteDisplaySpec {
+            display_id: 10,
+            track_id: 7,
+            track_generation,
+            name: "DISPLAY10".into(),
+            width: 2,
+            height: 2,
+            refresh_hz: 60,
+        };
+        rig.viewer.satellites.test_insert_window(
+            spec(bound.generation),
+            synthetic_monitor(),
+            1,
+            0,
+        );
+        assert_eq!(
+            rig.viewer.satellites.window_track_binding(10),
+            Some((7, bound.generation))
+        );
+        let requested_generation = rig
+            .viewer
+            .satellites
+            .window_generation(10)
+            .expect("satellite window generation");
+        assert_eq!(requested_generation, 1);
+
+        // The first UI frame drives the real viewer path without the UI ever sampling Prebound.
+        let ctx = egui::Context::default();
+        let track_errors = rig.viewer.update_track_frames(0, &ctx, &[7], 1.0);
+        assert!(track_errors.is_empty());
+        assert_eq!(
+            rig.viewer.satellites.test_latest_frame(10),
+            Some((requested_generation, 7, bound.generation)),
+            "the preserved pending frame is replayed once to the rebound satellite window"
+        );
+        assert!(rig.viewer.track_textures.contains_key(&7));
+        assert_eq!(
+            rig.viewer.track_bindings.get(&7),
+            Some(&TrackBinding {
+                track_id: 7,
+                target_id: 10,
+                generation: bound.generation,
+            })
+        );
+        assert_eq!(rig.viewer.track_sizes.get(&7), Some(&(2, 2)));
+        assert_eq!(
+            rig.viewer.satellite_input_watermarks.get(&10),
+            Some(&SatelliteInputWatermark {
+                track_id: 7,
+                track_generation: bound.generation,
+                first_frame_pts_us: 500,
+            })
+        );
+        assert!(rig.viewer.satellite_sink_tracks.contains(&7));
+        assert!(
+            prebound_slot.take().is_none(),
+            "the preserved frame was taken once"
+        );
+        assert!(
+            !rig.tracks.take_takeover_replay(7, bound.generation),
+            "the takeover replay marker is consumed exactly once"
+        );
+        let after_first_poll = rig.tracks.track_metrics(7).expect("track metrics");
+        assert_eq!(after_first_poll.received.total, 1);
+        assert_eq!(after_first_poll.decoded.total, 1);
+        assert_eq!(after_first_poll.uploaded.total, 1);
+        assert_eq!(
+            rig.viewer.remote.recovery.phase(),
+            ConnectionPhase::AwaitingFirstFrame
+        );
+
+        // A frame published after sink attachment is delivered by the sink alone; clearing the
+        // mailbox before the next poll proves the second frame is never replayed explicitly.
+        assert_eq!(
+            rig.viewer.satellites.test_take_recent_frame(10),
+            Some((requested_generation, 7, bound.generation))
+        );
+        assert_eq!(rig.viewer.satellites.test_latest_frame(10), None);
+        rig.viewer
+            .satellites
+            .test_record_present(10, requested_generation, 500);
+        prebound_slot.publish_color32_with_meta(
+            7,
+            2,
+            600,
+            2,
+            2,
+            vec![egui::Color32::from_rgb(40, 50, 60); 4],
+        );
+        assert_eq!(prebound_slot.decoded(), 2);
+        assert_eq!(
+            rig.viewer.satellites.test_latest_frame(10),
+            Some((requested_generation, 7, bound.generation)),
+            "the attached sink delivers post-takeover frames without any UI poll"
+        );
+        assert_eq!(
+            rig.viewer.satellites.test_take_recent_frame(10),
+            Some((requested_generation, 7, bound.generation))
+        );
+        let track_errors = rig.viewer.update_track_frames(0, &ctx, &[7], 1.0);
+        assert!(track_errors.is_empty());
+        assert_eq!(
+            rig.viewer.satellites.test_latest_frame(10),
+            None,
+            "the second frame is uploaded through the normal slot path, not replayed again"
+        );
+        assert_eq!(
+            rig.viewer.satellite_input_watermarks.get(&10),
+            Some(&SatelliteInputWatermark {
+                track_id: 7,
+                track_generation: bound.generation,
+                first_frame_pts_us: 500,
+            }),
+            "a later frame never rewrites the first-frame watermark"
+        );
+        assert_eq!(
+            rig.viewer.remote.recovery.phase(),
+            ConnectionPhase::Displaying
+        );
+        let after_present = rig.tracks.track_metrics(7).expect("track metrics");
+        assert_eq!(after_present.decoded.total, 2);
+        assert_eq!(after_present.uploaded.total, 2);
+        assert_eq!(after_present.presented.total, 1);
+        assert_eq!(after_present.presented_history_total, 1);
+        assert!(
+            rig.events
+                .lock()
+                .iter()
+                .filter(|event| matches!(event, UiEvent::VideoTrackConfigured { .. }))
+                .count()
+                == 1,
+            "no duplicate configuration event is emitted for the same takeover"
+        );
+        rig.session.disconnect();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn non_default_geometry_restart_discards_prebound_slot_and_recovers_from_new_keyframe() {
+        use crate::satellite_win::{SatelliteDisplaySpec, synthetic_monitor};
+        use prismadesk_client_core::encode_format_tag;
+        use prismadesk_proto::{
+            ChromaFormat, ColorBitDepth, EncodeQualityMode, VideoCodec, VideoTrackConfig,
+        };
+
+        let mut rig = established_takeover_rig().await;
+        let format_tag = encode_format_tag(VideoCodec::Hevc, ChromaFormat::Yuv420);
+        let spec = |track_generation: u64, width: u32, height: u32| SatelliteDisplaySpec {
+            display_id: 10,
+            track_id: 7,
+            track_generation,
+            name: "DISPLAY10".into(),
+            width,
+            height,
+            refresh_hz: 60,
+        };
+
+        // Media-first track arrives under the demuxer's default geometry (1920x1080).
+        send_test_video_frame(
+            rig.host_tx.as_ref(),
+            7,
+            1,
+            format_tag,
+            &[0, 0, 0, 1, 0x65, 0x21],
+        )
+        .await;
+        wait_until_within(
+            Duration::from_secs(2),
+            "pre-bound frame creates a decoder slot",
+            || rig.tracks.track_metadata(7).is_some(),
+        )
+        .await;
+        let prebound = rig.tracks.track_metadata(7).expect("pre-bound metadata");
+        assert_ne!(prebound.generation, 0);
+        assert!(!prebound.bound);
+        assert_eq!((prebound.width, prebound.height), (1920, 1080));
+        assert_eq!(rig.spawns.load(Ordering::SeqCst), 1);
+        let old_slot = rig.tracks.slot_for(7).expect("pre-bound slot");
+        old_slot.publish_color32_with_meta(
+            7,
+            1,
+            500,
+            2,
+            2,
+            vec![egui::Color32::from_rgb(10, 20, 30); 4],
+        );
+        assert_eq!(old_slot.decoded(), 1);
+        rig.viewer.satellites.test_insert_window(
+            spec(prebound.generation, 2, 2),
+            synthetic_monitor(),
+            1,
+            0,
+        );
+
+        // A configuration whose geometry differs from the media-first geometry is Restarted.
+        let restarted_config = VideoTrackConfig {
+            track_id: 7,
+            target_id: 10,
+            codec: VideoCodec::Hevc,
+            chroma: ChromaFormat::Yuv420,
+            bit_depth: ColorBitDepth::Bit8Sdr,
+            quality_mode: EncodeQualityMode::VisualLossless444,
+            width: 1280,
+            height: 720,
+            target_fps: 60,
+            max_bitrate_kbps: 20_000,
+            intra_refresh: false,
+        };
+        rig.host_tx
+            .send_control(&ControlMessage::ConfigureVideoTrack(restarted_config))
+            .await
+            .expect("send incompatible ConfigureVideoTrack");
+        wait_until_within(
+            Duration::from_secs(2),
+            "incompatible configuration restarts and emits a reset event",
+            || {
+                rig.session
+                    .track_config(7)
+                    .is_some_and(|config| (config.width, config.height) == (1280, 720))
+                    && rig.events.lock().iter().any(|event| {
+                        matches!(
+                            event,
+                            UiEvent::VideoTrackConfigured {
+                                track_id: 7,
+                                reset_decoder: true,
+                            }
+                        )
+                    })
+            },
+        )
+        .await;
+
+        {
+            let recorded = rig.events.lock();
+            let configured: Vec<UiEvent> = recorded
+                .iter()
+                .filter(|event| matches!(event, UiEvent::VideoTrackConfigured { .. }))
+                .cloned()
+                .collect();
+            assert!(matches!(
+                configured.as_slice(),
+                [UiEvent::VideoTrackConfigured {
+                    track_id: 7,
+                    reset_decoder: true,
+                }]
+            ));
+        }
+        assert!(rig.tracks.track_ids().is_empty());
+        assert_eq!(rig.tracks.track_generation(7), None);
+        assert!(rig.tracks.slot_for(7).is_none());
+        assert!(rig.tracks.track_metadata(7).is_none());
+        assert_eq!(rig.spawns.load(Ordering::SeqCst), 1);
+        assert!(!rig.tracks.take_takeover_replay(7, prebound.generation));
+
+        // The restarted lifecycle requests recovery from the host before any new frame arrives.
+        let (invalidated, keyframe_requested) =
+            wait_for_host_video_feedback(rig.host_tx.as_ref(), 7, Duration::from_secs(2)).await;
+        assert!(
+            invalidated,
+            "an incompatible restart admits an InvalidateReferenceFrame for the new lifecycle"
+        );
+        assert!(
+            keyframe_requested,
+            "an incompatible restart admits a RequestKeyframe for the new lifecycle"
+        );
+
+        // The UI must never upload or replay the discarded pre-bound frame.
+        let ctx = egui::Context::default();
+        let track_errors = rig.viewer.update_track_frames(0, &ctx, &[7], 1.0);
+        assert!(track_errors.is_empty());
+        assert!(rig.viewer.track_textures.is_empty());
+        assert!(rig.viewer.track_bindings.is_empty());
+        assert!(rig.viewer.track_sizes.is_empty());
+        assert!(rig.viewer.satellite_input_watermarks.is_empty());
+        assert_eq!(rig.viewer.satellites.test_latest_frame(10), None);
+        assert_eq!(
+            old_slot
+                .take()
+                .expect("detached pre-bound frame remains outside the viewer")
+                .capture_pts_us,
+            500
+        );
+
+        // The next keyframe builds a fresh bound decoder under the new non-default geometry.
+        send_test_video_frame(
+            rig.host_tx.as_ref(),
+            7,
+            2,
+            format_tag,
+            &[0, 0, 0, 1, 0x65, 0x22],
+        )
+        .await;
+        wait_until_within(
+            Duration::from_secs(2),
+            "keyframe after restart creates a bound decoder",
+            || {
+                rig.tracks
+                    .track_metadata(7)
+                    .is_some_and(|metadata| metadata.bound)
+            },
+        )
+        .await;
+        let restarted = rig.tracks.track_metadata(7).expect("restarted metadata");
+        assert!(restarted.bound);
+        assert!(restarted.generation > prebound.generation);
+        assert_eq!((restarted.width, restarted.height), (1280, 720));
+        assert_eq!(rig.spawns.load(Ordering::SeqCst), 2);
+        let new_slot = rig.tracks.slot_for(7).expect("restarted slot");
+        assert!(!Arc::ptr_eq(&old_slot, &new_slot));
+        assert!(!rig.tracks.take_takeover_replay(7, restarted.generation));
+        assert!(new_slot.take().is_none());
+
+        // Rebind the satellite window to the fresh generation and attach its sink first.
+        rig.viewer
+            .satellites
+            .test_open_or_update_window_on(
+                spec(restarted.generation, 1280, 720),
+                synthetic_monitor(),
+                false,
+            )
+            .expect("rebind satellite window to restarted generation");
+        rig.viewer.satellites.test_drain_window_commands(10);
+        assert_eq!(
+            rig.viewer.satellites.window_track_binding(10),
+            Some((7, restarted.generation))
+        );
+        let requested_generation = rig
+            .viewer
+            .satellites
+            .window_generation(10)
+            .expect("restarted window generation");
+        assert_ne!(requested_generation, 0);
+        assert_ne!(requested_generation, 1);
+
+        let track_errors = rig.viewer.update_track_frames(0, &ctx, &[7], 1.0);
+        assert!(track_errors.is_empty());
+        assert!(rig.viewer.satellite_sink_tracks.contains(&7));
+        assert!(rig.viewer.track_textures.get(&7).is_none());
+        assert!(rig.viewer.track_bindings.get(&7).is_none());
+        assert!(rig.viewer.track_sizes.get(&7).is_none());
+        assert!(rig.viewer.satellite_input_watermarks.is_empty());
+        assert_eq!(rig.viewer.satellites.test_latest_frame(10), None);
+        assert_eq!(
+            rig.viewer.remote.recovery.phase(),
+            ConnectionPhase::AwaitingFirstFrame
+        );
+
+        // A frame published to the rebuilt slot flows through the attached sink and the UI upload.
+        new_slot.publish_color32_with_meta(
+            7,
+            2,
+            900,
+            4,
+            3,
+            vec![egui::Color32::from_rgb(5, 6, 7); 12],
+        );
+        assert_eq!(new_slot.decoded(), 1);
+        assert_eq!(
+            rig.viewer.satellites.test_latest_frame(10),
+            Some((requested_generation, 7, restarted.generation)),
+            "the rebuilt slot sink carries the new-generation frame to the rebound window"
+        );
+        let track_errors = rig.viewer.update_track_frames(0, &ctx, &[7], 1.0);
+        assert!(track_errors.is_empty());
+        assert!(rig.viewer.track_textures.contains_key(&7));
+        assert_eq!(
+            rig.viewer.track_bindings.get(&7),
+            Some(&TrackBinding {
+                track_id: 7,
+                target_id: 10,
+                generation: restarted.generation,
+            })
+        );
+        assert_eq!(rig.viewer.track_sizes.get(&7), Some(&(4, 3)));
+        assert_eq!(
+            rig.viewer.satellite_input_watermarks.get(&10),
+            Some(&SatelliteInputWatermark {
+                track_id: 7,
+                track_generation: restarted.generation,
+                first_frame_pts_us: 900,
+            })
+        );
+        assert!(new_slot.take().is_none());
+        let after_upload = rig.tracks.track_metrics(7).expect("restarted track metrics");
+        assert_eq!(after_upload.received.total, 1);
+        assert_eq!(after_upload.decoded.total, 1);
+        assert_eq!(after_upload.uploaded.total, 1);
+        assert_eq!(
+            rig.viewer.remote.recovery.phase(),
+            ConnectionPhase::AwaitingFirstFrame,
+            "upload alone does not advance recovery before a presented receipt"
+        );
+
+        rig.viewer
+            .satellites
+            .test_record_present(10, requested_generation, 900);
+        let track_errors = rig.viewer.update_track_frames(0, &ctx, &[7], 1.0);
+        assert!(track_errors.is_empty());
+        assert_eq!(
+            rig.viewer.remote.recovery.phase(),
+            ConnectionPhase::Displaying
+        );
+        let after_present = rig.tracks.track_metrics(7).expect("presented track metrics");
+        assert_eq!(after_present.presented.total, 1);
+        assert_eq!(after_present.presented_history_total, 1);
+        assert!(after_present.has_present_receipt);
+        assert_eq!(
+            rig.events
+                .lock()
+                .iter()
+                .filter(|event| matches!(event, UiEvent::VideoTrackConfigured { .. }))
+                .count(),
+            1,
+            "the restarted lifecycle emits exactly one configuration event"
+        );
+        rig.session.disconnect();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn same_track_generation_rollback_clears_sink_for_stale_slot_generation() {
+        use crate::decode::RgbaFrameSink;
+        use crate::satellite_win::{
+            SatelliteDisplaySpec, SatelliteWindowManager, synthetic_monitor,
+        };
+        use std::sync::mpsc;
+
+        struct RollbackBackend {
+            manager: SatelliteWindowManager,
+        }
+        impl SatelliteSyncBackend for RollbackBackend {
+            fn displays_to_replace_or_remove(
+                &self,
+                displays: &[DisplayDescriptor],
+                mapping_report: Option<&DisplayMappingReport>,
+                track_displays: &[(u16, u32, u64)],
+            ) -> Vec<u32> {
+                SatelliteWindowManager::displays_to_replace_or_remove(
+                    &self.manager,
+                    displays,
+                    mapping_report,
+                    |display_id| track_binding_for_display(track_displays, display_id),
+                )
+            }
+            fn sync_topology(
+                &mut self,
+                displays: &[DisplayDescriptor],
+                _mapping_report: Option<&DisplayMappingReport>,
+                track_displays: &[(u16, u32, u64)],
+            ) -> Result<(), String> {
+                let display = displays
+                    .iter()
+                    .find(|display| display.display_id == 10)
+                    .expect("display 10 in topology");
+                let previous_binding = self
+                    .manager
+                    .window_track_bindings()
+                    .into_iter()
+                    .find_map(|(track_id, display_id, track_generation)| {
+                        (display_id == 10).then_some((track_id, track_generation))
+                    })
+                    .expect("binding for display 10");
+                let rebound_binding = track_binding_for_display(track_displays, 10);
+                if previous_binding == rebound_binding {
+                    return Ok(());
+                }
+                assert_eq!(
+                    previous_binding.0, rebound_binding.0,
+                    "this test covers a same-track generation change"
+                );
+                assert_ne!(previous_binding.1, rebound_binding.1);
+                self.manager
+                    .test_open_or_update_window_on(
+                        SatelliteDisplaySpec::from_descriptor(
+                            display,
+                            rebound_binding.0,
+                            rebound_binding.1,
+                        ),
+                        synthetic_monitor(),
+                        false,
+                    )
+                    .expect("rebind display 10 to new track generation");
+                self.manager
+                    .test_restore_rebound_window(10, previous_binding);
+                Err("same-track generation rollback".into())
+            }
+            fn make_frame_sink(&self, display_id: u32) -> Option<RgbaFrameSink> {
+                self.manager.make_frame_sink(display_id)
+            }
+            fn make_frame_sink_for(
+                &self,
+                display_id: u32,
+                track_id: u16,
+                track_generation: u64,
+            ) -> Option<RgbaFrameSink> {
+                self.manager
+                    .make_frame_sink_for(display_id, track_id, track_generation)
+            }
+            fn window_track_bindings(&self, _requested: &[(u16, u32, u64)]) -> Vec<(u16, u32, u64)> {
+                self.manager.window_track_bindings()
+            }
+            fn drain_keyframe_requests(&mut self) -> Vec<(u16, u32, u64)> {
+                self.manager.drain_keyframe_requests()
+            }
+        }
+
+        let (tx, _rx) = mpsc::channel();
+        let mut manager = SatelliteWindowManager::new(tx);
+        // The window initially serves track 7 generation 3; a sync attempts to rebind the
+        // same track to generation 5 and rolls back to (7, 3) after failing.
+        manager.test_insert_window(
+            SatelliteDisplaySpec {
+                display_id: 10,
+                track_id: 7,
+                track_generation: 3,
+                name: "DISPLAY10".into(),
+                width: 1,
+                height: 1,
+                refresh_hz: 60,
+            },
+            synthetic_monitor(),
+            5,
+            0,
+        );
+        assert!(manager.test_push_frame(10, 1, 1, 500));
+        let mut backend = RollbackBackend { manager };
+        let displays = vec![DisplayDescriptor {
+            display_id: 10,
+            name: "DISPLAY10".into(),
+            gpu_adapter_name: "test".into(),
+            is_primary: true,
+            is_virtual_idd: false,
+            is_seamless_sandbox: false,
+            desktop_x: 0,
+            desktop_y: 0,
+            width: 1,
+            height: 1,
+            refresh_hz: 60,
+            dpi_scale_percent: 100,
+            hdr_enabled: false,
+        }];
+        let target_bindings = [(7u16, 10u32, 5u64)];
+        let mut sink_calls = Vec::new();
+        let mut keyframes = Vec::new();
+        let report = sync_satellite_windows_with_report(
+            &mut backend,
+            &displays,
+            None,
+            &target_bindings,
+            Some(&[(7u16, 5u64)]),
+            &BTreeSet::from([7u16]),
+            |track_id, sink| sink_calls.push((track_id, sink.is_some())),
+            |track_id| keyframes.push(track_id),
+        );
+        assert_eq!(report.result, Err("same-track generation rollback".into()));
+        assert_eq!(report.actual_bindings, vec![(7, 10, 3)]);
+        assert!(
+            keyframes.is_empty(),
+            "the rollback replayed track 7 cached frame, so no keyframe is requested for the stale target generation"
+        );
+        assert_eq!(
+            sink_calls,
+            vec![(7, false), (7, false)],
+            "cleared before sync and after rollback because the sampled slot generation (5) no longer matches the surviving actual binding generation (3)"
+        );
+        assert!(backend.manager.make_frame_sink_for(10, 7, 5).is_none());
+        assert!(backend.manager.make_frame_sink_for(10, 7, 3).is_some());
+
+        // Once the sampled slot generation is really 3 again, the next sync wires the sink.
+        let mut sink_calls = Vec::new();
+        let report = sync_satellite_windows_with_report(
+            &mut backend,
+            &displays,
+            None,
+            &[(7u16, 10u32, 3u64)],
+            Some(&[(7u16, 3u64)]),
+            &BTreeSet::from([7u16]),
+            |track_id, sink| sink_calls.push((track_id, sink.is_some())),
+            |track_id| keyframes.push(track_id),
+        );
+        assert_eq!(report.result, Ok(()));
+        assert_eq!(report.actual_bindings, vec![(7, 10, 3)]);
+        assert!(sink_calls.iter().all(|&(track_id, _)| track_id == 7));
+        assert_eq!(
+            sink_calls.last(),
+            Some(&(7, true)),
+            "a matching sampled slot generation receives the surviving binding sink"
+        );
+        assert!(keyframes.is_empty());
+    }
+
+    #[test]
+    fn disabled_grabber_only_keeps_cleanup_events() {
+        let events = vec![
+            GrabbedEvent::RemoteKey {
+                scancode: 0x1E,
+                vk_code: 0x41,
+                pressed: true,
+                is_extended: false,
+            },
+            GrabbedEvent::OperatorAction(OperatorHotkeyAction::TogglePrivacyMode),
+            GrabbedEvent::RemoteKey {
+                scancode: 0x1E,
+                vk_code: 0x41,
+                pressed: false,
+                is_extended: false,
+            },
+            GrabbedEvent::OperatorAction(OperatorHotkeyAction::ReleaseCapture),
+            GrabbedEvent::OperatorAction(OperatorHotkeyAction::PullRemoteClipboard),
+            GrabbedEvent::OperatorAction(OperatorHotkeyAction::ToggleAudioMute),
+            GrabbedEvent::OperatorAction(OperatorHotkeyAction::SendCtrlAltDel),
+        ];
+        let filtered = filter_grabbed_events_for_disabled_grabber(events);
+        assert_eq!(
+            filtered,
+            vec![
+                GrabbedEvent::RemoteKey {
+                    scancode: 0x1E,
+                    vk_code: 0x41,
+                    pressed: false,
+                    is_extended: false,
+                },
+                GrabbedEvent::OperatorAction(OperatorHotkeyAction::ReleaseCapture),
+            ],
+            "a disabled grabber may only deliver recorded key releases and local capture release"
+        );
+    }
+
+    #[test]
+    fn routed_operator_hotkeys_follow_focused_ready_satellite_not_active_tab() {
+        let a = SessionId(1);
+        let b = SessionId(2);
+        let c = SessionId(3);
+        let ids = [a, b, c];
+        let states = [SessionConnectionState::Connected; 3];
+        let mut targets = InputTargetState::new();
+        targets.add_session(a);
+        targets.add_session(b);
+        targets.add_session(c);
+        targets.set_active(b);
+        targets.on_satellite_focus(c, 20, true);
+        let resolve = |targets: &InputTargetState, broadcast: bool, ready: bool| {
+            let route = targets.resolve_with_ready(broadcast, |session, display_id| {
+                ready && (session, display_id) == (c, 20)
+            });
+            target_control_indices(&states, route, &ids, false, |_| false)
+        };
+        // While the focused satellite is unready, remote-side operator hotkeys (privacy mode,
+        // remote clipboard pull, audio mute) target nothing instead of falling back to tab B.
+        assert_eq!(resolve(&targets, false, false), Vec::<usize>::new());
+        assert_eq!(resolve(&targets, true, false), Vec::<usize>::new());
+        // Once it is ready, single-target shortcuts follow the focused satellite C and
+        // broadcast reaches every connected session.
+        assert_eq!(resolve(&targets, false, true), vec![2]);
+        assert_eq!(resolve(&targets, true, true), vec![0, 1, 2]);
+        // With main-window focus restored, the active tab B is targeted again.
+        targets.on_satellite_focus(c, 20, false);
+        targets.on_main_focus(true);
+        assert_eq!(resolve(&targets, false, false), vec![1]);
     }
 }
