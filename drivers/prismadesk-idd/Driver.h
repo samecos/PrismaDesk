@@ -213,10 +213,12 @@ public:
     /// Maximum number of virtual monitor connectors this adapter exposes.
     ///
     /// IddCx requires a finite connector namespace, and the slot index is passed as the
-    /// monitor's ConnectorIndex. This is a deliberate driver resource budget, not a claim
-    /// that Windows or every render GPU can sustain 64 arbitrary modes: each active monitor
+    /// monitor's ConnectorIndex. IddCxAdapterInitAsync fails with STATUS_INVALID_PARAMETER
+    /// when MaxMonitorsSupported exceeds 16 (observed on IddCx.dll 10.0.26100.9818).
+    /// This is a deliberate driver resource budget, not a claim
+    /// that Windows or every render GPU can sustain 16 arbitrary modes: each active monitor
     /// has its own swap chain and processing thread, and creation can fail earlier.
-    static constexpr UINT kMaxMonitors = 64;
+    static constexpr UINT kMaxMonitors = 16;
 
     /// Initializes m_Lock, stores the WDF device handle and leaves the adapter uninitialized.
     explicit IndirectDeviceContext(WDFDEVICE WdfDevice);

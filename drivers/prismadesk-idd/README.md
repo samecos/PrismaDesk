@@ -22,7 +22,7 @@
 - `capabilities` 可在创建前查询本适配器的连接器预算和当前数量：
 
   ```json
-  {"request_id":41,"op":"capabilities","display_id":0,"ok":true,"error":"","max_monitors":64,"active_monitors":2}
+  {"request_id":41,"op":"capabilities","display_id":0,"ok":true,"error":"","max_monitors":16,"active_monitors":2}
   ```
 
 - 外部创建只支持 `create_owned`，并遵循“仅新增”语义：只要驱动槽位中已经存在相同 `display_id`，就在任何几何修改或 IddCx 调用之前返回 `display_already_exists`；即使几何参数相同也不会覆盖、复用或取得该屏。无同号槽位时，`create_owned` 缺失或非法 `owner_token` 在解析阶段返回 `invalid_command`，旧 `create` 在执行前返回 `ownership_required`，只有驱动内部 headless 引导可以不携带令牌；通过租约检查后才校验几何，非法时返回 `invalid_geometry`。需要改变模式时必须显式使用 `resize_owned`。创建只有在 `IddCxMonitorCreate` 和 `IddCxMonitorArrival` 都成功后才返回成功；若 arrival 后响应构造抛异常，只要匹配活动槽位仍存在就保留原租约，使未确认创建的补偿删除仍可执行。
@@ -40,13 +40,13 @@
   成功示例（数值仅为协议演示）：
 
   ```json
-  {"request_id":42,"op":"create_owned","display_id":100,"ok":true,"error":"","max_monitors":64,"active_monitors":3,"os_adapter_luid_high":0,"os_adapter_luid_low":123456,"os_target_id":3,"connector_index":2,"container_id":"50524953-4D41-4445-534B-000000000064"}
+  {"request_id":42,"op":"create_owned","display_id":100,"ok":true,"error":"","max_monitors":16,"active_monitors":3,"os_adapter_luid_high":0,"os_adapter_luid_low":123456,"os_target_id":3,"connector_index":2,"container_id":"50524953-4D41-4445-534B-000000000064"}
   ```
 
   容量耗尽示例：
 
   ```json
-  {"request_id":42,"op":"create_owned","display_id":100,"ok":false,"error":"monitor_limit","max_monitors":64,"active_monitors":64}
+  {"request_id":42,"op":"create_owned","display_id":100,"ok":false,"error":"monitor_limit","max_monitors":16,"active_monitors":16}
   ```
 
 - 常见错误码包括 `invalid_command`、`request_id_required`、`line_too_long`、`adapter_not_ready`、`invalid_geometry`、`monitor_limit`、`display_already_exists`、`ownership_required`、`ownership_mismatch`、`display_not_found`、`iddcx_monitor_create_failed`、`iddcx_monitor_arrival_failed`、`iddcx_monitor_departure_failed` 和 `internal_error`。具体 NTSTATUS 仍写入驱动日志，失败应答不伪造 OS 目标身份。
@@ -63,7 +63,7 @@
 - [IDDCX_ADAPTER_CAPS](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/iddcx/ns-iddcx-iddcx_adapter_caps)
 - [IDDCX_MONITOR_INFO / ConnectorIndex](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/iddcx/ns-iddcx-iddcx_monitor_info)
 
-本驱动将 `MaxMonitorsSupported` 声明为 **64 个虚拟连接器/适配器**。每块活动屏仍独占交换链、缓冲区和消费线程。同一适配器内，渲染 LUID 相同的活动屏共享 D3D11 设备。实际可用屏数取决于 IddCx、WDF、GPU 和内存资源。宿主应先查询 `capabilities`，再按逐屏应答降级。
+本驱动将 `MaxMonitorsSupported` 声明为 **16 个虚拟连接器/适配器**。这是 IddCx 的运行时上限：`IddCxAdapterInitAsync` 在 `MaxMonitorsSupported` 大于 16 时返回 `STATUS_INVALID_PARAMETER`（在 `IddCx.dll` 10.0.26100.9818 上实测，Microsoft 文档没有写明这个上限）。每块活动屏仍独占交换链、缓冲区和消费线程。同一适配器内，渲染 LUID 相同的活动屏共享 D3D11 设备。实际可用屏数取决于 IddCx、WDF、GPU 和内存资源。宿主应先查询 `capabilities`，再按逐屏应答降级。
 
 显示器表使用 `std::vector<MonitorSlot>`，创建时复用空槽或按需追加，删除时清空槽位而不移动其他槽的 `ConnectorIndex`。容量判断与 IddCx 声明使用同一个 `kMaxMonitors`，不会再出现固定 8 项数组与能力声明脱节。
 
@@ -243,7 +243,7 @@ $pipe.Dispose()
 1. **同时更新驱动和宿主。** 设备复用和等待逻辑在驱动内。局部复制在 `crates/host-win/src/capture_dxgi_wgc/idd_copy.rs`，桌面端与独立宿主共用。新客户端必须等待匹配且 `ok=true` 的管道应答，并核实 OS 身份后再使用该屏。
 2. **不要再用 DXGI ordinal 当 `display_id`。** 首选直接用 `DISPLAYCONFIG_PATH_TARGET_INFO.adapterId`（LUID 高低两部分）与 `id` 匹配应答中的 `OsAdapterLuid/OsTargetId`。需要跨 arrival 关联时，用 `QueryDisplayConfig` + `DisplayConfigGetDeviceInfo` 取得 target 的 `DevicePath`，再通过 CfgMgr/SetupAPI 查询 monitor 的 `ContainerId`，与应答的 `container_id` 对照。枚举序号只可用于本次遍历，不可持久化。
 3. **resize 是热插拔。** 宿主的 Desktop Duplication 必须容忍 `ACCESS_LOST` 并重新绑定。新模式 arrival 失败时驱动会尝试恢复旧模式，但应答仍为 `ok=false`，且恢复后的 target 也可能重新枚举；旧模式 departure 失败时则直接中止替换，避免可能重复接入。任何替换失败后都应重新 QueryDisplayConfig，而不是沿用旧 ordinal/target。`ok=true` 仅证明 IddCx 已接受 arrival，不等于 SwapChain/DXGI 采集已经就绪。
-4. **按真实能力失败降级。** `monitor_limit` 表示本 IDD 适配器 64 个连接器的明确预算已耗尽；其他 `iddcx_*_failed` 或资源异常也必须减少虚拟屏或改用已有真实输出。不得预先按 4 屏、4K 或同质化分辨率拒绝合法请求，也不得在失败后继续通告一个无法采集的逻辑屏。
+4. **按真实能力失败降级。** `monitor_limit` 表示本 IDD 适配器 16 个连接器的明确预算已耗尽；其他 `iddcx_*_failed` 或资源异常也必须减少虚拟屏或改用已有真实输出。不得预先按 4 屏、4K 或同质化分辨率拒绝合法请求，也不得在失败后继续通告一个无法采集的逻辑屏。
 5. `dpi_scale_percent` 和 `hdr` 目前只记录在驱动配置中，未实现 Windows DPI 物理尺寸推导或 HDR10 元数据输出。
 6. 管道 DACL 允许交互式登录用户（`IU`）读写，以便普通桌面权限的 PrismaDesk 宿主使用；阻止了远程客户端和首个实例抢占，但同一交互用户仍可访问该本地管道。
 7. 没有 EDID，Windows 会显示为通用显示器，无法反映真实厂商/序列号信息。
