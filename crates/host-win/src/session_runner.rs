@@ -21661,7 +21661,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn e06_unconfirmed_owned_resize_keeps_output_and_session_continues() {
+    async fn e06_unconfirmed_owned_resize_reconciles_observed_mode_on_next_command() {
         let initial = DisplayTopology {
             displays: vec![hotplug_descriptor(0, 0, 0, 640, 480)],
             privacy_blank_screen: false,
@@ -21700,8 +21700,8 @@ mod tests {
                 if topology.displays.iter().any(|display| display.display_id == 100)
         )));
 
-        // The OS still enumerates output 100 at its last confirmed mode; an unconfirmed resize
-        // must not hide it, tombstone it or trigger a mismatch-refresh retry storm.
+        // The OS enumerates output 100 throughout; an unconfirmed resize must not hide it,
+        // tombstone it or trigger a mismatch-refresh retry storm.
         {
             let mut state = refresh_state.lock();
             state.refresh_calls = 0;
@@ -21776,6 +21776,11 @@ mod tests {
             );
         }
 
+        // Simulate the driver having applied the unconfirmed resize before the next command:
+        // the OS now reports output 100 at the requested 800x600 mode with the same identity.
+        virtual_100.width = 800;
+        virtual_100.height = 600;
+
         let mut virtual_101 = hotplug_virtual_descriptor(101, 640, 0, 1024, 768);
         virtual_101.refresh_hz = 60;
         virtual_101.dpi_scale_percent = 100;
@@ -21826,10 +21831,10 @@ mod tests {
                 .displays
                 .iter()
                 .any(|display| display.display_id == 100
-                    && display.width == 1280
-                    && display.height == 720
+                    && display.width == 800
+                    && display.height == 600
                     && display.refresh_hz == 60),
-            "output 100 stays in the advertised topology at its last confirmed mode: {follow_topology:?}"
+            "output 100 is reconciled to the observed mode on the next successful command: {follow_topology:?}"
         );
         assert!(
             follow_topology
@@ -21847,9 +21852,12 @@ mod tests {
             assert!(!guard.excluded_display_ids.contains(&100));
             assert!(!guard.excluded_display_ids.contains(&101));
             assert_eq!(
-                guard.virtual_display.find_display(100).map(|display| display.width),
-                Some(1280),
-                "the follow-up command must not change output 100's confirmed mode"
+                guard
+                    .virtual_display
+                    .find_display(100)
+                    .map(|display| (display.width, display.height)),
+                Some((800, 600)),
+                "the successful command must adopt the observed mode for output 100"
             );
         }
         {

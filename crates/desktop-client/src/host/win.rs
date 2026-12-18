@@ -3600,6 +3600,150 @@ mod tests {
         assert!(backend.take_display_mapping_report().is_none());
     }
 
+    #[cfg(debug_assertions)]
+    #[test]
+    fn dxgi_unconfirmed_resize_reconciles_observed_mode_on_next_command() {
+        let observed = Arc::new(Mutex::new(FakeDxgiCapture::empty_topology()));
+        let (capture, _capture_calls, refresh_calls) =
+            FakeDxgiCapture::with_observed_topology(None, Arc::clone(&observed));
+        let calls = Arc::new(Mutex::new(FakeNvencCalls::default()));
+        let mut backend = dxgi_test_backend(capture, Arc::clone(&calls), false);
+        let created = backend
+            .apply_virtual_display(VirtualDisplayCommand::CreateMonitor {
+                width: 1280,
+                height: 720,
+                refresh_hz: 60,
+                dpi_scale_percent: 100,
+                hdr: false,
+                for_seamless_sandbox: false,
+            })
+            .expect("dry-run owned virtual create");
+        assert!(created
+            .displays
+            .iter()
+            .any(|display| display.display_id == 100));
+
+        // Switch the host and controller to the real non-dry-run DXGI verification path while
+        // keeping the owned output created above.
+        backend._dry_run = false;
+        let placeholder_topology = backend.topology().clone();
+        let controller = std::mem::replace(
+            &mut backend.virtual_display,
+            RefCell::new(VirtualDisplayController::new(placeholder_topology)),
+        )
+        .into_inner()
+        .with_dry_run(false);
+        backend.virtual_display = RefCell::new(controller);
+        let before = backend.topology().clone();
+        *observed.lock().unwrap() = before.clone();
+
+        backend
+            .virtual_display
+            .borrow_mut()
+            .push_forced_idd_outcome(
+                prismadesk_host::idd_client::IddCommandOutcome::WrittenUnverified(
+                    "resize timeout".into(),
+                ),
+            );
+        let error = backend
+            .apply_virtual_display(VirtualDisplayCommand::ResizeMonitor {
+                display_id: 100,
+                width: 800,
+                height: 600,
+                refresh_hz: 60,
+                dpi_scale_percent: 100,
+            })
+            .expect_err("an unconfirmed resize must return a harmless error");
+        assert!(error.contains("IDD resize was not confirmed"), "{error}");
+        assert_eq!(backend.topology().displays, before.displays);
+        assert_eq!(refresh_calls.load(Ordering::SeqCst), 0);
+
+        // Simulate the driver having applied the unconfirmed resize: the fake DXGI observation
+        // now reports output 100 at 800x600 with the same virtual and device identity.
+        {
+            let mut obs = observed.lock().unwrap();
+            let display_100 = obs
+                .displays
+                .iter_mut()
+                .find(|display| display.display_id == 100)
+                .expect("observed output 100");
+            display_100.width = 800;
+            display_100.height = 600;
+            let mut virtual_101 = win_test_virtual_descriptor(101, 1280 + 800);
+            virtual_101.width = 1024;
+            virtual_101.height = 768;
+            obs.displays.push(virtual_101);
+        }
+        backend
+            .virtual_display
+            .borrow_mut()
+            .push_forced_idd_outcome(prismadesk_host::idd_client::IddCommandOutcome::Applied(
+                prismadesk_host::idd_client::IddControlResponse {
+                    op: "create_owned".into(),
+                    display_id: 101,
+                    ok: true,
+                    has_os_identity: false,
+                    ..Default::default()
+                },
+            ));
+        let reconciled = backend
+            .apply_virtual_display(VirtualDisplayCommand::CreateMonitor {
+                width: 1024,
+                height: 768,
+                refresh_hz: 60,
+                dpi_scale_percent: 100,
+                hdr: false,
+                for_seamless_sandbox: false,
+            })
+            .expect("the next IDD command must succeed after an unconfirmed resize");
+        let display_100 = reconciled
+            .displays
+            .iter()
+            .find(|display| display.display_id == 100)
+            .expect("output 100 stays advertised");
+        assert_eq!(
+            (display_100.width, display_100.height),
+            (800, 600),
+            "the controller adopts the observed mode on the next successful command"
+        );
+        assert!(reconciled
+            .displays
+            .iter()
+            .any(|display| display.display_id == 101
+                && display.width == 1024
+                && display.height == 768));
+        assert_eq!(
+            backend.topology().displays,
+            reconciled.displays,
+            "host topology matches the successful command result"
+        );
+        assert_eq!(
+            backend.virtual_display.borrow().topology().displays,
+            reconciled.displays,
+            "controller topology matches the host topology and adopted mode"
+        );
+        assert_eq!(
+            refresh_calls.load(Ordering::SeqCst),
+            2,
+            "one identification refresh plus one final generation read-back, not a 10x retry storm"
+        );
+        assert!(backend.take_display_mapping_report().is_none());
+
+        // The marker was cleared by the commit, so the mode requirement is active again.
+        let mut stale_observed = observed.lock().unwrap().clone();
+        let stale_100 = stale_observed
+            .displays
+            .iter_mut()
+            .find(|display| display.display_id == 100)
+            .expect("observed output 100");
+        stale_100.width = 1280;
+        stale_100.height = 720;
+        assert!(!backend
+            .virtual_display
+            .borrow()
+            .idd_output_ids_match_actual(&stale_observed));
+    }
+
     #[cfg(windows)]
     #[test]
     fn dxgi_physical_identity_refusal_leaves_host_and_controller_topology_unchanged() {
