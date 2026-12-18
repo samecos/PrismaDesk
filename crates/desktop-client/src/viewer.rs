@@ -368,6 +368,15 @@ impl MultiTrackSink {
         })
     }
 
+    /// Clears the advertised snapshot and restores the permissive pre-authentication gate.
+    ///
+    /// Decoder threads created before the final host view is known inherit `None`, so their local
+    /// gates cannot be stricter than the final view installed by `set_decode_capabilities`.
+    pub fn clear_decode_capabilities(&self) {
+        *self.decoder_capabilities.lock() = None;
+        *self.decode_gate.lock() = DecodeGate::permissive();
+    }
+
     /// Installs this connection's advertised decode formats before its first frame is routed.
     pub fn set_decode_capabilities(&self, spec: ClientCodecCapabilitiesSpec) {
         *self.decoder_capabilities.lock() = Some(spec);
@@ -1482,10 +1491,8 @@ pub(crate) async fn connect_with_recovery(
         cfg.max_fps,
         crate::decode::find_ffmpeg(&cfg.ffmpeg).is_some(),
     );
-    // The peer type is unknown until AuthResult; start with the legacy-compatible gate view.
-    sinks
-        .tracks
-        .set_decode_capabilities(decode_capabilities_for_host(capabilities, None));
+    // Threads may start before the auth poll; their inherited gates must stay permissive.
+    sinks.tracks.clear_decode_capabilities();
     let view_mode = SessionViewMode::FullDesktop {
         active_display_ids: Vec::new(),
     };
@@ -2392,6 +2399,75 @@ mod tests {
             assert_eq!(chunk.chroma, ChromaFormat::Yuv444DualNv12);
             assert!(chunk.aux_chroma_bitstream.is_some());
         }
+    }
+
+    #[test]
+    fn pre_auth_decoder_gate_cannot_be_stricter_than_final_v2_view() {
+        let previous_rejection = ClientCodecCapabilitiesSpec {
+            supports_hevc_444_hw: false,
+            supports_av1_444_hw: false,
+            supports_dual_nv12_shader: false,
+            supports_hdr10: false,
+            max_refresh_hz: 60,
+            supports_420: Some(prismadesk_proto::Chroma420Caps {
+                h264: false,
+                hevc: false,
+                av1: false,
+            }),
+        };
+        let (sink, spawns, receivers) = sink_with_decoder_observer();
+        sink.set_decode_capabilities(previous_rejection);
+        sink.clear_decode_capabilities();
+
+        // This HEVC 4:2:0 frame arrives before the auth poll installs the final V2 view.
+        let early = assemble_raw_format_frame(50, false, 0x02);
+        sink.push_assembled_frame(&early);
+        assert_eq!(spawns.load(Ordering::Relaxed), 1);
+        let early_chunk = receivers.lock()[0]
+            .try_recv()
+            .expect("pre-auth HEVC must pass the permissive routing gate");
+        let inherited = *sink.decoder_capabilities.lock();
+        assert_eq!(inherited, None, "pre-auth decoder snapshot must be None");
+        let mut early_thread_gate = DecodeGate::from_capabilities(inherited);
+
+        let final_v2 = ClientCodecCapabilitiesSpec {
+            supports_hevc_444_hw: false,
+            supports_av1_444_hw: false,
+            supports_dual_nv12_shader: false,
+            supports_hdr10: false,
+            max_refresh_hz: 60,
+            supports_420: Some(prismadesk_proto::Chroma420Caps {
+                h264: false,
+                hevc: true,
+                av1: false,
+            }),
+        };
+        let mut legacy_gate = DecodeGate::from_capabilities(Some(
+            decode_capabilities_for_host(final_v2, Some("Legacy GPU")),
+        ));
+        assert!(
+            !legacy_gate.accepts(&early_chunk),
+            "the old legacy thread gate would reject this stream"
+        );
+
+        sink.set_decode_capabilities(decode_capabilities_for_host(
+            final_v2,
+            Some("Test GPU;caps=420v2"),
+        ));
+        let after_auth = assemble_raw_format_frame(50, false, 0x02);
+        sink.push_assembled_frame(&after_auth);
+        assert_eq!(
+            spawns.load(Ordering::Relaxed),
+            1,
+            "the pre-auth decoder thread must remain in use"
+        );
+        receivers.lock()[0]
+            .try_recv()
+            .expect("the final V2 routing gate must allow HEVC 4:2:0");
+        assert!(
+            early_thread_gate.accepts(&early_chunk),
+            "the inherited pre-auth thread gate must not drop V2-only HEVC"
+        );
     }
 
     #[test]

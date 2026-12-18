@@ -976,11 +976,10 @@ pub fn probe_420_decoders() -> Option<Decoder420Probe> {
     }
 }
 
-/// Returns the decode-capability view actually advertised to one host.
+/// Returns the decode-capability view actually advertised to one authenticated host.
 ///
-/// Before authentication the peer type is unknown, so the initial gate uses legacy inference.
-/// Hosts without the V2 capability marker receive only legacy fields, so their local gates must
-/// also ignore unsent explicit V2 bits. V2 hosts are gated by the explicit bits verbatim.
+/// A missing host name or one without the V2 capability marker selects legacy inference because
+/// explicit V2 bits were not sent. V2 hosts are gated by the explicit bits verbatim.
 pub(crate) fn decode_capabilities_for_host(
     mut spec: ClientCodecCapabilitiesSpec,
     host_gpu_name: Option<&str>,
@@ -1561,23 +1560,15 @@ mod tests {
         let hevc = chunk(VideoCodec::Hevc, ChromaFormat::Yuv420);
         let v2 = Some("Test GPU;caps=420v2");
 
-        let mut gate =
-            DecodeGate::from_capabilities(Some(decode_capabilities_for_host(spec, None)));
-        assert!(gate.accepts(&h264), "pre-auth must keep legacy H.264");
-        assert!(
-            gate.accepts(&h264_dual),
-            "pre-auth must keep legacy Dual-NV12"
-        );
-        assert!(
-            !gate.accepts(&hevc),
-            "pre-auth HEVC follows its native 4:4:4 bit"
-        );
+        let mut gate = DecodeGate::permissive();
+        assert!(gate.accepts(&h264), "pre-auth must allow H.264");
+        assert!(gate.accepts(&h264_dual), "pre-auth must allow Dual-NV12");
+        assert!(gate.accepts(&hevc), "pre-auth must allow HEVC");
 
         for (host, h264_expected, hevc_expected) in [
             (v2, false, true),
             (Some("Legacy GPU"), true, false),
             (v2, false, true),
-            (None, true, false),
         ] {
             gate.set_declared(decode_capabilities_for_host(spec, host));
             assert_eq!(gate.accepts(&h264), h264_expected, "H.264 for {host:?}");
@@ -1588,6 +1579,11 @@ mod tests {
             );
             assert_eq!(gate.accepts(&hevc), hevc_expected, "HEVC for {host:?}");
         }
+
+        gate = DecodeGate::permissive();
+        assert!(gate.accepts(&h264), "reconnect must reset H.264");
+        assert!(gate.accepts(&h264_dual), "reconnect must reset Dual-NV12");
+        assert!(gate.accepts(&hevc), "reconnect must reset HEVC");
     }
 
     #[test]
