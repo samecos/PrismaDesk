@@ -374,6 +374,22 @@ pub trait HostBackend: Send {
         None
     }
 
+    /// Takes the cached fast-path cursor updates for the active displays after one media tick's
+    /// cursor sampling round.
+    ///
+    /// Backends that sample one global cursor per tick return at most one update regardless of
+    /// how many displays are active; backends with per-display buffered snapshots can drain
+    /// every active display from the current tick instead of rotating a single anchor across
+    /// ticks. The default implementation preserves the existing `take_cursor` behavior and
+    /// samples at most the first active display.
+    fn take_cursor_updates(&mut self, active_displays: &[u32]) -> Vec<CursorFastUpdate> {
+        active_displays
+            .first()
+            .and_then(|display_id| self.take_cursor(*display_id))
+            .into_iter()
+            .collect()
+    }
+
     /// Makes the next encoded frame of `display_id` a keyframe.
     fn force_keyframe(&mut self, display_id: u32);
 

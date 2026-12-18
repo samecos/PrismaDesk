@@ -1348,6 +1348,38 @@ impl HostBackend for WinBackend {
         }
     }
 
+    /// Takes the cached fast-path cursor updates for every active display after one media tick.
+    ///
+    /// The DXGI path buffers cursor snapshots per display (attached to captured frames or in
+    /// its own pending queue), so draining every active display here removes the extra N-1 tick
+    /// rotation delay for non-anchor tracks. The GDI path still reads the live Win32 cursor at
+    /// most once per tick regardless of how many displays are active.
+    fn take_cursor_updates(&mut self, active_displays: &[u32]) -> Vec<CursorFastUpdate> {
+        match self.capture {
+            Capture::Gdi(ref mut gdi) => {
+                let Some(&anchor_display) = active_displays.first() else {
+                    return Vec::new();
+                };
+                gdi.take_cursor_update(anchor_display)
+                    .into_iter()
+                    .collect()
+            }
+            Capture::Dxgi(ref mut dxgi) => {
+                let mut updates = Vec::new();
+                for &display_id in active_displays {
+                    let cursor = self
+                        .latest_cursor
+                        .remove(&display_id)
+                        .or_else(|| dxgi.take_cursor_update(display_id as u64));
+                    if let Some(cursor) = cursor {
+                        updates.push(cursor);
+                    }
+                }
+                updates
+            }
+        }
+    }
+
     /// Schedules the next encoded frame of `display_id` to be a keyframe.
     fn force_keyframe(&mut self, display_id: u32) {
         self.keyframe_recovery.request_keyframe(display_id);
