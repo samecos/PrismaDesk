@@ -2859,14 +2859,15 @@ impl HostSessionEngine {
     /// Handles a controller-level command failure as a command-level failure or mapping report.
     ///
     /// Failures are not guaranteed to leave controller state untouched: some errors are raised
-    /// after controller bookkeeping changed, and unconfirmed standalone resizes now degrade inside
-    /// the controller to a filtered success view. `RemoveMonitor` is idempotent: a target that is
+    /// after controller bookkeeping changed. `RemoveMonitor` is idempotent: a target that is
     /// already absent, is not a virtual display or is not owned by this session is ignored
     /// without side effects. `ResizeMonitor` treats the same command-level failures
     /// (`DisplayNotFound`, `NotVirtualDisplay`, `NotOwnedVirtualDisplay`) as harmless no-ops with
-    /// a log, and also treats `PhysicalIdentityUnverified` as a harmless command-level failure
-    /// because the identity check refuses the mode change before any mode is applied. Other
-    /// resize errors (invalid geometry, driver I/O on a visible target) keep their existing
+    /// a log. It also treats `PhysicalIdentityUnverified` and `UnconfirmedResize` as harmless
+    /// command-level failures: the identity check refuses the mode change before any mode is
+    /// applied, and an unconfirmed IDD resize leaves the controller topology, ownership and last
+    /// confirmed output mode untouched so the session and its broadcast topology stay live.
+    /// Other resize errors (invalid geometry, driver I/O on a visible target) keep their existing
     /// behavior. Other controller errors (including invalid `ReconcileClientDisplays` geometry)
     /// still fail as before; a failed `ReconcileClientDisplays` maps to a failed mapping report
     /// instead of ending the session.
@@ -2885,6 +2886,10 @@ impl HostSessionEngine {
             &error,
             crate::virtual_display::VirtualDisplayError::PhysicalIdentityUnverified(_)
         );
+        let unconfirmed_resize = matches!(
+            &error,
+            crate::virtual_display::VirtualDisplayError::UnconfirmedResize { .. }
+        );
         if let Some(display_id) = context.requested_removal
             && benign_id_lookup_failure
         {
@@ -2896,9 +2901,15 @@ impl HostSessionEngine {
             return Ok(Vec::new());
         }
         if let Some(display_id) = context.requested_resize
-            && (benign_id_lookup_failure || physical_identity_unverified)
+            && (benign_id_lookup_failure || physical_identity_unverified || unconfirmed_resize)
         {
-            if physical_identity_unverified {
+            if unconfirmed_resize {
+                warn!(
+                    ?error,
+                    display_id,
+                    "ignoring unconfirmed ResizeMonitor; keeping the last confirmed output state and session alive"
+                );
+            } else if physical_identity_unverified {
                 warn!(
                     ?error,
                     display_id,
@@ -21650,7 +21661,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn e06_unconfirmed_owned_resize_degrades_and_session_continues() {
+    async fn e06_unconfirmed_owned_resize_keeps_output_and_session_continues() {
         let initial = DisplayTopology {
             displays: vec![hotplug_descriptor(0, 0, 0, 640, 480)],
             privacy_blank_screen: false,
@@ -21670,7 +21681,7 @@ mod tests {
         {
             let mut state = refresh_state.lock();
             state.default_topology = DisplayTopology {
-                displays: vec![hotplug_descriptor(0, 0, 0, 640, 480), virtual_100],
+                displays: vec![hotplug_descriptor(0, 0, 0, 640, 480), virtual_100.clone()],
                 privacy_blank_screen: false,
             };
         }
@@ -21689,12 +21700,10 @@ mod tests {
                 if topology.displays.iter().any(|display| display.display_id == 100)
         )));
 
+        // The OS still enumerates output 100 at its last confirmed mode; an unconfirmed resize
+        // must not hide it, tombstone it or trigger a mismatch-refresh retry storm.
         {
             let mut state = refresh_state.lock();
-            state.default_topology = DisplayTopology {
-                displays: vec![hotplug_descriptor(0, 0, 0, 640, 480)],
-                privacy_blank_screen: false,
-            };
             state.refresh_calls = 0;
             state.reconfigure_calls.clear();
         }
@@ -21718,47 +21727,51 @@ mod tests {
             }),
         )
         .await
-        .expect("an unconfirmed resize must degrade to a filtered success view without ending the session");
-        assert!(!actions.iter().any(|action| matches!(
-            action,
-            SessionOutboundAction::CloseSession
-                | SessionOutboundAction::Control(ControlMessage::AuthResult {
-                    accepted: false,
-                    ..
-                })
-        )));
-        let topology = actions
-            .iter()
-            .find_map(|action| match action {
-                SessionOutboundAction::Control(ControlMessage::DisplayTopologyChanged(topology)) => {
-                    Some(topology.clone())
-                }
-                _ => None,
-            })
-            .expect("the degraded resize still broadcasts the filtered topology");
-        assert_eq!(
-            topology
-                .displays
-                .iter()
-                .map(|display| display.display_id)
-                .collect::<Vec<_>>(),
-            vec![0],
-            "the unconfirmed display must be withheld from the advertised topology"
+        .expect("an unconfirmed resize is a harmless command-level failure");
+        assert!(
+            !actions.iter().any(|action| matches!(
+                action,
+                SessionOutboundAction::CloseSession
+                    | SessionOutboundAction::Control(ControlMessage::AuthResult {
+                        accepted: false,
+                        ..
+                    })
+            )),
+            "an unconfirmed resize must not end the session: {actions:?}"
+        );
+        assert!(
+            !actions.iter().any(|action| matches!(
+                action,
+                SessionOutboundAction::Control(ControlMessage::DisplayTopologyChanged(_))
+            )),
+            "a harmless failed resize must not broadcast a filtered topology: {actions:?}"
         );
         {
             let guard = engine.lock();
+            let kept = guard
+                .virtual_display
+                .find_display(100)
+                .expect("the unconfirmed output stays in the controller topology");
+            assert_eq!(
+                (kept.width, kept.height, kept.refresh_hz, kept.dpi_scale_percent),
+                (1280, 720, 60, 100),
+                "the last confirmed mode must be retained"
+            );
             assert!(guard.virtual_display.owns_display(100));
-            assert!(guard.virtual_display.find_display(100).is_none());
-            // The complete OS observation confirms 100 absent while session ownership is kept
-            // for teardown, so the existing tombstone transition records it as excluded.
-            assert!(guard.excluded_display_ids.contains(&100));
+            assert!(
+                !guard.excluded_display_ids.contains(&100),
+                "an unconfirmed resize must not tombstone the output"
+            );
         }
         {
             let state = refresh_state.lock();
-            assert_eq!(state.refresh_calls, 2);
+            assert_eq!(
+                state.refresh_calls, 0,
+                "an unconfirmed resize fails before any OS refresh or mismatch retry storm"
+            );
             assert!(
                 state.reconfigure_calls.is_empty(),
-                "an unconfirmed resize must not bind the withheld display: {:?}",
+                "an unconfirmed resize must not bind the unchanged display: {:?}",
                 state.reconfigure_calls
             );
         }
@@ -21769,7 +21782,11 @@ mod tests {
         {
             let mut state = refresh_state.lock();
             state.default_topology = DisplayTopology {
-                displays: vec![hotplug_descriptor(0, 0, 0, 640, 480), virtual_101],
+                displays: vec![
+                    hotplug_descriptor(0, 0, 0, 640, 480),
+                    virtual_100,
+                    virtual_101,
+                ],
                 privacy_blank_screen: false,
             };
             state.refresh_calls = 0;
@@ -21808,12 +21825,40 @@ mod tests {
             follow_topology
                 .displays
                 .iter()
+                .any(|display| display.display_id == 100
+                    && display.width == 1280
+                    && display.height == 720
+                    && display.refresh_hz == 60),
+            "output 100 stays in the advertised topology at its last confirmed mode: {follow_topology:?}"
+        );
+        assert!(
+            follow_topology
+                .displays
+                .iter()
                 .any(|display| display.display_id == 101
                     && display.width == 1024
                     && display.height == 768),
             "{follow_topology:?}"
         );
-        assert!(engine.lock().virtual_display.owns_display(101));
+        {
+            let guard = engine.lock();
+            assert!(guard.virtual_display.owns_display(100));
+            assert!(guard.virtual_display.owns_display(101));
+            assert!(!guard.excluded_display_ids.contains(&100));
+            assert!(!guard.excluded_display_ids.contains(&101));
+            assert_eq!(
+                guard.virtual_display.find_display(100).map(|display| display.width),
+                Some(1280),
+                "the follow-up command must not change output 100's confirmed mode"
+            );
+        }
+        {
+            let state = refresh_state.lock();
+            assert_eq!(
+                state.refresh_calls, 2,
+                "the successful follow-up needs only one refresh and one final read-back"
+            );
+        }
         lifecycle.abort();
     }
 
