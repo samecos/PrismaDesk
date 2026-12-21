@@ -1741,8 +1741,7 @@ impl VirtualDisplayController {
                             );
                         }
                     } else {
-                        // Client has more screens than the host has physical outputs (e.g. 4x 4K 160Hz):
-                        // hot-plug a logical/IDD virtual monitor for each additional client screen.
+                        // No host output is available for this client screen. Ask IDD for its mode.
                         match self.create_virtual_monitor_internal(
                             spec.width,
                             spec.height,

@@ -740,6 +740,27 @@ mod tests {
     }
 
     #[test]
+    fn single_client_screen_reuses_matching_host_output_without_touching_other_monitors() {
+        let primary = spec(0, 0, 0, 2560, 1440, 144, 125, true);
+        let portrait = spec(1, -1080, 0, 1080, 1920, 60, 100, false);
+        // The first host output has the same ID as the client's screen index, but
+        // the second output is the actual match. Neither requires a mode change.
+        let initial = [
+            host_display(0, &portrait, false, false),
+            host_display(7, &primary, false, false),
+        ];
+        let mut ops = FakeOps::new(false, false);
+        let report = reconcile_displays(&initial, 1, &[primary], &mut ops);
+
+        assert_eq!(report.entries.len(), 1);
+        assert_eq!(report.entries[0].status, DisplayMappingStatus::Exact);
+        assert_eq!(expected_active_display_ids(&report), vec![7]);
+        assert!(ops.physical_attempts.is_empty());
+        assert!(ops.created.is_empty());
+        assert!(ops.removed.is_empty());
+    }
+
+    #[test]
     fn shrink_and_empty_requests_remove_only_unused_non_sandbox_virtuals() {
         let requested = heterogeneous_specs(3);
         let initial = vec![

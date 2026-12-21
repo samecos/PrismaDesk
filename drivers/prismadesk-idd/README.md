@@ -50,7 +50,7 @@
   ```
 
 - 常见错误码包括 `invalid_command`、`request_id_required`、`line_too_long`、`adapter_not_ready`、`invalid_geometry`、`monitor_limit`、`display_already_exists`、`ownership_required`、`ownership_mismatch`、`display_not_found`、`iddcx_monitor_create_failed`、`iddcx_monitor_arrival_failed`、`iddcx_monitor_departure_failed` 和 `internal_error`。具体 NTSTATUS 仍写入驱动日志，失败应答不伪造 OS 目标身份。
-- 每块屏独立支持 640x480 到 7680x4320、24Hz 到 360Hz 的任意合法组合，不依赖 EDID 像素时钟，也不存在固定“4×4K”模板。
+- 每块虚拟屏按操作端请求独立设置模式。驱动接受 640x480 到 7680x4320、24Hz 到 360Hz 范围内的合法组合，不依赖 EDID 像素时钟。各屏可以使用不同的分辨率和刷新率。
 - 驱动只在成功枚举且显示输出数为零时自动创建 `1920x1080@60`、`display_id=0` 的默认虚拟屏。[Session 0 下 EnumOutputs 可能不可用](https://learn.microsoft.com/en-us/windows/win32/api/dxgi/nf-dxgi-idxgiadapter-enumoutputs)，此时保留显式创建路径。
 - 控制管道仍由单个工作线程串行处理，带 1.5 秒空闲 I/O 超时；首个实例使用 `FILE_FLAG_FIRST_PIPE_INSTANCE`，模式包含 `PIPE_REJECT_REMOTE_CLIENTS`。
 - 设备 D0Entry/D0Exit 启动/停止控制管道；成功移除虚拟屏时调用 `IddCxMonitorDeparture`，不得再次 `WdfObjectDelete` 同一个 monitor 对象。
@@ -243,7 +243,7 @@ $pipe.Dispose()
 1. **同时更新驱动和宿主。** 设备复用和等待逻辑在驱动内。局部复制在 `crates/host-win/src/capture_dxgi_wgc/idd_copy.rs`，桌面端与独立宿主共用。新客户端必须等待匹配且 `ok=true` 的管道应答，并核实 OS 身份后再使用该屏。
 2. **不要再用 DXGI ordinal 当 `display_id`。** 首选直接用 `DISPLAYCONFIG_PATH_TARGET_INFO.adapterId`（LUID 高低两部分）与 `id` 匹配应答中的 `OsAdapterLuid/OsTargetId`。需要跨 arrival 关联时，用 `QueryDisplayConfig` + `DisplayConfigGetDeviceInfo` 取得 target 的 `DevicePath`，再通过 CfgMgr/SetupAPI 查询 monitor 的 `ContainerId`，与应答的 `container_id` 对照。枚举序号只可用于本次遍历，不可持久化。
 3. **resize 是热插拔。** 宿主的 Desktop Duplication 必须容忍 `ACCESS_LOST` 并重新绑定。新模式 arrival 失败时驱动会尝试恢复旧模式，但应答仍为 `ok=false`，且恢复后的 target 也可能重新枚举；旧模式 departure 失败时则直接中止替换，避免可能重复接入。任何替换失败后都应重新 QueryDisplayConfig，而不是沿用旧 ordinal/target。`ok=true` 仅证明 IddCx 已接受 arrival，不等于 SwapChain/DXGI 采集已经就绪。
-4. **按真实能力失败降级。** `monitor_limit` 表示本 IDD 适配器 16 个连接器的明确预算已耗尽；其他 `iddcx_*_failed` 或资源异常也必须减少虚拟屏或改用已有真实输出。不得预先按 4 屏、4K 或同质化分辨率拒绝合法请求，也不得在失败后继续通告一个无法采集的逻辑屏。
+4. **按实际能力逐屏降级。** `monitor_limit` 表示本 IDD 适配器的 16 个虚拟连接器已耗尽。遇到 `iddcx_*_failed` 或资源不足时，减少虚拟屏或改用已有的可采集输出。两端物理屏数量或规格不一致时，仍需逐屏判断请求。创建失败后不得通告无法采集的逻辑屏。
 5. `dpi_scale_percent` 和 `hdr` 目前只记录在驱动配置中，未实现 Windows DPI 物理尺寸推导或 HDR10 元数据输出。
 6. 管道 DACL 允许交互式登录用户（`IU`）读写，以便普通桌面权限的 PrismaDesk 宿主使用；阻止了远程客户端和首个实例抢占，但同一交互用户仍可访问该本地管道。
 7. 没有 EDID，Windows 会显示为通用显示器，无法反映真实厂商/序列号信息。

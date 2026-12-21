@@ -72,8 +72,8 @@ pub fn host_supports_client_codec_caps_v2(host_gpu_name: &str) -> bool {
 /// One client's requested member of the complete target display topology.
 ///
 /// Coordinates are signed virtual-desktop coordinates, so negative origins are valid.
-/// Every monitor has an independent mode and DPI scale. The protocol deliberately has
-/// no fixed monitor-count or resolution ceiling: it is not limited to four screens or 4K.
+/// Each client monitor has its own mode and DPI scale. The client's monitor count and
+/// layout can differ from the host's physical outputs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientMonitorSpec {
     /// Client display index identifying this requested monitor.
@@ -122,9 +122,8 @@ pub struct DisplayMappingEntry {
 
 /// Host result for one complete ReconcileClientDisplays request.
 ///
-/// Entries report per-display Exact, Degraded, or Failed outcomes. Actual display-driver
-/// and platform capability failures are represented here rather than hidden by clamping
-/// the request or imposing a protocol-level four-display/4K limit.
+/// Each requested monitor gets an Exact, Degraded, or Failed outcome. The applied
+/// descriptor and diagnostic reflect the host's actual output and driver capabilities.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DisplayMappingReport {
     /// Request identifier echoed from the `ReconcileClientDisplays` command.

@@ -2513,7 +2513,7 @@ mod tests {
     }
 
     #[test]
-    fn multi_track_sink_routes_four_4k_160hz_screens_concurrently_without_dropping_any_track() {
+    fn multi_track_sink_routes_mixed_display_modes_without_dropping_any_track() {
         // Synthetic per-track decoder worker that decodes every received chunk into its track's FrameSlot.
         let sink = MultiTrackSink::with_spawner(Arc::new(|track_id| {
             let (tx, rx) = std_mpsc::channel::<EncodedChunk>();
@@ -2552,9 +2552,16 @@ mod tests {
         );
 
         let video_cb = callbacks.on_video_frame.as_ref().expect("video callback");
-        // Push 10 frames across all 4 simultaneous 4K tracks (`0, 1, 2, 3`), including Dual-NV12 aux chroma!
+        // Synthetic tracks have independent modes and capture periods. The tiny decoded
+        // frames below test routing, not hardware throughput.
+        let modes = [
+            (0u16, 3840, 2160, 6_250u64),
+            (1, 1080, 1920, 16_667),
+            (2, 3440, 1440, 8_333),
+            (3, 1280, 1024, 20_000),
+        ];
         for frame_id in 1..=10u32 {
-            for track_id in 0..=3u16 {
+            for (track_id, width, height, period_us) in modes {
                 let assembled = AssembledVideoFrame {
                     track_id,
                     frame_id,
@@ -2568,8 +2575,8 @@ mod tests {
                         VideoCodec::Hevc,
                         ChromaFormat::Yuv444DualNv12,
                     )),
-                    width: 3840,
-                    height: 2160,
+                    width,
+                    height,
                     is_keyframe: frame_id == 1,
                     is_intra_refresh: frame_id > 1,
                     primary_bitstream: Bytes::from(vec![track_id as u8; 128]),
@@ -2577,19 +2584,18 @@ mod tests {
                     dirty_tile_payload: None,
                     host_encode_us: 450,
                     network_transit_us: 300,
-                    capture_pts_us: u64::from(frame_id) * 6_250,
+                    capture_pts_us: u64::from(frame_id) * period_us,
                     fec_recovered: false,
                 };
                 video_cb(&assembled);
             }
         }
 
-        // Verify all 4 tracks (`0, 1, 2, 3`) exist concurrently and none of tracks `1..=3` were dropped!
-        assert_eq!(sink.track_ids(), vec![0, 1, 2, 3]);
-        for track_id in 0..=3u16 {
+        assert_eq!(sink.track_ids(), modes.map(|mode| mode.0));
+        for (track_id, width, height, period_us) in modes {
             let meta = sink.track_metadata(track_id).expect("track metadata");
-            assert_eq!(meta.width, 3840);
-            assert_eq!(meta.height, 2160);
+            assert_eq!((meta.width, meta.height), (width, height));
+            assert_eq!(meta.capture_pts_us, 10 * period_us);
             assert_eq!(meta.frame_id, 10);
             assert_eq!(meta.frames_routed, 10);
             assert_eq!(meta.aux_chroma_frames, 10);

@@ -72,7 +72,7 @@ pub const MAX_SUPPORTED_FPS: u16 = 360;
 ///
 /// [`load_or_create_at`] clamps `AppConfig::max_bitrate_kbps` to at least this value.
 pub const MIN_SUPPORTED_BITRATE_KBPS: u32 = 2_000;
-/// Maximum supported video bitrate per track (kbps) for multi-4K @ 160Hz 4:4:4 / Lossless.
+/// Maximum configurable video bitrate per track (kbps).
 ///
 /// [`load_or_create_at`] clamps `AppConfig::max_bitrate_kbps` to this upper bound.
 pub const MAX_SUPPORTED_BITRATE_KBPS: u32 = 500_000;
@@ -299,7 +299,7 @@ pub struct AppConfig {
     pub clipboard_policy: ClipboardPolicy,
     /// Stream remote audio packets by default when connecting to a host.
     pub audio_enabled: bool,
-    /// Request host display resolution & refresh rate matching upon connection.
+    /// Ask the host to match the local monitor layout on connection. Otherwise keep its layout.
     pub match_client_resolution: bool,
     /// Stream and render all remote monitors simultaneously in the Multi-Screen Wall by default.
     pub multi_screen_all_at_once: bool,

@@ -2400,28 +2400,36 @@ mod tests {
         // Simulated IDD driver (`dry_run`): exercises the mode-matching + hot-plug bookkeeping only.
         // Production without the driver refuses to advertise unbacked monitors (see
         // `production_refuses_unbacked_virtual_monitors_without_idd_driver`).
-        let specs: Vec<ClientDisplaySpec> = (0..4)
-            .map(|idx| ClientDisplaySpec {
-                display_index: idx,
-                width: 3840,
-                height: 2160,
-                refresh_hz: 160,
-                dpi_scale_percent: 150,
-            })
+        // One host output, with additional client monitors in different modes.
+        let modes = [
+            (3840, 2160, 160, 150),
+            (1080, 1920, 60, 125),
+            (2560, 1440, 120, 100),
+        ];
+        let specs = modes
+            .iter()
+            .enumerate()
+            .map(
+                |(index, &(width, height, refresh_hz, dpi_scale_percent))| ClientDisplaySpec {
+                    display_index: index as u32,
+                    width,
+                    height,
+                    refresh_hz,
+                    dpi_scale_percent,
+                },
+            )
             .collect();
         let matched = vd
             .apply_command(VirtualDisplayCommand::MatchClientDisplays {
                 specs,
                 restore_on_disconnect: true,
             })
-            .expect("match 4x 4K 160Hz");
-        assert_eq!(matched.displays.len(), 4);
-        assert!(
-            matched
-                .displays
-                .iter()
-                .all(|d| d.width == 3840 && d.height == 2160 && d.refresh_hz == 160)
-        );
+            .expect("match each client mode to an existing or virtual output");
+        assert_eq!(matched.displays.len(), modes.len());
+        for (index, (d, mode)) in matched.displays.iter().zip(modes).enumerate() {
+            assert_eq!((d.width, d.height, d.refresh_hz, d.dpi_scale_percent), mode);
+            assert_eq!(d.is_virtual_idd, index > 0);
+        }
         assert_eq!(vd.mode_restore_guard().saved_device_count(), 1);
         assert!(vd.mode_restore_guard().restore_on_drop());
     }

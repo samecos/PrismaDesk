@@ -1,8 +1,22 @@
 # PrismaDesk
 
-> **极致 4:4:4 / 硬件真无损 · 显存零拷贝串流 · 无 Tailscale 自主 UDP 打洞与自建中继 · 无痕远端 APP · 远程一键开关机**
+**PrismaDesk** 是一款开源远程桌面工具，重点解决**操作端与受控端显示设备不对称**的问题。两边的屏幕数量、分辨率、刷新率、缩放比例和排列方式都可以不同。
 
-**PrismaDesk** 是一个使用 **Rust + 原生 GPU 编解码管线 (D3D11/NVENC/Metal/MediaCodec) + Flutter** 构建的开源高性能跨平台远程桌面系统。宿主机面向 **Windows**（针对 **NVIDIA RTX 5070 Ti Blackwell** 及主流 N/I/A 显卡深度优化），控制端支持 **Windows、macOS、iOS、iPadOS 与 Android（手机/平板）**。各平台真实可用范围、预览模式限制与硬件验证条件见下方「真实支持矩阵」。
+用笔记本连接多屏工作站时，你可以在一个窗口里查看所有远端屏幕，也可以只看其中一块。回到多屏工位后，即使远端电脑只接了一块屏幕，你也可以请求它通过虚拟副屏扩展桌面。
+
+## 两端的屏幕怎么配合
+
+操作端（主控端）是你正在使用的设备，受控端（宿主机）是你连接的远端电脑。桌面客户端默认保留受控端的显示设置。
+
+| 使用场景 | 在操作端怎么做 |
+| --- | --- |
+| 受控端的屏幕更多 | 用「屏幕墙」在同一窗口平铺远端画面，或从菜单选择一块屏幕单独操作。切换视图不会改变远端屏幕布局。 |
+| 操作端的屏幕更多 | 点击「匹配本机屏幕」。如果 Windows 受控端已安装 [PrismaDesk IDD 驱动](drivers/prismadesk-idd/README.md)，就可以尝试创建缺少的虚拟副屏。未安装驱动时仍可使用已有屏幕。 |
+| 屏幕数量相同，但分辨率、横竖排列或缩放不同 | 选「适应窗口」只调整本地画面。需要远端也调整时，再点击「匹配本机屏幕」。 |
+
+「匹配本机屏幕」会请求更改受控端的显示设置。系统或驱动可能无法完全复现本机布局和缩放。支持[逐屏协商](docs/ARCHITECTURE.md#两端显示设备不对称时的处理)的受控端会报告每块屏幕是精确匹配、降级还是失败。需要每次连接都请求匹配时，可在「设置」中开启自动匹配。
+
+PrismaDesk 使用 Rust 和原生 GPU 编解码管线，支持局域网直连与跨网自建中继。Windows、macOS 桌面端与移动端的可用范围见[真实支持矩阵](#真实支持矩阵)。
 
 ---
 
@@ -12,7 +26,7 @@
   - **全程显存零拷贝**：`DXGI Desktop Duplication / WGC` -> `D3D11 HLSL Compute Shader` -> `NVENC` 硬件编码（无 NVENC 时按平台回退到 Media Foundation 等编码路径，见「真实支持矩阵」），不回拷 CPU 内存。
   - **三级 4:4:4 画质引擎**：按 GPU 与驱动实际能力协商 **AV1 4:4:4**、**HEVC 4:4:4**、**NVENC 硬件真无损 (`Lossless CQP=0`)**，以及面向不支持 4:4:4 硬编设备的 **Dual-NV12 双流色度重建 4:4:4**。硬件档位、无损与 4:4:4 声明取决于实际设备与驱动能力，必须通过连接后的实际编码回报或真机码流验证；不满足时按能力降级，不能仅凭本页名称推断。
   - **0ms 硬件光标分离**：光标坐标与位图（CRC32 哈希去重）走独立加密快车道，控制端本地驱动原生硬件光标。
-  - **独立多屏流与虚拟显示器 (IDD)**：每个显示器独立编码轨道（支持不同分辨率与 60Hz/120Hz/144Hz 混用）；支持按 iPad Pro / MacBook Retina 原生分辨率动态插拔虚拟扩展屏，支持宿主机物理屏黑屏隐私模式。
+  - 每块远端屏幕使用**独立的视频轨道**，可以混用不同的分辨率和刷新率。鼠标输入按画面所在的远端屏幕定位。
 
 - **无 Tailscale 自主 P2P 打洞与极简自建中继**
   - 单二进制自托管服务端 `prismadesk-serverd`（集成 **信令 Rendezvous + 双端口 STUN 对称 NAT 步长分析 + UDP 中继 / TCP 回退中继**），Docker 一键部署。TCP 回退中继是承载端到端加密载荷的明文 TCP 帧（默认 Compose 映射 `8443/tcp`，裸机可配置 443），**不是 TLS**。
@@ -225,24 +239,24 @@ flutter run
 | 输入能力（键鼠/滚轮/输入法/多点触控/手写笔） | 键鼠、滚轮与 Unicode 输入法直通已实现；多点触控与手写笔字段可经协议/FFI 传输但当前 Windows 注入按鼠标兼容语义处理 | 压感、倾角、多指独立触点尚未达到原生支持验收，需按真机事件记录复核 |
 | Linux 桌面 GUI | 仓库未提供受支持的 Linux 桌面客户端构建目标 | 仅 serverd / wake-buddy / 纯 Rust 库可在 Linux 构建，不要将 Flutter 界面或未跟踪 Runner 视为 Linux 桌面客户端 |
 
-## 8. 主控机（Matrix 非对称控制）模式 — 默认开启
+## 8. 桌面端操作与权限
 
-`prismadesk-desktop` 默认以 **严格非对称主控（Controller-Only）** 启动：**你控制远端，远端绝无可能反向控制本机**。
+`prismadesk-desktop` 默认以**仅主控模式**（Controller-Only）启动，可以连接远端，本机不接受受控连接。连接权限与[两端的屏幕配置](#两端的屏幕怎么配合)相互独立。
 
 | 能力 | 实现 |
 | --- | --- |
-| **非对称安全** | 默认零入站 UDP 监听、零信令宿主注册、零局域网信标广播；`--controller-only` 可显式强制且优先于受控开关；`ClientSession` 协议防火墙直接丢弃宿主发来的 `InputBatch` / `Power` / `VirtualDisplay` / `SeamlessCommand` / `SwitchViewMode`，并按 `ClipboardPolicy` 过滤宿主剪贴板 |
+| **仅主控模式** | 默认关闭受控监听、宿主注册和局域网信标广播。`--controller-only` 优先于受控开关。`ClientSession` 丢弃宿主发来的 `InputBatch` / `Power` / `VirtualDisplay` / `SeamlessCommand` / `SwitchViewMode`，并按 `ClipboardPolicy` 过滤宿主剪贴板 |
 | **显式开启被控** | `--enable-host`（或 `--smoke-host` / `--console-host` / `--install-service`）才允许被连；首次运行自动生成 8 位随机访问密码，在「设备」页与「设置」页明文可见并可一键复制。允许无密码访问：在「设置」页勾选「允许无密码访问」（或清空访问密码 / 加 `--no-password`），空密码即开放连接 |
 | **全路径端到端加密隧道** | 局域网 **临时 X25519 前向安全握手**（`ChannelKind::Handshake`，空密码也不可被嗅探解密）、双栈 IPv6 直连、NAT-PMP/PCP、`PeerPunchPingAuth/PongAuth` 认证打洞、UDP 中继热备（`BindAck` 重试 + 死路自动回退）、**TCP 回退中继**（UDP 被封网络；默认 Compose 映射 `8443/tcp`，裸机可配置 443 或 8443；载荷仍为端到端 AEAD，封装是明文 TCP 帧而非 TLS），65536 包抗重放窗口 |
 | **信令加密** | 配置 `cluster_key` 后，所有信令帧（注册、打洞坐标、中继票据、设备身份与 MAC）均为 ChaCha20-Poly1305 加密；服务端**拒绝明文信令** |
-| **多屏同显（原生分辨率 / 刷新率）** | 每条显示器轨道独立硬件编解码；主控端同时解码全部屏幕（2×2 驾驶舱墙），或按 `Ctrl+Alt+Shift+W` 为每块屏弹出原生 **D3D11 Flip-Model (`FLIP_DISCARD` + `ALLOW_TEARING`)** 1:1 高刷窗口；帧率上限 15–360 Hz。**虚拟副屏需要安装 PrismaDesk IDD 驱动**：未安装时宿主端拒绝创建无法采集的“假显示器”，拓扑只包含真正可流式传输的屏幕 |
+| **多屏显示** | 屏幕墙按当前显示的远端屏幕数量自动分格。Windows 操作端还可按 `Ctrl+Alt+Shift+W` 为已订阅的远端屏幕打开独立窗口。编码帧率上限可设为 15–360 fps，实际帧率取决于采集、编解码和网络条件。 |
 | **Dual-NV12 4:4:4 GPU 硬解** | Windows 主控端用 Media Foundation 硬解两路 NV12 子流，再由 `CS_DualNv12To444Rgba` D3D11 计算着色器 1:1 还原 4:4:4（无需 `ffmpeg` CPU 管道） |
-| **隐私模式** | 受控端每块物理屏叠加 `WDA_EXCLUDEFROMCAPTURE` 纯黑幕布（本地旁观者全黑、远端照常 4K 采集），并用 `PRISMA_INJECTED_MAGIC` 过滤的低级钩子锁死受控机物理键鼠；断开自动恢复 |
+| **隐私模式** | Windows 受控端可用 `WDA_EXCLUDEFROMCAPTURE` 黑色遮罩遮挡物理屏幕，并通过低级钩子拦截本地键鼠。屏幕覆盖和输入拦截状态以受控端回报为准。 |
 | **音频同步** | 48kHz 立体声 WASAPI 采集（自动重采样 + 5ms 分包）→ 加密隧道 → WASAPI 渲染；`AvSyncClock` 以 `capture_pts_us` 做 ±2% 自适应漂移重采样，A/V 偏差收敛到 `<10ms` |
 | **剪贴板** | Text / HTML / PNG（`CF_UNICODETEXT` / `CF_HTML` / `PNG`+`CF_DIB`），SHA-256 回声抑制；策略 `Bidirectional` / `Push-Only` / `Explicit Pull` / `Off` |
 | **同时广播** | `Ctrl+Alt+Shift+B` 开启后，键盘/快捷键/IME/剪贴板**同时**下发到所有已连接主机；`Alt+Tab`、`Win+*` 等系统组合键由 `WH_KEYBOARD_LL` 拦截后转发远端；失焦/释放捕获时自动补发全部修饰键 `key-up` + `ReleaseAllKeys`，永不卡键 |
 
-**主控端操作快捷键**（`Ctrl+Alt+Shift+`）：`Esc` 释放键鼠 · `B` 同时广播 · `P` 远端隐私模式 · `C` 拉取远端剪贴板 · `V` 推送本地剪贴板 · `M` 静音 · `W` 原生多屏窗口 · `Del/End` 发送 `Ctrl+Alt+Del` · `1..9` 选屏（`0` = 全屏墙）。
+**主控端操作快捷键**（`Ctrl+Alt+Shift+`）：`Esc` 释放键鼠 · `B` 同时广播 · `P` 远端隐私模式 · `C` 拉取远端剪贴板 · `V` 推送本地剪贴板 · `M` 静音 · `W` 独立窗口（Windows） · `Del/End` 发送 `Ctrl+Alt+Del` · `1..9` 选屏（`0` = 屏幕墙）。
 
 ### 真机验证（单独执行，会操作真实桌面）
 

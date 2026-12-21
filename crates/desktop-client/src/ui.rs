@@ -257,8 +257,41 @@ pub struct WallTileSpec {
     pub width: u32,
     /// Display height in remote pixels.
     pub height: u32,
-    /// Display refresh rate in hertz, shown in the per-tile overlay badge.
+    /// Display refresh rate in hertz, or zero until the host reports it.
     pub refresh_hz: u16,
+}
+
+impl WallTileSpec {
+    /// Use the remote coordinate space for the image and cursor together. Without a
+    /// descriptor, preserve the frame's aspect ratio and let display IDs break position ties.
+    fn for_track(
+        track_id: u16,
+        display_id: u32,
+        frame_size: (u32, u32),
+        display: Option<&DisplayDescriptor>,
+    ) -> Self {
+        let (width, height) = display
+            .filter(|d| d.width > 0 && d.height > 0)
+            .map_or(frame_size, |d| (d.width, d.height));
+        Self {
+            track_id,
+            display_id,
+            desktop_x: display.map_or(0, |d| d.desktop_x),
+            desktop_y: display.map_or(0, |d| d.desktop_y),
+            width,
+            height,
+            refresh_hz: display.map_or(0, |d| d.refresh_hz),
+        }
+    }
+}
+
+/// A stream's frame rate cannot tell us the remote monitor's refresh rate.
+fn display_mode_label(width: u32, height: u32, refresh_hz: u16) -> String {
+    if refresh_hz == 0 {
+        format!("{width}×{height}")
+    } else {
+        format!("{width}×{height} @{refresh_hz}Hz")
+    }
 }
 
 /// Computed screen rectangle for one remote monitor tile inside the Multi-Screen Wall.
@@ -278,7 +311,7 @@ pub struct WallTilePlacement {
     pub width: u32,
     /// Display height in remote pixels.
     pub height: u32,
-    /// Display refresh rate in hertz.
+    /// Display refresh rate in hertz, or zero when unknown.
     pub refresh_hz: u16,
 }
 
@@ -726,7 +759,7 @@ struct Viewer {
     label: String,
     /// Human-readable description of the route used to reach this host.
     route: String,
-    /// Per-track live GPU textures (`mipmap_mode: None` for zero-stall 4K @ 160Hz uploads).
+    /// Per-track live GPU textures, uploaded without generating mipmaps.
     track_textures: BTreeMap<u16, egui::TextureHandle>,
     /// Exact target and generation confirmed by a successful texture upload for each track.
     track_bindings: BTreeMap<u16, TrackBinding>,
@@ -748,7 +781,7 @@ struct Viewer {
     held_inputs: HeldInputTracker,
     /// Low-latency WASAPI / virtual audio renderer + adaptive `AvSyncClock` (`< 15ms` A/V lock).
     audio_player: AudioPlayer,
-    /// Native Win32 D3D11 Flip-Model (`FLIP_DISCARD` + `ALLOW_TEARING`) per-monitor 4K 160Hz+ windows.
+    /// Native Win32 D3D11 Flip-Model windows for subscribed remote displays.
     satellites: SatelliteWindowManager,
     /// Input and window-lifecycle events sent back by the native satellite windows.
     satellites_rx: std_mpsc::Receiver<SequencedSatelliteEvent>,
@@ -2670,7 +2703,7 @@ impl DesktopApp {
             viewer.satellites.close_all();
             viewer.clear_satellite_state();
             closed_satellite_session = Some(viewer.session_id);
-            self.notify("已关闭原生多屏独立窗口，恢复主控舱内嵌同显", false);
+            self.notify("已关闭独立窗口，返回主窗口查看远端屏幕", false);
         } else {
             if viewer.remote.session.topology().is_none() {
                 self.notify("尚未收到远端多屏拓扑，请稍候重试", true);
@@ -2687,7 +2720,7 @@ impl DesktopApp {
                     viewer.satellites_open = true;
                     self.notify(
                         format!(
-                            "已弹出 {count} 个原生 D3D11 Flip-Model (ALLOW_TEARING) 独立显示器窗口（Ctrl+Alt+Shift+F 切换无边框 1:1 全屏；裸 F11 转发给远端）"
+                            "已打开 {count} 个独立窗口。按 Ctrl+Alt+Shift+F 切换当前窗口全屏，F11 转发给远端。"
                         ),
                         false,
                     );
@@ -4006,14 +4039,19 @@ impl DesktopApp {
                     }
                 }
                 ui.label(format!(
-                    "多屏模式：按本机真实拓扑逐屏协商 · 编码上限 {} Hz · {} kbps/轨 · 默认全屏同显：{}",
+                    "连接时{} · 默认视图：{} · 编码上限 {} fps · {} kbps/轨",
+                    if self.cfg.match_client_resolution {
+                        "请求匹配本机屏幕"
+                    } else {
+                        "保留远端屏幕布局"
+                    },
+                    if self.cfg.multi_screen_all_at_once {
+                        "屏幕墙"
+                    } else {
+                        "单屏"
+                    },
                     self.cfg.max_fps,
                     self.cfg.max_bitrate_kbps,
-                    if self.cfg.multi_screen_all_at_once {
-                        "开启"
-                    } else {
-                        "单屏切换"
-                    }
                 ));
                 if let Some(disc) = &self.discovery {
                     ui.label(format!(
@@ -4097,7 +4135,7 @@ impl DesktopApp {
             cols[1].heading("操作说明");
             cols[1].label("1. 主控机默认处于「严格单向主控」模式，只控制远端受控机，绝不被反控。");
             cols[1].label("2. 受控机可在「设置」或通过 --enable-host 开启受控模式。");
-            cols[1].label("3. 显示器数量、分辨率、刷新率与 DPI 按本机真实拓扑逐屏协商；鼠标按实际屏幕精确映射。");
+            cols[1].label("3. 远端屏幕更多时，可用「屏幕墙」或单独选屏。本机屏幕更多时，可点「匹配本机屏幕」请求扩展远端桌面。");
             cols[1].label("4. 开启「⚡ Simultaneous Broadcast」(Ctrl+Alt+Shift+B) 可同时向多台主机同步广播输入；按 Ctrl+Alt+Shift+Esc 安全释放全部修饰键并退出捕获。");
             cols[1].label("5. 远程会话中点击「⛶ 全屏」或按 Ctrl+Alt+Shift+F 切换真·全屏（裸 F11 继续转发给远端）；全屏沉浸时顶部固定栏全部隐藏，将鼠标移至屏幕顶部中央边缘悬停约 180ms 可唤出半透明悬浮胶囊栏（支持图钉固定、静音、隐私模式、Ctrl+Alt+Del、断开与退出全屏）。");
         });
@@ -4193,7 +4231,7 @@ impl DesktopApp {
             ui.strong("多屏同显、剪贴板安全策略与音频");
             ui.checkbox(
                 &mut self.draft.multi_screen_all_at_once,
-                "同时解码并同屏展示当前会话映射的显示器（异构多屏墙）",
+                "默认使用屏幕墙，在一个窗口内平铺远端屏幕",
             );
             ui.checkbox(
                 &mut self.draft.audio_enabled,
@@ -4201,8 +4239,9 @@ impl DesktopApp {
             );
             ui.checkbox(
                 &mut self.draft.match_client_resolution,
-                "连接时自动请求远端匹配主控机分辨率与刷新率",
-            );
+                "连接时自动请求远端匹配本机屏幕",
+            )
+            .on_hover_text("按本机每块屏幕的分辨率、刷新率、缩放和位置请求调整远端桌面。关闭后默认保留远端布局。");
             ui.horizontal(|ui| {
                 ui.label("默认剪贴板安全策略");
                 clipboard_policy_combo(
@@ -4281,7 +4320,7 @@ impl DesktopApp {
                         &mut self.draft.max_fps,
                         MIN_SUPPORTED_FPS..=MAX_SUPPORTED_FPS,
                     )
-                    .suffix(" Hz"),
+                    .suffix(" fps"),
                 );
             });
             ui.horizontal(|ui| {
@@ -4919,24 +4958,25 @@ impl DesktopApp {
                         })
                         .unwrap_or_default();
 
-                    if non_sandbox_displays.len() > 1 || snapshots.len() > 1 {
+                    // A decoder may outlive its subscription. Count the selectable displays
+                    // once the topology is known, even when stale tracks are still draining.
+                    let screen_count = topology
+                        .as_ref()
+                        .map_or(snapshots.len(), |_| non_sandbox_displays.len());
+                    if screen_count > 1 {
+                        let wall_text = format!("屏幕墙（{screen_count} 屏）");
                         let current_label = match viewer.layout_mode {
-                            MonitorLayoutMode::AllScreensWall => format!(
-                                "🧱 All Screens Wall ({}屏同显)",
-                                non_sandbox_displays.len().max(snapshots.len())
-                            ),
+                            MonitorLayoutMode::AllScreensWall => wall_text.clone(),
                             MonitorLayoutMode::SingleDisplay(did) => non_sandbox_displays
                                 .iter()
                                 .enumerate()
                                 .find(|(_, d)| d.display_id == did)
                                 .map(|(idx, d)| {
                                     format!(
-                                        "屏 #{}: {} ({}×{} @{}Hz)",
+                                        "屏 #{}: {} ({})",
                                         idx + 1,
                                         d.name,
-                                        d.width,
-                                        d.height,
-                                        d.refresh_hz
+                                        display_mode_label(d.width, d.height, d.refresh_hz)
                                     )
                                 })
                                 .unwrap_or_else(|| format!("显示器 {did}")),
@@ -4944,10 +4984,6 @@ impl DesktopApp {
                         egui::ComboBox::from_id_salt("remote-wall-mode-select")
                             .selected_text(current_label)
                             .show_ui(ui, |ui| {
-                                let wall_text = format!(
-                                    "🧱 All Screens Wall (Simultaneous {}× Monitor Grid)",
-                                    non_sandbox_displays.len().max(snapshots.len())
-                                );
                                 if ui
                                     .selectable_label(
                                         viewer.layout_mode == MonitorLayoutMode::AllScreensWall,
@@ -4965,13 +5001,11 @@ impl DesktopApp {
                                 }
                                 for (idx, d) in non_sandbox_displays.iter().enumerate() {
                                     let item_label = format!(
-                                        "Screen #{}{}: {} ({}×{} @{}Hz)",
+                                        "屏 #{}{}: {} ({})",
                                         idx + 1,
                                         if d.is_primary { " [主屏]" } else { "" },
                                         d.name,
-                                        d.width,
-                                        d.height,
-                                        d.refresh_hz
+                                        display_mode_label(d.width, d.height, d.refresh_hz)
                                     );
                                     if ui
                                         .selectable_label(
@@ -5005,7 +5039,7 @@ impl DesktopApp {
                 }
             });
 
-            // Row 3: Host Privacy Mode, Match Resolution/Hz, Audio Sync, Clipboard Policy & Actions, System Chords
+            // Row 3: Host privacy, display matching, audio, clipboard and system chords.
             ui.horizontal_wrapped(|ui| {
                 // Privacy Mode Toggle
                 let privacy_summary = viewer.privacy.component_summary();
@@ -5024,8 +5058,8 @@ impl DesktopApp {
                 }
 
                 if ui
-                    .button("🖥 Match Native Resolution & Hz")
-                    .on_hover_text("将远端显示器分辨率与刷新率切换为匹配主控窗口规格，断开时自动恢复")
+                    .button("匹配本机屏幕")
+                    .on_hover_text("请求远端按本机各屏的分辨率、刷新率、缩放和位置调整桌面。创建虚拟副屏需要 Windows 受控端安装 PrismaDesk IDD 驱动。")
                     .clicked()
                 {
                     request_match_res = true;
@@ -5034,13 +5068,13 @@ impl DesktopApp {
                 #[cfg(windows)]
                 {
                     let sat_label = if viewer.satellites_open {
-                        "🪟 Native 4K Windows: OPEN"
+                        "关闭独立窗口"
                     } else {
-                        "🪟 Pop-Out All Native Screens"
+                        "打开独立窗口"
                     };
                     if ui
                         .selectable_label(viewer.satellites_open, sat_label)
-                        .on_hover_text("快捷键 Ctrl+Alt+Shift+W：为远端每块显示器在对应本机显示器弹出无边框全屏的原生 D3D11 Flip-Model (ALLOW_TEARING) 1:1 高刷窗口（卫星窗聚焦时 Ctrl+Alt+Shift+F 切换该窗全屏；裸 F11 转发给远端）")
+                        .on_hover_text("Ctrl+Alt+Shift+W 为已订阅的远端屏幕开关独立窗口。多个窗口可共用一块本机屏幕。Ctrl+Alt+Shift+F 切换当前窗口全屏，F11 转发给远端。")
                         .clicked()
                     {
                         toggle_satellites = true;
@@ -5377,12 +5411,10 @@ impl DesktopApp {
                             |age| format!("{age}ms"),
                         );
                         format!(
-                            "Screen #{} · ID {} · {}×{} @{}Hz · 收{:.0}/解{:.0}/传{:.0}/主窗提交{:.0}fps · {} · 提交Δ{} · {:?}",
+                            "Screen #{} · ID {} · {} · 收{:.0}/解{:.0}/传{:.0}/主窗提交{:.0}fps · {} · 提交Δ{} · {:?}",
                             tile.index + 1,
                             tile.display_id,
-                            tile.width,
-                            tile.height,
-                            tile.refresh_hz,
+                            display_mode_label(tile.width, tile.height, tile.refresh_hz),
                             metrics.received.fps,
                             metrics.decoded.fps,
                             metrics.uploaded.fps,
@@ -5393,12 +5425,10 @@ impl DesktopApp {
                         )
                     } else {
                         format!(
-                            "Screen #{} · ID {} · {}×{} @{}Hz · T{}",
+                            "Screen #{} · ID {} · {} · T{}",
                             tile.index + 1,
                             tile.display_id,
-                            tile.width,
-                            tile.height,
-                            tile.refresh_hz,
+                            display_mode_label(tile.width, tile.height, tile.refresh_hz),
                             tile.track_id
                         )
                     };
@@ -7581,8 +7611,8 @@ fn clipboard_policy_combo(ui: &mut egui::Ui, id_salt: &str, policy: &mut Clipboa
 /// live decoded tracks, and host `DisplayTopology`.
 ///
 /// Tracks whose display is not in `preferred_display_ids` are skipped, and in
-/// `SingleDisplay` mode with multiple tracks only the selected display is kept. Without a host
-/// topology, display geometry falls back to 3840×2160 @ 160 Hz tiles placed side by side.
+/// `SingleDisplay` mode with multiple tracks only the selected display is kept. Until the
+/// topology arrives, the decoded frame or track metadata provides the tile dimensions.
 fn collect_viewer_tile_specs(viewer: &Viewer) -> Vec<WallTileSpec> {
     let topology = viewer.remote.session.topology();
     let snapshots = viewer.remote.tracks.track_snapshots();
@@ -7624,21 +7654,18 @@ fn collect_viewer_tile_specs(viewer: &Viewer) -> Vec<WallTileSpec> {
                 .iter()
                 .find(|d| d.display_id == target_display_id)
         });
-        let (width, height) = viewer
+        let frame_size = viewer
             .track_sizes
             .get(track_id)
             .copied()
             .unwrap_or((meta.width, meta.height));
 
-        tiles.push(WallTileSpec {
-            track_id: *track_id,
-            display_id: target_display_id,
-            desktop_x: disp_desc.map_or((target_display_id as i32) * 3840, |d| d.desktop_x),
-            desktop_y: disp_desc.map_or(0, |d| d.desktop_y),
-            width: width.max(disp_desc.map_or(1920, |d| d.width)),
-            height: height.max(disp_desc.map_or(1080, |d| d.height)),
-            refresh_hz: disp_desc.map_or(160, |d| d.refresh_hz),
-        });
+        tiles.push(WallTileSpec::for_track(
+            *track_id,
+            target_display_id,
+            frame_size,
+            disp_desc,
+        ));
     }
 
     tiles
@@ -7929,10 +7956,8 @@ fn compute_display_rect(
     snap_rect_to_physical_pixels(raw, ppp)
 }
 
-/// Selects the sharpest `egui::TextureOptions` for live 4K @ 160Hz video upload:
-/// - `NEAREST` at exact 1:1 or integer 2:1 physical pixels (razor-sharp lossless font stems).
-/// - `LINEAR` with `mipmap_mode: None` at all non-integer scales so live 4K @ 160Hz multi-screen
-///   texture uploads never trigger expensive per-frame `glGenerateMipmap` (12 mip levels × 640 uploads/s)!
+/// Uses nearest filtering at 1:1 and 2:1, and linear filtering at other scales.
+/// Live video textures do not need per-frame mipmap generation.
 fn select_texture_options(
     frame_size: (u32, u32),
     image_rect: Option<egui::Rect>,
@@ -8055,53 +8080,58 @@ mod tests {
             select_texture_options((3840, 2160), Some(downscaled), 2.0, ScaleMode::FitWindow);
         assert_eq!(
             opts.mipmap_mode, None,
-            "live 4K @ 160Hz uploads must never trigger per-frame glGenerateMipmap"
+            "live video uploads must never trigger per-frame glGenerateMipmap"
         );
     }
 
     #[test]
-    fn four_4k_multi_screen_wall_computes_non_overlapping_2x2_tiles_and_maps_cursor_to_exact_display_id()
-     {
+    fn wall_without_topology_uses_frame_size_and_does_not_guess_refresh_or_position() {
+        let portrait = WallTileSpec::for_track(9, u32::MAX, (720, 1280), None);
+        let small = WallTileSpec::for_track(5, 7, (1024, 768), None);
+        assert_eq!((portrait.desktop_x, portrait.desktop_y), (0, 0));
+        assert_eq!(portrait.refresh_hz, 0);
+        assert_eq!(
+            display_mode_label(portrait.width, portrait.height, portrait.refresh_hz),
+            "720×1280"
+        );
+        assert_eq!((small.width, small.height), (1024, 768));
+        let outer = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0));
+        let tiles = compute_wall_placements(outer, &[portrait, small], 1.0, ScaleMode::FitWindow);
+        assert_eq!(tiles[0].display_id, 7);
+        assert_eq!(tiles[1].display_id, u32::MAX);
+        assert!(tiles[1].image_rect.width() < tiles[1].image_rect.height());
+    }
+
+    #[test]
+    fn mixed_remote_displays_fit_one_window_and_route_pointer_to_each_display() {
         let outer = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1920.0, 1080.0));
-        // Provide specs out-of-order to verify spatial sorting by `(desktop_y, desktop_x)`.
-        let specs = vec![
-            WallTileSpec {
-                track_id: 3,
-                display_id: 40,
-                desktop_x: 3840,
-                desktop_y: 2160,
-                width: 3840,
-                height: 2160,
-                refresh_hz: 160,
+        // Deliberately shuffled. The remote desktop extends above and left of its primary.
+        let specs = [
+            (3, 40, 2560, 0, 1280, 1024, 75),
+            (0, 10, 0, -1440, 3440, 1440, 120),
+            (2, 30, 0, 0, 2560, 1440, 144),
+            (1, 20, -1080, 0, 1080, 1920, 50),
+        ]
+        .map(
+            |(track_id, display_id, desktop_x, desktop_y, width, height, refresh_hz)| {
+                let display = DisplayDescriptor {
+                    display_id,
+                    name: format!("Display {display_id}"),
+                    gpu_adapter_name: "test".into(),
+                    is_primary: display_id == 30,
+                    is_virtual_idd: false,
+                    is_seamless_sandbox: false,
+                    desktop_x,
+                    desktop_y,
+                    width,
+                    height,
+                    refresh_hz,
+                    dpi_scale_percent: 125,
+                    hdr_enabled: false,
+                };
+                WallTileSpec::for_track(track_id, display_id, (0, 0), Some(&display))
             },
-            WallTileSpec {
-                track_id: 0,
-                display_id: 10,
-                desktop_x: 0,
-                desktop_y: 0,
-                width: 3840,
-                height: 2160,
-                refresh_hz: 160,
-            },
-            WallTileSpec {
-                track_id: 2,
-                display_id: 30,
-                desktop_x: 0,
-                desktop_y: 2160,
-                width: 3840,
-                height: 2160,
-                refresh_hz: 160,
-            },
-            WallTileSpec {
-                track_id: 1,
-                display_id: 20,
-                desktop_x: 3840,
-                desktop_y: 0,
-                width: 3840,
-                height: 2160,
-                refresh_hz: 160,
-            },
-        ];
+        );
 
         assert_eq!(wall_grid_dimensions(1), (1, 1));
         assert_eq!(wall_grid_dimensions(2), (2, 1));
@@ -8114,15 +8144,20 @@ mod tests {
         assert_eq!(
             placements.iter().map(|p| p.display_id).collect::<Vec<_>>(),
             vec![10, 20, 30, 40],
-            "2x2 cockpit wall must match remote spatial desktop_x/desktop_y order"
+            "tiles follow the remote desktop's spatial order"
+        );
+        assert_eq!(
+            placements.iter().map(|p| p.refresh_hz).collect::<Vec<_>>(),
+            vec![120, 50, 144, 75]
         );
 
-        // Every tile must lie inside `outer`, preserve 16:9 aspect, and NOT overlap any other tile!
+        // A single local window must preserve each remote display's own aspect ratio.
         for i in 0..placements.len() {
             let r = placements[i].image_rect;
             assert!(outer.contains_rect(r));
             let aspect = r.width() / r.height();
-            assert!((aspect - (16.0 / 9.0)).abs() < 0.02, "aspect={aspect}");
+            let expected = placements[i].width as f32 / placements[i].height as f32;
+            assert!((aspect - expected).abs() < 0.02, "aspect={aspect}");
             for j in (i + 1)..placements.len() {
                 assert!(
                     !r.intersects(placements[j].image_rect),

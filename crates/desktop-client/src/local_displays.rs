@@ -9,8 +9,8 @@
 //! `GetDpiForMonitor`) and macOS (`CGGetActiveDisplayList`); other targets return an error.
 //! Positions are in desktop virtual-screen pixel coordinates and may be negative for monitors
 //! placed left of or above the primary display. Refresh rates are whole hertz. The DPI field is a
-//! percentage where 100 means 96 DPI; macOS reports a neutral 100 because CoreGraphics does not
-//! expose a comparable per-display UI scale here.
+//! percentage where 100 means 96 DPI on Windows. On macOS it reflects the ratio of backing
+//! pixels to logical points for each display.
 
 /// One active local display with its geometry, mode and scaling.
 ///

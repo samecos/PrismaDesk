@@ -1,10 +1,10 @@
-//! Native Win32 + D3D11 / DXGI 1.2+ Flip-Model 1:1 4K 160Hz+ Multi-Screen Satellite Windows.
+//! Native Win32 + D3D11 / DXGI flip-model windows for remote displays.
 //!
 //! Spawns one lightweight native Win32 window per remote `display_id` / `track_id` positioned
 //! automatically across local physical monitors (`EnumDisplayMonitors`), backed by a
 //! `DXGI_SWAP_EFFECT_FLIP_DISCARD` SwapChain running unlocked (`SyncInterval = 0` +
-//! `DXGI_PRESENT_ALLOW_TEARING` when `IDXGIFactory5` reports tearing support) for zero-judder
-//! 160Hz / 240Hz / 360Hz presentation, 0ms hardware `HCURSOR` rendering (`CreateIconIndirect`),
+//! `DXGI_PRESENT_ALLOW_TEARING` when `IDXGIFactory5` reports tearing support),
+//! native `HCURSOR` rendering (`CreateIconIndirect`),
 //! and per-screen `surface_id`-tagged mouse & keyboard capture.
 //!
 //! # Role
@@ -62,21 +62,26 @@ pub struct SatelliteDisplaySpec {
     pub width: u32,
     /// Native frame height in pixels, at least 1.
     pub height: u32,
-    /// Remote display refresh rate in hertz, at least 60.
+    /// Remote display refresh rate in hertz, or zero if unknown.
     pub refresh_hz: u16,
 }
 
 impl SatelliteDisplaySpec {
     /// Returns the OS window title shown for this satellite window.
     pub fn window_title(&self) -> String {
+        if self.refresh_hz == 0 {
+            return format!(
+                "PrismaDesk Screen #{} — {}x{}",
+                self.display_id, self.width, self.height
+            );
+        }
         format!(
             "PrismaDesk Screen #{} — {}x{} @ {}Hz",
             self.display_id, self.width, self.height, self.refresh_hz
         )
     }
 
-    /// Builds a spec from a signaling `DisplayDescriptor`, clamping invalid dimensions and refresh
-    /// rates to the minimum accepted values (1x1 at 60 Hz).
+    /// Keeps the host's refresh rate and prevents zero-sized windows.
     pub fn from_descriptor(desc: &DisplayDescriptor, track_id: u16, track_generation: u64) -> Self {
         Self {
             display_id: desc.display_id,
@@ -85,7 +90,7 @@ impl SatelliteDisplaySpec {
             name: desc.name.clone(),
             width: desc.width.max(1),
             height: desc.height.max(1),
-            refresh_hz: desc.refresh_hz.max(60),
+            refresh_hz: desc.refresh_hz,
         }
     }
 }
@@ -4752,6 +4757,30 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc;
+
+    #[test]
+    fn satellite_title_preserves_low_refresh_and_omits_unknown_refresh() {
+        let mut display = DisplayDescriptor {
+            display_id: 7,
+            name: "Portrait".into(),
+            gpu_adapter_name: "test".into(),
+            is_primary: false,
+            is_virtual_idd: false,
+            is_seamless_sandbox: false,
+            desktop_x: -1080,
+            desktop_y: 0,
+            width: 1080,
+            height: 1920,
+            refresh_hz: 50,
+            dpi_scale_percent: 125,
+            hdr_enabled: false,
+        };
+        let title =
+            |d: &DisplayDescriptor| SatelliteDisplaySpec::from_descriptor(d, 2, 1).window_title();
+        assert_eq!(title(&display), "PrismaDesk Screen #7 — 1080x1920 @ 50Hz");
+        display.refresh_hz = 0;
+        assert_eq!(title(&display), "PrismaDesk Screen #7 — 1080x1920");
+    }
 
     #[test]
     fn sync_topology_windows_rolls_back_created_and_replaced_windows_on_failure() {

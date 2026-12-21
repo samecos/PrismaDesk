@@ -15,8 +15,8 @@
 //!    X25519/ChaCha20-Poly1305 E2EE and the self-hosted cluster (signaling + dual-port STUN +
 //!    hole-punch + relay), asserting native-resolution non-black PPM output, input events and
 //!    asymmetric controller registration.
-//! 2. Verifies simultaneous multi-screen streaming of every real host display at native
-//!    resolution, nonzero A/V `capture_pts_us` timestamps, asymmetric `ClipboardPolicy` remote
+//! 2. Requests the operator's actual display modes and exercises streaming from the host's
+//!    available outputs, nonzero A/V `capture_pts_us` timestamps, asymmetric `ClipboardPolicy` remote
 //!    copy/paste round-trip, host privacy mode, and simultaneous multi-host hotkey chord
 //!    broadcast.
 //! 3. Verifies the live asymmetric firewall: a malicious host that pushes `InputBatch`, `Power`,
@@ -45,6 +45,9 @@ use prismadesk_proto::{
     InputEvent, RelayNodeConfig, ServerClusterConfig, SessionViewMode, VirtualDisplayCommand,
 };
 use prismadesk_serverd::{ServerConfig, ServerDaemon};
+
+#[path = "../src/local_displays.rs"]
+mod local_displays;
 
 #[cfg(windows)]
 /// Windows-only helper that loops a quiet 440 Hz WAV tone through winmm so WASAPI loopback
@@ -211,7 +214,7 @@ static LIVE_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(()
 /// Panics if the holder does not register in time, a smoke process exits unsuccessfully, or either
 /// dumped PPM frame is malformed or inconsistent with the reported host displays.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn live_desktop_binary_asymmetric_controller_4k_dual_nv12_lan_and_cluster_hole_punch_relay() {
+async fn live_desktop_binary_asymmetric_controller_native_resolution_lan_and_cluster_relay() {
     let _serial = LIVE_TEST_LOCK.lock().await;
     #[cfg(windows)]
     let _tone = host_audio_probe::start();
@@ -230,8 +233,8 @@ async fn live_desktop_binary_asymmetric_controller_4k_dual_nv12_lan_and_cluster_
     let direct_port = pick_ephemeral_udp_port();
     let host_cfg_path = temp_dir.join("host-client.json");
     let ctl_cfg_path = temp_dir.join("operator-client.json");
-    let ppm_lan_path = temp_dir.join("decoded-lan-4k.ppm");
-    let ppm_cluster_path = temp_dir.join("decoded-cluster-4k.ppm");
+    let ppm_lan_path = temp_dir.join("decoded-lan.ppm");
+    let ppm_cluster_path = temp_dir.join("decoded-cluster.ppm");
 
     let server_json = serde_json::json!({
         "signaling": daemon.signaling_addr().to_string(),
@@ -242,8 +245,8 @@ async fn live_desktop_binary_asymmetric_controller_4k_dual_nv12_lan_and_cluster_
     });
 
     let host_json = serde_json::json!({
-        "device_id": "holder-rtx5070ti",
-        "device_name": "Holder Machine RTX 5070 Ti",
+        "device_id": "desktop-test-host",
+        "device_name": "Desktop Test Host",
         "identity_secret": "1111111111111111111111111111111111111111111111111111111111111111",
         "password": "matrix-e2e-password",
         "direct_port": direct_port,
@@ -308,17 +311,14 @@ async fn live_desktop_binary_asymmetric_controller_4k_dual_nv12_lan_and_cluster_
     // Wait for Holder Machine to register online in `prismadesk-serverd`
     let reg_deadline = Instant::now() + Duration::from_secs(8);
     while Instant::now() < reg_deadline {
-        if daemon.registry().is_online("holder-rtx5070ti") {
+        if daemon.registry().is_online("desktop-test-host") {
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    if !daemon.registry().is_online("holder-rtx5070ti") {
+    if !daemon.registry().is_online("desktop-test-host") {
         let log = std::fs::read_to_string(&host_log_path).unwrap_or_default();
-        panic!(
-            "Holder machine must register with prismadesk-serverd\n=== HOST LOG ===\n{log}\n=== HOST CFG ===\n{}",
-            std::fs::read_to_string(&host_cfg_path).unwrap_or_default()
-        );
+        panic!("Holder machine must register with prismadesk-serverd\n=== HOST LOG ===\n{log}");
     }
     // Confirm the Operator (`matrix-operator`) is NOT registered as a controllable host yet
     assert!(
@@ -420,7 +420,7 @@ async fn live_desktop_binary_asymmetric_controller_4k_dual_nv12_lan_and_cluster_
                 .arg(&ctl_cfg_path)
                 .arg("--controller-only")
                 .arg("--smoke-connect")
-                .arg("holder-rtx5070ti")
+                .arg("desktop-test-host")
                 .arg("--smoke-secs")
                 .arg("3")
                 .arg("--smoke-input")
@@ -488,8 +488,9 @@ async fn live_multiscreen_native_resolution_audio_pts_clipboard_privacy_and_simu
     #[cfg(windows)]
     let _tone = host_audio_probe::start();
 
+    let test_cluster_key = format!("test-{:032x}", rand::random::<u128>());
     let mut srv_cfg = ServerConfig::loopback_ephemeral();
-    srv_cfg.cluster_key = Some("four-4k-160hz-secret".into());
+    srv_cfg.cluster_key = Some(test_cluster_key.clone());
     let daemon = ServerDaemon::start(srv_cfg).await.expect("start serverd");
 
     let cluster = ServerClusterConfig {
@@ -501,7 +502,7 @@ async fn live_multiscreen_native_resolution_audio_pts_clipboard_privacy_and_simu
             udp_endpoint: daemon.relay_udp_addr().to_string(),
             tls443_endpoint: daemon.relay_tcp_addr().map(|a| a.to_string()),
         }],
-        cluster_access_key: Some("four-4k-160hz-secret".into()),
+        cluster_access_key: Some(test_cluster_key.clone()),
     };
 
     // Spawn TWO live hosts so the operator control machine connects to both simultaneously
@@ -511,8 +512,8 @@ async fn live_multiscreen_native_resolution_audio_pts_clipboard_privacy_and_simu
         stun_primary: daemon.stun_primary_addr().to_string(),
         stun_secondary: daemon.stun_secondary_addr().to_string(),
         device_id: "holder-node-alpha".into(),
-        device_name: "Holder Node Alpha (4x 4K @ 160Hz)".into(),
-        cluster_key: Some("four-4k-160hz-secret".into()),
+        device_name: "Holder Node Alpha".into(),
+        cluster_key: Some(test_cluster_key.clone()),
         access_password: Some("alpha-pass".into()),
         default_quality: EncodeQualityMode::VisualLossless444,
         target_fps: 160,
@@ -529,7 +530,7 @@ async fn live_multiscreen_native_resolution_audio_pts_clipboard_privacy_and_simu
         stun_secondary: daemon.stun_secondary_addr().to_string(),
         device_id: "holder-node-beta".into(),
         device_name: "Holder Node Beta".into(),
-        cluster_key: Some("four-4k-160hz-secret".into()),
+        cluster_key: Some(test_cluster_key.clone()),
         access_password: Some("beta-pass".into()),
         default_quality: EncodeQualityMode::VisualLossless444,
         target_fps: 160,
@@ -565,7 +566,7 @@ async fn live_multiscreen_native_resolution_audio_pts_clipboard_privacy_and_simu
     assert!(daemon.registry().is_online("holder-node-alpha"));
     assert!(daemon.registry().is_online("holder-node-beta"));
 
-    // Track received 4K multi-screen tracks, PTS timestamps, audio packets, and UI events on Alpha
+    // Track the received video tracks, timestamps, audio packets and UI events on Alpha.
     let seen_tracks_alpha = Arc::new(Mutex::new(BTreeSet::<u16>::new()));
     let max_video_pts_alpha = Arc::new(AtomicU64::new(0));
     let audio_count_alpha = Arc::new(AtomicUsize::new(0));
@@ -684,21 +685,22 @@ async fn live_multiscreen_native_resolution_audio_pts_clipboard_privacy_and_simu
     assert_eq!(sess_alpha.stats().state, SessionConnectionState::Connected);
     assert_eq!(sess_beta.stats().state, SessionConnectionState::Connected);
 
-    // 1. Request client-matching display geometry (4× 3840x2160 @ 160Hz) on Holder Alpha.
-    // Physical panels that cannot accept a mode keep their native mode; unbacked virtual monitors
-    // are never advertised, so the topology only ever contains streamable displays.
-    let four_4k_specs: Vec<ClientDisplaySpec> = (0..4)
-        .map(|idx| ClientDisplaySpec {
-            display_index: idx,
-            width: 3840,
-            height: 2160,
-            refresh_hz: 160,
-            dpi_scale_percent: 200,
+    // Exercise the legacy command with the operator's actual modes. Synthetic mismatches
+    // belong in dry-run tests, since this command can change the real desktop.
+    let specs = local_displays::enumerate_local_displays()
+        .expect("enumerate operator displays")
+        .into_iter()
+        .map(|display| ClientDisplaySpec {
+            display_index: display.display_index,
+            width: display.width,
+            height: display.height,
+            refresh_hz: display.refresh_hz,
+            dpi_scale_percent: display.dpi_scale_percent,
         })
         .collect();
     sess_alpha
         .send_virtual_display(VirtualDisplayCommand::MatchClientDisplays {
-            specs: four_4k_specs,
+            specs,
             restore_on_disconnect: true,
         })
         .expect("send MatchClientDisplays");
@@ -715,12 +717,12 @@ async fn live_multiscreen_native_resolution_audio_pts_clipboard_privacy_and_simu
     let streamable: Vec<u32> = alpha_topo
         .displays
         .iter()
-        .filter(|d| !d.is_virtual_idd)
+        .filter(|d| !d.is_seamless_sandbox)
         .map(|d| d.display_id)
         .collect();
     assert!(
         !streamable.is_empty(),
-        "Holder Alpha must expose at least one real streamable display"
+        "Holder Alpha must expose at least one streamable desktop display"
     );
     let _ = sess_alpha.switch_view_mode(SessionViewMode::FullDesktop {
         active_display_ids: streamable.clone(),

@@ -322,20 +322,19 @@ pub enum VirtualDisplayCommand {
         /// Whether local host speakers are muted.
         mute_local_speakers: bool,
     },
-    /// Match Host display modes (resolution & refresh rate, e.g. 3840x2160 @ 160Hz) to the Client's screens,
-    /// restoring the Host's original modes automatically when the session ends if `restore_on_disconnect` is true.
+    /// Legacy request to match host output modes to client screens in list order.
+    /// This command has no layout fields or per-screen mapping report.
     MatchClientDisplays {
         /// Desired modes for the client's displays.
         specs: Vec<ClientDisplaySpec>,
         /// Restore the host's original display modes when the session ends.
         restore_on_disconnect: bool,
     },
-    /// Replace the host topology with this complete client target topology.
+    /// Request a mapping from the client's full layout to available host outputs.
     ///
-    /// Each display has an independent position and mode. Signed coordinates permit
-    /// negative desktop origins, and neither monitor count nor resolution is capped at
-    /// four displays or 4K. The host reports actual per-display capability or driver
-    /// failures through DisplayMappingReport instead of silently imposing such limits.
+    /// Each display has an independent mode and signed position. The host can use
+    /// physical or virtual outputs and reports the actual result for each screen in
+    /// `DisplayMappingReport`.
     ReconcileClientDisplays {
         /// Request identifier echoed in the resulting `DisplayMappingReport`.
         request_id: u64,
