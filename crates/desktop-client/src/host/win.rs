@@ -245,6 +245,14 @@ impl WinBackend {
             });
         }
 
+        // An active RDP session has no capturable physical NVENC output; falling through to GDI
+        // plus a software H.264 encoder only fails later with indirect-display or oversize-mode
+        // errors that hide the real cause.
+        // SAFETY: `GetSystemMetrics` takes a plain index and returns 0 when unsupported.
+        if mode != "software" && unsafe { GetSystemMetrics(SM_REMOTESESSION) } != 0 {
+            return Err(RDP_SESSION_GUIDANCE.to_string());
+        }
+
         // No NVENC: the system's own Media Foundation encoder first; external ffmpeg only when
         // that is unavailable.
         let software = if mode != "software" && MfEncoder::probe() {
@@ -1906,6 +1914,8 @@ const DESKTOP_SWITCHDESKTOP: u32 = 0x0100;
 const GENERIC_ALL: u32 = 0x1000_0000;
 /// `GetSystemMetrics` index telling whether the session is a Remote Desktop session.
 const SM_REMOTESESSION: i32 = 0x1000;
+/// User-facing guidance when DXGI + NVENC is unavailable because the host runs inside RDP.
+const RDP_SESSION_GUIDANCE: &str = "当前处于 Windows 远程桌面 (RDP) 会话，RDP 间接显示驱动不支持 DXGI 桌面复制抓屏。请断开 Mac/其他电脑上的 Windows 远程桌面连接，在 Windows 物理控制台会话（直接连接显示器的桌面）中运行受控端；或安装 PrismaDesk 后台系统服务（--install-service）实现免 RDP 直连";
 /// `CreateDIBSection` compression value for uncompressed RGB data.
 const BI_RGB: u32 = 0;
 /// `CreateDIBSection` colour-use flag for direct RGB values.
