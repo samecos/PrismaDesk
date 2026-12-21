@@ -114,6 +114,7 @@ pub fn supports_d3d11_dual_nv12() -> bool {
                 Some(MFVideoFormat_H264),
                 None,
                 false,
+                true,
             )
             .is_some()
         };
@@ -782,7 +783,7 @@ impl MfPipe {
         let mut chosen = None;
         for subtype in &subtypes {
             if let Some((transform, _, name)) = unsafe {
-                mf::hardware_transform(MFT_CATEGORY_VIDEO_DECODER, Some(*subtype), None, false)
+                mf::hardware_transform(MFT_CATEGORY_VIDEO_DECODER, Some(*subtype), None, false, true)
             } && mf::attach(&transform, shared_manager).is_ok()
             {
                 chosen = Some((transform, name, *subtype));
@@ -2424,7 +2425,7 @@ mod tests {
             ("AV1", MFVideoFormat_AV1),
         ] {
             let found = unsafe {
-                mf::hardware_transform(MFT_CATEGORY_VIDEO_DECODER, Some(subtype), None, false)
+                mf::hardware_transform(MFT_CATEGORY_VIDEO_DECODER, Some(subtype), None, false, true)
             };
             println!("{label}: {:?}", found.map(|(_, _, name)| name));
         }

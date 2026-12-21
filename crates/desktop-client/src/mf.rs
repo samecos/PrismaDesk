@@ -193,9 +193,14 @@ pub fn attach(transform: &IMFTransform, manager: &DeviceManager) -> Result<(), S
 /// The subtypes are video subtypes; `None` leaves that side of the media type unconstrained.
 /// Candidates are activated in the order `MFTEnumEx` returns them, and the first usable one wins:
 /// a candidate whose device manager cannot be created or attached is skipped when `use_d3d` is
-/// true. Asynchronous transforms are unlocked (`MF_TRANSFORM_ASYNC_UNLOCK`) so the caller can
-/// drive them synchronously. Hardware transforms are registered by the GPU driver (Intel, AMD,
-/// NVIDIA), which is how this client reaches the GPU without any vendor SDK.
+/// true. When `allow_async` is true, asynchronous transforms are unlocked
+/// (`MF_TRANSFORM_ASYNC_UNLOCK`) so the caller can drive them synchronously. Pass `false` for
+/// callers without an `IMFMediaEventGenerator` pump that tear transforms down while worker
+/// callbacks may still be queued: unlocking does not stop an async MFT's internal `RTWorkQ`
+/// thread pool, and releasing it can crash the process in the driver's callback (for example
+/// `nvEncMFTH264x` entering a destroyed critical section). Hardware transforms are registered by
+/// the GPU driver (Intel, AMD, NVIDIA), which is how this client reaches the GPU without any
+/// vendor SDK.
 ///
 /// Returns the transform, the device manager it was given (`None` when `use_d3d` is false or
 /// the transform runs on system memory), and its friendly name (`"unknown"` when the transform
@@ -211,6 +216,7 @@ pub unsafe fn hardware_transform(
     input: Option<GUID>,
     output: Option<GUID>,
     use_d3d: bool,
+    allow_async: bool,
 ) -> Option<(IMFTransform, Option<DeviceManager>, String)> {
     let register = |subtype: Option<GUID>| {
         subtype.map(|guid| MFT_REGISTER_TYPE_INFO {
@@ -252,17 +258,26 @@ pub unsafe fn hardware_transform(
         };
         // SAFETY: `activate` is a live `IMFActivate` moved out of the enumeration array.
         let name = unsafe { friendly_name(&activate) };
+        // Check the activation attributes before instantiating the driver transform at all.
+        // SAFETY: `activate` inherits `IMFAttributes` and the attribute key is a static GUID.
+        let is_async = unsafe { activate.GetUINT32(&MF_TRANSFORM_ASYNC) }.unwrap_or(0) != 0;
+        if is_async && !allow_async {
+            tracing::debug!(
+                transform = %name,
+                "skipping asynchronous Media Foundation transform; synchronous caller has no event pump"
+            );
+            continue;
+        }
         // SAFETY: `activate` is a valid COM object for the requested category; ActivateObject
         // returns a fresh `IMFTransform` reference or an error, in which case this candidate is
         // skipped.
         let Ok(transform) = (unsafe { activate.ActivateObject::<IMFTransform>() }) else {
             continue;
         };
-        // An asynchronous transform must be unlocked before it can be driven synchronously.
+        // An asynchronous transform must be unlocked before it can be driven synchronously, and
+        // unlocked async MFTs still run their internal work queue after `Release`.
         // SAFETY: `transform` is a live COM object; the attribute keys are static GUIDs.
-        if let Ok(attributes) = unsafe { transform.GetAttributes() }
-            && unsafe { attributes.GetUINT32(&MF_TRANSFORM_ASYNC) }.unwrap_or(0) != 0
-        {
+        if is_async && let Ok(attributes) = unsafe { transform.GetAttributes() } {
             let _ = unsafe { attributes.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1) };
         }
         // Without a device manager the transform reads its input from system memory instead.

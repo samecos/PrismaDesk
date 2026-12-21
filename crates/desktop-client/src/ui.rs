@@ -7993,13 +7993,30 @@ fn select_texture_options(
     }
 }
 
-/// egui's built-in fonts have no CJK glyphs; add the system font so Chinese labels render.
-///
-/// Tries known Windows, macOS or Linux CJK font paths in order, appends the first readable font
-/// to both proportional and monospace families, and logs a warning without changing fonts when
-/// none is found.
-fn install_cjk_font(ctx: &egui::Context) {
-    let candidates: &[&str] = if cfg!(windows) {
+/// File-name fragments (lowercase) that identify CJK-capable fonts during a system font scan.
+const CJK_FONT_NAME_HINTS: &[&str] = &[
+    "pingfang",
+    "heiti",
+    "hiragino",
+    "songti",
+    "notosanscjk",
+    "notosanssc",
+    "notoserifcjk",
+    "sourcehansans",
+    "sourcehanserif",
+    "msyh",
+    "simhei",
+    "simsun",
+    "deng",
+    "arial unicode",
+    "wqy",
+];
+
+/// Known system CJK font paths per platform, followed by matching files found in system font
+/// directories. Recent macOS releases move several CJK fonts into `Supplemental` or ship them
+/// as on-demand assets, so the legacy top-level paths alone are not sufficient.
+fn cjk_font_candidates() -> Vec<PathBuf> {
+    let known: &[&str] = if cfg!(windows) {
         &[
             r"C:\Windows\Fonts\msyh.ttc",
             r"C:\Windows\Fonts\msyh.ttf",
@@ -8011,8 +8028,16 @@ fn install_cjk_font(ctx: &egui::Context) {
         &[
             "/System/Library/Fonts/PingFang.ttc",
             "/System/Library/Fonts/STHeiti Medium.ttc",
+            "/System/Library/Fonts/STHeiti Light.ttc",
             "/System/Library/Fonts/Hiragino Sans GB.ttc",
+            "/System/Library/Fonts/Supplemental/PingFang.ttc",
+            "/System/Library/Fonts/Supplemental/STHeiti Medium.ttc",
+            "/System/Library/Fonts/Supplemental/Hiragino Sans GB.ttc",
+            "/System/Library/Fonts/Supplemental/Songti.ttc",
+            "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
             "/Library/Fonts/Arial Unicode.ttf",
+            "/System/Library/Fonts/Supplemental/NotoSansCJK-Regular.ttc",
+            "/System/Library/Fonts/Supplemental/NotoSansSC-Regular.otf",
         ]
     } else {
         &[
@@ -8020,23 +8045,330 @@ fn install_cjk_font(ctx: &egui::Context) {
             "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
         ]
     };
-    let Some(bytes) = candidates.iter().find_map(|path| std::fs::read(path).ok()) else {
-        warn!("no system CJK font found; Chinese text may not render");
+    let mut paths: Vec<PathBuf> = known.iter().map(PathBuf::from).collect();
+    let mut dirs = Vec::new();
+    if cfg!(windows) {
+        dirs.push(PathBuf::from(r"C:\Windows\Fonts"));
+    } else if cfg!(target_os = "macos") {
+        dirs.push(PathBuf::from("/System/Library/Fonts"));
+        dirs.push(PathBuf::from("/System/Library/Fonts/Supplemental"));
+        dirs.push(PathBuf::from("/Library/Fonts"));
+        if let Some(home) = std::env::var_os("HOME") {
+            dirs.push(PathBuf::from(home).join("Library/Fonts"));
+        }
+    } else {
+        dirs.push(PathBuf::from("/usr/share/fonts"));
+        dirs.push(PathBuf::from("/usr/local/share/fonts"));
+    }
+    for dir in dirs {
+        collect_cjk_font_files(&dir, 0, &mut paths);
+    }
+    paths
+}
+
+/// Appends CJK-named font files from `dir` (bounded depth) that are not already in `out`.
+fn collect_cjk_font_files(dir: &std::path::Path, depth: u8, out: &mut Vec<PathBuf>) {
+    if depth > 2 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
-    let mut fonts = egui::FontDefinitions::default();
-    fonts.font_data.insert(
-        "system-cjk".into(),
-        Arc::new(egui::FontData::from_owned(bytes)),
-    );
-    for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
-        fonts
-            .families
-            .entry(family)
-            .or_default()
-            .push("system-cjk".into());
+    let mut entries: Vec<PathBuf> = entries
+        .filter_map(|entry| entry.ok().map(|e| e.path()))
+        .collect();
+    entries.sort();
+    for path in entries {
+        if path.is_dir() {
+            collect_cjk_font_files(&path, depth + 1, out);
+            continue;
+        }
+        let supported_ext = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "ttf" | "ttc" | "otf"));
+        if !supported_ext {
+            continue;
+        }
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if CJK_FONT_NAME_HINTS.iter().any(|hint| name.contains(hint)) && !out.contains(&path) {
+            out.push(path);
+        }
     }
-    ctx.set_fonts(fonts);
+}
+
+/// egui's built-in fonts have no CJK glyphs; add a verified system CJK font face so Chinese
+/// labels render. A candidate is used only when its sfnt/TTC directory parses and its Unicode
+/// `cmap` maps `'中'` to a non-zero glyph; otherwise the next candidate is tried.
+fn install_cjk_font(ctx: &egui::Context) {
+    let candidates = cjk_font_candidates();
+    for path in &candidates {
+        let Ok(bytes) = std::fs::read(path) else {
+            continue;
+        };
+        let Some(face_index) = find_cjk_face_index(&bytes) else {
+            tracing::debug!(path = %path.display(), "skipping font without a readable CJK face");
+            continue;
+        };
+        let mut fonts = egui::FontDefinitions::default();
+        fonts.font_data.insert(
+            "system-cjk".into(),
+            Arc::new(egui::FontData::from_blob(Arc::new(bytes), face_index)),
+        );
+        for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+            fonts
+                .families
+                .entry(family)
+                .or_default()
+                .push("system-cjk".into());
+        }
+        ctx.set_fonts(fonts);
+        tracing::info!(path = %path.display(), face_index, "installed system CJK font");
+        return;
+    }
+    warn!(
+        "no usable system CJK font found (tried {} candidates); Chinese text may not render",
+        candidates.len()
+    );
+}
+
+fn read_be_u16(bytes: &[u8], offset: usize) -> Option<u16> {
+    let slice = bytes.get(offset..offset.checked_add(2)?)?;
+    Some(u16::from_be_bytes([slice[0], slice[1]]))
+}
+
+fn read_be_u32(bytes: &[u8], offset: usize) -> Option<u32> {
+    let slice = bytes.get(offset..offset.checked_add(4)?)?;
+    Some(u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+/// Finds the first face in a `.ttf` / `.otf` / `.ttc` file whose Unicode `cmap` maps `'中'`
+/// (U+4E2D) to a non-zero glyph. Returns `None` for malformed files or non-CJK fonts.
+fn find_cjk_face_index(bytes: &[u8]) -> Option<u32> {
+    const PROBE_CODEPOINT: u32 = '中' as u32;
+    let is_collection = bytes.starts_with(b"ttcf");
+    let face_count = if is_collection {
+        read_be_u32(bytes, 8)?
+    } else {
+        1
+    };
+    if face_count == 0 || face_count > 1024 {
+        return None;
+    }
+    for index in 0..face_count {
+        let face_offset = if is_collection {
+            let entry = 12usize.checked_add((index as usize).checked_mul(4)?)?;
+            read_be_u32(bytes, entry)? as usize
+        } else {
+            0
+        };
+        if face_has_cjk_glyph(bytes, face_offset, PROBE_CODEPOINT) {
+            return Some(index);
+        }
+    }
+    None
+}
+
+/// Looks up the `cmap` table of one sfnt face. Table offsets in both TTF and TTC files are
+/// absolute from the start of the file.
+fn face_has_cjk_glyph(bytes: &[u8], face_offset: usize, codepoint: u32) -> bool {
+    let Some(num_tables) = face_offset
+        .checked_add(4)
+        .and_then(|offset| read_be_u16(bytes, offset))
+    else {
+        return false;
+    };
+    let Some(records_start) = face_offset.checked_add(12) else {
+        return false;
+    };
+    for table_index in 0..usize::from(num_tables) {
+        let Some(record) = table_index
+            .checked_mul(16)
+            .and_then(|delta| records_start.checked_add(delta))
+        else {
+            return false;
+        };
+        if bytes.get(record..record.saturating_add(4)) != Some(b"cmap") {
+            continue;
+        }
+        let Some(cmap_offset) = read_be_u32(bytes, record + 8).map(|value| value as usize) else {
+            return false;
+        };
+        return cmap_has_codepoint(bytes, cmap_offset, codepoint);
+    }
+    false
+}
+
+/// Checks Unicode `cmap` subtables (platform 0, or Windows platform 3 encoding 1 / 10) for
+/// `codepoint`, preferring format 12 and format 4 subtables.
+fn cmap_has_codepoint(bytes: &[u8], cmap_offset: usize, codepoint: u32) -> bool {
+    let Some(num_subtables) = cmap_offset
+        .checked_add(2)
+        .and_then(|offset| read_be_u16(bytes, offset))
+    else {
+        return false;
+    };
+    let Some(records_start) = cmap_offset.checked_add(4) else {
+        return false;
+    };
+    for index in 0..usize::from(num_subtables) {
+        let Some(record) = index
+            .checked_mul(8)
+            .and_then(|delta| records_start.checked_add(delta))
+        else {
+            return false;
+        };
+        let (Some(platform), Some(encoding)) =
+            (read_be_u16(bytes, record), read_be_u16(bytes, record + 2))
+        else {
+            return false;
+        };
+        let is_unicode = platform == 0 || (platform == 3 && (encoding == 1 || encoding == 10));
+        if !is_unicode {
+            continue;
+        }
+        let Some(subtable_offset) = read_be_u32(bytes, record + 4)
+            .and_then(|delta| cmap_offset.checked_add(delta as usize))
+        else {
+            return false;
+        };
+        match read_be_u16(bytes, subtable_offset) {
+            Some(12) if cmap_format12_has(bytes, subtable_offset, codepoint) => return true,
+            Some(4) if cmap_format4_has(bytes, subtable_offset, codepoint) => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Segment-mapped format 12 subtable (`num_groups` sorted `(start, end, start_glyph)` records).
+fn cmap_format12_has(bytes: &[u8], subtable: usize, codepoint: u32) -> bool {
+    let (Some(length), Some(num_groups)) = (
+        read_be_u32(bytes, subtable + 4).map(|value| value as usize),
+        read_be_u32(bytes, subtable + 12).map(|value| value as usize),
+    ) else {
+        return false;
+    };
+    let Some(end) = subtable.checked_add(length) else {
+        return false;
+    };
+    if end > bytes.len() {
+        return false;
+    }
+    let groups_start = subtable + 16;
+    let required = num_groups
+        .checked_mul(12)
+        .and_then(|size| groups_start.checked_add(size));
+    if required.map_or(true, |last| last > end) {
+        return false;
+    }
+    let mut lo = 0usize;
+    let mut hi = num_groups;
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        let record = groups_start + mid * 12;
+        let (Some(start), Some(last), Some(start_glyph)) = (
+            read_be_u32(bytes, record),
+            read_be_u32(bytes, record + 4),
+            read_be_u32(bytes, record + 8),
+        ) else {
+            return false;
+        };
+        if codepoint < start {
+            hi = mid;
+        } else if codepoint > last {
+            lo = mid + 1;
+        } else {
+            return start_glyph
+                .checked_add(codepoint - start)
+                .is_some_and(|glyph| glyph != 0);
+        }
+    }
+    false
+}
+
+/// Segment-mapped format 4 BMP subtable, handling both `idRangeOffset == 0` and glyph-array
+/// indirection with `idDelta` wrap-around.
+fn cmap_format4_has(bytes: &[u8], subtable: usize, codepoint: u32) -> bool {
+    let Ok(code) = u16::try_from(codepoint) else {
+        return false;
+    };
+    let (Some(length), Some(seg_count_x2)) = (
+        read_be_u16(bytes, subtable + 2).map(|value| value as usize),
+        read_be_u16(bytes, subtable + 6).map(|value| value as usize),
+    ) else {
+        return false;
+    };
+    if seg_count_x2 == 0 || seg_count_x2 % 2 != 0 {
+        return false;
+    }
+    let seg_count = seg_count_x2 / 2;
+    let Some(end) = subtable.checked_add(length) else {
+        return false;
+    };
+    if end > bytes.len() {
+        return false;
+    }
+    let end_codes = subtable + 14;
+    let Some(start_codes) = end_codes
+        .checked_add(seg_count_x2)
+        .and_then(|offset| offset.checked_add(2))
+    else {
+        return false;
+    };
+    let deltas = start_codes + seg_count_x2;
+    let range_offsets = deltas + seg_count_x2;
+    if range_offsets + seg_count_x2 > end {
+        return false;
+    }
+    for index in 0..seg_count {
+        let (Some(end_code), Some(start_code), Some(delta)) = (
+            read_be_u16(bytes, end_codes + index * 2),
+            read_be_u16(bytes, start_codes + index * 2),
+            read_be_u16(bytes, deltas + index * 2).map(|value| value as i16 as i32),
+        ) else {
+            return false;
+        };
+        if code > end_code {
+            continue;
+        }
+        if code < start_code {
+            return false;
+        }
+        let Some(range_offset_pos) = range_offsets.checked_add(index * 2) else {
+            return false;
+        };
+        let Some(range_offset) = read_be_u16(bytes, range_offset_pos).map(|value| value as usize)
+        else {
+            return false;
+        };
+        if range_offset == 0 {
+            let glyph = ((i32::from(code) + delta) & 0xFFFF) as u16;
+            return glyph != 0;
+        }
+        let Some(glyph_addr) = range_offset_pos
+            .checked_add(range_offset)
+            .and_then(|base| base.checked_add(usize::from(code - start_code) * 2))
+        else {
+            return false;
+        };
+        if glyph_addr + 2 > end {
+            return false;
+        }
+        let Some(raw_glyph) = read_be_u16(bytes, glyph_addr) else {
+            return false;
+        };
+        if raw_glyph == 0 {
+            return false;
+        }
+        let glyph = ((i32::from(raw_glyph) + delta) & 0xFFFF) as u16;
+        return glyph != 0;
+    }
+    false
 }
 
 /// Unit tests for layout geometry, wall placement, input dispatch and modifier release.
@@ -8044,6 +8376,141 @@ fn install_cjk_font(ctx: &egui::Context) {
 mod tests {
     use super::*;
     use crate::decode::DecodedFrame;
+
+    fn push_u16(out: &mut Vec<u8>, value: u16) {
+        out.extend_from_slice(&value.to_be_bytes());
+    }
+
+    fn push_u32(out: &mut Vec<u8>, value: u32) {
+        out.extend_from_slice(&value.to_be_bytes());
+    }
+
+    /// Builds a minimal `cmap` with one Windows Unicode subtable in format 4 (`idRangeOffset`
+    /// indirection) or format 12.
+    fn test_cmap(format: u16, codepoint: u32, glyph: u32) -> Vec<u8> {
+        let mut cmap = Vec::new();
+        push_u16(&mut cmap, 0);
+        push_u16(&mut cmap, 1);
+        push_u16(&mut cmap, 3);
+        push_u16(&mut cmap, if format == 12 { 10 } else { 1 });
+        push_u32(&mut cmap, 12);
+        match format {
+            12 => {
+                push_u16(&mut cmap, 12);
+                push_u16(&mut cmap, 0);
+                push_u32(&mut cmap, 28);
+                push_u32(&mut cmap, 0);
+                push_u32(&mut cmap, 1);
+                push_u32(&mut cmap, codepoint);
+                push_u32(&mut cmap, codepoint);
+                push_u32(&mut cmap, glyph);
+            }
+            4 => {
+                let code = codepoint as u16;
+                push_u16(&mut cmap, 4);
+                push_u16(&mut cmap, 26);
+                push_u16(&mut cmap, 0);
+                push_u16(&mut cmap, 2);
+                push_u16(&mut cmap, 2);
+                push_u16(&mut cmap, 0);
+                push_u16(&mut cmap, 0);
+                push_u16(&mut cmap, code);
+                push_u16(&mut cmap, 0);
+                push_u16(&mut cmap, code);
+                push_u16(&mut cmap, 0);
+                push_u16(&mut cmap, 2);
+                push_u16(&mut cmap, glyph as u16);
+            }
+            other => panic!("unsupported test cmap format {other}"),
+        }
+        cmap
+    }
+
+    /// Wraps raw `cmap` tables into a TTF or TTC container, fixing up absolute table offsets.
+    fn test_sfnt(format: u16, faces: &[(u32, u32)]) -> Vec<u8> {
+        let cmaps: Vec<Vec<u8>> = faces
+            .iter()
+            .map(|&(code, glyph)| test_cmap(format, code, glyph))
+            .collect();
+        let is_ttc = faces.len() > 1;
+        let header_len = if is_ttc {
+            12 + faces.len() * 4
+        } else {
+            12 + 16
+        };
+        let mut out = Vec::new();
+        if is_ttc {
+            out.extend_from_slice(b"ttcf");
+            push_u32(&mut out, 0x0001_0000);
+            push_u32(&mut out, faces.len() as u32);
+            let mut face_offset = header_len;
+            for cmap in &cmaps {
+                push_u32(&mut out, face_offset as u32);
+                face_offset += 12 + 16 + cmap.len();
+            }
+        }
+        let mut cmap_offset = header_len;
+        for cmap in &cmaps {
+            if is_ttc {
+                cmap_offset = out.len() + 12 + 16;
+            }
+            out.extend_from_slice(&[0, 1, 0, 0]);
+            push_u16(&mut out, 1);
+            push_u16(&mut out, 0);
+            push_u16(&mut out, 0);
+            push_u16(&mut out, 0);
+            out.extend_from_slice(b"cmap");
+            push_u32(&mut out, 0);
+            push_u32(&mut out, cmap_offset as u32);
+            push_u32(&mut out, cmap.len() as u32);
+            out.extend_from_slice(cmap);
+            cmap_offset += cmap.len();
+        }
+        out
+    }
+
+    #[test]
+    fn cjk_face_probe_handles_format12_and_missing_glyphs() {
+        let cjk = test_sfnt(12, &[(0x4E2D, 10)]);
+        assert_eq!(find_cjk_face_index(&cjk), Some(0));
+
+        let missing = test_sfnt(12, &[(0x0041, 1)]);
+        assert_eq!(find_cjk_face_index(&missing), None);
+
+        let zero_glyph = test_sfnt(12, &[(0x4E2D, 0)]);
+        assert_eq!(find_cjk_face_index(&zero_glyph), None);
+    }
+
+    #[test]
+    fn cjk_face_probe_selects_the_cjk_face_inside_a_ttc_with_format4() {
+        let collection = test_sfnt(4, &[(0x0041, 1), (0x4E2D, 42)]);
+        assert_eq!(find_cjk_face_index(&collection), Some(1));
+    }
+
+    #[test]
+    fn cjk_face_probe_rejects_truncated_inputs_without_panicking() {
+        let valid = test_sfnt(4, &[(0x4E2D, 42)]);
+        assert_eq!(find_cjk_face_index(&[]), None);
+        assert_eq!(find_cjk_face_index(b"ttcf"), None);
+        assert_eq!(find_cjk_face_index(b"not a font at all"), None);
+        for cut in 0..valid.len() {
+            assert_eq!(find_cjk_face_index(&valid[..cut]), None, "cut={cut}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_system_fonts_yield_a_loadable_cjk_face() {
+        let candidates = cjk_font_candidates();
+        let found = candidates.iter().find_map(|path| {
+            let bytes = std::fs::read(path).ok()?;
+            let index = find_cjk_face_index(&bytes)?;
+            Some((path, bytes, index))
+        });
+        let (path, bytes, index) = found.expect("Windows ships at least one CJK font");
+        let font = egui::FontData::from_blob(Arc::new(bytes), index);
+        assert!(!font.bytes().is_empty(), "loaded CJK font from {path:?}");
+    }
 
     #[test]
     fn picture_fits_inside_the_panel_and_keeps_aspect() {

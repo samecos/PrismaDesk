@@ -1055,7 +1055,7 @@ pub mod windows_dxgi {
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CURSOR_SHOWING, CURSORINFO, CURSORINFO_FLAGS, GetCursorInfo, GetCursorPos, GetIconInfo,
-        HCURSOR, HICON, ICONINFO,
+        GetSystemMetrics, HCURSOR, HICON, ICONINFO, SM_REMOTESESSION,
     };
     use windows::core::{GUID, Interface, PCWSTR};
 
@@ -1737,6 +1737,31 @@ pub mod windows_dxgi {
                 output = %device_name,
                 "reusing the unique active QDC path with the same GDI source name"
             );
+        }
+    }
+
+    /// Returns whether the current process runs inside a Remote Desktop Services session.
+    fn is_remote_desktop_session() -> bool {
+        // SAFETY: `GetSystemMetrics` takes a plain index and returns 0 when unsupported.
+        unsafe { GetSystemMetrics(SM_REMOTESESSION) != 0 }
+    }
+
+    /// Formats a `DuplicateOutput` failure, adding actionable guidance for RDP sessions.
+    ///
+    /// An active RDP session renders through the Microsoft Remote Display indirect display
+    /// driver (`DISPLAY321+`), which rejects DXGI Desktop Duplication with `E_INVALIDARG`
+    /// (`0x80070057`). Without this hint the raw COM error sends users chasing display drivers.
+    fn duplicate_output_error(
+        display_label: &str,
+        error: &windows::core::Error,
+        remote_session: bool,
+    ) -> CaptureError {
+        if remote_session {
+            CaptureError::Platform(format!(
+                "DuplicateOutput({display_label}): {error}；当前处于 Windows 远程桌面 (RDP) 会话，RDP 间接显示驱动不支持 DXGI 桌面复制抓屏。请断开 Mac/其他电脑上的 Windows 远程桌面连接，在 Windows 物理控制台会话（直接连接显示器的桌面）中运行受控端"
+            ))
+        } else {
+            CaptureError::Platform(format!("DuplicateOutput({display_label}): {error}"))
         }
     }
 
@@ -3561,14 +3586,14 @@ pub mod windows_dxgi {
                         .map_err(|e| CaptureError::Platform(format!("cast IDXGIOutput1: {e}")))?;
                     let (dupl, foreign_adapter) = if same_adapter {
                         // SAFETY: `self.device` is a live D3D11 device on this output's adapter.
-                        let duplication = unsafe {
-                            output1.DuplicateOutput(&self.device).map_err(|e| {
-                                CaptureError::Platform(format!(
-                                    "DuplicateOutput(display {display_id}, {}): {e}",
-                                    identity.device_name
-                                ))
-                            })?
-                        };
+                        let duplication = unsafe { output1.DuplicateOutput(&self.device) }
+                            .map_err(|e| {
+                                duplicate_output_error(
+                                    &format!("display {display_id}, {}", identity.device_name),
+                                    &e,
+                                    is_remote_desktop_session(),
+                                )
+                            })?;
                         (duplication, None)
                     } else {
                         let feature_levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
@@ -3602,13 +3627,14 @@ pub mod windows_dxgi {
                         })?;
                         // SAFETY: `foreign_device` was created on the output's adapter, as
                         // `DuplicateOutput` requires.
-                        let duplication = unsafe {
-                            output1.DuplicateOutput(&foreign_device).map_err(|e| {
-                                CaptureError::Platform(format!(
-                                    "DuplicateOutput(foreign display {display_id}): {e}"
-                                ))
-                            })?
-                        };
+                        let duplication = unsafe { output1.DuplicateOutput(&foreign_device) }
+                            .map_err(|e| {
+                                duplicate_output_error(
+                                    &format!("foreign display {display_id}"),
+                                    &e,
+                                    is_remote_desktop_session(),
+                                )
+                            })?;
                         (
                             duplication,
                             Some(ForeignAdapter::new(foreign_device, foreign_context)),
@@ -4640,6 +4666,33 @@ pub mod windows_dxgi {
                 message.contains("DXGI_ERROR_NOT_CURRENTLY_AVAILABLE"),
                 "{message}"
             );
+        }
+
+        #[test]
+        fn duplicate_output_error_guides_rdp_sessions_to_the_physical_console() {
+            let com_error =
+                windows::core::Error::from_hresult(windows::core::HRESULT(0x8007_0057u32 as i32));
+            let remote =
+                super::duplicate_output_error("display 0, \\\\.\\DISPLAY321", &com_error, true);
+            let remote_message = remote.to_string();
+            assert!(
+                remote_message.contains("远程桌面 (RDP)"),
+                "{remote_message}"
+            );
+            assert!(remote_message.contains("物理控制台"), "{remote_message}");
+            assert!(remote_message.contains("0x80070057"), "{remote_message}");
+
+            let local =
+                super::duplicate_output_error("display 0, \\\\.\\DISPLAY1", &com_error, false);
+            let local_message = local.to_string();
+            assert!(
+                local_message.starts_with(
+                    "Win32 / COM error: DuplicateOutput(display 0, \\\\.\\DISPLAY1): "
+                ),
+                "{local_message}"
+            );
+            assert!(local_message.contains("(0x80070057)"), "{local_message}");
+            assert!(!local_message.contains("RDP"), "{local_message}");
         }
     }
 

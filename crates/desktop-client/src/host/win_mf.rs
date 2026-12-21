@@ -170,13 +170,22 @@ impl MfEncoder {
     ) -> Result<Self, String> {
         // Media Foundation and COM must be up before anything is enumerated or created.
         let com = mf::start()?;
-        // A GPU encoder registered with Media Foundation first (Intel, AMD and NVIDIA all
-        // register one). Whether it really encodes is only known at the first frame, where
+        // A synchronous GPU encoder registered with Media Foundation first (Intel, AMD and NVIDIA
+        // all register one). Asynchronous MFTs are skipped (`allow_async = false`): `MfEncoder`
+        // has no `IMFMediaEventGenerator` pump, and releasing an unlocked async MFT (such as
+        // `nvEncMFTH264x`) races its internal `RTWorkQ` callbacks and can crash the process.
+        // Whether the transform really encodes is only known at the first frame, where
         // encode() switches to the software encoder if it does not.
         // SAFETY: Media Foundation was started just above on this thread, which is what
         // `hardware_transform` requires for enumerating and activating transforms.
         if let Some((transform, manager, name)) = unsafe {
-            mf::hardware_transform(MFT_CATEGORY_VIDEO_ENCODER, None, Some(MFVideoFormat_H264), true)
+            mf::hardware_transform(
+                MFT_CATEGORY_VIDEO_ENCODER,
+                None,
+                Some(MFVideoFormat_H264),
+                true,
+                false,
+            )
         } {
             let encoder =
                 Self::with_transform(transform, manager, com, width, height, fps, kbps, first_frame_id)?;
@@ -284,6 +293,7 @@ impl MfEncoder {
                 MFT_CATEGORY_VIDEO_ENCODER,
                 None,
                 Some(MFVideoFormat_H264),
+                false,
                 false,
             )
         }) else {
@@ -1054,7 +1064,13 @@ mod tests {
         }
         // SAFETY: `_com` keeps Media Foundation started on this thread for this scope.
         let found = unsafe {
-            mf::hardware_transform(MFT_CATEGORY_VIDEO_ENCODER, None, Some(MFVideoFormat_H264), true)
+            mf::hardware_transform(
+                MFT_CATEGORY_VIDEO_ENCODER,
+                None,
+                Some(MFVideoFormat_H264),
+                true,
+                false,
+            )
         };
         println!(
             "hardware H.264 encoders: {:?}",
@@ -1111,6 +1127,7 @@ mod tests {
                 MFT_CATEGORY_VIDEO_ENCODER,
                 None,
                 Some(MFVideoFormat_H264),
+                false,
                 false,
             )
         }) else {
