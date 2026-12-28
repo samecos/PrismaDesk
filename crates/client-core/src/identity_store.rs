@@ -650,6 +650,60 @@ mod tests {
         });
         let _ = fs::remove_dir_all(dir);
     }
+
+    #[test]
+    fn f02_errors_never_leak_secret_or_ciphertext_material() {
+        let dir = std::env::temp_dir().join(format!(
+            "prismadesk-noleak-client-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let sentinel_secret = "deadbeefcafebabe0123456789abcdef00112233445566778899aabbccddeeff";
+        let sentinel_cipher = "dpapi:SENTINEL_CIPHERTEXT_TOKEN_DO_NOT_LOG";
+        let path = identity_path(&dir, "client", "secret-check");
+        fs::create_dir_all(&dir).expect("create temp dir");
+
+        for (label, raw) in [
+            (
+                "malformed_json_with_secret",
+                format!("{{\"version\":1,\"identity\":\"{sentinel_secret}\""),
+            ),
+            (
+                "bad_dpapi_token",
+                format!(
+                    "{{\"version\":1,\"kind\":\"client\",\"device_id\":\"secret-check\",\"identity\":\"{sentinel_cipher}\"}}"
+                ),
+            ),
+            (
+                "wrong_device_with_secret",
+                format!(
+                    "{{\"version\":1,\"kind\":\"client\",\"device_id\":\"other-node\",\"identity\":\"{sentinel_secret}\"}}"
+                ),
+            ),
+        ] {
+            fs::write(&path, raw.as_bytes()).expect("write fixture");
+            let err = load_or_create(&dir, "client", "secret-check")
+                .err()
+                .unwrap_or_else(|| panic!("{label}: expected error"));
+            let display = format!("{err}");
+            let debug = format!("{err:?}");
+            for rendered in [&display, &debug] {
+                assert!(
+                    !rendered.contains(sentinel_secret),
+                    "{label}: rendered error leaked plaintext secret"
+                );
+                assert!(
+                    !rendered.contains(sentinel_cipher),
+                    "{label}: rendered error leaked ciphertext token"
+                );
+            }
+        }
+
+        let _ = fs::remove_dir_all(dir);
+    }
 }
 
 /// Platform-specific secret protection and atomic file replacement.

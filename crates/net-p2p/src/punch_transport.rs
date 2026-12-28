@@ -782,6 +782,15 @@ impl HybridSessionTransport {
         *self.tcp_inbound_rx.lock().await = None;
     }
 
+    #[cfg(test)]
+    pub(crate) fn tcp_task_count(&self) -> usize {
+        self.tcp_tasks
+            .lock()
+            .iter()
+            .filter(|handle| !handle.is_finished())
+            .count()
+    }
+
     /// Falls back to the UDP relay for `ticket`: sends a UDP `BindSession` to
     /// `ticket.relay_udp_addr`, refreshes the stored ticket when that send succeeds, refreshes
     /// the keepalive timestamp, installs `RelayUdp` as the active path, resets inbound activity

@@ -3547,7 +3547,9 @@ impl HostSessionEngine {
         &mut self,
         invalidate_track_changes: bool,
     ) -> Vec<SessionOutboundAction> {
-        if self.waiting_for_client_codec_caps() {
+        // Never defer teardown when application capture has been rejected: existing tracks must
+        // be removed immediately even before legacy codec capability negotiation settles.
+        if self.waiting_for_client_codec_caps() && !self.application_capture_rejected {
             debug!("deferring track reconciliation until client codec capabilities settle");
             return Vec::new();
         }
@@ -10826,6 +10828,95 @@ mod tests {
             .capture_and_encode()
             .expect("tick after destroyed window");
         assert!(tick.frames.is_empty() && tick.audio_packets.is_empty());
+    }
+
+    #[test]
+    fn f05_legacy_client_and_window_capture_failure_never_fall_back_to_desktop() {
+        use prismadesk_proto::SeamlessClientCommand;
+
+        // 1) Legacy client (never sends ClientCodecCapabilities / V2) authenticating directly
+        // into SeamlessApp mode is rejected with zero desktop frames and zero audio.
+        let session_id = 604;
+        let mut legacy_engine = local_auth_engine("vault-pw", session_id);
+        let proof = compute_salted_password_proof_sha256("vault-pw", session_id);
+        let auth_out = legacy_engine
+            .handle_control_message(ControlMessage::Authenticate {
+                device_id: "legacy-client-no-caps".into(),
+                password_proof_sha256: proof,
+                requested_mode: seamless_app_mode(),
+            })
+            .expect("legacy seamless auth handled");
+        assert!(!legacy_engine.is_authenticated());
+        assert!(legacy_engine.track_ids().is_empty());
+        assert!(auth_out.iter().any(|a| matches!(
+            a,
+            SessionOutboundAction::Control(ControlMessage::AuthResult {
+                accepted: false,
+                reason,
+                ..
+            }) if reason == SEAMLESS_APP_UNSUPPORTED_REASON
+        )));
+        let auth_tick = legacy_engine
+            .capture_and_encode()
+            .expect("tick after legacy seamless auth rejection");
+        assert!(
+            auth_tick.frames.is_empty() && auth_tick.audio_packets.is_empty(),
+            "rejected legacy seamless auth must not emit desktop frames or system audio"
+        );
+
+        // 2) Legacy client authenticated in desktop mode without any V2 capability message
+        // switching to SeamlessApp is also rejected; subsequent seamless launch commands or
+        // capture ticks must never fall back to display 0.
+        let session_id2 = 605;
+        let mut switch_engine = local_auth_engine("vault-pw", session_id2);
+        let proof2 = compute_salted_password_proof_sha256("vault-pw", session_id2);
+        switch_engine
+            .handle_control_message(ControlMessage::Authenticate {
+                device_id: "legacy-desktop-then-seamless".into(),
+                password_proof_sha256: proof2,
+                requested_mode: full_desktop_mode(),
+            })
+            .expect("legacy desktop auth accepted");
+        // Intentionally do NOT call settle_legacy_caps or send V2 caps before switching.
+        let switch_out = switch_engine
+            .handle_control_message(ControlMessage::SwitchViewMode(seamless_app_mode()))
+            .expect("legacy seamless switch handled");
+        assert!(switch_engine.track_ids().is_empty());
+        assert!(switch_out.iter().any(|a| matches!(
+            a,
+            SessionOutboundAction::Control(ControlMessage::SeamlessEvent(
+                SeamlessWindowEvent::AppLaunchFailed { reason, .. }
+            )) if reason == SEAMLESS_APP_UNSUPPORTED_REASON
+        )));
+
+        // Sending a SeamlessCommand while rejected cannot revive display 0 capture or audio.
+        let launch_out = switch_engine
+            .handle_control_message(ControlMessage::SeamlessCommand(
+                SeamlessClientCommand::LaunchApp {
+                    app_id: "missing-app.exe".into(),
+                    override_path: None,
+                    args: Vec::new(),
+                    initial_viewport: None,
+                    use_virtual_display_sandbox: true,
+                    isolate_process_audio: true,
+                },
+            ))
+            .expect("launch command handled under rejected seamless mode");
+        assert!(
+            !launch_out.iter().any(|a| matches!(
+                a,
+                SessionOutboundAction::Control(ControlMessage::ConfigureVideoTrack(_))
+            )),
+            "failed seamless launch must never announce a desktop fallback track"
+        );
+        assert!(switch_engine.track_ids().is_empty());
+        let after_fail_tick = switch_engine
+            .capture_and_encode()
+            .expect("tick after capture failure");
+        assert!(
+            after_fail_tick.frames.is_empty() && after_fail_tick.audio_packets.is_empty(),
+            "window capture failure under SeamlessApp must emit zero desktop frames and zero audio"
+        );
     }
 
     #[tokio::test]

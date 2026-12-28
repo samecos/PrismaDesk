@@ -1958,6 +1958,99 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn s01_disconnect_aborts_tcp_relay_and_leaves_zero_maintenance_tasks() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let client_key = DeviceIdentity::generate();
+        let host_key = DeviceIdentity::generate();
+        let session_id = 0x0F01_0099;
+        let client_sock = Arc::new(HybridSessionTransport::bind_any_ipv4(0).unwrap());
+        let cipher = Arc::new(
+            SessionCipher::from_ecdh(&client_key, &host_key.public_bytes(), session_id, true)
+                .unwrap(),
+        );
+        let transport = Arc::new(HybridSessionTransport::new(
+            client_sock,
+            session_id,
+            "s01-client",
+            cipher,
+            1,
+        ));
+
+        // Before TCP relay is attached, the transport owns zero background tasks; maintenance runs
+        // inline inside recv_event / recv_fed_event rather than in a detached background task.
+        assert_eq!(transport.tcp_task_count(), 0);
+        assert_eq!(Arc::strong_count(&transport), 1);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay_tcp_addr = listener.local_addr().unwrap();
+        let auth_token = [0x42; 16];
+        let server_task = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let bind_len = stream.read_u16().await.unwrap() as usize;
+            let mut bind_buf = vec![0u8; bind_len];
+            stream.read_exact(&mut bind_buf).await.unwrap();
+            let ack = make_bind_ack(session_id, true);
+            stream.write_u16(ack.len() as u16).await.unwrap();
+            stream.write_all(&ack).await.unwrap();
+            stream.flush().await.unwrap();
+            // Wait until the client disconnects and aborts both TCP relay reader/writer tasks.
+            let mut eof_buf = [0u8; 16];
+            stream.read(&mut eof_buf).await.unwrap()
+        });
+
+        let ticket = RelayAllocation {
+            session_id,
+            relay_udp_addr: SocketAddr::from(([127, 0, 0, 1], 1)),
+            relay_tls_addr: Some(relay_tcp_addr),
+            auth_token,
+            expires_in_secs: 60,
+        };
+        transport.connect_tcp_relay(&ticket).await.unwrap();
+        assert_eq!(
+            transport.tcp_task_count(),
+            2,
+            "TCP relay spawns exactly reader and writer tasks while connected"
+        );
+
+        let (fed_tx, mut fed_rx) =
+            tokio::sync::mpsc::unbounded_channel::<(bytes::Bytes, SocketAddr)>();
+        let driver_transport = Arc::clone(&transport);
+        let driver = tokio::spawn(async move {
+            loop {
+                match driver_transport.recv_fed_event(&mut fed_rx).await {
+                    Ok(FedReceive::Closed) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+        });
+
+        // Closing the Fed channel terminates the receive/maintenance driver cleanly.
+        drop(fed_tx);
+        tokio::time::timeout(Duration::from_millis(500), driver)
+            .await
+            .expect("Fed receive driver must exit promptly on disconnect")
+            .expect("Fed receive driver should not panic");
+        assert_eq!(
+            Arc::strong_count(&transport),
+            1,
+            "no detached maintenance task may retain the transport after disconnect"
+        );
+
+        // Dropping the transport aborts the TCP relay tasks immediately, closing the TCP stream.
+        drop(transport);
+        let bytes_read = tokio::time::timeout(Duration::from_millis(500), server_task)
+            .await
+            .expect("dropping transport must abort TCP relay tasks and close the socket")
+            .expect("relay mock task should exit cleanly");
+        assert_eq!(
+            bytes_read, 0,
+            "server must observe clean EOF after teardown"
+        );
+    }
+
+    #[tokio::test]
     async fn relay_ticket_refreshes_on_bind_ack_and_keepalive_but_expired_ticket_is_not_revived() {
         let client_key = DeviceIdentity::generate();
         let host_key = DeviceIdentity::generate();
