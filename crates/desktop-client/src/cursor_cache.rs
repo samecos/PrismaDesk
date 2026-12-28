@@ -230,6 +230,99 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn e05_remote_explicit_hide_stops_painting_and_keeps_local_pointer() {
+        let slot = RemoteCursorSlot::new(None);
+        let shape = sample_shape(11, 2, 5);
+        let hash = 0x55AA;
+
+        // Remote cursor starts visible with a bitmap: painted, local OS pointer hidden.
+        slot.update(&CursorFastUpdate {
+            surface_id: 1,
+            x: 120,
+            y: 240,
+            visible: true,
+            shape_hash: hash,
+            shape: Some(shape),
+        });
+        let visible_snap = slot.snapshot();
+        let drawn_visible = cursor_overlay::remote_cursor_should_paint(
+            visible_snap.has_updates,
+            visible_snap.visible,
+            visible_snap.shape.is_some(),
+            true,
+            true,
+        );
+        assert!(drawn_visible);
+        assert!(cursor_overlay::hide_local_cursor(
+            drawn_visible,
+            true,
+            true,
+            false
+        ));
+
+        // Remote host explicitly hides the cursor (e.g. typing or full-screen video): stop painting
+        // the remote cursor bitmap and keep the local pointer visible per cursor_overlay contract.
+        slot.update(&CursorFastUpdate {
+            surface_id: 1,
+            x: 125,
+            y: 245,
+            visible: false,
+            shape_hash: hash,
+            shape: None,
+        });
+        let hidden_snap = slot.snapshot();
+        assert!(hidden_snap.has_updates);
+        assert!(!hidden_snap.visible);
+        let drawn_hidden = cursor_overlay::remote_cursor_should_paint(
+            hidden_snap.has_updates,
+            hidden_snap.visible,
+            hidden_snap.shape.is_some(),
+            true,
+            true,
+        );
+        assert!(
+            !drawn_hidden,
+            "explicitly hidden remote cursor must not be painted"
+        );
+        assert!(
+            !cursor_overlay::hide_local_cursor(drawn_hidden, true, true, false),
+            "local OS pointer remains visible while remote cursor is not drawn"
+        );
+
+        // When remote makes the cursor visible again without resending the bitmap, the cached
+        // shape and hotspot immediately resume painting cleanly.
+        slot.update(&CursorFastUpdate {
+            surface_id: 1,
+            x: 140,
+            y: 260,
+            visible: true,
+            shape_hash: hash,
+            shape: None,
+        });
+        let resumed_snap = slot.snapshot();
+        assert!(resumed_snap.visible);
+        let resumed_shape = resumed_snap
+            .shape
+            .as_ref()
+            .expect("hiding must preserve the cached shape for resume");
+        assert_eq!((resumed_shape.hotspot_x, resumed_shape.hotspot_y), (2, 5));
+        let drawn_resumed = cursor_overlay::remote_cursor_should_paint(
+            resumed_snap.has_updates,
+            resumed_snap.visible,
+            resumed_snap.shape.is_some(),
+            true,
+            true,
+        );
+        assert!(drawn_resumed);
+        assert!(cursor_overlay::hide_local_cursor(
+            drawn_resumed,
+            true,
+            true,
+            false
+        ));
+    }
+
     #[cfg(windows)]
     #[test]
     fn host_cache_rate_limited_refresh_recovers_lost_first_shape_and_matches_receiver_fifo() {

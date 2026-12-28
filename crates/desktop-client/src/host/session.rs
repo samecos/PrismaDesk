@@ -7185,6 +7185,133 @@ mod tests {
         media_thread.join().expect("fake media thread");
     }
 
+    #[tokio::test]
+    async fn f05_legacy_client_and_capture_failure_reject_seamless_without_desktop_fallback() {
+        use prismadesk_proto::SeamlessClientCommand;
+
+        let session_id = 0x6005;
+        let (params, _) = test_params(session_id, "Secret99");
+        let info = f05_info();
+        let throttle = Arc::new(Mutex::new(AuthThrottle::new()));
+        let mut state = test_state(&info, direct_ip(35), throttle);
+        let (media_tx, media_log, media_thread) = spawn_fake_media_thread();
+        let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel();
+        let (retx_tx, _retx_rx) = mpsc::channel(RETRANSMIT_QUEUE_CAPACITY);
+        let now = Instant::now();
+
+        // Legacy client authenticates in desktop mode without sending V2 codec capabilities.
+        handle_event(
+            &params,
+            &params.settings,
+            &info,
+            &mut state,
+            f05_fixed_authenticate_event("legacy-no-caps-client", session_id, f05_desktop_mode()),
+            &media_tx,
+            &ctl_tx,
+            &retx_tx,
+            now,
+        )
+        .await
+        .expect("legacy desktop auth accepted");
+        assert!(state.authenticated);
+        let _: Vec<_> = std::iter::from_fn(|| ctl_rx.try_recv().ok()).collect();
+        media_log.lock().clear();
+
+        // Legacy client requests SeamlessApp before any capability exchange completes.
+        handle_event(
+            &params,
+            &params.settings,
+            &info,
+            &mut state,
+            InboundMediaEvent::Control(ControlMessage::SwitchViewMode(f05_seamless_mode())),
+            &media_tx,
+            &ctl_tx,
+            &retx_tx,
+            now,
+        )
+        .await
+        .expect("legacy seamless switch handled");
+        assert!(state.application_capture_rejected);
+        assert!(state.tracks.is_empty());
+        assert!(!state.streaming);
+
+        let messages: Vec<ControlMessage> = std::iter::from_fn(|| ctl_rx.try_recv().ok()).collect();
+        assert!(
+            messages.iter().any(|m| matches!(
+                m,
+                ControlMessage::SeamlessEvent(SeamlessWindowEvent::AppLaunchFailed { reason, .. })
+                    if reason == SEAMLESS_APP_UNSUPPORTED_REASON
+            )),
+            "legacy client must receive explicit seamless rejection: {messages:?}"
+        );
+        assert!(
+            !messages
+                .iter()
+                .any(|m| matches!(m, ControlMessage::ConfigureVideoTrack(_))),
+            "no desktop track may be announced on seamless rejection: {messages:?}"
+        );
+
+        // Sending a SeamlessCommand or legacy capability update while application capture is
+        // rejected/failing must never fall back to configuring display 0 or enabling audio.
+        handle_event(
+            &params,
+            &params.settings,
+            &info,
+            &mut state,
+            InboundMediaEvent::Control(ControlMessage::SeamlessCommand(
+                SeamlessClientCommand::LaunchApp {
+                    app_id: "missing-app.exe".into(),
+                    override_path: None,
+                    args: Vec::new(),
+                    initial_viewport: None,
+                    use_virtual_display_sandbox: true,
+                    isolate_process_audio: true,
+                },
+            )),
+            &media_tx,
+            &ctl_tx,
+            &retx_tx,
+            now,
+        )
+        .await
+        .expect("seamless command while rejected");
+        handle_event(
+            &params,
+            &params.settings,
+            &info,
+            &mut state,
+            f06_legacy_capabilities_event(),
+            &media_tx,
+            &ctl_tx,
+            &retx_tx,
+            now,
+        )
+        .await
+        .expect("legacy caps while rejected");
+        flush_fake_media(&media_tx).await;
+
+        assert!(state.tracks.is_empty());
+        assert!(!state.streaming);
+        let recorded = media_log.lock();
+        assert!(
+            !recorded
+                .iter()
+                .any(|c| matches!(c, RecordedMediaCmd::Configure(_))),
+            "rejected legacy seamless request must never configure display 0: {recorded:?}"
+        );
+        assert!(
+            !recorded.iter().any(|c| matches!(
+                c,
+                RecordedMediaCmd::SetStreaming { on: true, .. }
+                    | RecordedMediaCmd::AudioConfig { enabled: true }
+            )),
+            "rejected legacy seamless request must emit zero desktop video or system audio: {recorded:?}"
+        );
+        drop(recorded);
+        drop(media_tx);
+        media_thread.join().expect("fake media thread");
+    }
+
     use super::super::backend::{EncodedFrame, format_tag};
 
     const E10_TERMINAL_PREFIX: &str = "terminal video encode failure";
@@ -7259,6 +7386,7 @@ mod tests {
         released_capture_bindings: Vec<u32>,
         virtual_removal_pending: BTreeSet<u32>,
         shutdown_remove_retries: Vec<u32>,
+        injected_inputs: Vec<InputEvent>,
     }
 
     impl FakeMediaBackendState {
@@ -7303,6 +7431,7 @@ mod tests {
                 released_capture_bindings: Vec::new(),
                 virtual_removal_pending: BTreeSet::new(),
                 shutdown_remove_retries: Vec::new(),
+                injected_inputs: Vec::new(),
             }
         }
     }
@@ -7576,7 +7705,8 @@ mod tests {
         ) {
         }
 
-        fn inject_input(&mut self, _events: &[InputEvent]) -> Result<(), String> {
+        fn inject_input(&mut self, events: &[InputEvent]) -> Result<(), String> {
+            self.state.lock().injected_inputs.extend_from_slice(events);
             Ok(())
         }
     }
@@ -9578,6 +9708,321 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn s04_loopback_end_to_end_presentation_p95_within_20pct_and_zero_input_loss() {
+        use crate::decode::FrameSlot;
+        use crate::viewer::{MultiTrackSink, bounded_decoder_queue};
+        use prismadesk_client_core::MultiTrackVideoDemuxer;
+        use prismadesk_proto::{ColorBitDepth, VideoTrackConfig};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct LoopbackLoadResult {
+            healthy_present_times_us: Vec<u64>,
+            healthy_present_intervals_us: Vec<u64>,
+            steady_present_p95_us: u64,
+            overall_present_p95_us: u64,
+            faulty_quarantined: bool,
+            healthy_state: Option<TrackHealthState>,
+            injected_inputs: Vec<InputEvent>,
+        }
+
+        async fn run_loopback_load(
+            session_id: u64,
+            inject_fault: bool,
+        ) -> (LoopbackLoadResult, Vec<InputEvent>) {
+            let state = Arc::new(Mutex::new({
+                let mut s =
+                    FakeMediaBackendState::new(e10_profile(VideoCodec::H264, ChromaFormat::Yuv420));
+                s.keyframe_period = 15;
+                if inject_fault {
+                    s.capture_delay.insert(0, REALTIME_SLOW_DELAY);
+                    s.failing_displays.insert(0);
+                }
+                s
+            }));
+
+            let (client_tx, host_tx) = loopback_transports(session_id);
+            let mut media = FakeMediaLoop::start(Arc::clone(&state)).await;
+            media.configure_track(1, 0).await;
+            media.configure_track(2, 1).await;
+
+            // Wire production egress task so real FEC-packetized shards flow over encrypted UDP.
+            let (_audio_tx, audio_rx) = mpsc::channel(AUDIO_QUEUE_CAPACITY);
+            let (_retx_tx, retx_rx) = mpsc::channel(RETRANSMIT_QUEUE_CAPACITY);
+            let (_egress_ctl_tx, egress_ctl_rx) = mpsc::unbounded_channel::<EgressControlItem>();
+            let shard_rx = std::mem::replace(
+                &mut media.shard_rx,
+                media_flow::async_video_queue(HOST_VIDEO_QUEUE_LIMITS).1,
+            );
+            let cursor_rx = std::mem::replace(&mut media.cursor_rx, mpsc::channel(1).1);
+            let egress_task = tokio::spawn(run_egress_task(
+                Arc::clone(&host_tx),
+                egress_ctl_rx,
+                cursor_rx,
+                audio_rx,
+                retx_rx,
+                shard_rx,
+                Arc::clone(&media.media),
+            ));
+
+            // Host inbound loop forwards reliable client InputBatch directly to media_loop -> inject_input.
+            let host_inbound_tx = Arc::clone(&host_tx);
+            let media_input_tx = media.media_tx.clone();
+            let host_inbound = tokio::spawn(async move {
+                loop {
+                    match host_inbound_tx.recv_event().await {
+                        Ok(InboundMediaEvent::Control(ControlMessage::InputBatch(events))) => {
+                            let _ = media_input_tx.send(MediaCmd::Input(events));
+                        }
+                        Ok(_) => {}
+                        Err(_) => break,
+                    }
+                }
+            });
+
+            // Client side: real MultiTrackVideoDemuxer + real MultiTrackSink with bounded_decoder_queue().
+            let started = Instant::now();
+            let healthy_times_us: Arc<Mutex<Vec<u64>>> = Arc::new(Mutex::new(Vec::new()));
+            let stop_decoders = Arc::new(AtomicBool::new(false));
+            let decoder_threads: Arc<Mutex<Vec<std::thread::JoinHandle<()>>>> =
+                Arc::new(Mutex::new(Vec::new()));
+
+            let sink = MultiTrackSink::with_spawner({
+                let healthy_times_us = Arc::clone(&healthy_times_us);
+                let stop_decoders = Arc::clone(&stop_decoders);
+                let decoder_threads = Arc::clone(&decoder_threads);
+                Arc::new(move |track_id| {
+                    let (tx, rx) = bounded_decoder_queue();
+                    let slot = FrameSlot::new(None);
+                    let healthy_times_us = Arc::clone(&healthy_times_us);
+                    let stop_decoders = Arc::clone(&stop_decoders);
+                    let throttle_slow_consumer = inject_fault && track_id == 1;
+                    let handle = std::thread::spawn(move || {
+                        while !stop_decoders.load(Ordering::Relaxed) {
+                            match rx.recv_timeout(Duration::from_millis(20)) {
+                                Ok(_chunk) => {
+                                    if throttle_slow_consumer {
+                                        std::thread::sleep(Duration::from_millis(45));
+                                    } else if track_id == 2 {
+                                        healthy_times_us
+                                            .lock()
+                                            .push(started.elapsed().as_micros() as u64);
+                                    }
+                                }
+                                Err(std_mpsc::RecvTimeoutError::Timeout) => {}
+                                Err(std_mpsc::RecvTimeoutError::Disconnected) => break,
+                            }
+                        }
+                    });
+                    decoder_threads.lock().push(handle);
+                    (tx, slot, None)
+                })
+            });
+
+            let mut demuxer = MultiTrackVideoDemuxer::new();
+            for (track_id, target_id, target_fps) in [(1u16, 0u64, 144u16), (2u16, 1u64, 60u16)] {
+                let cfg = VideoTrackConfig {
+                    track_id,
+                    target_id,
+                    codec: VideoCodec::H264,
+                    chroma: ChromaFormat::Yuv420,
+                    bit_depth: ColorBitDepth::Bit8Sdr,
+                    quality_mode: EncodeQualityMode::AdaptiveWan,
+                    width: 1920,
+                    height: 1080,
+                    target_fps,
+                    max_bitrate_kbps: 20_000,
+                    intra_refresh: false,
+                };
+                demuxer.configure_track(cfg);
+                sink.allow_track(track_id, false);
+            }
+
+            let client_rx_tx = Arc::clone(&client_tx);
+            let client_sink = Arc::clone(&sink);
+            let client_inbound = tokio::spawn(async move {
+                loop {
+                    match client_rx_tx.recv_event().await {
+                        Ok(InboundMediaEvent::VideoShard {
+                            shard_header,
+                            payload,
+                            ..
+                        }) => {
+                            let now_us = started.elapsed().as_micros() as u32;
+                            if let Ok(out) =
+                                demuxer.push_shard(now_us, now_us, shard_header, payload)
+                            {
+                                for frame in out.frames {
+                                    client_sink.push_assembled_frame(&frame);
+                                }
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(_) => break,
+                    }
+                }
+            });
+
+            // Start dual-track streaming (60 Hz scheduler cadence for deterministic baseline intervals).
+            media.set_streaming_at_fps(vec![(1, 0), (2, 1)], 60);
+
+            // Send 60 reliable key-down/key-up batches (120 events) across ~2.4 s while media flows.
+            let mut expected_inputs = Vec::with_capacity(120);
+            let mut tick = tokio::time::interval(Duration::from_millis(40));
+            for seq in 0u16..60 {
+                tick.tick().await;
+                let vk = 0x30 + (seq % 10);
+                let scancode = 0x02 + (seq % 10);
+                let down = InputEvent::KeyboardKey {
+                    scancode,
+                    vk_code: vk,
+                    pressed: true,
+                    is_extended: false,
+                };
+                let up = InputEvent::KeyboardKey {
+                    scancode,
+                    vk_code: vk,
+                    pressed: false,
+                    is_extended: false,
+                };
+                expected_inputs.push(down.clone());
+                expected_inputs.push(up.clone());
+                client_tx
+                    .send_control(&ControlMessage::InputBatch(vec![down, up]))
+                    .await
+                    .expect("send reliable input batch");
+            }
+
+            // Drain any remaining in-flight reliable input batches cleanly before stopping.
+            let drain_deadline = Instant::now() + Duration::from_secs(2);
+            while state.lock().injected_inputs.len() < expected_inputs.len()
+                && Instant::now() < drain_deadline
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+
+            let quarantined = media.media.take_quarantined_tracks();
+            let faulty_quarantined = quarantined.iter().any(|t| t.display_id == 0);
+            let healthy_state = media
+                .track_probe
+                .lock()
+                .iter()
+                .rev()
+                .find(|obs| obs.track_id == 2)
+                .map(|obs| obs.health.state);
+
+            media.shutdown();
+            egress_task.abort();
+            host_inbound.abort();
+            client_inbound.abort();
+            stop_decoders.store(true, Ordering::Relaxed);
+            drop(sink);
+            for handle in decoder_threads.lock().drain(..) {
+                let _ = handle.join();
+            }
+
+            let times = healthy_times_us.lock().clone();
+            let all_intervals: Vec<u64> = times
+                .windows(2)
+                .map(|w| w[1].saturating_sub(w[0]))
+                .collect();
+            let mut overall_copy = all_intervals.clone();
+            let overall_present_p95_us = percentile_us(&mut overall_copy, 95);
+
+            // Steady-state window (last 1.0 s of the 2.4 s run, after initial quarantine settles).
+            let cutoff_us = times.last().copied().unwrap_or(0).saturating_sub(1_000_000);
+            let steady_times: Vec<u64> = times
+                .iter()
+                .copied()
+                .filter(|t| *t >= cutoff_us)
+                .collect();
+            let mut steady_intervals: Vec<u64> = steady_times
+                .windows(2)
+                .map(|w| w[1].saturating_sub(w[0]))
+                .collect();
+            let steady_present_p95_us = percentile_us(&mut steady_intervals, 95);
+
+            let injected_inputs = state.lock().injected_inputs.clone();
+            (
+                LoopbackLoadResult {
+                    healthy_present_times_us: times,
+                    healthy_present_intervals_us: all_intervals,
+                    steady_present_p95_us,
+                    overall_present_p95_us,
+                    faulty_quarantined,
+                    healthy_state,
+                    injected_inputs,
+                },
+                expected_inputs,
+            )
+        }
+
+        let (baseline, baseline_expected) = run_loopback_load(0x5041, false).await;
+        let (fault, fault_expected) = run_loopback_load(0x5042, true).await;
+
+        // 1) Zero dropped or reordered input events across encrypted loopback under both loads.
+        assert_eq!(
+            baseline.injected_inputs, baseline_expected,
+            "baseline loopback run must deliver every reliable input event in order"
+        );
+        assert_eq!(
+            fault.injected_inputs, fault_expected,
+            "fault-injected loopback run must deliver every reliable input event with zero loss"
+        );
+
+        // 2) Faulty track is isolated while the healthy track stays Healthy and keeps presenting.
+        assert!(
+            !baseline.faulty_quarantined,
+            "baseline must not quarantine display 0"
+        );
+        assert!(
+            fault.faulty_quarantined,
+            "timed-out failing display 0 must be quarantined and reported separately"
+        );
+        assert_eq!(fault.healthy_state, Some(TrackHealthState::Healthy));
+        assert!(
+            baseline.healthy_present_times_us.len() >= 40,
+            "baseline healthy track must present continuously: count={}",
+            baseline.healthy_present_times_us.len()
+        );
+        assert!(
+            fault.healthy_present_times_us.len() >= 40,
+            "fault-injected healthy track must keep presenting continuously: count={}",
+            fault.healthy_present_times_us.len()
+        );
+        assert!(!fault.healthy_present_intervals_us.is_empty());
+
+        // 3) Healthy track client presentation p95 degrades <= 20% vs same-load baseline
+        // (plus a 2 ms OS scheduler jitter cushion for sub-20 ms baseline intervals).
+        let allowed_steady_p95_us = baseline.steady_present_p95_us * 120 / 100 + 2_000;
+        let allowed_overall_p95_us = baseline.overall_present_p95_us * 120 / 100 + 4_000;
+        assert!(
+            fault.steady_present_p95_us <= allowed_steady_p95_us,
+            "healthy track steady-state presentation p95 degraded >20%: fault={}us baseline={}us allowed={}us",
+            fault.steady_present_p95_us,
+            baseline.steady_present_p95_us,
+            allowed_steady_p95_us,
+        );
+        assert!(
+            fault.overall_present_p95_us <= allowed_overall_p95_us,
+            "healthy track overall presentation p95 degraded >20%: fault={}us baseline={}us allowed={}us",
+            fault.overall_present_p95_us,
+            baseline.overall_present_p95_us,
+            allowed_overall_p95_us,
+        );
+        println!(
+            "S04 loopback e2e: baseline_frames={} baseline_steady_p95_us={} baseline_overall_p95_us={} | fault_frames={} fault_steady_p95_us={} fault_overall_p95_us={} | inputs_delivered={}/{}",
+            baseline.healthy_present_times_us.len(),
+            baseline.steady_present_p95_us,
+            baseline.overall_present_p95_us,
+            fault.healthy_present_times_us.len(),
+            fault.steady_present_p95_us,
+            fault.overall_present_p95_us,
+            fault.injected_inputs.len(),
+            fault_expected.len(),
+        );
+    }
+
+    #[tokio::test]
     async fn s04_control_layer_absorbs_quarantined_track_without_permanent_terminal() {
         let info = f05_info();
         let (params, _) = test_params(0x6004, "Secret99");
@@ -11437,7 +11882,7 @@ mod tests {
             .await
             .expect("media loop reports backend info")
             .expect("fake backend initializes");
-        let mut egress = tokio::spawn(run_egress_task(
+        let egress = tokio::spawn(run_egress_task(
             Arc::clone(&host_tx),
             ctl_rx,
             cursor_rx,
@@ -11602,7 +12047,6 @@ mod tests {
         let observation = await_physical_topology_reply(poll_rx, Duration::from_secs(2))
             .await
             .expect("media loop answers the unchanged physical poll");
-        in_flight = false;
         assert!(
             !apply_physical_topology_update(
                 &mut state,

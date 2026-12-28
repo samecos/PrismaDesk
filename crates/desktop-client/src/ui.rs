@@ -4873,7 +4873,12 @@ impl DesktopApp {
                 .into_iter()
                 .filter_map(|track_id| viewer.remote.session.track_config(track_id))
                 .collect();
-            let quality_summary = quality::format_track_quality_summary(&track_configs);
+            let quality_display = quality::format_track_quality_display(
+                Some(self.cfg.quality_mode()),
+                &track_configs,
+            );
+            let quality_summary = quality_display.summary;
+            let quality_degradation = quality_display.degradation_note;
             let per_track_metrics: Vec<_> = snapshots
                 .iter()
                 .filter_map(|(track_id, _, _)| {
@@ -4918,6 +4923,12 @@ impl DesktopApp {
                     stats.bitrate_mbps,
                     stats.rtt_ms,
                 ));
+                if let Some(note) = &quality_degradation {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(245, 195, 90),
+                        format!("⚠ {note}"),
+                    );
+                }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("断开连接").clicked() {
@@ -5395,43 +5406,16 @@ impl DesktopApp {
 
                 // Fullscreen keeps fine remote text clear; only a genuine display stall is overlaid.
                 let metrics_opt = viewer.remote.tracks.track_metrics(tile.track_id);
-                let stalled = metrics_opt
-                    .as_ref()
-                    .is_some_and(|metrics| metrics.activity == TrackActivity::Stalled);
-                if !immersive || stalled {
-                    let badge_text = if immersive {
-                        let age = metrics_opt
-                            .as_ref()
-                            .and_then(|metrics| metrics.output_age_ms())
-                            .unwrap_or(0);
-                        format!("Screen #{} · 显示停滞 · Δ{}ms", tile.index + 1, age)
-                    } else if let Some(metrics) = &metrics_opt {
-                        let age = metrics.submitted.age_ms.map_or_else(
-                            || "—".to_string(),
-                            |age| format!("{age}ms"),
-                        );
-                        format!(
-                            "Screen #{} · ID {} · {} · 收{:.0}/解{:.0}/传{:.0}/主窗提交{:.0}fps · {} · 提交Δ{} · {:?}",
-                            tile.index + 1,
-                            tile.display_id,
-                            display_mode_label(tile.width, tile.height, tile.refresh_hz),
-                            metrics.received.fps,
-                            metrics.decoded.fps,
-                            metrics.uploaded.fps,
-                            metrics.submitted.fps,
-                            format_satellite_present_status(metrics),
-                            age,
-                            metrics.activity,
-                        )
-                    } else {
-                        format!(
-                            "Screen #{} · ID {} · {} · T{}",
-                            tile.index + 1,
-                            tile.display_id,
-                            display_mode_label(tile.width, tile.height, tile.refresh_hz),
-                            tile.track_id
-                        )
-                    };
+                if let Some(badge_text) = tile_overlay_badge_text(
+                    immersive,
+                    tile.index,
+                    tile.display_id,
+                    tile.width,
+                    tile.height,
+                    tile.refresh_hz,
+                    tile.track_id,
+                    metrics_opt.as_ref(),
+                ) {
                     let badge_pos = tile.image_rect.min + egui::vec2(8.0, 6.0);
                     let galley = painter.layout_no_wrap(
                         badge_text,
@@ -6148,6 +6132,59 @@ fn recovery_controls_visible(recovery_entries: usize, disconnected_sessions: usi
 /// operator through the recovery panel.
 fn can_cancel_auto_retry(retry_at: Option<Instant>) -> bool {
     retry_at.is_some()
+}
+
+/// Computes the per-tile corner diagnostic badge text, if any should be rendered.
+///
+/// In fullscreen (`immersive == true`), routine metrics are hidden so fine text in the remote
+/// workspace is never occluded; only a genuine `TrackActivity::Stalled` condition overlays a
+/// compact warning.
+#[allow(clippy::too_many_arguments)]
+fn tile_overlay_badge_text(
+    immersive: bool,
+    tile_index: usize,
+    display_id: u32,
+    width: u32,
+    height: u32,
+    refresh_hz: u16,
+    track_id: u16,
+    metrics: Option<&crate::viewer::track_metrics::TrackMetricsSnapshot>,
+) -> Option<String> {
+    let stalled = metrics.is_some_and(|m| m.activity == TrackActivity::Stalled);
+    if immersive && !stalled {
+        return None;
+    }
+    if immersive {
+        let age = metrics.and_then(|m| m.output_age_ms()).unwrap_or(0);
+        return Some(format!("Screen #{} · 显示停滞 · Δ{}ms", tile_index + 1, age));
+    }
+    if let Some(metrics) = metrics {
+        let age = metrics
+            .submitted
+            .age_ms
+            .map_or_else(|| "—".to_string(), |age| format!("{age}ms"));
+        Some(format!(
+            "Screen #{} · ID {} · {} · 收{:.0}/解{:.0}/传{:.0}/主窗提交{:.0}fps · {} · 提交Δ{} · {:?}",
+            tile_index + 1,
+            display_id,
+            display_mode_label(width, height, refresh_hz),
+            metrics.received.fps,
+            metrics.decoded.fps,
+            metrics.uploaded.fps,
+            metrics.submitted.fps,
+            format_satellite_present_status(metrics),
+            age,
+            metrics.activity,
+        ))
+    } else {
+        Some(format!(
+            "Screen #{} · ID {} · {} · T{}",
+            tile_index + 1,
+            display_id,
+            display_mode_label(width, height, refresh_hz),
+            track_id
+        ))
+    }
 }
 
 /// Dispatches an input batch only to sessions currently in `Connected`, in addition to each
@@ -11754,6 +11791,246 @@ mod tests {
             paste_key_session_indices(&connected, &[2, 99]),
             Vec::<usize>::new()
         );
+    }
+
+    #[test]
+    fn e07_reconnect_replaces_terminal_session_leaving_single_active_viewer() {
+        let target_a = PeerTarget {
+            device_id: "host-a".into(),
+            endpoint: "192.168.1.10:21121".into(),
+        };
+        let target_b = PeerTarget {
+            device_id: "host-b".into(),
+            endpoint: "192.168.1.20:21121".into(),
+        };
+
+        // Terminal (Disconnected or Failed) viewers for the same target must be closed when the
+        // reconnect succeeds, while unrelated targets and healthy sessions stay intact.
+        assert!(DesktopApp::should_close_replaced_session(
+            &target_a,
+            &target_a,
+            ConnectionPhase::Disconnected,
+            SessionConnectionState::Failed,
+        ));
+        assert!(DesktopApp::should_close_replaced_session(
+            &target_a,
+            &target_a,
+            ConnectionPhase::Displaying,
+            SessionConnectionState::Disconnected,
+        ));
+        assert!(!DesktopApp::should_close_replaced_session(
+            &target_b,
+            &target_a,
+            ConnectionPhase::Disconnected,
+            SessionConnectionState::Failed,
+        ));
+        assert!(!DesktopApp::should_close_replaced_session(
+            &target_a,
+            &target_a,
+            ConnectionPhase::Displaying,
+            SessionConnectionState::Connected,
+        ));
+
+        // Simulate a failed viewer for target_a alongside an active viewer for target_b, plus
+        // two stale recovery entries for target_a and one for target_b.
+        let mut sessions = vec![
+            (
+                target_a.clone(),
+                ConnectionPhase::Disconnected,
+                SessionConnectionState::Failed,
+            ),
+            (
+                target_b.clone(),
+                ConnectionPhase::Displaying,
+                SessionConnectionState::Connected,
+            ),
+        ];
+        let mut recovery_entries = vec![
+            RecoveryKey {
+                target: target_a.clone(),
+                attempt_id: 1,
+            },
+            RecoveryKey {
+                target: target_a.clone(),
+                attempt_id: 2,
+            },
+            RecoveryKey {
+                target: target_b.clone(),
+                attempt_id: 3,
+            },
+        ];
+
+        // Mirror `WorkerEvent::Connected` cleanup for target_a.
+        recovery_entries.retain(|entry| entry.target != target_a);
+        let replaced: Vec<usize> = sessions
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, (target, phase, state))| {
+                DesktopApp::should_close_replaced_session(target, &target_a, *phase, *state)
+                    .then_some(idx)
+            })
+            .collect();
+        for idx in replaced.into_iter().rev() {
+            sessions.remove(idx);
+        }
+        sessions.push((
+            target_a.clone(),
+            ConnectionPhase::AwaitingFirstFrame,
+            SessionConnectionState::Connected,
+        ));
+
+        let a_count = sessions.iter().filter(|(t, _, _)| t == &target_a).count();
+        let b_count = sessions.iter().filter(|(t, _, _)| t == &target_b).count();
+        assert_eq!(
+            a_count, 1,
+            "reconnecting a failed target must leave exactly one session for that target"
+        );
+        assert_eq!(b_count, 1, "unrelated live target must remain untouched");
+        assert_eq!(
+            recovery_entries.len(),
+            1,
+            "all recovery entries for the reconnected target must be cleared"
+        );
+        assert_eq!(recovery_entries[0].target, target_b);
+    }
+
+    #[test]
+    fn e07_reconnected_session_starts_clean_without_replaying_stale_input_or_clipboard() {
+        // Old session held keys before disconnecting.
+        let mut old_held = HeldInputTracker::new();
+        let held_ctrl = InputEvent::KeyboardKey {
+            scancode: 0x1D,
+            vk_code: 0x11,
+            pressed: true,
+            is_extended: false,
+        };
+        let held_a = InputEvent::KeyboardKey {
+            scancode: 0x1E,
+            vk_code: 0x41,
+            pressed: true,
+            is_extended: false,
+        };
+        old_held.observe(&held_ctrl);
+        old_held.observe(&held_a);
+        assert_eq!(old_held.held_key_count(), 2);
+
+        // When the old session fails, input dispatch excludes it so stale events cannot queue;
+        // disconnecting / replacing releases the old tracker cleanly.
+        let states = [SessionConnectionState::Failed];
+        let mut dispatched = Vec::new();
+        dispatch_input_to_connected_sinks(
+            &states,
+            0,
+            false,
+            &[held_a],
+            |_| false,
+            |_idx, events| dispatched.extend_from_slice(events),
+        );
+        assert!(
+            dispatched.is_empty(),
+            "failed session must not receive or buffer stale input"
+        );
+
+        let flushed = old_held.release_all();
+        assert!(flushed.iter().any(|e| matches!(
+            e,
+            InputEvent::KeyboardKey {
+                vk_code: 0x11,
+                pressed: false,
+                ..
+            }
+        )));
+        assert!(old_held.is_empty());
+
+        // A freshly reconnected Viewer starts with an empty HeldInputTracker and no carried-over
+        // clipboard pull/payload state, so nothing from the old session is replayed.
+        let mut fresh_held = HeldInputTracker::new();
+        assert!(fresh_held.is_empty());
+        assert_eq!(fresh_held.held_key_count(), 0);
+        assert_eq!(
+            fresh_held.release_all(),
+            vec![InputEvent::ReleaseAllKeys],
+            "fresh session must not inherit or replay any individual held keys from the old session"
+        );
+        let fresh_clipboard_chars: Option<usize> = None;
+        let fresh_allow_pull = false;
+        assert!(fresh_clipboard_chars.is_none() && !fresh_allow_pull);
+    }
+
+    #[test]
+    fn e08_fullscreen_hides_non_stalled_diagnostic_badges_and_keeps_pin_bar_retracted() {
+        use crate::viewer::track_metrics::{PresentationPath, StageSnapshot, TrackMetricsSnapshot};
+
+        let make_metrics = |activity: TrackActivity| TrackMetricsSnapshot {
+            received: StageSnapshot {
+                fps: 60.0,
+                total: 120,
+                age_ms: Some(16),
+            },
+            decoded: StageSnapshot {
+                fps: 60.0,
+                total: 120,
+                age_ms: Some(16),
+            },
+            uploaded: StageSnapshot {
+                fps: 60.0,
+                total: 120,
+                age_ms: Some(16),
+            },
+            submitted: StageSnapshot {
+                fps: 60.0,
+                total: 120,
+                age_ms: Some(16),
+            },
+            presented: StageSnapshot::default(),
+            presented_generation: 0,
+            presented_history_total: 0,
+            activity,
+            presentation_path: PresentationPath::PaintSubmit,
+            has_present_receipt: false,
+        };
+
+        // In immersive fullscreen, routine live, static, starting, hidden or missing metrics must
+        // not paint a corner diagnostic bar over fine remote text.
+        for activity in [
+            TrackActivity::Live,
+            TrackActivity::StaticSource,
+            TrackActivity::Starting,
+            TrackActivity::WaitingForFirstFrame,
+            TrackActivity::Hidden,
+        ] {
+            let m = make_metrics(activity);
+            assert_eq!(
+                tile_overlay_badge_text(true, 0, 100, 3840, 2160, 120, 1, Some(&m)),
+                None,
+                "fullscreen must not occlude workspace for {activity:?}"
+            );
+        }
+        assert_eq!(
+            tile_overlay_badge_text(true, 0, 100, 3840, 2160, 120, 1, None),
+            None,
+            "fullscreen with no metrics yet must not paint a diagnostic badge"
+        );
+
+        // Only a genuine display stall surfaces a compact stall badge in fullscreen.
+        let stalled = make_metrics(TrackActivity::Stalled);
+        let stall_badge =
+            tile_overlay_badge_text(true, 0, 100, 3840, 2160, 120, 1, Some(&stalled))
+                .expect("stalled track should surface a compact warning in fullscreen");
+        assert!(stall_badge.contains("显示停滞"));
+        assert!(!stall_badge.contains("收60/解60"));
+
+        // Windowed mode retains the full four-stage telemetry line.
+        let live = make_metrics(TrackActivity::Live);
+        let windowed_badge =
+            tile_overlay_badge_text(false, 0, 100, 3840, 2160, 120, 1, Some(&live))
+                .expect("windowed mode renders full per-track badge");
+        assert!(windowed_badge.contains("收60/解60/传60/主窗提交60fps"));
+
+        // Default fullscreen pin bar starts retracted (not visible) so it never covers top text.
+        let pin_bar = EdgeHoverGate::default();
+        assert!(!pin_bar.is_visible());
+        assert!(!pin_bar.is_pinned());
     }
 
     struct FakeGrabbedSink {

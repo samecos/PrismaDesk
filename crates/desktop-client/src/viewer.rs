@@ -218,7 +218,7 @@ impl TrackFrameSender {
 }
 
 /// Hands frames to the decoder by rendezvous, retaining unsent frames in the bounded policy queue.
-fn bounded_decoder_queue() -> (TrackFrameSender, std_mpsc::Receiver<EncodedChunk>) {
+pub(crate) fn bounded_decoder_queue() -> (TrackFrameSender, std_mpsc::Receiver<EncodedChunk>) {
     let (tx, consumer) = media_flow::sync_video_queue(VIEWER_VIDEO_QUEUE_LIMITS);
     let (decode_tx, decode_rx) = std_mpsc::sync_channel::<EncodedChunk>(0);
     std::thread::Builder::new()
