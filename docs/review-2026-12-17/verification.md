@@ -438,3 +438,53 @@ if ($LASTEXITCODE -ne 0) { throw "Benchmark failed" }
 ```
 
 </details>
+
+---
+
+## 五、P0 / P1 离线收口复核记录（2026-12-28）
+
+基于 `main`（起点 `69cd8fb`），本机 Windows x64、Rust / Cargo `1.97.0`。本轮完成全部 P0/P1 离线缺口收口与 CI 补齐，**未运行会操作真实桌面的套件，未变更系统显示/服务/音频/剪贴板设置**。
+
+### 5.1 离线测试与 CI 覆盖汇总
+
+- `cargo check --workspace --locked --all-targets`：**0 error、0 warning**（清理 `crates/desktop-client/src/host/session.rs` 测试代码 2 处编译告警）。
+- `.\drivers\prismadesk-idd\scripts\test-driver.ps1`（F07 驱动纯离线 C++17 测试，已接入 `.github/workflows/ci.yml`）：**通过**（`Idle retries in 1000 ms: event loop=0`、`Synthetic handoff p50=1.80 µs / p95=4.40 µs`、`25 reconnects/stats/stop/restart passed`）。
+- Rust 离线安全测试总计（已全部纳入 `.github/workflows/ci.yml`）：
+  - `prismadesk-proto`（18）+ `prismadesk-net`（`--lib` 48 + `fec_packetize_compat` 3）：**69 通过 / 0 失败**
+  - `prismadesk-serverd`（`--lib` 27 + `docs_consistency` 4 + `relay_forward` 7 + `signaling_flow` 12 + `stun_probe` 3 + `wake_flow` 7）：**60 通过 / 0 失败**
+  - `prismadesk-wake-buddy`（全套含 `cli_docs`）：**33 通过 / 0 失败**
+  - `prismadesk-client-core`（`--lib` 62 + `asymmetric_and_relay_roads` 10）：**72 通过 / 0 失败**
+  - `prismadesk-host`（`--bin` 3 + `e02_quality_negotiation` 7 + `e10_codec_negotiation` 10 + 离线 `--lib` 白名单含 `e10_` 322）：**342 通过 / 0 失败**（含本轮修复独立宿主在等待旧端能力期间 `reject_application_capture()` 提前返回导致未清轨的 F05 缺陷）
+  - `prismadesk-desktop`（`config::tests::` 16 + 命令行角色 1 + 离线安全模块白名单含 `e10_` 373）：**390 通过 / 0 失败**
+  - **Rust 离线安全测试总计**：**966 通过 / 0 失败 / 0 忽略**
+
+### 5.2 S03 纠错分片三轮复测（同机同轮 REF 基线 vs 当前实现）
+
+使用与第三节相同的 Release、单线程、确定性合成字节（预热 50 帧 + 采样 200 帧 × 3 轮取各列中位数）在同一进程中对比 `19ca2ee` 原始基线（`REF`）与当前 `FecVideoPacketizer`（`CUR`）；发送堆分配次数与字节数通过独立 `CountingAlloc` 运行测得（不计入下方无插桩延迟）：
+
+| 每帧负载 | 纠错 | 丢片 | 分片数 | REF 打包 p50 / p95 (ms) | CUR 打包 p50 / p95 (ms) | 打包 p95 降幅 | CUR 重组 p50 / p95 (ms) | 发送堆分配 REF → CUR（次 / 字节） |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| 64 KiB | 0% | 0 | 52 | 0.0038 / 0.0060 | 0.0018 / 0.0019 | -68.3% | 0.0051 / 0.0053 | 106 (138,896 B) → 53 (72,712 B) |
+| 64 KiB | 20% | 0 | 63 | 0.2169 / 0.2622 | 0.1281 / 0.1738 | -33.7% | 0.0055 / 0.0116 | 118 (161,638 B) → 64 (86,814 B) |
+| 64 KiB | 20% | 1 | 63 | 0.2176 / 0.3051 | 0.1283 / 0.1531 | -49.8% | 0.0286 / 0.0376 | 118 (161,638 B) → 64 (86,814 B) |
+| 256 KiB | 0% | 0 | 205 | 0.0152 / 0.0297 | 0.0073 / 0.0107 | -64.0% | 0.0212 / 0.0278 | 413 (546,452 B) → 206 (282,178 B) |
+| **256 KiB** | **20%** | **0** | **247** | **1.6425 / 2.0794** | **0.9588 / 1.1445** | **-45.0%** | **0.0267 / 0.0426** | **456 (632,120 B) → 248 (336,022 B)** |
+| 256 KiB | 20% | 1 | 247 | 1.6331 / 2.0859 | 0.9587 / 1.1203 | -46.3% | 0.0739 / 0.1029 | 456 (632,120 B) → 248 (336,022 B) |
+
+- 256 KiB、20% 纠错、0 丢片打包 p95 相对同轮基线降低 **45.0%**（相对 2026-12-17 记录基线 `1.9519 ms` 降低 **41.4%**），发送堆分配次数减少 **45.6%**、分配字节减少 **46.8%**；`fec_packetize_compat` 字节一致与单片恢复测试全通过并已加入 CI。
+
+### 5.3 S04 加密回环端到端压测
+
+`host::session::tests::s04_loopback_end_to_end_presentation_p95_within_20pct_and_zero_input_loss` 串联生产 `media_loop`、`TrackScheduler`、`HOST_VIDEO_QUEUE_LIMITS`、`run_egress_task`、E2EE ChaCha20-Poly1305 UDP 回环、`MultiTrackVideoDemuxer`、`MultiTrackSink`（生产 `bounded_decoder_queue`）与 `InputBatch → MediaCmd::Input → inject_input`：
+
+- 正常基线（双轨健康）：健康轨呈现 `79` 帧，稳态间隔 p95 `31.741 ms`，全程 p95 `31.833 ms`，可靠输入送达 `120 / 120`。
+- 注入故障（Display 0 延迟 30 ms + 持续失败触发隔离，客户端 Track 1 消费限速 45 ms/帧）：故障轨单独隔离，健康轨呈现 `78` 帧，稳态间隔 p95 `31.682 ms`（**-0.2%**）、全程 p95 `32.194 ms`（**+1.1%**，均 ≤ 20%），可靠输入送达 **`120 / 120`**（零漏发、严格有序）。
+
+### 5.4 合并后的真机 / 隔离双机验收清单（剩余 16 张卡）
+
+以下 16 张 P0/P1 卡的离线代码与断言已全部清零，后续只需在隔离测试机按 4 组场景集中验证即可全部结项：
+
+1. **隔离 Windows 单/双机画质与编码组**（覆盖 `E02`、`E03`、`E10`、`F06`、`E05`）：NVENC 机验证 1px 红蓝字/细线图码流与空轮询关键帧恢复；非 NVENC 机验证独立宿主零合成码流；干净无 FFmpeg 且无 HEVC/AV1 机验证 H.264 首帧；同步验证光标失包、65 形状淘汰与主动隐藏。
+2. **隔离 Windows 多屏 / IDD / 卫星窗组**（覆盖 `F04`、`E06`、`E08`、`F07`、`S04`）：物理双屏 + IDD 虚拟屏实测 60+144 Hz、负坐标、热拔插、菜单/快捷键切屏、卫星窗焦点与全屏细字无诊断条遮挡，退出后原有屏保留。
+3. **隔离双机隐私、应用边界与剪贴板组**（覆盖 `E01`、`F05`、`F12`、`F02`）：实测幕布遮蔽/紧急退出/断连恢复、双测试图验证应用模式拒绝后无桌面泄露、文件清单不清空系统剪贴板、重启复用持久身份与平台 DPAPI/权限存储。
+4. **双机音频与断网恢复组**（覆盖 `E04`、`E07`）：带时间码音源验证 60 s 延迟开声与 5 次静音重开后的音画差 p95（目标 ≤ 30 ms）及欠载；断网/复网验证 5 s 无首帧引导、手动/退避重连单会话且无旧输入回放。
