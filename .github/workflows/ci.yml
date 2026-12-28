@@ -31,6 +31,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Run protocol and transport unit tests
         run: cargo test --locked -p prismadesk-proto -p prismadesk-net --lib
+      - name: Run FEC byte-compatibility and single-shard recovery tests
+        run: cargo test --locked -p prismadesk-net --test fec_packetize_compat
 
   serverd-wake:
     name: Serverd & wake-buddy tests (Linux)
@@ -72,10 +74,64 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Check every workspace target
         run: cargo check --locked --workspace --all-targets
+      - name: Run IDD driver offline user-mode tests
+        run: .\drivers\prismadesk-idd\scripts\test-driver.ps1
+      - name: Run standalone host CLI and codec/quality negotiation tests
+        run: >
+          cargo test --locked -p prismadesk-host
+          --bin prismadesk-host
+          --test e02_quality_negotiation
+          --test e10_codec_negotiation
+      - name: Run standalone host offline unit tests
+        run: >
+          cargo test --locked -p prismadesk-host --lib --
+          clipboard_win::tests::
+          control_banner::tests::
+          display_reconciler::tests::
+          idd_client::tests::
+          privacy_curtain::tests::
+          session_runner::identity_store::tests::
+          session_runner::tests::
+          virtual_display::tests::
+          capture_dxgi_wgc::f05_window_target_tests::
+          capture_dxgi_wgc::identity_degradation_tests::
+          e10_
       - name: Run desktop config tests
         run: 'cargo test --locked -p prismadesk-desktop --bin prismadesk-desktop -- config::tests::'
       - name: Run desktop CLI role tests
         run: cargo test --locked -p prismadesk-desktop --bin prismadesk-desktop -- cli_flags_enforce_controller_only_and_enable_host_cleanly
+      - name: Run desktop offline P0/P1 unit tests
+        run: >
+          cargo test --locked -p prismadesk-desktop --bin prismadesk-desktop --
+          clipboard_dispatch::
+          input_target::
+          ui::quality::
+          ui::cursor_cache::
+          ui::cursor_overlay::
+          ui::display_switch::
+          ui::tests::
+          viewer::connection_recovery::
+          viewer::track_metrics::
+          viewer::codec_capabilities::
+          viewer::tests::
+          host::backend::tests::
+          host::session::tests::
+          host::session::media_flow::tests::
+          host::win::tests::e10_
+          local_displays::tests::
+          pixel::tests::
+          input::tests::
+          annexb::tests::
+          av1::tests::
+          audio_out::tests::av_sync_clock_
+          audio_out::tests::audio_generation_switch_
+          audio_out::tests::audio_mute_
+          audio_out::tests::audio_unmute_
+          audio_out::tests::discard_packet_
+          audio_out::tests::late_and_reordered_
+          audio_out::tests::mute_generation_
+          audio_out::tests::stale_video_reference_
+          audio_out::tests::static_video_reference_
 
   macos-client:
     name: Desktop client compile (macOS)
