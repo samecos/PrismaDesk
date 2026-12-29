@@ -303,6 +303,9 @@ pub struct AppConfig {
     pub match_client_resolution: bool,
     /// Stream and render all remote monitors simultaneously in the Multi-Screen Wall by default.
     pub multi_screen_all_at_once: bool,
+    /// Automatically open per-monitor satellite windows when both local and remote sides have
+    /// multiple displays.
+    pub auto_open_multi_screen_windows: bool,
     /// Preferred encode quality mode: `444`, `lossless` or `adaptive`.
     ///
     /// Any other value falls back to 4:4:4 in [`Self::quality_mode`].
@@ -342,6 +345,7 @@ impl Default for AppConfig {
             audio_enabled: true,
             match_client_resolution: false,
             multi_screen_all_at_once: true,
+            auto_open_multi_screen_windows: true,
             quality: "444".into(),
             max_fps: 160,
             max_bitrate_kbps: 120_000,

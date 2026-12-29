@@ -39,6 +39,38 @@ pub struct LocalDisplay {
     pub is_primary: bool,
 }
 
+/// Raw macOS CoreGraphics geometry for one active display (logical points + backing pixels).
+///
+/// Kept independent of `crate::satellite_win` because integration tests include this module via
+/// `#[path = "../src/local_displays.rs"]`.
+#[derive(Debug, Clone, PartialEq)]
+#[allow(dead_code)]
+pub struct LocalDisplayBounds {
+    /// CoreGraphics display identifier (`CGDirectDisplayID`).
+    pub display_id: u32,
+    /// Left edge of `CGDisplayBounds` in macOS logical points.
+    pub origin_x: f64,
+    /// Top edge of `CGDisplayBounds` in macOS logical points.
+    pub origin_y: f64,
+    /// Logical point width of `CGDisplayBounds`.
+    pub logical_width: f64,
+    /// Logical point height of `CGDisplayBounds`.
+    pub logical_height: f64,
+    /// Backing pixel width of the display's current mode.
+    pub pixel_width: u32,
+    /// Backing pixel height of the display's current mode.
+    pub pixel_height: u32,
+    /// Whether this display is `CGMainDisplayID`.
+    pub is_primary: bool,
+}
+
+/// Enumerates active macOS display bounds (logical points + backing pixels), ordered by
+/// `(origin_x, origin_y, display_id)`.
+#[cfg(target_os = "macos")]
+pub fn enumerate_macos_display_bounds() -> Vec<LocalDisplayBounds> {
+    imp::enumerate_display_bounds()
+}
+
 /// Enumerates active local displays using native OS APIs.
 ///
 /// The returned displays are ordered primary-first, then top-to-bottom (`desktop_y`) and
@@ -265,7 +297,81 @@ mod imp {
         CGDisplayPixelsWide, CGError, CGGetActiveDisplayList, CGMainDisplayID,
     };
 
-    use super::{LocalDisplay, normalize_displays};
+    use super::{LocalDisplay, LocalDisplayBounds, normalize_displays};
+
+    /// Enumerates active CoreGraphics displays with both logical-point bounds and backing pixel
+    /// sizes, sorted deterministically left-to-right, top-to-bottom.
+    pub(super) fn enumerate_display_bounds() -> Vec<LocalDisplayBounds> {
+        let mut display_count = 0_u32;
+        if check_cg_status(unsafe { CGGetActiveDisplayList(0, ptr::null_mut(), &mut display_count) })
+            .is_err()
+            || display_count == 0
+        {
+            return Vec::new();
+        }
+        let mut display_ids = vec![0_u32; display_count as usize];
+        let mut returned_count = 0_u32;
+        if check_cg_status(unsafe {
+            CGGetActiveDisplayList(display_count, display_ids.as_mut_ptr(), &mut returned_count)
+        })
+        .is_err()
+        {
+            return Vec::new();
+        }
+        display_ids.truncate((returned_count as usize).min(display_ids.len()));
+        let main_display = CGMainDisplayID();
+        let mut out = Vec::with_capacity(display_ids.len());
+        for display_id in display_ids {
+            let bounds = CGDisplayBounds(display_id);
+            let mode = CGDisplayCopyDisplayMode(display_id);
+            let mode_px_w = mode
+                .as_deref()
+                .map(|m| CGDisplayMode::pixel_width(Some(m)))
+                .unwrap_or(0);
+            let mode_px_h = mode
+                .as_deref()
+                .map(|m| CGDisplayMode::pixel_height(Some(m)))
+                .unwrap_or(0);
+            let pixel_width = checked_dimension(
+                if mode_px_w == 0 {
+                    CGDisplayPixelsWide(display_id)
+                } else {
+                    mode_px_w
+                },
+                display_id,
+                "width",
+            )
+            .unwrap_or_else(|_| bounds.size.width.round().max(1.0) as u32);
+            let pixel_height = checked_dimension(
+                if mode_px_h == 0 {
+                    CGDisplayPixelsHigh(display_id)
+                } else {
+                    mode_px_h
+                },
+                display_id,
+                "height",
+            )
+            .unwrap_or_else(|_| bounds.size.height.round().max(1.0) as u32);
+            out.push(LocalDisplayBounds {
+                display_id,
+                origin_x: bounds.origin.x,
+                origin_y: bounds.origin.y,
+                logical_width: bounds.size.width.max(1.0),
+                logical_height: bounds.size.height.max(1.0),
+                pixel_width,
+                pixel_height,
+                is_primary: display_id == main_display,
+            });
+        }
+        out.sort_by_key(|b| {
+            (
+                b.origin_x.round() as i32,
+                b.origin_y.round() as i32,
+                b.display_id,
+            )
+        });
+        out
+    }
 
     /// Enumerates active displays with `CGGetActiveDisplayList` and normalizes the result.
     ///

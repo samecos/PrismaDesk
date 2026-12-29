@@ -4233,18 +4233,541 @@ fn windows_invalidated_by_sync(
     invalidated
 }
 
+/// Builds a [`LocalMonitorRect`] from macOS CoreGraphics bounds (logical points) and backing
+/// pixel dimensions.
+///
+/// `left/top/right/bottom` carry `(origin_x, origin_y, origin_x + pixel_width, origin_y + pixel_height)`
+/// so `display_switch::satellite_monitor_slots` matches `DisplayMappingReport::entries[].requested`
+/// one-to-one, while `work_left/work_top/work_right/work_bottom` carry CoreGraphics logical
+/// points (`CGDisplayBounds`) matching `winit`/`egui` `LogicalPosition` and `LogicalSize`.
+pub fn build_macos_monitor_rect(
+    bounds: &crate::local_displays::LocalDisplayBounds,
+) -> LocalMonitorRect {
+    let left = bounds.origin_x.round() as i32;
+    let top = bounds.origin_y.round() as i32;
+    let px_w = bounds.pixel_width.max(1) as i32;
+    let px_h = bounds.pixel_height.max(1) as i32;
+    let log_w = bounds.logical_width.round().max(1.0) as i32;
+    let log_h = bounds.logical_height.round().max(1.0) as i32;
+    LocalMonitorRect {
+        device_id: u64::from(bounds.display_id),
+        left,
+        top,
+        right: left.saturating_add(px_w),
+        bottom: top.saturating_add(px_h),
+        work_left: left,
+        work_top: top,
+        work_right: left.saturating_add(log_w),
+        work_bottom: top.saturating_add(log_h),
+        is_primary: bounds.is_primary,
+    }
+}
+
+/// Cross-platform egui multi-viewport satellite window backend used on macOS and other
+/// non-Windows platforms. All viewports share the main `egui_glow::Painter` texture table so
+/// remote frames render with zero extra RGBA copies.
+pub(crate) mod viewport_backend {
+    use super::*;
+
+    /// Immutable snapshot of one viewport-backed satellite window for one UI frame.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct ViewportWindowSnapshot {
+        /// Remote display identifier.
+        pub display_id: u32,
+        /// Media track carrying this display's video stream.
+        pub track_id: u16,
+        /// Decoder generation of the bound track.
+        pub track_generation: u64,
+        /// Rotating generation for binding/input gating.
+        pub generation: u64,
+        /// Immutable window lifecycle id (changes whenever the window is replaced/moved).
+        pub lifecycle: u64,
+        /// OS window title.
+        pub title: String,
+        /// Assigned local physical monitor rectangle (`work_*` holds logical points on macOS).
+        pub monitor: LocalMonitorRect,
+        /// Whether this viewport is currently fullscreen.
+        pub fullscreen: bool,
+        /// Whether this viewport should be visible.
+        pub visible: bool,
+        /// Pending fullscreen command queued by `toggle_fullscreen`, if any.
+        pub pending_fullscreen_cmd: Option<bool>,
+    }
+
+    struct ViewportWindowEntry {
+        spec: SatelliteDisplaySpec,
+        monitor: LocalMonitorRect,
+        generation: u64,
+        lifecycle: u64,
+        fullscreen: bool,
+        visible: bool,
+        pending_fullscreen_cmd: Option<bool>,
+        telemetry: SwapChainTelemetry,
+        closed: bool,
+    }
+
+    /// Platform-neutral state manager backing egui multi-viewport satellite windows.
+    pub struct ViewportInnerManager {
+        input_tx: SatelliteEventSender,
+        windows: HashMap<u32, ViewportWindowEntry>,
+        show_windows: bool,
+        next_generation: u64,
+        next_lifecycle: u64,
+        keyframe_requests: Vec<(u16, u32, u64)>,
+        #[cfg(test)]
+        monitors_override: Option<Vec<LocalMonitorRect>>,
+    }
+
+    struct ViewportSyncAdapter<'a, F> {
+        inner: &'a mut ViewportInnerManager,
+        track_for_display: F,
+        borderless_fullscreen: bool,
+    }
+
+    impl<F: Fn(u32) -> (u16, u64)> TopologySyncBackend for ViewportSyncAdapter<'_, F> {
+        fn window_snapshots(&self) -> Vec<(u32, u64)> {
+            self.inner
+                .windows
+                .iter()
+                .map(|(&display_id, entry)| (display_id, entry.generation))
+                .collect()
+        }
+
+        fn close_window(&mut self, display_id: u32) {
+            self.inner.close_window(display_id);
+        }
+
+        fn open_or_update_window(
+            &mut self,
+            display: &DisplayDescriptor,
+            monitor: LocalMonitorRect,
+        ) -> Result<WindowUpdate, String> {
+            let (track_id, track_generation) = (self.track_for_display)(display.display_id);
+            let spec = SatelliteDisplaySpec::from_descriptor(display, track_id, track_generation);
+            self.inner
+                .open_or_update_window_on(spec, monitor, self.borderless_fullscreen)
+        }
+
+        fn restore_rebound_window(&mut self, display_id: u32, previous_binding: (u16, u64)) {
+            self.inner
+                .restore_rebound_window(display_id, previous_binding);
+        }
+
+        fn can_reuse_window(&self, display_id: u32, monitor: LocalMonitorRect) -> bool {
+            self.inner
+                .windows
+                .get(&display_id)
+                .is_some_and(|entry| {
+                    should_reuse_window(entry.closed, entry.monitor.placement(), monitor.placement())
+                })
+        }
+    }
+
+    impl ViewportInnerManager {
+        pub fn new(input_tx: Sender<SequencedSatelliteEvent>) -> Self {
+            Self {
+                input_tx: SatelliteEventSender(input_tx),
+                windows: HashMap::new(),
+                show_windows: true,
+                next_generation: 1,
+                next_lifecycle: 1,
+                keyframe_requests: Vec::new(),
+                #[cfg(test)]
+                monitors_override: None,
+            }
+        }
+
+        #[cfg(test)]
+        pub(crate) fn set_monitors_override(&mut self, monitors: Vec<LocalMonitorRect>) {
+            self.monitors_override = Some(monitors);
+        }
+
+        fn allocate_generation(&mut self) -> u64 {
+            let generation = self.next_generation.max(1);
+            self.next_generation = generation.wrapping_add(1).max(1);
+            generation
+        }
+
+        fn allocate_lifecycle(&mut self) -> u64 {
+            let lc = self.next_lifecycle.max(1);
+            self.next_lifecycle = lc.wrapping_add(1).max(1);
+            lc
+        }
+
+        fn current_monitors(&self) -> Vec<LocalMonitorRect> {
+            #[cfg(test)]
+            if let Some(monitors) = &self.monitors_override {
+                return monitors.clone();
+            }
+            local_monitors()
+        }
+
+        pub fn set_show_windows(&mut self, show: bool) {
+            self.show_windows = show;
+        }
+
+        pub fn open_or_update_window(
+            &mut self,
+            spec: SatelliteDisplaySpec,
+            monitor_slot: usize,
+            borderless_fullscreen: bool,
+        ) -> Result<(), String> {
+            let monitors = self.current_monitors();
+            let monitor = target_monitor_for_slot(&monitors, monitor_slot);
+            self.open_or_update_window_on(spec, monitor, borderless_fullscreen)
+                .map(|_| ())
+        }
+
+        fn open_or_update_window_on(
+            &mut self,
+            spec: SatelliteDisplaySpec,
+            monitor: LocalMonitorRect,
+            borderless_fullscreen: bool,
+        ) -> Result<WindowUpdate, String> {
+            let display_id = spec.display_id;
+            let can_reuse = self.windows.get(&display_id).is_some_and(|entry| {
+                should_reuse_window(entry.closed, entry.monitor.placement(), monitor.placement())
+            });
+            if can_reuse {
+                let same_binding = self.windows.get(&display_id).is_some_and(|entry| {
+                    entry.spec.track_id == spec.track_id
+                        && entry.spec.track_generation == spec.track_generation
+                });
+                if same_binding {
+                    if let Some(entry) = self.windows.get_mut(&display_id) {
+                        entry.spec = spec;
+                    }
+                    return Ok(WindowUpdate::Reused);
+                }
+                let next_gen = self.allocate_generation();
+                let (previous_binding, new_binding) = {
+                    let entry = self
+                        .windows
+                        .get_mut(&display_id)
+                        .expect("reusable window checked above");
+                    let prev = (entry.spec.track_id, entry.spec.track_generation);
+                    entry.spec = spec;
+                    entry.generation = next_gen;
+                    entry.telemetry = SwapChainTelemetry {
+                        display_id,
+                        generation: next_gen,
+                        fullscreen: entry.fullscreen,
+                        ..Default::default()
+                    };
+                    (prev, (entry.spec.track_id, entry.spec.track_generation))
+                };
+                self.keyframe_requests
+                    .push((new_binding.0, display_id, new_binding.1));
+                return Ok(WindowUpdate::Rebound { previous_binding });
+            }
+
+            let generation = self.allocate_generation();
+            let lifecycle = self.allocate_lifecycle();
+            let binding = (spec.track_id, spec.track_generation);
+            self.windows.insert(
+                display_id,
+                ViewportWindowEntry {
+                    spec,
+                    monitor,
+                    generation,
+                    lifecycle,
+                    fullscreen: borderless_fullscreen,
+                    visible: self.show_windows,
+                    pending_fullscreen_cmd: None,
+                    telemetry: SwapChainTelemetry {
+                        display_id,
+                        generation,
+                        fullscreen: borderless_fullscreen,
+                        ..Default::default()
+                    },
+                    closed: false,
+                },
+            );
+            self.keyframe_requests
+                .push((binding.0, display_id, binding.1));
+            Ok(WindowUpdate::Created)
+        }
+
+        pub(crate) fn restore_rebound_window(
+            &mut self,
+            display_id: u32,
+            previous_binding: (u16, u64),
+        ) {
+            let next_gen = self.allocate_generation();
+            if let Some(entry) = self.windows.get_mut(&display_id) {
+                entry.spec.track_id = previous_binding.0;
+                entry.spec.track_generation = previous_binding.1;
+                entry.generation = next_gen;
+                entry.telemetry = SwapChainTelemetry {
+                    display_id,
+                    generation: next_gen,
+                    fullscreen: entry.fullscreen,
+                    ..Default::default()
+                };
+                self.keyframe_requests
+                    .retain(|&(_, did, _)| did != display_id);
+            }
+        }
+
+        pub fn sync_topology(
+            &mut self,
+            displays: &[DisplayDescriptor],
+            mapping_report: Option<&DisplayMappingReport>,
+            track_for_display: impl Fn(u32) -> (u16, u64),
+            borderless_fullscreen: bool,
+        ) -> Result<(), String> {
+            let local = self.current_monitors();
+            let monitors = plan_satellite_monitors(displays, &local, mapping_report);
+            let mut adapter = ViewportSyncAdapter {
+                inner: self,
+                track_for_display,
+                borderless_fullscreen,
+            };
+            sync_topology_windows(&mut adapter, displays, &monitors)
+        }
+
+        pub fn displays_to_replace_or_remove(
+            &self,
+            displays: &[DisplayDescriptor],
+            mapping_report: Option<&DisplayMappingReport>,
+            track_for_display: impl Fn(u32) -> (u16, u64),
+        ) -> Vec<u32> {
+            let existing: Vec<(u32, MonitorPlacement, bool, (u16, u64))> = self
+                .windows
+                .iter()
+                .map(|(&display_id, entry)| {
+                    (
+                        display_id,
+                        entry.monitor.placement(),
+                        entry.closed,
+                        (entry.spec.track_id, entry.spec.track_generation),
+                    )
+                })
+                .collect();
+            let local = self.current_monitors();
+            let requested = plan_satellite_monitors(displays, &local, mapping_report);
+            windows_invalidated_by_sync(&existing, displays, &requested, track_for_display)
+        }
+
+        pub fn toggle_fullscreen(&mut self, display_id: u32) {
+            if let Some(entry) = self.windows.get_mut(&display_id) {
+                let next_fs = !entry.fullscreen;
+                entry.fullscreen = next_fs;
+                entry.telemetry.fullscreen = next_fs;
+                entry.pending_fullscreen_cmd = Some(next_fs);
+            }
+        }
+
+        pub fn take_pending_fullscreen_cmd(&mut self, display_id: u32) -> Option<bool> {
+            self.windows
+                .get_mut(&display_id)
+                .and_then(|entry| entry.pending_fullscreen_cmd.take())
+        }
+
+        pub fn set_visible(&mut self, display_id: u32, visible: bool) {
+            if let Some(entry) = self.windows.get_mut(&display_id) {
+                entry.visible = visible;
+            }
+        }
+
+        pub fn close_window(&mut self, display_id: u32) {
+            if let Some(mut entry) = self.windows.remove(&display_id) {
+                entry.closed = true;
+            }
+            self.keyframe_requests
+                .retain(|&(_, did, _)| did != display_id);
+        }
+
+        pub fn close_all(&mut self) {
+            self.windows.clear();
+            self.keyframe_requests.clear();
+        }
+
+        pub fn telemetry(&self, display_id: u32) -> Option<SwapChainTelemetry> {
+            self.windows.get(&display_id).map(|entry| entry.telemetry)
+        }
+
+        pub fn window_track_binding(&self, display_id: u32) -> Option<(u16, u64)> {
+            self.windows
+                .get(&display_id)
+                .map(|entry| (entry.spec.track_id, entry.spec.track_generation))
+        }
+
+        pub fn window_track_bindings(&self) -> Vec<(u16, u32, u64)> {
+            let mut bindings: Vec<(u16, u32, u64)> = self
+                .windows
+                .iter()
+                .filter(|(_, entry)| !entry.closed)
+                .map(|(&display_id, entry)| {
+                    (entry.spec.track_id, display_id, entry.spec.track_generation)
+                })
+                .collect();
+            bindings.sort_unstable();
+            bindings
+        }
+
+        pub fn window_generation(&self, display_id: u32) -> Option<u64> {
+            self.windows.get(&display_id).map(|entry| entry.generation)
+        }
+
+        pub fn window_lifecycle(&self, display_id: u32) -> Option<u64> {
+            self.windows.get(&display_id).map(|entry| entry.lifecycle)
+        }
+
+        pub fn drain_keyframe_displays(&mut self) -> Vec<u32> {
+            let mut ids: Vec<u32> = self
+                .keyframe_requests
+                .drain(..)
+                .map(|(_, did, _)| did)
+                .collect();
+            ids.sort_unstable();
+            ids.dedup();
+            ids
+        }
+
+        pub fn drain_keyframe_requests(&mut self) -> Vec<(u16, u32, u64)> {
+            std::mem::take(&mut self.keyframe_requests)
+        }
+
+        pub fn active_display_ids(&self) -> Vec<u32> {
+            let mut ids: Vec<u32> = self
+                .windows
+                .iter()
+                .filter(|(_, entry)| !entry.closed)
+                .map(|(&display_id, _)| display_id)
+                .collect();
+            ids.sort_unstable();
+            ids
+        }
+
+        pub fn viewport_windows(&self) -> Vec<ViewportWindowSnapshot> {
+            let mut list: Vec<ViewportWindowSnapshot> = self
+                .windows
+                .iter()
+                .filter(|(_, entry)| !entry.closed && entry.visible)
+                .map(|(&display_id, entry)| ViewportWindowSnapshot {
+                    display_id,
+                    track_id: entry.spec.track_id,
+                    track_generation: entry.spec.track_generation,
+                    generation: entry.generation,
+                    lifecycle: entry.lifecycle,
+                    title: entry.spec.window_title(),
+                    monitor: entry.monitor,
+                    fullscreen: entry.fullscreen,
+                    visible: entry.visible,
+                    pending_fullscreen_cmd: entry.pending_fullscreen_cmd,
+                })
+                .collect();
+            list.sort_by_key(|snap| snap.display_id);
+            list
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub fn record_viewport_present(
+            &mut self,
+            display_id: u32,
+            generation: u64,
+            window_w: u32,
+            window_h: u32,
+            frame_w: u32,
+            frame_h: u32,
+            capture_pts_us: u64,
+        ) {
+            let Some(entry) = self.windows.get_mut(&display_id) else {
+                return;
+            };
+            if entry.closed || entry.generation != generation {
+                return;
+            }
+            entry.telemetry.display_id = display_id;
+            entry.telemetry.generation = generation;
+            entry.telemetry.window_width = window_w;
+            entry.telemetry.window_height = window_h;
+            entry.telemetry.frame_width = frame_w;
+            entry.telemetry.frame_height = frame_h;
+            entry.telemetry.direct_copy_1to1 = window_w == frame_w && window_h == frame_h;
+            entry.telemetry.fullscreen = entry.fullscreen;
+            entry.telemetry.frames_presented =
+                entry.telemetry.frames_presented.saturating_add(1);
+            if capture_pts_us > 0 {
+                entry.telemetry.last_capture_pts_us = capture_pts_us;
+            }
+        }
+
+        pub fn emit_viewport_input(
+            &self,
+            surface_id: u64,
+            generation: u64,
+            lifecycle: u64,
+            event: InputEvent,
+        ) {
+            self.input_tx.emit(SatelliteInputEvent::Input {
+                surface_id,
+                generation,
+                lifecycle,
+                event,
+            });
+        }
+
+        pub fn emit_viewport_focus(
+            &self,
+            display_id: u32,
+            generation: u64,
+            lifecycle: u64,
+            focused: bool,
+        ) {
+            self.input_tx.emit(SatelliteInputEvent::FocusChanged {
+                display_id,
+                generation,
+                lifecycle,
+                focused,
+            });
+        }
+
+        pub fn emit_viewport_closed(&self, display_id: u32, generation: u64, lifecycle: u64) {
+            self.input_tx.emit(SatelliteInputEvent::WindowClosed {
+                display_id,
+                generation,
+                lifecycle,
+            });
+        }
+
+        pub fn emit_viewport_fullscreen_toggled(
+            &mut self,
+            display_id: u32,
+            generation: u64,
+            lifecycle: u64,
+            fullscreen: bool,
+        ) {
+            if let Some(entry) = self.windows.get_mut(&display_id)
+                && entry.generation == generation
+            {
+                entry.fullscreen = fullscreen;
+                entry.telemetry.fullscreen = fullscreen;
+            }
+            self.input_tx.emit(SatelliteInputEvent::FullscreenToggled {
+                display_id,
+                generation,
+                lifecycle,
+                fullscreen,
+            });
+        }
+    }
+}
+
 /// Manages one native Win32 D3D11 Flip-Model SwapChain satellite window per remote display.
 ///
-/// This is the platform-neutral facade used by the desktop client UI. It forwards to the Windows
-/// implementation when compiled on Windows and to no-op stubs elsewhere. Dropping the manager
-/// closes every open satellite window.
+/// On Windows this delegates to the native Win32 + D3D11 implementation. On macOS and other
+/// non-Windows platforms it delegates to [`viewport_backend::ViewportInnerManager`], rendered by
+/// `ui.rs` via shared-texture `egui` viewports. Dropping the manager closes every open satellite
+/// window.
 pub struct SatelliteWindowManager {
     /// Windows-only implementation state.
     #[cfg(windows)]
     inner: imp::InnerManager,
-    /// Placeholder that keeps the input channel type in the non-Windows build.
+    /// Cross-platform egui multi-viewport satellite backend (used on macOS / non-Windows).
     #[cfg(not(windows))]
-    _input_tx: Sender<SequencedSatelliteEvent>,
+    inner: viewport_backend::ViewportInnerManager,
 }
 
 impl SatelliteWindowManager {
@@ -4257,7 +4780,7 @@ impl SatelliteWindowManager {
             #[cfg(windows)]
             inner: imp::InnerManager::new(input_tx),
             #[cfg(not(windows))]
-            _input_tx: input_tx,
+            inner: viewport_backend::ViewportInnerManager::new(input_tx),
         }
     }
 
@@ -4377,65 +4900,47 @@ impl SatelliteWindowManager {
             .restore_rebound_window(display_id, previous_binding);
     }
 
-    /// Controls whether newly created satellite windows immediately call `ShowWindow` (defaults to `true`).
+    /// Controls whether newly created satellite windows immediately show (defaults to `true`).
     pub fn set_show_windows(&mut self, show: bool) {
-        #[cfg(windows)]
         self.inner.set_show_windows(show);
-        #[cfg(not(windows))]
-        let _ = show;
     }
 
     /// Enumerates all active local physical monitors sorted by `(left, top)` position.
     ///
-    /// Returns an empty vector on non-Windows platforms.
+    /// On Windows this returns Win32 `EnumDisplayMonitors` coordinates; on macOS it returns
+    /// CoreGraphics monitors with physical pixels in `left/top/right/bottom` and logical points
+    /// in `work_left/work_top/work_right/work_bottom`.
     pub fn enumerate_local_monitors() -> Vec<LocalMonitorRect> {
         #[cfg(windows)]
         {
             imp::enumerate_local_monitors_win32()
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
+        {
+            crate::local_displays::enumerate_macos_display_bounds()
+                .iter()
+                .map(build_macos_monitor_rect)
+                .collect()
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
         {
             Vec::new()
         }
     }
 
-    /// Spawns or updates a native satellite window for `spec`, placing it on `monitor_slot`.
-    ///
-    /// `monitor_slot` is reduced modulo the local monitor count, falling back to a synthetic
-    /// 1920x1080 monitor when enumeration is empty. When `borderless_fullscreen` is `true` the
-    /// new window covers its target monitor without a frame; otherwise it is created as a
-    /// centered overlapped window sized to its work area. On non-Windows platforms this is a
-    /// no-op that returns `Ok(())`.
+    /// Spawns or updates a satellite window for `spec`, placing it on `monitor_slot`.
     pub fn open_or_update_window(
         &mut self,
         spec: SatelliteDisplaySpec,
         monitor_slot: usize,
         borderless_fullscreen: bool,
     ) -> Result<(), String> {
-        #[cfg(windows)]
-        {
-            self.inner
-                .open_or_update_window(spec, monitor_slot, borderless_fullscreen)
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = (spec, monitor_slot, borderless_fullscreen);
-            Ok(())
-        }
+        self.inner
+            .open_or_update_window(spec, monitor_slot, borderless_fullscreen)
     }
 
     /// Synchronizes open satellite windows against a multi-monitor `DisplayDescriptor` list,
     /// spreading windows across all available local physical monitors.
-    ///
-    /// Closes any active window whose `display_id` is absent from `displays`, then creates,
-    /// replaces or reuses one window per descriptor. `track_for_display` returns the requested
-    /// `(track_id, track_generation)` binding; reusing a window for a different binding rotates
-    /// its window generation and resets present receipts. When `mapping_report` is present, each
-    /// remote display whose applied descriptor matches a report entry is bound to the local
-    /// monitor whose geometry matches the entry's requested client monitor (preferring mapping
-    /// over slice order); unmapped displays take the first unused monitor and wrap modulo the
-    /// local count. Returns the first window-creation error encountered; every window created or
-    /// replaced by this call is closed again before returning so no partial windows are left open.
     pub fn sync_topology(
         &mut self,
         displays: &[DisplayDescriptor],
@@ -4443,42 +4948,26 @@ impl SatelliteWindowManager {
         track_for_display: impl Fn(u32) -> (u16, u64),
         borderless_fullscreen: bool,
     ) -> Result<(), String> {
-        #[cfg(windows)]
-        {
-            self.inner
-                .sync_topology(displays, mapping_report, track_for_display, borderless_fullscreen)
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = (displays, mapping_report, track_for_display, borderless_fullscreen);
-            Ok(())
-        }
+        self.inner.sync_topology(
+            displays,
+            mapping_report,
+            track_for_display,
+            borderless_fullscreen,
+        )
     }
 
     /// Returns the display IDs whose existing satellite windows will be closed, recreated or
     /// rebound to another track or decoder generation by the next
     /// [`SatelliteWindowManager::sync_topology`] call with the same displays, report and track
     /// bindings.
-    ///
-    /// Callers clear only these displays' RGBA sinks before syncing so replaced window workers
-    /// can shut down and rebound windows start from a fresh sink, while sinks for unchanged
-    /// reused windows stay bound. Always empty on non-Windows.
     pub fn displays_to_replace_or_remove(
         &self,
         displays: &[DisplayDescriptor],
         mapping_report: Option<&DisplayMappingReport>,
         track_for_display: impl Fn(u32) -> (u16, u64),
     ) -> Vec<u32> {
-        #[cfg(windows)]
-        {
-            self.inner
-                .displays_to_replace_or_remove(displays, mapping_report, track_for_display)
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = (displays, mapping_report, track_for_display);
-            Vec::new()
-        }
+        self.inner
+            .displays_to_replace_or_remove(displays, mapping_report, track_for_display)
     }
 
     /// Asynchronously queues a decoded `RGBA8` frame for unlocked Flip-Model SwapChain presentation.
@@ -4583,164 +5072,210 @@ impl SatelliteWindowManager {
         let _ = cursor;
     }
 
-    /// Toggles borderless fullscreen (`Ctrl+Alt+Shift+F`) on `display_id`.
-    ///
-    /// The change is applied asynchronously on the window thread and echoed back through
-    /// [`SatelliteInputEvent::FullscreenToggled`]; ignored if `display_id` is not open or on
-    /// non-Windows platforms.
+    /// Toggles fullscreen (`Ctrl+Alt+Shift+F`) on `display_id`.
     pub fn toggle_fullscreen(&self, display_id: u32) {
         #[cfg(windows)]
         self.inner.toggle_fullscreen(display_id);
         #[cfg(not(windows))]
-        let _ = display_id;
+        {
+            let _ = display_id;
+        }
+    }
+
+    /// Toggles fullscreen (`Ctrl+Alt+Shift+F`) on `display_id` via mutable access (supports both
+    /// native Win32 windows and cross-platform egui viewports).
+    pub fn toggle_fullscreen_mut(&mut self, display_id: u32) {
+        self.inner.toggle_fullscreen(display_id);
     }
 
     /// Asks the window for `display_id` to show or hide itself.
-    ///
-    /// Applied asynchronously on the window thread; ignored if `display_id` is not open or on
-    /// non-Windows platforms.
-    pub fn set_visible(&self, display_id: u32, visible: bool) {
-        #[cfg(windows)]
+    pub fn set_visible(&mut self, display_id: u32, visible: bool) {
         self.inner.set_visible(display_id, visible);
-        #[cfg(not(windows))]
-        let _ = (display_id, visible);
     }
 
-    /// Removes `display_id`'s window from the manager, stops and joins its window thread, and
-    /// retires every previously handed-out [`RgbaFrameSink`] for that display so stale sinks
-    /// become inert.
-    ///
-    /// No-op if `display_id` is not open or on non-Windows platforms.
+    /// Removes `display_id`'s window from the manager and cleans up its resources.
     pub fn close_window(&mut self, display_id: u32) {
-        #[cfg(windows)]
         self.inner.close_window(display_id);
-        #[cfg(not(windows))]
-        let _ = display_id;
     }
 
     /// Closes every satellite window managed by this instance.
     pub fn close_all(&mut self) {
-        #[cfg(windows)]
         self.inner.close_all();
     }
 
     /// Returns a presentation telemetry snapshot for `display_id`.
-    ///
-    /// Returns `None` if no window is open for that display or on non-Windows platforms.
     pub fn telemetry(&self, display_id: u32) -> Option<SwapChainTelemetry> {
-        #[cfg(windows)]
-        {
-            self.inner.telemetry(display_id)
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = display_id;
-            None
-        }
+        self.inner.telemetry(display_id)
     }
 
-    /// Returns the actual `(track_id, track_generation)` binding of `display_id`'s live
-    /// window, or `None` when no window is open or on non-Windows platforms.
+    /// Returns the actual `(track_id, track_generation)` binding of `display_id`'s live window.
     pub fn window_track_binding(&self, display_id: u32) -> Option<(u16, u64)> {
-        #[cfg(windows)]
-        {
-            self.inner.window_track_binding(display_id)
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = display_id;
-            None
-        }
+        self.inner.window_track_binding(display_id)
     }
 
     /// Returns final `(track_id, display_id, track_generation)` bindings for live windows.
     pub fn window_track_bindings(&self) -> Vec<(u16, u32, u64)> {
-        #[cfg(windows)]
-        {
-            self.inner.window_track_bindings()
-        }
-        #[cfg(not(windows))]
-        {
-            Vec::new()
-        }
+        self.inner.window_track_bindings()
     }
 
-    /// Returns the generation currently requested for the window mapped to `display_id`, if
-    /// any, including a queued rebind that the window thread has not applied yet.
-    ///
-    /// Events and applied telemetry carry the applied generation, so callers compare against
-    /// this requested value to reject stale notifications and close input gating immediately
-    /// when a window is rebound or replaced.
+    /// Returns the generation currently requested for the window mapped to `display_id`.
     pub fn window_generation(&self, display_id: u32) -> Option<u64> {
-        #[cfg(windows)]
-        {
-            self.inner.window_generation(display_id)
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = display_id;
-            None
-        }
+        self.inner.window_generation(display_id)
     }
 
     /// Returns the immutable lifecycle number of the window currently mapped to `display_id`.
-    ///
-    /// The lifecycle changes only when a window thread is replaced, so input events can reject
-    /// notifications from a closed window while still accepting events from a reused window
-    /// whose generation rotated.
     pub fn window_lifecycle(&self, display_id: u32) -> Option<u64> {
-        #[cfg(windows)]
-        {
-            self.inner.window_lifecycle(display_id)
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = display_id;
-            None
-        }
+        self.inner.window_lifecycle(display_id)
     }
 
     /// Returns and clears display IDs whose new or rebound windows requested a fresh keyframe.
-    ///
-    /// Always returns an empty vector on non-Windows platforms.
     pub fn drain_keyframe_displays(&mut self) -> Vec<u32> {
-        #[cfg(windows)]
-        {
-            self.inner.drain_keyframe_displays()
-        }
-        #[cfg(not(windows))]
-        {
-            Vec::new()
-        }
+        self.inner.drain_keyframe_displays()
     }
 
     /// Returns and clears the `(track_id, display_id, track_generation)` bindings whose new
     /// or rebound windows requested a fresh keyframe.
-    ///
-    /// Always returns an empty vector on non-Windows platforms.
     pub fn drain_keyframe_requests(&mut self) -> Vec<(u16, u32, u64)> {
-        #[cfg(windows)]
-        {
-            self.inner.drain_keyframe_requests()
-        }
-        #[cfg(not(windows))]
-        {
-            Vec::new()
-        }
+        self.inner.drain_keyframe_requests()
     }
 
     /// Returns the display IDs of open satellite windows that have not started closing, sorted
     /// ascending.
-    ///
-    /// Always returns an empty vector on non-Windows platforms.
     pub fn active_display_ids(&self) -> Vec<u32> {
+        self.inner.active_display_ids()
+    }
+
+    /// Returns active viewport-backed satellite window snapshots (always empty on Windows, which
+    /// uses native Win32 D3D11 windows instead).
+    pub fn viewport_windows(&self) -> Vec<viewport_backend::ViewportWindowSnapshot> {
         #[cfg(windows)]
         {
-            self.inner.active_display_ids()
+            Vec::new()
         }
         #[cfg(not(windows))]
         {
-            Vec::new()
+            self.inner.viewport_windows()
+        }
+    }
+
+    /// Consumes a queued fullscreen command for a viewport-backed satellite window.
+    pub fn take_pending_fullscreen_cmd(&mut self, display_id: u32) -> Option<bool> {
+        #[cfg(windows)]
+        {
+            let _ = display_id;
+            None
+        }
+        #[cfg(not(windows))]
+        {
+            self.inner.take_pending_fullscreen_cmd(display_id)
+        }
+    }
+
+    /// Records a frame presentation on a viewport-backed satellite window.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_viewport_present(
+        &mut self,
+        display_id: u32,
+        generation: u64,
+        window_w: u32,
+        window_h: u32,
+        frame_w: u32,
+        frame_h: u32,
+        capture_pts_us: u64,
+    ) {
+        #[cfg(windows)]
+        {
+            let _ = (
+                display_id,
+                generation,
+                window_w,
+                window_h,
+                frame_w,
+                frame_h,
+                capture_pts_us,
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            self.inner.record_viewport_present(
+                display_id,
+                generation,
+                window_w,
+                window_h,
+                frame_w,
+                frame_h,
+                capture_pts_us,
+            );
+        }
+    }
+
+    /// Emits an input event from a viewport-backed satellite window.
+    pub fn emit_viewport_input(
+        &self,
+        surface_id: u64,
+        generation: u64,
+        lifecycle: u64,
+        event: InputEvent,
+    ) {
+        #[cfg(windows)]
+        {
+            let _ = (surface_id, generation, lifecycle, event);
+        }
+        #[cfg(not(windows))]
+        {
+            self.inner
+                .emit_viewport_input(surface_id, generation, lifecycle, event);
+        }
+    }
+
+    /// Emits a focus transition from a viewport-backed satellite window.
+    pub fn emit_viewport_focus(
+        &self,
+        display_id: u32,
+        generation: u64,
+        lifecycle: u64,
+        focused: bool,
+    ) {
+        #[cfg(windows)]
+        {
+            let _ = (display_id, generation, lifecycle, focused);
+        }
+        #[cfg(not(windows))]
+        {
+            self.inner
+                .emit_viewport_focus(display_id, generation, lifecycle, focused);
+        }
+    }
+
+    /// Emits a window-closed notification from a viewport-backed satellite window.
+    pub fn emit_viewport_closed(&self, display_id: u32, generation: u64, lifecycle: u64) {
+        #[cfg(windows)]
+        {
+            let _ = (display_id, generation, lifecycle);
+        }
+        #[cfg(not(windows))]
+        {
+            self.inner
+                .emit_viewport_closed(display_id, generation, lifecycle);
+        }
+    }
+
+    /// Emits a fullscreen toggle notification from a viewport-backed satellite window.
+    pub fn emit_viewport_fullscreen_toggled(
+        &mut self,
+        display_id: u32,
+        generation: u64,
+        lifecycle: u64,
+        fullscreen: bool,
+    ) {
+        #[cfg(windows)]
+        {
+            let _ = (display_id, generation, lifecycle, fullscreen);
+        }
+        #[cfg(not(windows))]
+        {
+            self.inner
+                .emit_viewport_fullscreen_toggled(display_id, generation, lifecycle, fullscreen);
         }
     }
 }
@@ -6233,5 +6768,255 @@ mod tests {
 
         mgr.close_all();
         assert!(mgr.active_display_ids().is_empty());
+    }
+
+    fn test_desc(id: u32, x: i32, y: i32, w: u32, h: u32) -> DisplayDescriptor {
+        DisplayDescriptor {
+            display_id: id,
+            name: format!("DISPLAY{id}"),
+            gpu_adapter_name: "test".into(),
+            is_primary: x == 0 && y == 0,
+            is_virtual_idd: id >= 100,
+            is_seamless_sandbox: false,
+            desktop_x: x,
+            desktop_y: y,
+            width: w,
+            height: h,
+            refresh_hz: 60,
+            dpi_scale_percent: 100,
+            hdr_enabled: false,
+        }
+    }
+
+    #[test]
+    fn macos_monitor_rect_maps_three_retina_and_negative_monitors_to_exact_slots() {
+        use crate::local_displays::LocalDisplayBounds;
+        use prismadesk_proto::{ClientMonitorSpec, DisplayMappingEntry, DisplayMappingStatus};
+
+        let left = build_macos_monitor_rect(&LocalDisplayBounds {
+            display_id: 2,
+            origin_x: -1920.0,
+            origin_y: 0.0,
+            logical_width: 1920.0,
+            logical_height: 1080.0,
+            pixel_width: 1920,
+            pixel_height: 1080,
+            is_primary: false,
+        });
+        let center = build_macos_monitor_rect(&LocalDisplayBounds {
+            display_id: 1,
+            origin_x: 0.0,
+            origin_y: 0.0,
+            logical_width: 1512.0,
+            logical_height: 982.0,
+            pixel_width: 3024,
+            pixel_height: 1964,
+            is_primary: true,
+        });
+        let right = build_macos_monitor_rect(&LocalDisplayBounds {
+            display_id: 3,
+            origin_x: 1512.0,
+            origin_y: 0.0,
+            logical_width: 1920.0,
+            logical_height: 1080.0,
+            pixel_width: 3840,
+            pixel_height: 2160,
+            is_primary: false,
+        });
+        assert_eq!((center.left, center.top, center.width(), center.height()), (0, 0, 3024, 1964));
+        assert_eq!(
+            (
+                center.work_left,
+                center.work_top,
+                center.work_width(),
+                center.work_height()
+            ),
+            (0, 0, 1512, 982)
+        );
+        let monitors = vec![left, center, right];
+        let displays = vec![
+            test_desc(100, 3024, 0, 3840, 2160),
+            test_desc(101, -1920, 0, 1920, 1080),
+            test_desc(0, 0, 0, 3024, 1964),
+        ];
+        let report = DisplayMappingReport {
+            request_id: 7,
+            entries: vec![
+                DisplayMappingEntry {
+                    display_index: 0,
+                    requested: ClientMonitorSpec {
+                        display_index: 0,
+                        desktop_x: 0,
+                        desktop_y: 0,
+                        width: 3024,
+                        height: 1964,
+                        refresh_hz: 120,
+                        dpi_scale_percent: 200,
+                        is_primary: true,
+                    },
+                    applied: Some(displays[2].clone()),
+                    status: DisplayMappingStatus::Degraded,
+                    detail: "center".into(),
+                },
+                DisplayMappingEntry {
+                    display_index: 1,
+                    requested: ClientMonitorSpec {
+                        display_index: 1,
+                        desktop_x: -1920,
+                        desktop_y: 0,
+                        width: 1920,
+                        height: 1080,
+                        refresh_hz: 60,
+                        dpi_scale_percent: 100,
+                        is_primary: false,
+                    },
+                    applied: Some(displays[1].clone()),
+                    status: DisplayMappingStatus::Exact,
+                    detail: "left".into(),
+                },
+                DisplayMappingEntry {
+                    display_index: 2,
+                    requested: ClientMonitorSpec {
+                        display_index: 2,
+                        desktop_x: 1512,
+                        desktop_y: 0,
+                        width: 3840,
+                        height: 2160,
+                        refresh_hz: 60,
+                        dpi_scale_percent: 200,
+                        is_primary: false,
+                    },
+                    applied: Some(displays[0].clone()),
+                    status: DisplayMappingStatus::Degraded,
+                    detail: "right".into(),
+                },
+            ],
+        };
+        let planned = plan_satellite_monitors(&displays, &monitors, Some(&report));
+        assert_eq!(planned[0].device_id, 3, "display 100 maps to right 4K monitor");
+        assert_eq!(planned[1].device_id, 2, "display 101 maps to left negative monitor");
+        assert_eq!(planned[2].device_id, 1, "display 0 maps to center Retina monitor");
+    }
+
+    #[test]
+    fn viewport_backend_sync_rebind_present_fullscreen_and_close_lifecycle() {
+        let (tx, _rx) = mpsc::channel();
+        let mut mgr = viewport_backend::ViewportInnerManager::new(tx);
+        let monitors = vec![
+            LocalMonitorRect {
+                device_id: 1,
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1080,
+                work_left: 0,
+                work_top: 0,
+                work_right: 1920,
+                work_bottom: 1080,
+                is_primary: true,
+            },
+            LocalMonitorRect {
+                device_id: 2,
+                left: 1920,
+                top: 0,
+                right: 3840,
+                bottom: 1080,
+                work_left: 1920,
+                work_top: 0,
+                work_right: 3840,
+                work_bottom: 1080,
+                is_primary: false,
+            },
+            LocalMonitorRect {
+                device_id: 3,
+                left: -1920,
+                top: 0,
+                right: 0,
+                bottom: 1080,
+                work_left: -1920,
+                work_top: 0,
+                work_right: 0,
+                work_bottom: 1080,
+                is_primary: false,
+            },
+        ];
+        mgr.set_monitors_override(monitors);
+        let displays = vec![
+            test_desc(0, 0, 0, 1920, 1080),
+            test_desc(100, 1920, 0, 1920, 1080),
+            test_desc(101, -1920, 0, 1920, 1080),
+        ];
+        mgr.sync_topology(&displays, None, |id| ((id % 10 + 1) as u16, 1), false)
+            .expect("create 3 viewport windows");
+        assert_eq!(mgr.active_display_ids(), vec![0, 100, 101]);
+        assert_eq!(mgr.viewport_windows().len(), 3);
+        let gen_before = mgr.window_generation(0).unwrap();
+        let lc_before = mgr.window_lifecycle(0).unwrap();
+
+        // Rebind track generation rotates generation while preserving lifecycle.
+        mgr.sync_topology(&displays, None, |id| ((id % 10 + 1) as u16, 2), false)
+            .expect("rebind track generation");
+        let gen_after = mgr.window_generation(0).unwrap();
+        assert_ne!(gen_after, gen_before);
+        assert_eq!(mgr.window_lifecycle(0).unwrap(), lc_before);
+
+        // Stale generation present is ignored; current generation updates telemetry.
+        mgr.record_viewport_present(0, gen_before, 1920, 1080, 1920, 1080, 99);
+        assert_eq!(mgr.telemetry(0).unwrap().frames_presented, 0);
+        mgr.record_viewport_present(0, gen_after, 1920, 1080, 1920, 1080, 500);
+        let telem = mgr.telemetry(0).unwrap();
+        assert_eq!(telem.frames_presented, 1);
+        assert!(telem.direct_copy_1to1);
+        assert_eq!(telem.last_capture_pts_us, 500);
+
+        mgr.toggle_fullscreen(0);
+        assert_eq!(mgr.take_pending_fullscreen_cmd(0), Some(true));
+        assert_eq!(mgr.take_pending_fullscreen_cmd(0), None);
+        assert!(mgr.telemetry(0).unwrap().fullscreen);
+
+        mgr.close_window(100);
+        assert_eq!(mgr.active_display_ids(), vec![0, 101]);
+        mgr.close_all();
+        assert!(mgr.active_display_ids().is_empty());
+    }
+
+    #[test]
+    fn viewport_backend_preserves_window_when_same_monitor_and_replaces_on_monitor_move() {
+        let (tx, _rx) = mpsc::channel();
+        let mut mgr = viewport_backend::ViewportInnerManager::new(tx);
+        let mon_a = LocalMonitorRect {
+            device_id: 11,
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+            work_left: 0,
+            work_top: 0,
+            work_right: 1920,
+            work_bottom: 1080,
+            is_primary: true,
+        };
+        let mon_b = LocalMonitorRect {
+            left: 1920,
+            right: 3840,
+            work_left: 1920,
+            work_right: 3840,
+            ..mon_a
+        };
+        let displays = vec![test_desc(0, 0, 0, 1920, 1080)];
+        mgr.set_monitors_override(vec![mon_a]);
+        mgr.sync_topology(&displays, None, |_| (1, 1), false)
+            .expect("initial window");
+        let lc1 = mgr.window_lifecycle(0).unwrap();
+
+        mgr.sync_topology(&displays, None, |_| (1, 1), false)
+            .expect("reuse same monitor");
+        assert_eq!(mgr.window_lifecycle(0).unwrap(), lc1);
+
+        mgr.set_monitors_override(vec![mon_b]);
+        mgr.sync_topology(&displays, None, |_| (1, 1), false)
+            .expect("replace on moved monitor");
+        assert_ne!(mgr.window_lifecycle(0).unwrap(), lc1);
+        assert_eq!(mgr.viewport_windows()[0].monitor.work_left, 1920);
     }
 }
